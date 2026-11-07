@@ -101,6 +101,12 @@ async def test_snowflake_settings_transformation():
     transformed_empty = _snowflake_settings_to_openai_settings(SnowflakeModelSettings(), params, profile=claude_profile)
     assert transformed_empty.get('extra_body') is None
 
+    # `extra_body=None` is handled safely without raising TypeError
+    transformed_none = _snowflake_settings_to_openai_settings(
+        SnowflakeModelSettings(extra_body=None), params, profile=claude_profile
+    )
+    assert transformed_none.get('extra_body') is None
+
     # Unified thinking maps to a reasoning effort for Claude models...
     params_thinking = ModelRequestParameters(thinking='high')
     transformed_thinking = _snowflake_settings_to_openai_settings(

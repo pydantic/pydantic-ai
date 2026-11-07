@@ -1,3 +1,7 @@
+from __future__ import annotations
+
+from collections.abc import Mapping
+
 from typing_extensions import TypedDict
 
 
@@ -57,7 +61,7 @@ class EmbeddingSettings(TypedDict, total=False):
     * Cohere
     """
 
-    extra_body: object
+    extra_body: Mapping[str, object] | None
     """Extra body to send to the model.
 
     Supported by:

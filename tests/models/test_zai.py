@@ -30,7 +30,11 @@ with try_import() as imports_successful:
     from openai.types.chat.chat_completion_chunk import Choice as ChunkChoice, ChoiceDelta
     from openai.types.chat.chat_completion_message import ChatCompletionMessage
 
-    from pydantic_ai.models.zai import ZaiModel, ZaiModelSettings
+    from pydantic_ai.models.zai import (
+        ZaiModel,
+        ZaiModelSettings,
+        _zai_settings_to_openai_settings,  # pyright: ignore[reportPrivateUsage]
+    )
     from pydantic_ai.providers.zai import ZaiProvider
 
     from .mock_openai import MockOpenAI
@@ -55,6 +59,22 @@ def zai_request_fields(capture: RequestCapture) -> list[dict[str, object]]:
         {key: body[key] for key in ('thinking', 'reasoning_effort', 'user_id') if key in body}
         for body in capture.bodies('/chat/completions')
     ]
+
+
+def test_zai_settings_to_openai_settings_extra_body_none() -> None:
+    from pydantic_ai.models import ModelRequestParameters
+
+    settings = ZaiModelSettings(extra_body=None)
+    params = ModelRequestParameters()
+    result = _zai_settings_to_openai_settings(
+        settings,
+        params,
+        supports_thinking=False,
+        thinking_always_enabled=False,
+        supports_reasoning_effort=False,
+        reasoning_effort_mapping={},
+    )
+    assert result.get('extra_body') is None
 
 
 async def test_zai_thinking_across_turns(allow_model_requests: None, zai_api_key: str, request_capture: RequestCapture):

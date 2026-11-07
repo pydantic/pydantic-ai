@@ -747,6 +747,23 @@ def _map_openrouter_usage(
     return request_usage
 
 
+def _resolve_openrouter_reasoning(
+    thinking: ThinkingLevel | Literal[False],
+    *,
+    thinking_always_enabled: bool,
+) -> OpenRouterReasoning:
+    """Resolve unified thinking setting to OpenRouter reasoning parameters."""
+    if thinking is False and thinking_always_enabled:
+        # The routed model can't stop reasoning (OpenRouter rejects `effort='none'` with "Reasoning is
+        # mandatory"), so it reasons as little as it can.
+        return {'effort': 'low'}
+    reasoning: OpenRouterReasoning = {'effort': _OPENROUTER_EFFORT_MAP[thinking]}
+    if thinking is not False:
+        # Some reasoning-optional routes require explicit `enabled` even when `effort` is set.
+        reasoning['enabled'] = True
+    return reasoning
+
+
 def _openrouter_settings_to_openai_settings(
     model_settings: OpenRouterModelSettings,
     model_request_parameters: ModelRequestParameters,
@@ -768,7 +785,7 @@ def _openrouter_settings_to_openai_settings(
     # `merge_model_settings` can return the model's own `settings` by identity, so popping in place
     # would drop the keys on the next request.
     model_settings = model_settings.copy()
-    extra_body = dict(cast(dict[str, Any], model_settings.get('extra_body', {})))
+    extra_body = dict(model_settings.get('extra_body') or {})
 
     if models := model_settings.pop('openrouter_models', None):
         extra_body['models'] = models
@@ -780,18 +797,10 @@ def _openrouter_settings_to_openai_settings(
         extra_body['transforms'] = transforms
     # Fall back to unified thinking when openrouter_reasoning is not set
     if 'openrouter_reasoning' not in model_settings and model_request_parameters.thinking is not None:
-        thinking = model_request_parameters.thinking
-        openrouter_reasoning: OpenRouterReasoning
-        if thinking is False and thinking_always_enabled:
-            # The routed model can't stop reasoning (OpenRouter rejects `effort='none'` with "Reasoning is
-            # mandatory"), so it reasons as little as it can.
-            openrouter_reasoning = {'effort': 'low'}
-        else:
-            openrouter_reasoning = {'effort': _OPENROUTER_EFFORT_MAP[thinking]}
-        if thinking is not False:
-            # Some reasoning-optional routes require explicit `enabled` even when `effort` is set.
-            openrouter_reasoning['enabled'] = True
-        model_settings['openrouter_reasoning'] = openrouter_reasoning
+        model_settings['openrouter_reasoning'] = _resolve_openrouter_reasoning(
+            model_request_parameters.thinking,
+            thinking_always_enabled=thinking_always_enabled,
+        )
 
     # Fall back to unified cache; explicit openrouter_cache_* settings take precedence. OpenRouter has
     # no automatic caching mode, so the library places breakpoints at the end of the tool definitions,

@@ -1,3 +1,6 @@
+from __future__ import annotations
+
+from collections.abc import Mapping
 from typing import Literal, TypeAlias
 
 from typing_extensions import TypedDict
@@ -90,7 +93,7 @@ class ImageGenerationSettings(TypedDict, total=False):
     Prefer provider-prefixed typed settings when a setting is part of the supported public API.
     """
 
-    extra_body: object
+    extra_body: Mapping[str, object] | None
     """Extra body to send to the model.
 
     This follows the existing `ModelSettings` and `EmbeddingSettings` escape-hatch pattern.

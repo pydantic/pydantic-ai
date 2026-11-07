@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, TypeAlias
 
@@ -705,7 +706,7 @@ class ModelSettings(TypedDict, total=False):
     mapping table applies to them.
     """
 
-    extra_body: object
+    extra_body: Mapping[str, object] | None
     """Extra body to send to the model.
 
     Supported by:

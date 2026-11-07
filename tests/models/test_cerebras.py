@@ -243,6 +243,10 @@ async def test_cerebras_settings_transformation():
     transformed_no_clear = _cerebras_settings_to_openai_settings(CerebrasModelSettings(), params)
     assert transformed_no_clear.get('extra_body') is None
 
+    # `extra_body=None` is handled safely without raising TypeError
+    transformed_none = _cerebras_settings_to_openai_settings(CerebrasModelSettings(extra_body=None), params)
+    assert transformed_none.get('extra_body') is None
+
 
 async def test_cerebras_clear_thinking_default_for_tags_path():
     """`clear_thinking=False` is injected by default for `zai`/GLM (the `<think>`-replay path) so Cerebras

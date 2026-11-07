@@ -1497,6 +1497,13 @@ async def test_openrouter_settings_to_openai_settings_does_not_add_web_search() 
     assert extra_body == {}
 
 
+def test_openrouter_settings_to_openai_settings_extra_body_none() -> None:
+    settings = OpenRouterModelSettings(extra_body=None)
+    model_request_parameters = ModelRequestParameters()
+    result = _openrouter_settings_to_openai_settings(settings, model_request_parameters)
+    assert result.get('extra_body') == {}
+
+
 @pytest.mark.parametrize(
     ('model_name', 'effort'),
     [
