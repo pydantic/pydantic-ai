@@ -642,3 +642,15 @@ async def test_project_stdio_relative_commands_anchor_to_project_root(tmp_path: 
     sub_entry = command.servers.get('local').server
     assert isinstance(sub_entry, StdioServer)
     assert sub_entry.command == str((repo / 'pkg').resolve() / './scripts/mcp-server')
+
+
+def test_form_json_fallbacks_for_large_or_deep_values() -> None:
+    from pydantic_ai_pax.mcp.form import _json_problem, _one_line
+
+    oversized = '{"value": ' + '9' * 5000 + '}'
+    deeply_nested = '[' * 20000 + ']' * 20000
+    assert _json_problem(oversized) == 'Invalid JSON'
+    assert _json_problem(deeply_nested) == 'Invalid JSON'
+    assert _json_problem('not json').startswith('Invalid JSON: ')
+    assert _one_line(oversized).startswith('{"value": ')
+    assert _one_line(deeply_nested).startswith('[')
