@@ -816,8 +816,10 @@ DEFAULT_PROFILE: ModelProfile = {
     'tool_deferral_mode': None,
     'tool_addition_mode': None,
 }
-"""Default `ModelProfile`, with a value for every key except the image, audio and video media-type sets, which are
-unset unless a profile knows them. Used as the base layer when resolving a model's effective profile."""
+"""Default `ModelProfile`, used as the base layer when resolving a model's effective profile.
+
+A key it leaves out, such as the image, audio and video media-type sets, stays unset unless a later layer sets it.
+"""
 
 
 ModelProfileSpec: TypeAlias = ModelProfile | Callable[['ModelProfile'], 'ModelProfile']

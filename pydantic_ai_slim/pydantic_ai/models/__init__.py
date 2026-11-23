@@ -6342,7 +6342,8 @@ def _fit_tool_call_ids(messages: list[ModelMessage], profile: ModelProfile) -> l
     def fit(tool_call_id: str) -> str:
         if (replacement := replacements.get(tool_call_id)) is not None:
             return replacement
-        # Without a free value left, rehashing below would never end.
+        # Without a free value left, rehashing below would never end. Only a `tool_call_id_length` can run
+        # out: without one, the 24-digit hashes hold far more IDs than any history.
         if len(taken) >= 62**hash_length:
             raise UserError(
                 f'The message history has more distinct tool call IDs than fit in {length} alphanumeric characters '

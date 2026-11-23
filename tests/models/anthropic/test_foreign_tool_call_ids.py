@@ -192,8 +192,10 @@ def test_restricts_tool_call_id_characters_by_client(build: Callable[[], Anthrop
 
     The Claude API's own client, which also serves Claude Platform on AWS and the Pydantic AI Gateway, rejected the
     history of https://github.com/pydantic/pydantic-ai/issues/14062. The platform clients, unverified, keep the IDs as
-    stored unless the user's `profile=` opts in. Checked on the resolved profile: the test above pins what the flag
-    sends, and `tests/models/test_model.py` which IDs it rewrites.
+    stored unless the user's `profile=` opts in. Checked on the resolved profile:
+    `test_foreign_tool_call_ids_are_rewritten` pins what the flag sends, and
+    `test_prepare_messages_fits_tool_call_ids_to_restricted_characters` in `tests/models/test_model.py` which IDs it
+    rewrites.
     """
     assert build().profile.get('restricts_tool_call_id_characters', False) is restricts
 
