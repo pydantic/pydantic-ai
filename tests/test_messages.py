@@ -1589,22 +1589,27 @@ def test_binary_content_from_path(tmp_path: Path):
     assert binary_content == snapshot(BinaryContent(data=b'[project]\nname = "test"', media_type='application/toml'))
 
 
-def test_binary_content_private_identifier_alias_is_honored():
-    binary_content = BinaryContent(data=b'abc', media_type='text/plain', _identifier='custom-id')
-    assert binary_content.identifier == 'custom-id'
-    assert replace(binary_content, _identifier='custom-id').identifier == 'custom-id'
+@pytest.mark.parametrize(
+    ('cls', 'media_type'),
+    [(BinaryContent, 'application/pdf'), (BinaryImage, 'image/png'), (BinaryAudio, 'audio/wav')],
+)
+def test_binary_content_identifier_by_field_name(cls: type[BinaryContent], media_type: str):
+    """`dataclasses.replace` passes the `_identifier` field name, so it must be honored like the `identifier` alias."""
+    assert cls(data=b'abc', media_type=media_type, _identifier='by-name').identifier == 'by-name'
+    item = cls(data=b'abc', media_type=media_type, identifier='original')
+    assert replace(item, vendor_metadata={'detail': 'high'}).identifier == 'original'
+    assert replace(item, _identifier='replaced').identifier == 'replaced'
+    assert replace(item, identifier='replaced').identifier == 'replaced'
+    assert replace(cls(data=b'abc', media_type=media_type), data=b'xyz').identifier == snapshot('66b274')
 
 
-def test_binary_image_private_identifier_alias_is_honored():
-    binary_image = BinaryImage(data=b'\xff\xd8\xff\xe0' + b'0' * 100, media_type='image/jpeg', _identifier='bc8d49')
-    assert binary_image.identifier == 'bc8d49'
-    assert replace(binary_image, _identifier='bc8d49').identifier == 'bc8d49'
-
-
-def test_binary_audio_private_identifier_alias_is_honored():
-    binary_audio = BinaryAudio(data=b'\x00\x01', media_type='audio/wav', _identifier='custom-id')
-    assert binary_audio.identifier == 'custom-id'
-    assert replace(binary_audio, _identifier='custom-id').identifier == 'custom-id'
+def test_binary_content_narrow_type_keeps_computed_identifier():
+    """Narrowing to `BinaryImage` must not store the content hash as an identifier of its own."""
+    narrowed = BinaryContent.from_data_uri('data:image/png;base64,YWJj')
+    assert isinstance(narrowed, BinaryImage)
+    assert replace(narrowed, data=b'xyz').identifier == snapshot('66b274')
+    custom = BinaryContent(data=b'abc', media_type='image/png', identifier='custom')
+    assert BinaryContent.narrow_type(custom).identifier == 'custom'
 
 
 def test_binary_content_identifier_alias_precedence():

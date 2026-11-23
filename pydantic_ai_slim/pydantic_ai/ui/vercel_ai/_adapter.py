@@ -1515,7 +1515,6 @@ def _load_user_file(part: FileUIPart) -> MultiModalContent:
                 BinaryContent(
                     data=file.data,
                     media_type=file.media_type,
-                    identifier=file.identifier,
                     vendor_metadata=vendor_metadata,
                 )
             )

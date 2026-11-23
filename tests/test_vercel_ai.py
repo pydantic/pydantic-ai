@@ -12235,6 +12235,12 @@ async def test_adapter_roundtrip_preserves_file_vendor_metadata():
             )
         ]
     )
+    # Restoring `vendor_metadata` must not store the content hash as an identifier of its own.
+    loaded_content = message_part(loaded, UserPromptPart).content
+    assert isinstance(loaded_content, list)
+    loaded_image = loaded_content[-1]
+    assert isinstance(loaded_image, BinaryImage)
+    assert replace(loaded_image, data=b'other').identifier == snapshot('d0941e')
 
 
 @pytest.mark.parametrize(
