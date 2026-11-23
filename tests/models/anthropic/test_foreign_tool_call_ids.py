@@ -1,16 +1,16 @@
-"""A tool call ID from another provider that Anthropic rejects is sent as a hash of itself.
+"""Tool call IDs from other providers that the Claude API rejects are sent as hashes of themselves.
 
-Anthropic requires `tool_use.id` (and so `tool_result.tool_use_id`) to match `^[a-zA-Z0-9_-]+$`.
-Other providers' IDs needn't: Gemini's, as an OpenAI-compatible gateway returns them, carry a base64
-thought signature with `+`, `/` and `=`. A history with such a call, say from a `FallbackModel` turn,
-failed every later Anthropic request with `messages.N.content.0.tool_use.id: String should match
-pattern '^[a-zA-Z0-9_-]+$'`, measured on `claude-haiku-5-5`; the same request with the ID made of
-allowed characters is accepted.
+The Claude API requires `tool_use.id`, and so `tool_result.tool_use_id`, to match `^[a-zA-Z0-9_-]+$`. Other
+providers' IDs needn't: Gemini's, as an OpenAI-compatible gateway returns them, carry a base64 thought signature
+with `+`, `/` and `=`. A history holding one failed every later request with `messages.1.content.0.tool_use.id:
+String should match pattern '^[a-zA-Z0-9_-]+$'` (https://github.com/pydantic/pydantic-ai/issues/14062).
+`AnthropicModel` turns on `restricts_tool_call_id_characters` for the client that was verified to reject them.
 """
 
 from __future__ import annotations as _annotations
 
 import re
+from collections.abc import Callable
 
 import pytest
 
@@ -24,11 +24,21 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.profiles import ModelProfile
 
-from ...conftest import try_import
+from ..._inline_snapshot import snapshot
+from ...conftest import RequestCapture, try_import
+from ..conftest import AnthropicModelFactory, content_blocks
 from ..test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 with try_import() as imports_successful:
+    from anthropic import (
+        AsyncAnthropicAWS,
+        AsyncAnthropicBedrock,
+        AsyncAnthropicBedrockMantle,
+        AsyncAnthropicFoundry,
+        AsyncAnthropicVertex,
+    )
     from anthropic.types.beta import (
         BetaMessageDeltaUsage,
         BetaRawContentBlockDeltaEvent,
@@ -46,11 +56,159 @@ with try_import() as imports_successful:
 
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
+    from pydantic_ai.providers.gateway import gateway_provider
 
-pytestmark = [
-    pytest.mark.skipif(not imports_successful(), reason='anthropic not installed'),
-    pytest.mark.anyio,
-]
+pytestmark = pytest.mark.skipif(not imports_successful(), reason='anthropic not installed')
+
+_GEMINI_GATEWAY_ID = 'call_5076186143709904954__thought__Eo0BCooB+fx/gA=='
+
+
+@pytest.mark.vcr()
+async def test_foreign_tool_call_ids_are_rewritten(
+    allow_model_requests: None, anthropic_model: AnthropicModelFactory, request_capture: RequestCapture
+):
+    """A history with a Gemini ID from a gateway, an OpenAI ID and an Anthropic ID continues on Claude.
+
+    The Gemini ID goes out as a hash on its call and its result, and the other two pass through unchanged. The
+    rewrite is a function of the history, so a second request over the same history sends the same bytes, and the
+    stored history keeps its original IDs.
+    """
+    agent = Agent(anthropic_model('claude-haiku-5-5', capture=True))
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        return f'Sunny in {city}.'  # pragma: no cover
+
+    tool_call_ids = [_GEMINI_GATEWAY_ID, 'call_abc123def456ghi789jkl012', 'toolu_01A09q90qw90lq917835lq9']
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='What is the weather in Paris, London and Berlin?')]),
+        ModelResponse(
+            parts=[
+                ToolCallPart('get_weather', {'city': city}, tool_call_id=tool_call_id)
+                for city, tool_call_id in zip(['Paris', 'London', 'Berlin'], tool_call_ids)
+            ]
+        ),
+        ModelRequest(
+            parts=[
+                ToolReturnPart('get_weather', weather, tool_call_id=tool_call_id)
+                for weather, tool_call_id in zip(['Sunny, 21C', 'Rainy, 12C', 'Cloudy, 15C'], tool_call_ids)
+            ]
+        ),
+    ]
+
+    prompt = 'Summarize the weather in those three cities in one sentence, without calling tools.'
+    first = await agent.run(prompt, message_history=history)
+    second = await agent.run(prompt, message_history=history)
+
+    assert first.output and second.output
+    first_body, _ = request_capture.bodies('/v1/messages')
+    assert [block['id'] for block in content_blocks(first_body, 'tool_use')] == snapshot(
+        ['4rEluBOH2YjWvwg4Mr5DPq3t', 'call_abc123def456ghi789jkl012', 'toolu_01A09q90qw90lq917835lq9']
+    )
+    assert [block['tool_use_id'] for block in content_blocks(first_body, 'tool_result')] == snapshot(
+        ['4rEluBOH2YjWvwg4Mr5DPq3t', 'call_abc123def456ghi789jkl012', 'toolu_01A09q90qw90lq917835lq9']
+    )
+    assert request_capture.raw_bodies[0] == request_capture.raw_bodies[1]
+    assert [part.tool_call_id for part in history[1].parts if isinstance(part, ToolCallPart)] == tool_call_ids
+
+
+_GATEWAY_BASE_URL = 'https://gateway.example.com/proxy'
+
+
+@pytest.mark.parametrize(
+    'build,restricts',
+    [
+        pytest.param(
+            lambda: AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(api_key='x')), True, id='api'
+        ),
+        pytest.param(
+            lambda: AnthropicModel(
+                'claude-sonnet-5-5',
+                provider=AnthropicProvider(
+                    anthropic_client=AsyncAnthropicAWS(api_key='x', aws_region='us-east-1', workspace_id='w')
+                ),
+            ),
+            True,
+            id='claude-platform-on-aws',
+        ),
+        pytest.param(
+            lambda: AnthropicModel(
+                'claude-sonnet-5-5', provider=gateway_provider('anthropic', api_key='x', base_url=_GATEWAY_BASE_URL)
+            ),
+            True,
+            id='gateway',
+        ),
+        pytest.param(
+            lambda: AnthropicModel(
+                'claude-sonnet-5-5',
+                provider=AnthropicProvider(anthropic_client=AsyncAnthropicBedrock(api_key='x', aws_region='us-east-1')),
+            ),
+            False,
+            id='bedrock',
+        ),
+        pytest.param(
+            lambda: AnthropicModel(
+                'claude-sonnet-5-5',
+                provider=AnthropicProvider(
+                    anthropic_client=AsyncAnthropicBedrockMantle(api_key='x', aws_region='us-east-1')
+                ),
+            ),
+            False,
+            id='mantle',
+        ),
+        pytest.param(
+            lambda: AnthropicModel(
+                'claude-sonnet-5-5',
+                provider=AnthropicProvider(
+                    anthropic_client=AsyncAnthropicVertex(project_id='p', region='us-east5', access_token='x')
+                ),
+            ),
+            False,
+            id='vertex',
+        ),
+        pytest.param(
+            lambda: AnthropicModel(
+                'claude-sonnet-5-5',
+                provider=AnthropicProvider(
+                    anthropic_client=AsyncAnthropicFoundry(api_key='x', base_url='https://example.com/anthropic')
+                ),
+            ),
+            False,
+            id='foundry',
+        ),
+        pytest.param(
+            lambda: AnthropicModel(
+                'claude-sonnet-5-5',
+                provider=AnthropicProvider(anthropic_client=AsyncAnthropicBedrock(api_key='x', aws_region='us-east-1')),
+                profile=ModelProfile(restricts_tool_call_id_characters=True),
+            ),
+            True,
+            id='bedrock-profile-on',
+        ),
+    ],
+)
+def test_restricts_tool_call_id_characters_by_client(build: Callable[[], AnthropicModel], restricts: bool) -> None:
+    """`restricts_tool_call_id_characters` is on only for the clients where such an ID fails the request.
+
+    The Claude API's own client, which also serves Claude Platform on AWS and the Pydantic AI Gateway, rejected the
+    history of https://github.com/pydantic/pydantic-ai/issues/14062. The platform clients, unverified, keep the IDs as
+    stored unless the user's `profile=` opts in. Checked on the resolved profile: the test above pins what the flag
+    sends, and `tests/models/test_model.py` which IDs it rewrites.
+    """
+    assert build().profile.get('restricts_tool_call_id_characters', False) is restricts
+
+
+def test_restricts_tool_call_id_characters_provider_profile_wins() -> None:
+    """A provider's own `model_profile()` value wins over the default `AnthropicModel` sets by client class."""
+
+    class KeepsToolCallIdsProvider(AnthropicProvider):
+        @staticmethod
+        def model_profile(model_name: str) -> ModelProfile | None:
+            return {'restricts_tool_call_id_characters': False}
+
+    model = AnthropicModel('claude-sonnet-5-5', provider=KeepsToolCallIdsProvider(api_key='x'))
+    assert model.profile.get('restricts_tool_call_id_characters') is False
+
 
 GEMINI_TOOL_CALL_ID = 'call_5076186143709904954__thought__Eo0BCooBAWkUfRNz+1fttZAYkE8BYwJhG1k/gPE091hCYqFxkg0A='
 ANTHROPIC_TOOL_CALL_ID = 'toolu_01A09q90qw90lq917835lq9'

@@ -525,6 +525,15 @@ _UNPAIRED_TOOL_CALLS_UNVERIFIED_CLIENTS = (
     AsyncAnthropicFoundry,
     AsyncAnthropicVertex,
 )
+# The Claude API rejects a `tool_use.id` outside `^[a-zA-Z0-9_-]+$`, as in a history from another provider
+# (https://github.com/pydantic/pydantic-ai/issues/14062). The platform clients aren't verified to, so
+# `restricts_tool_call_id_characters` stays off for them and their requests keep the IDs as stored.
+_TOOL_CALL_ID_CHARACTERS_UNVERIFIED_CLIENTS = (
+    AsyncAnthropicBedrock,
+    AsyncAnthropicBedrockMantle,
+    AsyncAnthropicFoundry,
+    AsyncAnthropicVertex,
+)
 # Anthropic documents `inference_geo` as not applicable on Bedrock, Vertex AI (Google managed) and Foundry, where the
 # endpoint or deployment decides the inference region. Claude Platform on AWS and Claude on Google Cloud (Anthropic
 # managed) take it, and their clients are `AsyncAnthropic` subclasses.
@@ -1163,6 +1172,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         where the rejection it avoids is verified, and off for every other client, its subclasses included, and for
         other models served over the same API, unless the provider's profile already sets it.
 
+        `restricts_tool_call_id_characters` is on for `AsyncAnthropic` clients and off for the Bedrock, Bedrock
+        Mantle, Vertex AI and Foundry clients, which aren't verified to reject the tool call IDs the Claude API does,
+        unless the provider's profile already sets it.
+
         `deprecation` is dropped for the Bedrock, Bedrock Mantle and Vertex AI clients, whose platforms retire Claude
         models on their own schedules.
 
@@ -1248,6 +1261,16 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         if type(client) is AsyncAnthropic and profile.get('json_schema_transformer') is AnthropicJsonSchemaTransformer:
             profile = merge_profile(
                 profile, AnthropicModelProfile(json_schema_transformer=_ClaudeAPIJsonSchemaTransformer)
+            )
+
+        if 'restricts_tool_call_id_characters' not in profile:
+            profile = merge_profile(
+                profile,
+                AnthropicModelProfile(
+                    restricts_tool_call_id_characters=not isinstance(
+                        client, _TOOL_CALL_ID_CHARACTERS_UNVERIFIED_CLIENTS
+                    )
+                ),
             )
         return profile
 
