@@ -675,6 +675,8 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
     active_reducers: dict[tuple[JoinID, NodeRunID], JoinState] = field(init=False)
     streaming_fork_runs: dict[TaskID, NodeRunID] = field(init=False)
     """The fork run each still-active map task over an async iterable is streaming items into."""
+    empty_map_fork_runs: set[NodeRunID] = field(init=False)
+    """Fork runs of maps over an empty iterable, which no task result will carry to the mid-run join check."""
     iter_stream_sender: MemoryObjectSendStream[_GraphTaskResult] = field(init=False)
     iter_stream_receiver: MemoryObjectReceiveStream[_GraphTaskResult] = field(init=False)
 
@@ -683,6 +685,7 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
         self.active_tasks = {}
         self.active_reducers = {}
         self.streaming_fork_runs = {}
+        self.empty_map_fork_runs = set()
         self.iter_stream_sender, self.iter_stream_receiver = create_memory_object_stream[_GraphTaskResult]()
 
     async def iter_graph(  # noqa: C901
@@ -758,6 +761,9 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                                 streamed_fork_run_id := self.streaming_fork_runs.get(task_result.source.task_id)
                             ) is not None:
                                 source_fork_run_ids.add(streamed_fork_run_id)
+                            # A map over an empty iterable completed its own fork run without dispatching a task.
+                            source_fork_run_ids |= self.empty_map_fork_runs
+                            self.empty_map_fork_runs.clear()
 
                             if task_result.source_is_finished:
                                 await self._finish_task(task_result.source.task_id)
@@ -1079,6 +1085,7 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                         edges[0], input_item, fork_stack + (ForkStackItem(node.id, node_run_id, thread_index),)
                     )
                     new_tasks += item_tasks
+                self._record_empty_map_fork_run(node, node_run_id, new_tasks)
             elif _is_any_async_iterable(inputs):
 
                 async def handle_async_iterable() -> AsyncIterator[Sequence[GraphTask]]:
@@ -1098,6 +1105,17 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             for i, path in enumerate(edges):
                 new_tasks += self._handle_path(path, inputs, fork_stack + (ForkStackItem(node.id, node_run_id, i),))
         return new_tasks
+
+    def _record_empty_map_fork_run(
+        self, node: Fork[Any, Any], node_run_id: NodeRunID, new_tasks: Sequence[GraphTask]
+    ) -> None:
+        """Hand the fork run of a map that dispatched no task to the next mid-run join check.
+
+        No task result will carry that fork run, so its eagerly created join would otherwise wait for every other
+        running task to finish.
+        """
+        if not new_tasks and node.downstream_join_id is not None:
+            self.empty_map_fork_runs.add(node_run_id)
 
     def _is_fork_run_completed(self, tasks: Iterable[GraphTask], join_id: JoinID, fork_run_id: NodeRunID) -> bool:
         # Check if any of the tasks in the graph have this fork_run_id in their fork_stack
