@@ -788,6 +788,44 @@ async def test_join_finalizes_when_map_over_empty_list_finishes(explicit_parent_
     assert sorted(result) == ['collected []', 'unrelated']
 
 
+async def test_reduce_first_value_cancels_empty_map_before_its_join_fires():
+    """A map over an empty list in a branch that `ReduceFirstValue` cancels doesn't fire its join."""
+    g = GraphBuilder(output_type=str)
+
+    @g.step
+    async def first_branch(ctx: StepContext[None, None, None]) -> str:
+        return 'first'
+
+    @g.step
+    async def generate(ctx: StepContext[None, None, None]) -> list[int]:
+        return []
+
+    @g.step
+    async def process(ctx: StepContext[None, None, int]) -> int:
+        raise AssertionError('an empty map dispatches no items')  # pragma: no cover
+
+    @g.step
+    async def after_collect(ctx: StepContext[None, None, list[int]]) -> str:
+        raise AssertionError('the cancelled branch must not reach its join')  # pragma: no cover
+
+    first = g.join(ReduceFirstValue[str](), initial='', parent_fork_id='branches')
+    collect = g.join(reduce_list_append, initial_factory=list[int], parent_fork_id='items')
+    g.add(
+        g.edge_from(g.start_node).to(first_branch, generate, fork_id='branches'),
+        g.edge_from(first_branch).to(first),
+        g.edge_from(first).to(g.end_node),
+        g.edge_from(generate).map(fork_id='items', downstream_join_id=collect.id).to(process),
+        g.edge_from(process).to(collect),
+        g.edge_from(collect).to(after_collect),
+        g.edge_from(after_collect).to(g.end_node),
+    )
+
+    with fail_after(READINESS_WAIT_TIMEOUT):
+        result = await g.build().run()
+
+    assert result == 'first'
+
+
 async def test_reduce_first_value_stops_async_iterable_map():
     """A join that cancels its siblings also stops the async-iterable map still streaming into its fork run."""
     g = GraphBuilder(output_type=int)
