@@ -978,32 +978,21 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
 
         Such a join might still produce items that feed into `join_id`, so it must be finalized first.
         """
-        join_parent_fork = self.graph.get_parent_fork(join_id)
-        for intermediate_join_id in self.graph.intermediate_join_nodes.get(join_id, set()):
-            for (other_join_id, _), other_join_state in self.active_reducers.items():
-                if other_join_id == intermediate_join_id:
-                    # Check if they share the same fork run for this join's parent fork
-                    # by finding the parent fork's node_run_id in both fork stacks
-                    join_parent_fork_run_id = None
-                    other_parent_fork_run_id = None
-
-                    for fsi in join_state.downstream_fork_stack:  # pragma: no branch
-                        if fsi.fork_id == join_parent_fork.fork_id:
-                            join_parent_fork_run_id = fsi.node_run_id
-                            break
-
-                    for fsi in other_join_state.downstream_fork_stack:  # pragma: no branch
-                        if fsi.fork_id == join_parent_fork.fork_id:
-                            other_parent_fork_run_id = fsi.node_run_id
-                            break
-
-                    if (
-                        join_parent_fork_run_id
-                        and other_parent_fork_run_id
-                        and join_parent_fork_run_id == other_parent_fork_run_id
-                    ):  # pragma: no branch
-                        return True
+        intermediate_join_ids = self.graph.intermediate_join_nodes.get(join_id, set())
+        parent_fork_id = self.graph.get_parent_fork(join_id).fork_id
+        parent_fork_run_id = self._find_fork_run_id(join_state.downstream_fork_stack, parent_fork_id)
+        for (other_join_id, _), other_join_state in self.active_reducers.items():
+            if other_join_id not in intermediate_join_ids:
+                continue
+            # Check if they share the same fork run for this join's parent fork
+            other_parent_fork_run_id = self._find_fork_run_id(other_join_state.downstream_fork_stack, parent_fork_id)
+            if parent_fork_run_id and parent_fork_run_id == other_parent_fork_run_id:  # pragma: no branch
+                return True
         return False
+
+    @staticmethod
+    def _find_fork_run_id(fork_stack: ForkStack, fork_id: ForkID) -> NodeRunID | None:
+        return next((item.node_run_id for item in fork_stack if item.fork_id == fork_id), None)
 
     async def _execute_overridden_tasks(
         self,
@@ -1126,14 +1115,7 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
         return True
 
     async def _cancel_sibling_tasks(self, join_id: JoinID, parent_fork_id: ForkID, node_run_id: NodeRunID):
-        # Discard the cancelled siblings' partially reduced intermediate joins, so they aren't finalized into this join.
-        intermediate_joins = self.graph.intermediate_join_nodes.get(join_id, set())
-        for key, join_state in list(self.active_reducers.items()):
-            if key[0] in intermediate_joins and any(
-                item.fork_id == parent_fork_id and item.node_run_id == node_run_id
-                for item in join_state.downstream_fork_stack
-            ):
-                del self.active_reducers[key]
+        self._discard_cancelled_intermediate_joins(join_id, parent_fork_id, node_run_id)
 
         # Stop any map over an async iterable that is still streaming items into the cancelled fork run.
         for task_id in [t for t, run_id in self.streaming_fork_runs.items() if run_id == node_run_id]:
@@ -1149,6 +1131,16 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                     pass
         for task_id in task_ids_to_cancel:
             await self._finish_task(task_id)
+
+    def _discard_cancelled_intermediate_joins(self, join_id: JoinID, parent_fork_id: ForkID, node_run_id: NodeRunID):
+        """Discard the cancelled siblings' partially reduced intermediate joins, so `join_id` doesn't receive them."""
+        intermediate_joins = self.graph.intermediate_join_nodes.get(join_id, set())
+        for key, join_state in list(self.active_reducers.items()):
+            if key[0] in intermediate_joins and any(
+                item.fork_id == parent_fork_id and item.node_run_id == node_run_id
+                for item in join_state.downstream_fork_stack
+            ):
+                del self.active_reducers[key]
 
 
 def _is_any_iterable(x: Any) -> TypeGuard[Iterable[Any]]:
