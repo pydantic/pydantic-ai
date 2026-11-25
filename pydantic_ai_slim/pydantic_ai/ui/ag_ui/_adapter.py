@@ -138,10 +138,10 @@ try:
         parse_ag_ui_version,
         parse_builtin_tool_call_id,
         parse_encrypted_outcome,
-        parse_encrypted_provider_metadata,
         parse_encrypted_retry_feedback,
         parse_encrypted_structured_content,
         parse_encrypted_text_provider_metadata,
+        parse_encrypted_tool_call_provider_metadata,
         parse_encrypted_tool_kind,
         parse_encrypted_tool_retry,
         part_provider_metadata,
@@ -1012,7 +1012,9 @@ def _load_tool_call(tool_call: ToolCall, context: _LoadMessagesContext) -> None:
             )
         )
     else:
-        provider = parse_encrypted_provider_metadata(tool_call.encrypted_value if context.use_encrypted_value else None)
+        provider = parse_encrypted_tool_call_provider_metadata(
+            tool_call.encrypted_value if context.use_encrypted_value else None
+        )
         context.builder.add(
             ToolCallPart(
                 tool_name=tool_name,

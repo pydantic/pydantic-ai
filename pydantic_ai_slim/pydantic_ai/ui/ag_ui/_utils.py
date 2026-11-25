@@ -177,12 +177,7 @@ def thinking_encrypted_metadata(part: ThinkingPart, *, canonical_system: str | N
         encrypted['id'] = part.id
     if part.signature is not None:
         encrypted['signature'] = part.signature
-    if part.provider_name is not None:
-        encrypted['provider_name'] = part.provider_name
-    if part.provider_details is not None:
-        encrypted['provider_details'] = part.provider_details
-    if canonical_system is not None:
-        encrypted['canonical_system'] = canonical_system
+    encrypted.update(part_provider_metadata(part, canonical_system=canonical_system))
     return encrypted
 
 
@@ -207,12 +202,14 @@ class PartProviderMetadata(TypedDict, total=False):
     canonical_system: str
 
 
-def part_provider_metadata(part: TextPart | ToolCallPart, *, canonical_system: str | None) -> PartProviderMetadata:
+def part_provider_metadata(
+    part: TextPart | ThinkingPart | ToolCallPart, *, canonical_system: str | None
+) -> PartProviderMetadata:
     """Collect the provider fields of `part` that are set, for its `encrypted_value` carrier.
 
-    They're what `GoogleModel` needs to send a Gemini thought signature back: the signature in
-    `provider_details`, and the `provider_name` and `canonical_system` that say it goes back to the system
-    that issued it.
+    They're what a model needs to send its own part data back, such as a Gemini thought signature: the data in
+    `provider_details`, and the `provider_name` and `canonical_system` that say it goes back to the system that
+    issued it.
     """
     metadata: PartProviderMetadata = {}
     if part.provider_name is not None:
@@ -421,7 +418,7 @@ def parse_encrypted_tool_kind(encrypted_value: str | None) -> ToolPartKind | Non
     return parse_tool_kind(tool_kind) if isinstance(tool_kind, str) else None
 
 
-def parse_encrypted_provider_metadata(encrypted_value: str | None) -> PartProviderMetadata:
+def parse_encrypted_tool_call_provider_metadata(encrypted_value: str | None) -> PartProviderMetadata:
     """Read a tool call's provider fields from the `pydantic_ai` namespace of an AG-UI `encrypted_value` blob.
 
     Client-supplied and untrusted: a forged or malformed namespace reads as no fields.

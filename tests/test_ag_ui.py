@@ -2978,7 +2978,7 @@ def _gemini_model(mocker: MockerFixture, *responses: Sequence[Part]) -> tuple[Go
 
 
 async def _gemini_history(mocker: MockerFixture, text: str = 'Let me check.') -> list[ModelMessage]:
-    """A run whose answer has text and a function call that both carry a thought signature, as Gemini 3 sends them."""
+    """A run whose answer has signed text and two function calls, of which Gemini 3 signs only the first."""
     model, _ = _gemini_model(
         mocker,
         [
@@ -2987,6 +2987,7 @@ async def _gemini_history(mocker: MockerFixture, text: str = 'Let me check.') ->
                 function_call=GeminiFunctionCall(name='lookup', args={'q': 1}, id='call-1'),
                 thought_signature=b'call-sig',
             ),
+            Part(function_call=GeminiFunctionCall(name='lookup', args={'q': 2}, id='call-2')),
         ],
         [Part(text='Found it.')],
     )
@@ -3022,7 +3023,8 @@ async def test_dump_load_roundtrip_gemini_thought_signatures(
     `GoogleModel` keeps them in the parts' `provider_details`, and sends them only to the system that issued them, so
     the parts' `provider_name` and the response's `canonical_system` come back too. Lost, the text's signature is
     dropped and the function call gets the dummy `skip_thought_signature_validator`. Gemini can sign empty text, which
-    `GoogleModel` keeps for its signature, so that comes back too.
+    `GoogleModel` keeps for its signature, so that comes back too. Gemini signs only the first of parallel calls, so
+    the second comes back unsigned.
 
     The client is mocked rather than recorded because the claim is that two renderings match: the request that
     continues the reloaded history sends what the request continuing the server's own history sends.
@@ -3031,7 +3033,7 @@ async def test_dump_load_roundtrip_gemini_thought_signatures(
     reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11'))
 
     sent = await _gemini_signatures(mocker, reloaded)
-    assert sent == snapshot([b'text-sig', b'call-sig', None])
+    assert sent == snapshot([b'text-sig', b'call-sig', None, None])
     assert sent == await _gemini_signatures(mocker, history)
 
 
@@ -3236,7 +3238,7 @@ def test_dump_load_part_provider_fields() -> None:
         ),
     ],
 )
-def test_load_malformed_part_provider_claims(claim: str | dict[str, Any]) -> None:
+def test_load_malformed_part_provider_claims(claim: str | dict[str, object]) -> None:
     """Provider fields the client mangled or wrote outside our namespace read as absent, like every other claim.
 
     The text and the tool call still load, just without provider fields.
@@ -3270,7 +3272,7 @@ def test_load_malformed_part_provider_claims(claim: str | dict[str, Any]) -> Non
 
 @pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed')
 async def test_dump_gemini_thought_signatures_below_0_1_11(allow_model_requests: None, mocker: MockerFixture) -> None:
-    """Before 0.1.11 there's no `encrypted_value` to carry the signatures in, so they're lost, as they always were.
+    """Before 0.1.11 there's no `encrypted_value` to carry the signatures in, so they're lost.
 
     The dump doesn't warn: the loss predates the carrier, so warning would change what a dump for an old client does.
     """
@@ -3280,7 +3282,7 @@ async def test_dump_gemini_thought_signatures_below_0_1_11(allow_model_requests:
         dumped = AGUIAdapter.dump_messages(history, ag_ui_version='0.1.10')
 
     assert await _gemini_signatures(mocker, AGUIAdapter.load_messages(dumped)) == snapshot(
-        [None, b'skip_thought_signature_validator', None]
+        [None, b'skip_thought_signature_validator', None, None]
     )
 
 
