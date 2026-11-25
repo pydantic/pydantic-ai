@@ -195,6 +195,11 @@ with try_import() as google_imports_successful:
     from pydantic_ai.models.google import GoogleModel
     from pydantic_ai.providers.google import GoogleProvider
 
+with try_import() as computer_use_imports_successful:
+    from pydantic_ai_harness.computer_use import ComputerUse
+
+    from .harness.computer_use.display_fakes import ScreenProvider
+
 with try_import() as openai_imports_successful:
     from openai.types.chat import ChatCompletionMessage
     from openai.types.responses import ResponseOutputMessage, ResponseOutputText
@@ -3283,6 +3288,58 @@ async def test_dump_gemini_thought_signatures_below_0_1_11(allow_model_requests:
 
     assert await _gemini_signatures(mocker, AGUIAdapter.load_messages(dumped)) == snapshot(
         [None, b'skip_thought_signature_validator', None, None]
+    )
+
+
+@requires_ag_ui('0.1.11')
+@pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed')
+@pytest.mark.skipif(not computer_use_imports_successful(), reason='pydantic-ai-harness not installed')
+async def test_dump_load_confirmed_computer_call_goes_back_as_a_plain_call(
+    allow_model_requests: None, mocker: MockerFixture
+) -> None:
+    """A computer call a person had to confirm reloads without its provider fields, so Gemini isn't told nobody did.
+
+    Gemini's reply to its own flagged call says whether a person confirmed it, which the result's `metadata` holds and
+    AG-UI doesn't carry. Replayed as Gemini's call, the approved call that ran would go back as unconfirmed; without its
+    provider fields it goes back as a plain `computer` call with its result.
+    """
+    flagged = {'decision': 'require_confirmation', 'explanation': 'It sends a message.'}
+    model, generate = _gemini_model(
+        mocker,
+        [
+            Part(
+                function_call=GeminiFunctionCall(
+                    name='type', args={'text': 'send', 'safety_decision': flagged}, id='call-1'
+                )
+            )
+        ],
+        [Part(text='Sent.')],
+        [Part(text='Done.')],
+    )
+    screen = ScreenProvider()
+    agent = Agent(model, capabilities=[screen.capability(), ComputerUse()], output_type=[str, DeferredToolRequests])
+    paused = await agent.run('Send it.')
+    assert isinstance(paused.output, DeferredToolRequests)
+    (call,) = paused.output.approvals
+    done = await agent.run(
+        message_history=paused.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={call.tool_call_id: True}),
+    )
+    reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(done.all_messages(), ag_ui_version='0.1.11'))
+
+    await agent.run('Again', message_history=reloaded)
+    assert [
+        {'call': part['function_call']['name'], 'args': part['function_call']['args']}
+        if 'function_call' in part
+        else {'result': part['function_response']['response']}
+        for content in generate.call_args.kwargs['contents']
+        for part in content['parts']
+        if 'function_call' in part or 'function_response' in part
+    ] == snapshot(
+        [
+            {'call': 'computer', 'args': {'actions': [{'type': 'type_text', 'text': 'send'}]}},
+            {'result': {'return_value': 'Ran 1 action. Screenshot attached (1280x800).'}},
+        ]
     )
 
 

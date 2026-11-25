@@ -22,6 +22,7 @@ from pydantic import TypeAdapter, ValidationError
 from ... import ExternalToolset, ToolDefinition
 from ..._mcp_apps import get_mcp_app_tool_result
 from ..._utils import is_str_dict
+from ...computer_use import ComputerCallPart
 from ...conversation_store import ConversationEntry, ConversationStore
 from ...messages import (
     ERROR_OUTCOMES,
@@ -803,7 +804,10 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
           they differ. Parts that have neither don't count, so the merged text can carry fields that
           only some of its parts had.
         - `ToolCallPart.id` is lost, and so are `.provider_name` and `.provider_details` when
-          `ag_ui_version < '0.1.11'`. From 0.1.11 those two ride the `ToolCall`'s `encrypted_value`.
+          `ag_ui_version < '0.1.11'`. From 0.1.11 those two ride the `ToolCall`'s `encrypted_value`,
+          except on a computer call with a
+          [`confirmation`][pydantic_ai.computer_use.ComputerCallPart.confirmation]: whether a person
+          confirmed it is on the result's `metadata`, which is lost, so the call reloads without them.
         - `ToolCallPart.args` and `NativeToolCallPart.args` that don't parse as a JSON object are
           rewritten to `'{"INVALID_JSON":"<raw args>"}'` (see
           [`args_as_json_str`][pydantic_ai.messages.BaseToolCallPart.args_as_json_str]), so the raw
@@ -1420,7 +1424,14 @@ def _dump_thinking_part(part: ThinkingPart, context: _DumpResponseContext) -> No
 
 
 def _dump_tool_call_part(part: ToolCallPart, context: _DumpResponseContext) -> None:
-    provider = part_provider_metadata(part, canonical_system=part_canonical_system(context.msg, part.provider_name))
+    # The provider's reply to a call a person had to confirm says whether they did, and that answer is on the result's
+    # `metadata`, which AG-UI doesn't carry. Replayed as the provider's own call, an approved call would be reported as
+    # unconfirmed, so it reloads without its provider fields and goes back as a plain call with its result.
+    provider: PartProviderMetadata = (
+        {}
+        if isinstance(part, ComputerCallPart) and part.confirmation is not None
+        else part_provider_metadata(part, canonical_system=part_canonical_system(context.msg, part.provider_name))
+    )
     context.tool_calls_list.append(
         ToolCall(
             id=part.tool_call_id,
