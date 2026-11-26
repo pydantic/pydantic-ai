@@ -1929,7 +1929,7 @@ def test_evaluator_schema_with_type_checking_only_hint_and_var_keyword_init():
         threshold: int = 1
         rate: Decimal | None = None
 
-        def __init__(self, **kwargs: Any) -> None: ...  # pragma: no cover
+        def __init__(self, **kwargs: object) -> None: ...  # pragma: no cover
 
         def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
             return True

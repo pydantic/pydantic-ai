@@ -9,8 +9,8 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Union, cast
 
-from pydantic import BaseModel, Field, PydanticUserError, TypeAdapter, model_serializer
-from pydantic_core import PydanticOmit, SchemaError, from_json, to_json
+from pydantic import BaseModel, Field, TypeAdapter, model_serializer
+from pydantic_core import from_json, to_json
 from pydantic_core.core_schema import SerializationInfo, SerializerFunctionWrapHandler
 
 from pydantic_ai._agent_graph import EndStrategy
@@ -366,22 +366,29 @@ def _capability_schema_target(cls: type[Any]) -> Any:
     # build_schema_types resolves the hints one parameter at a time, so a hint that doesn't resolve (e.g. a
     # TYPE_CHECKING import) leaves only its own parameter unannotated. Fall back to from_spec if a superclass
     # overrides it or the spec forms can't be built from the hints that resolve.
-    if cls.from_spec.__func__ is AbstractCapability.from_spec.__func__ and _init_spec_forms_build(cls):
+    if getattr(cls.from_spec, '__func__', None) is AbstractCapability.from_spec.__func__ and _init_spec_forms_build(
+        cls
+    ):
         return cls.__init__
     return cls.from_spec
 
 
 def _init_spec_forms_build(cls: type[Any]) -> bool:
-    """Whether `cls.__init__` has spec forms that can be built from the type hints that resolve, warning if not."""
+    """Whether `cls.__init__` has spec forms that can be built from the type hints that resolve, warning if not.
+
+    Only a class whose `__init__` hints don't all resolve gets here. Any exception or warning while building its spec
+    forms leaves it on `from_spec`, which publishes only its name.
+    """
     unresolved: list[UnresolvedHints] = []
     try:
-        schema_types = build_schema_types(
-            {cls.__name__: cls}, get_schema_target=lambda _: cls.__init__, on_unresolved_hints=unresolved.append
-        )
-        for schema_type in schema_types:
-            TypeAdapter(schema_type).json_schema()
-    # What `TypeAdapter` raises for a type with no core or JSON schema, as `_spec._type_accepts_object` expects.
-    except (SchemaError, PydanticUserError, PydanticOmit) as e:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            schema_types = build_schema_types(
+                {cls.__name__: cls}, get_schema_target=lambda _: cls.__init__, on_unresolved_hints=unresolved.append
+            )
+            for schema_type in schema_types:
+                TypeAdapter(schema_type).json_schema()
+    except Exception as e:
         reason = f'the schema for its parameters could not be built ({type(e).__name__})'
     else:
         if schema_types:
