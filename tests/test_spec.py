@@ -1,14 +1,16 @@
 """Tests for the shared _spec.py module."""
 
 import sys
+import threading
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, Protocol, Self
 
 import pytest
 from inline_snapshot import snapshot
-from pydantic import BaseModel, GetPydanticSchema, JsonValue, TypeAdapter, ValidationError
-from pydantic_core import SchemaError
+from pydantic import BaseModel, GetCoreSchemaHandler, GetPydanticSchema, JsonValue, TypeAdapter, ValidationError
+from pydantic_core import CoreSchema, SchemaError
 from typing_extensions import TypeAliasType
 
 from pydantic_ai import Agent
@@ -779,7 +781,7 @@ class TestBuildSchemaTypes:
             schema = AgentSpec.model_json_schema_with_capabilities([PricedFromSpec])
         assert [str(warning.message) for warning in record] == snapshot(
             [
-                "Capability 'PricedFromSpec': the type hints of `rate` could not be resolved (NameError: name 'Decimal' is not defined), so the agent spec schema leaves out `rate`. Override `from_spec` with the parameters a spec can set, or import those types at runtime in `tests.test_spec`."
+                "Capability 'PricedFromSpec': the type hints of `rate` could not be resolved (NameError: name 'Decimal' is not defined), so the agent spec schema leaves out `rate`. Import those types at runtime in `tests.test_spec`."
             ]
         )
         assert {key: schema['$defs'][key] for key in schema['$defs'] if key.endswith('_PricedFromSpec')} == snapshot(
@@ -961,20 +963,6 @@ class TestBuildSchemaTypes:
                 ),
                 id='bare-literal',
             ),
-            pytest.param(
-                (int, str),
-                snapshot(
-                    "Capability 'Malformed': the agent spec schema publishes only its name, because the schema for its parameters could not be built (TypeError). Override `from_spec` with the parameters a spec can set."
-                ),
-                id='tuple',
-            ),
-            pytest.param(
-                5,
-                snapshot(
-                    "Capability 'Malformed': the agent spec schema publishes only its name, because the schema for its parameters could not be built (ArbitraryTypeWarning), and the type hints of `rate` could not be resolved (NameError: name 'Decimal' is not defined). Override `from_spec` with the parameters a spec can set."
-                ),
-                id='not-a-type',
-            ),
         ],
     )
     def test_malformed_hint_next_to_type_checking_only_hint_capability_schema(self, annotation: object, message: str):
@@ -994,6 +982,90 @@ class TestBuildSchemaTypes:
         assert [key for key in schema['$defs'] if key.endswith('_Malformed')] == []
         name_only = {'model': 'test', 'capabilities': ['Malformed']}
         assert list(validator_for(schema)(schema).iter_errors(name_only)) == []
+
+    @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
+    @pytest.mark.parametrize(
+        'annotation',
+        [pytest.param(5, id='int'), pytest.param(..., id='ellipsis'), pytest.param((int, str), id='tuple')],
+    )
+    def test_non_type_hint_next_to_type_checking_only_hint_capability_schema(self, annotation: object):
+        """A hint that isn't a type, next to one that doesn't resolve, is left out like it, without a warning from pydantic.
+
+        Not a VCR test: schema generation runs before any model request.
+        """
+
+        @dataclass
+        class Valued(AbstractCapability[None]):
+            label: str = 'x'
+            rate: 'Decimal | None' = None
+            odd: annotation = None  # pyright: ignore[reportInvalidTypeForm]
+
+        with pytest.warns(UserWarning) as record:
+            schema = AgentSpec.model_json_schema_with_capabilities([Valued])
+        assert [str(warning.message) for warning in record] == [
+            f"Capability 'Valued': the type hints of `rate`, `odd` could not be resolved (NameError: name 'Decimal' is "
+            f'not defined; {annotation!r} is not a type), so the agent spec schema leaves out `rate`, `odd`. Override '
+            '`from_spec` with the parameters a spec can set, or import those types at runtime in `tests.test_spec`.'
+        ]
+        spec = {'model': 'test', 'capabilities': [{'Valued': {'label': 'y'}}]}
+        assert list(validator_for(schema)(schema).iter_errors(spec)) == []
+
+    def test_type_checking_only_hint_schema_leaves_other_threads_warnings(self):
+        """Building a capability's per-parameter schema doesn't change the warning filters another thread warns under.
+
+        The other thread runs while the schema builds and is joined before the build goes on, so nothing races or waits.
+
+        Not a VCR test: schema generation runs before any model request.
+        """
+
+        class UnrelatedWarning(Warning):
+            pass
+
+        raised: list[Warning] = []
+
+        def warn_in_other_thread() -> None:
+            try:
+                warnings.warn('unrelated', UnrelatedWarning, stacklevel=1)
+            except UnrelatedWarning as e:  # pragma: no cover
+                raised.append(e)
+
+        def build_with_other_thread(source: object, handler: GetCoreSchemaHandler) -> CoreSchema:
+            thread = threading.Thread(target=warn_in_other_thread)
+            thread.start()
+            thread.join()
+            return handler(source)
+
+        @dataclass
+        class Threaded(AbstractCapability[None]):
+            count: Annotated[int, GetPydanticSchema(build_with_other_thread)] = 0
+            rate: 'Decimal | None' = None
+
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', UnrelatedWarning)
+            with pytest.warns(UserWarning, match="Capability 'Threaded'"):
+                AgentSpec.model_json_schema_with_capabilities([Threaded])
+        assert raised == []
+
+    def test_type_checking_only_hint_unregistered_module_capability_schema(self):
+        """A capability whose module isn't in `sys.modules` is told to import the types at runtime, without a module name.
+
+        Not a VCR test: schema generation runs before any model request.
+        """
+
+        @dataclass
+        class UnregisteredPriced(AbstractCapability[None]):
+            # Like a plugin module loaded from a file without registering it in `sys.modules`.
+            __module__ = 'unregistered_plugin'
+            label: str = 'x'
+            rate: 'Decimal | None' = None
+
+        with pytest.warns(UserWarning) as record:
+            AgentSpec.model_json_schema_with_capabilities([UnregisteredPriced])
+        assert [str(warning.message) for warning in record] == snapshot(
+            [
+                "Capability 'UnregisteredPriced': the type hints of `rate` could not be resolved (NameError: name 'Decimal' is not defined), so the agent spec schema leaves out `rate`. Override `from_spec` with the parameters a spec can set, or import those types at runtime."
+            ]
+        )
 
     def test_type_checking_only_hint_inherited_from_spec_schema(self):
         """A class whose `__init__` hints don't all resolve keeps the schema of the `from_spec` override it inherits.

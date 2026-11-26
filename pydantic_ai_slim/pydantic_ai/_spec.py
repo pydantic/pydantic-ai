@@ -282,14 +282,19 @@ class UnresolvedHints:
     name: str
     """The name the target is registered under."""
 
-    module: str
-    """The module whose namespace the type hints were resolved in."""
+    module: str | None
+    """The module whose namespace the type hints were resolved in, if known."""
 
     errors: dict[str, str]
-    """Each parameter's resolution error, as `ExceptionType: message`, in parameter order."""
+    """Each parameter's resolution error, like `NameError: name 'Decimal' is not defined`, in parameter order."""
 
     required: frozenset[str]
     """The required parameters among them, which the schema accepts any value for instead of leaving out."""
+
+    @property
+    def module_clause(self) -> str:
+        """Where to import the types at runtime: the module, in a leading clause, or nothing if it isn't known."""
+        return f' in `{self.module}`' if self.module else ''
 
     @property
     def cause(self) -> str:
@@ -446,9 +451,16 @@ def _resolve_hints(target: Callable[..., object], names: list[str] | None) -> tu
     errors: dict[str, str] = {}
     for name in names:
         try:
-            hints |= get_function_type_hints(target, include_keys={name})
+            hint = get_function_type_hints(target, include_keys={name})
         except (NameError, TypeError, AttributeError) as e:
             errors[name] = f'{type(e).__name__}: {e}'
+            continue
+        # A value like `5` or `...` isn't a type: pydantic would accept any value for it, with a warning.
+        value = hint.get(name, None)
+        if value is not None and not isinstance(value, type | str) and type(value).__module__ == 'builtins':
+            errors[name] = f'{value!r} is not a type'
+        else:
+            hints |= hint
     return hints, errors
 
 
