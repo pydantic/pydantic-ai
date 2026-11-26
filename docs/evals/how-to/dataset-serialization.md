@@ -587,6 +587,12 @@ class BadEvaluator(Evaluator):
         return True
 ```
 
+### Parameter Missing From Schema
+
+**Problem**: `to_file()` warns that the type hints of a custom evaluator's parameters could not be resolved, and the schema leaves those parameters out.
+
+**Solution**: The schema takes each parameter's type from its type hint, so the type has to be importable at runtime in the evaluator's module, not only under `if TYPE_CHECKING:`.
+
 ## Next Steps
 
 - **[Dataset Management](dataset-management.md)** - Creating and organizing datasets
