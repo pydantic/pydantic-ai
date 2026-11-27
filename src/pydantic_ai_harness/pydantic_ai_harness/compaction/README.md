@@ -1010,6 +1010,8 @@ still one request.
 
 Each chunk is a summary request of the run, and the `compact_messages` span records how many there
 were as `compaction.summary_calls`. A `RelevanceCompaction` summarizer fits its request the same way.
+Under durable execution, a summary is one durable operation however many chunks it takes, so a run
+that crashes partway through one summarizes every chunk again when it resumes.
 
 ## A summary that fails
 
