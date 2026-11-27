@@ -2871,8 +2871,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         the conversation since.
         """
         cut_off = response.state == 'interrupted' or (
-            # A stream that ended before its terminal event never got the response's status, which a non-streamed
-            # response that's still pending records as its raw finish reason.
+            # A stream records a raw finish reason only from its terminal event, while a non-streamed response that's
+            # still pending records its status as one.
             response.state == 'incomplete' and 'finish_reason' not in (response.provider_details or {})
         )
         if not cut_off or response.finish_reason is not None:
