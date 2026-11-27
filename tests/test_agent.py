@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, Self, TypeVar, Union
+from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, NewType, Self, TypeVar, Union
 
 import anyio
 import pytest
@@ -2812,6 +2812,56 @@ def test_output_type_union_literal_member(output_type: OutputSpec[Literal['red',
     agent = Agent(FunctionModel(return_literal), output_type=output_type)
     result = agent.run_sync('What color is it?')
     assert result.output == 'green'
+
+
+class UnionPoint(TypedDict):
+    x: int
+    y: int
+
+
+UnionUserId = NewType('UnionUserId', int)
+
+
+def union_point_to_str(point: UnionPoint) -> str:
+    return f'point {point["x"]},{point["y"]}'
+
+
+def union_user_id_to_str(user_id: UnionUserId) -> str:
+    return f'user {user_id}'
+
+
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'output_function,kind,data,expected',
+    [
+        pytest.param(union_point_to_str, 'UnionPoint', {'x': 1, 'y': 2}, 'point 1,2', id='typed-dict-arg'),
+        pytest.param(union_user_id_to_str, 'union_user_id_to_str', {'user_id': 5}, 'user 5', id='new-type-arg'),
+    ],
+)
+def test_output_type_union_function_member_runtime_uncheckable_arg(
+    output_type_factory: Callable[[Any], Any],
+    output_function: Callable[..., str],
+    kind: str,
+    data: dict[str, Any],
+    expected: str,
+):
+    """A union output picking an output function whose argument is a `TypedDict` or `NewType` runs the function,
+    instead of returning its validated argument because `isinstance` can't check those types.
+    """
+
+    def return_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        text = json.dumps({'result': {'kind': kind, 'data': data}})
+        return ModelResponse(parts=[TextPart(content=text)])
+
+    agent = Agent(FunctionModel(return_member), output_type=output_type_factory([output_function, Banana]))
+    result = agent.run_sync('Hello')
+    assert result.output == expected
 
 
 def test_output_type_union_text_fallback_invalid_data_retries():

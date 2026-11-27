@@ -21,7 +21,8 @@ from pydantic_core import (
     SchemaValidator,
     to_json,
 )
-from typing_extensions import TypedDict, TypeForm, TypeVar
+from typing_extensions import TypedDict, TypeForm, TypeVar, is_typeddict
+from typing_inspection import typing_objects
 
 from pydantic_ai._utils import get_function_type_hints
 
@@ -124,12 +125,19 @@ def _isinstance_maybe_generic(value: Any, type_: type[Any]) -> bool:
 
     `isinstance(x, list[Bar])` raises `TypeError`; we fall back to the generic origin
     (here `list`), so union output resolution still matches the collection type when the
-    element type can't be checked at runtime.
+    element type can't be checked at runtime. A `TypedDict` matches a `dict`, and a `NewType`
+    matches the type it wraps.
     """
     type_ = _utils.unwrap_annotated(type_)
     if get_origin(type_) is Literal:
         # `isinstance` can't check a `Literal`, nor its origin; a value matches it if it's one of its values.
         return value in get_args(type_)
+    if typing_objects.is_newtype(type_):
+        # `isinstance` can't check a `NewType`; its values are instances of the type it wraps.
+        return _isinstance_maybe_generic(value, type_.__supertype__)
+    if is_typeddict(type_):
+        # `isinstance` can't check a `TypedDict`; its values are plain dicts.
+        return isinstance(value, dict)
     try:
         return isinstance(value, type_)
     except TypeError:
