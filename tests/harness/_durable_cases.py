@@ -208,7 +208,8 @@ class ScenarioRecorder(AbstractCapability[None]):
         seen = _EVENTS.setdefault(self.agent_name, [])
         if isinstance(event, ScenarioNote | ScenarioCapabilityNote):
             seen.append(f'event:{event.text}')
-        elif isinstance(event, CustomEvent | CapabilityEvent):
+        # Only a scenario that emits an event it shouldn't gets here, and that fails its test.
+        elif isinstance(event, CustomEvent | CapabilityEvent):  # pragma: no cover
             seen.append(f'unexpected event: {event!r}')
         elif isinstance(event, EnqueuedMessagesEvent):
             seen.extend(f'enqueued:{content}' for content in _prompts(event.messages))
