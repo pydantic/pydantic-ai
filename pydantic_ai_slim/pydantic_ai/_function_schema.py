@@ -384,15 +384,20 @@ def _is_copied_safely(default: object) -> bool:
         hash(default)
         return True
     except TypeError:
-        return _is_builtin_data(default)
+        return _is_builtin_data(default, frozenset())
 
 
-def _is_builtin_data(value: object) -> bool:
+def _is_builtin_data(value: object, containing: frozenset[int]) -> bool:
+    """Whether `value` is builtin data with no cycle, given the ids of the containers it is nested in."""
+    if id(value) in containing:
+        return False
     if is_str_dict(value) and type(value) is dict:
-        return all(_is_builtin_data(k) and _is_builtin_data(v) for k, v in value.items())
+        inner = containing | {id(value)}
+        return all(_is_builtin_data(k, inner) and _is_builtin_data(v, inner) for k, v in value.items())
     # Exact types: copying a subclass instance can run its own `__deepcopy__` or `__reduce_ex__`.
     if type(value) in (list, tuple, set, frozenset) and is_list_tuple_or_set(value):
-        return all(_is_builtin_data(item) for item in value)
+        inner = containing | {id(value)}
+        return all(_is_builtin_data(item, inner) for item in value)
     return type(value) in (str, bytes, int, float, bool, type(None))
 
 

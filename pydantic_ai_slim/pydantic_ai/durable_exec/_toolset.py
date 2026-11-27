@@ -63,6 +63,8 @@ from pydantic_ai.toolsets.function import FunctionToolsetTool
 from ._operation import ToolsetCallToolParams
 
 if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
+
     from pydantic_ai._function_schema import FunctionSchema
     from pydantic_ai.agent.abstract import AbstractAgent
     from pydantic_ai.mcp import MCPToolset
@@ -610,8 +612,9 @@ def raw_tool_args_for_unit(
 
     Both checks validate with pydantic-core alone: no Pydantic plugin observes them and they don't
     read the run's validation context. They compare values by exact type and every field, extra and
-    private attribute, not with `==`. They leave out a model's `model_fields_set`, which a dump always
-    fills.
+    private attribute, not with `==`. The first leaves out a model's `model_fields_set`, which a dump
+    always fills. The second compares it too, so a hook that changed only which fields are set keeps the
+    call on its dump.
 
     Call this workflow-side in a function-call transport's `dump`, and set the loaded value on
     [`ToolsetCallToolParams.raw_tool_args`][pydantic_ai.durable_exec.ToolsetCallToolParams.raw_tool_args]
@@ -633,7 +636,7 @@ def raw_tool_args_for_unit(
         return None
     schema = source.function_schema
     try:
-        if _same_value(schema.revalidate(loaded_tool_args, in_core=True), params.tool_args):
+        if _same_value(schema.revalidate(loaded_tool_args, in_core=True), params.tool_args, fields_set=False):
             return None
     except (ValidationError, KeyError):
         pass  # The unit can't validate the dump at all: the case the model's arguments are for.
@@ -642,7 +645,7 @@ def raw_tool_args_for_unit(
     except ValidationError:
         return None
     # A hook or wrapper toolset that changed the arguments, in place or not, makes them differ.
-    return raw_args if _same_value(reproduced, params.tool_args) else None
+    return raw_args if _same_value(reproduced, params.tool_args, fields_set=True) else None
 
 
 _LEAF_TYPES: frozenset[type] = frozenset(
@@ -664,13 +667,13 @@ _LEAF_TYPES: frozenset[type] = frozenset(
 )
 
 
-def _same_value(a: object, b: object) -> bool:
+def _same_value(a: object, b: object, *, fields_set: bool) -> bool:
     """Whether a tool can't tell `a` from `b`.
 
     Not `==`: the values are user types, whose `__eq__` can ignore state a hook changed, such as a
     `compare=False` field, and `1 == 1.0`. This compares exact types and every field, extra and private
-    attribute of a model or dataclass instead, except `model_fields_set`. A type it doesn't know counts
-    as different.
+    attribute of a model or dataclass instead, and a model's `model_fields_set` when `fields_set` is set.
+    A type it doesn't know counts as different.
     """
     if type(a) is not type(b):
         return False
@@ -680,10 +683,12 @@ def _same_value(a: object, b: object) -> bool:
         return a == b
     if (exact := _exact_leaf(a)) is not None:
         return exact == _exact_leaf(b)
-    parts_a, parts_b = _parts(a), _parts(b)
+    parts_a, parts_b = _parts(a, fields_set=fields_set), _parts(b, fields_set=fields_set)
     if parts_a is None or parts_b is None:
         return False
-    return len(parts_a) == len(parts_b) and all(_same_value(x, y) for x, y in zip(parts_a, parts_b))
+    return len(parts_a) == len(parts_b) and all(
+        _same_value(x, y, fields_set=fields_set) for x, y in zip(parts_a, parts_b)
+    )
 
 
 def _exact_leaf(value: object) -> object:
@@ -700,7 +705,7 @@ def _exact_leaf(value: object) -> object:
     return None
 
 
-def _parts(value: object) -> list[object] | None:
+def _parts(value: object, *, fields_set: bool) -> list[object] | None:
     """What a container holds, in order; `None` for a type `_same_value` doesn't know."""
     if is_str_dict(value) and type(value) is dict:
         return [part for item in value.items() for part in item]
@@ -708,12 +713,23 @@ def _parts(value: object) -> list[object] | None:
     if type(value) in (list, tuple, set, frozenset) and is_list_tuple_or_set(value):
         return sorted(value, key=repr) if isinstance(value, set | frozenset) else list(value)
     if isinstance(value, BaseModel):
-        # Not `model_fields_set`: a dump writes every field, so comparing it would send the model's arguments for
+        parts: list[object] = [value.__dict__, value.__pydantic_extra__, value.__pydantic_private__]
+        # A dump writes every field, so comparing a dump's `model_fields_set` would send the model's arguments for
         # every call that leaves out a defaulted field, although the dump gives back every value.
-        return [value.__dict__, value.__pydantic_extra__, value.__pydantic_private__]
+        return [*parts, value.model_fields_set] if fields_set else parts
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return [*(getattr(value, f.name) for f in dataclasses.fields(value)), getattr(value, '__dict__', {})]
+        return _dataclass_parts(value)
     return None
+
+
+def _dataclass_parts(value: DataclassInstance) -> list[object]:
+    """A dataclass instance's field values, then the attributes in its `__dict__` that aren't fields."""
+    fields = dataclasses.fields(value)
+    names = {f.name for f in fields}
+    # Not the fields again: comparing each field through `__dict__` too would double the comparisons at every level
+    # of nesting.
+    others = {name: v for name, v in getattr(value, '__dict__', {}).items() if name not in names}
+    return [*(getattr(value, f.name) for f in fields), others]
 
 
 def _validate_raw_tool_args(

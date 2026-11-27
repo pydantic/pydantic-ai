@@ -30,6 +30,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic.json_schema import PydanticJsonSchemaWarning
 from pydantic.plugin import (
     SchemaKind,
     SchemaTypePath,
@@ -47,6 +48,7 @@ from pydantic_ai.durable_exec import (
     DurabilityEngineSpec,
     DurableRunContext,
     ToolsetCallToolParams,
+    _toolset as durable_toolset,  # pyright: ignore[reportPrivateUsage]
     raw_tool_args_for_unit,
     revalidate_function_call,
 )
@@ -921,6 +923,11 @@ def _set_note(args: ValidatedToolArgs) -> ValidatedToolArgs:
     return args
 
 
+def _unset_name(args: ValidatedToolArgs) -> ValidatedToolArgs:
+    args['holder'].model_fields_set.discard('name')
+    return args
+
+
 @dataclass(frozen=True)
 class ChangeCase:
     id: str
@@ -938,6 +945,7 @@ CHANGE_CASES = [
         sent=False,
     ),
     ChangeCase('private-attribute', _set_note, sent=False),
+    ChangeCase('fields-set', _unset_name, sent=False),
     ChangeCase('negative-zero', lambda args: {**args, 'x': -0.0}, sent=False),
     ChangeCase('decimal-exponent', lambda args: {**args, 'd': Decimal('1.00')}, sent=False),
     ChangeCase('int-to-float', lambda args: {**args, 'n': 1.0}, sent=False),
@@ -950,7 +958,9 @@ async def test_raw_tool_args_for_unit_keeps_arguments_a_hook_changed_on_the_dump
     """Arguments a hook changed cross as their dump, which carries the change; equal copies don't count as a change.
 
     Each change is one that `==` or the arguments' JSON form misses: a `compare=False` field, an excluded field, a
-    private attribute, `-0.0`, a `Decimal` exponent, `1.0` for `1` and the order of a dict's keys.
+    private attribute, which fields are set, `-0.0`, a `Decimal` exponent, `1.0` for `1` and the order of a dict's
+    keys. A dump that leaves out unset fields, as Temporal's `ToJsonOptions(exclude_unset=True)` does, carries a
+    change to which fields are set, which the model's arguments would undo.
 
     Not a VCR test: the helper's decision is internal to a durable engine's transport, and no model request is
     involved.
@@ -968,6 +978,70 @@ async def test_raw_tool_args_for_unit_keeps_arguments_a_hook_changed_on_the_dump
     assert raw_tool_args_for_unit(toolset, params, loaded_tool_args=_dumped_by_name(params.tool_args)) == (
         args if case.sent else None
     )
+
+
+CYCLIC_DEFAULT: list[object] = []
+CYCLIC_DEFAULT.append(CYCLIC_DEFAULT)
+
+
+def cyclic_default(venue: Venue, items: list[object] = CYCLIC_DEFAULT) -> None:
+    pass
+
+
+async def test_raw_tool_args_for_unit_keeps_a_tool_with_a_cyclic_default_on_the_dump():
+    """A default that contains itself counts as one Pydantic copies with user code, so the gate doesn't walk it forever.
+
+    Not a VCR test: the helper's decision is internal to a durable engine's transport, and no model request is
+    involved.
+    """
+    with pytest.warns(PydanticJsonSchemaWarning, match='not JSON serializable'):
+        tool = Tool(cyclic_default)
+    toolset, params = await _validated_call(tool, {'venue': VENUE, 'items': []})
+    assert raw_tool_args_for_unit(toolset, params, loaded_tool_args=_dumped_by_name(params.tool_args)) is None
+
+
+@dataclass
+class Link:
+    n: int
+    next: Link | None = None
+
+
+def chained(venue: Venue, head: Link) -> None:
+    pass
+
+
+def _chain(depth: int) -> dict[str, Any] | None:
+    head: dict[str, Any] | None = None
+    for n in range(depth):
+        head = {'n': n, 'next': head}
+    return head
+
+
+async def test_raw_tool_args_for_unit_compares_nested_dataclasses_once_per_field(monkeypatch: pytest.MonkeyPatch):
+    """The checks compare each field of a nested dataclass once, so their work grows linearly with the nesting.
+
+    A dataclass's `__dict__` holds its fields too; comparing them there again doubled the work at every level.
+
+    Not a VCR test: the helper's decision is internal to a durable engine's transport, and no model request is
+    involved.
+    """
+    calls = 0
+    same_value = durable_toolset._same_value  # pyright: ignore[reportPrivateUsage]
+
+    def counting(a: object, b: object, *, fields_set: bool) -> bool:
+        nonlocal calls
+        calls += 1
+        return same_value(a, b, fields_set=fields_set)
+
+    monkeypatch.setattr(durable_toolset, '_same_value', counting)
+    counts: list[int] = []
+    for depth in (5, 10, 20):
+        args = {'venue': VENUE, 'head': _chain(depth)}
+        toolset, params = await _validated_call(Tool(chained), args)
+        calls = 0
+        assert raw_tool_args_for_unit(toolset, params, loaded_tool_args=_dumped_by_name(params.tool_args)) == args
+        counts.append(calls)
+    assert counts[2] - counts[1] == 2 * (counts[1] - counts[0])
 
 
 def repaired(venue: Venue, n: int) -> None:
