@@ -2862,8 +2862,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
         OpenAI adds a response's input and output items to its conversation only once the response completes.
         A response whose stream dropped, was cancelled, or ended before its terminal event may have completed
-        anyway, or not, so its output items are looked up among the conversation's newest items. One with no item
-        IDs to look up is taken as missing.
+        anyway, or not, so its output items are looked up among the conversation's newest items. With no item IDs
+        to look up, a dropped or cancelled response is taken as missing, and one whose stream ended before its
+        terminal event as held.
 
         Only the newest page, of up to 100 items, is read. The caller stops at the first response the
         conversation holds, so a held response is on that page unless something else added 100 or more items to
@@ -2882,7 +2883,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if not isinstance(part, NativeToolReturnPart | NativeToolSearchReturnPart) and part.id
         }
         if not item_ids:
-            return False
+            return response.state == 'incomplete'
         extra_headers, timeout = self._build_request_options(model_settings)
         with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
             items = await with_max_retries(self.client, model_settings).conversations.items.list(

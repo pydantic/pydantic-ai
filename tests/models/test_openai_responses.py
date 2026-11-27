@@ -16899,6 +16899,42 @@ async def test_openai_conversation_id_looks_up_stream_that_ended_before_complete
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_conversation_id_trims_through_stream_that_ended_before_output(allow_model_requests: None):
+    """A stream that ends cleanly before any output item leaves an `'incomplete'` response with no item to look up in
+    the conversation. OpenAI may still have completed it and added its prompt to the conversation, so it's taken as
+    held without a lookup: the retry request sends only what came after it, rather than the prompt a second time.
+
+    A mock transport stands in for a cassette: recording reads the whole stream, so OpenAI always completes the
+    response, and no real provider ends a stream early on demand.
+    """
+    created = {
+        'type': 'response.created',
+        'response': {**_failed_response_json(None), 'status': 'in_progress', 'conversation': {'id': 'conv_1'}},
+        'sequence_number': 0,
+    }
+    transport = _ConversationTransport(
+        turns=[
+            httpx2.Response(200, content=_sse(created), headers={'content-type': 'text/event-stream'}),
+            httpx2.Response(200, content=_FINAL_MESSAGE_EVENTS, headers={'content-type': 'text/event-stream'}),
+        ],
+        conversation_items=[],
+    )
+    async with transport.openai_client() as openai_client:
+        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
+        agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_conversation_id='conv_1'))
+
+        async with agent.run_stream('Look up a value') as result:
+            assert await result.get_output() == 'done'
+
+    cut_off = message(result.all_messages(), ModelResponse, index=1)
+    assert (cut_off.state, cut_off.finish_reason, cut_off.parts) == ('incomplete', None, [])
+    assert transport.item_lookups == []
+    continuation = transport.bodies[1]
+    assert continuation['conversation'] == 'conv_1'
+    assert continuation['input'] == snapshot([{'role': 'system', 'content': 'Please return text.'}])
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
 async def test_openai_conversation_id_trims_through_pending_non_streamed_response(allow_model_requests: None):
     """A non-streamed foreground response that reports a pending status is `'incomplete'` with no finish reason too,
     but it did report its status, which a stream that ended before its terminal event never got, so the next request
