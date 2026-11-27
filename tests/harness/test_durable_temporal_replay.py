@@ -48,6 +48,9 @@ pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-tempor
 
 _AGENTS: dict[str, Agent[None, str]] = {}
 """The agents `TemporalEngine` runs, by name, which its workflow looks up."""
+# The worker and the `Replayer` run the workflow on the same runner, unsandboxed for the reason the module docstring
+# gives. It holds no state, so one instance serves both.
+_RUNNER = UnsandboxedWorkflowRunner()
 
 
 @workflow.defn(failure_exception_types=[Exception])
@@ -57,10 +60,6 @@ class RunAgentWorkflow:
     @workflow.run
     async def run(self, agent_name: str, prompt: str) -> str:
         return (await _AGENTS[agent_name].run(prompt)).output
-
-
-def _runner() -> UnsandboxedWorkflowRunner:
-    return UnsandboxedWorkflowRunner()
 
 
 def _failure(error: WorkflowFailureError) -> BaseException:
@@ -130,7 +129,7 @@ class TemporalEngine:
             task_queue=task_queue,
             workflows=[RunAgentWorkflow],
             plugins=[AgentPlugin(agent)],
-            workflow_runner=_runner(),
+            workflow_runner=_RUNNER,
         ):
             try:
                 output: str | BaseException = await self.client.execute_workflow(
@@ -153,7 +152,7 @@ class TemporalEngine:
         replayer = Replayer(
             workflows=[RunAgentWorkflow],
             plugins=[PydanticAIPlugin(), AgentPlugin(record.agent)],
-            workflow_runner=_runner(),
+            workflow_runner=_RUNNER,
         )
         replay = await replayer.replay_workflow(record.history, raise_on_replay_failure=False)
         # Only a broken cell fails so.
