@@ -1001,20 +1001,47 @@ class TestBuildSchemaTypes:
             ]
         )
 
-    def test_type_checking_only_hint_dataclass_receiver_capability_schema(self):
-        """A dataclass's `__init__` takes the instance first, under another name if a field is named `self`.
+    @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
+    def test_type_checking_only_hint_self_and_cls_fields_capability_schema(self):
+        """A field named `self` is a spec parameter like any other, and a field named `cls` is left out.
 
-        That receiver is never a spec parameter. Not a VCR test: schema generation runs before any model request.
+        `@dataclass` names the receiver of the `__init__` it generates `__dataclass_self__` when a field is named
+        `self`, and the receiver is never a spec parameter. Not a VCR test: schema generation and `Agent.from_spec` run
+        before any model request.
         """
 
         @dataclass
         class SelfField(AbstractCapability[None]):
-            self: int = 0
+            self: int
+            rate: 'Decimal | None' = None
+
+        @dataclass
+        class ClsField(AbstractCapability[None]):
+            cls: int = 0
             rate: 'Decimal | None' = None
 
         with pytest.warns(UserWarning):
-            schema = AgentSpec.model_json_schema_with_capabilities([SelfField])
-        assert '__dataclass_self__' not in schema['$defs']['spec_params_SelfField']['properties']
+            schema = AgentSpec.model_json_schema_with_capabilities([SelfField, ClsField])
+        assert {
+            name: list(schema['$defs'][f'spec_params_{name}']['properties']) for name in ('SelfField', 'ClsField')
+        } == (
+            snapshot(
+                {
+                    'SelfField': ['self', 'id', 'description', 'defer_loading'],
+                    'ClsField': ['id', 'description', 'defer_loading'],
+                }
+            )
+        )
+        validator = validator_for(schema)(schema)
+        assert list(validator.iter_errors({'model': 'test', 'capabilities': [{'SelfField': {}}]})) != []
+        entries: list[JsonValue] = [{'SelfField': 5}, {'SelfField': {'self': 5}}]
+        for entry in entries:
+            spec: dict[str, JsonValue] = {'model': 'test', 'capabilities': [entry]}
+            assert list(validator.iter_errors(spec)) == []
+            capabilities = Agent.from_spec(spec, custom_capability_types=[SelfField]).root_capability.capabilities
+            assert [c.self for c in capabilities if isinstance(c, SelfField)] == [5]
+        # The default `from_spec(cls, *args, **kwargs)` takes `cls` itself, so a keyword `cls` collides with it.
+        assert list(validator.iter_errors({'model': 'test', 'capabilities': [{'ClsField': {'cls': 5}}]})) != []
 
     @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
     def test_type_checking_only_hint_hand_written_init_capability_schema(self):

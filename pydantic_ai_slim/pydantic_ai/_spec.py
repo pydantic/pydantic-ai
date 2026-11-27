@@ -363,7 +363,7 @@ def _target_schema_types(
     # `unresolved` is `None` when the hints resolve together. Otherwise the schema may not describe every parameter,
     # which shapes the spec forms below.
     per_parameter = unresolved is not None
-    spec_type_hints = _spec_param_type_hints(target, hints, receiver if per_parameter else None)
+    spec_type_hints = _spec_param_type_hints(target, hints, _skipped_params(receiver, per_parameter))
     if unresolved and on_unresolved_hints is not None:
         # Without a spec form, no parameter accepts any value.
         required = frozenset[str](unresolved.keys() & spec_type_hints[1].keys() if spec_type_hints else ())
@@ -394,6 +394,19 @@ def _target_schema_types(
         schema_types.append(_make_typed_dict('spec', name, {name: params_td}))
 
     return schema_types
+
+
+def _skipped_params(receiver: str | None, per_parameter: bool) -> tuple[str, ...]:
+    """The names of the positional parameters of a schema target that aren't spec parameters.
+
+    They're `self` and `cls`, the first parameters of unbound instance and class methods. When the schema may not
+    describe every parameter, they're the `receiver` of an `__init__` and `cls`, and none for a class, whose signature
+    leaves out its receiver.
+    """
+    if not per_parameter:
+        return ('self', 'cls')
+    # An `__init__` stands in for the default `from_spec(cls, *args, **kwargs)`, which a keyword `cls` collides with.
+    return () if receiver is None else (receiver, 'cls')
 
 
 def _short_form_binds(
@@ -429,7 +442,7 @@ def _needs_keyword_form(
 
 
 def _spec_param_type_hints(
-    target: Callable[..., object], hints: dict[str, Any], receiver: str | None
+    target: Callable[..., object], hints: dict[str, Any], skipped: tuple[str, ...]
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """The type hints of `target`'s spec parameters, with optional ones as `NotRequired`, from its resolved `hints`.
 
@@ -446,8 +459,8 @@ def _spec_param_type_hints(
     required_type_hints: dict[str, Any] = {}
 
     for p in parameters.values():
-        # Skip self/cls (unbound instance/class methods), the `receiver` whatever its name, and *args/**kwargs
-        if p.name in ('self', 'cls', receiver) and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD):
+        # Skip the `skipped` positional parameters and *args/**kwargs
+        if p.name in skipped and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD):
             type_hints.pop(p.name, None)
             continue
         if p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):

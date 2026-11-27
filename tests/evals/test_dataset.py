@@ -2030,6 +2030,40 @@ def test_evaluator_schema_with_type_checking_only_hint_short_and_keyword_forms()
     assert list(schema['$defs']['spec_params_Scored']['properties']) == ['n']
 
 
+def test_evaluator_schema_with_type_checking_only_hint_and_self_and_cls_fields():
+    """Fields named `self` and `cls` are spec parameters like any other when the hints are resolved one at a time.
+
+    Schema generation makes no model request, so there is nothing to record.
+    """
+
+    @dataclass
+    class EvSelf(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        self: int
+        rate: Decimal | None = None
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    @dataclass
+    class EvCls(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        cls: int
+        rate: Decimal | None = None
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    with pytest.warns(UserWarning):
+        schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([EvSelf, EvCls])
+    assert {name: list(schema['$defs'][f'spec_params_{name}']['properties']) for name in ('EvSelf', 'EvCls')} == (
+        snapshot({'EvSelf': ['self'], 'EvCls': ['cls']})
+    )
+    doc = {'name': 'fields', 'cases': [], 'evaluators': [{'EvSelf': 5}, {'EvSelf': {'self': 5}}, {'EvCls': {'cls': 5}}]}
+    evaluators = (
+        Dataset[TaskInput, TaskOutput, TaskMetadata].from_dict(doc, custom_evaluator_types=[EvSelf, EvCls]).evaluators
+    )
+    assert evaluators == [EvSelf(self=5), EvSelf(self=5), EvCls(cls=5)]
+
+
 def test_import_generate_dataset():
     # This function is tough to test in an interesting way outside an example...
     # This at least ensures importing it doesn't fail.
