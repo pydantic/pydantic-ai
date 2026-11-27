@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Union, cast
 
-from pydantic import BaseModel, Field, TypeAdapter, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_serializer
 from pydantic_core import from_json, to_json
 from pydantic_core.core_schema import SerializationInfo, SerializerFunctionWrapHandler
 
@@ -384,8 +384,9 @@ def _uses_default_from_spec(cls: type[Any]) -> bool:
 def _init_spec_forms_build(cls: type[Any]) -> bool:
     """Whether `cls.__init__` has spec forms that can be built from the type hints that resolve, warning if not.
 
-    Only a class whose `__init__` hints don't all resolve gets here. Any exception while building its spec forms leaves
-    it on `from_spec`, which publishes only its name.
+    Only a class whose `__init__` hints don't all resolve gets here. Any exception while building its spec forms, or a
+    parameter type that would rename a definition the agent spec schema finds by name, leaves it on `from_spec`, which
+    publishes only its name.
     """
     unresolved: list[UnresolvedHints] = []
     try:
@@ -394,12 +395,29 @@ def _init_spec_forms_build(cls: type[Any]) -> bool:
         )
         for schema_type in schema_types:
             TypeAdapter(schema_type).json_schema()
+        # The agent spec schema finds its `ModelSettings` and `CapabilitySpec` definitions by name, and a type sharing
+        # one of their names renames both.
+        agent_spec_types = TypeAdapter(
+            tuple[ModelSettings, CapabilitySpec], config=ConfigDict(arbitrary_types_allowed=True)
+        )
+        _, combined = TypeAdapter.json_schemas(
+            [
+                ('agent_spec', 'validation', agent_spec_types),
+                *((index, 'validation', TypeAdapter(schema_type)) for index, schema_type in enumerate(schema_types)),
+            ]
+        )
+        defs = combined['$defs']
     except Exception as e:
         reason = f'the schema for its parameters could not be built ({type(e).__name__})'
     else:
-        if schema_types:
+        renamed = [f'`{name}`' for name in ('ModelSettings', 'CapabilitySpec') if name not in defs]
+        if schema_types and not renamed:
             return True
-        reason = 'a required parameter takes a type with no JSON form'
+        reason = (
+            f"a parameter's type shares its name with the agent spec schema's {' and '.join(renamed)} definition"
+            if renamed
+            else 'a required parameter takes a type with no JSON form'
+        )
     reason += ''.join(f', and {hints.cause}' for hints in unresolved)
     warnings.warn(
         f'Capability {cls.get_serialization_name()!r}: the agent spec schema publishes only its name, because '

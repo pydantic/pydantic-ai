@@ -335,17 +335,26 @@ def build_schema_types(
     schema_types: list[Any] = []
     for name, cls in registry.items():
         target = get_schema_target(cls) if get_schema_target is not None else cls
-        schema_types.extend(_target_schema_types(name, target, on_unresolved_hints))
+        schema_types.extend(_target_schema_types(name, cls, target, on_unresolved_hints))
 
     return schema_types
 
 
 def _target_schema_types(
-    name: str, target: Callable[..., object], on_unresolved_hints: Callable[[UnresolvedHints], None] | None
+    name: str,
+    cls: type[Any],
+    target: Callable[..., object],
+    on_unresolved_hints: Callable[[UnresolvedHints], None] | None,
 ) -> list[Any]:
-    """The schema types of the spec forms that can load `target` under `name`."""
-    hints, unresolved = _spec_annotation_hints(target)
-    spec_type_hints = _spec_param_type_hints(target, hints)
+    """The schema types of the spec forms that can load `target`, the schema target of `cls`, under `name`."""
+    # `__init__` takes the instance first, whatever the parameter's name.
+    receiver = next(iter(inspect.signature(target).parameters), None) if target is cls.__init__ else None
+    hints, unresolved = _spec_annotation_hints(target, receiver)
+    # `unresolved` is `None` when the hints resolve together. Otherwise the schema may not describe every parameter,
+    # which shapes the spec forms below.
+    per_parameter = unresolved is not None
+    unresolved = unresolved or {}
+    spec_type_hints = _spec_param_type_hints(target, hints, receiver if per_parameter else None)
     if unresolved and on_unresolved_hints is not None:
         # Without a spec form, no parameter accepts any value.
         required = frozenset[str](unresolved.keys() & spec_type_hints[1].keys() if spec_type_hints else ())
@@ -354,9 +363,6 @@ def _target_schema_types(
         return []
     type_hints, required_type_hints = spec_type_hints
     keyword_only_params = _keyword_only_spec_params(target, type_hints)
-    # A parameter left out for its unresolved hint still takes a positional value, so the short form can't come after it.
-    parameter_names = list(inspect.signature(target).parameters)
-    left_out = [parameter_names.index(n) for n in unresolved if n in parameter_names and n not in type_hints]
     schema_types: list[Any] = []
 
     # Shortest form: just the name
@@ -367,42 +373,65 @@ def _target_schema_types(
     short_type_hints = type_hints if len(type_hints) == 1 else required_type_hints
     object_rejecting_type = None
     if len(short_type_hints) == 1 and _short_form_binds(
-        next(iter(short_type_hints)), parameter_names, keyword_only_params, left_out
+        target, next(iter(short_type_hints)), keyword_only_params, receiver, per_parameter
     ):
         [type_hint_type] = map(_without_not_required, short_type_hints.values())
         object_rejecting_type = _object_rejecting_type(target, name, type_hint_type)
         schema_types.append(_make_typed_dict('short_spec', name, {name: object_rejecting_type or type_hint_type}))
 
-    if _needs_keyword_form(type_hints, keyword_only_params, object_rejecting_type, left_out):
-        params_td = _make_typed_dict('spec_params', name, type_hints)
+    keyword_type_hints = _keyword_form_type_hints(
+        target, type_hints, required_type_hints, keyword_only_params, object_rejecting_type, per_parameter
+    )
+    if keyword_type_hints:
+        params_td = _make_typed_dict('spec_params', name, keyword_type_hints)
         schema_types.append(_make_typed_dict('spec', name, {name: params_td}))
 
     return schema_types
 
 
-def _needs_keyword_form(
-    type_hints: Mapping[str, Any], keyword_only_params: set[str], object_rejecting_type: object, left_out: list[int]
-) -> bool:
-    """Whether the spec forms need the keyword form.
-
-    It's needed for keyword-only or multiple parameters, a sole parameter accepting an object, or a parameter left out
-    of the schema, since only the keyword form can then set the others.
-    """
-    return len(type_hints) > 1 or bool(keyword_only_params or object_rejecting_type) or bool(left_out and type_hints)
-
-
 def _short_form_binds(
-    name: str, parameter_names: list[str], keyword_only_params: set[str], left_out: list[int]
+    target: Callable[..., object], name: str, keyword_only_params: set[str], receiver: str | None, per_parameter: bool
 ) -> bool:
-    """Whether a short form's positional value loads into the parameter `name`.
+    """Whether a short form's value loads into the parameter `name`, which the loader passes it to positionally.
 
-    It doesn't for a keyword-only parameter, or when a parameter left out of the schema comes before it.
+    It never does for a keyword-only parameter. When the schema may not describe every parameter, it does only for the
+    first positional parameter after the receiver.
     """
-    return name not in keyword_only_params and all(index > parameter_names.index(name) for index in left_out)
+    if name in keyword_only_params:
+        return False
+    if not per_parameter:
+        return True
+    params = inspect.signature(target).parameters.values()
+    positional = (
+        p.name for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) and p.name != receiver
+    )
+    return next(positional, None) == name
+
+
+def _keyword_form_type_hints(
+    target: Callable[..., object],
+    type_hints: dict[str, Any],
+    required_type_hints: Mapping[str, Any],
+    keyword_only_params: set[str],
+    object_rejecting_type: object,
+    per_parameter: bool,
+) -> dict[str, Any] | None:
+    """The type hints of the keyword form's parameters, or `None` if the spec forms leave it out.
+
+    It's needed for keyword-only or multiple parameters, or a sole parameter accepting an object. When the schema may
+    not describe every parameter, it sets every parameter a keyword can, unless a required one is positional-only.
+    """
+    if not per_parameter:
+        return type_hints if len(type_hints) > 1 or keyword_only_params or object_rejecting_type else None
+    params = inspect.signature(target).parameters.values()
+    positional_only = {p.name for p in params if p.kind == p.POSITIONAL_ONLY}
+    if positional_only & required_type_hints.keys():
+        return None
+    return {name: hint for name, hint in type_hints.items() if name not in positional_only}
 
 
 def _spec_param_type_hints(
-    target: Callable[..., object], hints: dict[str, Any]
+    target: Callable[..., object], hints: dict[str, Any], receiver: str | None
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """The type hints of `target`'s spec parameters, with optional ones as `NotRequired`, from its resolved `hints`.
 
@@ -419,8 +448,8 @@ def _spec_param_type_hints(
     required_type_hints: dict[str, Any] = {}
 
     for p in parameters.values():
-        # Skip self/cls (unbound instance/class methods) and *args/**kwargs
-        if p.name in ('self', 'cls') and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD):
+        # Skip self/cls (unbound instance/class methods), the `receiver` whatever its name, and *args/**kwargs
+        if p.name in ('self', 'cls', receiver) and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD):
             type_hints.pop(p.name, None)
             continue
         if p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
@@ -439,31 +468,36 @@ def _spec_param_type_hints(
     return type_hints, required_type_hints
 
 
-def _spec_annotation_hints(target: Callable[..., object]) -> tuple[dict[str, Any], dict[str, str]]:
+def _spec_annotation_hints(
+    target: Callable[..., object], receiver: str | None
+) -> tuple[dict[str, Any], dict[str, str] | None]:
     """The resolved type hints of `target`'s annotations that can be spec parameters, and the errors of the others.
 
     A class target's annotations also name attributes its `__init__` doesn't take, like a `ClassVar` or an
     `init=False` dataclass field. A target that takes `*args` or `**kwargs` may take any of them except a `ClassVar`.
-    A hint that doesn't resolve, like a `TYPE_CHECKING` import, leaves only its own parameter unannotated.
+    A hint that doesn't resolve, like a `TYPE_CHECKING` import, leaves only its own parameter unannotated. The errors
+    are `None` when the hints resolve together.
     """
     parameters = inspect.signature(target).parameters
     if not any(p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in parameters.values()):
-        return _resolve_hints(target, list(parameters))
+        return _resolve_hints(target, list(parameters), receiver)
     not_spec_params = {'return', *(p.name for p in parameters.values() if p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD))}
-    hints, errors = _resolve_hints(target, None)
+    hints, errors = _resolve_hints(target, None, receiver)
     return (
         {name: hint for name, hint in hints.items() if not is_classvar_annotation(hint)},
-        {name: error for name, error in errors.items() if name not in not_spec_params},
+        None if errors is None else {name: error for name, error in errors.items() if name not in not_spec_params},
     )
 
 
-def _resolve_hints(target: Callable[..., object], names: list[str] | None) -> tuple[dict[str, Any], dict[str, str]]:
+def _resolve_hints(
+    target: Callable[..., object], names: list[str] | None, receiver: str | None
+) -> tuple[dict[str, Any], dict[str, str] | None]:
     """The resolved type hints of `target`'s `names` (all its annotations when `None`), and the errors of the others.
 
-    They're resolved together, and one at a time only if that fails.
+    They're resolved together, with errors `None`, and one at a time only if that fails, skipping the `receiver`.
     """
     try:
-        return get_function_type_hints(target, include_keys=None if names is None else set(names)), {}
+        return get_function_type_hints(target, include_keys=None if names is None else set(names)), None
     except (NameError, TypeError, AttributeError):
         pass
     if names is None:
@@ -472,6 +506,13 @@ def _resolve_hints(target: Callable[..., object], names: list[str] | None) -> tu
             if isinstance(target, type)
             else [*inspect.signature(target).parameters, 'return']
         )
+    return _resolve_hints_one_at_a_time(target, [name for name in names if name != receiver])
+
+
+def _resolve_hints_one_at_a_time(
+    target: Callable[..., object], names: list[str]
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """The resolved type hints of `target`'s `names`, resolved one at a time, and the errors of the others."""
     hints: dict[str, Any] = {}
     errors: dict[str, str] = {}
     for name in names:

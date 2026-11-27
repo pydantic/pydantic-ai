@@ -11,7 +11,7 @@ import pytest
 from inline_snapshot import snapshot
 from pydantic import BaseModel, GetCoreSchemaHandler, GetPydanticSchema, JsonValue, TypeAdapter, ValidationError
 from pydantic_core import CoreSchema, SchemaError
-from typing_extensions import TypeAliasType
+from typing_extensions import TypeAliasType, TypedDict
 
 from pydantic_ai import Agent
 from pydantic_ai._spec import NamedSpec, build_registry, build_schema_types, load_from_registry
@@ -1134,6 +1134,111 @@ class TestBuildSchemaTypes:
         validator = validator_for(schema)(schema)
         for capability in ['LabelFirst', {'LabelFirst': 'y'}, {'LabelFirst': {'label': 'y'}}]:
             assert list(validator.iter_errors({'model': 'test', 'capabilities': [capability]})) == []
+
+    @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
+    def test_type_checking_only_hint_short_form_only_for_first_parameter_capability_schema(self):
+        """The short form is published only for the first parameter after the receiver, which takes its value.
+
+        A positional-only parameter gets no keyword form, which can't set it. Not a VCR test: schema generation runs
+        before any model request.
+        """
+
+        @dataclass(init=False)
+        class Extra(AbstractCapability[None]):
+            def __init__(
+                self, hook: Callable[[], None] = lambda: None, n: int = 0, rate: 'Decimal | None' = None
+            ) -> None:
+                self.n = n  # pragma: no cover
+
+        @dataclass(init=False)
+        class PosOnly(AbstractCapability[None]):
+            def __init__(self, n: int = 0, /, rate: 'Decimal | None' = None) -> None:
+                self.n = n  # pragma: no cover
+
+        with pytest.warns(UserWarning):
+            schema = AgentSpec.model_json_schema_with_capabilities([Extra, PosOnly])
+        validator = validator_for(schema)(schema)
+        for capability in ['Extra', {'Extra': {'n': 5}}, 'PosOnly', {'PosOnly': 5}]:
+            assert list(validator.iter_errors({'model': 'test', 'capabilities': [capability]})) == []
+        for capability in [{'Extra': 5}, {'PosOnly': {'n': 5}}]:
+            assert list(validator.iter_errors({'model': 'test', 'capabilities': [capability]})) != []
+
+    @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
+    def test_type_checking_only_hint_receiver_not_named_self_capability_schema(self):
+        """The first parameter of `__init__` is the receiver whatever its name, and is never a spec parameter or left out.
+
+        Not a VCR test: schema generation runs before any model request.
+        """
+
+        @dataclass(init=False)
+        class ThisSelf(AbstractCapability[None]):
+            def __init__(this, n: int = 0, rate: 'Decimal | None' = None) -> None:  # pyright: ignore[reportSelfClsParameterName]
+                this.n = n  # pragma: no cover
+
+        @dataclass(init=False)
+        class SelfAnnotated(AbstractCapability[None]):
+            def __init__(self: 'SelfAnnotated', label: str = 'x') -> None:
+                self.label = label  # pragma: no cover
+
+        with pytest.warns(UserWarning) as record:
+            schema = AgentSpec.model_json_schema_with_capabilities([ThisSelf, SelfAnnotated])
+        assert [str(warning.message) for warning in record] == [
+            "Capability 'ThisSelf': the type hints of `rate` could not be resolved (NameError: name 'Decimal' is not "
+            'defined), so the agent spec schema leaves out `rate`. Override `from_spec` with the parameters a spec can '
+            'set, or import those types at runtime in `tests.test_spec`.'
+        ]
+        validator = validator_for(schema)(schema)
+        for capability in [
+            'ThisSelf',
+            {'ThisSelf': 5},
+            {'ThisSelf': {'n': 5}},
+            'SelfAnnotated',
+            {'SelfAnnotated': 'y'},
+        ]:
+            assert list(validator.iter_errors({'model': 'test', 'capabilities': [capability]})) == []
+
+    @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
+    def test_type_checking_only_hint_definition_name_collision_capability_schema(self):
+        """A parameter type named like a definition the agent spec schema finds by name keeps the name-only entry.
+
+        Its definitions would otherwise be renamed, so `model_settings` and nested capabilities would lose their schema.
+        Not a VCR test: schema generation runs before any model request.
+        """
+
+        class ModelSettings(TypedDict, total=False):
+            temperature_bias: float
+
+        class CapabilitySpec(TypedDict, total=False):
+            label: str
+
+        @dataclass
+        class UsesSettings(AbstractCapability[None]):
+            settings: ModelSettings | None = None
+            rate: 'Decimal | None' = None
+
+        @dataclass
+        class UsesSpec(AbstractCapability[None]):
+            spec: CapabilitySpec | None = None
+            rate: 'Decimal | None' = None
+
+        with pytest.warns(UserWarning) as record:
+            schema = AgentSpec.model_json_schema_with_capabilities([UsesSettings, UsesSpec])
+        assert [str(warning.message) for warning in record] == snapshot(
+            [
+                "Capability 'UsesSettings': the agent spec schema publishes only its name, because a parameter's type shares its name with the agent spec schema's `ModelSettings` definition, and the type hints of `rate` could not be resolved (NameError: name 'Decimal' is not defined). Override `from_spec` with the parameters a spec can set.",
+                "Capability 'UsesSpec': the agent spec schema publishes only its name, because a parameter's type shares its name with the agent spec schema's `CapabilitySpec` definition, and the type hints of `rate` could not be resolved (NameError: name 'Decimal' is not defined). Override `from_spec` with the parameters a spec can set.",
+            ]
+        )
+        assert [key for key in schema['$defs'] if key.endswith(('_UsesSettings', '_UsesSpec'))] == []
+        validator = validator_for(schema)(schema)
+        for spec in [
+            {'model': 'test', 'model_settings': {'temperature': 0.5, 'anthropic_thinking': {'type': 'enabled'}}},
+            {
+                'model': 'test',
+                'capabilities': ['UsesSettings', {'PrefixTools': {'prefix': 'p', 'capability': 'UsesSpec'}}],
+            },
+        ]:
+            assert list(validator.iter_errors(spec)) == []
 
     def test_type_checking_only_hint_inherited_from_spec_schema(self):
         """A class whose `__init__` hints don't all resolve keeps the schema of the `from_spec` override it inherits.

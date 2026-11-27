@@ -1956,13 +1956,20 @@ def test_evaluator_schema_with_type_checking_only_hint_and_var_keyword_init():
     )
     assert {key: schema['$defs'][key] for key in schema['$defs'] if key.endswith('_PricedKwargsEvaluator')} == snapshot(
         {
-            'short_spec_PricedKwargsEvaluator': {
+            'spec_PricedKwargsEvaluator': {
                 'additionalProperties': False,
-                'properties': {'PricedKwargsEvaluator': {'title': 'Pricedkwargsevaluator', 'type': 'integer'}},
+                'properties': {'PricedKwargsEvaluator': {'$ref': '#/$defs/spec_params_PricedKwargsEvaluator'}},
                 'required': ['PricedKwargsEvaluator'],
-                'title': 'short_spec_PricedKwargsEvaluator',
+                'title': 'spec_PricedKwargsEvaluator',
                 'type': 'object',
-            }
+            },
+            'spec_params_PricedKwargsEvaluator': {
+                'additionalProperties': False,
+                'properties': {'threshold': {'title': 'Threshold', 'type': 'integer'}},
+                'required': ['threshold'],
+                'title': 'spec_params_PricedKwargsEvaluator',
+                'type': 'object',
+            },
         }
     )
 
@@ -2017,6 +2024,66 @@ def test_evaluator_schema_with_type_checking_only_hint_before_other_parameter():
         Dataset[TaskInput, TaskOutput, TaskMetadata].from_dict(doc, custom_evaluator_types=[ScaleEvaluator]).evaluators
     )
     assert evaluator == ScaleEvaluator(n=5)
+
+
+def test_evaluator_schema_with_type_checking_only_hint_short_and_keyword_forms():
+    """An evaluator on the per-parameter path gets a short form only for its first parameter, and a keyword form.
+
+    `Scored`'s short form would load into `scorer`, which has no JSON form. `KwargsLabel` keeps `label`, an attribute
+    its `__init__` takes through `**kwargs`. `KwargsRate` leaves out `rate`, which it takes through `**kwargs`.
+    Schema generation makes no model request, so there is nothing to record.
+    """
+
+    def score(output: str) -> float:  # pragma: no cover
+        return 0.0
+
+    @dataclass
+    class Scored(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        scorer: Callable[[str], float] = score
+        n: int = 0
+        rate: Decimal | None = None
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    @dataclass(init=False)
+    class KwargsLabel(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        label: str = 'x'
+        rate: Decimal | None = None
+
+        def __init__(self, rate: object = None, **kwargs: object) -> None: ...  # pragma: no cover
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    @dataclass(init=False)
+    class KwargsRate(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        n: int = 0
+        rate: Decimal | None = None
+
+        def __init__(self, n: int = 0, **kwargs: object) -> None: ...  # pragma: no cover
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    with pytest.warns(UserWarning):
+        schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators(
+            [Scored, KwargsLabel, KwargsRate]
+        )
+    forms = {
+        name: sorted(key for key in schema['$defs'] if key.endswith(f'_{name}'))
+        for name in ('Scored', 'KwargsLabel', 'KwargsRate')
+    }
+    assert forms == snapshot(
+        {
+            'Scored': ['spec_Scored', 'spec_params_Scored'],
+            'KwargsLabel': ['spec_KwargsLabel', 'spec_params_KwargsLabel'],
+            'KwargsRate': ['short_spec_KwargsRate', 'spec_KwargsRate', 'spec_params_KwargsRate'],
+        }
+    )
+    assert {name: list(schema['$defs'][f'spec_params_{name}']['properties']) for name in forms} == snapshot(
+        {'Scored': ['n'], 'KwargsLabel': ['label'], 'KwargsRate': ['n']}
+    )
 
 
 def test_import_generate_dataset():
