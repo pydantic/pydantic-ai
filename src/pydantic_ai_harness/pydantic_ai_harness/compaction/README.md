@@ -873,11 +873,15 @@ still one request.
   harness data cut further, with the truncation marker, until it fits. It is never dropped.
 - When the prompt template, `instructions` and summary so far don't fit on their own, the request
   goes out whole, for the provider to decide.
-- A summary is written in at most 32 requests. A history that needs more raises
-  `ModelContextWindowExceededError`, as an overflowing request would, before any request when its
-  estimated size already needs more, and otherwise once the rest can't fit the requests left. The
-  history is left unchanged; `FallbackCompaction` falls back on it by default, and a
-  `TieredCompaction` tier is skipped on it.
+- A summary is written in at most 32 requests. A history that needs more fails with
+  `ModelContextWindowExceededError`, as an overflowing request does: before any request when its
+  estimated size already needs more, and otherwise once the rest can't fit the requests left. On
+  the capability's own trigger, that's a [summary that fails](#a-summary-that-fails) like any
+  other: the history is left unchanged, the span records `compaction.skipped='summary_failed'` with
+  `error.type` `ModelContextWindowExceededError`, and the trigger tries again on the next request.
+  A direct `compact()` or `compact_now()`, or a `TieredCompaction` tier, raises it, and
+  `FallbackCompaction` falls back on it by default. Summarize such histories with a model with a
+  larger window.
 
 Each chunk is a summary request of the run, and the `compact_messages` span records how many there
 were as `compaction.summary_calls`. A `RelevanceCompaction` summarizer fits its request the same way.
@@ -896,7 +900,10 @@ tier, raises the error; a `FallbackCompaction` follows its `fallback_on`, which 
 
 Under Temporal, a failed summary currently arrives as `ActivityError` wrapping an
 `ApplicationError`, so it still propagates
-([#12291](https://github.com/pydantic/pydantic-ai/issues/12291)).
+([#12291](https://github.com/pydantic/pydantic-ai/issues/12291)). Under AWS Lambda and Azure
+Durable Task, it reaches the run as the engine's own error type too, so it propagates rather than
+being skipped ([#13318](https://github.com/pydantic/pydantic-ai/issues/13318)). DBOS and Prefect
+re-raise it with its type, so the attempt is skipped there.
 
 ## A summary that isn't smaller
 

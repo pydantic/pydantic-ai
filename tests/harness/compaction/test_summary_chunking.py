@@ -8,7 +8,7 @@ from collections.abc import Callable
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.exceptions import ModelContextWindowExceededError
 from pydantic_ai.messages import (
     CompactionPart,
@@ -24,7 +24,13 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai_harness.compaction import SummarizingCompaction, estimate_token_count
+from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness.compaction import (
+    FallbackCompaction,
+    SlidingWindowCompaction,
+    SummarizingCompaction,
+    estimate_token_count,
+)
 
 try:
     from logfire.testing import CaptureLogfire
@@ -143,6 +149,28 @@ def _tiny_compaction(
     )
 
 
+async def _compact_directly(compaction: SummarizingCompaction[None], history: list[ModelMessage]) -> list[ModelMessage]:
+    """Call `compact()` itself, as `compact_now()` and a `TieredCompaction` tier do, outside its own trigger."""
+    return await compaction.compact(history, RunContext(deps=None, model=FunctionModel(_reply), usage=RunUsage()))
+
+
+async def _assert_skipped_on_its_trigger(
+    compaction: SummarizingCompaction[None], history: list[ModelMessage], capfire: CaptureLogfire
+) -> None:
+    """On its own trigger, the overflowing summary is a skipped attempt: the run goes on with the history unchanged."""
+    agent = _agent(compaction)
+    agent.instrument = InstrumentationSettings()
+
+    result = await agent.run('next', message_history=history)
+
+    assert result.output == 'done'
+    assert result.all_messages()[: len(history)] == history
+    assert not any(isinstance(part, CompactionPart) for message in result.all_messages() for part in message.parts)
+    [span] = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'compact_messages']
+    assert span['attributes']['compaction.skipped'] == 'summary_failed'
+    assert span['attributes']['error.type'] == 'pydantic_ai.exceptions.ModelContextWindowExceededError'
+
+
 def _summary(messages: list[ModelMessage]) -> str:
     [summary] = [part.content for message in messages for part in message.parts if isinstance(part, CompactionPart)]
     assert summary is not None
@@ -163,14 +191,17 @@ class TestSummarizingCompaction:
         assert _summary(result.all_messages()) == f'summary {len(summarizer.prompts)}'
         assert all(tokens <= _WINDOW for tokens in summarizer.request_tokens)
 
-    async def test_one_request_overflows_without_a_known_window(self) -> None:
-        """Without a window to fit, the request goes out whole, as before, and the provider rejects it."""
-        summarizer = _Summarizer(known=False)
-        history = _turns(12)
-        agent = _agent(_compaction(summarizer))
+    @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+    async def test_one_request_overflows_without_a_known_window(self, capfire: CaptureLogfire) -> None:
+        """Without a window to fit, the request goes out whole, as before, and the provider rejects it.
 
-        with pytest.raises(ModelContextWindowExceededError):
-            await agent.run('next', message_history=history)
+        On the capability's own trigger that's a failed summary, so the attempt is skipped.
+        """
+        await _assert_skipped_on_its_trigger(_compaction(_Summarizer(known=False)), _turns(12), capfire)
+
+    async def test_one_request_overflowing_without_a_known_window_raises_from_a_direct_call(self) -> None:
+        with pytest.raises(ModelContextWindowExceededError, match='prompt is too long'):
+            await _compact_directly(_compaction(_Summarizer(known=False)), _turns(12))
 
     async def test_each_chunk_updates_the_summary_of_the_chunks_before_it(self) -> None:
         summarizer = _Summarizer()
@@ -276,15 +307,21 @@ class TestSummarizingCompaction:
         assert '<previous-summary>' not in large.prompts[0]
         assert len(small.prompts) > 1
 
-    async def test_a_request_whose_fixed_part_alone_overflows_goes_out_whole(self) -> None:
+    @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+    async def test_a_request_whose_fixed_part_alone_overflows_goes_out_whole(self, capfire: CaptureLogfire) -> None:
         """With no room for any transcript, the request isn't chunked: the provider decides, as before."""
         summarizer = _Summarizer()
-        history = _turns(2, size=10)
         compaction = _compaction(summarizer, instructions='Summarize. ' * 2_000)
-        agent = _agent(compaction)
 
-        with pytest.raises(ModelContextWindowExceededError):
-            await agent.run('next', message_history=history)
+        await _assert_skipped_on_its_trigger(compaction, _turns(2, size=10), capfire)
+
+        assert summarizer.prompts == []
+
+    async def test_a_request_whose_fixed_part_alone_overflows_raises_from_a_direct_call(self) -> None:
+        compaction = _compaction(_Summarizer(), instructions='Summarize. ' * 2_000)
+
+        with pytest.raises(ModelContextWindowExceededError, match='prompt is too long'):
+            await _compact_directly(compaction, _turns(2, size=10))
 
     @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
     async def test_the_span_records_the_summary_calls(self, capfire: CaptureLogfire) -> None:
@@ -297,16 +334,38 @@ class TestSummarizingCompaction:
         spans = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'compact_messages']
         assert [span['attributes'].get('compaction.summary_calls') for span in spans] == [4, None]
 
-    async def test_a_history_estimated_over_32_requests_fails_before_any_request(self) -> None:
-        """A history that needs more than 32 requests fails as an overflowing request would, without sending one."""
-        summarizer = _Summarizer(window=_TINY_WINDOW)
-        history = _turns(40, size=600)
-        agent = _agent(_tiny_compaction(summarizer))
+    @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+    async def test_a_history_estimated_over_32_requests_fails_before_any_request(self, capfire: CaptureLogfire) -> None:
+        """A history that needs more than 32 requests fails as an overflowing request would, without sending one.
 
-        with pytest.raises(ModelContextWindowExceededError, match='more than 32 summary requests'):
-            await agent.run('next', message_history=history)
+        On the capability's own trigger, that's a skipped attempt.
+        """
+        summarizer = _Summarizer(window=_TINY_WINDOW)
+
+        await _assert_skipped_on_its_trigger(_tiny_compaction(summarizer), _turns(40, size=600), capfire)
 
         assert summarizer.prompts == []
+
+    async def test_a_history_estimated_over_32_requests_raises_from_a_direct_call(self) -> None:
+        summarizer = _Summarizer(window=_TINY_WINDOW)
+
+        with pytest.raises(ModelContextWindowExceededError, match='more than 32 summary requests'):
+            await _compact_directly(_tiny_compaction(summarizer), _turns(40, size=600))
+
+        assert summarizer.prompts == []
+
+    async def test_fallback_compaction_falls_back_on_a_history_over_32_requests(self) -> None:
+        """`FallbackCompaction` moves on to its next strategy when the summary would need more than 32 requests."""
+        summarizer = _Summarizer(window=_TINY_WINDOW)
+        history = _turns(40, size=600)
+        sliding = SlidingWindowCompaction[None](max_messages=4, keep_messages=4)
+        ctx = RunContext(deps=None, model=FunctionModel(_reply), usage=RunUsage())
+
+        compacted = await FallbackCompaction[None]([_tiny_compaction(summarizer), sliding]).compact(history, ctx)
+
+        assert summarizer.prompts == []
+        assert compacted == await sliding.compact(history, ctx)
+        assert len(compacted) < len(history)
 
     async def test_a_return_over_32_requests_long_is_cut_rather_than_refused(self) -> None:
         """The bound counts a return as the request it's cut to fit, not its full length."""
@@ -328,13 +387,22 @@ class TestSummarizingCompaction:
         summarizer = _Summarizer(window=_TINY_WINDOW)
         # Each tool call and its return take over half of what a chunk can hold, so a chunk holds one of the 40.
         history = _tool_turns(40, size=200)
-        agent = _agent(_tiny_compaction(summarizer, tool_return_max_chars=None))
 
         with pytest.raises(ModelContextWindowExceededError, match='more than 32 summary requests'):
-            await agent.run('next', message_history=history)
+            await _compact_directly(_tiny_compaction(summarizer, tool_return_max_chars=None), history)
 
         assert 0 < len(summarizer.prompts) < 32
         assert all(prompt.count('role="tool_return"') == 1 for prompt in summarizer.prompts)
+
+    @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+    async def test_a_summary_past_32_requests_on_its_trigger_is_skipped(self, capfire: CaptureLogfire) -> None:
+        """Stopped mid-way on the capability's own trigger, the attempt is skipped, the summaries so far dropped."""
+        summarizer = _Summarizer(window=_TINY_WINDOW)
+        compaction = _tiny_compaction(summarizer, tool_return_max_chars=None)
+
+        await _assert_skipped_on_its_trigger(compaction, _tool_turns(40, size=200), capfire)
+
+        assert 0 < len(summarizer.prompts) < 32
 
     async def test_each_message_is_measured_about_once_however_many_chunks(self) -> None:
         """Choosing a chunk measures only its own candidates, never the rest of the history.
