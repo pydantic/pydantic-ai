@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from functools import partial, wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import anyio
 import pytest
@@ -1930,48 +1930,25 @@ def test_evaluator_schema_with_type_checking_only_hint():
     )
 
 
-def test_evaluator_schema_with_type_checking_only_hint_and_var_keyword_init():
-    """An evaluator whose `__init__` takes `**kwargs` resolves its fields' hints one at a time too, and skips a `ClassVar`.
+def test_evaluator_schema_with_type_checking_only_hint_and_hand_written_init():
+    """An evaluator whose `__init__` `@dataclass` didn't generate has its hints resolved together, which raises here.
 
-    Schema generation makes no model request, so there is nothing to record.
+    Its `__init__` may take parameters its signature doesn't show. Schema generation makes no model request, so there is
+    nothing to record.
     """
 
     @dataclass(init=False)
-    class PricedKwargsEvaluator(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
-        kind: ClassVar[Decimal | None] = None
+    class PricedHandInitEvaluator(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
         threshold: int = 1
         rate: Decimal | None = None
 
-        def __init__(self, **kwargs: object) -> None: ...  # pragma: no cover
+        def __init__(self, threshold: int = 1, rate: Decimal | None = None) -> None: ...  # pragma: no cover
 
         def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
             return True
 
-    with pytest.warns(UserWarning) as record:
-        schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([PricedKwargsEvaluator])
-    assert [str(warning.message) for warning in record] == snapshot(
-        [
-            "Evaluator 'PricedKwargsEvaluator': the type hints of `rate` could not be resolved (NameError: name 'Decimal' is not defined), so the `Dataset` schema leaves out `rate`. Import those types at runtime in `tests.evals.test_dataset`."
-        ]
-    )
-    assert {key: schema['$defs'][key] for key in schema['$defs'] if key.endswith('_PricedKwargsEvaluator')} == snapshot(
-        {
-            'spec_PricedKwargsEvaluator': {
-                'additionalProperties': False,
-                'properties': {'PricedKwargsEvaluator': {'$ref': '#/$defs/spec_params_PricedKwargsEvaluator'}},
-                'required': ['PricedKwargsEvaluator'],
-                'title': 'spec_PricedKwargsEvaluator',
-                'type': 'object',
-            },
-            'spec_params_PricedKwargsEvaluator': {
-                'additionalProperties': False,
-                'properties': {'threshold': {'title': 'Threshold', 'type': 'integer'}},
-                'required': ['threshold'],
-                'title': 'spec_params_PricedKwargsEvaluator',
-                'type': 'object',
-            },
-        }
-    )
+    with pytest.raises(NameError, match="name 'Decimal' is not defined"):
+        Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([PricedHandInitEvaluator])
 
 
 def test_evaluator_schema_with_type_checking_only_hint_and_no_spec_form():
@@ -2029,9 +2006,8 @@ def test_evaluator_schema_with_type_checking_only_hint_before_other_parameter():
 def test_evaluator_schema_with_type_checking_only_hint_short_and_keyword_forms():
     """An evaluator on the per-parameter path gets a short form only for its first parameter, and a keyword form.
 
-    `Scored`'s short form would load into `scorer`, which has no JSON form. `KwargsLabel` keeps `label`, an attribute
-    its `__init__` takes through `**kwargs`. `KwargsRate` leaves out `rate`, which it takes through `**kwargs`.
-    Schema generation makes no model request, so there is nothing to record.
+    `Scored`'s short form would load into `scorer`, which has no JSON form. Schema generation makes no model request, so
+    there is nothing to record.
     """
 
     def score(output: str) -> float:  # pragma: no cover
@@ -2046,44 +2022,12 @@ def test_evaluator_schema_with_type_checking_only_hint_short_and_keyword_forms()
         def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
             return True
 
-    @dataclass(init=False)
-    class KwargsLabel(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
-        label: str = 'x'
-        rate: Decimal | None = None
-
-        def __init__(self, rate: object = None, **kwargs: object) -> None: ...  # pragma: no cover
-
-        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
-            return True
-
-    @dataclass(init=False)
-    class KwargsRate(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
-        n: int = 0
-        rate: Decimal | None = None
-
-        def __init__(self, n: int = 0, **kwargs: object) -> None: ...  # pragma: no cover
-
-        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
-            return True
-
     with pytest.warns(UserWarning):
-        schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators(
-            [Scored, KwargsLabel, KwargsRate]
-        )
-    forms = {
-        name: sorted(key for key in schema['$defs'] if key.endswith(f'_{name}'))
-        for name in ('Scored', 'KwargsLabel', 'KwargsRate')
-    }
-    assert forms == snapshot(
-        {
-            'Scored': ['spec_Scored', 'spec_params_Scored'],
-            'KwargsLabel': ['spec_KwargsLabel', 'spec_params_KwargsLabel'],
-            'KwargsRate': ['short_spec_KwargsRate', 'spec_KwargsRate', 'spec_params_KwargsRate'],
-        }
+        schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([Scored])
+    assert sorted(key for key in schema['$defs'] if key.endswith('_Scored')) == snapshot(
+        ['spec_Scored', 'spec_params_Scored']
     )
-    assert {name: list(schema['$defs'][f'spec_params_{name}']['properties']) for name in forms} == snapshot(
-        {'Scored': ['n'], 'KwargsLabel': ['label'], 'KwargsRate': ['n']}
-    )
+    assert list(schema['$defs']['spec_params_Scored']['properties']) == ['n']
 
 
 def test_import_generate_dataset():

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
 from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Union, cast
@@ -14,7 +13,13 @@ from pydantic_core import from_json, to_json
 from pydantic_core.core_schema import SerializationInfo, SerializerFunctionWrapHandler
 
 from pydantic_ai._agent_graph import EndStrategy
-from pydantic_ai._spec import CapabilitySpec, UnresolvedHints, build_registry, build_schema_types
+from pydantic_ai._spec import (
+    CapabilitySpec,
+    UnresolvedHints,
+    build_registry,
+    build_schema_types,
+    has_generated_dataclass_init,
+)
 from pydantic_ai._utils import get_function_type_hints, is_str_dict
 from pydantic_ai.agent.abstract import AgentRetries
 from pydantic_ai.exceptions import UserError
@@ -363,13 +368,20 @@ def _capability_schema_target(cls: type[Any]) -> Any:
         return cls.from_spec
     # When from_spec is not overridden, it delegates to cls(*args, **kwargs).
     # Use __init__ directly so build_schema_types sees the actual parameter types.
-    with suppress(NameError, TypeError, AttributeError):
+    try:
         get_function_type_hints(cls.__init__)
         return cls.__init__
-    # build_schema_types resolves the hints one parameter at a time, so a hint that doesn't resolve (e.g. a
-    # TYPE_CHECKING import) leaves only its own parameter unannotated. Fall back to from_spec if a superclass
-    # overrides it or the spec forms can't be built from the hints that resolve.
-    if _uses_default_from_spec(cls) and _init_spec_forms_build(cls):
+    except (NameError, TypeError, AttributeError) as e:
+        error = f'{type(e).__name__}: {e}'
+    # build_schema_types resolves the hints of an `__init__` that `@dataclass` generated one parameter at a time, so a
+    # hint that doesn't resolve (e.g. a TYPE_CHECKING import) leaves only its own parameter unannotated. Any other
+    # `__init__` may take parameters its signature doesn't show. Fall back to from_spec, which publishes only the name,
+    # if a superclass overrides it, the `__init__` isn't generated, or the spec forms can't be built.
+    if not _uses_default_from_spec(cls):
+        return cls.from_spec
+    if not has_generated_dataclass_init(cls):
+        _warn_name_only(cls, f'the type hints of its `__init__` could not be resolved ({error})')
+    elif _init_spec_forms_build(cls):
         return cls.__init__
     return cls.from_spec
 
@@ -384,9 +396,9 @@ def _uses_default_from_spec(cls: type[Any]) -> bool:
 def _init_spec_forms_build(cls: type[Any]) -> bool:
     """Whether `cls.__init__` has spec forms that can be built from the type hints that resolve, warning if not.
 
-    Only a class whose `__init__` hints don't all resolve gets here. Any exception while building its spec forms, or a
-    parameter type that would rename a definition the agent spec schema finds by name, leaves it on `from_spec`, which
-    publishes only its name.
+    Only a class whose `@dataclass`-generated `__init__` has hints that don't all resolve gets here. Any exception
+    while building its spec forms, or a parameter type that would rename a definition the agent spec schema finds by
+    name, leaves it on `from_spec`, which publishes only its name.
     """
     unresolved: list[UnresolvedHints] = []
     try:
@@ -418,13 +430,17 @@ def _init_spec_forms_build(cls: type[Any]) -> bool:
             if renamed
             else 'a required parameter takes a type with no JSON form'
         )
-    reason += ''.join(f', and {hints.cause}' for hints in unresolved)
+    _warn_name_only(cls, reason + ''.join(f', and {hints.cause}' for hints in unresolved))
+    return False
+
+
+def _warn_name_only(cls: type[Any], reason: str) -> None:
+    """Warn that the agent spec schema publishes only the name of `cls`, because of `reason`."""
     warnings.warn(
         f'Capability {cls.get_serialization_name()!r}: the agent spec schema publishes only its name, because '
         f'{reason}. Override `from_spec` with the parameters a spec can set.',
         UserWarning,
     )
-    return False
 
 
 def _replace_capability_spec_refs(schema: dict[str, Any], cap_items_schema: dict[str, Any]) -> None:
