@@ -792,7 +792,20 @@ class TestBuildSchemaTypes:
                     'required': ['PricedFromSpec'],
                     'title': 'short_spec_PricedFromSpec',
                     'type': 'object',
-                }
+                },
+                'spec_PricedFromSpec': {
+                    'additionalProperties': False,
+                    'properties': {'PricedFromSpec': {'$ref': '#/$defs/spec_params_PricedFromSpec'}},
+                    'required': ['PricedFromSpec'],
+                    'title': 'spec_PricedFromSpec',
+                    'type': 'object',
+                },
+                'spec_params_PricedFromSpec': {
+                    'additionalProperties': False,
+                    'properties': {'limit': {'title': 'Limit', 'type': 'integer'}},
+                    'title': 'spec_params_PricedFromSpec',
+                    'type': 'object',
+                },
             }
         )
 
@@ -824,7 +837,20 @@ class TestBuildSchemaTypes:
                     'required': ['PricedKwargs'],
                     'title': 'short_spec_PricedKwargs',
                     'type': 'object',
-                }
+                },
+                'spec_PricedKwargs': {
+                    'additionalProperties': False,
+                    'properties': {'PricedKwargs': {'$ref': '#/$defs/spec_params_PricedKwargs'}},
+                    'required': ['PricedKwargs'],
+                    'title': 'spec_PricedKwargs',
+                    'type': 'object',
+                },
+                'spec_params_PricedKwargs': {
+                    'additionalProperties': False,
+                    'properties': {'limit': {'title': 'Limit', 'type': 'integer'}},
+                    'title': 'spec_params_PricedKwargs',
+                    'type': 'object',
+                },
             }
         )
 
@@ -1066,6 +1092,48 @@ class TestBuildSchemaTypes:
                 "Capability 'UnregisteredPriced': the type hints of `rate` could not be resolved (NameError: name 'Decimal' is not defined), so the agent spec schema leaves out `rate`. Override `from_spec` with the parameters a spec can set, or import those types at runtime."
             ]
         )
+
+    @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
+    def test_type_checking_only_hint_before_other_parameter_capability_schema(self):
+        """A short form can't skip a left-out parameter, which would take its positional value; the keyword form sets the rest.
+
+        Not a VCR test: schema generation runs before any model request.
+        """
+
+        @dataclass
+        class RateFirst(AbstractCapability[None]):
+            rate: 'Decimal | None' = None
+            label: str = 'x'
+
+        @dataclass(init=False)
+        class HandInit(AbstractCapability[None]):
+            def __init__(self, rate: 'Decimal | None' = None, label: str = 'x') -> None:
+                self.label = label  # pragma: no cover
+
+        with pytest.warns(UserWarning):
+            schema = AgentSpec.model_json_schema_with_capabilities([RateFirst, HandInit])
+        validator = validator_for(schema)(schema)
+        for name in ('RateFirst', 'HandInit'):
+            assert list(validator.iter_errors({'model': 'test', 'capabilities': [{name: {'label': 'y'}}]})) == []
+            assert list(validator.iter_errors({'model': 'test', 'capabilities': [{name: 'y'}]})) != []
+
+    @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
+    def test_type_checking_only_hint_after_other_parameter_capability_schema(self):
+        """A left-out parameter after the short form's keeps the short form, and the keyword form is published too.
+
+        Not a VCR test: schema generation runs before any model request.
+        """
+
+        @dataclass(init=False)
+        class LabelFirst(AbstractCapability[None]):
+            def __init__(self, label: str = 'x', rate: 'Decimal | None' = None) -> None:
+                self.label = label  # pragma: no cover
+
+        with pytest.warns(UserWarning):
+            schema = AgentSpec.model_json_schema_with_capabilities([LabelFirst])
+        validator = validator_for(schema)(schema)
+        for capability in ['LabelFirst', {'LabelFirst': 'y'}, {'LabelFirst': {'label': 'y'}}]:
+            assert list(validator.iter_errors({'model': 'test', 'capabilities': [capability]})) == []
 
     def test_type_checking_only_hint_inherited_from_spec_schema(self):
         """A class whose `__init__` hints don't all resolve keeps the schema of the `from_spec` override it inherits.

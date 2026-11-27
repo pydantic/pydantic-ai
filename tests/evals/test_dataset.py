@@ -1912,7 +1912,20 @@ def test_evaluator_schema_with_type_checking_only_hint():
                 'required': ['PricedEvaluator'],
                 'title': 'short_spec_PricedEvaluator',
                 'type': 'object',
-            }
+            },
+            'spec_PricedEvaluator': {
+                'additionalProperties': False,
+                'properties': {'PricedEvaluator': {'$ref': '#/$defs/spec_params_PricedEvaluator'}},
+                'required': ['PricedEvaluator'],
+                'title': 'spec_PricedEvaluator',
+                'type': 'object',
+            },
+            'spec_params_PricedEvaluator': {
+                'additionalProperties': False,
+                'properties': {'threshold': {'title': 'Threshold', 'type': 'integer'}},
+                'title': 'spec_params_PricedEvaluator',
+                'type': 'object',
+            },
         }
     )
 
@@ -1976,6 +1989,34 @@ def test_evaluator_schema_with_type_checking_only_hint_and_no_spec_form():
         ]
     )
     assert [key for key in schema['$defs'] if key.endswith('_PricedHookEvaluator')] == []
+
+
+def test_evaluator_schema_with_type_checking_only_hint_before_other_parameter():
+    """An evaluator whose first parameter's hint doesn't resolve publishes the keyword form for the rest, not a short form.
+
+    The short form's positional value would load into the left-out parameter. Schema generation makes no model request,
+    so there is nothing to record.
+    """
+
+    @dataclass
+    class ScaleEvaluator(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        rate: Decimal | None = None
+        n: int = 0
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    with pytest.warns(UserWarning):
+        schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([ScaleEvaluator])
+    assert sorted(key for key in schema['$defs'] if key.endswith('_ScaleEvaluator')) == snapshot(
+        ['spec_ScaleEvaluator', 'spec_params_ScaleEvaluator']
+    )
+    assert list(schema['$defs']['spec_params_ScaleEvaluator']['properties']) == ['n']
+    doc = {'name': 'scaled', 'cases': [], 'evaluators': [{'ScaleEvaluator': {'n': 5}}]}
+    [evaluator] = (
+        Dataset[TaskInput, TaskOutput, TaskMetadata].from_dict(doc, custom_evaluator_types=[ScaleEvaluator]).evaluators
+    )
+    assert evaluator == ScaleEvaluator(n=5)
 
 
 def test_import_generate_dataset():

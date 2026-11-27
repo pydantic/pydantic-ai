@@ -354,6 +354,9 @@ def _target_schema_types(
         return []
     type_hints, required_type_hints = spec_type_hints
     keyword_only_params = _keyword_only_spec_params(target, type_hints)
+    # A parameter left out for its unresolved hint still takes a positional value, so the short form can't come after it.
+    parameter_names = list(inspect.signature(target).parameters)
+    left_out = [parameter_names.index(n) for n in unresolved if n in parameter_names and n not in type_hints]
     schema_types: list[Any] = []
 
     # Shortest form: just the name
@@ -363,17 +366,39 @@ def _target_schema_types(
     # Short form: the single argument must accept a positional value.
     short_type_hints = type_hints if len(type_hints) == 1 else required_type_hints
     object_rejecting_type = None
-    if len(short_type_hints) == 1 and short_type_hints.keys().isdisjoint(keyword_only_params):
+    if len(short_type_hints) == 1 and _short_form_binds(
+        next(iter(short_type_hints)), parameter_names, keyword_only_params, left_out
+    ):
         [type_hint_type] = map(_without_not_required, short_type_hints.values())
         object_rejecting_type = _object_rejecting_type(target, name, type_hint_type)
         schema_types.append(_make_typed_dict('short_spec', name, {name: object_rejecting_type or type_hint_type}))
 
-    # Keyword form: required for keyword-only or multiple parameters, or a sole parameter accepting an object.
-    if len(type_hints) > 1 or keyword_only_params or object_rejecting_type:
+    if _needs_keyword_form(type_hints, keyword_only_params, object_rejecting_type, left_out):
         params_td = _make_typed_dict('spec_params', name, type_hints)
         schema_types.append(_make_typed_dict('spec', name, {name: params_td}))
 
     return schema_types
+
+
+def _needs_keyword_form(
+    type_hints: Mapping[str, Any], keyword_only_params: set[str], object_rejecting_type: object, left_out: list[int]
+) -> bool:
+    """Whether the spec forms need the keyword form.
+
+    It's needed for keyword-only or multiple parameters, a sole parameter accepting an object, or a parameter left out
+    of the schema, since only the keyword form can then set the others.
+    """
+    return len(type_hints) > 1 or bool(keyword_only_params or object_rejecting_type) or bool(left_out and type_hints)
+
+
+def _short_form_binds(
+    name: str, parameter_names: list[str], keyword_only_params: set[str], left_out: list[int]
+) -> bool:
+    """Whether a short form's positional value loads into the parameter `name`.
+
+    It doesn't for a keyword-only parameter, or when a parameter left out of the schema comes before it.
+    """
+    return name not in keyword_only_params and all(index > parameter_names.index(name) for index in left_out)
 
 
 def _spec_param_type_hints(
