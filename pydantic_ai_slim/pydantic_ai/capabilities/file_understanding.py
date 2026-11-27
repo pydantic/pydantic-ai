@@ -48,11 +48,13 @@ _DEFAULT_INSTRUCTIONS = (
 class FileUnderstanding(AbstractCapability[AgentDepsT]):
     """Describe the files the agent's model cannot read, with a model that can.
 
-    Before each request, every image, document, audio file or video in a user prompt or a tool result that
-    the model's [`ModelProfile`][pydantic_ai.profiles.ModelProfile] says it does not accept is replaced by a
-    text description of it, written by `fallback_subagent_model`. The agent's model sees the description in
-    the file's place; files it accepts are sent as they are. Without this capability, a file a tool returned
-    that the model cannot read is replaced by a note saying so instead.
+    Before each attempt at a request, every image, document, audio file or video in a user prompt or a tool
+    result that the [`ModelProfile`][pydantic_ai.profiles.ModelProfile] of the model serving that attempt says
+    it does not accept is replaced by a text description of it, written by `fallback_subagent_model`. The model
+    sees the description in the file's place; files it accepts are sent as they are. With
+    [`ModelFallback`][pydantic_ai.capabilities.ModelFallback], each candidate is judged by its own profile, so
+    one that reads the file gets it and only one that can't gets the description. Without this capability, a
+    file a tool returned that the model cannot read is replaced by a note saying so instead.
 
     ```python
     from pydantic_ai import Agent, DocumentUrl
@@ -107,42 +109,35 @@ class FileUnderstanding(AbstractCapability[AgentDepsT]):
     which keeps the last. Pass a distinct `id` to keep both, or `id=None` for derived ids.
     """
 
-    async def before_model_request(
+    async def prepare_model_request(
         self,
         ctx: RunContext[AgentDepsT],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
+        """Describe the files the model serving this attempt can't read, and send the descriptions in their place.
+
+        Each attempt is judged by its own model, so with `ModelFallback` a candidate that reads a file gets the file
+        and only one that can't gets its description.
+        """
         try:
             profile = request_context.model.profile
         except NotImplementedError:
-            # A `FallbackModel` has no profile of its own; which model answers is not known yet.
+            # A `FallbackModel` has no profile of its own; which of its models answers is not known.
             return request_context
 
         # Every file is found first, so the distinct ones can be described at once rather than one after another.
         recorded = self._recorded_descriptions([*ctx.messages, *request_context.messages])
-        descriptions: dict[str, str] = {}
-        pending: dict[str, SendableFile] = {}
-        unaccepted = False
-        for content in _file_content(request_context.messages):
-            if (item := _unaccepted_file(content, profile)) is None:
-                continue
-            unaccepted = True
-            if _is_text_bytes(item):
-                # Decoded where it is inlined: that costs nothing, so it isn't described or cached.
-                continue
-            identity = _identity(item)
-            if identity in descriptions or identity in pending:
-                continue
-            if (found := recorded.get(identity)) is not None:
-                descriptions[identity] = found
-            else:
-                pending[identity] = item
-        if not unaccepted:
+        found = _split_unaccepted_files(request_context.messages, profile, recorded)
+        if found is None:
             return request_context
+        descriptions, pending = found
 
         if pending:
             await self._describe_pending(ctx, pending, descriptions)
-            self._record(ctx.messages, {identity: descriptions[identity] for identity in pending})
+            new = {identity: descriptions[identity] for identity in pending}
+            # Through `ctx.messages`, which persists, unlike `request_context`: a description depends on the file and
+            # `instructions`, not on the attempt, so a later attempt, request or turn reuses it.
+            self._record(ctx.messages, new)
 
         messages = [_substitute(message, profile, descriptions) for message in request_context.messages]
         return replace(request_context, messages=messages)
@@ -225,6 +220,33 @@ class FileUnderstanding(AbstractCapability[AgentDepsT]):
         return result.output, result.usage
 
 
+def _split_unaccepted_files(
+    messages: list[ModelMessage], profile: ModelProfile, recorded: dict[str, str]
+) -> tuple[dict[str, str], dict[str, SendableFile]] | None:
+    """The descriptions and the files still to describe, by identity, of the files in `messages` the model doesn't accept.
+
+    A file `recorded` holds a description of is not described again. `None` when the model accepts every file.
+    """
+    descriptions: dict[str, str] = {}
+    pending: dict[str, SendableFile] = {}
+    unaccepted = False
+    for content in _file_content(messages):
+        if (item := _unaccepted_file(content, profile)) is None:
+            continue
+        unaccepted = True
+        if _is_text_bytes(item):
+            # Decoded where it is inlined: that costs nothing, so it isn't described or cached.
+            continue
+        identity = _identity(item)
+        if identity in descriptions or identity in pending:
+            continue
+        if (found := recorded.get(identity)) is not None:
+            descriptions[identity] = found
+        else:
+            pending[identity] = item
+    return (descriptions, pending) if unaccepted else None
+
+
 def _file_content(messages: list[ModelMessage]) -> Iterator[object]:
     """The items of every user prompt and of every tool result that carries files."""
     for message in messages:
@@ -260,28 +282,29 @@ def _substitute(message: ModelMessage, profile: ModelProfile, descriptions: dict
     if not isinstance(message, ModelRequest):
         return message
 
-    def text_for(content: _T) -> _T | str:
-        if (item := _unaccepted_file(content, profile)) is None:
-            return content
-        # What goes back is prose about the file, so it is text whatever the file was. A text-like document is
-        # inlined as its own content instead of described, and that one keeps the media type it came with.
-        media_type = _text_media_type(item) or 'text/plain'
-        if _is_text_bytes(item):
-            description = item.data.decode('utf-8')
-        else:
-            description = descriptions[_identity(item)]
-        return format_inlined_text_file(description, media_type=media_type, identifier=item.identifier)
-
     original_parts = list(message.parts)
     parts: list[ModelRequestPart] = []
     for part in original_parts:
         if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
-            part = replace(part, content=[text_for(item) for item in part.content])
+            part = replace(part, content=[_text_for(item, profile, descriptions) for item in part.content])
         elif isinstance(part, ToolReturnPart) and part.files:
-            items = [text_for(item) for item in part.content_items()]
+            items = [_text_for(item, profile, descriptions) for item in part.content_items()]
             part = replace(part, content=items if isinstance(part.content, list) else items[0])
         parts.append(part)
     return replace(message, parts=parts) if parts != original_parts else message
+
+
+def _text_for(content: _T, profile: ModelProfile, descriptions: dict[str, str]) -> _T | str:
+    if (item := _unaccepted_file(content, profile)) is None:
+        return content
+    # What goes back is prose about the file, so it is text whatever the file was. A text-like document is
+    # inlined as its own content instead of described, and that one keeps the media type it came with.
+    media_type = _text_media_type(item) or 'text/plain'
+    if _is_text_bytes(item):
+        description = item.data.decode('utf-8')
+    else:
+        description = descriptions[_identity(item)]
+    return format_inlined_text_file(description, media_type=media_type, identifier=item.identifier)
 
 
 def _identity(item: SendableFile) -> str:

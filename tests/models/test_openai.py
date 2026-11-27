@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx2
 import pytest
-from pydantic import AnyUrl, BaseModel, ConfigDict, Discriminator, Field, JsonValue, Tag, TypeAdapter
+from pydantic import AnyUrl, BaseModel, ConfigDict, Discriminator, Field, JsonValue, Tag, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from pydantic_ai import (
@@ -33,6 +33,7 @@ from pydantic_ai import (
     ModelHTTPError,
     ModelProfile,
     ModelRequest,
+    ModelRequestRejectedError,
     ModelResponse,
     ModelRetry,
     ModelServerError,
@@ -55,9 +56,14 @@ from pydantic_ai import (
 )
 from pydantic_ai._json_schema import InlineDefsJsonSchemaTransformer
 from pydantic_ai._utils import is_text_like_media_type as _is_text_like_media_type
-from pydantic_ai.capabilities import AbstractCapability, NativeTool, Thinking, ToolSearch
+from pydantic_ai.capabilities import AbstractCapability, ModelFallback, NativeTool, Thinking, ToolSearch
 from pydantic_ai.direct import model_request as direct_model_request
-from pydantic_ai.exceptions import ContentFilterError
+from pydantic_ai.exceptions import (
+    ContentFilterError,
+    ModelEmptyResponseError,
+    ModelInvalidResponseError,
+    OutputTokenLimitExceeded,
+)
 from pydantic_ai.messages import (
     INVALID_JSON_KEY,
     InstructionPart,
@@ -70,6 +76,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.native_tools import ImageGenerationTool, WebSearchTool
 from pydantic_ai.output import NativeOutput, PromptedOutput, TextOutput, ToolOutput
@@ -105,7 +112,7 @@ from .mock_openai import (
 with try_import() as imports_successful:
     from openai import APIConnectionError, APIError, APIStatusError, AsyncAzureOpenAI, AsyncOpenAI
     from openai.types import chat
-    from openai.types.chat.chat_completion import ChoiceLogprobs
+    from openai.types.chat.chat_completion import Choice, ChoiceLogprobs
     from openai.types.chat.chat_completion_chunk import (
         Choice as ChunkChoice,
         ChoiceDelta,
@@ -126,8 +133,8 @@ with try_import() as imports_successful:
         OpenAIChatModelSettings,
         OpenAIResponsesModel,
         OpenAIResponsesModelSettings,
-        _resolve_openai_image_generation_size,  # pyright: ignore[reportPrivateUsage]
     )
+    from pydantic_ai.models.openai._native_tools import resolve_openai_image_generation_size
     from pydantic_ai.models.openrouter import OpenRouterModel
     from pydantic_ai.models.zai import ZaiModel
     from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer, OpenAISystemPromptRole
@@ -185,14 +192,14 @@ def test_openai_image_generation_size_valid_combinations(
 ) -> None:
     """Test valid combinations of aspect_ratio and size for OpenAI image generation."""
     tool = ImageGenerationTool(aspect_ratio=aspect_ratio, size=size)
-    assert _resolve_openai_image_generation_size(tool) == expected
+    assert resolve_openai_image_generation_size(tool) == expected
 
 
 def test_openai_image_generation_tool_aspect_ratio_invalid() -> None:
     """Test that invalid aspect_ratio raises UserError."""
     tool = ImageGenerationTool(aspect_ratio='16:9')
     with pytest.raises(UserError, match='OpenAI image generation only supports `aspect_ratio` values'):
-        _resolve_openai_image_generation_size(tool)
+        resolve_openai_image_generation_size(tool)
 
 
 async def test_request_simple_success(allow_model_requests: None):
@@ -225,6 +232,7 @@ async def test_request_simple_success(allow_model_requests: None):
                 parts=[TextPart(content='world')],
                 usage=RequestUsage(unmeasured_requests=1),
                 model_name='gpt-4o-123',
+                model_id='openai:gpt-4o',
                 timestamp=IsNow(tz=UTC),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1',
@@ -248,6 +256,7 @@ async def test_request_simple_success(allow_model_requests: None):
                 parts=[TextPart(content='world')],
                 usage=RequestUsage(unmeasured_requests=1),
                 model_name='gpt-4o-123',
+                model_id='openai:gpt-4o',
                 timestamp=IsNow(tz=UTC),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1',
@@ -334,6 +343,7 @@ async def test_response_with_created_timestamp_but_no_provider_details(allow_mod
                 parts=[TextPart(content='world')],
                 usage=RequestUsage(unmeasured_requests=1),
                 model_name='gpt-4o-123',
+                model_id='openai:gpt-4o',
                 timestamp=IsNow(tz=UTC),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1',
@@ -426,6 +436,7 @@ async def test_request_structured_response(allow_model_requests: None):
                 ],
                 usage=RequestUsage(unmeasured_requests=1),
                 model_name='gpt-4o-123',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1',
@@ -536,6 +547,7 @@ async def test_request_tool_call(allow_model_requests: None):
                     output_tokens=1,
                 ),
                 model_name='gpt-4o-123',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1',
@@ -579,6 +591,7 @@ async def test_request_tool_call(allow_model_requests: None):
                     output_tokens=2,
                 ),
                 model_name='gpt-4o-123',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1',
@@ -610,6 +623,7 @@ async def test_request_tool_call(allow_model_requests: None):
                 parts=[TextPart(content='final response')],
                 usage=RequestUsage(unmeasured_requests=1),
                 model_name='gpt-4o-123',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1',
@@ -661,6 +675,144 @@ async def test_stream_text(allow_model_requests: None):
         assert [c async for c in result.stream_text(debounce_by=None)] == snapshot(['hello ', 'hello world'])
         assert result.is_complete
         assert result.usage == snapshot(RunUsage(requests=1, input_tokens=6, output_tokens=3))
+
+
+_LIST_CONTENT_STREAM_UNMAPPED = {
+    'chunks': [
+        {'delta': {'vendor_score': 0.5}, 'content_parts': [{'type': 'reference', 'reference_ids': [1]}]},
+        {'content_parts': [{'type': 'reference', 'reference_ids': [2]}]},
+    ]
+}
+
+
+@pytest.mark.parametrize(
+    'include_unmapped, expected_unmapped',
+    [pytest.param(False, None, id='off'), pytest.param(True, _LIST_CONTENT_STREAM_UNMAPPED, id='on')],
+)
+async def test_stream_text_from_list_content(
+    allow_model_requests: None, include_unmapped: bool, expected_unmapped: dict[str, Any] | None
+):
+    """Some OpenAI-compatible servers stream `delta.content` as a list of parts; only the text parts are mapped.
+
+    With `openai_include_unmapped_response_data`, the rest is kept per chunk, leaving out the fields that are mapped:
+    `reasoning_content`, `annotations`, and the profile's custom thinking field.
+    """
+
+    def list_chunk(content: list[Any], **extra: Any) -> chat.ChatCompletionChunk:
+        return chunk([ChoiceDelta.model_construct(content=content, role='assistant', **extra)])
+
+    stream = [
+        list_chunk(['hello ']),
+        list_chunk([{'type': 'text', 'text': 'world'}, {'type': 'reference', 'reference_ids': [1]}], vendor_score=0.5),
+        list_chunk(
+            [{'type': 'reference', 'reference_ids': [2]}], reasoning_content='', annotations=[], reasoning_text=''
+        ),
+        chunk([]),
+    ]
+    mock_client = MockOpenAI.create_mock_stream(stream)
+    model = OpenAIChatModel(
+        'gpt-4o',
+        provider=OpenAIProvider(openai_client=mock_client),
+        profile=OpenAIModelProfile(openai_chat_thinking_field='reasoning_text'),
+    )
+    settings = OpenAIChatModelSettings(openai_include_unmapped_response_data=include_unmapped)
+
+    async with Agent(model).run_stream('', model_settings=settings) as result:
+        assert [c async for c in result.stream_text(debounce_by=None)] == snapshot(['hello ', 'hello world'])
+
+    response = result.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    assert (response.provider_details or {}).get('unmapped') == expected_unmapped
+
+
+async def test_request_list_content(allow_model_requests: None):
+    """Some OpenAI-compatible servers return `message.content` as a list of parts; only the text parts are mapped."""
+    message = ChatCompletionMessage.model_construct(
+        content=[{'type': 'text', 'text': 'hello '}, {'type': 'reference', 'reference_ids': [1]}, 'world'],
+        role='assistant',
+    )
+    mock_client = MockOpenAI.create_mock(completion_message(message))
+    agent = Agent(OpenAIChatModel('gpt-4o', provider=OpenAIProvider(openai_client=mock_client)))
+
+    result = await agent.run('hello')
+    assert result.output == 'hello world'
+    response = result.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.provider_details == snapshot({'finish_reason': 'stop', 'timestamp': IsDatetime()})
+
+
+async def test_request_unmapped_response_data(allow_model_requests: None):
+    """With `openai_include_unmapped_response_data`, vendor fields and non-text content parts are kept as received."""
+    message = ChatCompletionMessage.model_construct(
+        content=[{'type': 'text', 'text': 'hello'}, {'type': 'reference', 'reference_ids': [1]}],
+        role='assistant',
+        citations=[{'id': 1, 'url': 'https://example.com'}],
+        reasoning_content='thinking',
+        reasoning_text='thinking',
+    )
+    choice = Choice.model_construct(index=0, message=message, finish_reason='stop', stop_reason='eos')
+    completion = chat.ChatCompletion.model_construct(
+        id='123',
+        choices=[choice],
+        created=1704067200,
+        model='gpt-4o-123',
+        object='chat.completion',
+        prompt_filter='none',
+        tool_usage={},
+    )
+    mock_client = MockOpenAI.create_mock(completion)
+    model = OpenAIChatModel(
+        'gpt-4o',
+        provider=OpenAIProvider(openai_client=mock_client),
+        profile=OpenAIModelProfile(openai_chat_thinking_field='reasoning_text'),
+    )
+
+    result = await Agent(model).run(
+        'hello', model_settings=OpenAIChatModelSettings(openai_include_unmapped_response_data=True)
+    )
+
+    response = result.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    # `reasoning_content` and the profile's `reasoning_text` are thinking fields, so they aren't repeated here.
+    assert (response.provider_details or {})['unmapped'] == snapshot(
+        {
+            'response': {'prompt_filter': 'none', 'tool_usage': {}},
+            'choice': {'stop_reason': 'eos'},
+            'message': {'citations': [{'id': 1, 'url': 'https://example.com'}]},
+            'content_parts': [{'type': 'reference', 'reference_ids': [1]}],
+        }
+    )
+
+
+async def test_request_choice_without_message_is_invalid_response(allow_model_requests: None):
+    """Reading list content before validation doesn't preempt the error for a choice with no message."""
+    completion = chat.ChatCompletion.model_construct(
+        id='123',
+        choices=[Choice.model_construct(index=0, message=None, finish_reason='stop')],
+        created=1704067200,
+        model='gpt-4o-123',
+        object='chat.completion',
+    )
+    mock_client = MockOpenAI.create_mock(completion)
+    agent = Agent(OpenAIChatModel('gpt-4o', provider=OpenAIProvider(openai_client=mock_client)))
+
+    with pytest.raises(UnexpectedModelBehavior, match='Invalid response from openai chat completions endpoint'):
+        await agent.run('hello')
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_openai_service_tier_fast(allow_model_requests: None, openai_api_key: str) -> None:
+    model = OpenAIChatModel('gpt-6.1-sol', provider=OpenAIProvider(api_key=openai_api_key))
+    result = await Agent(model).run('Say hi.', model_settings=OpenAIChatModelSettings(openai_service_tier='fast'))
+    assert (result.response.provider_details or {}).get('service_tier') == 'fast'
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_openai_service_tier_ultrafast_rejected_on_chat(allow_model_requests: None, openai_api_key: str) -> None:
+    """The setting's type allows `ultrafast` here because the Responses settings inherit it; OpenAI rejects it."""
+    model = OpenAIChatModel('gpt-6.1-sol', provider=OpenAIProvider(api_key=openai_api_key))
+    with pytest.raises(ModelHTTPError, match='Invalid service_tier argument'):
+        await Agent(model).run('Say hi.', model_settings=OpenAIChatModelSettings(openai_service_tier='ultrafast'))
 
 
 def test_service_tier_comes_from_response(allow_model_requests: None) -> None:
@@ -734,6 +886,7 @@ async def test_stream_text_finish_reason(allow_model_requests: None):
                     parts=[TextPart(content='hello world.')],
                     usage=RequestUsage(input_tokens=6, output_tokens=3),
                     model_name='gpt-4o-123',
+                    model_id='openai:gpt-4o',
                     timestamp=IsDatetime(),
                     provider_name='openai',
                     provider_url='https://api.openai.com/v1',
@@ -770,6 +923,7 @@ async def test_stream_text_no_created_timestamp(allow_model_requests: None):
                 parts=[TextPart(content='hello world.')],
                 usage=RequestUsage(input_tokens=6, output_tokens=3),
                 model_name='gpt-4o-123',
+                model_id='openai:gpt-4o',
                 timestamp=IsNow(tz=UTC),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1',
@@ -1369,7 +1523,7 @@ async def test_image_url_force_download_chat() -> None:
     """Test that force_download=True calls download_item for ImageUrl in OpenAIChatModel."""
     m = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.openai.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.openai._chat_model.download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
             'content_type': 'image/png',
@@ -1402,7 +1556,7 @@ async def test_image_url_no_force_download_chat() -> None:
     """Test that force_download=False does not call download_item for ImageUrl in OpenAIChatModel."""
     m = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.openai.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.openai._chat_model.download_item', new_callable=AsyncMock) as mock_download:
         messages = [
             ModelRequest(
                 parts=[
@@ -1429,7 +1583,7 @@ async def test_document_url_force_download_responses() -> None:
     """Test that force_download=True calls download_item for DocumentUrl in OpenAIResponsesModel."""
     m = OpenAIResponsesModel('gpt-4.5-nano', provider=OpenAIProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.openai.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.openai._responses_model.download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': 'data:application/pdf;base64,JVBERi0xLjQK',
             'data_type': 'pdf',
@@ -1462,7 +1616,7 @@ async def test_document_url_no_force_download_responses() -> None:
     """Test that force_download=False does not call download_item for DocumentUrl in OpenAIResponsesModel."""
     m = OpenAIResponsesModel('gpt-4.5-nano', provider=OpenAIProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.openai.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.openai._responses_model.download_item', new_callable=AsyncMock) as mock_download:
         messages = [
             ModelRequest(
                 parts=[
@@ -1489,7 +1643,7 @@ async def test_audio_url_force_download_responses() -> None:
     """Test that force_download=True calls download_item for AudioUrl in OpenAIResponsesModel."""
     m = OpenAIResponsesModel('gpt-4.5-nano', provider=OpenAIProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.openai.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.openai._responses_model.download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': 'data:audio/mp3;base64,SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2',
             'data_type': 'mp3',
@@ -1556,6 +1710,7 @@ async def test_image_url_tool_response(allow_model_requests: None, openai_api_ke
                     cost=Decimal('0.000225'),
                 ),
                 model_name='gpt-4o-2024-08-06',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
@@ -1600,6 +1755,7 @@ async def test_image_url_tool_response(allow_model_requests: None, openai_api_ke
                     cost=Decimal('0.0013375'),
                 ),
                 model_name='gpt-4o-2024-08-06',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
@@ -1739,6 +1895,7 @@ async def test_yaml_document_as_binary_content_input(allow_model_requests: None,
                     cost=Decimal('0.0009075'),
                 ),
                 model_name='gpt-4o-2024-08-06',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
@@ -1815,6 +1972,7 @@ Each of these interpretations would depend on the broader context in which this 
                     cost=Decimal('0.0021625'),
                 ),
                 model_name='gpt-4o-2024-08-06',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
@@ -1870,6 +2028,7 @@ async def test_yaml_document_url_input(
                     cost=Decimal('0.00806'),
                 ),
                 model_name='gpt-4o-2024-08-06',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
@@ -2423,6 +2582,7 @@ async def test_message_history_can_start_with_model_response(allow_model_request
                     cost=Decimal('0.0000252'),
                 ),
                 model_name='gpt-4.1-mini-2025-04-14',
+                model_id='openai:gpt-4.1-mini',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
@@ -2476,6 +2636,220 @@ async def test_openai_store_true(allow_model_requests: None):
     # Verify the store parameter was passed to the mock
     kwargs = get_mock_chat_completion_kwargs(mock_client)[0]
     assert kwargs.get('store') is True
+
+
+class _Forecast(BaseModel):
+    city: str
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('tool_kind', ['function', 'output'])
+async def test_chat_completions_tools_with_reasoning_rejected_before_send(
+    allow_model_requests: None, tool_kind: Literal['function', 'output'], stream: bool
+) -> None:
+    """GPT-6 rejects any tool while reasoning is on over Chat Completions, so the guard fires before sending.
+
+    A unit test: the recorded 400 is pinned by
+    `test_chat_completions_function_tools_with_reasoning_provider_400_without_flag`, and this asserts that no request
+    is made, which a cassette can't show. Output tools go out as function tools, and the API rejects them the same way.
+    """
+    mock_client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='unused', role='assistant')))
+    m = OpenAIChatModel('gpt-6-luna', provider=OpenAIProvider(openai_client=mock_client))
+    if tool_kind == 'function':
+        agent = Agent(m)
+
+        @agent.tool_plain
+        def get_temperature(city: str) -> str:
+            return f'{city}: 21°C'  # pragma: no cover
+
+    else:
+        agent = Agent(m, output_type=_Forecast)
+
+    with pytest.raises(ModelRequestRejectedError) as exc_info:
+        if stream:
+            async with agent.run_stream('What is the temperature in Tokyo?'):
+                pass  # pragma: no cover
+        else:
+            await agent.run('What is the temperature in Tokyo?')
+
+    assert str(exc_info.value) == snapshot(
+        "OpenAI rejects tools, output tools included, while reasoning is enabled on 'gpt-6-luna' over Chat Completions. Use `OpenAIResponsesModel`, or disable reasoning with `thinking=False` instead."
+    )
+    assert get_mock_chat_completion_kwargs(mock_client) == []
+
+
+async def test_chat_completions_tools_with_reasoning_rejection_falls_back(allow_model_requests: None) -> None:
+    """`FallbackModel` falls back on the guard's error by default, as it does on the API's 400.
+
+    A unit test: the guard fires before any request, so there is nothing to record.
+    """
+    mock_client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='unused', role='assistant')))
+    primary = OpenAIChatModel('gpt-6-luna', provider=OpenAIProvider(openai_client=mock_client))
+    backup = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('from backup')]), model_name='backup')
+    agent = Agent(FallbackModel(primary, backup))
+
+    @agent.tool_plain
+    def get_temperature(city: str) -> str:
+        return f'{city}: 21°C'  # pragma: no cover
+
+    result = await agent.run('What is the temperature in Tokyo?')
+
+    assert result.output == 'from backup'
+    assert get_mock_chat_completion_kwargs(mock_client) == []
+
+
+@pytest.mark.parametrize(
+    'model_name, thinking_false_remedy',
+    [
+        pytest.param('gpt-6-luna', True, id='gpt-6-luna'),
+        pytest.param('gpt-6-sol', True, id='gpt-6-sol'),
+        pytest.param('gpt-6.1-terra', True, id='gpt-6.1-terra'),
+        # On these, `thinking=False` maps to the lowest effort, so it is not a way out.
+        pytest.param('gpt-6-astra', False, id='gpt-6-astra'),
+        pytest.param('gpt-6.1-sol', False, id='gpt-6.1-sol'),
+    ],
+)
+async def test_chat_completions_function_tools_reasoning_error_remedy_copy_per_id(
+    allow_model_requests: None, model_name: str, thinking_false_remedy: bool
+) -> None:
+    """The error always names `OpenAIResponsesModel`, suggesting `thinking=False` only where 'none' is accepted.
+
+    A unit test: the guard fires before any request, so there is nothing to record.
+    """
+    mock_client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='unused', role='assistant')))
+    m = OpenAIChatModel(model_name, provider=OpenAIProvider(openai_client=mock_client))
+    agent = Agent(m)
+
+    @agent.tool_plain
+    def echo(text: str) -> str:
+        return text  # pragma: no cover
+
+    with pytest.raises(ModelRequestRejectedError, match='OpenAIResponsesModel') as exc_info:
+        await agent.run('echo')
+
+    assert ('thinking=False' in str(exc_info.value)) == thinking_false_remedy
+
+
+async def test_chat_completions_function_tools_explicit_effort_error_names_effort_none(
+    allow_model_requests: None,
+) -> None:
+    """With an explicit `openai_reasoning_effort`, which wins over `thinking`, the error names `'none'` for it instead.
+
+    Setting it lets the tools through. A unit test of the request shape: the guard fires before any request, and live,
+    gpt-6-luna accepts a tool with `reasoning_effort='none'`.
+    """
+    mock_client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='done', role='assistant')))
+    m = OpenAIChatModel('gpt-6-luna', provider=OpenAIProvider(openai_client=mock_client))
+    agent = Agent(m)
+
+    @agent.tool_plain
+    def echo(text: str) -> str:
+        return text  # pragma: no cover
+
+    with pytest.raises(ModelRequestRejectedError) as exc_info:
+        await agent.run('echo', model_settings=OpenAIChatModelSettings(openai_reasoning_effort='low', thinking=False))
+
+    assert str(exc_info.value) == snapshot(
+        "OpenAI rejects tools, output tools included, while reasoning is enabled on 'gpt-6-luna' over Chat Completions. Use `OpenAIResponsesModel`, or set `openai_reasoning_effort='none'` instead."
+    )
+    assert get_mock_chat_completion_kwargs(mock_client) == []
+
+    result = await agent.run('echo', model_settings=OpenAIChatModelSettings(openai_reasoning_effort='none'))
+    assert result.output == 'done'
+    kwargs = get_mock_chat_completion_kwargs(mock_client)[0]
+    assert kwargs.get('reasoning_effort') == 'none'
+    assert kwargs.get('tools')
+
+
+@pytest.mark.parametrize(
+    'model_name, thinking_false_escapes',
+    [
+        pytest.param('gpt-6-luna', True, id='gpt-6-luna'),
+        pytest.param('gpt-6-sol', True, id='gpt-6-sol'),
+        pytest.param('gpt-6.1-terra', True, id='gpt-6.1-terra'),
+        # `thinking=False` resolves to the lowest effort here, so the guard must still fire.
+        pytest.param('gpt-6-astra', False, id='gpt-6-astra'),
+        pytest.param('gpt-6.1-sol', False, id='gpt-6.1-sol'),
+    ],
+)
+async def test_chat_completions_function_tools_thinking_false_escapes_on_none_supported_id(
+    allow_model_requests: None, model_name: str, thinking_false_escapes: bool
+) -> None:
+    """`thinking=False` lets function tools through where 'none' is accepted, and never where efforts are pinned.
+
+    A unit test of the request shape: live, these models accept tools with `reasoning_effort='none'`, and reject
+    them with `'low'`, which is what `thinking=False` sends on the pinned-effort models.
+    """
+    mock_client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='done', role='assistant')))
+    m = OpenAIChatModel(model_name, provider=OpenAIProvider(openai_client=mock_client))
+    agent = Agent(m, capabilities=[Thinking(effort=False)])
+
+    @agent.tool_plain
+    def echo(text: str) -> str:
+        return text  # pragma: no cover
+
+    if thinking_false_escapes:
+        result = await agent.run('echo')
+        assert result.output == 'done'
+        kwargs = get_mock_chat_completion_kwargs(mock_client)[0]
+        assert kwargs.get('reasoning_effort') == 'none'
+        assert kwargs.get('tools')
+    else:
+        with pytest.raises(ModelRequestRejectedError, match='OpenAIResponsesModel'):
+            await agent.run('echo')
+        assert get_mock_chat_completion_kwargs(mock_client) == []
+
+
+async def test_chat_completions_function_tools_unflagged_id_unaffected(allow_model_requests: None) -> None:
+    """An unflagged reasoning model keeps sending function tools with reasoning on.
+
+    A unit test of the request shape: live, gpt-5.2 accepts a function tool with `reasoning_effort='low'`.
+    """
+    mock_client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='hello', role='assistant')))
+    m = OpenAIChatModel('gpt-5.2', provider=OpenAIProvider(openai_client=mock_client))
+    agent = Agent(m)
+
+    @agent.tool_plain
+    def echo(text: str) -> str:
+        return text  # pragma: no cover
+
+    result = await agent.run('echo', model_settings=OpenAIChatModelSettings(openai_reasoning_effort='low'))
+    assert result.output == 'hello'
+    kwargs = get_mock_chat_completion_kwargs(mock_client)[0]
+    assert kwargs.get('tools')
+    assert kwargs.get('reasoning_effort') == 'low'
+
+
+async def test_chat_completions_function_tools_with_reasoning_provider_400_without_flag(
+    allow_model_requests: None, openai_api_key: str
+) -> None:
+    """With the flag off, the request goes out and the API's 400 surfaces.
+
+    This is the rejection the flag exists for, recorded live: gpt-6-luna, one function tool, default reasoning.
+    The flag is off on the shared profile OpenAI-compatible endpoints reuse, so they reach the API this way.
+    """
+    m = OpenAIChatModel(
+        'gpt-6-luna',
+        provider=OpenAIProvider(api_key=openai_api_key),
+        profile=OpenAIModelProfile(openai_chat_function_tools_require_reasoning_off=False),
+    )
+    agent = Agent(m)
+
+    @agent.tool_plain
+    def get_temperature(city: str) -> str:
+        return f'{city}: 21°C'  # pragma: no cover
+
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await agent.run('What is the temperature in Tokyo?')
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.body == snapshot(
+        {
+            'message': "Function tools with reasoning_effort are not supported for gpt-6-luna in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.",
+            'type': 'invalid_request_error',
+            'param': 'reasoning_effort',
+            'code': None,
+        }
+    )
 
 
 async def test_user_id(allow_model_requests: None, openai_api_key: str):
@@ -2621,7 +2995,11 @@ async def test_openai_moderation(allow_model_requests: None, openai_api_key: str
 async def test_openai_moderation_stream(allow_model_requests: None, openai_api_key: str):
     """The streaming moderation chunk carries no choices, so it's read before the choice guard."""
     model = OpenAIChatModel('gpt-5', provider=OpenAIProvider(api_key=openai_api_key))
-    settings = OpenAIChatModelSettings(openai_moderation={'model': 'omni-moderation-latest'})
+    # With `openai_include_unmapped_response_data` on, a real OpenAI stream adds nothing: every field it sends, including
+    # the per-chunk `obfuscation` padding, is one the SDK declares, so `provider_details` has no `unmapped` key.
+    settings = OpenAIChatModelSettings(
+        openai_moderation={'model': 'omni-moderation-latest'}, openai_include_unmapped_response_data=True
+    )
     agent = Agent(model=model, model_settings=settings)
 
     async with agent.run_stream('What is the capital of France?') as result:
@@ -3914,6 +4292,7 @@ async def test_openai_instructions(allow_model_requests: None, openai_api_key: s
                     cost=Decimal('0.00014'),
                 ),
                 model_name='gpt-4o-2024-08-06',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
@@ -3974,6 +4353,7 @@ async def test_openai_instructions_with_tool_calls_keep_instructions(allow_model
                     cost=Decimal('0.000044'),
                 ),
                 model_name='gpt-4.1-mini-2025-04-14',
+                model_id='openai:gpt-4.1-mini',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
@@ -4014,6 +4394,7 @@ async def test_openai_instructions_with_tool_calls_keep_instructions(allow_model
                     cost=Decimal('0.000054'),
                 ),
                 model_name='gpt-4.1-mini-2025-04-14',
+                model_id='openai:gpt-4.1-mini',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
@@ -4074,6 +4455,7 @@ async def test_openai_model_thinking_part(allow_model_requests: None, openai_api
                     cost=Decimal('0.0084403'),
                 ),
                 model_name='o3-mini-2025-01-31',
+                model_id='openai:o3-mini',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
@@ -4124,6 +4506,7 @@ async def test_openai_model_thinking_part(allow_model_requests: None, openai_api
                     cost=Decimal('0.0108427'),
                 ),
                 model_name='o3-mini-2025-01-31',
+                model_id='openai:o3-mini',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
@@ -4976,6 +5359,7 @@ async def test_openai_tool_output(allow_model_requests: None, openai_api_key: st
                     cost=Decimal('0.00029'),
                 ),
                 model_name='gpt-4o-2024-08-06',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
@@ -5024,6 +5408,7 @@ async def test_openai_tool_output(allow_model_requests: None, openai_api_key: st
                     cost=Decimal('0.0005825'),
                 ),
                 model_name='gpt-4o-2024-08-06',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
@@ -5100,6 +5485,7 @@ async def test_openai_text_output_function(allow_model_requests: None, openai_ap
                     cost=Decimal('0.000215'),
                 ),
                 model_name='gpt-4o-2024-08-06',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
@@ -5142,6 +5528,7 @@ async def test_openai_text_output_function(allow_model_requests: None, openai_ap
                     cost=Decimal('0.0002575'),
                 ),
                 model_name='gpt-4o-2024-08-06',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
@@ -5158,6 +5545,35 @@ async def test_openai_text_output_function(allow_model_requests: None, openai_ap
             ),
         ]
     )
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_openai_native_output_cut_off_by_max_tokens(
+    allow_model_requests: None, openai_api_key: str, stream: bool
+):
+    """JSON the token limit cut off raises right away instead of re-prompting the model with the same limit."""
+    m = OpenAIChatModel('gpt-4.1-mini', provider=OpenAIProvider(api_key=openai_api_key))
+
+    class City(BaseModel):
+        name: str
+        country: str
+
+    class Cities(BaseModel):
+        cities: list[City]
+
+    agent = Agent(m, output_type=NativeOutput(Cities), model_settings=ModelSettings(max_tokens=20))
+    prompt = 'List the 20 largest cities in the world.'
+
+    with pytest.raises(
+        OutputTokenLimitExceeded,
+        match=r'Model token limit \(20\) exceeded while generating structured output, resulting in incomplete JSON\.',
+    ) as exc_info:
+        if stream:
+            async with agent.run_stream(prompt) as result:
+                await result.get_output()
+        else:
+            await agent.run(prompt)
+    assert isinstance(exc_info.value.__cause__, ValidationError)
 
 
 async def test_openai_native_output(allow_model_requests: None, openai_api_key: str):
@@ -5208,6 +5624,7 @@ async def test_openai_native_output(allow_model_requests: None, openai_api_key: 
                     cost=Decimal('0.0002975'),
                 ),
                 model_name='gpt-4o-2024-08-06',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
@@ -5250,6 +5667,7 @@ async def test_openai_native_output(allow_model_requests: None, openai_api_key: 
                     cost=Decimal('0.00038'),
                 ),
                 model_name='gpt-4o-2024-08-06',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
@@ -5330,6 +5748,7 @@ async def test_openai_native_output_multiple(allow_model_requests: None, openai_
                     cost=Decimal('0.00051'),
                 ),
                 model_name='gpt-4o-2024-08-06',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
@@ -5376,6 +5795,7 @@ async def test_openai_native_output_multiple(allow_model_requests: None, openai_
                     cost=Decimal('0.0007025'),
                 ),
                 model_name='gpt-4o-2024-08-06',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
@@ -5440,6 +5860,7 @@ async def test_openai_prompted_output(allow_model_requests: None, openai_api_key
                     cost=Decimal('0.0003825'),
                 ),
                 model_name='gpt-4o-2024-08-06',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
@@ -5482,6 +5903,7 @@ async def test_openai_prompted_output(allow_model_requests: None, openai_api_key
                     cost=Decimal('0.000435'),
                 ),
                 model_name='gpt-4o-2024-08-06',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
@@ -5550,6 +5972,7 @@ async def test_openai_prompted_output_multiple(allow_model_requests: None, opena
                     cost=Decimal('0.0007925'),
                 ),
                 model_name='gpt-4o-2024-08-06',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
@@ -5596,6 +6019,7 @@ async def test_openai_prompted_output_multiple(allow_model_requests: None, opena
                     cost=Decimal('0.000945'),
                 ),
                 model_name='gpt-4o-2024-08-06',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
@@ -5633,10 +6057,28 @@ async def test_invalid_response(allow_model_requests: None):
     )
     agent = Agent(m)
 
-    with pytest.raises(UnexpectedModelBehavior) as exc_info:
+    with pytest.raises(ModelInvalidResponseError) as exc_info:
         await agent.run('What is the capital of France?')
     assert exc_info.value.message.startswith(
         'Invalid response from openai chat completions endpoint: 4 validation errors for ChatCompletion'
+    )
+    assert isinstance(exc_info.value, UnexpectedModelBehavior)
+    assert exc_info.value.body == snapshot(
+        {
+            'id': None,
+            'choices': None,
+            'created': 0,
+            'model': None,
+            'object': None,
+            'metadata': None,
+            'moderation': None,
+            'service_tier': None,
+            'system_fingerprint': None,
+            'usage': None,
+            'contentType': 'application/json',
+            'method': 'POST',
+            'pathname': '/bin/content-type/application/json/chat/completions',
+        }
     )
 
 
@@ -5647,11 +6089,53 @@ async def test_text_response(allow_model_requests: None):
     )
     agent = Agent(m)
 
-    with pytest.raises(UnexpectedModelBehavior) as exc_info:
+    with pytest.raises(ModelInvalidResponseError) as exc_info:
         await agent.run('What is the capital of France?')
     assert exc_info.value.message == snapshot(
         'Invalid response from openai chat completions endpoint, expected JSON data'
     )
+    assert isinstance(exc_info.value, UnexpectedModelBehavior)
+    assert isinstance(exc_info.value.body, str)
+
+
+async def test_empty_choices_raise_model_empty_response_error(allow_model_requests: None):
+    """A completion without choices is a model error rather than an `IndexError`.
+
+    Mocked because no provider returns a completion without choices on demand.
+
+    https://github.com/pydantic/pydantic-ai/issues/7909
+    """
+    response = completion_message(ChatCompletionMessage(content='unused', role='assistant'))
+    response.choices = []
+    m = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(openai_client=MockOpenAI.create_mock(response)))
+
+    with pytest.raises(
+        ModelEmptyResponseError, match='Empty response from openai chat completions endpoint'
+    ) as exc_info:
+        await Agent(m).run('hello')
+    assert exc_info.value.body == snapshot(
+        {
+            'id': '123',
+            'choices': [],
+            'created': 1704067200,
+            'model': 'gpt-4o-123',
+            'object': 'chat.completion',
+            'metadata': None,
+            'moderation': None,
+            'service_tier': None,
+            'system_fingerprint': None,
+            'usage': None,
+        }
+    )
+
+
+async def test_empty_stream_raises_model_empty_response_error(allow_model_requests: None):
+    """Mocked because no provider sends an empty stream on demand."""
+    m = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(openai_client=MockOpenAI.create_mock_stream([[]])))
+
+    with pytest.raises(ModelEmptyResponseError, match='Streamed response ended without content or tool calls'):
+        async with Agent(m).run_stream('hello'):
+            pass
 
 
 async def test_empty_response_skipped_in_history(allow_model_requests: None):
@@ -5697,6 +6181,7 @@ async def test_empty_response_skipped_in_history(allow_model_requests: None):
                 parts=[],
                 usage=RequestUsage(unmeasured_requests=1),
                 model_name='gpt-4o-123',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1',
@@ -5726,6 +6211,7 @@ async def test_empty_response_skipped_in_history(allow_model_requests: None):
                 parts=[TextPart(content='hello back')],
                 usage=RequestUsage(unmeasured_requests=1),
                 model_name='gpt-4o-123',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1',
@@ -6405,7 +6891,8 @@ AUTO_THINKING_BACKFILL_CASES = [
         ],
         assistant_turns=snapshot([{'tool_calls': ['get_weather']}]),
     ),
-    # An `OpenAIResponsesModel` reasoning item replayed through Chat: its id is not a Chat thinking field.
+    # An `OpenAIResponsesModel` reasoning item replayed through Chat: its id is not a Chat thinking field,
+    # so it goes back as tags in `content` and the request carries no field to backfill.
     AutoThinkingBackfillCase(
         id='responses_reasoning_id',
         history=[
@@ -6420,7 +6907,7 @@ AUTO_THINKING_BACKFILL_CASES = [
         ],
         assistant_turns=snapshot(
             [
-                {'tool_calls': ['get_weather'], 'rs_0123abcd': 'Paris first.'},
+                {'tool_calls': ['get_weather']},
                 {'tool_calls': ['get_weather']},
             ]
         ),
@@ -6456,8 +6943,9 @@ async def test_auto_mode_thinking_backfill(allow_model_requests: None, case: Aut
 
     DeepSeek in thinking mode 400s on a tool-calling assistant turn after the last user message that omits
     `reasoning_content`, and a generic OpenAI-compatible provider leaves the mode at `'auto'`. The negative
-    cases pin what stays unchanged: earlier user turns, a request carrying no thinking field or two of them,
-    and a key that isn't a Chat thinking field. A mock transport stands in for a cassette because the claim is
+    cases pin what stays unchanged: earlier user turns, and a request carrying no thinking field or two of
+    them. Thinking whose id isn't a Chat thinking field goes back as tags in `content`, so those requests
+    carry no field to backfill. A mock transport stands in for a cassette because the claim is
     the request each synthetic history produces, which no provider response affects;
     `test_deepseek.py::test_deepseek_auto_mode_thinking_backfill` is the live counterpart.
     """
@@ -6493,6 +6981,82 @@ async def test_auto_mode_thinking_backfill(allow_model_requests: None, case: Aut
             extra = {key: value for key, value in sent.items() if key not in ('role', 'content', 'tool_calls')}
             assistant_turns.append({'tool_calls': tool_names, **extra})
     assert assistant_turns == case.assistant_turns
+
+
+@pytest.mark.vcr(ignore_hosts=['gateway.example'])
+@pytest.mark.parametrize(
+    'thinking,profile,replayed',
+    [
+        pytest.param(
+            _thinking('Paris first.', id='rs_0123abcd'),
+            None,
+            snapshot([{'role': 'assistant', 'content': '<think>\nParis first.\n</think>\n\nRain in Paris.'}]),
+            id='summary',
+        ),
+        pytest.param(
+            ThinkingPart(content='', id='rs_0123abcd', signature='<encrypted>', provider_name='openai'),
+            None,
+            snapshot([{'role': 'assistant', 'content': 'Rain in Paris.'}]),
+            id='encrypted_only',
+        ),
+        pytest.param(
+            _thinking('Paris first.', id='rs_0123abcd'),
+            OpenAIModelProfile(openai_chat_thinking_field='reasoning_text'),
+            snapshot([{'role': 'assistant', 'content': '<think>\nParis first.\n</think>\n\nRain in Paris.'}]),
+            id='configured_field',
+        ),
+        pytest.param(
+            _thinking('Paris first.', id='rs_0123abcd'),
+            OpenAIModelProfile(mimics_assistant_message_formatting=True),
+            snapshot(
+                [
+                    {'role': 'user', 'content': '<assistant_thinking>\nParis first.\n</assistant_thinking>'},
+                    {'role': 'assistant', 'content': 'Rain in Paris.'},
+                ]
+            ),
+            id='user_turn',
+        ),
+    ],
+)
+async def test_auto_mode_replayed_responses_reasoning(
+    allow_model_requests: None,
+    thinking: ThinkingPart,
+    profile: OpenAIModelProfile | None,
+    replayed: list[dict[str, JsonValue]],
+):
+    """`'auto'` sends a replayed `OpenAIResponsesModel` reasoning item back as tags, never as a field named by its id.
+
+    Responses stores a reasoning item as a `ThinkingPart` whose id is the item id (`rs_...`), and both models share
+    the `'openai'` system, but Chat Completions has no such field. A profile that names its own thinking field
+    sends the item as tags too, because the id doesn't match that field, and a profile with
+    `mimics_assistant_message_formatting` sends those tags in a user turn ahead of the assistant message. The assertion
+    leaves out system messages and the two prompts. A mock transport stands in for a cassette
+    for the reason `test_auto_mode_thinking_backfill` gives.
+    """
+    request_bodies: list[bytes] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        request_bodies.append(request.content)
+        return httpx2.Response(
+            200,
+            json=completion_message(ChatCompletionMessage(content='Sunny.', role='assistant')).model_dump(mode='json'),
+        )
+
+    history: list[ModelMessage] = [
+        _WEATHER_PROMPT,
+        ModelResponse(parts=[thinking, TextPart('Rain in Paris.')], provider_name='openai'),
+    ]
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        model = OpenAIChatModel(
+            'deepseek-v4-flash',
+            provider=OpenAIProvider(base_url='https://gateway.example/v1', api_key='test', http_client=client),
+            profile=profile,
+        )
+        await Agent(model).run('What about London?', message_history=history)
+
+    body = TypeAdapter(dict[str, JsonValue]).validate_json(request_bodies[0])
+    assert [msg for msg in json_objects(body['messages']) if msg['role'] != 'system'][1:-1] == replayed
 
 
 async def test_openai_custom_reasoning_field_not_sending(allow_model_requests: None):
@@ -6829,6 +7393,7 @@ def test_azure_prompt_filter_error(allow_model_requests: None) -> None:
                     'cost': '0.000',
                 },
                 'model_name': 'gpt-5-mini',
+                'model_id': 'azure:gpt-5-mini',
                 'timestamp': IsStr(),
                 'kind': 'response',
                 'provider_name': 'azure',
@@ -7040,6 +7605,45 @@ async def test_openai_response_filter_with_partial_content(allow_model_requests:
 
     result = await agent.run('hello')
     assert result.output == 'Partial'
+
+
+@pytest.mark.parametrize('model_type', ['chat', 'responses'])
+@pytest.mark.vcr(ignore_hosts=['example.openai.azure.com'])
+async def test_azure_prompt_filter_error_stream(
+    allow_model_requests: None, model_type: Literal['chat', 'responses']
+) -> None:
+    """Azure rejects a filtered prompt with a 400 before a stream opens, which raises `ContentFilterError` as in `run()`."""
+    error = {
+        'code': 'content_filter',
+        'message': 'The content was filtered.',
+        'innererror': {
+            'code': 'ResponsibleAIPolicyViolation',
+            'content_filter_result': {'hate': {'filtered': True, 'severity': 'high'}},
+        },
+    }
+
+    async with AsyncAzureOpenAI(
+        api_version='2024-12-01-preview',
+        azure_endpoint='https://example.openai.azure.com/',
+        api_key='test',
+        http_client=httpx2.AsyncClient(
+            transport=httpx2.MockTransport(lambda request: httpx2.Response(400, json={'error': error}))
+        ),
+    ) as client:
+        model_class = OpenAIChatModel if model_type == 'chat' else OpenAIResponsesModel
+        agent = Agent(model_class('gpt-5-mini', provider=AzureProvider(openai_client=client)))
+
+        with pytest.raises(
+            ContentFilterError, match=r"Content filter triggered. Finish reason: 'content_filter'"
+        ) as exc_info:
+            # The error is raised while the stream is being opened, before an `async with` body would run.
+            await agent.run_stream('bad prompt').__aenter__()
+
+    assert exc_info.value.body is not None
+    assert json.loads(exc_info.value.body)[0]['provider_details'] == {
+        'finish_reason': 'content_filter',
+        'content_filter_result': {'hate': {'filtered': True, 'severity': 'high'}},
+    }
 
 
 def test_azure_400_non_content_filter(allow_model_requests: None) -> None:
@@ -7353,7 +7957,7 @@ async def test_openai_chat_audio_url_default_base64(allow_model_requests: None):
     # Mock download_item to return base64 data
     fake_base64_data = base64.b64encode(b'fake_downloaded_audio').decode('utf-8')
 
-    with patch('pydantic_ai.models.openai.download_item') as mock_download:
+    with patch('pydantic_ai.models.openai._chat_model.download_item') as mock_download:
         mock_download.return_value = {'data': fake_base64_data, 'data_type': 'mp3'}
 
         await agent.run(['Process this audio url', audio_url])
@@ -7385,7 +7989,7 @@ async def test_openai_chat_audio_url_uri_encoding(allow_model_requests: None):
     fake_base64_data = base64.b64encode(b'fake_downloaded_audio').decode('utf-8')
     data_uri = f'data:audio/mpeg;base64,{fake_base64_data}'
 
-    with patch('pydantic_ai.models.openai.download_item') as mock_download:
+    with patch('pydantic_ai.models.openai._chat_model.download_item') as mock_download:
         mock_download.return_value = {'data': data_uri, 'data_type': 'mp3'}
 
         await agent.run(['Process this audio url', audio_url])
@@ -7403,7 +8007,7 @@ async def test_openai_chat_audio_url_uri_encoding(allow_model_requests: None):
 
 
 async def test_openai_tool_choice_required_unsupported_raises_error(allow_model_requests: None):
-    """OpenAI's `_support_tool_forcing` raises when the model profile disables tool forcing.
+    """OpenAI's `support_openai_tool_forcing` raises when the model profile disables tool forcing.
 
     Goes via `direct.model_request` so the agent-level baseline validator is bypassed and
     we actually exercise the OpenAI-specific error path.
@@ -7431,7 +8035,7 @@ async def test_openai_tool_choice_required_unsupported_raises_error(allow_model_
 
 
 async def test_openai_chat_tool_choice_list_unsupported_raises_error(allow_model_requests: None):
-    """tuple-resolved forcing (e.g. `tool_choice=['x']` with extra tools) must also be checked against `_support_tool_forcing`.
+    """tuple-resolved forcing (e.g. `tool_choice=['x']` with extra tools) must also be checked against `support_openai_tool_forcing`.
 
     Regression for https://github.com/pydantic/pydantic-ai/pull/3611#discussion_r3127128012 — the tuple
     branch in `_get_tool_choice` previously sent the forced tool choice without consulting the model
@@ -7701,6 +8305,65 @@ async def test_openai_chat_refusal_streaming(allow_model_requests: None):
     assert response_msg['provider_details']['refusal'] == "I'm sorry, I can't help with that."
 
 
+async def test_openai_chat_refusal_falls_back_with_model_fallback(allow_model_requests: None):
+    """`ModelFallback` falls back by default when the model refuses, and records the refused attempt."""
+    c = completion_message(
+        ChatCompletionMessage(content=None, refusal="I'm sorry, I can't help with that.", role='assistant'),
+    )
+    c.model = 'gpt-4o'
+    m = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(openai_client=MockOpenAI.create_mock(c)))
+    backup = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('from backup')]), model_name='backup')
+    agent = Agent(m, capabilities=[ModelFallback(backup)])
+
+    result = await agent.run('harmful prompt')
+
+    assert result.output == 'from backup'
+    assert [(a.model_name, a.outcome) for a in result.response.failed_attempts or []] == [('gpt-4o', 'rejected')]
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_openai_chat_cut_off_response_with_model_fallback(
+    allow_model_requests: None, openai_api_key: str, stream: bool
+):
+    """`ModelFallback` falls back by default when a response reaches `max_tokens`; a streamed one is accepted as is."""
+    m = OpenAIChatModel('gpt-4.1-mini', provider=OpenAIProvider(api_key=openai_api_key))
+    backup = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('from backup')]), model_name='backup')
+    agent = Agent(m, capabilities=[ModelFallback(backup)], model_settings=ModelSettings(max_tokens=5))
+    prompt = 'Describe the history of Paris in three paragraphs.'
+
+    if stream:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            async with agent.run_stream(prompt) as result:
+                output = await result.get_output()
+        assert output == snapshot('Paris, the capital of')
+        assert result.response.finish_reason == 'length'
+    else:
+        result = await agent.run(prompt)
+        assert result.output == 'from backup'
+        assert [(a.model_name, a.outcome) for a in result.response.failed_attempts or []] == [
+            ('gpt-4.1-mini-2025-04-14', 'rejected')
+        ]
+
+
+async def test_openai_chat_streamed_refusal_with_model_fallback(allow_model_requests: None):
+    """A streamed refusal is only known once it has been streamed, so it's accepted, without a warning."""
+    stream = [
+        chunk([ChoiceDelta(refusal="I'm sorry, ", role='assistant')]),
+        chunk([ChoiceDelta(refusal="I can't help with that.")]),
+        chunk([ChoiceDelta()], finish_reason='stop'),
+    ]
+    m = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(openai_client=MockOpenAI.create_mock_stream(stream)))
+    backup = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('from backup')]), model_name='backup')
+    agent = Agent(m, capabilities=[ModelFallback(backup)])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        with pytest.raises(ContentFilterError, match='Content filter triggered'):
+            async with agent.run_stream('harmful prompt'):
+                pass
+
+
 async def test_stream_cancel(allow_model_requests: None):
     stream = [text_chunk('hello '), text_chunk('world'), chunk([])]
     mock_client = MockOpenAI.create_mock_stream(stream)
@@ -7726,6 +8389,7 @@ async def test_stream_cancel(allow_model_requests: None):
                 parts=[TextPart(content='hello ')],
                 usage=RequestUsage(input_tokens=2, output_tokens=1),
                 model_name='gpt-4o-123',
+                model_id='openai:gpt-4o',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1',

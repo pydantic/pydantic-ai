@@ -10,6 +10,7 @@ import re
 import warnings
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import KW_ONLY, dataclass, field
+from decimal import Decimal
 from typing import Literal
 from uuid import uuid4
 
@@ -20,6 +21,7 @@ from ..._utils import now_utc
 from ..._uuid import uuid7
 from ...exceptions import RunCancelled
 from ...messages import (
+    CapabilityLoadDeltaEvent,
     CompactionPart,
     CustomEvent,
     EnqueuedMessagesEvent,
@@ -41,7 +43,13 @@ from ...messages import (
 from ...output import OutputDataT
 from ...tools import AgentDepsT, DeferredToolRequests
 from .. import SSE_CONTENT_TYPE, NativeEvent, UIEventStream
-from .._adapter import compaction_payload, enqueued_messages_for_client, model_settings_delta_payload
+from .._adapter import (
+    capability_load_delta_payload,
+    compaction_payload,
+    enqueued_messages_for_client,
+    model_settings_delta_payload,
+    tool_availability_delta_payload,
+)
 from .._utils import MCP_APPS_UI_TYPE, mcp_app_ui_payload
 from ._interrupt import (
     HAS_INTERRUPTS,
@@ -58,6 +66,7 @@ from ._lifecycle_1_0 import (
 from ._utils import (
     ACTIVITY_EVENTS_VERSION,
     BUILTIN_TOOL_CALL_ID_PREFIX,
+    CAPABILITY_LOAD_DELTA_ACTIVITY_TYPE,
     COMPACTION_ACTIVITY_TYPE,
     DEFAULT_AG_UI_VERSION,
     ENQUEUED_MESSAGES_ACTIVITY_TYPE,
@@ -220,7 +229,8 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
             return False
         # The spec's grammar is `MAJOR.MINOR`; `parse_ag_ui_version` is too lenient, as it tolerates suffixes.
         match = re.fullmatch(r'(\d+)\.(\d+)', declared)
-        return match is None or (int(match[1]), int(match[2])) >= LIFECYCLE_1_0_VERSION
+        # `Decimal`, not `int`: `int` refuses a string of more than 4,300 digits.
+        return match is None or tuple(map(Decimal, match.groups())) >= tuple(map(Decimal, LIFECYCLE_1_0_VERSION))
 
     @property
     def _event_encoder(self) -> EventEncoder:
@@ -305,7 +315,7 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
         if isinstance(output, DeferredToolRequests):
             if output.approvals:
                 return RunFinishedInterruptOutcome(
-                    interrupts=[approval_to_interrupt(call, output.metadata) for call in output.approvals],
+                    interrupts=[approval_to_interrupt(call, output) for call in output.approvals],
                 )
             if output.calls and self._emit_1_0_outcomes:
                 # Every call the run left for the client to execute has no `TOOL_CALL_RESULT` yet.
@@ -362,7 +372,7 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
 
     async def handle_thinking_delta(self, delta: ThinkingPartDelta) -> AsyncIterator[BaseEvent]:
         if not delta.content_delta:
-            return  # pragma: no cover
+            return
 
         assert self._reasoning_message_id is not None, (
             'handle_thinking_start must be called before handle_thinking_delta'
@@ -478,6 +488,18 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
         async for e in self._handle_tool_result(event.part):
             yield e
 
+    async def handle_capability_load_delta(self, event: CapabilityLoadDeltaEvent) -> AsyncIterator[BaseEvent]:
+        if parse_ag_ui_version(self.ag_ui_version) < ACTIVITY_EVENTS_VERSION:
+            return
+
+        from ag_ui.core import ActivitySnapshotEvent
+
+        yield ActivitySnapshotEvent(
+            message_id=str(uuid4()),
+            activity_type=CAPABILITY_LOAD_DELTA_ACTIVITY_TYPE,
+            content=capability_load_delta_payload(event.part),
+        )
+
     async def handle_model_settings_delta(self, event: ModelSettingsDeltaEvent) -> AsyncIterator[BaseEvent]:
         if parse_ag_ui_version(self.ag_ui_version) < ACTIVITY_EVENTS_VERSION:
             return
@@ -500,7 +522,7 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
         yield ActivitySnapshotEvent(
             message_id=str(uuid4()),
             activity_type=TOOL_AVAILABILITY_DELTA_ACTIVITY_TYPE,
-            content={'added': part.tools_added, 'tool_call_id': part.tool_call_id},
+            content=tool_availability_delta_payload(part),
         )
 
     async def handle_compaction(self, part: CompactionPart) -> AsyncIterator[BaseEvent]:
@@ -515,7 +537,7 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
         yield ActivitySnapshotEvent(
             message_id=str(uuid4()),
             activity_type=COMPACTION_ACTIVITY_TYPE,
-            content=compaction_payload(part),
+            content=compaction_payload(part, canonical_system=self._canonical_system_for(part.provider_name)),
         )
 
     async def handle_file(self, part: FilePart) -> AsyncIterator[BaseEvent]:
@@ -542,7 +564,10 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
         if not enqueued:
             return
         messages = AGUIAdapter.dump_messages(
-            enqueued, ag_ui_version=self.ag_ui_version, preserve_file_data=self.preserve_file_data
+            enqueued,
+            ag_ui_version=self.ag_ui_version,
+            preserve_file_data=self.preserve_file_data,
+            default_ui_visibility=self.default_ui_visibility,
         )
         yield ActivitySnapshotEvent(
             message_id=event.enqueue_id,

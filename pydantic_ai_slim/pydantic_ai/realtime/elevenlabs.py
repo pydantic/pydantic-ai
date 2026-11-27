@@ -17,7 +17,7 @@ does:
   [`elevenlabs_language`][pydantic_ai.realtime.elevenlabs.ElevenLabsRealtimeModelSettings.elevenlabs_language]);
 - voices are ElevenLabs voices, set with
   [`elevenlabs_voice`][pydantic_ai.realtime.elevenlabs.ElevenLabsRealtimeModelSettings.elevenlabs_voice];
-- `response.done` carries no usage, so sessions report no token counts;
+- `response.done` carries no usage, so sessions count these responses as unmeasured;
 - `conversation.item.delete` is not implemented, so `openai_prune_tool_items` is ignored;
 - images are dropped from user messages, and seeded history can only carry text;
 - text output (`output_modalities: ['text']`) ignores audio input altogether, so `output_modality='text'` is
@@ -256,6 +256,7 @@ class ElevenLabsRealtimeConnection(OpenAIRealtimeConnection):
 
     _provider_name = 'elevenlabs'
     _provider_label = 'ElevenLabs Realtime'
+    _omits_response_usage: ClassVar[bool] = True
     # Images are dropped from conversation items, so there is nowhere for a tool result's images to go.
     _supports_tool_result_images = False
     _keep_alive_after: ClassVar[float | None] = 45.0
@@ -280,6 +281,7 @@ class ElevenLabsRealtimeConnection(OpenAIRealtimeConnection):
         keep_tool_items: AbstractSet[str] = frozenset(),
         manual_turns: bool = False,
         strip_audio_tags: bool = True,
+        session_config: dict[str, Any] | None = None,
     ) -> None:
         # ElevenLabs transcribes every spoken turn, so its transcripts arrive (and belong in history) even when
         # `input_transcription_model=None` asked for none.
@@ -296,6 +298,7 @@ class ElevenLabsRealtimeConnection(OpenAIRealtimeConnection):
             prune_tool_items=prune_tool_items,
             keep_tool_items=keep_tool_items,
             manual_turns=manual_turns,
+            session_config=session_config,
         )
         # Semantic VAD commits the speech it hears on its own, unless turn detection is off.
         self._lifecycle: _ElevenLabsLifecycle = _ElevenLabsLifecycle(server_vad=not manual_turns)
@@ -353,7 +356,7 @@ class ElevenLabsRealtimeConnection(OpenAIRealtimeConnection):
                     # A reconnect replaces the socket, and the clock restarts with it.
                 self._last_sent = loop.time()
                 idle = 0.0
-            await asyncio.sleep(after - idle)
+            await asyncio.sleep(after - idle)  # noqa: TID251  (not converted to anyio yet)
 
     async def _send_event(self, event: dict[str, Any]) -> None:
         await super()._send_event(event)
@@ -608,6 +611,7 @@ class ElevenLabsRealtimeModel(OpenAIRealtimeModel):
             keep_tool_items=settings.get('openai_keep_tool_items', frozenset()),
             manual_turns=config_has_manual_turns(session_config),
             strip_audio_tags=cast(ElevenLabsRealtimeModelSettings, settings).get('elevenlabs_strip_audio_tags', True),
+            session_config=session_config,
         )
 
     async def _webrtc_headers(self) -> dict[str, str]:
