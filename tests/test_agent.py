@@ -3114,6 +3114,9 @@ def test_output_type_union_new_type_over_uncheckable_alias_member(
     a generic type alias, matches no value instead of raising `TypeError`. Picking it returns the validated argument
     without running the function, and error recovery or a hook replacing the output with another member returns that
     member.
+
+    The `picked` expectation is the current behavior, not a contract: #15113 tracks matching values against type
+    aliases, which would make the function run.
     """
 
     def return_text(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
