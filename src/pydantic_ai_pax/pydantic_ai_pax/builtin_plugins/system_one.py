@@ -12,9 +12,9 @@ from typing import Annotated, TypeVar
 
 from pydantic import Field, TypeAdapter
 
-from pydantic_ai import Agent, Choices, ModelRetry, RunContext
+from pydantic_ai import Agent, AgentRunResult, Choices, ModelRetry, RunContext
 from pydantic_ai.capabilities import AgentCapability, Toolset
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelAPIError, ToolFailed, UnexpectedModelBehavior, UserError
 from pydantic_ai.models import Model
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.toolsets import FunctionToolset
@@ -27,12 +27,22 @@ _PROBABILITIES = TypeAdapter(dict[str, float])
 OutputT = TypeVar('OutputT')
 
 
-def _agent(model: Model, output_type: OutputSpec[OutputT]) -> Agent[None, OutputT]:
+async def _ask(
+    model: Model, output_type: OutputSpec[OutputT], text: str, ctx: RunContext[DepsT]
+) -> AgentRunResult[OutputT]:
+    """One judgment of `text`, counted toward the run's usage and limits; a failure goes back to the model."""
     # One request per judgment: a retry would spend a request the run did not ask for.
     agent = Agent(model, output_type=output_type, retries=0)
     # The text can be anything the agent read, so keep it out of global instrumentation.
     agent.instrument = False
-    return agent
+    # Without limits of its own, the run has none, so the judgment must not apply the default ones.
+    limits = ctx.usage_limits or UsageLimits(request_limit=None)
+    try:
+        return await agent.run(text, usage=ctx.usage, usage_limits=limits)
+    except UserError as error:  # Such as more options than the model takes.
+        raise ModelRetry(str(error)) from error
+    except (ModelAPIError, UnexpectedModelBehavior) as error:  # Such as a server that isn't running.
+        raise ToolFailed(f'`system_one` failed: {type(error).__name__}: {error}') from error
 
 
 def system_one_toolset(model: Model) -> FunctionToolset[DepsT]:
@@ -53,19 +63,12 @@ def system_one_toolset(model: Model) -> FunctionToolset[DepsT]:
                 which one fits, such as 'Which team owns this ticket?'.
             options: Two or more answers to pick from; leave out for a yes/no question.
         """
-        # The run's own limits, as each request counts toward its usage; without them, the run has none.
-        limits = ctx.usage_limits or UsageLimits(request_limit=None)
         if options is None:
-            yes = _agent(model, Annotated[float, Field(ge=0, le=1, description=question)])
-            probability = (await yes.run(text, usage=ctx.usage, usage_limits=limits)).output
-            return {'yes': probability, 'no': 1 - probability}
+            yes = await _ask(model, Annotated[float, Field(ge=0, le=1, description=question)], text, ctx)
+            return {'yes': yes.output, 'no': 1 - yes.output}
         if len(set(options)) < 2:
             raise ModelRetry('Give at least two options, or none for a yes/no question.')
-        choice = _agent(model, Choices(options, description=question))
-        try:
-            result = await choice.run(text, usage=ctx.usage, usage_limits=limits)
-        except UserError as exc:  # Such as more options than the model takes.
-            raise ModelRetry(str(exc)) from exc
+        result = await _ask(model, Choices(options, description=question), text, ctx)
         details = result.response.provider_details
         assert details is not None, 'a decision model reports the probabilities of a pick-one'
         return _PROBABILITIES.validate_python(details['probabilities']['response'])

@@ -11,6 +11,7 @@ from termflow.tui.menu import MenuResult
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.system_one import SystemOneModel
 from pydantic_ai.providers import system_one as system_one_providers
@@ -26,7 +27,7 @@ from pydantic_ai_pax.models.model_options import model_options
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost
 from pydantic_ai_pax.ui.menus.model_menu import model_settings_command
-from tests.pax.decision_models import NAME, StubDecisionModel, decision_host, load_prepared
+from tests.pax.decision_models import NAME, BrokenDecisionModel, StubDecisionModel, decision_host, load_prepared
 from tests.pax.menu_script import Script, make_context, pick, typed
 
 
@@ -134,14 +135,13 @@ async def tool_names(loaded: LoadedPlugin[None]) -> list[str]:
     return names
 
 
-async def ask(arguments: dict[str, JsonValue], *, usage: RunUsage | None = None) -> object:
+async def ask(arguments: dict[str, JsonValue], *, usage: RunUsage | None = None, judge: Model | None = None) -> object:
     """Have a model call `system_one` once with `arguments`, and return what the tool returned.
 
     With `usage`, the run starts from it, under a limit 50 requests above it.
     """
-    loaded = await load_prepared(
-        SystemOnePlugin, decision_host('system_one', decision_model=NAME, judge=StubDecisionModel())
-    )
+    plugin_host = decision_host('system_one', decision_model=NAME, judge=judge or StubDecisionModel())
+    loaded = await load_prepared(SystemOnePlugin, plugin_host)
     returned: list[object] = []
 
     def call(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -189,3 +189,13 @@ async def test_a_single_option_asks_for_more() -> None:
 async def test_more_options_than_the_model_takes_asks_for_fewer() -> None:
     answer = await ask({'text': 'x', 'question': 'Which one?', 'options': [f'option {n}' for n in range(30)]})
     assert isinstance(answer, str) and '26' in answer
+
+
+@pytest.mark.parametrize('choice', [False, True])
+@pytest.mark.usefixtures('allow_model_requests')  # The stub decision model sends nothing.
+async def test_a_failing_decision_model_fails_the_call_not_the_turn(choice: bool) -> None:
+    arguments: dict[str, JsonValue] = {'text': 'x', 'question': 'Which team?'}
+    if choice:
+        arguments['options'] = ['billing', 'bug']
+    answer = await ask(arguments, judge=BrokenDecisionModel())
+    assert answer == '`system_one` failed: UnexpectedModelBehavior: Invalid System One answer.'
