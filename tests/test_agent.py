@@ -2864,6 +2864,59 @@ def test_output_type_union_function_member_runtime_uncheckable_arg(
     assert result.output == expected
 
 
+def union_counts_to_str(counts: dict[str, int]) -> str:
+    return f'counts {len(counts)}'
+
+
+def union_int_to_str(number: int) -> str:
+    return f'int {number}'
+
+
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'output_functions,picks',
+    [
+        pytest.param(
+            [union_point_to_str, union_counts_to_str],
+            [
+                ('UnionPoint', {'x': 1, 'y': 2}, 'point 1,2'),
+                ('union_counts_to_str', {'counts': {'x': 1, 'y': 2}}, 'counts 2'),
+            ],
+            id='typed-dict-arg-next-to-dict-arg',
+        ),
+        pytest.param(
+            [union_user_id_to_str, union_int_to_str],
+            [
+                ('union_user_id_to_str', {'user_id': 5}, 'user 5'),
+                ('union_int_to_str', {'number': 5}, 'int 5'),
+            ],
+            id='new-type-arg-next-to-wrapped-type-arg',
+        ),
+    ],
+)
+def test_output_type_union_function_member_next_to_same_runtime_type_member(
+    output_type_factory: Callable[[Any], Any],
+    output_functions: list[Callable[..., str]],
+    picks: list[tuple[str, dict[str, Any], str]],
+):
+    """A `TypedDict` or `NewType` argument's function runs when the model picks it, and a sibling function whose
+    argument takes the same runtime value (a plain `dict`, the type the `NewType` wraps) runs when the model picks that.
+    """
+    responses = iter(json.dumps({'result': {'kind': kind, 'data': data}}) for kind, data, _ in picks)
+
+    def return_next_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content=next(responses))])
+
+    agent = Agent(FunctionModel(return_next_member), output_type=output_type_factory(output_functions))
+    assert [agent.run_sync('Hello').output for _ in picks] == [expected for _, _, expected in picks]
+
+
 def test_output_type_union_text_fallback_invalid_data_retries():
     """When the union envelope text has the right `kind` but `data` that doesn't match that
     member's schema, validation fails and the model is re-prompted with the validation error.
