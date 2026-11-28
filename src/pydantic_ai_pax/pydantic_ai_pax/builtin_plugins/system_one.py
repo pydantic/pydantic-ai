@@ -28,8 +28,9 @@ OutputT = TypeVar('OutputT')
 
 
 def _agent(model: Model, output_type: OutputSpec[OutputT]) -> Agent[None, OutputT]:
-    agent = Agent(model, output_type=output_type)
-    # The text can be anything the agent read, so keep it out of global instrumentation, as harness judges do.
+    # One request per judgment: a retry would spend a request the run did not ask for.
+    agent = Agent(model, output_type=output_type, retries=0)
+    # The text can be anything the agent read, so keep it out of global instrumentation.
     agent.instrument = False
     return agent
 
