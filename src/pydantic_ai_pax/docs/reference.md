@@ -3730,7 +3730,11 @@ emitted.
 
 The built-in `herdr` plugin is enabled by default inside a [herdr](https://herdr.dev)
 pane. It reports Pax's state, session reference, model/token metadata, and
-conversation title, and lets herdr reopen the conversation after a herdr restart.
+conversation title under the agent name `pax` (`clai2` before this release),
+and lets herdr reopen the conversation after a herdr restart. Show the
+`$model`, `$tokens`, and `$context` metadata through your herdr sidebar's
+`[ui.sidebar.agents] rows`, not `rows_by_agent`, which herdr rejects for agents
+it does not detect itself.
 It does nothing outside herdr, on Windows, or without a terminal. Use
 `/plugins disable herdr` to opt out. The new default also applies on upgrade;
 an existing saved opt-out is preserved.
