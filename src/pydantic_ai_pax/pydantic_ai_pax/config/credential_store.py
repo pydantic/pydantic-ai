@@ -213,7 +213,7 @@ def save_codex_credentials(*, value: str, account: str = _ACCOUNT, fallback: Pat
     except _NO_KEYRING:
         _warn_plaintext_fallback()
         write_private(path=plaintext, value=value)
-        encrypted.unlink(missing_ok=True)  # Read first once the keyring unlocks, it would shadow this newer value.
+        encrypted.unlink(missing_ok=True)  # Loads read it first once the keyring unlocks.
         return
     write_private(path=encrypted, value=cipher.encrypt(value.encode()).decode())
     _delete_keyring(account=account)
