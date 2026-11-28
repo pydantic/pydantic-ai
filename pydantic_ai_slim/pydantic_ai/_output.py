@@ -120,7 +120,7 @@ def _build_output_handlers(
     return do_validate, do_process
 
 
-def _isinstance_maybe_generic(value: Any, type_: type[Any] | NewType) -> bool:
+def _isinstance_maybe_generic(value: object, type_: type[Any] | NewType) -> bool:
     """`isinstance(value, type_)` that also works for generics like `list[Bar]`, `Literal[...]` and `Annotated[Bar, ...]`.
 
     `isinstance(x, list[Bar])` raises `TypeError`; we fall back to the generic origin
@@ -140,7 +140,8 @@ def _isinstance_maybe_generic(value: Any, type_: type[Any] | NewType) -> bool:
             # The wrapped type is one neither `isinstance` nor its origin can check, like a generic type alias.
             return False
     if is_typeddict(get_origin(type_) or type_):
-        # `isinstance` can't check a `TypedDict`, nor the origin of a parametrized generic one; its values are plain dicts.
+        # `isinstance` can't check a `TypedDict`, nor the origin of a parametrized generic one;
+        # its values are plain dicts.
         return isinstance(value, dict)
     try:
         return isinstance(value, type_)

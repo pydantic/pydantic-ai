@@ -2814,6 +2814,8 @@ def test_output_type_union_literal_member(output_type: OutputSpec[Literal['red',
     assert result.output == 'green'
 
 
+# The union output tests below use `FunctionModel`: union resolution runs on the response after it's parsed, so a
+# recorded provider response would exercise nothing more.
 class UnionPoint(TypedDict):
     x: int
     y: int
@@ -2986,7 +2988,8 @@ def test_output_type_union_generic_typed_dict_member(
     expected: Any,
 ):
     """A union picking a parametrized generic `TypedDict` member, or an output function whose argument is one,
-    returns the dict or runs the function, instead of raising `TypeError` because `isinstance` can't check a `TypedDict`.
+    returns the dict or runs the function, instead of raising `TypeError` because `isinstance` can't check a
+    `TypedDict`.
     """
 
     def return_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -3002,6 +3005,10 @@ def replace_output_with_union_point(
     return {'x': 1, 'y': 2}
 
 
+def replace_output_with_banana(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any) -> Banana:
+    return Banana(length=1)
+
+
 @pytest.mark.parametrize(
     'output_type_factory',
     [
@@ -3010,14 +3017,22 @@ def replace_output_with_union_point(
     ],
 )
 @pytest.mark.parametrize(
-    'kind,data,capabilities',
+    'kind,data,capabilities,expected',
     [
-        pytest.param('UnionPoint', {'x': 1, 'y': 2}, [], id='picked'),
+        pytest.param('UnionPoint', {'x': 1, 'y': 2}, [], {'x': 1, 'y': 2}, id='picked'),
         pytest.param(
             'Banana',
             {'length': 1.0},
             [Hooks(before_output_process=replace_output_with_union_point)],
+            {'x': 1, 'y': 2},
             id='replaced-by-hook',
+        ),
+        pytest.param(
+            'UnionPoint',
+            {'x': 1, 'y': 2},
+            [Hooks(before_output_process=replace_output_with_banana)],
+            Banana(length=1),
+            id='replaced-by-hook-with-other-member',
         ),
     ],
 )
@@ -3026,10 +3041,12 @@ def test_output_type_union_typed_dict_member_next_to_dict_arg_function(
     kind: str,
     data: dict[str, Any],
     capabilities: list[AbstractCapability[Any]],
+    expected: Any,
 ):
     """A union's `TypedDict` member returns its dict instead of a sibling output function, whose argument is a plain
-    `dict`, running on it. That holds when the model picks the member, and when a hook replaces the output with a dict:
-    resolving a value takes the first member in union order whose type matches it, as it does for a `dict[str, int]` member.
+    `dict`, running on it. That holds when the model picks the member, and when a hook replaces the output with a
+    dict: resolving a value takes the first member in union order whose type matches it, as it does for a
+    `dict[str, int]` member. A value that isn't a dict goes past the `TypedDict` member to the member it matches.
     """
 
     def return_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -3040,7 +3057,7 @@ def test_output_type_union_typed_dict_member_next_to_dict_arg_function(
         output_type=output_type_factory([UnionPoint, union_counts_to_str, Banana]),
         capabilities=capabilities,
     )
-    assert agent.run_sync('Hello').output == {'x': 1, 'y': 2}
+    assert agent.run_sync('Hello').output == expected
 
 
 UnionIntsAlias = TypeAliasType('UnionIntsAlias', list[T], type_params=(T,))
@@ -3059,10 +3076,6 @@ def recover_output_with_banana(
     output: str | dict[str, Any],
     error: ValidationError | ModelRetry,
 ) -> Banana:
-    return Banana(length=1)
-
-
-def replace_output_with_banana(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any) -> Banana:
     return Banana(length=1)
 
 
