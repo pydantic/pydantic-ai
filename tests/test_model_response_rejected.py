@@ -35,10 +35,11 @@ from pydantic_ai import (
     UnexpectedModelBehavior,
     UserError,
 )
-from pydantic_ai.capabilities import AbstractCapability, WrapModelRequestHandler, on_event
-from pydantic_ai.exceptions import SkipModelRequest
+from pydantic_ai.capabilities import AbstractCapability, ModelFallback, WrapModelRequestHandler, on_event
+from pydantic_ai.exceptions import ModelAPIError, SkipModelRequest
 from pydantic_ai.messages import ModelMessage, ModelRequest
-from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models import Model, ModelRequestContext
+from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.output import OutputDataT
 from pydantic_ai.run import AgentRun
@@ -120,6 +121,63 @@ async def test_output_validator_retry_is_reported_between_the_responses():
         if isinstance(message, ModelRequest) and isinstance(message.parts[0], RetryFeedbackPart)
     )
     assert retry_request.parts == [rejected.reason]
+
+
+async def fail_before_streaming(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    raise ModelAPIError(model_name='failing', message='boom')
+    yield ''  # pragma: no cover
+
+
+@dataclass
+class AttemptListener(AbstractCapability[Any]):
+    """Records the run step and attempt of each rejected response it hears of."""
+
+    rejected: list[tuple[int, int]] = field(default_factory=list[tuple[int, int]])
+
+    @on_event(ModelResponseRejectedEvent)
+    async def record(self, ctx: RunContext[Any], event: ModelResponseRejectedEvent) -> None:
+        self.rejected.append((event.run_step, event.attempt))
+
+
+@pytest.mark.parametrize('stream', [True, False])
+@pytest.mark.parametrize(
+    ('fallback', 'attempt'),
+    [
+        pytest.param('FallbackModel', 1, id='fallback-model'),
+        pytest.param('ModelFallback', 2, id='model-fallback'),
+    ],
+)
+async def test_rejection_names_the_attempt_that_streamed_the_response(fallback: str, attempt: int, stream: bool):
+    """The rejection's `run_step` and `attempt` are the `origin` of the rejected response's own events.
+
+    A `FallbackModel` moves on to its next model inside one attempt, while `ModelFallback` moving on attempts the
+    model again, as `ModelResponseOrigin.attempt` counts them. A run that doesn't stream reports the same attempt.
+    """
+    model: Model
+    capabilities: list[AbstractCapability[Any]]
+    if fallback == 'FallbackModel':
+        model = FallbackModel(
+            FunctionModel(stream_function=fail_before_streaming), FunctionModel(stream_function=announce_then_answer)
+        )
+        capabilities = []
+    else:
+        model = FunctionModel(stream_function=fail_before_streaming)
+        capabilities = [ModelFallback(FunctionModel(stream_function=announce_then_answer))]
+    listener = AttemptListener()
+    agent = Agent(model, capabilities=[*capabilities, listener])
+    agent.output_validator(reject_announcements)
+
+    if stream:
+        events = await collect(agent)
+        start = next(event for event in events if isinstance(event, PartStartEvent))
+        assert start.origin is not None
+        assert (start.origin.run_step, start.origin.attempt) == (1, attempt)
+    else:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await agent.run('When does the store open?')
+        assert result.output == ANSWER
+
+    assert listener.rejected == [(1, attempt)]
 
 
 async def test_response_without_output_is_reported():
@@ -489,6 +547,11 @@ async def test_response_a_wrapper_replaces_mid_stream_is_reported_before_the_rep
             attempt=1,
         )
     )
+    # The rejection names the cut-short response's attempt, and the replacement streams as the next one.
+    replacement_start = events[3]
+    assert isinstance(replacement_start, PartStartEvent)
+    assert events[0].origin is not None and replacement_start.origin is not None
+    assert (events[0].origin.attempt, replacement_start.origin.attempt) == (1, 2)
     assert summarize(events[3:]) == [('text', 'Blocked.'), ('output', 'Blocked.')]
 
 

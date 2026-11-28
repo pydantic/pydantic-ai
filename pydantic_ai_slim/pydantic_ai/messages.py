@@ -8665,9 +8665,13 @@ class ModelResponseRejectedEvent:
     """The run step that produced the rejected response."""
 
     attempt: int
-    """Which attempt of its run step produced the rejected response, starting at 1.
+    """Which attempt at its run step produced the rejected response, starting at `1`.
 
-    An attempt is a request to a model; a step makes more than one when a fallback moves on to another model.
+    Attempts are counted as for [`ModelResponseOrigin.attempt`][pydantic_ai.messages.ModelResponseOrigin.attempt], so
+    `run_step` and `attempt` are the `origin.run_step` and `origin.attempt` of the rejected response's own
+    model-stream events. A capability like [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] that attempts
+    the model again makes another attempt, while the models of a
+    [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] share one.
     """
 
     event_kind: Literal['model_response_rejected'] = 'model_response_rejected'

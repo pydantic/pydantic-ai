@@ -3145,10 +3145,11 @@ async def _outside_attempts(awaitable: Awaitable[T]) -> T:
 
 
 ResponseRejection: TypeAlias = Callable[
-    [_messages.ModelResponse, bool], Awaitable[_messages.ModelResponseRejectedEvent | None]
+    [_messages.ModelResponse, bool, int], Awaitable[_messages.ModelResponseRejectedEvent | None]
 ]
 """Awaited by a request step's `AgentStream` once its model stream has finished or been cut short, with what it
-streamed and whether it was cut short, for the event reporting that its response was rejected, if it was."""
+streamed, whether it was cut short and the attempt that streamed it, for the event reporting that its response was
+rejected, if it was."""
 
 
 @dataclasses.dataclass
@@ -3177,14 +3178,15 @@ def _rejected_response_event(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]],
     response: _messages.ModelResponse,
     reason: _messages.RetryFeedbackPart | _messages.ModelRequestAttempt,
+    *,
+    attempt: int,
 ) -> _messages.ModelResponseRejectedEvent:
-    """Report that `response`, produced by the current run step, was rejected for `reason`."""
+    """Report that `response`, produced by attempt `attempt` at the current run step, was rejected for `reason`.
+
+    `attempt` is the one the response's model-stream events carry in their `origin`.
+    """
     return _messages.ModelResponseRejectedEvent(
-        response=response,
-        reason=reason,
-        run_step=ctx.state.run_step,
-        # Every attempt the step moved on from before this one is listed on the response.
-        attempt=len(response.failed_attempts or ()) + 1,
+        response=response, reason=reason, run_step=ctx.state.run_step, attempt=attempt
     )
 
 
@@ -3262,6 +3264,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
     """The native tool factories this request step resolved for its model, and what each resolved to."""
     _serving_model: models.Model | None = field(default=None, init=False, repr=False)
     """The model the latest attempt was sent to, with the capabilities' model wrappers."""
+    _serving_attempt: int = field(default=1, init=False, repr=False)
+    """Which attempt at the request step the latest attempt is, as `ModelRequestContext.attempt` counts it."""
     _serving_model_id: str | None = field(default=None, init=False, repr=False)
     """The identifier of the model the latest attempt was sent to, which the response it produces records as `model_id`."""
     _inferred_output_params: models.ModelRequestParameters | None = field(default=None, init=False, repr=False)
@@ -3579,7 +3583,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 await agent_stream.aclose_events()
             self.last_request_context = wrap_request_context
             await self._finish_handling(
-                ctx, model_response, accounted_responses, record_usage=not _handler_usage_recorded
+                ctx,
+                model_response,
+                accounted_responses,
+                record_usage=not _handler_usage_recorded,
+                attempt=agent_stream._attempt,  # pyright: ignore[reportPrivateUsage]
             )
             assert self._result is not None
             return
@@ -3654,7 +3662,13 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                         # `ModelRetry` — then there's no response to preserve in history.
                         if _handler_response is not None:  # pragma: no branch
                             self._append_response(ctx, _handler_response, record_usage=not _handler_usage_recorded)
-                            self._report_late_rejection(ctx, agent_stream_holder[0].response, e)
+                            agent_stream = agent_stream_holder[0]
+                            self._report_late_rejection(
+                                ctx,
+                                agent_stream.response,
+                                e,
+                                attempt=agent_stream._attempt,  # pyright: ignore[reportPrivateUsage]
+                            )
                         await self._build_retry_node(ctx, e)
                     except BaseException:
                         await _settle_pending(_pending, None)
@@ -3667,6 +3681,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                             accounted_responses,
                             _pending,
                             record_usage=not _handler_usage_recorded,
+                            attempt=agent_stream_holder[0]._attempt,  # pyright: ignore[reportPrivateUsage]
                         )
                         assert self._result is not None
             finally:
@@ -3835,6 +3850,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             state.pending,
             record_usage=not state.usage_recorded,
             described=state.described_attempts,
+            attempt=self._serving_attempt,
         )
 
     async def _request_attempts(
@@ -4672,6 +4688,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # `_prepare_attempt` replaces them with the wrapped model when it is sent.
         self._serving_model = prepared.model
         self._serving_model_id = prepared.model_id or prepared.model.model_id
+        self._serving_attempt = request_context.attempt
         compaction = _AttemptCompaction()
         await self._compact_attempt(ctx, run_context, request_context, prepared, compaction)
         if ctx.deps.compaction_only and compaction.error is None:
@@ -5228,6 +5245,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         pending: tuple[ModelRequestContext, _messages.ModelResponse] | None,
         *,
         record_usage: bool,
+        attempt: int,
         described: Sequence[_messages.ModelRequestAttempt] = (),
     ) -> CallToolsNode[DepsT, NodeRunEndT] | ModelRequestNode[DepsT, NodeRunEndT] | SetFinalResult[DepsT, NodeRunEndT]:
         """`_finish_handling`, then settle the pending response the request returned, if any, with `response`.
@@ -5236,7 +5254,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         """
         try:
             next_node = await self._finish_handling(
-                ctx, response, accounted_responses, record_usage=record_usage, described=described
+                ctx, response, accounted_responses, record_usage=record_usage, attempt=attempt, described=described
             )
         except BaseException:
             # A usage limit the response crossed stops the run, so nothing will collect it.
@@ -5257,8 +5275,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         accounted_responses: Sequence[_messages.ModelResponse],
         *,
         record_usage: bool,
+        attempt: int,
         described: Sequence[_messages.ModelRequestAttempt] = (),
     ) -> CallToolsNode[DepsT, NodeRunEndT] | ModelRequestNode[DepsT, NodeRunEndT] | SetFinalResult[DepsT, NodeRunEndT]:
+        """Commit `response`, produced by attempt `attempt` at this step, and hand it to the node that acts on it."""
         if ctx.deps.compaction_only:
             # A response, as a hook answered the request itself or recovered from a failed compaction: in a
             # `compact_history` run, nothing compacted, and the response is discarded rather than acted on.
@@ -5287,6 +5307,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # Set the `_result` attribute since we can't use `return` in an async iterator
         self._result = CallToolsNode(response)
         self._result._serving_model = self._serving_model  # pyright: ignore[reportPrivateUsage]
+        self._result._attempt = attempt  # pyright: ignore[reportPrivateUsage]
 
         return self._result
 
@@ -5413,6 +5434,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
         streamed: _messages.ModelResponse,
         cut_short: bool,
+        attempt: int,
         *,
         stream_done: anyio.Event,
         handler: _HandlerVerdict,
@@ -5445,7 +5467,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # Shielded so a cancelled consumer leaves `wrap.task` to the stream teardown.
             await asyncio.shield(wrap.task)
         except exceptions.ModelRetry as e:
-            return self._reject_with_retry(ctx, streamed, e)
+            return self._reject_with_retry(ctx, streamed, e, attempt=attempt)
         except Exception:
             # On a cut-short stream, only a skip gets here, which replaces the response as a returned response
             # does: any other error was already raised to the consumer by the replacement. On a finished stream,
@@ -5459,36 +5481,40 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         reason = failed_attempt(
             self._serving_model, streamed, start=self._attempt_start, duration=self._attempt_start.elapsed()
         )
-        return _rejected_response_event(ctx, streamed, reason)
+        return _rejected_response_event(ctx, streamed, reason, attempt=attempt)
 
     def _reject_with_retry(
         self,
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
         response: _messages.ModelResponse,
         error: exceptions.ModelRetry,
+        *,
+        attempt: int,
     ) -> _messages.ModelResponseRejectedEvent:
-        """Reject `response` for `error`, returning the event that reports it.
+        """Reject `response`, streamed by attempt `attempt`, for `error`, returning the event that reports it.
 
         Stamps the feedback the retry will send, and remembers it so `_build_retry_node` sends that same part.
         """
         feedback = _messages.RetryFeedbackPart(content=error.message, retry=_messages.RetryInfo(cause='model_retry'))
         ctx.state.stamp_output_retry(ctx.deps.max_output_retries, feedback)
         self._rejection_feedback = (error, feedback)
-        return _rejected_response_event(ctx, response, feedback)
+        return _rejected_response_event(ctx, response, feedback, attempt=attempt)
 
     def _report_late_rejection(
         self,
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
         response: _messages.ModelResponse,
         error: exceptions.ModelRetry,
+        *,
+        attempt: int,
     ) -> None:
-        """Report that `response` was rejected for `error`, unless the stream reported it already.
+        """Report that `response`, streamed by attempt `attempt`, was rejected for `error`, unless the stream reported it already.
 
         That's a rejection decided after the stream ended, by `wrap_model_request` or after the consumer left
         the stream early. It's buffered so it reaches the consumer ahead of the retry's events.
         """
         if self._reported_feedback(error) is None:
-            ctx.state.event_stream_buffer.append(self._reject_with_retry(ctx, response, error))
+            ctx.state.event_stream_buffer.append(self._reject_with_retry(ctx, response, error, attempt=attempt))
 
     def _reported_feedback(self, error: exceptions.ModelRetry) -> _messages.RetryFeedbackPart | None:
         """The feedback the stream reported the response's rejection for `error` with, which the retry then sends."""
@@ -5600,6 +5626,9 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
     _stream_error: BaseException | None = field(default=None, init=False, repr=False)
     _serving_model: models.Model | None = field(default=None, init=False, repr=False)
     """The model the attempt that produced `model_response` was sent to, when this run made that attempt."""
+    _attempt: int = field(default=1, init=False, repr=False)
+    """Which attempt at its request step produced `model_response`, as `ModelResponseOrigin.attempt` counts it, when
+    this run made that attempt."""
 
     async def run(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
@@ -5881,7 +5910,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
         # A retry that answers no tool call always travels as feedback.
         assert isinstance(feedback, _messages.RetryFeedbackPart)
         ctx.state.stamp_output_retry(ctx.deps.max_output_retries, feedback)
-        return _rejected_response_event(ctx, self.model_response, feedback)
+        return _rejected_response_event(ctx, self.model_response, feedback, attempt=self._attempt)
 
     def _events_for_response(
         self,

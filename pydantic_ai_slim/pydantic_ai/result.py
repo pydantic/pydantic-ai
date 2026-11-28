@@ -573,7 +573,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         """The event reporting that `streamed` was rejected, if it was."""
         if self._rejection is None:
             return None
-        return await self._rejection(streamed, cut_short)
+        return await self._rejection(streamed, cut_short, self._attempt)
 
     def _with_origin(self, event: ModelResponseStreamEvent) -> ModelResponseStreamEvent:
         """The event, stamped with the origin of the response it came from."""
