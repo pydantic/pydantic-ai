@@ -1,3 +1,4 @@
 # The packages the scripts in this directory import. `requirements.txt` pins and hashes their whole
 # dependency closure; regenerate it with the command in its header.
+certifi
 pydantic==2.13.4

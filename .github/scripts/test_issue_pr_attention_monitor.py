@@ -2903,7 +2903,7 @@ def _workflow_jobs() -> list[tuple[str, str, list[dict[str, Any]]]]:
     return entries
 
 
-_REQUIREMENTS = Path(__file__).parent / 'requirements.txt'
+_SCRIPTS = Path(__file__).parent
 _LOCKED_INSTALL = 'pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt'
 
 
@@ -2918,37 +2918,53 @@ def _run_commands(node: object) -> list[str]:
     return []
 
 
-def _locked_packages() -> set[str]:
-    return set(re.findall(r'^([a-z0-9-]+)==', _REQUIREMENTS.read_text(encoding='utf-8'), flags=re.M))
-
-
-def test_the_requirements_lock_pins_and_hashes_every_package_of_its_input():
-    """`--require-hashes --no-deps` installs exactly these lines, so each pins one version and carries its hashes."""
-    lock = _REQUIREMENTS.read_text(encoding='utf-8')
-    entries = re.findall(r'^(\S+?)==(\S+)((?: \\\n +--hash=sha256:[0-9a-f]{64})+)', lock, flags=re.M)
+def _lock_pins(stem: str) -> dict[str, str]:
+    """Each package `<stem>.txt` pins, with its version; every requirement line must carry its hashes."""
+    lock = (_SCRIPTS / f'{stem}.txt').read_text(encoding='utf-8')
+    entries = re.findall(r'^(\S+?)==(\S+)(?: \\\n +--hash=sha256:[0-9a-f]{64})+', lock, flags=re.M)
     assert [line for line in lock.splitlines() if line and not line.startswith((' ', '#'))] == [
-        f'{name}=={version} \\' for name, version, _ in entries
-    ]
-    pins = {f'{name}=={version}' for name, version, _ in entries}
-    inputs = (_REQUIREMENTS.parent / 'requirements.in').read_text(encoding='utf-8').splitlines()
-    assert {line for line in inputs if line and not line.startswith('#')} <= pins
-    assert {'pydantic', 'pydantic-core', 'typing-extensions'} <= _locked_packages()
+        f'{name}=={version} \\' for name, version in entries
+    ], stem
+    return dict(entries)
 
 
-def test_script_dependencies_install_only_from_the_requirements_lock():
-    """No workflow, compiled lock or local action names a locked package itself; each install of the lock checks its hashes."""
-    github = Path(__file__).parent.parent
-    packages = _locked_packages()
+@pytest.mark.parametrize('stem', ['requirements', 'telemetry-requirements'])
+def test_each_requirements_lock_pins_and_hashes_every_package_of_its_input(stem: str):
+    """`--require-hashes --no-deps` installs exactly a lock's lines, so each pins one version and carries its hashes."""
+    pins = _lock_pins(stem)
+    for line in (_SCRIPTS / f'{stem}.in').read_text(encoding='utf-8').splitlines():
+        if line and not line.startswith(('#', '-')):
+            name, _, version = line.partition('==')
+            assert name in pins, (stem, line)
+            assert version in ('', pins[name]), (stem, line)
+
+
+def test_the_telemetry_lock_adds_logfire_to_the_requirements_lock_at_the_same_pins():
+    telemetry = _lock_pins('telemetry-requirements')
+    assert _lock_pins('requirements').items() <= telemetry.items()
+    assert 'logfire' in telemetry
+
+
+def test_script_dependencies_install_only_from_the_requirements_locks():
+    """Each install of a lock checks its hashes; no workflow or action names a `requirements.txt` package itself.
+
+    The gh-aw engine runtime pins its own `logfire`, so the telemetry lock's extra packages are not checked by name.
+    """
+    github = _SCRIPTS.parent
+    packages = set(_lock_pins('requirements'))
     locked_installs = 0
     for path in sorted([*(github / 'workflows').glob('*.yml'), *(github / 'actions').glob('*/action.yml')]):
         for command in _run_commands(yaml.safe_load(path.read_text(encoding='utf-8'))):
-            for install in re.findall(r'pip install [^\n;&|]*', command):
+            installs = re.findall(r'pip install [^\n;&|]*', command)
+            for install in installs:
                 if 'requirements.txt' in install:
                     assert '--require-hashes' in install and '--no-deps' in install, (path.name, install)
                     locked_installs += 1
-                names = {re.split(r'[\[=<>~!;]', arg.strip('\'"'))[0].lower() for arg in install.split()[2:]}
-                assert not names & packages, (path.name, install)
-    assert locked_installs >= 16, locked_installs
+            requested = [arg for install in installs for arg in install.split()[2:]]
+            requested += re.findall(r'--with[= ](\S+)', command)
+            names = {re.split(r'[\[=<>~!;]', arg.strip('\'"'))[0].lower() for arg in requested}
+            assert not names & packages, (path.name, command)
+    assert locked_installs >= 19, locked_installs
 
 
 def test_every_script_running_job_installs_the_requirements_lock():
@@ -2978,8 +2994,8 @@ def test_every_sparse_checkout_fetches_the_whole_import_closure_of_the_scripts_i
         if not checkout.strip():
             continue
         runs = '\n'.join(str(step.get('run', '')) for step in steps)
-        if '-r .github/scripts/requirements.txt' in runs:
-            assert '.github/scripts/requirements.txt' in checkout, (file_name, job_name)
+        for lock in re.findall(r'-r (\.github/scripts/\S*requirements\.txt)', runs):
+            assert lock in checkout, (file_name, job_name, lock)
         for name in sources:
             if f'.github/scripts/{name}' in runs and f'.github/scripts/{name}' in checkout:
                 for imported in _local_import_closure(name, sources):
@@ -3614,7 +3630,7 @@ def test_priority_sla_workflow_plans_read_only_and_posts_only_when_enabled():
     )
     assert "needs.plan.outputs.post == 'true'" in jobs['post']['if']
     assert jobs['post']['steps'][-1]['run'] == 'python3 .github/scripts/issue_pr_attention_monitor.py priority-sla-post'
-    # Only the read-only job installs logfire, which resolves its own dependencies, or holds its token.
+    # Only the read-only job installs logfire, from the telemetry lock, or holds its token.
     post_text = json.dumps(jobs['post'])
     assert 'logfire' not in post_text and 'LOGFIRE' not in post_text
-    assert 'logfire==' in json.dumps(jobs['plan'])
+    assert '-r .github/scripts/telemetry-requirements.txt' in json.dumps(jobs['plan'])

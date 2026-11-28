@@ -45,13 +45,15 @@ jobs:
             .github/scripts/triage_models.py
             .github/scripts/triage_telemetry.py
             .github/scripts/requirements.txt
+            .github/scripts/telemetry-requirements.txt
           sparse-checkout-cone-mode: false
       - name: Install pinned script dependencies
-        # logfire resolves its own dependencies, so only this read-only job installs it. The job
-        # that posts installs the pinned closure alone.
+        # Only this read-only job installs logfire's closure. The job that posts installs
+        # `requirements.txt` alone.
         run: |
           python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt
-          python3 -m pip install --quiet 'logfire==5.6.0' || echo "logfire unavailable; telemetry disabled"
+          python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/telemetry-requirements.txt \
+            || echo "logfire unavailable; telemetry disabled"
       - name: List the issues due a comment
         id: plan
         env:
