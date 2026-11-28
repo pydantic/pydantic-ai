@@ -127,10 +127,11 @@ async def test_end_sent_for_a_join_output_cancels_a_task_started_after_it():
     async def items(ctx: StepContext[None, None, None]) -> list[int]:
         return [1]
 
-    # Separate maps give each join its own fork run, so neither join's last item can finalize the other: both
-    # finalize together once the run is idle.
-    left = g.join(reduce_list_append, initial_factory=list[int], node_id='left')
-    right = g.join(reduce_list_append, initial_factory=list[int], node_id='right')
+    # Each join's parent fork is its own map, so neither join's last item can finalize the other: both finalize
+    # together once the run is idle. The farthest parent fork, the default, is the start node for both, which would
+    # finalize the first join without yielding its output.
+    left = g.join(reduce_list_append, initial_factory=list[int], node_id='left', preferred_parent_fork='closest')
+    right = g.join(reduce_list_append, initial_factory=list[int], node_id='right', preferred_parent_fork='closest')
 
     @g.step
     async def tail(ctx: StepContext[None, None, list[int]]) -> str:
