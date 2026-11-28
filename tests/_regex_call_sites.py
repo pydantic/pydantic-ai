@@ -6,11 +6,12 @@ its module or function. `re.escape(...)` of runtime text stands in as `x`: escap
 pattern around it is what can backtrack. A call whose pattern only exists at runtime is found with no patterns, for
 the package's test to say where its pattern comes from.
 
-Each call site also says which `StepCounter` method runs its patterns the way the code does. A `re.match` or
-`re.fullmatch` call is run with `match` or `fullmatch`. So is a pattern compiled into a private module-level name
-when every use of that name in its module calls that method on it, and no other module of the package names it.
-Every other call is run with `scan`, which makes an attempt at every position, as `re.finditer` does. Code that
-repeats a `match` along the text makes those attempts too, which a check of one `match` doesn't show.
+Each call site also says which `StepCounter` methods run its patterns the way the code does. A `re.match` or
+`re.fullmatch` call is run with `match` or `fullmatch`. A pattern compiled into a module-level name is run with each
+of those its module calls on the name, and with `scan` for any other use, or when the name is public or another
+module of the package names it, since those uses aren't in the module. Every other call is run with `scan`, which
+makes an attempt at every position, as `re.finditer` does. Code that repeats a `match` along the text makes those
+attempts too, which a check of one `match` doesn't show.
 """
 
 from __future__ import annotations
@@ -320,9 +321,12 @@ def call_sites_in(
             ):
                 function, name = child.func.attr, compiled_into.get(id(child))
                 methods: tuple[Method, ...] = (_METHODS.get(function, 'scan'),)
-                if function == 'compile' and name is not None and name.startswith('_') and name not in shared:
+                if function == 'compile' and name is not None:
                     uses = _uses(tree) if uses is None else uses
-                    methods = tuple(sorted(uses.get(name, set()))) or methods
+                    local = set(uses.get(name, ()))
+                    if not name.startswith('_') or name in shared:
+                        local.add('scan')
+                    methods = tuple(sorted(local)) or methods
                 yield CallSite(f'{relative}::{qualname}', _patterns(child, function, scopes), methods)
             assignment = _assigned(child)
             yield from visit(child, assignment[0] if assignment and not qualname else qualname, scopes)
@@ -375,13 +379,13 @@ class PackageScan:
             path.relative_to(package).as_posix(): path.read_text(encoding='utf-8')
             for path in sorted(package.rglob('*.py'))
         }
-        # A module calls a `re` function only by naming `re.`, so only those are parsed for call sites;
-        # `hidden_re_uses` finds the other ways to reach `re`, when its test runs.
+        # A module that never names `re` can't call it, so it isn't parsed for call sites; `hidden_re_uses`
+        # finds the other ways to reach `re`, when its test runs.
         shared = _SharedNames(tuple(self.sources.values()))
         self.call_sites = [
             site
             for relative, source in self.sources.items()
-            if re.search(r'\bre\s*\.', source)
+            if re.search(r'\bre\b', source)
             for site in call_sites_in(relative, ast.parse(source), source, shared)
         ]
 

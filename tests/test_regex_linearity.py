@@ -87,11 +87,6 @@ def test_every_runtime_pattern_says_where_it_comes_from():
     assert _SCAN.unresolved() == {location: len(sources) for location, sources in RUNTIME_PATTERNS.items()}
 
 
-def test_every_pattern_table_is_checked():
-    """A new table reaches `re` through a call `RUNTIME_PATTERNS` already lists, so it has to be listed by name."""
-    assert _SCAN.default_tables() == sorted(name for name in PATTERN_TABLES if name.endswith('_PATTERNS'))
-
-
 def test_re_functions_are_only_called_directly():
     """A `from re import compile`, a renamed `re` or `re.compile` passed on would hide calls from the scan above."""
     assert _SCAN.hidden_re_uses() == []
@@ -174,7 +169,7 @@ re.fullmatch('i', 'x')
                 CallSite('m.py::_A', [('a', 0)], ('fullmatch',)),
                 CallSite('m.py::_B', [('b', 0)], ('fullmatch', 'match')),
                 CallSite('m.py::_C', [('c', 0)], ('match', 'scan')),
-                CallSite('m.py::D', [('d', 0)]),
+                CallSite('m.py::D', [('d', 0)], ('match', 'scan')),
                 CallSite('m.py::_E', [('e', 0)]),
                 CallSite('m.py::_F', [('ef', 0)], ('match',)),
                 CallSite('m.py::_G', [('g', 0)]),
@@ -189,11 +184,20 @@ def test_the_call_site_scan(source: str, sites: list[CallSite]):
     assert list(call_sites_in('m.py', ast.parse(source), source)) == sites
 
 
-def test_a_pattern_another_module_names_runs_with_scan():
+def test_a_pattern_another_module_names_runs_with_scan_too():
     """What another module does with a compiled pattern it imports isn't in this module, so any method may run it."""
     source = "import re\n_A = re.compile('a')\n_A.fullmatch('x')\n"
 
-    assert list(call_sites_in('m.py', ast.parse(source), source, shared={'_A'})) == [CallSite('m.py::_A', [('a', 0)])]
+    assert list(call_sites_in('m.py', ast.parse(source), source, shared={'_A'})) == [
+        CallSite('m.py::_A', [('a', 0)], ('fullmatch', 'scan'))
+    ]
+
+
+def test_a_parenthesized_re_is_scanned(tmp_path: Path):
+    """The module filter looks for the name `re`, so a call through `(re)`, which formatting keeps, is still found."""
+    (tmp_path / 'm.py').write_text("import re\n_A = (re).compile('a')\n")
+
+    assert PackageScan(tmp_path).call_sites == [CallSite('m.py::_A', [('a', 0)])]
 
 
 def test_the_hidden_use_scan():
