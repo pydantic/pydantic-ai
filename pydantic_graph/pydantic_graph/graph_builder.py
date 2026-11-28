@@ -994,9 +994,9 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                 return x.node_run_id, downstream_fork_stack
         raise RuntimeError(
             f'Join {join_id!r} has parent fork {parent_fork_id!r}, which is not running: the running forks are'
-            f' {[item.fork_id for item in fork_stack]!r}. If a map sets `downstream_join_id={join_id!r}`, set the'
-            " join's `parent_fork_id` to that map or to a fork every path to the map passes through, or remove"
-            ' `downstream_join_id`.'
+            f' {[item.fork_id for item in fork_stack]!r}. If a map sets `downstream_join_id={join_id!r}`, the'
+            " join's parent fork must be that map or a fork every path to the map passes through: set the join's"
+            ' `parent_fork_id` to such a fork, or set `downstream_join_id` to a join whose parent fork is such a fork.'
         )
 
     def _get_completed_fork_runs(

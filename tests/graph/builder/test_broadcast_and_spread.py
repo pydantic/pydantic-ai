@@ -301,14 +301,14 @@ async def test_parallel_maps_with_downstream_join_id():
         pytest.param(
             'nested-map',
             snapshot(
-                "Join 'outer' has parent fork 'inner_map', which is not running: the running forks are ['__start__', 'outer_map']. If a map sets `downstream_join_id='outer'`, set the join's `parent_fork_id` to that map or to a fork every path to the map passes through, or remove `downstream_join_id`."
+                "Join 'outer' has parent fork 'inner_map', which is not running: the running forks are ['__start__', 'outer_map']. If a map sets `downstream_join_id='outer'`, the join's parent fork must be that map or a fork every path to the map passes through: set the join's `parent_fork_id` to such a fork, or set `downstream_join_id` to a join whose parent fork is such a fork."
             ),
             id='nested-map',
         ),
         pytest.param(
             'sibling-map',
             snapshot(
-                "Join 'join_b' has parent fork 'map_b', which is not running: the running forks are ['__start__', 'broadcast', 'map_a']. If a map sets `downstream_join_id='join_b'`, set the join's `parent_fork_id` to that map or to a fork every path to the map passes through, or remove `downstream_join_id`."
+                "Join 'join_b' has parent fork 'map_b', which is not running: the running forks are ['__start__', 'broadcast', 'map_a']. If a map sets `downstream_join_id='join_b'`, the join's parent fork must be that map or a fork every path to the map passes through: set the join's `parent_fork_id` to such a fork, or set `downstream_join_id` to a join whose parent fork is such a fork."
             ),
             id='sibling-map',
         ),
