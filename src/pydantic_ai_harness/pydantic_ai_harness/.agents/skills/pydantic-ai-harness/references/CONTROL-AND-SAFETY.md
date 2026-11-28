@@ -471,6 +471,8 @@ Gotchas:
   skips asking about the same tool and command or path for the rest of the conversation, via the caller-ownable
   `remembered` set; inside durable execution it is kept in the message history instead.
 - Delegates are only checked when `Permissions` reaches them: pass it in `SubAgents(shared_capabilities=[...])`.
+- Each decision is recorded on core's `execute_tool` span as `permissions.decision`, `.source` (`rule`, `mode`,
+  `approved`, `remembered`) and `.mode`; `.reason` only with `trace_include_content`.
 - `ask_commands` patterns and `rules` are a convenience, not a sandbox: use a sandbox workspace when the agent
   must not reach something. An allow rule trusts everything after its words (`find` allows `find . -delete`).
 - Commands with `$`, backticks, quoted operators, brace expansion, globbed command names, subshells,
@@ -630,7 +632,7 @@ print(agent.run_sync('Set up storage').output)
   at a time, through core `wait_for_external_event` like a token-taking `HandleDeferredToolCalls` handler: in process by default, journaled
   and suspended on AWS Lambda durable functions and on Temporal (`TemporalDurability`: the answerer runs in
   a local activity whose result the history records, the workflow waits on a condition, and the token is
-  resolved with `await pydantic_ai.durable_exec.temporal.resolve_external_event(client, token, payload)`,
+  resolved with `await pydantic_ai_harness.temporal.resolve_external_event(client, token, payload)`,
   which signals the workflow; the tool runs in an activity, which can't emit events yet (#7971), so
   `AskUserRequestedEvent` isn't emitted there; import the agent's module under
   `workflow.unsafe.imports_passed_through()`, or the answerer is the sandbox's copy); on DBOS/Prefect the engine refuses it with `UserError`
