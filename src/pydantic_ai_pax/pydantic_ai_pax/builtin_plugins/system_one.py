@@ -14,11 +14,17 @@ from pydantic import Field, TypeAdapter
 
 from pydantic_ai import Agent, AgentRunResult, Choices, ModelRetry, RunContext
 from pydantic_ai.capabilities import AgentCapability, Toolset
-from pydantic_ai.exceptions import ModelAPIError, ToolFailed, UnexpectedModelBehavior, UserError
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    ToolFailed,
+    UnexpectedModelBehavior,
+    UsageLimitExceeded,
+    UserError,
+)
 from pydantic_ai.models import Model
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness._judge import claim_request, claimed_request_limits
 from pydantic_ai_harness.smart_search import SmartSearch
 from pydantic_ai_pax.models.decision_model import decision_model
 from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin, PluginHost
@@ -30,18 +36,27 @@ OutputT = TypeVar('OutputT')
 async def _ask(
     model: Model, output_type: OutputSpec[OutputT], text: str, ctx: RunContext[DepsT]
 ) -> AgentRunResult[OutputT]:
-    """One judgment of `text`, counted toward the run's usage and limits; a failure goes back to the model."""
+    """One judgment of `text`, counted toward the run's usage and limits; a failure goes back to the model.
+
+    Its request is claimed before it is sent, as harness judges claim theirs, so parallel calls share the run's
+    `request_limit`, and one request is always left for the model's next step.
+    """
     # One request per judgment: a retry would spend a request the run did not ask for.
     agent = Agent(model, output_type=output_type, retries=0)
     # The text can be anything the agent read, so keep it out of global instrumentation.
     agent.instrument = False
-    # Without limits of its own, the run has none, so the judgment must not apply the default ones.
-    limits = ctx.usage_limits or UsageLimits(request_limit=None)
+    limits = ctx.usage_limits
+    if limits is not None and limits.request_limit is not None and ctx.usage.requests + 1 >= limits.request_limit:
+        raise ToolFailed('`system_one` failed: the run has no request left to spare for it.')
     try:
-        return await agent.run(text, usage=ctx.usage, usage_limits=limits)
+        claim_request(ctx)
+        try:
+            return await agent.run(text, usage=ctx.usage, usage_limits=claimed_request_limits(limits))
+        finally:
+            ctx.usage.requests -= 1  # The nested run counted its own request.
     except UserError as exc:  # Such as more options than the model takes.
         raise ModelRetry(str(exc)) from exc
-    except (ModelAPIError, UnexpectedModelBehavior) as exc:  # Such as a server that isn't running.
+    except (ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded) as exc:  # Such as a server that isn't running.
         raise ToolFailed(f'`system_one` failed: {type(exc).__name__}: {exc}') from exc
 
 

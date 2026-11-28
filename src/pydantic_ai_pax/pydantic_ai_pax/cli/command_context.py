@@ -11,7 +11,14 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_pax.commands import Command, set_completions
-from pydantic_ai_pax.config import SETTING_FIELDS, SETTING_KEYS, STRING_SETTINGS, Settings, resolve_settings
+from pydantic_ai_pax.config import (
+    NULLABLE_STRING_SETTINGS,
+    SETTING_FIELDS,
+    SETTING_KEYS,
+    STRING_SETTINGS,
+    Settings,
+    resolve_settings,
+)
 from pydantic_ai_pax.config.project_settings import ProjectSettings, repository_directories, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore, setting_json
 from pydantic_ai_pax.ui import telemetry
@@ -181,7 +188,7 @@ class CommandContext:
         adapter: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
         value: JsonValue = (
             raw
-            if key in STRING_SETTINGS or (key in ('sessions.naming_model', 'run.decision_model') and raw != 'null')
+            if key in STRING_SETTINGS or (key in NULLABLE_STRING_SETTINGS and raw != 'null')
             else adapter.validate_json(raw)
         )
         # Unset fields stay unset, so a field the user never chose keeps reading as Pax's default.

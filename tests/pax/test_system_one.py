@@ -199,3 +199,30 @@ async def test_a_failing_decision_model_fails_the_call_not_the_turn(choice: bool
         arguments['options'] = ['billing', 'bug']
     answer = await ask(arguments, judge=BrokenDecisionModel())
     assert answer == '`system_one` failed: UnexpectedModelBehavior: Invalid System One answer.'
+
+
+@pytest.mark.usefixtures('allow_model_requests')  # The stub decision model sends nothing.
+async def test_parallel_calls_share_the_runs_request_limit() -> None:
+    """Under a limit of 3, the first request and one judgment fit, with one request kept for the next step."""
+    plugin_host = decision_host('system_one', decision_model=NAME, judge=StubDecisionModel())
+    loaded = await load_prepared(SystemOnePlugin, plugin_host)
+    returned: list[object] = []
+    arguments: dict[str, JsonValue] = {'text': 'x', 'question': 'Is it?'}
+
+    def call(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        results = [part.content for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if results:
+            returned.extend(results)
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(
+            parts=[ToolCallPart('system_one', arguments, tool_call_id=call_id) for call_id in ('a', 'b')]
+        )
+
+    tools = [capability for capability in loaded.capabilities if not isinstance(capability, SmartSearch)]
+    agent = Agent(FunctionModel(call), deps_type=type(None), capabilities=tools)
+    result = await agent.run('judge twice', usage_limits=UsageLimits(request_limit=3))
+    assert result.output == 'done' and result.usage.requests == 3
+    failures = [answer for answer in returned if isinstance(answer, str)]
+    answers = [answer for answer in returned if not isinstance(answer, str)]
+    assert failures == ['`system_one` failed: the run has no request left to spare for it.']
+    assert answers == [{'yes': pytest.approx(0.8), 'no': pytest.approx(0.2)}]

@@ -177,7 +177,7 @@ class CompactionSource:
 
 
 def build_chain(
-    config: CompactionSettings, *, judge: Model | str | None = None, explicit: bool = False
+    config: CompactionSettings, *, judge: Model | None = None, explicit: bool = False
 ) -> FallbackCompaction[None]:
     """Code Puppy's chain: summarise, and truncate when the summary fails or blows the usage limit.
 

@@ -369,6 +369,9 @@ STRING_SETTINGS = frozenset(
 )
 """Keys whose typed value is taken as text rather than parsed as JSON."""
 
+NULLABLE_STRING_SETTINGS = frozenset({'sessions.naming_model', 'run.decision_model'})
+"""Keys whose typed value is taken as text, except `null`, which resets them."""
+
 
 def resolve_settings(overrides: dict[str, JsonValue], *, stored: bool = False) -> Settings:
     """Validate values; stored layouts may name fields supported only by another build."""
