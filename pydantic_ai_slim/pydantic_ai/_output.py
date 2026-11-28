@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
 from types import FunctionType, MethodType, NoneType
-from typing import TYPE_CHECKING, Any, Generic, Literal, Self, cast, get_args, get_origin, overload
+from typing import TYPE_CHECKING, Any, Generic, Literal, NewType, Self, cast, get_args, get_origin, overload
 
 import pydantic_core
 from pydantic import BaseModel, Json, TypeAdapter, ValidationError, create_model
@@ -120,7 +120,7 @@ def _build_output_handlers(
     return do_validate, do_process
 
 
-def _isinstance_maybe_generic(value: Any, type_: type[Any]) -> bool:
+def _isinstance_maybe_generic(value: Any, type_: type[Any] | NewType) -> bool:
     """`isinstance(value, type_)` that also works for generics like `list[Bar]`, `Literal[...]` and `Annotated[Bar, ...]`.
 
     `isinstance(x, list[Bar])` raises `TypeError`; we fall back to the generic origin
