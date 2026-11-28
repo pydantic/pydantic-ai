@@ -653,6 +653,9 @@ async def test_openai_conversation_id_trims_through_stream_that_ended_before_com
     through it. Sending a held response again would fail, as OpenAI rejects its items as duplicates. That's the
     lookup's one-page limit: a missing response behind a full page still draws OpenAI's 400 for a tool result without
     its call.
+
+    A mock transport stands in for a cassette: recording reads the whole stream, so OpenAI always completes the
+    response and the conversation holds it, and no real provider ends a stream early on demand.
     """
     transport = _PagedConversationTransport(
         turns=[
@@ -691,6 +694,9 @@ async def test_openai_conversation_id_resends_interrupted_stream_behind_full_pag
     """A response whose stream dropped is taken as missing when the newest page of 100 conversation items is full and
     lacks its output items, and it's sent again: trimming through one the conversation lacks would send a tool result
     OpenAI can't pair with its call.
+
+    A mock transport stands in for a cassette: recording reads the whole stream, so OpenAI always completes the
+    response and the conversation holds it, and no real provider drops a stream on demand.
     """
     transport = _PagedConversationTransport(
         turns=[
