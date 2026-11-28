@@ -7615,6 +7615,7 @@ provides-extras = ["absurd", "acp", "anthropic", "aws-lambda", "azure-durable-ta
 name = "pydantic-ai-pax"
 source = { editable = "src/pydantic_ai_pax" }
 dependencies = [
+    { name = "agent-client-protocol" },
     { name = "cryptography" },
     { name = "fastapi" },
     { name = "fastmcp-slim", extra = ["client"] },
@@ -7625,7 +7626,7 @@ dependencies = [
     { name = "opentelemetry-instrumentation-httpx" },
     { name = "pillow" },
     { name = "prompt-toolkit" },
-    { name = "pydantic-ai-harness", extra = ["coder", "skills"] },
+    { name = "pydantic-ai-harness", extra = ["acp", "coder", "skills"] },
     { name = "pydantic-ai-slim", extra = ["anthropic", "google", "mcp", "openai"] },
     { name = "pydantic-monty" },
     { name = "pyfiglet" },
@@ -7720,6 +7721,7 @@ zai = [
 
 [package.metadata]
 requires-dist = [
+    { name = "agent-client-protocol", specifier = ">=0.11,<0.12" },
     { name = "cryptography", specifier = ">=42" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "fastmcp-slim", extras = ["client"], specifier = ">=3.4.0,<5" },
@@ -7730,10 +7732,10 @@ requires-dist = [
     { name = "opentelemetry-instrumentation-httpx", specifier = ">=0.65b0" },
     { name = "pillow", specifier = ">=12.3.0" },
     { name = "prompt-toolkit", specifier = ">=3.0.52" },
+    { name = "pydantic-ai-harness", extras = ["acp", "coder", "skills"], editable = "src/pydantic_ai_harness" },
     { name = "pydantic-ai-harness", extras = ["boxd"], marker = "extra == 'boxd'", editable = "src/pydantic_ai_harness" },
     { name = "pydantic-ai-harness", extras = ["boxd", "daytona", "e2b", "kubernetes", "modal", "opensandbox", "render", "sprites"], marker = "extra == 'all'", editable = "src/pydantic_ai_harness" },
     { name = "pydantic-ai-harness", extras = ["boxlite", "smol"], marker = "extra == 'local'", editable = "src/pydantic_ai_harness" },
-    { name = "pydantic-ai-harness", extras = ["coder", "skills"], editable = "src/pydantic_ai_harness" },
     { name = "pydantic-ai-harness", extras = ["daytona"], marker = "extra == 'daytona'", editable = "src/pydantic_ai_harness" },
     { name = "pydantic-ai-harness", extras = ["e2b"], marker = "extra == 'e2b'", editable = "src/pydantic_ai_harness" },
     { name = "pydantic-ai-harness", extras = ["kubernetes"], marker = "extra == 'kubernetes'", editable = "src/pydantic_ai_harness" },

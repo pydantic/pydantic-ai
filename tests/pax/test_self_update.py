@@ -225,7 +225,7 @@ def test_install_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     assert update.overrides() == (
         f'pydantic-ai-pax @ {release}/pydantic_ai_pax-{NEWER}.tar.gz\n'
         f'pydantic-clai2 @ {release}/pydantic_clai2-{NEWER}.tar.gz\n'
-        f'pydantic-ai-harness[coder,skills] @ {release}/pydantic_ai_harness-{NEWER}.tar.gz\n'
+        f'pydantic-ai-harness[acp,coder,skills] @ {release}/pydantic_ai_harness-{NEWER}.tar.gz\n'
         f'pydantic-ai-slim[anthropic,google,mcp,openai] @ {release}/pydantic_ai_slim-{NEWER}.tar.gz\n'
         f'pydantic-graph @ {release}/pydantic_graph-{NEWER}.tar.gz\n'
     )
@@ -300,7 +300,7 @@ def _updates(
             # The overrides file exists while uv runs and preserves the packages' required extras.
             overrides = Path(command[command.index('--overrides') + 1])
             text = await anyio.to_thread.run_sync(partial(overrides.read_text, encoding='utf-8'))
-            assert 'pydantic-ai-harness[coder,skills] @ ' in text
+            assert 'pydantic-ai-harness[acp,coder,skills] @ ' in text
             assert 'pydantic-ai-slim[anthropic,google,mcp,openai] @ ' in text
         return (codes or [0]).pop(0)
 
@@ -1334,5 +1334,5 @@ def test_help_lists_update(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Captu
         cli_module.run()
     assert exited.value.code == 0
     text = capsys.readouterr().out
-    assert '{config,plugins,sessions,update}' in text
+    assert '{acp,config,plugins,sessions,update}' in text
     assert '--update' in text

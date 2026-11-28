@@ -1,0 +1,236 @@
+"""`pax acp`: the stock agent served over the Agent Client Protocol.
+
+The adapter is driven over an in-memory socket pair, through the ACP SDK's real router and codec, with a
+`FunctionModel`: what is under test is how Pax configures the harness adapter, not what a provider returns.
+One test starts `pax acp` as a process and speaks ACP over its real stdin and stdout.
+"""
+
+import json
+import os
+import sys
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+import acp
+import pytest
+from acp import schema
+from inline_snapshot import snapshot
+
+from pydantic_ai.messages import ModelMessage, ToolReturnPart
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.usage import UsageLimits
+from pydantic_ai_pax.cli import acp as pax_acp
+from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, PaxACPAgent, open_acp_agent
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from tests.harness.experimental.acp._acp_clients import RecordingClientBase
+from tests.harness.experimental.acp._wire import wire_agent
+from tests.pax.cli_runner import CliRunner
+
+
+class ApprovingClient(RecordingClientBase):
+    """Allows every call it is asked about once, recording each request's title."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.asked: list[str | None] = []
+
+    async def request_permission(
+        self,
+        session_id: str,
+        tool_call: schema.ToolCallUpdate,
+        options: list[schema.PermissionOption],
+        **kwargs: object,
+    ) -> schema.RequestPermissionResponse:
+        self.asked.append(tool_call.title)
+        return schema.RequestPermissionResponse(
+            outcome=schema.AllowedOutcome(outcome='selected', option_id='allow_once')
+        )
+
+    def text(self) -> str:
+        return ''.join(
+            update.content.text
+            for update in self.updates
+            if isinstance(update, schema.AgentMessageChunk) and isinstance(update.content, schema.TextContentBlock)
+        )
+
+
+def _answered(messages: list[ModelMessage]) -> str | None:
+    returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+    return str(returned[0].content) if returned else None
+
+
+@pytest.mark.parametrize('trusted', [True, False])
+async def test_a_session_works_in_the_folder_the_client_opens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], trusted: bool
+) -> None:
+    """Commands run in the session's folder after the client approves them, with the trust you gave it.
+
+    The launch directory, where the client started `pax acp`, is neither the command's directory nor where
+    the instructions come from. A folder you never trusted keeps its `AGENTS.md` out of the instructions,
+    and stderr, never stdout, says so, as it names the MCP servers the client offered, which are not connected.
+    """
+    launch, opened = tmp_path / 'launch', tmp_path / 'opened'
+    for folder in (launch, opened):
+        folder.mkdir()
+        (folder / 'AGENTS.md').write_text(f'Rules from {folder.name}.')
+    monkeypatch.chdir(launch)
+    store = SettingsStore(tmp_path / 'config.db')
+    if trusted:
+        store.set_workspace_trust(opened, trusted=True)
+    instructions: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if (answer := _answered(messages)) is not None:
+            yield f'ran in {answer.strip()}'
+            return
+        instructions.append(info.instructions or '')
+        yield {0: DeltaToolCall(name='shell', json_args=json.dumps({'command': 'pwd'}), tool_call_id='pwd')}
+
+    model = FunctionModel(stream_function=stream)
+    async with open_acp_agent(workspace=launch, model=model, store=store, usage_limits=UsageLimits()) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            server = schema.McpServerStdio(name='docs', command='docs-server', args=[], env=[])
+            session = await conn.new_session(cwd=str(opened), mcp_servers=[server])
+            response = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('Where are you?')])
+
+    assert response.stop_reason == 'end_turn'
+    assert client.asked == ['shell']
+    assert client.text().splitlines()[0] == f'ran in {opened.resolve()}'
+    assert ('Rules from opened.' in instructions[0]) is trusted
+    assert 'Rules from launch.' not in instructions[0]
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert ('is untrusted, as you have not decided whether to trust it' in captured.err) is not trusted
+    assert 'The MCP servers the client offered are not connected: docs.' in captured.err
+
+
+@pytest.mark.parametrize('terminal', [True, False])
+async def test_terminal_auth_is_offered_to_clients_that_run_it(tmp_path: Path, terminal: bool) -> None:
+    """The client runs the agent's command without `acp`, the shell where `/login` and `/keys` sign in."""
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
+        async with wire_agent(adapter) as (conn, _client):
+            response = await conn.initialize(
+                protocol_version=acp.PROTOCOL_VERSION,
+                client_capabilities=schema.ClientCapabilities(auth=schema.AuthCapabilities(terminal=terminal)),
+            )
+    assert response.agent_info is not None
+    assert response.agent_info.name == 'pax'
+    methods = [method.model_dump(exclude_none=True) for method in response.auth_methods or ()]
+    expected: list[dict[str, object]] = [
+        {
+            'id': TERMINAL_AUTH_ID,
+            'name': 'Sign in with pax',
+            'description': 'Opens pax, where /login signs in to a subscription and /keys saves an API key.',
+            'args': [],
+            'type': 'terminal',
+        }
+    ]
+    assert methods == (expected if terminal else [])
+
+
+async def test_authenticate_needs_nothing_more(tmp_path: Path) -> None:
+    """Credentials are read when a turn runs, so authenticating after the terminal sign-in just succeeds."""
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
+        async with wire_agent(adapter) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            assert await conn.authenticate(method_id=TERMINAL_AUTH_ID) == schema.AuthenticateResponse()
+
+
+@pytest.fixture
+def served(monkeypatch: pytest.MonkeyPatch) -> list[PaxACPAgent]:
+    """Each adapter `pax acp` would serve on stdio, captured instead of reading this process's stdin."""
+    adapters: list[PaxACPAgent] = []
+
+    async def run_agent(agent: PaxACPAgent, **kwargs: object) -> None:
+        assert kwargs == {'use_unstable_protocol': True}
+        adapters.append(agent)
+
+    monkeypatch.setattr(acp, 'run_agent', run_agent)
+    return adapters
+
+
+@pytest.fixture
+def models(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """The model and request limit each `pax acp` launch serves the stock agent with."""
+    seen: list[object] = []
+    serve = pax_acp.serve_acp
+
+    async def serve_acp(*, workspace: Path, model: str, store: SettingsStore, usage_limits: UsageLimits) -> None:
+        seen.append((model, usage_limits.request_limit))
+        await serve(workspace=workspace, model=model, store=store, usage_limits=usage_limits)
+
+    monkeypatch.setattr(pax_acp, 'serve_acp', serve_acp)
+    return seen
+
+
+def test_pax_acp_serves_over_stdio(run_cli: CliRunner, served: list[PaxACPAgent], models: list[object]) -> None:
+    result = run_cli('acp')
+    assert (result.returncode, result.stdout) == (0, '')
+    assert len(served) == 1
+    # Pax's default model, its default request limit.
+    assert models == snapshot([('openai-codex:gpt-6-astra', 10000)])
+
+
+def test_the_model_follows_the_flag_then_the_environment_then_your_settings(
+    run_cli: CliRunner, served: list[PaxACPAgent], models: list[object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Saved in a session, as `pax config` refuses a model change: the agent can run `pax` too.
+    SettingsStore().set('model', 'anthropic:claude-sonnet-4-6')
+    run_cli('acp')
+    monkeypatch.setenv('CLAI_MODEL', 'openai:gpt-5.2')
+    run_cli('acp', '--request-limit', '7')
+    run_cli('-m', 'test', 'acp')
+    run_cli('acp', '-m', 'test')
+    assert models == snapshot(
+        [
+            ('anthropic:claude-sonnet-4-6', 10000),
+            ('openai:gpt-5.2', 7),
+            ('test', 10000),
+            ('test', 10000),
+        ]
+    )
+
+
+def test_without_a_model_acp_says_how_to_choose_one(run_cli: CliRunner, served: list[PaxACPAgent]) -> None:
+    SettingsStore().set('model', None)
+    result = run_cli('acp')
+    assert result.returncode == 2
+    assert 'Choose a model with -m PROVIDER:NAME' in result.stderr
+    assert served == []
+
+
+@pytest.mark.parametrize(
+    'args, error',
+    [
+        (['acp', 'extra'], "invalid choice: 'extra'"),
+        (['acp', 'config'], '`acp` does not accept arguments'),
+        (['acp', '-p', 'hi'], '`acp` cannot be combined with --prompt'),
+        (['acp', '--web'], '`acp` cannot be combined with --prompt'),
+        (['acp', '--update'], '`acp` cannot be combined with --prompt'),
+        (['acp', '--resume', 'abc'], '`acp` cannot be combined with --prompt'),
+        (['acp', '-c'], '`acp` cannot be combined with --prompt'),
+        (['acp', '--worktree'], '`acp` cannot be combined with --prompt'),
+        (['acp', '-a', 'module:agent'], '`acp` cannot be combined with --prompt'),
+        (['acp', '-x', 'sandbox'], '`acp` cannot be combined with --prompt'),
+    ],
+)
+def test_options_acp_cannot_take(run_cli: CliRunner, served: list[PaxACPAgent], args: list[str], error: str) -> None:
+    result = run_cli(*args)
+    assert result.returncode == 2
+    assert error in result.stderr
+    assert served == []
+
+
+@pytest.mark.subprocess(reason='stdout must carry nothing but the protocol, which only a real stdio peer shows')
+async def test_pax_acp_answers_initialize_over_stdio(tmp_path: Path) -> None:
+    env = {name: value for name, value in os.environ.items() if not name.startswith('COVERAGE_')}
+    command = (sys.executable, '-m', 'pydantic_ai_pax', 'acp', '-m', 'test')
+    async with acp.spawn_agent_process(RecordingClientBase(), *command, env=env, cwd=tmp_path) as (conn, _process):
+        response = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+        session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+    assert response.agent_info is not None
+    assert response.agent_info.name == 'pax'
+    assert session.session_id

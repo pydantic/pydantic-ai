@@ -36,13 +36,16 @@ classifiers = [
 
 [tool.hatch.metadata.hooks.uv-dynamic-versioning]
 dependencies = [
-    "pydantic-ai-harness[coder,skills]==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}",
+    "pydantic-ai-harness[acp,coder,skills]==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}",
     # Direct `httpx` use in `pydantic-ai-pax` until its own `httpx2` migration; the harness no longer installs it.
     "httpx>=0.28.1",
     # The `skills` extra's dependency, declared directly as well: `/update` to `main` runs the old build,
     # whose uv overrides replace the harness requirement with its own extras, so an extra added since is
     # dropped. Without PyYAML the `coder` plugin, which imports `pydantic_ai_harness.skills`, fails to load.
     "pyyaml>=6.0.2",
+    # The `acp` extra's dependency, declared directly for the same reason, so `pax acp` works after `/update`.
+    # A dependency rather than a Pax extra so that `uvx pydantic-ai-pax acp` works as is; it needs only pydantic.
+    "agent-client-protocol>=0.11,<0.12",
     # Speculative execution runs CodeMode's Monty sandbox. Pinned directly rather than via
     # `pydantic-ai-harness[code-mode]`, which also pulls a web-search client Pax does not use. 1.7.0 matches that
     # extra's floor: the first Monty to import every module the `run_code` description lists.

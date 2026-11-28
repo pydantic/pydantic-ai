@@ -86,6 +86,7 @@ Plugins add their own commands, such as `/notion login` or `/google_workspace`. 
 | `pax config show\|get\|set\|reset` | Read or write saved settings from your shell. A change that could let the agent do more, such as a wider `run.permissions`, is refused: make it with `/config` in a session, since the agent can run `pax` too |
 | `pax plugins list` | List saved plugin declarations from your shell; add, enable, disable, and remove them with `/plugins` in a session |
 | `pax sessions` | On Unix, list live sessions by unique ID prefix, folder name, status, title, and workspace |
+| `pax acp` | Serve Pax's coding agent to an editor or another Agent Client Protocol client on stdin and stdout; takes `-m`, `--request-limit`, and `--database`; see [Serving it over ACP](#serving-it-over-acp) |
 
 ### Settings
 
@@ -4055,9 +4056,53 @@ delegated tasks carry them too.
 
 #### Serving it over ACP
 
-Harness [`run_acp_stdio`](../../../docs/harness/acp.md) serves the agent to an ACP
-client, such as an editor. This script asks the client before every shell command
-and file change:
+`pax acp` serves this stock agent to an [Agent Client Protocol](https://agentclientprotocol.com)
+(ACP) client, such as [Zed](https://zed.dev/docs/ai/external-agents), which starts it and talks to it
+over stdin and stdout. Nothing but the protocol goes to stdout; notices go to stderr. It needs no
+install: `uvx pydantic-ai-pax acp` runs the latest release. In Zed's `settings.json`:
+
+```json
+{
+  "agent_servers": {
+    "Pax": {
+      "type": "custom",
+      "command": "uvx",
+      "args": ["pydantic-ai-pax", "acp"]
+    }
+  }
+}
+```
+
+What it serves:
+
+- **The model** is `-m`, else `CLAI_MODEL`, else your saved `model`, as in `pax`. `--request-limit`
+  and `--database` work as in `pax` too. Model names resolve as in `pax`, so `openai-codex:` and
+  `github-copilot:` use the sign-ins saved with `/login`; `/model settings` and `chain:` fallback
+  chains do not apply.
+- **Each session works in the folder the client opens**: its file and shell tools, and the
+  instruction files `repo_context` reads, are that folder's, not the one `pax acp` started in.
+- **Every file write and shell command asks the client first**, as under `/permissions read-only`, and
+  the client shows each one as a permission request. An "always allow" answer covers the same call for
+  the rest of that session. Your saved `run.permissions` does not apply.
+- **Folder trust is never asked**, as with `pax -p`: a session takes the decision you made for its
+  folder in `pax`, and a folder you never decided about stays untrusted, which stderr says. See
+  [Folder trust](#folder-trust).
+- **The plugins are this agent's**: `coder`, `repo_context`, and `compaction`, with `coder`'s
+  `sub_agents` off, since a delegated task cannot yet pass an approval up to the client
+  ([#4302](https://github.com/pydantic/pydantic-ai/issues/4302)). No saved, drop-in, or project
+  plugins load, and `.clai/settings.json` is not read. MCP servers the client offers are not
+  connected yet; stderr names them.
+- **Signing in**: to a client that supports ACP Terminal Auth, `pax acp` offers to run `pax` itself,
+  with no arguments, where `/login` signs in to a subscription and `/keys` saves an API key. API keys
+  in the environment work as in `pax`, when the client passes them on.
+- **Sessions are not saved**: they end with the connection, and `/resume` does not list them.
+
+`pax acp` cannot be combined with `-p`, `--web`, `--update`, `--resume`, `--continue`,
+`--session-id`, `--fork-session`, `--worktree`, `--agent`, or `--plugin`.
+
+To serve the agent with settings of your own, open it yourself and hand it to harness
+[`run_acp_stdio`](../../../docs/harness/acp.md). This script asks the client before every shell
+command and file change:
 
 ```python
 import asyncio
@@ -4087,7 +4132,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Install `pydantic-ai-harness[acp]` for `run_acp_stdio`. Each approval becomes an ACP
+Pax installs `pydantic-ai-harness[acp]`, which provides `run_acp_stdio`. Each approval becomes an ACP
 permission request. Every session works in `workspace`. To follow the folder each
 client session opens instead, return a `workspace` from a `session_config`, as
 [Rooting tools at the workspace](../../../docs/harness/acp.md#rooting-tools-at-the-workspace)

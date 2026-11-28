@@ -142,7 +142,7 @@ def run(*, splash: Splash | None = None) -> None:
     parser.add_argument('--version', action='store_true', help='Print the installed Pax version and exit')
     parser.add_argument('--request-limit', type=int)
     parser.add_argument('--database', type=Path, help='Settings database location')
-    parser.add_argument('command', nargs='?', choices=('config', 'plugins', 'sessions', 'update'))
+    parser.add_argument('command', nargs='?', choices=('acp', 'config', 'plugins', 'sessions', 'update'))
     parser.add_argument('arguments', nargs=argparse.REMAINDER)
     args = _parse_args(parser)
     if args.version:
@@ -180,6 +180,9 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
     try:
         store = SettingsStore(args.database)
         store.path = store.path.resolve()
+        if args.command == 'acp':
+            _serve_acp(args, store)
+            return
         if args.command:
             print(_run_command(args, store))
             return
@@ -307,6 +310,29 @@ def _resolve_paths(args: argparse.Namespace) -> None:
         args.token_file = args.token_file.resolve()  # Also before `--worktree` changes directory.
 
 
+def _serve_acp(args: argparse.Namespace, store: 'SettingsStore') -> None:
+    """`pax acp`: serve the stock agent over ACP on stdio, on the model `-m`, `CLAI_MODEL`, or your settings name it.
+
+    Like `open_stock_agent`, it reads no `.clai/settings.json`: each ACP session opens a folder of its own.
+    """
+    from pydantic_ai.usage import UsageLimits
+    from pydantic_ai_pax.cli.acp import serve_acp
+    from pydantic_ai_pax.config.project_settings import ProjectSettings
+
+    model = args.model or os.getenv('CLAI_MODEL')
+    settings = _settings_for(store, model=model, request_limit=args.request_limit)(ProjectSettings())
+    if settings.model is None:
+        raise ValueError('Choose a model with -m PROVIDER:NAME')
+    asyncio.run(
+        serve_acp(
+            workspace=Path.cwd(),
+            model=settings.model,
+            store=store,
+            usage_limits=UsageLimits(request_limit=settings.request_limit),
+        )
+    )
+
+
 def _run_command(args: argparse.Namespace, store: 'SettingsStore') -> str:
     """Run `pax config` or `pax plugins` with its arguments, returning what to print."""
     from pydantic_ai_pax.commands import config_command, plugins_command, refuse_widening
@@ -356,8 +382,8 @@ def _report_kept_worktree(worktree: 'Worktree | None') -> None:
 
 
 def _interrupt_fails(args: argparse.Namespace) -> bool:
-    """Whether Ctrl+C ends this launch with status 130: with `--prompt`, `--web`, or `--update`, not in the shell."""
-    return args.prompt is not None or args.web or args.update
+    """Whether Ctrl+C ends this launch with status 130: with `acp`, `--prompt`, `--web`, or `--update`, not in the shell."""
+    return args.command == 'acp' or args.prompt is not None or args.web or args.update
 
 
 def _version() -> str:
@@ -377,6 +403,12 @@ def _parse_args(parser: argparse.ArgumentParser) -> argparse.Namespace:
         # `pax update` is `pax --update`; options after it parse as they would before it.
         parser.parse_args(args.arguments, namespace=args)
         args.update = True
+    if args.command == 'acp' and args.arguments:
+        # Likewise for `pax acp -m MODEL`, which takes no command after it.
+        rest = parser.parse_args(args.arguments, namespace=args)
+        if rest.command is not None:
+            parser.error('`acp` does not accept arguments')
+        args.command = 'acp'
     return args
 
 
@@ -669,7 +701,28 @@ def _validate_session_listing(args: argparse.Namespace, parser: argparse.Argumen
         parser.error('`sessions` does not accept arguments or chat/settings options')
 
 
+def _validate_acp_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """`pax acp` takes the model, request limit, and settings database; the client opens and runs every session."""
+    if args.command == 'acp' and (
+        args.prompt is not None
+        or args.web
+        or args.update
+        or args.resume is not None
+        or args.continue_session
+        or args.session_id is not None
+        or args.fork_session
+        or args.worktree is not None
+        or args.agent is not None
+        or args.plugin
+    ):
+        parser.error(
+            '`acp` cannot be combined with --prompt, --web, --update, --resume, --continue, --session-id, '
+            '--fork-session, --worktree, --agent, or --plugin'
+        )
+
+
 def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    _validate_acp_args(args, parser)
     _validate_session_listing(args, parser)
     if args.command and (
         args.resume is not None
