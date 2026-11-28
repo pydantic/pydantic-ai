@@ -1060,13 +1060,7 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             # still fires (with its initial value) even when the mapped iterable is empty and no items ever
             # reach it.
             if (join_id := node.downstream_join_id) is not None:
-                join_node = self.graph.nodes[join_id]
-                assert isinstance(join_node, Join)
-                child_fork_stack = fork_stack + (ForkStackItem(node.id, node_run_id, 0),)
-                fork_run_id, downstream_fork_stack = self._resolve_join_fork_run(join_id, child_fork_stack)
-                self.active_reducers.setdefault(
-                    (join_id, fork_run_id), JoinState(join_node.initial_factory(), downstream_fork_stack)
-                )
+                self._start_downstream_join(node, join_id, node_run_id, fork_stack)
 
             # Eagerly raise a clear error if the input value is not iterable as expected
             if _is_any_iterable(inputs):
@@ -1085,6 +1079,21 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             for i, path in enumerate(edges):
                 new_tasks += self._handle_path(path, inputs, fork_stack + (ForkStackItem(node.id, node_run_id, i),))
         return new_tasks
+
+    def _start_downstream_join(
+        self, node: Fork[Any, Any], join_id: JoinID, node_run_id: NodeRunID, fork_stack: ForkStack
+    ) -> None:
+        join_node = self.graph.nodes.get(join_id)
+        if not isinstance(join_node, Join):
+            raise RuntimeError(
+                f'Map {node.id!r} sets `downstream_join_id={join_id!r}`, but {join_id!r} is not the ID of a join'
+                ' in this graph.'
+            )
+        child_fork_stack = fork_stack + (ForkStackItem(node.id, node_run_id, 0),)
+        fork_run_id, downstream_fork_stack = self._resolve_join_fork_run(join_id, child_fork_stack)
+        self.active_reducers.setdefault(
+            (join_id, fork_run_id), JoinState(join_node.initial_factory(), downstream_fork_stack)
+        )
 
     async def _map_async_iterable(
         self,
