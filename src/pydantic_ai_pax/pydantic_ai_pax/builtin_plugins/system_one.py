@@ -39,10 +39,10 @@ async def _ask(
     limits = ctx.usage_limits or UsageLimits(request_limit=None)
     try:
         return await agent.run(text, usage=ctx.usage, usage_limits=limits)
-    except UserError as error:  # Such as more options than the model takes.
-        raise ModelRetry(str(error)) from error
-    except (ModelAPIError, UnexpectedModelBehavior) as error:  # Such as a server that isn't running.
-        raise ToolFailed(f'`system_one` failed: {type(error).__name__}: {error}') from error
+    except UserError as exc:  # Such as more options than the model takes.
+        raise ModelRetry(str(exc)) from exc
+    except (ModelAPIError, UnexpectedModelBehavior) as exc:  # Such as a server that isn't running.
+        raise ToolFailed(f'`system_one` failed: {type(exc).__name__}: {exc}') from exc
 
 
 def system_one_toolset(model: Model) -> FunctionToolset[DepsT]:
