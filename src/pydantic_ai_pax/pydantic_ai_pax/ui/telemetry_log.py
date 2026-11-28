@@ -2,7 +2,8 @@
 
 Logfire and OpenTelemetry report export problems, such as a request to Logfire timing out, through `logging`, as
 `asyncio` reports its warnings and errors, such as a loop callback's. With no handler configured, Python's
-last-resort handler writes them to stderr, over the editor. While the interactive session runs they go to small rotating files instead.
+last-resort handler writes them to stderr, over the editor. While the interactive session runs they go to small
+rotating files instead.
 """
 
 import logging

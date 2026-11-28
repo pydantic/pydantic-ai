@@ -256,7 +256,7 @@ async def chat(
         unhandled_log(
             shell.context.store.path.with_name('asyncio.log'),
             ('asyncio',),
-            notice='The event loop reported errors, such as connections reset while closing',
+            notice='The event loop reported problems, such as connections reset while closing',
             console=console,
         ),
         relay_stderr() if console.is_terminal else nullcontext(),

@@ -239,7 +239,7 @@ async def test_event_loop_errors_go_to_a_file_not_the_terminal(
     assert 'ERROR asyncio: Exception in callback' in log
     assert 'ConnectionResetError: [Errno 10054]' in log
     assert output.getvalue().endswith(
-        f'The event loop reported errors, such as connections reset while closing. See {tmp_path / "asyncio.log"}.\n'
+        f'The event loop reported problems, such as connections reset while closing. See {tmp_path / "asyncio.log"}.\n'
     )
     assert not (tmp_path / 'telemetry.log').exists()
 
