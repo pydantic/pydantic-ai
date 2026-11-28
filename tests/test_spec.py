@@ -975,6 +975,7 @@ class TestBuildSchemaTypes:
                     'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
                     'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                     'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
+                    'summary': {'anyOf': [{'type': 'boolean'}, {'type': 'null'}], 'title': 'Summary'},
                 },
                 'title': 'spec_params_LabeledThinking',
                 'type': 'object',
@@ -1159,7 +1160,7 @@ class TestBuildSchemaTypes:
 
         schema = AgentSpec.model_json_schema_with_capabilities([PricedThinking])
         assert list(schema['$defs']['spec_params_PricedThinking']['properties']) == snapshot(
-            ['effort', 'id', 'description', 'defer_loading']
+            ['effort', 'id', 'description', 'defer_loading', 'summary']
         )
 
     @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
