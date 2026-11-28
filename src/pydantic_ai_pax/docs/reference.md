@@ -4092,9 +4092,10 @@ What it serves:
   ([#4302](https://github.com/pydantic/pydantic-ai/issues/4302)). No saved, drop-in, or project
   plugins load, and `.clai/settings.json` is not read. MCP servers the client offers are not
   connected yet; stderr names them.
-- **Signing in**: to a client that supports ACP Terminal Auth, `pax acp` offers to run `pax` itself,
-  with no arguments, where `/login` signs in to a subscription and `/keys` saves an API key. API keys
-  in the environment work as in `pax`, when the client passes them on.
+- **Signing in**: to a client that can run ACP Terminal Auth, `pax acp` offers to run `pax` itself,
+  with no arguments, where `/login` signs in to a subscription and `/keys` saves an API key. A client
+  says it can with `auth.terminal`, or with `_meta["terminal-auth"]`, as older clients and the ACP
+  Registry's check do. API keys in the environment work as in `pax`, when the client passes them on.
 - **Sessions are not saved**: they end with the connection, and `/resume` does not list them.
 
 `pax acp` cannot be combined with `-p`, `--web`, `--update`, `--resume`, `--continue`,
