@@ -2332,7 +2332,8 @@ the next start or `/reload`, the model:
   of `yes` and of `no`, and a question with `options` the probability of each option;
 - judges harness `RelevanceCompaction`, which leads the `compaction` plugin's chain: it keeps, reduces, or drops
   each older step by what the task still needs, reducing with the summary (or, with `strategy` `truncation`,
-  by cutting tool results), and a failed judgment falls back to the rest of the chain.
+  by cutting tool results), and a failed judgment falls back to the rest of the chain. `/compact` runs the
+  chain without it: it keeps a history that already fits its target, which would leave `/compact` nothing to do.
 
 The searched code, the texts the `system_one` tool is asked about, and the conversation's older steps go to that
 model's server. `/set decision_model null` turns all three off.

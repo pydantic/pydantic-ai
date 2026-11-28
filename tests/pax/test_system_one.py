@@ -9,8 +9,15 @@ from rich.console import Console
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent
-from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
+from pydantic_ai.messages import (
+    CompactionPart,
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
 from pydantic_ai.models import Model
 from pydantic_ai.models.decision import (
     ChoiceAnswer,
@@ -25,11 +32,18 @@ from pydantic_ai.models.decision import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.system_one import SystemOneModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers import system_one as system_one_providers
 from pydantic_ai.providers.system_one import SystemOneProvider
-from pydantic_ai_harness.compaction import RelevanceCompaction, SlidingWindowCompaction, SummarizingCompaction
+from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai_harness.compaction import (
+    RelevanceCompaction,
+    SlidingWindowCompaction,
+    SummarizingCompaction,
+    compact_now,
+)
 from pydantic_ai_harness.smart_search import SmartSearch
-from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
+from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin, CompactionSettings, build_chain
 from pydantic_ai_pax.builtin_plugins.system_one import SystemOnePlugin
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings, resolve_settings
@@ -37,9 +51,10 @@ from pydantic_ai_pax.config.api_keys import save_key
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.model_options import model_options
 from pydantic_ai_pax.models.resolver import ModelResolver
-from pydantic_ai_pax.plugins import LoadedPlugin, Plugin, PluginHost, collect
+from pydantic_ai_pax.plugins import LoadedPlugin, Plugin, PluginHost, Transcript, collect
 from pydantic_ai_pax.ui.menus.model_menu import model_settings_command
 from tests.pax.menu_script import Script, make_context, pick, typed
+from tests.pax.test_compaction import tool_rounds, two_turns
 
 NAME = 'system-one:nimble'
 
@@ -75,7 +90,14 @@ class StubDecisionModel(DecisionModel[None]):
         return DecisionResponse(answers=answers, model_name=self.model_name)
 
 
-def host(name: str, *, decision_model: str | None, judge: Model | str, **settings: JsonValue) -> PluginHost[None]:
+def host(
+    name: str,
+    *,
+    decision_model: str | None,
+    judge: Model | str,
+    conversation: Transcript | None = None,
+    **settings: JsonValue,
+) -> PluginHost[None]:
     async def resolve(model: str) -> Model | str:
         assert model == NAME
         return judge
@@ -84,6 +106,7 @@ def host(name: str, *, decision_model: str | None, judge: Model | str, **setting
         name=name,
         console=Console(file=io.StringIO()),
         settings=dict(settings),
+        conversation=conversation,
         setting=lambda key: {'decision_model': decision_model}[key],
         resolve_model=resolve,
     )
@@ -166,7 +189,7 @@ async def test_a_model_without_an_endpoint_fails_its_plugin_but_not_compaction(
     with pytest.raises(UserError, match=r'Or set base_url in /model settings system-one:nimble\.$'):
         await load(SystemOnePlugin, host('system_one', decision_model=NAME, judge=NAME))
     compaction = (await load(CompactionPlugin, host('compaction', decision_model=NAME, judge=NAME))).plugin
-    assert isinstance(compaction, CompactionPlugin) and compaction.judge is None
+    assert isinstance(compaction, CompactionPlugin)
     assert [type(strategy) for strategy in compaction.chain.fallback_chain] == [
         SummarizingCompaction,
         SlidingWindowCompaction,
@@ -227,8 +250,11 @@ async def tool_names(loaded: LoadedPlugin[None]) -> list[str]:
     return names
 
 
-async def ask(arguments: dict[str, JsonValue]) -> object:
-    """Have a model call `system_one` once with `arguments`, and return what the tool returned."""
+async def ask(arguments: dict[str, JsonValue], *, usage: RunUsage | None = None) -> object:
+    """Have a model call `system_one` once with `arguments`, and return what the tool returned.
+
+    With `usage`, the run starts from it, under a limit 50 requests above it.
+    """
     loaded = await load(SystemOnePlugin, host('system_one', decision_model=NAME, judge=StubDecisionModel()))
     returned: list[object] = []
 
@@ -240,7 +266,11 @@ async def ask(arguments: dict[str, JsonValue]) -> object:
         return ModelResponse(parts=[ToolCallPart('system_one', arguments)])
 
     tools = [capability for capability in loaded.capabilities if not isinstance(capability, SmartSearch)]
-    await Agent(FunctionModel(call), deps_type=type(None), capabilities=tools).run('judge this')
+    agent = Agent(FunctionModel(call), deps_type=type(None), capabilities=tools)
+    if usage is None:
+        await agent.run('judge this')
+    else:
+        await agent.run('judge this', usage=usage, usage_limits=UsageLimits(request_limit=usage.requests + 50))
     return returned[0]
 
 
@@ -254,6 +284,45 @@ async def test_a_yes_no_question_returns_the_probability_of_each_answer() -> Non
 async def test_a_choice_returns_the_probability_of_each_option() -> None:
     answer = await ask({'text': 'My card was charged twice.', 'question': 'Which team?', 'options': ['billing', 'bug']})
     assert answer == {'billing': pytest.approx(0.7), 'bug': pytest.approx(0.3)}
+
+
+@pytest.mark.usefixtures('allow_model_requests')  # The stub decision model sends nothing.
+async def test_the_tool_runs_under_the_runs_own_limits() -> None:
+    """Past 50 requests, the default limit of a run with none of its own, a call still answers."""
+    answer = await ask({'text': 'x', 'question': 'Is it?'}, usage=RunUsage(requests=60))
+    assert answer == {'yes': pytest.approx(0.8), 'no': pytest.approx(0.2)}
+
+
+class BrokenDecisionModel(StubDecisionModel):
+    """Answers every question with something the run cannot read."""
+
+    judged: int = 0
+
+    async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
+        self.judged += 1
+        raise UnexpectedModelBehavior('Invalid System One answer.')
+
+
+@pytest.mark.usefixtures('allow_model_requests')  # The stub decision model sends nothing.
+async def test_a_failed_judgment_falls_back_to_the_summary() -> None:
+    judge = BrokenDecisionModel()
+    settings = CompactionSettings(threshold=0.5, protected_tokens=1, context_window=1000)
+    after = await compact_now(
+        build_chain(settings, judge=judge), tool_rounds(6, 400), model=TestModel(custom_output_text='the gist')
+    )
+    assert judge.judged
+    assert any(isinstance(part, CompactionPart) for message in after for part in message.parts)
+
+
+@pytest.mark.usefixtures('allow_model_requests')  # The stub decision model sends nothing.
+async def test_compact_summarizes_without_the_judge() -> None:
+    """`RelevanceCompaction` keeps a history under its target, so `/compact` leaves it out and still summarizes."""
+    judge = BrokenDecisionModel()
+    transcript = Transcript(messages=two_turns(), model=TestModel(custom_output_text='the gist'))
+    plugin_host = host('compaction', decision_model=NAME, judge=judge, conversation=transcript, protected_tokens=0)
+    notice = await (await load(CompactionPlugin, plugin_host)).commands.execute_async('/compact')
+    assert not judge.judged and notice is not None and notice.startswith('Compacted 4 messages down to 3')
+    assert any(isinstance(part, CompactionPart) for message in transcript.messages for part in message.parts)
 
 
 @pytest.mark.usefixtures('allow_model_requests')  # The stub decision model sends nothing.

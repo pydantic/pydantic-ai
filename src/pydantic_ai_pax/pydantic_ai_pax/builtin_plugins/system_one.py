@@ -19,6 +19,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model, infer_model
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.smart_search import SmartSearch
 from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin, PluginHost
 
@@ -74,13 +75,16 @@ def system_one_toolset(model: Model) -> FunctionToolset[DepsT]:
                 which one fits, such as 'Which team owns this ticket?'.
             options: Two or more answers to pick from; leave out for a yes/no question.
         """
+        # The run's own limits, as each request counts toward its usage; without them, the run has none.
+        limits = ctx.usage_limits or UsageLimits(request_limit=None)
         if options is None:
             yes = _agent(model, Annotated[float, Field(ge=0, le=1, description=question)])
-            probability = (await yes.run(text, usage=ctx.usage)).output
+            probability = (await yes.run(text, usage=ctx.usage, usage_limits=limits)).output
             return {'yes': probability, 'no': 1 - probability}
         if len(set(options)) < 2:
             raise ModelRetry('Give at least two options, or none for a yes/no question.')
-        result = await _agent(model, Choices(options, description=question)).run(text, usage=ctx.usage)
+        choice = _agent(model, Choices(options, description=question))
+        result = await choice.run(text, usage=ctx.usage, usage_limits=limits)
         details = result.response.provider_details or {}
         return _PROBABILITIES.validate_python(details['probabilities']['response'])
 

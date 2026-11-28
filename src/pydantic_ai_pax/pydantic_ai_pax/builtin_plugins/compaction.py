@@ -5,7 +5,7 @@ The built-in `compaction` plugin: Code Puppy's compaction chain from harness, `/
 The chain is `FallbackCompaction` over `SummarizingCompaction` then `SlidingWindowCompaction`, so a
 failed or over-budget summary degrades to truncation. `compact_now` drives the chain for `/compact`,
 which raises a summary the model got wrong instead, so the user sees the summarizer's error. While the
-`decision_model` setting names a model, `RelevanceCompaction` judged by it leads the chain.
+`decision_model` setting names a model, `RelevanceCompaction` judged by it leads the automatic chain.
 """
 
 from collections.abc import Sequence
@@ -183,7 +183,8 @@ def build_chain(
     With a decision model as `judge`, `RelevanceCompaction` runs first, reducing steps with the summarizer
     (or, for `truncation`, by cutting their tool results). With `explicit`, for `/compact`, a summary the
     model got wrong (`UnexpectedModelBehavior`) is raised rather than truncated, so the user sees why their
-    compaction didn't summarize.
+    compaction didn't summarize. `/compact` passes no `judge`: `RelevanceCompaction` keeps a history that
+    already fits its target, which would leave `/compact` nothing to do below the threshold.
     """
     fallback_on: tuple[type[Exception], ...] = (ModelAPIError, FallbackExceptionGroup, UsageLimitExceeded)
     if not explicit:
@@ -196,23 +197,22 @@ def build_chain(
         summarizer = SummarizingCompaction(
             model=config.summarization_model, max_messages=1, keep_tokens=config.protected_tokens
         )
-    chain: list[CompactionStrategy[None]] = []
+    chain: list[CompactionStrategy[None]] = [] if summarizer is None else [summarizer]
     if judge is not None:
-        chain.append(
-            RelevanceCompaction(
-                judge,
-                summarizer=summarizer,
-                max_fraction=config.threshold,
-                context_window=config.context_window,
-                keep_tokens=config.protected_tokens,
-            )
+        relevance = RelevanceCompaction[None](
+            judge,
+            summarizer=summarizer,
+            max_fraction=config.threshold,
+            context_window=config.context_window,
+            keep_tokens=max(config.protected_tokens, 1),  # It needs a tail; `protected_tokens` may be 0.
         )
+        chain = [relevance, *chain]
     if summarizer is None:
         return FallbackCompaction(
             fallback_chain=[*chain, sliding], max_fraction=config.threshold, context_window=config.context_window
         )
     return FallbackCompaction(
-        fallback_chain=[*chain, summarizer, sliding],
+        fallback_chain=[*chain, sliding],
         max_fraction=config.threshold,
         context_window=config.context_window,
         fallback_on=fallback_on,
@@ -254,7 +254,6 @@ class CompactionPlugin(Plugin[CompactionSettings]):
 
     def __init__(self, host: PluginHost[None], settings: CompactionSettings) -> None:
         super().__init__(host, settings)
-        self.judge: Model | None = None
         self.chain = build_chain(settings)
 
     async def prepare(self) -> None:
@@ -263,7 +262,6 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         except UserError:  # The `system_one` plugin reports it; compaction keeps the chain without it.
             return
         if judge is not None:
-            self.judge = judge
             self.chain = build_chain(self.settings, judge=judge)
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
@@ -337,9 +335,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             # would otherwise trade a sliver of its head for a summary plus the kept first prompt, and grow.
             # The kept messages can still exceed it by the whole message that crosses it.
             tail = min(self.settings.protected_tokens, tokens // 2)
-            chain = build_chain(
-                self.settings.model_copy(update={'protected_tokens': tail}), judge=self.judge, explicit=True
-            )
+            chain = build_chain(self.settings.model_copy(update={'protected_tokens': tail}), explicit=True)
             after = await compact_now(chain, before, model=model, focus=focus, tracer=tracer)
         saved = tokens - sum(estimate_message_tokens(after))
         if saved <= 0:
