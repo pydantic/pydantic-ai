@@ -37,6 +37,7 @@ from ..conftest import try_import
 
 with try_import() as imports_successful:
     from openai.types import responses
+    from openai.types.responses.response_reasoning_summary_part_added_event import Part
 
     import pydantic_ai.models.openai._responses_streaming as responses_streaming
     from pydantic_ai.models.openai import OpenAIResponsesModel
@@ -55,6 +56,17 @@ def _text_delta(item_id: str, text: str) -> responses.ResponseTextDeltaEvent:
         output_index=1,
         logprobs=[],
         type='response.output_text.delta',
+        sequence_number=0,
+    )
+
+
+def _summary_delta(text: str) -> responses.ResponseReasoningSummaryTextDeltaEvent:
+    return responses.ResponseReasoningSummaryTextDeltaEvent(
+        delta=text,
+        item_id='rs_1',
+        output_index=0,
+        summary_index=0,
+        type='response.reasoning_summary_text.delta',
         sequence_number=0,
     )
 
@@ -228,6 +240,19 @@ async def test_in_order_stream(allow_model_requests: None):
     )
 
 
+async def test_out_of_order_content_index_keeps_arrival_order(allow_model_requests: None):
+    """Entries follow the order their `content_index` first arrives, not index order.
+
+    An entry keeps its position once it's there, in `get()` and in the part a consumer rebuilds from the deltas,
+    rather than moving when a lower index arrives later.
+    """
+    recorded = await _record(_raw_reasoning_stream([(1, 'b'), (0, 'a')]))
+    assert recorded.raw_content == snapshot([['b'], ['b', 'a'], ['b', 'a']])
+    assert recorded.response.parts == snapshot(
+        [ThinkingPart(content='', id='rs_1', provider_name='openai', provider_details={'raw_content': ['b', 'a']})]
+    )
+
+
 async def test_content_index_past_the_next_entry(allow_model_requests: None):
     """Each `content_index` gets one entry, in the order the indices first arrive, rather than the list being padded."""
     recorded = await _record(_raw_reasoning_stream([(1_000_000, 'a'), (1_000_000, 'b'), (3, 'c'), (1, 'd'), (3, 'e')]))
@@ -245,6 +270,102 @@ async def test_negative_content_index(allow_model_requests: None):
     recorded = await _record(_raw_reasoning_stream([(-1, 'a'), (0, 'b'), (-1, 'c')]))
     assert recorded.response.parts == snapshot(
         [ThinkingPart(content='', id='rs_1', provider_name='openai', provider_details={'raw_content': ['ac', 'b']})]
+    )
+
+
+async def test_raw_reasoning_and_summary_in_either_order(allow_model_requests: None):
+    """The first summary and the raw reasoning share the item's thinking part, whichever arrives first."""
+    summary_part = responses.ResponseReasoningSummaryPartAddedEvent(
+        item_id='rs_1',
+        output_index=0,
+        summary_index=0,
+        part=Part(text='', type='summary_text'),
+        type='response.reasoning_summary_part.added',
+        sequence_number=0,
+    )
+    summary_first = await _record(
+        _raw_reasoning_stream(
+            [summary_part, _summary_delta('The '), (0, 'Let me '), _summary_delta('sum.'), (0, 'think.')],
+            encrypted_content='sig',
+        )
+    )
+    raw_first = await _record(
+        _raw_reasoning_stream(
+            [(0, 'Let me '), (0, 'think.'), summary_part, _summary_delta('The sum.'), (0, ' Done.')],
+            encrypted_content='sig',
+        )
+    )
+    assert summary_first.events == snapshot(
+        [
+            PartStartEvent(
+                index=0, part=ThinkingPart(content='', id='rs_1', provider_name='openai'), canonical_system='openai'
+            ),
+            PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='The ')),
+            PartDeltaEvent(index=0, delta=ThinkingPartDelta(provider_details={'raw_content': ['Let me ']})),
+            PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='sum.')),
+            PartDeltaEvent(index=0, delta=ThinkingPartDelta(provider_details={'raw_content': ['Let me think.']})),
+            PartDeltaEvent(index=0, delta=ThinkingPartDelta(signature_delta='sig')),
+            PartEndEvent(
+                index=0,
+                part=ThinkingPart(
+                    content='The sum.',
+                    id='rs_1',
+                    signature='sig',
+                    provider_name='openai',
+                    provider_details={'raw_content': ['Let me think.']},
+                ),
+                canonical_system='openai',
+            ),
+        ]
+    )
+    assert summary_first.response.parts == snapshot(
+        [
+            ThinkingPart(
+                content='The sum.',
+                id='rs_1',
+                signature='sig',
+                provider_name='openai',
+                provider_details={'raw_content': ['Let me think.']},
+            )
+        ]
+    )
+    assert raw_first.events == snapshot(
+        [
+            PartStartEvent(
+                index=0,
+                part=ThinkingPart(
+                    content='', id='rs_1', provider_name='openai', provider_details={'raw_content': ['Let me ']}
+                ),
+                canonical_system='openai',
+            ),
+            PartDeltaEvent(index=0, delta=ThinkingPartDelta(provider_details={'raw_content': ['Let me think.']})),
+            PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='')),
+            PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='The sum.')),
+            PartDeltaEvent(index=0, delta=ThinkingPartDelta(provider_details={'raw_content': ['Let me think. Done.']})),
+            PartDeltaEvent(index=0, delta=ThinkingPartDelta(signature_delta='sig')),
+            PartEndEvent(
+                index=0,
+                part=ThinkingPart(
+                    content='The sum.',
+                    id='rs_1',
+                    signature='sig',
+                    provider_name='openai',
+                    provider_details={'raw_content': ['Let me think. Done.']},
+                ),
+                canonical_system='openai',
+            ),
+        ]
+    )
+    assert raw_first.response.parts == snapshot(
+        [
+            ThinkingPart(
+                content='The sum.',
+                id='rs_1',
+                signature='sig',
+                provider_name='openai',
+                provider_details={'raw_content': ['Let me think. Done.']},
+            )
+        ]
     )
 
 

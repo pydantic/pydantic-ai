@@ -82,63 +82,6 @@ def _chat_model(deltas: list[ChoiceDelta], profile: OpenAIModelProfile | None = 
     )
 
 
-def _responses_function_call_args(copies: _Copies, n: int) -> Model:
-    call = responses.ResponseFunctionToolCall(
-        id='fc_1', call_id='call_1', name='lookup', arguments='', type='function_call'
-    )
-    delta = responses.ResponseFunctionCallArgumentsDeltaEvent(
-        item_id='fc_1', output_index=0, delta='', type='response.function_call_arguments.delta', sequence_number=0
-    )
-    return _responses_model(
-        [
-            responses.ResponseOutputItemAddedEvent(
-                item=call, output_index=0, type='response.output_item.added', sequence_number=0
-            ),
-            *(delta.model_copy(update={'delta': copies.delta()}) for _ in range(n)),
-            responses.ResponseFunctionCallArgumentsDoneEvent(
-                arguments=DELTA * n,
-                item_id='fc_1',
-                output_index=0,
-                type='response.function_call_arguments.done',
-                sequence_number=0,
-            ),
-        ]
-    )
-
-
-def _responses_refusal(copies: _Copies, n: int) -> Model:
-    delta = responses.ResponseRefusalDeltaEvent(
-        content_index=0, delta='', item_id='msg_1', output_index=0, type='response.refusal.delta', sequence_number=0
-    )
-    return _responses_model([delta.model_copy(update={'delta': copies.delta()}) for _ in range(n)])
-
-
-def _chat_text(copies: _Copies, n: int) -> Model:
-    return _chat_model([ChoiceDelta(content='').model_copy(update={'content': copies.delta()}) for _ in range(n)])
-
-
-def _chat_refusal(copies: _Copies, n: int) -> Model:
-    return _chat_model([ChoiceDelta(refusal='').model_copy(update={'refusal': copies.delta()}) for _ in range(n)])
-
-
-def _chat_whitespace_after_reasoning(copies: _Copies, n: int) -> Model:
-    """Whitespace-only text after reasoning that interrupted a text part is held for the next text part."""
-    reasoning = ChoiceDelta.model_validate({'reasoning_content': 'thinking'})
-    return _chat_model(
-        [
-            ChoiceDelta(content='a'),
-            reasoning,
-            *(ChoiceDelta(content='').model_copy(update={'content': copies.delta(' ' * 8)}) for _ in range(n)),
-            ChoiceDelta(content='b'),
-        ],
-        OpenAIModelProfile(ignore_streamed_leading_whitespace=True),
-    )
-
-
-def _tool_call_args(response: ModelResponse) -> object:
-    return [part.args for part in response.parts if isinstance(part, ToolCallPart)]
-
-
 def _refusal(response: ModelResponse) -> object:
     return (response.provider_details or {}).get('refusal')
 
@@ -156,12 +99,88 @@ class Case:
 
 
 CASES = [
-    Case('responses-function-call-args', _responses_function_call_args, _tool_call_args, lambda n: [DELTA * n]),
-    Case('responses-refusal', _responses_refusal, _refusal, lambda n: DELTA * n),
-    Case('chat-text', _chat_text, _texts, lambda n: [DELTA * n]),
-    Case('chat-refusal', _chat_refusal, _refusal, lambda n: DELTA * n),
     Case(
-        'chat-whitespace-after-reasoning', _chat_whitespace_after_reasoning, _texts, lambda n: ['a', ' ' * 8 * n + 'b']
+        'responses-function-call-args',
+        lambda copies, n: _responses_model(
+            [
+                responses.ResponseOutputItemAddedEvent(
+                    item=responses.ResponseFunctionToolCall(
+                        id='fc_1', call_id='call_1', name='lookup', arguments='', type='function_call'
+                    ),
+                    output_index=0,
+                    type='response.output_item.added',
+                    sequence_number=0,
+                ),
+                *(
+                    responses.ResponseFunctionCallArgumentsDeltaEvent(
+                        item_id='fc_1',
+                        output_index=0,
+                        delta='',
+                        type='response.function_call_arguments.delta',
+                        sequence_number=0,
+                    ).model_copy(update={'delta': copies.delta()})
+                    for _ in range(n)
+                ),
+                responses.ResponseFunctionCallArgumentsDoneEvent(
+                    arguments=DELTA * n,
+                    item_id='fc_1',
+                    output_index=0,
+                    type='response.function_call_arguments.done',
+                    sequence_number=0,
+                ),
+            ]
+        ),
+        lambda response: [part.args for part in response.parts if isinstance(part, ToolCallPart)],
+        lambda n: [DELTA * n],
+    ),
+    Case(
+        'responses-refusal',
+        lambda copies, n: _responses_model(
+            [
+                responses.ResponseRefusalDeltaEvent(
+                    content_index=0,
+                    delta='',
+                    item_id='msg_1',
+                    output_index=0,
+                    type='response.refusal.delta',
+                    sequence_number=0,
+                ).model_copy(update={'delta': copies.delta()})
+                for _ in range(n)
+            ]
+        ),
+        _refusal,
+        lambda n: DELTA * n,
+    ),
+    Case(
+        'chat-text',
+        lambda copies, n: _chat_model(
+            [ChoiceDelta(content='').model_copy(update={'content': copies.delta()}) for _ in range(n)]
+        ),
+        _texts,
+        lambda n: [DELTA * n],
+    ),
+    Case(
+        'chat-refusal',
+        lambda copies, n: _chat_model(
+            [ChoiceDelta(refusal='').model_copy(update={'refusal': copies.delta()}) for _ in range(n)]
+        ),
+        _refusal,
+        lambda n: DELTA * n,
+    ),
+    # Whitespace-only text after reasoning that interrupted a text part is held for the next text part.
+    Case(
+        'chat-whitespace-after-reasoning',
+        lambda copies, n: _chat_model(
+            [
+                ChoiceDelta(content='a'),
+                ChoiceDelta.model_validate({'reasoning_content': 'thinking'}),
+                *(ChoiceDelta(content='').model_copy(update={'content': copies.delta(' ' * 8)}) for _ in range(n)),
+                ChoiceDelta(content='b'),
+            ],
+            OpenAIModelProfile(ignore_streamed_leading_whitespace=True),
+        ),
+        _texts,
+        lambda n: ['a', ' ' * 8 * n + 'b'],
     ),
 ]
 
