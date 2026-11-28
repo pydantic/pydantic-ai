@@ -190,7 +190,7 @@ starts with `dependabot/github_actions/`. Neither changes after Dependabot opens
 PR, `trusted:ci-run` starts only the size and durable-exec labels. `Category Classify`,
 `PR Review Checks`, and the `douwebot`, `douwebot:review-agent-config` and `trigger:docs-preview`
 labels skip it. `dependabot.yml` gives it the `chore` category. Its `CI` run and the `Gate:`
-statuses still report. The match relies on Dependabot's default `/` branch separator, so
+statuses still report. The match relies on Dependabot's default branch names, so
 `dependabot.yml` sets no `pull-request-branch-name`.
 
 The review and report labels check their own sender instead. `douwebot`,
@@ -944,9 +944,9 @@ account alone opens no incident. Keep these outcomes local to their run:
   next run starts a fresh count. Z.AI never saw the refused request, so the host record
   runs no Z.ai check for it.
 - A gate on a `pull_request`, `pull_request_review` or `pull_request_review_comment` event
-  that ran without `ZAI_API_KEY` (diagnostic `missing_api_key`). GitHub withholds secrets
-  from these events on fork pull requests and when Dependabot triggers them. Gates on other
-  events, and the scheduled check, still open an incident for a missing key.
+  that ran without `ZAI_API_KEY` (diagnostic `missing_api_key`). GitHub withholds the Actions
+  secrets from these events on fork pull requests and when Dependabot triggers them. Gates on
+  other events, and the scheduled check, still open an incident for a missing key.
 
 Before the gate passes or incident reuse creates an issue, re-read a list that returned no
 readable incident. During a GitHub Issues degradation the labeled list returned HTTP 200 with

@@ -578,7 +578,7 @@ def test_label_jobs_skip_dependabot_github_actions_updates(
 
 
 def test_dependabot_github_actions_updates_keep_their_branch_prefix_and_category():
-    """The jobs above match Dependabot's default branch separator, and `Package Label` needs `chore` on these PRs."""
+    """The jobs above match Dependabot's default branch names, and `Package Label` needs `chore` on these PRs."""
     config = TypeAdapter(dict[str, object]).validate_python(
         yaml.safe_load((ROOT / '.github/dependabot.yml').read_text())
     )
