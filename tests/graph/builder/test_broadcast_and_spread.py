@@ -294,34 +294,63 @@ async def test_parallel_maps_with_downstream_join_id():
     assert sorted(result) == [[1, 2], [3]]
 
 
-@pytest.mark.parametrize('inputs', ['items', 'empty'])
 @pytest.mark.parametrize(
-    ('shape', 'message'),
+    ('shape', 'inputs', 'message'),
     [
         pytest.param(
             'nested-map',
+            'items',
             snapshot(
-                "Join 'outer' has parent fork 'inner_map', which is not running: the running forks are ['__start__', 'outer_map']. If a map sets `downstream_join_id='outer'`, the join's parent fork must be that map or a fork every path to the map passes through: set the join's `parent_fork_id` to such a fork, or set `downstream_join_id` to a join whose parent fork is such a fork."
+                "Join 'outer' has parent fork 'inner_map', but no run of 'inner_map' encloses this point of the run: the enclosing forks are ['__start__', 'outer_map']. If a map sets `downstream_join_id='outer'`, the join's parent fork must be that map or a fork every path to the map passes through: set the join's `parent_fork_id` to such a fork, or set `downstream_join_id` to a join whose parent fork is such a fork."
             ),
-            id='nested-map',
+            id='nested-map-items',
+        ),
+        pytest.param(
+            'nested-map',
+            'empty',
+            snapshot(
+                "Join 'outer' has parent fork 'inner_map', but no run of 'inner_map' encloses this point of the run: the enclosing forks are ['__start__', 'outer_map']. If a map sets `downstream_join_id='outer'`, the join's parent fork must be that map or a fork every path to the map passes through: set the join's `parent_fork_id` to such a fork, or set `downstream_join_id` to a join whose parent fork is such a fork."
+            ),
+            id='nested-map-empty',
         ),
         pytest.param(
             'sibling-map',
+            'items',
             snapshot(
-                "Join 'join_b' has parent fork 'map_b', which is not running: the running forks are ['__start__', 'broadcast', 'map_a']. If a map sets `downstream_join_id='join_b'`, the join's parent fork must be that map or a fork every path to the map passes through: set the join's `parent_fork_id` to such a fork, or set `downstream_join_id` to a join whose parent fork is such a fork."
+                "Join 'join_b' has parent fork 'map_b', but no run of 'map_b' encloses this point of the run: the enclosing forks are ['__start__', 'broadcast', 'map_a']. If a map sets `downstream_join_id='join_b'`, the join's parent fork must be that map or a fork every path to the map passes through: set the join's `parent_fork_id` to such a fork, or set `downstream_join_id` to a join whose parent fork is such a fork."
             ),
-            id='sibling-map',
+            id='sibling-map-items',
+        ),
+        pytest.param(
+            'sibling-map',
+            'empty',
+            snapshot(
+                "Join 'join_b' has parent fork 'map_b', but no run of 'map_b' encloses this point of the run: the enclosing forks are ['__start__', 'broadcast', 'map_a']. If a map sets `downstream_join_id='join_b'`, the join's parent fork must be that map or a fork every path to the map passes through: set the join's `parent_fork_id` to such a fork, or set `downstream_join_id` to a join whose parent fork is such a fork."
+            ),
+            id='sibling-map-empty',
+        ),
+        pytest.param(
+            'explicit-parent-fork',
+            'items',
+            snapshot(
+                "Join 'join_b' has parent fork 'map_a', but no run of 'map_a' encloses this point of the run: the enclosing forks are ['__start__', 'broadcast', 'map_b']. If a map sets `downstream_join_id='join_b'`, the join's parent fork must be that map or a fork every path to the map passes through: set the join's `parent_fork_id` to such a fork, or set `downstream_join_id` to a join whose parent fork is such a fork."
+            ),
+            id='explicit-parent-fork-items',
         ),
     ],
 )
-async def test_downstream_join_id_with_parent_fork_not_running(
-    shape: Literal['nested-map', 'sibling-map'], message: str, inputs: Literal['items', 'empty']
+async def test_join_with_parent_fork_not_enclosing_raises(
+    shape: Literal['nested-map', 'sibling-map', 'explicit-parent-fork'],
+    inputs: Literal['items', 'empty'],
+    message: str,
 ):
-    """A map whose `downstream_join_id` join has a parent fork that is not running raises when the map runs.
+    """A run raises when it reaches a join state that no run of the join's parent fork encloses.
 
-    The map creates the join's state under the run of the join's parent fork. When that parent fork is a map nested
-    below it (`nested-map`) or a map on a parallel branch (`sibling-map`), it is not running yet, so the map raises
-    before it handles any item, whether or not the iterable is empty.
+    A map with `downstream_join_id` creates the join's state under the run of the join's parent fork, before it
+    handles any item. When that parent fork is a map nested below it (`nested-map`) or a map on a parallel branch
+    (`sibling-map`), no run of it encloses the map, so the map raises whether or not the iterable is empty. A join
+    whose `parent_fork_id` names a map on a parallel branch (`explicit-parent-fork`) raises the same way when an item
+    reaches it; with an empty iterable no item does.
     """
     if shape == 'nested-map':
         g = GraphBuilder(input_type=list[list[int]], output_type=list[list[int]])
@@ -344,7 +373,7 @@ async def test_downstream_join_id_with_parent_fork_not_running(
             g.edge_from(outer).to(g.end_node),
         )
         run = g.build().run(inputs=[[1]] if inputs == 'items' else [])
-    else:
+    elif shape == 'sibling-map':
         g = GraphBuilder(input_type=list[int], output_type=list[list[int]])
 
         @g.step
@@ -376,14 +405,30 @@ async def test_downstream_join_id_with_parent_fork_not_running(
             g.edge_from(collect).to(g.end_node),
         )
         run = g.build().run(inputs=[1] if inputs == 'items' else [])
+    else:
+        g = GraphBuilder(input_type=list[int], output_type=list[list[int]])
+        join_a = g.join(
+            reduce_list_append, initial_factory=list[int], node_id='join_a', preferred_parent_fork='closest'
+        )
+        join_b = g.join(reduce_list_append, initial_factory=list[int], node_id='join_b', parent_fork_id='map_a')
+        collect = g.join(reduce_list_append, initial_factory=list[list[int]])
+        g.add(
+            g.edge_from(g.start_node).broadcast(
+                lambda b: [b.map(fork_id='map_a').to(join_a), b.map(fork_id='map_b').to(join_b)],
+                fork_id='broadcast',
+            ),
+            g.edge_from(join_a, join_b).to(collect),
+            g.edge_from(collect).to(g.end_node),
+        )
+        run = g.build().run(inputs=[1, 2])
 
     with pytest.raises(RuntimeError) as exc_info:
         await run
     assert str(exc_info.value) == message
 
 
-async def test_downstream_join_id_with_parent_fork_not_running_on_skipped_branch():
-    """A graph whose map's `downstream_join_id` join has a parent fork that is not running still builds.
+async def test_join_with_parent_fork_not_enclosing_on_skipped_branch():
+    """A graph whose map's `downstream_join_id` join has a parent fork that does not enclose the map still builds.
 
     Only a run that reaches the map raises, so a run that takes another decision branch returns its output.
     """
