@@ -8,8 +8,7 @@ from typing import Literal
 import anyio
 import pytest
 
-from pydantic_graph import GraphBuilder, StepContext
-from pydantic_graph.exceptions import GraphBuildingError
+from pydantic_graph import GraphBuilder, StepContext, TypeExpression
 from pydantic_graph.graph_builder import EndMarker
 from pydantic_graph.join import reduce_list_append
 
@@ -295,33 +294,34 @@ async def test_parallel_maps_with_downstream_join_id():
     assert sorted(result) == [[1, 2], [3]]
 
 
+@pytest.mark.parametrize('inputs', ['items', 'empty'])
 @pytest.mark.parametrize(
     ('shape', 'message'),
     [
         pytest.param(
             'nested-map',
             snapshot(
-                "Map 'outer_map' sets `downstream_join_id='outer'`, but the parent fork of that join is 'inner_map', which is neither 'outer_map' nor a fork that dominates it. Set the join's `parent_fork_id` to one of those forks, or remove `downstream_join_id`."
+                "Join 'outer' has parent fork 'inner_map', which is not running: the running forks are ['__start__', 'outer_map']. If a map sets `downstream_join_id='outer'`, set the join's `parent_fork_id` to that map or to a fork every path to the map passes through, or remove `downstream_join_id`."
             ),
             id='nested-map',
         ),
         pytest.param(
             'sibling-map',
             snapshot(
-                "Map 'map_a' sets `downstream_join_id='join_b'`, but the parent fork of that join is 'map_b', which is neither 'map_a' nor a fork that dominates it. Set the join's `parent_fork_id` to one of those forks, or remove `downstream_join_id`."
+                "Join 'join_b' has parent fork 'map_b', which is not running: the running forks are ['__start__', 'broadcast', 'map_a']. If a map sets `downstream_join_id='join_b'`, set the join's `parent_fork_id` to that map or to a fork every path to the map passes through, or remove `downstream_join_id`."
             ),
             id='sibling-map',
         ),
     ],
 )
-def test_downstream_join_id_with_parent_fork_not_dominating_map(
-    shape: Literal['nested-map', 'sibling-map'], message: str
+async def test_downstream_join_id_with_parent_fork_not_running(
+    shape: Literal['nested-map', 'sibling-map'], message: str, inputs: Literal['items', 'empty']
 ):
-    """A map's `downstream_join_id` cannot name a join whose parent fork is neither the map nor a fork that dominates it.
+    """A map whose `downstream_join_id` join has a parent fork that is not running raises when the map runs.
 
     The map creates the join's state under the run of the join's parent fork. When that parent fork is a map nested
-    below it (`nested-map`) or a map on a parallel branch (`sibling-map`), it is not running when the map runs, so
-    `build()` rejects the graph instead of leaving the run to fail.
+    below it (`nested-map`) or a map on a parallel branch (`sibling-map`), it is not running yet, so the map raises
+    before it handles any item, whether or not the iterable is empty.
     """
     if shape == 'nested-map':
         g = GraphBuilder(input_type=list[list[int]], output_type=list[list[int]])
@@ -343,6 +343,7 @@ def test_downstream_join_id_with_parent_fork_not_dominating_map(
             g.edge_from(inner).to(outer),
             g.edge_from(outer).to(g.end_node),
         )
+        run = g.build().run(inputs=[[1]] if inputs == 'items' else [])
     else:
         g = GraphBuilder(input_type=list[int], output_type=list[list[int]])
 
@@ -366,17 +367,60 @@ def test_downstream_join_id_with_parent_fork_not_dominating_map(
                 lambda b: [
                     b.map(fork_id='map_a', downstream_join_id=join_b.id).to(leaf_a),
                     b.map(fork_id='map_b').to(leaf_b),
-                ]
+                ],
+                fork_id='broadcast',
             ),
             g.edge_from(leaf_a).to(join_a),
             g.edge_from(leaf_b).to(join_b),
             g.edge_from(join_a, join_b).to(collect),
             g.edge_from(collect).to(g.end_node),
         )
+        run = g.build().run(inputs=[1] if inputs == 'items' else [])
 
-    with pytest.raises(GraphBuildingError) as exc_info:
-        g.build()
+    with pytest.raises(RuntimeError) as exc_info:
+        await run
     assert str(exc_info.value) == message
+
+
+async def test_downstream_join_id_with_parent_fork_not_running_on_skipped_branch():
+    """A graph whose map's `downstream_join_id` join has a parent fork that is not running still builds.
+
+    Only a run that reaches the map raises, so a run that takes another decision branch returns its output.
+    """
+    g = GraphBuilder(input_type=int, output_type=str)
+
+    @g.step
+    async def produce(ctx: StepContext[None, None, int]) -> list[list[int]]:
+        return [[ctx.inputs]]  # pragma: no cover
+
+    @g.step
+    async def leaf(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs  # pragma: no cover
+
+    @g.step
+    async def summarize(ctx: StepContext[None, None, list[list[int]]]) -> str:
+        return str(ctx.inputs)  # pragma: no cover
+
+    @g.step
+    async def skip(ctx: StepContext[None, None, int]) -> str:
+        return f'skipped the map for {ctx.inputs}'
+
+    inner = g.join(reduce_list_append, initial_factory=list[int], preferred_parent_fork='closest')
+    outer = g.join(reduce_list_append, initial_factory=list[list[int]], preferred_parent_fork='closest')
+    g.add(
+        g.edge_from(g.start_node).to(
+            g.decision()
+            .branch(g.match(TypeExpression[int], matches=lambda x: x > 0).to(produce))
+            .branch(g.match(TypeExpression[int]).to(skip))
+        ),
+        g.edge_from(produce).map(downstream_join_id=outer.id).map().to(leaf),
+        g.edge_from(leaf).to(inner),
+        g.edge_from(inner).to(outer),
+        g.edge_from(outer).to(summarize),
+        g.edge_from(summarize, skip).to(g.end_node),
+    )
+
+    assert await g.build().run(inputs=0) == 'skipped the map for 0'
 
 
 async def test_nested_broadcasts():
