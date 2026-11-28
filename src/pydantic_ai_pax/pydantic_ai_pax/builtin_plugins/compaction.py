@@ -306,8 +306,10 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         if remaining >= tokens:
             return 'Nothing to compact: compacting would not make the conversation smaller.'
         await conversation.commit_messages(after)
-        # Reported against the status row's figure, which the per-message counts exceed when requests sent
-        # less than the history holds, such as tool results cleared per request.
-        context = estimate_context_tokens(before)
-        saved = max(context - remaining, 1)
-        return f'Compacted {len(before)} messages down to {len(after)}; about {saved:,} of {context:,} tokens saved.'
+        # The status row's figure, which the per-message counts exceed when requests sent less than the history
+        # holds (tool results cleared per request), but which still measures the old history after a compaction.
+        context = min(estimate_context_tokens(before), tokens)
+        compacted = f'Compacted {len(before)} messages down to {len(after)}'
+        if remaining >= context:
+            return f'{compacted}.'
+        return f'{compacted}; about {context - remaining:,} of {context:,} tokens saved.'
