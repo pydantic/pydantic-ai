@@ -1500,8 +1500,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     def show_model(self) -> None:
         """Show the model the next prompt runs on in the status row, forgetting the last one's window if it changed.
 
-        Its known window (one `/model settings` saved, else a plugin model's from its `settings_from` provider), and
-        the conversation's last response's context (zero when empty) show until a turn on it measures them.
+        Its known window (one `/model settings` saved for it or a chain's first model, else a plugin model's from its
+        `settings_from` provider), and the conversation's last response's context (zero when empty) show until a
+        turn on it measures them.
         """
         if not self.turning:
             self.status.restore_text_age(self.session.messages)
@@ -1516,7 +1517,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             # A request left the window unresolved, as for a fallback model: the selected one's would be a guess.
             self.status.model_window = None
         elif (profiled := self._window_model()) is not None:
-            saved = saved_context_window(self.context.store, model)
+            saved = saved_context_window(self.context.store, chain_settings_model(self.context.store, model))
             self.status.model_window = saved or infer_model_profile(profiled).get('context_window')
         else:
             assert isinstance(agent_model, Model), "only the agent's own `Model` gives no model to profile"

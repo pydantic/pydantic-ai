@@ -33,9 +33,11 @@ from pydantic_ai.messages import (
     ToolCallPartDelta,
     ToolReturnPart,
 )
+from pydantic_ai.models import infer_model_profile
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_pax.commands import Command
+from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.session_runtime import create_shell
@@ -663,3 +665,37 @@ async def test_a_fragment_wider_than_the_terminal_gives_way_to_the_built_in_fiel
     async with StatusLine(Console(file=output, force_terminal=True, width=60, height=24), status):
         pass
     assert Text.from_ansi(output.getvalue()).plain.endswith('m | context: ?/? tokens | ready')
+
+
+@pytest.mark.parametrize(
+    ('selected', 'saved'),
+    [('anthropic:claude-sonnet-4-5', None), ('anthropic:claude-sonnet-4-5', 32_000), ('chain:pair', 32_000)],
+)
+async def test_the_status_row_shows_the_saved_context_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selected: str, saved: int | None
+) -> None:
+    """Before a request, the window saved for the selected model, or a chain's first model, else the catalog's."""
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'test-key')
+    claude = 'anthropic:claude-sonnet-4-5'
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_chain(name='pair', models=[claude, 'openai:gpt-5'])
+    if saved is not None:
+        store.save_model_settings(claude, {'context_window': saved})
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=[],
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=selected),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        load_plugins=False,
+    )
+    try:
+        shell.show_model()
+        assert shell.status.model_window == (saved or infer_model_profile(claude).get('context_window'))
+    finally:
+        await shell.close('exit')

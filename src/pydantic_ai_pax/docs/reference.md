@@ -788,8 +788,8 @@ Every model has a **Context Window** row (`context_window`): the tokens it reads
 uses the window the model's profile or the genai-prices catalog gives, if any. Set, it replaces that window
 for the status row, compaction, and the `/model add` details pane, as the model's
 `profile={'context_window': N}`. It is not sent to the provider. Saved for `PROVIDER:NAME`, it also applies
-to that model on other accounts, as a saved base URL does; saved for a chain, to every model in it. The
-`compaction` plugin's own `context_window` setting still overrides it for compaction.
+to that model on other accounts, as a saved base URL does. A chain has no such row: each model in it
+keeps its own. The `compaction` plugin's own `context_window` setting still overrides it for compaction.
 
 In the web UI, `/model` typed in the composer opens the Settings window's **Models** section
 instead: the model for the next prompt, each saved model's settings (this editor's rows), and

@@ -52,6 +52,8 @@ from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.context_window import ContextWindowModel
+from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
     LoadedPlugin,
@@ -856,3 +858,27 @@ async def test_background_settings_are_tagged_for_older_builds(tmp_path: Path) -
         }
     finally:
         await plugins.close('exit')
+
+
+async def test_gauge_uses_the_saved_context_window() -> None:
+    model = ContextWindowModel(TestModel(profile={'context_window': 1_000_000}), window=32_000)
+    session = Session(Agent(model), deps=None)
+    plugin = make_plugin(session)
+    session.plugins = plugin.capabilities
+    await session.prompt('hello')
+    assert plugin.host.status.context_window == 32_000
+
+
+async def test_a_chain_selection_compacts_with_its_models_saved_window(tmp_path: Path) -> None:
+    """A session runs a chain's models by name, each with the window `/model settings` saved for it."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_chain(name='pair', models=['test'])
+    store.save_model_settings('test', {'context_window': 8_000})
+    models = ModelResolver(console=Console(file=io.StringIO()), store=store)
+    session = Session(Agent(TestModel()), deps=None)
+    session.resolve_model, session.expand_model = models.resolve, models.expand
+    session.model = 'chain:pair'
+    plugin = make_plugin(session)
+    session.plugins = plugin.capabilities
+    await session.prompt('hello')
+    assert plugin.host.status.context_window == 8_000

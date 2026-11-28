@@ -111,7 +111,7 @@ class ModelResolver:
     async def resolve(self, name: str) -> Model | str:
         """Build `PROVIDER[@PROFILE]:NAME` or `chain:NAME`; a core model without a profile stays a string.
 
-        A context window saved for `name`, else for each model it runs on, replaces that model's own.
+        A context window saved for each model it runs on replaces that model's own.
 
         A name that runs on several models, as `expand` lists them, is a `FallbackModel` that also falls
         back on a refusal, for running outside a session, whose runs use the `ModelFallback` capability.
@@ -119,9 +119,8 @@ class ModelResolver:
         from pydantic_ai.exceptions import ContentFilterError, ModelAPIError
         from pydantic_ai.models.fallback import FallbackModel
 
-        selected = await self._context_window(name)
         first, *rest = [
-            await self._windowed(await self._one_account(model), selected or await self._context_window(model))
+            await self._windowed(await self._one_account(model), await self._context_window(model))
             for model in await self.expand(name)
         ]
         return FallbackModel(first, *rest, fallback_on=(ModelAPIError, ContentFilterError)) if rest else first

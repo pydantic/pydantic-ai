@@ -16,6 +16,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config.api_keys import load_keys
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import github_copilot, openrouter, vllm
+from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.key_profiles import key_variables
 from pydantic_ai_pax.models.model_catalog import CatalogModel, catalog, github_copilot_models
@@ -96,6 +97,8 @@ class ModelSettingsSource:
         if self.model != self._settings_as:  # A chain, or a plugin model shown with another's controls.
             options.pop('base_url', None)
             options.pop('api_key', None)
+        if chain_name(self.model) is not None:  # Each model in a chain keeps its own window.
+            options.pop('context_window', None)
         if parse_model(self.model).profile == ALL:  # Each pooled account keeps its own key.
             options.pop('api_key', None)
         if self._offer_keys and 'api_key' in options:

@@ -1,4 +1,4 @@
-"""A model's `base_url` setting is the endpoint its provider is built with."""
+"""A model's `base_url` setting is the endpoint its provider is built with; a saved `context_window` is its window."""
 
 from __future__ import annotations
 
@@ -14,15 +14,17 @@ from pydantic import SecretStr
 from rich.console import Console
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.models import Model
+from pydantic_ai.models import Model, infer_model_profile
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.openai_codex import OpenAICodexModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers import Provider, infer_provider_class
 from pydantic_ai.providers.github_copilot import GitHubCopilotCredentials
+from pydantic_ai_harness.compaction import resolve_context_window
 from pydantic_ai_pax.config.credential_store import save_codex_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import github_copilot, key_profiles, openrouter, vllm
+from pydantic_ai_pax.models.context_window import ContextWindowModel
 from pydantic_ai_pax.models.model_settings import ModelSettingsForm
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ModelProvider
@@ -291,3 +293,32 @@ def test_base_url_is_a_model_setting_that_no_request_carries(tmp_path: Path) -> 
     assert FieldMenu(ModelSettingsSource(store, 'chain:both', settings_as='openai:gpt-5')).row_for('base_url') is None
     assert FieldMenu(ModelSettingsSource(store, 'single:x')).row_for('base_url') is None
     assert FieldMenu(ModelSettingsSource(store, 'gateway/openai:gpt-5')).row_for('base_url') is not None
+
+
+CLAUDE = 'anthropic:claude-sonnet-4-5'
+
+
+async def test_an_unset_context_window_keeps_the_detected_one(tmp_path: Path, environment: None) -> None:
+    assert await resolver(SettingsStore(tmp_path / 'config.db')).resolve(CLAUDE) == CLAUDE
+    assert resolve_context_window(CLAUDE) == infer_model_profile(CLAUDE).get('context_window')
+
+
+@pytest.mark.parametrize('name', [CLAUDE, 'anthropic@default:claude-sonnet-4-5'])
+async def test_a_saved_context_window_is_the_built_models_profile(tmp_path: Path, environment: None, name: str) -> None:
+    """Saved for the plain model, it also applies to its default account, as a saved `base_url` does."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings(CLAUDE, {'context_window': 32_000})
+    model = await resolver(store).resolve(name)
+    assert isinstance(model, ContextWindowModel)
+    assert model.profile == {**model.wrapped.profile, 'context_window': 32_000}
+    assert resolve_context_window(model) == 32_000
+
+
+async def test_each_chain_model_keeps_its_own_context_window(tmp_path: Path, environment: None) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_chain(name='pair', models=[CLAUDE, 'test'])
+    store.save_model_settings('test', {'context_window': 8_000})
+    store.save_model_settings('chain:pair', {'context_window': 64_000})
+    model = await resolver(store).resolve('chain:pair')
+    assert isinstance(model, FallbackModel)
+    assert model.context_window == 8_000, 'the smallest window of its models, not one saved for the chain'
