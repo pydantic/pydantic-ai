@@ -111,18 +111,13 @@ class ModelResolver:
     async def resolve(self, name: str) -> Model | str:
         """Build `PROVIDER[@PROFILE]:NAME` or `chain:NAME`; a core model without a profile stays a string.
 
-        A context window saved for each model it runs on replaces that model's own.
-
         A name that runs on several models, as `expand` lists them, is a `FallbackModel` that also falls
         back on a refusal, for running outside a session, whose runs use the `ModelFallback` capability.
         """
         from pydantic_ai.exceptions import ContentFilterError, ModelAPIError
         from pydantic_ai.models.fallback import FallbackModel
 
-        first, *rest = [
-            await self._windowed(await self._one_account(model), await self._context_window(model))
-            for model in await self.expand(name)
-        ]
+        first, *rest = [await self._one_account(model) for model in await self.expand(name)]
         return FallbackModel(first, *rest, fallback_on=(ModelAPIError, ContentFilterError)) if rest else first
 
     async def expand(self, name: str) -> list[str]:
@@ -198,31 +193,6 @@ class ModelResolver:
 
             return await to_thread.run_sync(partial(key_profiles.model, name, **built), abandon_on_cancel=True)
         return name
-
-    async def _context_window(self, name: str) -> int | None:
-        """The context window `/model settings` saved for `name`, as `saved_context_window` finds it."""
-        from pydantic_ai_pax.models.context_window import saved_context_window
-
-        if (store := self.store) is None:
-            return None
-        return await to_thread.run_sync(lambda: saved_context_window(store, name), abandon_on_cancel=True)
-
-    async def _windowed(self, model: Model | str, window: int | None) -> Model | str:
-        """`model` with `window` as its profile's `context_window`; unchanged without one.
-
-        A name core cannot build stays a name, so the run's other resolvers still resolve it.
-        """
-        if window is None:
-            return model
-        from pydantic_ai.models import infer_model
-        from pydantic_ai_pax.models.context_window import ContextWindowModel
-
-        if isinstance(model, str):
-            try:
-                model = await to_thread.run_sync(infer_model, model, abandon_on_cancel=True)
-            except UserError:
-                return model
-        return ContextWindowModel(model, window=window)
 
     async def _built(self, name: str) -> dict[str, str]:
         """The `base_url` and `api_key` saved for building `name`, when set."""

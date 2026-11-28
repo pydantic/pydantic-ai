@@ -699,3 +699,25 @@ async def test_the_status_row_shows_the_saved_context_window(
         assert shell.status.model_window == (saved or infer_model_profile(claude).get('context_window'))
     finally:
         await shell.close('exit')
+
+
+async def test_the_shell_shows_the_saved_window_without_compaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With `compaction` off, the shell reads the request's window itself, the saved one over the model's."""
+    inputs(monkeypatch, ['hello', '/exit'])
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings('test', {'context_window': 32_000})
+    shell = create_shell(
+        Agent(TestModel(profile={'context_window': 1_000_000})),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+    )
+    await shell.run()
+    assert shell.status.context_window == 32_000
