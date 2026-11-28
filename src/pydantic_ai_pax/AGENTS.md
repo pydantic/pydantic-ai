@@ -281,7 +281,7 @@ plugin overrides `prepare`, `load_plugin(CompactionPlugin, ...)` raises `TypeErr
 `collect(CompactionPlugin.from_host(...))`, or await `prepare` first. Harness owns the trigger; do not add
 threshold math or an orchestrator in Pax. Register the usage gauge after the
 chain so yellow means the compacted request still exceeds the threshold.
-`/compact` drives the same chain regardless of threshold, keeps the result only
+`/compact` drives the chain without the judge, regardless of threshold, keeps the result only
 when harness `estimate_message_tokens` (provider-reported usage) says it shrank,
 and passes `runtime/agent_instrumentation.tracer()` so it is traced. Only `ModelAPIError`,
 `FallbackExceptionGroup`, and `UsageLimitExceeded` select truncation after a

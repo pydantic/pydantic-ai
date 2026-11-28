@@ -26,6 +26,7 @@ from pydantic_ai.output import OutputSpec
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness._judge import claim_request, claimed_request_limits
 from pydantic_ai_harness.smart_search import SmartSearch
+from pydantic_ai_harness.smart_search._judge import has_request_room
 from pydantic_ai_pax.models.decision_model import decision_model
 from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin, PluginHost
 
@@ -45,13 +46,12 @@ async def _ask(
     agent = Agent(model, output_type=output_type, retries=0)
     # The text can be anything the agent read, so keep it out of global instrumentation.
     agent.instrument = False
-    limits = ctx.usage_limits
-    if limits is not None and limits.request_limit is not None and ctx.usage.requests + 1 >= limits.request_limit:
+    if not has_request_room(ctx):
         raise ToolFailed('`system_one` failed: the run has no request left to spare for it.')
     try:
         claim_request(ctx)
         try:
-            return await agent.run(text, usage=ctx.usage, usage_limits=claimed_request_limits(limits))
+            return await agent.run(text, usage=ctx.usage, usage_limits=claimed_request_limits(ctx.usage_limits))
         finally:
             ctx.usage.requests -= 1  # The nested run counted its own request.
     except UserError as exc:  # Such as more options than the model takes.
