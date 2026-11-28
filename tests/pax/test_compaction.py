@@ -36,8 +36,10 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness.compaction import (
     FallbackCompaction,
+    RelevanceCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
+    compact_now,
     estimate_message_tokens,
 )
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
@@ -67,6 +69,13 @@ from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus import dialogs
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.decision_models import (
+    NAME,
+    BrokenDecisionModel,
+    StubDecisionModel,
+    decision_host,
+    load_prepared,
+)
 from tests.pax.menu_script import Script, pick, typed
 from tests.pax.test_app_edges import inputs
 
@@ -856,3 +865,68 @@ async def test_background_settings_are_tagged_for_older_builds(tmp_path: Path) -
         }
     finally:
         await plugins.close('exit')
+
+
+@pytest.mark.parametrize('decision_model', [None, NAME])
+async def test_the_chain_without_a_decision_model_is_unchanged(
+    decision_model: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unset, or set to a model with no endpoint, which is said once and leaves compaction as it was."""
+    monkeypatch.delenv('SYSTEM_ONE_BASE_URL', raising=False)
+    output = io.StringIO()
+    console = Console(file=output, width=500)
+    plugin_host = decision_host('compaction', decision_model=decision_model, judge=NAME, console=console)
+    compaction = (await load_prepared(CompactionPlugin, plugin_host)).plugin
+    assert isinstance(compaction, CompactionPlugin)
+    assert [type(strategy) for strategy in compaction.chain.fallback_chain] == [
+        SummarizingCompaction,
+        SlidingWindowCompaction,
+    ]
+    notice = output.getvalue()
+    assert ('Relevance compaction is off' in notice) == (decision_model is not None)
+    assert decision_model is None or 'Or set base_url in /model settings system-one:nimble.' in notice
+
+
+@pytest.mark.parametrize(
+    ('strategy', 'chain'),
+    [
+        ('summarization', [RelevanceCompaction, SummarizingCompaction, SlidingWindowCompaction]),
+        ('truncation', [RelevanceCompaction, SlidingWindowCompaction]),
+    ],
+)
+async def test_a_decision_model_puts_relevance_compaction_first(strategy: str, chain: list[type[object]]) -> None:
+    judge = StubDecisionModel()
+    plugin_host = decision_host(
+        'compaction', decision_model=NAME, judge=judge, strategy=strategy, protected_tokens=9000
+    )
+    compaction = (await load_prepared(CompactionPlugin, plugin_host)).plugin
+    assert isinstance(compaction, CompactionPlugin)
+    assert [type(strategy) for strategy in compaction.chain.fallback_chain] == chain
+    relevance = compaction.chain.fallback_chain[0]
+    assert isinstance(relevance, RelevanceCompaction)
+    assert relevance.model is judge and relevance.keep_tokens == 9000
+    assert (relevance.summarizer is not None) == (strategy == 'summarization')
+
+
+@pytest.mark.usefixtures('allow_model_requests')  # The stub decision model sends nothing.
+async def test_a_failed_judgment_falls_back_to_the_summary() -> None:
+    judge = BrokenDecisionModel()
+    settings = CompactionSettings(threshold=0.5, protected_tokens=1, context_window=1000)
+    after = await compact_now(
+        build_chain(settings, judge=judge), tool_rounds(6, 400), model=TestModel(custom_output_text='the gist')
+    )
+    assert judge.judged
+    assert any(isinstance(part, CompactionPart) for message in after for part in message.parts)
+
+
+@pytest.mark.usefixtures('allow_model_requests')  # The stub decision model sends nothing.
+async def test_compact_summarizes_without_the_decision_model() -> None:
+    """`RelevanceCompaction` keeps a history under its target, so `/compact` leaves it out and still summarizes."""
+    judge = BrokenDecisionModel()
+    transcript = Transcript(messages=two_turns(), model=TestModel(custom_output_text='the gist'))
+    plugin_host = decision_host(
+        'compaction', decision_model=NAME, judge=judge, conversation=transcript, protected_tokens=0
+    )
+    notice = await (await load_prepared(CompactionPlugin, plugin_host)).commands.execute_async('/compact')
+    assert not judge.judged and notice is not None and notice.startswith('Compacted 4 messages down to 3')
+    assert any(isinstance(part, CompactionPart) for message in transcript.messages for part in message.parts)

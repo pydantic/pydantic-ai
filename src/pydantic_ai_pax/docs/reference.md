@@ -2323,14 +2323,15 @@ local Ollama:
 
 Its endpoint and key are its own `/model settings`: `base_url` (`http://localhost:11434` for Ollama) and
 `api_key`, the name of a `/keys` entry. Left unset, `SYSTEM_ONE_BASE_URL` and `SYSTEM_ONE_API_KEY` apply; with
-no endpoint at all, the `system_one` plugin fails to load and says so, and compaction runs as before. From
-the next start or `/reload`, the model:
+no endpoint at all, the `system_one` plugin fails to load and says so, and compaction says relevance
+compaction is off and runs as before. From the next start or `/reload`, the model:
 
 - judges harness `SmartSearch`, whose `smart_search` tool finds code by what it does, from the built-in
   `system_one` plugin;
 - answers the `system_one` tool, from the same plugin: a yes/no question about a text returns the probability
   of `yes` and of `no`, and a question with `options` the probability of each option;
-- judges harness `RelevanceCompaction`, which leads the `compaction` plugin's chain: it keeps, reduces, or drops
+- judges harness `RelevanceCompaction`, which leads the `compaction` plugin's chain (the `compaction` plugin
+  reads `decision_model` itself, so this holds with `system_one` off): it keeps, reduces, or drops
   each older step by what the task still needs, reducing with the summary (or, with `strategy` `truncation`,
   by cutting tool results), and a failed judgment falls back to the rest of the chain. `/compact` runs the
   chain without it: it keeps a history that already fits its target, which would leave `/compact` nothing to do.

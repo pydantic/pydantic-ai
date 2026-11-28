@@ -43,12 +43,13 @@ from pydantic_ai_harness.compaction import (
     compact_now,
     estimate_message_tokens,
 )
-from pydantic_ai_pax.builtin_plugins.system_one import decision_model
 from pydantic_ai_pax.commands import Command
+from pydantic_ai_pax.models.decision_model import decision_model
 from pydantic_ai_pax.plugins import ConversationChanged, Plugin, PluginHost, SessionEnd, TurnEnd
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
 from pydantic_ai_pax.runtime import agent_instrumentation
 from pydantic_ai_pax.ui.menus.field_menu import first_error, shown
+from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import Status
 
 
@@ -259,7 +260,10 @@ class CompactionPlugin(Plugin[CompactionSettings]):
     async def prepare(self) -> None:
         try:
             judge = await decision_model(self.host)
-        except UserError:  # The `system_one` plugin reports it; compaction keeps the chain without it.
+        except UserError as exc:  # Compaction keeps working without relevance compaction.
+            self.host.console.print(
+                f'Relevance compaction is off: {exc}', style=theme.color(theme.WARNING), markup=False
+            )
             return
         if judge is not None:
             self.chain = build_chain(self.settings, judge=judge)

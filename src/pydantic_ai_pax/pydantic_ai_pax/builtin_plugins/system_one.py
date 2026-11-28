@@ -1,8 +1,8 @@
 """Ask a System One decision model about a text, and search code by behavior with it.
 
 The built-in `system_one` plugin. While the `decision_model` setting names a model, such as
-`system-one:nimble`, it adds the `system_one` tool and harness `SmartSearch` judged by that model, and the
-`compaction` plugin puts harness `RelevanceCompaction` on it first in its chain. Unset, it adds nothing.
+`system-one:nimble`, it adds the `system_one` tool and harness `SmartSearch` judged by that model. The
+`compaction` plugin reads the same setting for harness `RelevanceCompaction`. Unset, it adds nothing.
 The model's endpoint and key are its `/model settings` (`base_url`, and `api_key` naming a `/keys` entry),
 else `SYSTEM_ONE_BASE_URL` and `SYSTEM_ONE_API_KEY`.
 """
@@ -10,44 +10,20 @@ else `SYSTEM_ONE_BASE_URL` and `SYSTEM_ONE_API_KEY`.
 from collections.abc import Sequence
 from typing import Annotated, TypeVar
 
-from anyio import to_thread
 from pydantic import Field, TypeAdapter
 
 from pydantic_ai import Agent, Choices, ModelRetry, RunContext
 from pydantic_ai.capabilities import AgentCapability, Toolset
-from pydantic_ai.exceptions import UserError
-from pydantic_ai.models import Model, infer_model
+from pydantic_ai.models import Model
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.smart_search import SmartSearch
+from pydantic_ai_pax.models.decision_model import decision_model
 from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin, PluginHost
-
-DECISION_MODEL = 'decision_model'
-"""The setting naming the decision model."""
 
 _PROBABILITIES = TypeAdapter(dict[str, float])
 OutputT = TypeVar('OutputT')
-
-
-async def decision_model(host: PluginHost[DepsT]) -> Model | None:
-    """The `decision_model` setting's model, built with its saved settings; `None` while unset.
-
-    Built now, so a model with no endpoint raises `UserError` at load rather than on a later request.
-    """
-    try:
-        name = host.setting(DECISION_MODEL)
-    except KeyError:  # A host without Pax's settings, such as `open_stock_agent`'s.
-        return None
-    if not isinstance(name, str):
-        return None
-    model = await host.resolve_model(name)
-    if isinstance(model, Model):
-        return model
-    try:
-        return await to_thread.run_sync(infer_model, model)
-    except UserError as exc:
-        raise UserError(f'{exc} Or set base_url in /model settings {name}.') from None
 
 
 def _agent(model: Model, output_type: OutputSpec[OutputT]) -> Agent[None, OutputT]:
