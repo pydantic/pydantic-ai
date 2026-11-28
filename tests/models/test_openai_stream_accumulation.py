@@ -26,7 +26,7 @@ with try_import() as imports_successful:
     from pydantic_ai.profiles.openai import OpenAIModelProfile
     from pydantic_ai.providers.openai import OpenAIProvider
 
-    from .mock_openai import MockOpenAI, MockOpenAIResponses, response_message
+    from .mock_openai import MockOpenAI, MockOpenAIResponses, response_stream
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='openai not installed')
 
@@ -51,18 +51,8 @@ class _Copies:
 
 
 def _responses_model(events: Sequence[responses.ResponseStreamEvent]) -> Model:
-    response = response_message([])
-    stream = [
-        responses.ResponseCreatedEvent(response=response, type='response.created', sequence_number=0),
-        *(event.model_copy(update={'sequence_number': index}) for index, event in enumerate(events, 1)),
-        responses.ResponseCompletedEvent(
-            response=response.model_copy(update={'status': 'completed'}),
-            type='response.completed',
-            sequence_number=len(events) + 1,
-        ),
-    ]
     return OpenAIResponsesModel(
-        'gpt-5', provider=OpenAIProvider(openai_client=MockOpenAIResponses.create_mock_stream(stream))
+        'gpt-5', provider=OpenAIProvider(openai_client=MockOpenAIResponses.create_mock_stream(response_stream(events)))
     )
 
 

@@ -44,7 +44,7 @@ with try_import() as imports_successful:
     from pydantic_ai.models.openai import OpenAIResponsesModel
     from pydantic_ai.providers.openai import OpenAIProvider
 
-    from .mock_openai import MockOpenAIResponses, response_message
+    from .mock_openai import MockOpenAIResponses, response_stream
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='openai not installed')
 
@@ -109,16 +109,7 @@ def _raw_reasoning_stream(
     ]
     if text is not None:
         events.append(_text_delta('msg_1', text))
-    response = response_message([])
-    return [
-        responses.ResponseCreatedEvent(response=response, type='response.created', sequence_number=0),
-        *(event.model_copy(update={'sequence_number': index}) for index, event in enumerate(events, 1)),
-        responses.ResponseCompletedEvent(
-            response=response.model_copy(update={'status': 'completed'}),
-            type='response.completed',
-            sequence_number=len(events) + 1,
-        ),
-    ]
+    return response_stream(events)
 
 
 @dataclass
