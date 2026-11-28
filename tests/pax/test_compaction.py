@@ -38,6 +38,7 @@ from pydantic_ai_harness.compaction import (
     FallbackCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
+    estimate_context_tokens,
     estimate_message_tokens,
 )
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
@@ -129,7 +130,7 @@ async def test_compact_sends_the_history_and_focus_to_the_summariser(focus: str)
         assert prompt.endswith(f'Give particular weight to: {focus}')
     else:
         assert 'Give particular weight to:' not in prompt
-    assert notice == 'Compacted 4 messages down to 3; about 56 of 60 tokens saved.'
+    assert notice == 'Compacted 4 messages down to 3; about 56 of 61 tokens saved.'
     # The first prompt precedes the summary of everything after it.
     first_request, summary, last_response = transcript.messages
     assert isinstance(summary, ModelRequest) and isinstance(first_request, ModelRequest)
@@ -177,7 +178,8 @@ async def test_compact_shrinks_a_history_just_over_the_protected_tail(strategy: 
     after = transcript.messages
     saved = 50_107 - sum(estimate_message_tokens(after))
     assert len(after) < 100 and 24_000 < saved < 25_053
-    assert notice == f'Compacted 186 messages down to {len(after)}; about {saved:,} of 50,107 tokens saved.'
+    saved = saved * 50_127 // 50_107
+    assert notice == f'Compacted 186 messages down to {len(after)}; about {saved:,} of 50,127 tokens saved.'
 
 
 async def test_compact_keeps_the_history_when_the_summary_is_no_smaller() -> None:
@@ -203,10 +205,32 @@ async def test_compact_counts_tokens_the_provider_reported() -> None:
         history.append(ModelRequest.user_text_prompt(f'next {turn}'))
     transcript = Transcript(messages=history, model=TestModel(custom_output_text='the gist'))
     notice = await make_plugin(transcript, protected_tokens=15_000).commands.execute_async('/compact')
-    assert notice == 'Compacted 13 messages down to 6; about 39,998 of 59,002 tokens saved.'
+    assert notice == 'Compacted 13 messages down to 6; about 40,065 of 59,101 tokens saved.'
     first, summary, *tail = transcript.messages
     assert isinstance(summary.parts[0], CompactionPart) and first is history[0]
     assert tail == history[-4:], 'at least the last 15,000 reported tokens are kept verbatim'
+
+
+async def test_compact_reports_the_context_size_the_status_row_shows() -> None:
+    """Tool results cleared per request keep the reported context flat while the stored history grows.
+
+    Summing per-message counts reported about 1.6M of a 1.1M window while the row showed 473k.
+    """
+    history: list[ModelMessage] = [ModelRequest.user_text_prompt('fix the bug')]
+    for index in range(40):
+        history.append(
+            ModelResponse(
+                parts=[ToolCallPart('read', {'n': index}, tool_call_id=f'call{index}')],
+                usage=RequestUsage(input_tokens=60_000, output_tokens=100),
+            )
+        )
+        history.append(ModelRequest(parts=[ToolReturnPart('read', 'x' * 40_000, tool_call_id=f'call{index}')]))
+    history.append(ModelResponse(parts=[TextPart('done')], usage=RequestUsage(input_tokens=60_000, output_tokens=100)))
+    context = estimate_context_tokens(history)
+    assert context == 60_100 and sum(estimate_message_tokens(history)) > 400_000
+    transcript = Transcript(messages=history, model=TestModel(custom_output_text='the gist'))
+    notice = await make_plugin(transcript, strategy='truncation').commands.execute_async('/compact')
+    assert notice == 'Compacted 82 messages down to 12; about 52,574 of 60,100 tokens saved.'
 
 
 async def test_compact_is_traced_with_the_global_agent_instrumentation() -> None:
