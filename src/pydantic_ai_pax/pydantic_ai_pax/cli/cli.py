@@ -2,9 +2,11 @@
 
 import argparse
 import asyncio
+import gc
 import os
 import re
 import sys
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -14,7 +16,7 @@ from pydantic_ai_pax.ui.rendering.splash import Splash
 from pydantic_ai_pax.ui.stderr_relay import relay_stderr
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator, Sequence
 
     from pydantic_ai_pax.cli.self_update import Relaunch, WebHandoff
     from pydantic_ai_pax.config import Settings, UpdateChannel
@@ -66,7 +68,7 @@ def _unique_prefixes(identifiers: set[str]) -> dict[str, str]:
 
 def run(*, splash: Splash | None = None) -> None:
     """Parse explicit overrides without replacing persisted preferences."""
-    parser = argparse.ArgumentParser(description='CLAI 2.0: streaming Pydantic AI terminal')
+    parser = argparse.ArgumentParser(description='Pax: streaming Pydantic AI terminal')
     _add_resume_flags(parser)
     parser.add_argument(
         '--session-id',
@@ -99,12 +101,20 @@ def run(*, splash: Splash | None = None) -> None:
     )
     parser.add_argument('-m', '--model', help='Provider-qualified model name')
     parser.add_argument(
+        '-x',
+        '--plugin',
+        action='append',
+        default=[],
+        metavar='NAME',
+        help='Load this plugin for this launch only, even if it is disabled; repeat for more; nothing is saved',
+    )
+    parser.add_argument(
         '-p', '--prompt', metavar='TEXT', help='Run one prompt without interaction and print only the answer'
     )
     parser.add_argument(
         '--web',
         action='store_true',
-        help='Drive CLAI from a local web UI instead of the terminal prompt; prints the address and opens it',
+        help='Drive Pax from a local web UI instead of the terminal prompt; prints the address and opens it',
     )
     parser.add_argument(
         '--port',
@@ -124,13 +134,18 @@ def run(*, splash: Splash | None = None) -> None:
     parser.add_argument(
         '--update',
         action='store_true',
-        help='Install the newest CLAI from the updates.channel setting with uv, then exit',
+        help='Install the newest Pax from the updates.channel setting with uv, then exit',
     )
+    parser.add_argument('--version', action='store_true', help='Print the installed Pax version and exit')
     parser.add_argument('--request-limit', type=int)
     parser.add_argument('--database', type=Path, help='Settings database location')
     parser.add_argument('command', nargs='?', choices=('config', 'plugins', 'sessions', 'update'))
     parser.add_argument('arguments', nargs=argparse.REMAINDER)
     args = _parse_args(parser)
+    if args.version:
+        # Like argparse's own `version` action, this wins over every other argument.
+        print(_version())
+        return
     _resume_source(args)
     _validate_args(args, parser)
     if args.command == 'sessions':
@@ -143,13 +158,14 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
     """Run the parsed command, or start the session it asks for."""
     _resolve_paths(args)
     try:
-        from pydantic_ai.usage import UsageLimits
-        from pydantic_ai_pax.app import DEFAULT_PLUGINS, STOCK_PLUGINS, chat, create_stock_agent as create_agent
-        from pydantic_ai_pax.cli.agent_import import import_agent
-        from pydantic_ai_pax.cli.self_update import Relaunch, hold_environment
-        from pydantic_ai_pax.config.project_settings import load_project_settings
-        from pydantic_ai_pax.config.settings_store import SettingsStore
-        from pydantic_ai_pax.runtime.worktrees import offer_worktree_cleanup
+        with _frozen_imports(enabled=splash is not None):
+            from pydantic_ai.usage import UsageLimits
+            from pydantic_ai_pax.app import DEFAULT_PLUGINS, STOCK_PLUGINS, chat, create_stock_agent as create_agent
+            from pydantic_ai_pax.cli.agent_import import import_agent
+            from pydantic_ai_pax.cli.self_update import Relaunch, hold_environment
+            from pydantic_ai_pax.config.project_settings import load_project_settings
+            from pydantic_ai_pax.config.settings_store import SettingsStore
+            from pydantic_ai_pax.runtime.worktrees import offer_worktree_cleanup
     finally:
         if splash is not None:
             splash.stop()
@@ -198,6 +214,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                         agent=agent,
                         session_id=args.session_id,
                         fork_session=args.fork_session,
+                        launch_plugins=args.plugin,
                     )
                 )
             )
@@ -219,6 +236,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                     port=args.port,
                     token=None if args.token_file is None else read_token(args.token_file),
                     restart=served,
+                    launch_plugins=args.plugin,
                 )
             )
             return
@@ -243,6 +261,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                     worktree=worktree,
                     web=served,
                     settings_for=settings_for,
+                    launch_plugins=args.plugin,
                 )
             )
             offer_worktree_cleanup(worktree=launched, read_remove_commands=store.worktree_remove_commands, store=store)
@@ -256,8 +275,28 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
             raise SystemExit(130) from None
 
 
+@contextmanager
+def _frozen_imports(*, enabled: bool) -> 'Generator[None]':
+    """Import with the garbage collector off, then freeze what was imported out of later collections.
+
+    Startup's imports create about 300,000 objects that live until exit; with the collector on, it walks them
+    again and again as they arrive. Freezing without collecting first keeps the few that are garbage, about
+    2 MB, for the life of the process: a collection here would cost the 70 ms this saves. Freezing takes
+    every object in the process, so only a launch from `main`, the one passing a splash, is `enabled`.
+    """
+    if not enabled or not gc.isenabled():
+        yield
+        return
+    gc.disable()
+    try:
+        yield
+    finally:
+        gc.freeze()
+        gc.enable()
+
+
 def _resolve_paths(args: argparse.Namespace) -> None:
-    """Resolve `--database` and `--token-file` against the directory CLAI was launched in."""
+    """Resolve `--database` and `--token-file` against the directory Pax was launched in."""
     if args.database is not None:
         # Before `--worktree` changes directory, so a restart after `/update` reopens the same database.
         args.database = args.database.resolve()
@@ -282,6 +321,7 @@ def _relaunch(args: argparse.Namespace, relaunch: 'Relaunch', *, launched: 'Work
         executable=relaunch.executable,
         session_id=relaunch.session_id,
         new_session_id=relaunch.new_session_id,
+        launch_plugins=relaunch.launch_plugins,
     )
     _remember_worktree(launched)
     if relaunch.web is not None:
@@ -297,8 +337,18 @@ def _report_kept_worktree(worktree: 'Worktree | None') -> None:
 
 
 def _interrupt_fails(args: argparse.Namespace) -> bool:
-    """Whether Ctrl-C ends this launch with status 130: with `--prompt`, `--web`, or `--update`, not in the shell."""
+    """Whether Ctrl+C ends this launch with status 130: with `--prompt`, `--web`, or `--update`, not in the shell."""
     return args.prompt is not None or args.web or args.update
+
+
+def _version() -> str:
+    """`pax --version`: the command, its installed version, and the commit for a `main` install."""
+    from pydantic_ai_pax.cli.install import command_name
+    from pydantic_ai_pax.cli.self_update import installed
+
+    # `pydantic-clai2` pins `pydantic-ai-pax` exactly, so the version is Pax's under either name.
+    running = installed()
+    return f'{command_name()} {running.version}' + (f' ({running.label})' if running.commit else '')
 
 
 def _parse_args(parser: argparse.ArgumentParser) -> argparse.Namespace:
@@ -312,7 +362,7 @@ def _parse_args(parser: argparse.ArgumentParser) -> argparse.Namespace:
 
 
 async def _update(channel: 'UpdateChannel') -> int:
-    """`pax --update`: install the newest CLAI on `channel` as `/update now` does, print how it went, and exit.
+    """`pax --update`: install the newest Pax on `channel` as `/update now` does, print how it went, and exit.
 
     No shell runs, so nothing restarts: the next `pax` is the new build. Exits 1 when uv failed or is missing,
     or other `pax` processes run from the install.
@@ -335,7 +385,7 @@ async def _update(channel: 'UpdateChannel') -> int:
     try:
         print(await updates.command([]))
     except (httpx.HTTPError, ValueError) as exc:  # Offline, rate-limited, or an unexpected release listing.
-        print(f'Could not check for a newer CLAI: {exc}', file=sys.stderr)
+        print(f'Could not check for a newer Pax: {exc}', file=sys.stderr)
         return 1
     return 1 if updates.failed else 0
 
@@ -348,7 +398,7 @@ def _settings_for(
     agent: bool = False,
     agent_model: bool = False,
 ) -> 'Callable[[ProjectSettings], Settings]':
-    """The settings CLAI starts with beside a project file: saved ones, then the project's, then the launch flags.
+    """The settings Pax starts with beside a project file: saved ones, then the project's, then the launch flags.
 
     With `agent`, launched with `--agent`: code mode off. With `agent_model`, no model: the agent's own one is used.
     """
@@ -392,7 +442,7 @@ def _enter_worktree(*, name: str, headless: bool, store: 'SettingsStore') -> 'Wo
 
 
 def _launched_worktree(*, relaunched: str | None) -> 'Worktree | None':
-    """The linked checkout CLAI starts inside, restoring the first launch's snapshot after `/update`."""
+    """The linked checkout Pax starts inside, restoring the first launch's snapshot after `/update`."""
     from pydantic_ai_pax.runtime.worktrees import current_worktree
 
     worktree = current_worktree()
@@ -422,12 +472,18 @@ def _remember_worktree(worktree: 'Worktree | None') -> None:
 
 
 def relaunch_argv(
-    args: argparse.Namespace, *, executable: str, session_id: str | None, new_session_id: str | None = None
+    args: argparse.Namespace,
+    *,
+    executable: str,
+    session_id: str | None,
+    new_session_id: str | None = None,
+    launch_plugins: 'Sequence[str]' = (),
 ) -> list[str]:
     """The launch options to restart with after `/update`, resuming `session_id` instead of any `--resume`.
 
     An unsaved conversation started with `--session-id` restarts under `new_session_id`. The token
-    `--token-file` names stays in its file.
+    `--token-file` names stays in its file. `launch_plugins` are the `-x` plugins the launch still loads,
+    read from the process rather than `args.plugin`, so one disabled or removed meanwhile stays off.
     """
     argv = [executable]
     if args.web:
@@ -442,6 +498,8 @@ def relaunch_argv(
         argv += ['--model', args.model]
     if args.request_limit is not None:
         argv += ['--request-limit', str(args.request_limit)]
+    for name in launch_plugins:
+        argv += ['--plugin', name]
     if args.database is not None:
         argv += ['--database', str(args.database)]
     if session_id is not None:
@@ -489,9 +547,9 @@ async def _latest_session(store: 'SettingsStore') -> str | None:
     """The ID of the newest unarchived conversation saved in this directory, for `--continue`; `None` when there is none."""
     from anyio import to_thread
 
-    from pydantic_ai_harness.step_persistence.conversations import SqliteConversationStore
+    from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 
-    conversations = SqliteConversationStore(database=store.path.with_name('sessions.db'))
+    conversations = SqliteSessionStore(database=store.path.with_name('sessions.db'))
     workspace = str(await to_thread.run_sync(lambda: Path.cwd().resolve()))  # As `Session.workspace` saves it.
     offset = 0
     # The listing spans every directory, newest first, so page through it until one was saved here.
@@ -556,11 +614,15 @@ def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
         or args.agent is not None
         or args.session_id is not None
         or args.fork_session
+        or args.plugin
     ):
         parser.error(
-            '--resume, --continue, --session-id, --fork-session, --worktree, and --agent cannot be combined with'
-            ' config, plugins, or sessions'
+            '--resume, --continue, --session-id, --fork-session, --worktree, --agent, and --plugin cannot be combined'
+            ' with config, plugins, or sessions'
         )
+    if args.agent is not None and args.plugin:
+        # `--agent` loads no plugins; giving its agent some needs a check that their tools don't clash with its own.
+        parser.error('--plugin cannot be combined with --agent')
     if args.update and (
         args.command
         or args.prompt is not None
@@ -572,10 +634,11 @@ def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
         or args.worktree is not None
         or args.model is not None
         or args.request_limit is not None
+        or args.plugin
     ):
         parser.error(
             '--update cannot be combined with config, plugins, sessions, --prompt, --web, --resume, --continue, '
-            '--session-id, --agent, --worktree, --model, or --request-limit'
+            '--session-id, --agent, --worktree, --model, --request-limit, or --plugin'
         )
     # `--continue` resumes the session it finds at startup, so it is checked as a `--resume` would be.
     resume = '' if args.continue_session else args.resume

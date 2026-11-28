@@ -160,7 +160,10 @@ with the model's writes.
   `max_lines=200` additionally limits `MEMORY.md`; `max_memory_size=65_536` bounds per-file read,
   search, and write. Overflow is omitted with a pointer to `read_memory` (or `read_file` when it replaces it) / `search_memory`.
 - `inject_memory=False` keeps memory out of the conversation; the tools remain. Also use it when
-  less-trusted actors can write to the store (memory is untrusted, model-written content).
+  less-trusted actors can write to the store (memory is untrusted, model-written content). A `FileMemoryStore`
+  whose `MEMORY.md` is below `'operator'` authority (an untrusted repo) has its snapshot attributed to the
+  file's author, not the agent; keep reliable memory in an operator workspace via
+  `FileMemoryStore(..., workspace=...)`.
 - `injection_errors='ignore'` (default) skips injection on a store failure; `'raise'` fails the run.
 - `search_memory` is literal, bounded text search: `max_search_results=10`,
   `max_search_result_chars=4_000`, `max_search_files=1_000`. Queries are capped at 1,000 characters
@@ -231,7 +234,7 @@ agent = Agent(
 
 Key parameters: `source` (required; a `HistorySource`), `scope` (`'conversation'` or `'all'`),
 `max_matches=10`, `context_lines=5`, `bm25_k1=1.5`, `bm25_b=0.75`, `add_instructions=True`,
-`tool_id='conversation-search'`.
+`tool_id='conversation-search'`, `max_scanned_messages=2000` (keyword-only).
 
 Gotchas:
 - Always set `scope` explicitly. Unset resolves to `'conversation'` and emits a
@@ -250,6 +253,9 @@ Gotchas:
 - Recovery of compaction-dropped messages depends on pre-compaction snapshots still being
   retained (`max_snapshots_per_run` can prune them). The corpus is rebuilt on every call, so cost
   grows with in-scope history.
+- One search scores only the newest `max_scanned_messages` in-scope messages and says so in its
+  result when it skipped older ones; a `run_id` search reaches an older run. Queries over 1,000
+  characters or 32 unique terms raise `ModelRetry`.
 - History a run inherits through `message_history` is indexed under the run that first
   persisted it; a request a later run adds an instruction change to is indexed again with that
   change, so its other parts can match twice. Excerpts are clipped to 500 characters; when the matched term lies past the cutoff,
@@ -279,14 +285,15 @@ agent = Agent(
 )
 ```
 
-Signature: `Skills(directories, *, include=None, exclude=None, missing_directories='error',
+Signature: `Skills(directories, *, include=None, exclude=None, missing_directories='skip',
 duplicate_names='error', unknown_names='error', workspace=None)`. `directories` is one path or a sequence of library
 directories (not individual skill folders), in precedence order.
 
-To layer project and personal libraries as coding agents do, pass
-`missing_directories='skip'` (absent folders are left out quietly; a file, or a skill package, in
-their place is left out with a `UserWarning`) and `duplicate_names='keep_first'` (the earlier directory's valid skill wins, the other is skipped with
-a `UserWarning`).
+Missing libraries are skipped by default (`missing_directories='skip'`: absent folders are left out quietly; a
+file, a skill package, or a directory the workspace raises `PermissionError` for, in their place, is left out with a
+`UserWarning`; pass `'error'` to fail the run instead). To layer project and personal libraries as coding agents do,
+also pass `duplicate_names='keep_first'` (the earlier directory's valid skill wins, the other is skipped with a
+`UserWarning`).
 
 A host that lets a person invoke a skill (a `/code-review src/app.py` command) reads the catalog
 with `catalog = await skills.load(LocalWorkspaceBackend('.'))` and sends
@@ -294,7 +301,9 @@ with `catalog = await skills.load(LocalWorkspaceBackend('.'))` and sends
 `ARGUMENTS: ...` is appended (indexed forms like `$0` and `$ARGUMENTS[0]` are left as-is).
 `catalog.skipped` lists the `SKILL.md` files and library paths left out as `SkippedSkill(path,
 reason, message)`, `reason` one of `'invalid'`, `'duplicate_name'`, `'not_a_directory'`,
-`'skill_package'`, for the host to show; `load` emits no warnings itself.
+`'skill_package'`, `'unreadable'`, `'flagged'` (the `scanner=` skip), for the host to show; `load` emits no warnings itself.
+`catalog.advice` holds the run's other warnings (overlong descriptions, unimplemented
+frontmatter fields), for a host that hides warnings to show.
 
 Frontmatter `disable-model-invocation: true` keeps a skill out of the model's catalog
 (`SkillDefinition.model_invocable` is `False`) but `load` still returns it, for a host command.
@@ -328,7 +337,13 @@ Gotchas:
   `hooks` are accepted but not implemented (one aggregated `UserWarning`); `when_to_use` is
   honored.
 - Skill bodies become model instructions: load only trusted libraries. `include`/`exclude` are
-  catalog selection, not access control.
+  catalog selection, not access control. A skill whose `SKILL.md` is below `'operator'`
+  workspace authority (`authority_of(path)`, e.g. an untrusted repo) stays out of the catalog and
+  `load_capability`: the model gets `list_skills` (`{'skills': {name: description + when_to_use}}`, plus `'skipped'`
+  messages when a re-read skips one) and `load_skill(name)`, both returning tool output, with a fixed note
+  telling it to check `list_skills` at the start of a task. The tools re-read only the skills the run started
+  with; skips warn once, at run start. With `read_files=True`, `read_skill_file` reads a listed skill's files
+  without a `load_capability` first, also as tool output; an `'operator'` skill must still be loaded.
 - Instructions that are not `SKILL.md` packages in a directory go in a core deferred
   `Capability(id=..., description=..., instructions=..., defer_loading=True)` instead: ones defined
   in Python, files in a custom format

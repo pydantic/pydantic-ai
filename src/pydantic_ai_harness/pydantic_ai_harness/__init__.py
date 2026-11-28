@@ -7,6 +7,7 @@ from ._warn import HarnessDeprecationWarning, MCPReadOnlyNoToolsWarning
 if TYPE_CHECKING:
     from .absurd import AbsurdDurability
     from .advisor import Advisor
+    from .announce_working_directory import AnnounceWorkingDirectory
     from .approval_reviewer import ApprovalReviewer
     from .artifact_scanning import ArtifactScanner
     from .ask_user import AskUser
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
     from .browser_use import BrowserUse
     from .bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
     from .capability_creation import CapabilityCreation
+    from .cdp_browser import CDPBrowser
     from .code_mode import CodeMode
     from .coder import BenchmarkInstructions, Coder
     from .compaction import (
@@ -33,10 +35,12 @@ if TYPE_CHECKING:
         TieredCompaction,
         WarnNearLimits,
     )
+    from .computer_use import ComputerUse
     from .conversation_search import ConversationSearch
     from .current_time import CurrentTime
     from .day_ai import DayAI
     from .daytona_sandbox import DaytonaSandbox, DaytonaSandboxBackend
+    from .dbos import DBOSDurability
     from .deny_unanswered import DenyUnanswered
     from .detect_loops import DetectLoops
     from .docker_container import DockerContainer, DockerContainerBackend
@@ -80,6 +84,7 @@ if TYPE_CHECKING:
     from .pixeltable import Pixeltable
     from .planning import Planning
     from .posthog import PostHog
+    from .prefect import PrefectDurability
     from .prompt_injection_defender import PromptInjectionDefender
     from .pydantic_ai_docs import PydanticAIDocs
     from .pylon import Pylon
@@ -103,6 +108,7 @@ if TYPE_CHECKING:
     from .step_persistence import StepPersistence
     from .sub_agents import SubAgent, SubAgents
     from .system_reminders import SystemReminders
+    from .temporal import TemporalDurability
     from .tool_bridge import ToolBridge
     from .tool_budgets import ToolBudgets
     from .tool_call_judge import ToolCallJudge
@@ -115,6 +121,7 @@ if TYPE_CHECKING:
 __all__ = [
     'AbsurdDurability',
     'Advisor',
+    'AnnounceWorkingDirectory',
     'ApprovalReviewer',
     'ArtifactScanner',
     'AskUser',
@@ -129,11 +136,13 @@ __all__ = [
     'BubblewrappedWorkspace',
     'BubblewrapWorkspace',
     'CapabilityCreation',
+    'CDPBrowser',
     'ClampOversizedMessages',
     'ClearToolResults',
     'CodeMode',
     'Coder',
     'CompactOnRequest',
+    'ComputerUse',
     'ConversationSearch',
     'CurrentTime',
     'DEFAULT_CROSS_MODEL_NOTICE',
@@ -144,6 +153,7 @@ __all__ = [
     'DayAI',
     'DaytonaSandbox',
     'DaytonaSandboxBackend',
+    'DBOSDurability',
     'DeduplicateFileReads',
     'DenyUnanswered',
     'DetectLoops',
@@ -192,6 +202,7 @@ __all__ = [
     'Pixeltable',
     'Planning',
     'PostHog',
+    'PrefectDurability',
     'PromptInjectionDefender',
     'PruneToolResults',
     'PydanticAIDocs',
@@ -228,6 +239,7 @@ __all__ = [
     'SubAgents',
     'SummarizingCompaction',
     'SystemReminders',
+    'TemporalDurability',
     'TieredCompaction',
     'ToolBridge',
     'ToolBudgets',
@@ -246,6 +258,7 @@ __all__ = [
 _LAZY_EXPORTS = {
     'AbsurdDurability': 'absurd',
     'Advisor': 'advisor',
+    'AnnounceWorkingDirectory': 'announce_working_directory',
     'ApprovalReviewer': 'approval_reviewer',
     'ArtifactScanner': 'artifact_scanning',
     'AskUser': 'ask_user',
@@ -260,16 +273,19 @@ _LAZY_EXPORTS = {
     'BubblewrappedWorkspace': 'bubblewrap_sandbox',
     'BubblewrapWorkspace': 'bubblewrap_sandbox',
     'CapabilityCreation': 'capability_creation',
+    'CDPBrowser': 'cdp_browser',
     'ClampOversizedMessages': 'compaction',
     'ClearToolResults': 'compaction',
     'CodeMode': 'code_mode',
     'Coder': 'coder',
     'CompactOnRequest': 'compaction',
+    'ComputerUse': 'computer_use',
     'ConversationSearch': 'conversation_search',
     'CurrentTime': 'current_time',
     'DayAI': 'day_ai',
     'DaytonaSandbox': 'daytona_sandbox',
     'DaytonaSandboxBackend': 'daytona_sandbox',
+    'DBOSDurability': 'dbos',
     'DeduplicateFileReads': 'compaction',
     'DEFAULT_CROSS_MODEL_NOTICE': 'label_cross_model_history',
     'DEFAULT_REFINE_OUTPUT_INSTRUCTIONS': 'refine_output',
@@ -321,6 +337,7 @@ _LAZY_EXPORTS = {
     'Pixeltable': 'pixeltable',
     'Planning': 'planning',
     'PostHog': 'posthog',
+    'PrefectDurability': 'prefect',
     'PromptInjectionDefender': 'prompt_injection_defender',
     'PruneToolResults': 'compaction',
     'PydanticAIDocs': 'pydantic_ai_docs',
@@ -357,6 +374,7 @@ _LAZY_EXPORTS = {
     'SubAgents': 'sub_agents',
     'SummarizingCompaction': 'compaction',
     'SystemReminders': 'system_reminders',
+    'TemporalDurability': 'temporal',
     'TieredCompaction': 'compaction',
     'ToolBridge': 'tool_bridge',
     'ToolBudgets': 'tool_budgets',
