@@ -55,13 +55,16 @@ class StubDecisionModel(DecisionModel[None]):
 
 
 class BrokenDecisionModel(StubDecisionModel):
-    """Answers every question with something the run cannot read, counting the requests."""
+    """Fails every request with `error`, by default an answer the run cannot read, counting the requests."""
 
-    judged: int = 0
+    def __init__(self, error: Exception | None = None) -> None:
+        super().__init__()
+        self.error = error or UnexpectedModelBehavior('Invalid System One answer.')
+        self.judged = 0
 
     async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
         self.judged += 1
-        raise UnexpectedModelBehavior('Invalid System One answer.')
+        raise self.error
 
 
 def decision_host(

@@ -17,7 +17,7 @@ from rich.console import Console
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent, ModelHTTPError, capture_run_messages
-from pydantic_ai.exceptions import UnexpectedModelBehavior
+from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -908,15 +908,23 @@ async def test_a_decision_model_puts_relevance_compaction_first(strategy: str, c
     assert (relevance.summarizer is not None) == (strategy == 'summarization')
 
 
+@pytest.mark.parametrize('strategy', ['summarization', 'truncation'])
+@pytest.mark.parametrize(
+    'error',
+    [UnexpectedModelBehavior('Invalid System One answer.'), UsageLimitExceeded('The request_limit of 1 is used up')],
+)
 @pytest.mark.usefixtures('allow_model_requests')  # The stub decision model sends nothing.
-async def test_a_failed_judgment_falls_back_to_the_summary() -> None:
-    judge = BrokenDecisionModel()
-    settings = CompactionSettings(threshold=0.5, protected_tokens=1, context_window=1000)
-    after = await compact_now(
-        build_chain(settings, judge=judge), tool_rounds(6, 400), model=TestModel(custom_output_text='the gist')
+async def test_a_failed_judgment_falls_back_to_the_rest_of_the_chain(strategy: str, error: Exception) -> None:
+    judge = BrokenDecisionModel(error)
+    settings = CompactionSettings.model_validate(
+        {'strategy': strategy, 'threshold': 0.5, 'protected_tokens': 1, 'context_window': 1000}
     )
-    assert judge.judged
-    assert any(isinstance(part, CompactionPart) for message in after for part in message.parts)
+    before = tool_rounds(6, 400)
+    chain = build_chain(settings, judge=judge)
+    after = await compact_now(chain, before, model=TestModel(custom_output_text='the gist'))
+    assert judge.judged and len(after) < len(before)
+    summarized = any(isinstance(part, CompactionPart) for message in after for part in message.parts)
+    assert summarized == (strategy == 'summarization')
 
 
 @pytest.mark.usefixtures('allow_model_requests')  # The stub decision model sends nothing.

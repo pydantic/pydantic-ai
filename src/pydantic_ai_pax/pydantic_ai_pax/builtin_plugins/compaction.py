@@ -208,16 +208,12 @@ def build_chain(
             keep_tokens=max(config.protected_tokens, 1),  # It needs a tail; `protected_tokens` may be 0.
         )
         chain = [relevance, *chain]
-    if summarizer is None:
-        return FallbackCompaction(
-            fallback_chain=[*chain, sliding], max_fraction=config.threshold, context_window=config.context_window
-        )
     return FallbackCompaction(
         fallback_chain=[*chain, sliding],
         max_fraction=config.threshold,
         context_window=config.context_window,
         fallback_on=fallback_on,
-        background_start=config.background_start if config.background_compaction else None,
+        background_start=config.background_start if config.background_compaction and summarizer else None,
     )
 
 

@@ -183,3 +183,9 @@ async def test_the_tool_runs_under_the_runs_own_limits() -> None:
 async def test_a_single_option_asks_for_more() -> None:
     answer = await ask({'text': 'x', 'question': 'Which team?', 'options': ['billing']})
     assert isinstance(answer, str) and 'at least two options' in answer
+
+
+@pytest.mark.usefixtures('allow_model_requests')  # The stub decision model sends nothing.
+async def test_more_options_than_the_model_takes_asks_for_fewer() -> None:
+    answer = await ask({'text': 'x', 'question': 'Which one?', 'options': [f'option {n}' for n in range(30)]})
+    assert isinstance(answer, str) and '26' in answer

@@ -14,6 +14,7 @@ from pydantic import Field, TypeAdapter
 
 from pydantic_ai import Agent, Choices, ModelRetry, RunContext
 from pydantic_ai.capabilities import AgentCapability, Toolset
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.toolsets import FunctionToolset
@@ -60,7 +61,10 @@ def system_one_toolset(model: Model) -> FunctionToolset[DepsT]:
         if len(set(options)) < 2:
             raise ModelRetry('Give at least two options, or none for a yes/no question.')
         choice = _agent(model, Choices(options, description=question))
-        result = await choice.run(text, usage=ctx.usage, usage_limits=limits)
+        try:
+            result = await choice.run(text, usage=ctx.usage, usage_limits=limits)
+        except UserError as exc:  # Such as more options than the model takes.
+            raise ModelRetry(str(exc)) from exc
         details = result.response.provider_details
         assert details is not None, 'a decision model reports the probabilities of a pick-one'
         return _PROBABILITIES.validate_python(details['probabilities']['response'])
