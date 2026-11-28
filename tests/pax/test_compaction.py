@@ -130,7 +130,7 @@ async def test_compact_sends_the_history_and_focus_to_the_summariser(focus: str)
         assert prompt.endswith(f'Give particular weight to: {focus}')
     else:
         assert 'Give particular weight to:' not in prompt
-    assert notice == 'Compacted 4 messages down to 3; about 56 of 61 tokens saved.'
+    assert notice == 'Compacted 4 messages down to 3; about 57 of 61 tokens saved.'
     # The first prompt precedes the summary of everything after it.
     first_request, summary, last_response = transcript.messages
     assert isinstance(summary, ModelRequest) and isinstance(first_request, ModelRequest)
@@ -176,9 +176,8 @@ async def test_compact_shrinks_a_history_just_over_the_protected_tail(strategy: 
     transcript = Transcript(messages=before, model=TestModel(custom_output_text='the gist'))
     notice = await make_plugin(transcript, strategy=strategy).commands.execute_async('/compact')
     after = transcript.messages
-    saved = 50_107 - sum(estimate_message_tokens(after))
-    assert len(after) < 100 and 24_000 < saved < 25_053
-    saved = saved * 50_127 // 50_107
+    saved = 50_127 - sum(estimate_message_tokens(after))
+    assert len(after) < 100 and 24_000 < saved < 25_073
     assert notice == f'Compacted 186 messages down to {len(after)}; about {saved:,} of 50,127 tokens saved.'
 
 
@@ -205,7 +204,7 @@ async def test_compact_counts_tokens_the_provider_reported() -> None:
         history.append(ModelRequest.user_text_prompt(f'next {turn}'))
     transcript = Transcript(messages=history, model=TestModel(custom_output_text='the gist'))
     notice = await make_plugin(transcript, protected_tokens=15_000).commands.execute_async('/compact')
-    assert notice == 'Compacted 13 messages down to 6; about 40,065 of 59,101 tokens saved.'
+    assert notice == 'Compacted 13 messages down to 6; about 40,097 of 59,101 tokens saved.'
     first, summary, *tail = transcript.messages
     assert isinstance(summary.parts[0], CompactionPart) and first is history[0]
     assert tail == history[-4:], 'at least the last 15,000 reported tokens are kept verbatim'
@@ -230,7 +229,9 @@ async def test_compact_reports_the_context_size_the_status_row_shows() -> None:
     assert context == 60_100 and sum(estimate_message_tokens(history)) > 400_000
     transcript = Transcript(messages=history, model=TestModel(custom_output_text='the gist'))
     notice = await make_plugin(transcript, strategy='truncation').commands.execute_async('/compact')
-    assert notice == 'Compacted 82 messages down to 12; about 52,574 of 60,100 tokens saved.'
+    remaining = sum(estimate_message_tokens(transcript.messages))
+    assert remaining == 50_602, 'the kept tool results are still sent in full'
+    assert notice == 'Compacted 82 messages down to 12; about 9,498 of 60,100 tokens saved.'
 
 
 async def test_compact_is_traced_with_the_global_agent_instrumentation() -> None:

@@ -302,12 +302,12 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             tail = min(self.settings.protected_tokens, tokens // 2)
             chain = build_chain(self.settings.model_copy(update={'protected_tokens': tail}), explicit=True)
             after = await compact_now(chain, before, model=model, focus=focus, tracer=tracer)
-        saved = tokens - sum(estimate_message_tokens(after))
-        if saved <= 0:
+        remaining = sum(estimate_message_tokens(after))
+        if remaining >= tokens:
             return 'Nothing to compact: compacting would not make the conversation smaller.'
         await conversation.commit_messages(after)
         # Reported against the status row's figure, which the per-message counts exceed when requests sent
         # less than the history holds, such as tool results cleared per request.
         context = estimate_context_tokens(before)
-        reported = max(saved * context // tokens, 1)
-        return f'Compacted {len(before)} messages down to {len(after)}; about {reported:,} of {context:,} tokens saved.'
+        saved = max(context - remaining, 1)
+        return f'Compacted {len(before)} messages down to {len(after)}; about {saved:,} of {context:,} tokens saved.'
