@@ -2905,7 +2905,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
         Only the newest page, of up to 100 items, is read. The caller stops at the first response the
         conversation holds, so a held response is on that page unless something else added 100 or more items to
-        the conversation since.
+        the conversation since. When the page is full and lacks the response's items, a dropped or cancelled
+        response is taken as missing and sent again, and one whose stream ended before its terminal event as held.
+        Either guess fails the next request when it's wrong: OpenAI rejects the duplicate items of a response sent
+        again, and a tool result whose call the conversation lacks.
         """
         cut_off = response.state == 'interrupted' or (
             # A stream records a raw finish reason only from its terminal event, while a non-streamed response that's
@@ -2926,7 +2929,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             items = await with_max_retries(self.client, model_settings).conversations.items.list(
                 conversation_id, order='desc', limit=100, extra_headers=extra_headers, timeout=timeout
             )
-        return not item_ids.isdisjoint(item.id for item in items.data)
+        return not item_ids.isdisjoint(item.id for item in items.data) or (
+            response.state == 'incomplete' and items.has_more is True
+        )
 
     async def _map_messages(
         self,
