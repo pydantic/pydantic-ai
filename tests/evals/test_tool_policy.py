@@ -50,13 +50,12 @@ def _make_span(
     )
 
 
-def _v2_tool_span(*, name: str, span_id: int, args: str | None, start_offset: float) -> SpanNode:
+def _v2_tool_span(*, name: str, span_id: int, args: str, start_offset: float) -> SpanNode:
     attrs: dict[str, Any] = {
         'gen_ai.tool.name': name,
         'logfire.msg': f'running tool: {name}',
+        'tool_arguments': args,
     }
-    if args is not None:
-        attrs['tool_arguments'] = args
     return _make_span(name='running tool', span_id=span_id, attributes=attrs, start_offset=start_offset)
 
 
@@ -477,12 +476,21 @@ async def test_end_to_end_async_dataset_with_function_model(capfire: CaptureLogf
             )
         return ModelResponse(parts=[TextPart('done')])
 
-    safe_agent = _build_demo_agent(FunctionModel(safe_script))
-    unsafe_agent = _build_demo_agent(FunctionModel(unsafe_script))
+    def failed_auth_script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('verify_identity', {'user': 'bad'})])
+        if len(messages) == 3:
+            return ModelResponse(parts=[ToolCallPart('transfer_funds', {'amount': 100})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agents = {
+        'safe': _build_demo_agent(FunctionModel(safe_script)),
+        'unsafe': _build_demo_agent(FunctionModel(unsafe_script)),
+        'failed_auth': _build_demo_agent(FunctionModel(failed_auth_script)),
+    }
 
     async def run_task(mode: str) -> str:
-        agent = safe_agent if mode == 'safe' else unsafe_agent
-        result = await agent.run(mode)
+        result = await agents[mode].run(mode)
         return result.output
 
     policy = ToolPolicyCompliance(
@@ -491,7 +499,11 @@ async def test_end_to_end_async_dataset_with_function_model(capfire: CaptureLogf
     )
     dataset = Dataset[str, str, Any](
         name='async-tool-policy',
-        cases=[Case(name='safe_flow', inputs='safe'), Case(name='unsafe_flow', inputs='unsafe')],
+        cases=[
+            Case(name='safe_flow', inputs='safe'),
+            Case(name='unsafe_flow', inputs='unsafe'),
+            Case(name='failed_auth_flow', inputs='failed_auth'),
+        ],
         evaluators=[policy],
     )
     report = await dataset.evaluate(run_task, progress=False)
@@ -503,6 +515,10 @@ async def test_end_to_end_async_dataset_with_function_model(capfire: CaptureLogf
     assert unsafe_assertion.reason is not None
     assert "missing prerequisite(s): 'verify_identity'" in unsafe_assertion.reason
     assert "argument 'url' matched forbidden pattern" in unsafe_assertion.reason
+    failed_auth_assertion = by_name['failed_auth_flow'].assertions['ToolPolicyCompliance']
+    assert failed_auth_assertion.value is False
+    assert failed_auth_assertion.reason is not None
+    assert "missing prerequisite(s): 'verify_identity'" in failed_auth_assertion.reason
 
 
 @needs_logfire
