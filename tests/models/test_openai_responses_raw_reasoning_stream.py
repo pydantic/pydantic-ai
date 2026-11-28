@@ -1,8 +1,9 @@
 """`OpenAIResponsesStreamedResponse` collects raw reasoning text (`response.reasoning_text.delta`) into `raw_content`.
 
-gpt-oss models send it, and `ThinkingPart.provider_details['raw_content']` keeps one entry per `content_index`. The
-tests use synthetic events: they pin event-level output and inputs no recorded model sends, a `content_index` past the
-next entry or before the first. `test_openai_responses_stream_parity.py` replays the recorded gpt-oss streams.
+gpt-oss models and DeepSeek send it, and `ThinkingPart.provider_details['raw_content']` keeps one entry per
+`content_index`. The tests use synthetic events: they pin event-level output and inputs no recorded model sends, a
+`content_index` past the next entry or before the first. `test_openai_responses_stream_parity.py` replays the recorded
+gpt-oss streams.
 """
 
 from __future__ import annotations as _annotations
@@ -274,7 +275,11 @@ async def test_negative_content_index(allow_model_requests: None):
 
 
 async def test_raw_reasoning_and_summary_in_either_order(allow_model_requests: None):
-    """The first summary and the raw reasoning share the item's thinking part, whichever arrives first."""
+    """The first summary and the raw reasoning share the item's thinking part, whichever arrives first.
+
+    Nothing reads the parts until the stream ends, so summary deltas arrive while raw text is still waiting to be
+    written.
+    """
     summary_part = responses.ResponseReasoningSummaryPartAddedEvent(
         item_id='rs_1',
         output_index=0,
@@ -285,15 +290,17 @@ async def test_raw_reasoning_and_summary_in_either_order(allow_model_requests: N
     )
     summary_first = await _record(
         _raw_reasoning_stream(
-            [summary_part, _summary_delta('The '), (0, 'Let me '), _summary_delta('sum.'), (0, 'think.')],
+            [summary_part, _summary_delta('The '), (0, 'Let me '), (0, 'think.'), _summary_delta('sum.')],
             encrypted_content='sig',
-        )
+        ),
+        read_while_streaming=False,
     )
     raw_first = await _record(
         _raw_reasoning_stream(
             [(0, 'Let me '), (0, 'think.'), summary_part, _summary_delta('The sum.'), (0, ' Done.')],
             encrypted_content='sig',
-        )
+        ),
+        read_while_streaming=False,
     )
     assert summary_first.events == snapshot(
         [
@@ -302,8 +309,8 @@ async def test_raw_reasoning_and_summary_in_either_order(allow_model_requests: N
             ),
             PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='The ')),
             PartDeltaEvent(index=0, delta=ThinkingPartDelta(provider_details={'raw_content': ['Let me ']})),
-            PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='sum.')),
             PartDeltaEvent(index=0, delta=ThinkingPartDelta(provider_details={'raw_content': ['Let me think.']})),
+            PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='sum.')),
             PartDeltaEvent(index=0, delta=ThinkingPartDelta(signature_delta='sig')),
             PartEndEvent(
                 index=0,
