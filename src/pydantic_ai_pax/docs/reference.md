@@ -785,6 +785,13 @@ that cache implicitly or not at all ignore it. Set it to `false` to turn caching
 to `1h` to keep the cache longer. Saved `anthropic_cache*` settings still apply and take precedence
 over it. These are CLI defaults only; plain Pydantic AI agents are unchanged.
 
+Every model has a **Context Window** row (`context_window`): the tokens it reads per request. Unset, Pax
+uses the window the model's profile or the genai-prices catalog gives, if any. Set, it replaces that window
+for the status row, compaction, and the `/model add` details pane, as the model's
+`profile={'context_window': N}`. It is not sent to the provider. Saved for `PROVIDER:NAME`, it also applies
+to that model on other accounts, as a saved base URL does. A chain has no such row: each model in it
+keeps its own. The `compaction` plugin's own `context_window` setting still overrides it for compaction.
+
 In the web UI, `/model` typed in the composer opens the Settings window's **Models** section
 instead: the model for the next prompt, each saved model's settings (this editor's rows), and
 adding and removing models. `/effort` opens a dialog with the active model's settings, effort
@@ -1193,7 +1200,7 @@ For response-header details, see the [plugin contract](../PLUGINS.md#run-models-
 
 ### vllm connection
 
-Open `/model add`, choose `vllm`, then enter a trusted HTTP(S) server root or `/v1` URL, and optionally a token. Pax queries `/v1/models` and opens a searchable model picker. HTTP sends tokens unencrypted; use HTTPS outside trusted local networks. The connection is saved like Codex's, see [Codex authentication](#codex-authentication).
+Open `/model add`, choose `vllm`, then enter a trusted HTTP(S) server root or `/v1` URL, and optionally a token. Pax queries `/v1/models` and opens a searchable model picker. When the server lists the picked model's `max_model_len`, as vLLM does, Pax saves it as that model's **Context Window** in `/model settings`, unless one is saved already; reset the row there to clear it. HTTP sends tokens unencrypted; use HTTPS outside trusted local networks. The connection is saved like Codex's, see [Codex authentication](#codex-authentication).
 
 A `vllm` model retries each failed request up to 5 times, with exponential backoff and jitter. Besides the usual transient errors (408, 409, 429, 5xx, and connection errors), it retries 403, which a gateway in front of the server, such as Cloudflare, can return under load even for a valid key. A 401 fails at once, and a key that keeps getting 403 fails after the last retry.
 
@@ -3731,7 +3738,11 @@ emitted.
 
 The built-in `herdr` plugin is enabled by default inside a [herdr](https://herdr.dev)
 pane. It reports Pax's state, session reference, model/token metadata, and
-conversation title, and lets herdr reopen the conversation after a herdr restart.
+conversation title under the agent name `pax` (`clai2` before this release),
+and lets herdr reopen the conversation after a herdr restart. Show the
+`$model`, `$tokens`, and `$context` metadata through your herdr sidebar's
+`[ui.sidebar.agents] rows`, not `rows_by_agent`, which herdr rejects for agents
+it does not detect itself.
 It does nothing outside herdr, on Windows, or without a terminal. Use
 `/plugins disable herdr` to opt out. The new default also applies on upgrade;
 an existing saved opt-out is preserved.
