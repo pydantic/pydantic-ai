@@ -396,11 +396,13 @@ def _uses_default_from_spec(cls: type[Any]) -> bool:
 def _init_spec_forms_build(cls: type[Any]) -> bool:
     """Whether `cls.__init__` has spec forms that can be built from the type hints that resolve, warning if not.
 
-    Only a class whose `@dataclass`-generated `__init__` has hints that don't all resolve gets here. Any exception
-    while building its spec forms, or a parameter type that would rename a definition the agent spec schema finds by
-    name, leaves it on `from_spec`, which publishes only its name.
+    Only a class whose `@dataclass`-generated `__init__` has hints that don't all resolve together gets here. Any
+    exception while building its spec forms, or a parameter type that would rename a definition the agent spec schema
+    finds by name, leaves it on `from_spec`, which publishes only its name. It warns unless every hint resolved, each
+    in the module of the class declaring its field.
     """
     unresolved: list[UnresolvedHints] = []
+    schema_types: list[Any] | None = None
     try:
         schema_types = build_schema_types(
             {cls.__name__: cls}, get_schema_target=lambda _: cls.__init__, on_unresolved_hints=unresolved.append
@@ -430,7 +432,9 @@ def _init_spec_forms_build(cls: type[Any]) -> bool:
             if renamed
             else 'a required parameter takes a type with no JSON form'
         )
-    _warn_name_only(cls, reason + ''.join(f', and {hints.cause}' for hints in unresolved))
+    # `schema_types` stays `None` when `build_schema_types` raised before its hints were all resolved.
+    if unresolved or schema_types is None:
+        _warn_name_only(cls, reason + ''.join(f', and {hints.cause}' for hints in unresolved))
     return False
 
 

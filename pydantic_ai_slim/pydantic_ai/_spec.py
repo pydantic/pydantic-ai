@@ -7,6 +7,7 @@ and registry/loading utilities that can be reused by both the evaluator system a
 from __future__ import annotations
 
 import inspect
+import sys
 import types
 import typing
 from collections.abc import Callable, Mapping, Sequence
@@ -31,7 +32,7 @@ from pydantic_core import PydanticOmit, SchemaError, to_jsonable_python
 from pydantic_core.core_schema import SerializationInfo, SerializerFunctionWrapHandler
 from typing_extensions import TypedDict
 
-from pydantic_ai._utils import get_function_type_hints, is_classvar_annotation
+from pydantic_ai._utils import get_function_type_hints, is_classvar_annotation, own_annotations
 
 if TYPE_CHECKING:
     from pydantic import ModelWrapValidatorHandler
@@ -282,24 +283,23 @@ class UnresolvedHints:
     name: str
     """The name the target is registered under."""
 
-    module: str | None
-    """The module whose namespace the type hints were resolved in, if known."""
-
-    errors: dict[str, str]
-    """Each parameter's resolution error, like `NameError: name 'Decimal' is not defined`, in parameter order."""
+    errors: dict[str, tuple[str | None, str]]
+    """Each parameter's module its hint was resolved in, if known, and its resolution error, like
+    `NameError: name 'Decimal' is not defined`, in parameter order."""
 
     required: frozenset[str]
     """The required parameters among them, which the schema accepts any value for instead of leaving out."""
 
     @property
     def module_clause(self) -> str:
-        """Where to import the types at runtime: the module, in a leading clause, or nothing if it isn't known."""
-        return f' in `{self.module}`' if self.module else ''
+        """Where to import the types at runtime: the modules, in a leading clause, or nothing if none is known."""
+        modules = [f'`{module}`' for module in dict.fromkeys(module for module, _ in self.errors.values()) if module]
+        return f' in {" and ".join(modules)}' if modules else ''
 
     @property
     def cause(self) -> str:
         """Say which type hints could not be resolved, and why."""
-        reasons = '; '.join(dict.fromkeys(self.errors.values()))
+        reasons = '; '.join(dict.fromkeys(error for _, error in self.errors.values()))
         return f'the type hints of {", ".join(f"`{name}`" for name in self.errors)} could not be resolved ({reasons})'
 
     def describe(self, schema: str) -> str:
@@ -367,7 +367,7 @@ def _target_schema_types(
     if unresolved and on_unresolved_hints is not None:
         # Without a spec form, no parameter accepts any value.
         required = frozenset[str](unresolved.keys() & spec_type_hints[1].keys() if spec_type_hints else ())
-        on_unresolved_hints(UnresolvedHints(name, target.__module__, unresolved, required))
+        on_unresolved_hints(UnresolvedHints(name, unresolved, required))
     if spec_type_hints is None:
         return []
     type_hints, required_type_hints = spec_type_hints
@@ -481,7 +481,7 @@ def _spec_param_type_hints(
 
 def _spec_annotation_hints(
     target: Callable[..., object], cls: type[Any], receiver: str | None
-) -> tuple[dict[str, Any], dict[str, str] | None]:
+) -> tuple[dict[str, Any], dict[str, tuple[str | None, str]] | None]:
     """The resolved type hints of `target`'s annotations that can be spec parameters, and the errors of the others.
 
     A class target's annotations also name attributes its `__init__` doesn't take, like a `ClassVar` or an
@@ -500,28 +500,47 @@ def _spec_annotation_hints(
         # Any other target may take parameters its signature doesn't show, so a schema of the others could mislead.
         if not ((target is cls or target is cls.__init__) and has_generated_dataclass_init(cls)):
             raise
-    return _resolve_hints_one_at_a_time(target, [name for name in parameters if name != receiver])
+    return _resolve_hints_one_at_a_time(target, cls, [name for name in parameters if name != receiver])
 
 
 def _resolve_hints_one_at_a_time(
-    target: Callable[..., object], names: list[str]
-) -> tuple[dict[str, Any], dict[str, str]]:
-    """The resolved type hints of `target`'s `names`, resolved one at a time, and the errors of the others."""
+    target: Callable[..., object], cls: type[Any], names: list[str]
+) -> tuple[dict[str, Any], dict[str, tuple[str | None, str]]]:
+    """The resolved type hints of `target`'s `names`, resolved one at a time, and the module and error of the others."""
     hints: dict[str, Any] = {}
-    errors: dict[str, str] = {}
+    errors: dict[str, tuple[str | None, str]] = {}
     for name in names:
+        module = _declaring_module(target, cls, name)
+        module_name = target.__module__ if module is None else module.__name__
         try:
-            hint = get_function_type_hints(target, include_keys={name})
+            hint = get_function_type_hints(
+                target, include_keys={name}, globalns=None if module is None else vars(module)
+            )
         except (NameError, TypeError, AttributeError) as e:
-            errors[name] = f'{type(e).__name__}: {e}'
+            errors[name] = (module_name, f'{type(e).__name__}: {e}')
             continue
         # A value like `5` or `...` isn't a type: pydantic would accept any value for it, with a warning.
         value = hint.get(name, None)
         if value is not None and not isinstance(value, type | str) and type(value).__module__ == 'builtins':
-            errors[name] = f'{value!r} is not a type'
+            errors[name] = (module_name, f'{value!r} is not a type')
         else:
             hints |= hint
     return hints, errors
+
+
+def _declaring_module(target: Callable[..., object], cls: type[Any], name: str) -> types.ModuleType | None:
+    """The module of the `@dataclass` declaring the field `name`, if `target` is `cls.__init__` and it's loaded.
+
+    `typing.get_type_hints` resolves each of a class's annotations in the module of the class that declares it, while
+    the `__init__` that `@dataclass` generates resolves them all in the module of `cls`.
+    """
+    if target is not cls.__init__:
+        return None
+    declaring = next(
+        (base for base in cls.__mro__ if '__dataclass_fields__' in base.__dict__ and name in own_annotations(base)),
+        None,
+    )
+    return None if declaring is None else sys.modules.get(declaring.__module__)
 
 
 def _without_not_required(type_hint: object) -> object:

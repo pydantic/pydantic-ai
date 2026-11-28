@@ -17,7 +17,7 @@ from typing_extensions import TypeAliasType, TypedDict
 from pydantic_ai import Agent
 from pydantic_ai._spec import NamedSpec, build_registry, build_schema_types, load_from_registry
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability, SetToolMetadata
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, SetToolMetadata, Thinking
 from pydantic_ai.tools import AgentDepsT
 
 from .conftest import try_import
@@ -999,6 +999,94 @@ class TestBuildSchemaTypes:
             [
                 "Capability 'UnregisteredPriced': the type hints of `rate` could not be resolved (NameError: name 'Decimal' is not defined), so the agent spec schema leaves out `rate`. Override `from_spec` with the parameters a spec can set, or import those types at runtime."
             ]
+        )
+
+    @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
+    def test_inherited_field_hints_resolve_in_declaring_module_capability_schema(self):
+        """A `@dataclass` subclass of a shipped capability, in another module, keeps the fields it inherits.
+
+        Each field's hint resolves in the module of the class that declares it, as `typing.get_type_hints` does, so
+        the subclass gets no warning. Not a VCR test: schema generation and `Agent.from_spec` run before any model
+        request.
+        """
+
+        @dataclass
+        class LabeledThinking(Thinking):
+            label: str = 'x'
+
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            schema = AgentSpec.model_json_schema_with_capabilities([LabeledThinking])
+        assert schema['$defs']['spec_params_LabeledThinking'] == snapshot(
+            {
+                'additionalProperties': False,
+                'properties': {
+                    'effort': {
+                        'anyOf': [
+                            {'type': 'boolean'},
+                            {'enum': ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'], 'type': 'string'},
+                        ],
+                        'title': 'Effort',
+                    },
+                    'label': {'title': 'Label', 'type': 'string'},
+                    'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
+                    'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
+                    'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
+                },
+                'title': 'spec_params_LabeledThinking',
+                'type': 'object',
+            }
+        )
+        validator = validator_for(schema)(schema)
+        entries: list[JsonValue] = ['LabeledThinking', {'LabeledThinking': {'effort': 'high', 'label': 'y'}}]
+        loaded: list[tuple[object, str]] = []
+        for entry in entries:
+            spec: dict[str, JsonValue] = {'model': 'test', 'capabilities': [entry]}
+            assert list(validator.iter_errors(spec)) == []
+            capabilities = Agent.from_spec(spec, custom_capability_types=[LabeledThinking]).root_capability.capabilities
+            loaded.extend((c.effort, c.label) for c in capabilities if isinstance(c, LabeledThinking))
+        assert loaded == [(True, 'x'), ('high', 'y')]
+        invalid_effort = {'model': 'test', 'capabilities': [{'LabeledThinking': {'effort': 'extreme'}}]}
+        assert list(validator.iter_errors(invalid_effort)) != []
+
+    @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
+    def test_inherited_field_hints_without_json_form_capability_schema(self):
+        """A subclass whose inherited hints all resolve, but whose spec forms can't be built, keeps only its name.
+
+        The warning reports hints that don't resolve, so it has nothing to report here. Not a VCR test: schema generation
+        runs before any model request.
+        """
+
+        @dataclass
+        class GroupedCapabilities(CombinedCapability[None]):
+            pass
+
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            schema = AgentSpec.model_json_schema_with_capabilities([GroupedCapabilities])
+        assert [key for key in schema['$defs'] if key.endswith('_GroupedCapabilities')] == []
+        name_only = {'model': 'test', 'capabilities': ['GroupedCapabilities']}
+        assert list(validator_for(schema)(schema).iter_errors(name_only)) == []
+
+    def test_type_checking_only_hint_subclass_of_shipped_capability_schema(self):
+        """A subclass's own field whose hint resolves only under `TYPE_CHECKING` still warns, naming only that field.
+
+        Not a VCR test: schema generation runs before any model request.
+        """
+
+        @dataclass
+        class PricedThinking(Thinking):
+            rate: 'Decimal | None' = None
+
+        with pytest.warns(UserWarning) as record:
+            schema = AgentSpec.model_json_schema_with_capabilities([PricedThinking])
+        assert [str(warning.message) for warning in record] == snapshot(
+            [
+                "Capability 'PricedThinking': the type hints of `rate` could not be resolved (NameError: name 'Decimal' is not defined), so the agent spec schema leaves out `rate`. Override `from_spec` with the parameters a spec can set, or import those types at runtime in `tests.test_spec`."
+            ]
+        )
+        assert list(schema['$defs']['spec_params_PricedThinking']['properties']) == snapshot(
+            ['effort', 'id', 'description', 'defer_loading']
         )
 
     @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
