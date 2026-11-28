@@ -317,12 +317,17 @@ def _serve_acp(args: argparse.Namespace, store: 'SettingsStore') -> None:
     """
     from pydantic_ai.usage import UsageLimits
     from pydantic_ai_pax.cli.acp import serve_acp
+    from pydantic_ai_pax.cli.install import command_name
     from pydantic_ai_pax.config.project_settings import ProjectSettings
+    from pydantic_ai_pax.models.chains import chain_name
 
     model = args.model or os.getenv('CLAI_MODEL')
     settings = _settings_for(store, model=model, request_limit=args.request_limit)(ProjectSettings())
     if settings.model is None:
         raise ValueError('Choose a model with -m PROVIDER:NAME')
+    if chain_name(settings.model) is not None:
+        # `open_stock_agent` resolves models without your settings database, where chains are saved.
+        raise ValueError(f'{command_name()} acp cannot run {settings.model}; choose a model with -m PROVIDER:NAME')
     asyncio.run(
         serve_acp(
             workspace=Path.cwd(),

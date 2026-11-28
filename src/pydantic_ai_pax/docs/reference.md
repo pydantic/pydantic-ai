@@ -4077,8 +4077,8 @@ What it serves:
 
 - **The model** is `-m`, else `CLAI_MODEL`, else your saved `model`, as in `pax`. `--request-limit`
   and `--database` work as in `pax` too. Model names resolve as in `pax`, so `openai-codex:` and
-  `github-copilot:` use the sign-ins saved with `/login`; `/model settings` and `chain:` fallback
-  chains do not apply.
+  `github-copilot:` use the sign-ins saved with `/login`; `/model settings` does not apply. A
+  `chain:` fallback chain cannot run here, so `pax acp` stops at launch when the model is one.
 - **Each session works in the folder the client opens**: its file and shell tools, and the
   instruction files `repo_context` reads, are that folder's, not the one `pax acp` started in.
 - **Every file write and shell command asks the client first**, as under `/permissions read-only`, and
@@ -4092,10 +4092,14 @@ What it serves:
   ([#4302](https://github.com/pydantic/pydantic-ai/issues/4302)). No saved, drop-in, or project
   plugins load, and `.clai/settings.json` is not read. MCP servers the client offers are not
   connected yet; stderr names them.
-- **Signing in**: to a client that can run ACP Terminal Auth, `pax acp` offers to run `pax` itself,
-  with no arguments, where `/login` signs in to a subscription and `/keys` saves an API key. A client
-  says it can with `auth.terminal`, or with `_meta["terminal-auth"]`, as older clients and the ACP
-  Registry's check do. API keys in the environment work as in `pax`, when the client passes them on.
+- **Signing in**: what works is what `pax acp` reads without your settings database. That is
+  `/login openai-codex` and `/login github-copilot`, a key saved with `/login PROVIDER@PROFILE`
+  for `-m PROVIDER@PROFILE:MODEL`, and provider keys in the environment, such as
+  `ANTHROPIC_API_KEY`, when the client passes them on. A `/keys` entry reaches a model only through
+  `/model settings`, so it does not apply. To a client that can run ACP Terminal Auth, `pax acp`
+  offers to run `pax` itself, with no arguments, for those `/login` sign-ins. A client says it can
+  with `auth.terminal`, or with `_meta["terminal-auth"]`, as older clients and the ACP Registry's
+  check do.
 - **Sessions are not saved**: they end with the connection, and `/resume` does not list them.
 
 `pax acp` cannot be combined with `-p`, `--web`, `--update`, `--resume`, `--continue`,

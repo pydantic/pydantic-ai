@@ -133,7 +133,7 @@ From https://github.com/agentclientprotocol/registry/blob/main/.github/workflows
 async def test_terminal_auth_is_offered_to_clients_that_run_it(
     tmp_path: Path, capabilities: schema.ClientCapabilities | None, terminal: bool
 ) -> None:
-    """The client runs the agent's command without `acp`, the shell where `/login` and `/keys` sign in.
+    """The client runs the agent's command without `acp`: the shell, where `/login` signs in.
 
     A client says it can with ACP's `auth.terminal`, or, as older clients and the ACP Registry's validator do,
     with `_meta['terminal-auth']`.
@@ -149,7 +149,10 @@ async def test_terminal_auth_is_offered_to_clients_that_run_it(
         {
             'id': TERMINAL_AUTH_ID,
             'name': 'Sign in with pax',
-            'description': 'Opens pax, where /login signs in to a subscription and /keys saves an API key.',
+            'description': (
+                'Opens pax, where /login openai-codex or /login github-copilot signs in to that subscription, '
+                'and /login PROVIDER@PROFILE saves an API key for PROVIDER@PROFILE:MODEL models.'
+            ),
             'args': [],
             'type': 'terminal',
         }
@@ -240,6 +243,24 @@ def test_without_a_model_acp_says_how_to_choose_one(run_cli: CliRunner, served: 
     assert served == []
 
 
+@pytest.mark.parametrize('source', ['saved', 'flag', 'environment'])
+def test_a_fallback_chain_stops_acp_at_launch(
+    run_cli: CliRunner, served: list[PaxACPAgent], monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    """Chains live in your settings database, which `open_stock_agent` does not read, so every prompt would fail."""
+    args = ['acp']
+    if source == 'saved':
+        SettingsStore().set('model', 'chain:work')
+    elif source == 'flag':
+        args += ['-m', 'chain:work']
+    else:
+        monkeypatch.setenv('CLAI_MODEL', 'chain:work')
+    result = run_cli(*args)
+    assert result.returncode == 2
+    assert 'pax acp cannot run chain:work; choose a model with -m PROVIDER:NAME' in result.stderr
+    assert served == []
+
+
 @pytest.mark.parametrize(
     'args, error',
     [
@@ -307,7 +328,10 @@ async def test_pax_acp_passes_the_registry_auth_check_over_stdio(tmp_path: Path)
         {
             'id': TERMINAL_AUTH_ID,
             'name': 'Sign in with pax',
-            'description': 'Opens pax, where /login signs in to a subscription and /keys saves an API key.',
+            'description': (
+                'Opens pax, where /login openai-codex or /login github-copilot signs in to that subscription, '
+                'and /login PROVIDER@PROFILE saves an API key for PROVIDER@PROFILE:MODEL models.'
+            ),
             'args': [],
             'type': 'terminal',
         }

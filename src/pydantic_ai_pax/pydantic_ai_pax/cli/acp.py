@@ -31,9 +31,11 @@ TERMINAL_AUTH_ID = 'terminal'
 class PaxACPAgent(PydanticAIACPAgent[None, str]):
     """Harness's ACP adapter, offering Terminal Auth to a client that supports it.
 
-    The client runs the agent's command without the `acp` argument, which opens the interactive shell, where
-    `/login` signs in to a subscription and `/keys` saves API keys. `authenticate` stays harness's no-op:
-    credentials are read when a turn runs, so there is nothing to check before then.
+    The client runs the agent's command without the `acp` argument, which opens the interactive shell. Only the
+    sign-ins kept with your credentials reach `open_stock_agent`'s models: `/login openai-codex`, `/login
+    github-copilot`, and `/login PROVIDER@PROFILE` for `PROVIDER@PROFILE:MODEL`. A `/keys` entry reaches a model
+    only through `/model settings`, in the settings database `open_stock_agent` does not read, so it is not
+    offered. `authenticate` stays harness's no-op: credentials are read when a turn runs.
     """
 
     async def initialize(
@@ -51,7 +53,10 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
             type='terminal',
             id=TERMINAL_AUTH_ID,
             name=f'Sign in with {name}',
-            description=f'Opens {name}, where /login signs in to a subscription and /keys saves an API key.',
+            description=(
+                f'Opens {name}, where /login openai-codex or /login github-copilot signs in to that subscription, '
+                'and /login PROVIDER@PROFILE saves an API key for PROVIDER@PROFILE:MODEL models.'
+            ),
             args=[],
         )
         return response.model_copy(update={'auth_methods': [method]})
