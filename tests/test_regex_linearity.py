@@ -186,14 +186,14 @@ re.fullmatch('i', 'x')
     ],
 )
 def test_the_call_site_scan(source: str, sites: list[CallSite]):
-    assert list(call_sites_in('m.py', ast.parse(source))) == sites
+    assert list(call_sites_in('m.py', ast.parse(source), source)) == sites
 
 
 def test_a_pattern_another_module_names_runs_with_scan():
     """What another module does with a compiled pattern it imports isn't in this module, so any method may run it."""
     source = "import re\n_A = re.compile('a')\n_A.fullmatch('x')\n"
 
-    assert list(call_sites_in('m.py', ast.parse(source), shared={'_A'})) == [CallSite('m.py::_A', [('a', 0)])]
+    assert list(call_sites_in('m.py', ast.parse(source), source, shared={'_A'})) == [CallSite('m.py::_A', [('a', 0)])]
 
 
 def test_the_hidden_use_scan():

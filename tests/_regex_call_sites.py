@@ -16,9 +16,10 @@ repeats a `match` along the text makes those attempts too, which a check of one 
 from __future__ import annotations
 
 import ast
+import bisect
 import itertools
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Container, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -252,40 +253,59 @@ _METHODS: dict[str, Method] = {'match': 'match', 'fullmatch': 'fullmatch'}
 """The `re` functions and pattern methods that make one attempt, and the `StepCounter` method that runs each."""
 
 
-def _methods_on(name: str, tree: ast.Module) -> tuple[Method, ...]:
-    """The methods that run the pattern compiled into module-level `name` the way the module uses it.
+def _uses(tree: ast.Module) -> dict[str, set[Method]]:
+    """The methods each name's uses in the module may run a pattern compiled into it with.
 
-    Reading `.pattern` builds another call's pattern, so it runs nothing. Any other use, such as passing the compiled
-    pattern on, may run it with any method, so it is run with `scan`.
+    Reading `.pattern` builds another call's pattern, so it runs nothing. Any other use but a `match` or `fullmatch`
+    call, such as passing the compiled pattern on, may run it with any method, so it counts as `scan`.
     """
-    attributes = {id(node.value): node for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
-    called = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
-    methods: set[Method] = set()
-    for node in ast.walk(tree):
-        if not (isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load)):
+    nodes = list(ast.walk(tree))
+    attributes = {id(node.value): node for node in nodes if isinstance(node, ast.Attribute)}
+    called = {id(node.func) for node in nodes if isinstance(node, ast.Call)}
+    uses: defaultdict[str, set[Method]] = defaultdict(set)
+    for node in nodes:
+        if not (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)):
             continue
         attribute = attributes.get(id(node))
         if attribute is None:
-            methods.add('scan')
+            uses[node.id].add('scan')
         elif id(attribute) in called:
-            methods.add(_METHODS.get(attribute.attr, 'scan'))
+            uses[node.id].add(_METHODS.get(attribute.attr, 'scan'))
         elif attribute.attr != 'pattern':
-            methods.add('scan')
-    return tuple(sorted(methods)) or ('scan',)
+            uses[node.id].add('scan')
+    return uses
 
 
-def call_sites_in(relative: str, tree: ast.Module, shared: Container[str] = frozenset()) -> Iterator[CallSite]:
-    """Every call to a `re` function that takes a pattern, in one module.
+def call_sites_in(
+    relative: str, tree: ast.Module, source: str, shared: Container[str] = frozenset()
+) -> Iterator[CallSite]:
+    """Every call to a `re` function that takes a pattern, in one module, whose source is `source`.
 
     `shared` holds the names other modules of the package use too, whose uses there this module doesn't show.
     """
+    # A call names `re` on its first line, so a statement or expression on lines that never name it holds no call.
+    # Skipping those keeps the scan cheap enough to run while a test module is collected.
+    lines = sorted({source.count('\n', 0, match.start()) + 1 for match in re.finditer(r'\bre\b', source)})
     compiled_into: dict[int, str] = {}
     for statement in tree.body:
         if (assignment := _assigned(statement)) is not None:
             compiled_into[id(assignment[1])] = assignment[0]
+    uses: dict[str, set[Method]] | None = None
+
+    def may_hold_a_call(node: ast.AST) -> bool:
+        if not isinstance(node, ast.stmt | ast.expr) or node.end_lineno is None:
+            return True
+        start = node.lineno
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            start = min([start, *(decorator.lineno for decorator in node.decorator_list)])
+        index = bisect.bisect_left(lines, start)
+        return index < len(lines) and lines[index] <= node.end_lineno
 
     def visit(node: ast.AST, qualname: str, scopes: list[dict[str, _Binding]]) -> Iterator[CallSite]:
+        nonlocal uses
         for child in ast.iter_child_nodes(node):
+            if not may_hold_a_call(child):
+                continue
             if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
                 name = f'{qualname}.{child.name}' if qualname else child.name
                 inner = scopes if isinstance(child, ast.ClassDef) else [_bindings(child), *scopes]
@@ -301,7 +321,8 @@ def call_sites_in(relative: str, tree: ast.Module, shared: Container[str] = froz
                 function, name = child.func.attr, compiled_into.get(id(child))
                 methods: tuple[Method, ...] = (_METHODS.get(function, 'scan'),)
                 if function == 'compile' and name is not None and name.startswith('_') and name not in shared:
-                    methods = _methods_on(name, tree)
+                    uses = _uses(tree) if uses is None else uses
+                    methods = tuple(sorted(uses.get(name, set()))) or methods
                 yield CallSite(f'{relative}::{qualname}', _patterns(child, function, scopes), methods)
             assignment = _assigned(child)
             yield from visit(child, assignment[0] if assignment and not qualname else qualname, scopes)
@@ -311,10 +332,11 @@ def call_sites_in(relative: str, tree: ast.Module, shared: Container[str] = froz
 
 def hidden_re_uses(tree: ast.Module) -> list[str]:
     """Uses of `re` that `call_sites_in` can't see: imported names, a renamed or rebound `re`, a function passed on."""
-    attribute_values = {id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
-    called = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
+    nodes = list(ast.walk(tree))
+    attribute_values = {id(node.value) for node in nodes if isinstance(node, ast.Attribute)}
+    called = {id(node.func) for node in nodes if isinstance(node, ast.Call)}
     hidden: list[str] = []
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.ImportFrom) and node.module in ('re', 'regex'):
             hidden.append(f'from {node.module} import ...')
         elif isinstance(node, ast.Import):
@@ -333,6 +355,18 @@ def hidden_re_uses(tree: ast.Module) -> list[str]:
     return hidden
 
 
+@dataclass(frozen=True)
+class _SharedNames:
+    """The names more than one of `sources` uses, found by searching the sources for each name asked about."""
+
+    sources: tuple[str, ...]
+
+    def __contains__(self, name: object) -> bool:
+        assert isinstance(name, str)
+        word = re.compile(rf'\b{re.escape(name)}\b')
+        return sum(1 for source in self.sources if name in source and word.search(source)) > 1
+
+
 class PackageScan:
     """The `re` call sites in a package's source, read once, when the test module that checks them is collected."""
 
@@ -341,15 +375,15 @@ class PackageScan:
             path.relative_to(package).as_posix(): path.read_text(encoding='utf-8')
             for path in sorted(package.rglob('*.py'))
         }
-        # A module that never names `re` or `regex` can't call either, so it isn't parsed.
-        self.modules = [
-            (relative, ast.parse(source))
+        # A module calls a `re` function only by naming `re.`, so only those are parsed for call sites;
+        # `hidden_re_uses` finds the other ways to reach `re`, when its test runs.
+        shared = _SharedNames(tuple(self.sources.values()))
+        self.call_sites = [
+            site
             for relative, source in self.sources.items()
-            if re.search(r'\b(?:re|regex)\b', source)
+            if re.search(r'\bre\s*\.', source)
+            for site in call_sites_in(relative, ast.parse(source), source, shared)
         ]
-        modules_naming = Counter(name for source in self.sources.values() for name in set(re.findall(r'\w+', source)))
-        shared = {name for name, modules in modules_naming.items() if modules > 1}
-        self.call_sites = [site for relative, tree in self.modules for site in call_sites_in(relative, tree, shared)]
 
     def checked_patterns(self, tables: dict[str, dict[str, tuple[str, int]]]) -> dict[str, tuple[str, int, Method]]:
         """Each pattern the call sites and `tables` compile, with a method that runs it, labelled where it is first found.
@@ -388,4 +422,9 @@ class PackageScan:
 
     def hidden_re_uses(self) -> list[tuple[str, str]]:
         """The uses of `re` in each module that its call sites don't show."""
-        return [(relative, hidden) for relative, tree in self.modules for hidden in hidden_re_uses(tree)]
+        return [
+            (relative, hidden)
+            for relative, source in self.sources.items()
+            if re.search(r'\b(?:re|regex)\b', source)
+            for hidden in hidden_re_uses(ast.parse(source))
+        ]
