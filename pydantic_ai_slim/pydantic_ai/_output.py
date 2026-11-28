@@ -125,8 +125,8 @@ def _isinstance_maybe_generic(value: Any, type_: type[Any] | NewType) -> bool:
 
     `isinstance(x, list[Bar])` raises `TypeError`; we fall back to the generic origin
     (here `list`), so union output resolution still matches the collection type when the
-    element type can't be checked at runtime. A `TypedDict` matches a `dict`, and a `NewType`
-    matches the type it wraps.
+    element type can't be checked at runtime. A `TypedDict`, generic or not, matches a `dict`,
+    and a `NewType` matches the type it wraps.
     """
     type_ = _utils.unwrap_annotated(type_)
     if get_origin(type_) is Literal:
@@ -135,8 +135,8 @@ def _isinstance_maybe_generic(value: Any, type_: type[Any] | NewType) -> bool:
     if typing_objects.is_newtype(type_):
         # `isinstance` can't check a `NewType`; its values are instances of the type it wraps.
         return _isinstance_maybe_generic(value, type_.__supertype__)
-    if is_typeddict(type_):
-        # `isinstance` can't check a `TypedDict`; its values are plain dicts.
+    if is_typeddict(get_origin(type_) or type_):
+        # `isinstance` can't check a `TypedDict`, nor the origin of a parametrized generic one; its values are plain dicts.
         return isinstance(value, dict)
     try:
         return isinstance(value, type_)

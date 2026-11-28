@@ -99,7 +99,7 @@ from pydantic_ai.native_tools import (
     WebSearchTool,
     WebSearchUserLocation,
 )
-from pydantic_ai.output import OutputObjectDefinition, StructuredDict, ToolOutput
+from pydantic_ai.output import OutputContext, OutputObjectDefinition, StructuredDict, ToolOutput
 from pydantic_ai.providers import Provider
 from pydantic_ai.realtime import RealtimeModelSettings
 from pydantic_ai.result import RunUsage
@@ -2915,6 +2915,99 @@ def test_output_type_union_function_member_next_to_same_runtime_type_member(
 
     agent = Agent(FunctionModel(return_next_member), output_type=output_type_factory(output_functions))
     assert [agent.run_sync('Hello').output for _ in picks] == [expected for _, _, expected in picks]
+
+
+class UnionGenericPoint(TypedDict, Generic[T]):
+    x: T
+
+
+def union_generic_point_to_str(point: UnionGenericPoint[int]) -> str:
+    return f'generic point {point["x"]}'
+
+
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'member,kind,data,expected',
+    [
+        pytest.param(UnionGenericPoint[int], 'UnionGenericPoint', {'response': {'x': 1}}, {'x': 1}, id='type'),
+        pytest.param(
+            union_generic_point_to_str,
+            'union_generic_point_to_str',
+            {'point': {'x': 1}},
+            'generic point 1',
+            id='function-arg',
+        ),
+    ],
+)
+def test_output_type_union_generic_typed_dict_member(
+    output_type_factory: Callable[[Any], Any],
+    member: Any,
+    kind: str,
+    data: dict[str, Any],
+    expected: Any,
+):
+    """A union picking a parametrized generic `TypedDict` member, or an output function whose argument is one,
+    returns the dict or runs the function, instead of raising `TypeError` because `isinstance` can't check a `TypedDict`.
+    """
+
+    def return_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content=json.dumps({'result': {'kind': kind, 'data': data}}))])
+
+    agent = Agent(FunctionModel(return_member), output_type=output_type_factory([member, Banana]))
+    assert agent.run_sync('Hello').output == expected
+
+
+def replace_output_with_union_point(
+    ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any
+) -> UnionPoint:
+    return {'x': 1, 'y': 2}
+
+
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'kind,data,capabilities',
+    [
+        pytest.param('UnionPoint', {'x': 1, 'y': 2}, [], id='picked'),
+        pytest.param(
+            'Banana',
+            {'length': 1.0},
+            [Hooks(before_output_process=replace_output_with_union_point)],
+            id='replaced-by-hook',
+        ),
+    ],
+)
+def test_output_type_union_typed_dict_member_next_to_dict_arg_function(
+    output_type_factory: Callable[[Any], Any],
+    kind: str,
+    data: dict[str, Any],
+    capabilities: list[AbstractCapability[Any]],
+):
+    """A union's `TypedDict` member returns its dict instead of a sibling output function, whose argument is a plain
+    `dict`, running on it. That holds when the model picks the member, and when a hook replaces the output with a dict:
+    resolving a value takes the first member in union order whose type matches it, as it does for a `dict[str, int]` member.
+    """
+
+    def return_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content=json.dumps({'result': {'kind': kind, 'data': data}}))])
+
+    agent = Agent(
+        FunctionModel(return_member),
+        output_type=output_type_factory([UnionPoint, union_counts_to_str, Banana]),
+        capabilities=capabilities,
+    )
+    assert agent.run_sync('Hello').output == {'x': 1, 'y': 2}
 
 
 def test_output_type_union_text_fallback_invalid_data_retries():
