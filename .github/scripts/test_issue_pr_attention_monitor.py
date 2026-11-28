@@ -2903,29 +2903,67 @@ def _workflow_jobs() -> list[tuple[str, str, list[dict[str, Any]]]]:
     return entries
 
 
-def test_every_script_running_job_installs_the_same_pinned_boundary_dependency():
-    """pydantic is the scripts' one required package; every job that runs one pins it and its whole closure, to one set.
+_REQUIREMENTS = Path(__file__).parent / 'requirements.txt'
+_LOCKED_INSTALL = 'pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt'
 
-    `--no-deps` keeps pip from resolving anything past the pins, so no fresh transitive release reaches a job.
-    """
+
+def _run_commands(node: object) -> list[str]:
+    """Every `run:` script under `node`, with line continuations joined and whitespace collapsed."""
+    if isinstance(node, dict):
+        run = node.get('run')
+        own = [re.sub(r'[ \t]+', ' ', run.replace('\\\n', ' '))] if isinstance(run, str) else []
+        return own + [command for value in node.values() for command in _run_commands(value)]
+    if isinstance(node, list):
+        return [command for value in node for command in _run_commands(value)]
+    return []
+
+
+def _locked_packages() -> set[str]:
+    return set(re.findall(r'^([a-z0-9-]+)==', _REQUIREMENTS.read_text(encoding='utf-8'), flags=re.M))
+
+
+def test_the_requirements_lock_pins_and_hashes_every_package_of_its_input():
+    """`--require-hashes --no-deps` installs exactly these lines, so each pins one version and carries its hashes."""
+    lock = _REQUIREMENTS.read_text(encoding='utf-8')
+    entries = re.findall(r'^(\S+?)==(\S+)((?: \\\n +--hash=sha256:[0-9a-f]{64})+)', lock, flags=re.M)
+    assert [line for line in lock.splitlines() if line and not line.startswith((' ', '#'))] == [
+        f'{name}=={version} \\' for name, version, _ in entries
+    ]
+    pins = {f'{name}=={version}' for name, version, _ in entries}
+    inputs = (_REQUIREMENTS.parent / 'requirements.in').read_text(encoding='utf-8').splitlines()
+    assert {line for line in inputs if line and not line.startswith('#')} <= pins
+    assert {'pydantic', 'pydantic-core', 'typing-extensions'} <= _locked_packages()
+
+
+def test_script_dependencies_install_only_from_the_requirements_lock():
+    """No workflow, compiled lock or local action names a locked package itself; each install of the lock checks its hashes."""
+    github = Path(__file__).parent.parent
+    packages = _locked_packages()
+    locked_installs = 0
+    for path in sorted([*(github / 'workflows').glob('*.yml'), *(github / 'actions').glob('*/action.yml')]):
+        for command in _run_commands(yaml.safe_load(path.read_text(encoding='utf-8'))):
+            for install in re.findall(r'pip install [^\n;&|]*', command):
+                if 'requirements.txt' in install:
+                    assert '--require-hashes' in install and '--no-deps' in install, (path.name, install)
+                    locked_installs += 1
+                names = {re.split(r'[\[=<>~!;]', arg.strip('\'"'))[0].lower() for arg in install.split()[2:]}
+                assert not names & packages, (path.name, install)
+    assert locked_installs >= 16, locked_installs
+
+
+def test_every_script_running_job_installs_the_requirements_lock():
+    """pydantic is the triage scripts' one required package; every job that runs one installs the lock with it."""
     boundary = _boundary_script_names(_script_sources())
-    pins: set[str] = set()
     checked: list[tuple[str, str]] = []
     for file_name, job_name, steps in _workflow_jobs():
         runs = [str(step.get('run', '')) for step in steps]
         if not any(f'.github/scripts/{name}' in run for run in runs for name in boundary):
             continue
         checked.append((file_name, job_name))
-        commands = re.sub(r'\s+', ' ', '\n'.join(runs).replace('\\\n', ' '))
-        installs = re.findall(
-            r"pip install --quiet ('pydantic==[0-9][0-9a-z.]*'(?: '[a-z-]+==[0-9][0-9a-z.]*')+) --no-deps", commands
-        )
-        assert installs, (file_name, job_name)
-        pins.update(installs)
+        assert any(_LOCKED_INSTALL in command for command in _run_commands(steps)), (file_name, job_name)
     # The discovery itself is under test: if the glob or the import scan break,
     # this fails instead of silently checking nothing.
     assert len(checked) >= 4, checked
-    assert len(pins) == 1, pins
 
 
 def test_every_sparse_checkout_fetches_the_whole_import_closure_of_the_scripts_it_runs():
@@ -2940,6 +2978,8 @@ def test_every_sparse_checkout_fetches_the_whole_import_closure_of_the_scripts_i
         if not checkout.strip():
             continue
         runs = '\n'.join(str(step.get('run', '')) for step in steps)
+        if '-r .github/scripts/requirements.txt' in runs:
+            assert '.github/scripts/requirements.txt' in checkout, (file_name, job_name)
         for name in sources:
             if f'.github/scripts/{name}' in runs and f'.github/scripts/{name}' in checkout:
                 for imported in _local_import_closure(name, sources):
