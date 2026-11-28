@@ -8,7 +8,6 @@ from pathlib import Path
 import anyio
 import httpx
 import httpx2
-import keyring
 import pytest
 from fastmcp import Client
 from fastmcp.client.auth.oauth import TokenStorageAdapter
@@ -553,10 +552,10 @@ async def test_browser_sign_in_status_and_logout(tmp_path: Path, monkeypatch: py
     assert list(registered.complete([''])) == ['login', 'logout', 'status']
     assert list(registered.complete(['logout', ''])) == []
 
-    def locked(service: str, account: str) -> str | None:
+    def locked(*, account: str) -> str | None:
         raise KeyringLocked('locked')
 
-    monkeypatch.setattr(keyring, 'get_password', locked)
+    monkeypatch.setattr('pydantic_ai_pax.mcp.tokens.load_codex_credentials', locked)
     assert 'the keyring could not be read' in await commands.execute_async('/posthog')
     assert SignIn.attempts == 0
 

@@ -8,7 +8,6 @@ from urllib.parse import parse_qs
 
 import httpx
 import httpx2
-import keyring
 import pytest
 from keyring.errors import KeyringError
 from pydantic import JsonValue
@@ -552,10 +551,10 @@ class TestLogfireSignIn:
     async def test_a_sign_in_the_store_refuses_lasts_the_session(
         self, monkeypatch: pytest.MonkeyPatch, opened: list[str]
     ) -> None:
-        def locked(service: str, account: str, value: str) -> None:
+        def locked(*, value: str, account: str) -> None:
             raise KeyringError('locked')
 
-        monkeypatch.setattr(keyring, 'set_password', locked)
+        monkeypatch.setattr(logfire_oauth, 'save_codex_credentials', locked)
         logfire = Logfire()
         shown: list[str] = []
         await self.method(logfire).sign_in(show=shown.append)
@@ -609,10 +608,10 @@ def test_status_forget_and_unreadable_storage(monkeypatch: pytest.MonkeyPatch) -
     assert forget() is True  # Unparsable tokens are deleted too, so they cannot come back.
     assert forget() is False
 
-    def unreadable(service: str, account: str) -> str:
+    def unreadable(*, account: str) -> str:
         raise KeyringError('locked')
 
-    monkeypatch.setattr(keyring, 'get_password', unreadable)
+    monkeypatch.setattr(logfire_oauth, 'load_codex_credentials', unreadable)
     deleted: list[str] = []
 
     def delete_credentials(*, account: str) -> None:

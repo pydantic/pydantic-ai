@@ -12,7 +12,7 @@ import keyring.backend
 import keyring.core
 import pytest
 from cryptography.fernet import Fernet
-from keyring.errors import InitError, KeyringLocked, NoKeyringError, PasswordSetError
+from keyring.errors import InitError, KeyringError, KeyringLocked, NoKeyringError, PasswordSetError
 from rich.console import Console
 
 from pydantic_ai.exceptions import UserError
@@ -279,20 +279,21 @@ def test_a_failed_copy_still_decrypts_and_is_tried_again(
     assert vault[KEY] == vault[OLD_KEY]
 
 
-def test_a_locked_old_entry_is_not_a_fallback(vault: Vault, fallback: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Reading the old service behaves like reading the new one: a locked keyring is not "no keyring"."""
+def test_a_locked_old_entry_falls_back_to_the_file(
+    vault: Vault, fallback: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reading the old service behaves like reading the new one: a locked keyring is "no keyring"."""
     stored = keyring.get_password
 
     def get(service: str, account: str) -> str | None:
         if (service, account) == OLD_KEY:
-            raise KeyringLocked('Unlock the keyring first')
+            raise KeyringLocked('Failed to unlock the collection!')
         return stored(service, account)
 
     monkeypatch.setattr(keyring, 'get_password', get)
-    with pytest.raises(KeyringLocked):
-        save_codex_credentials(fallback=fallback, value='secret')
+    save_codex_credentials(fallback=fallback, value='secret')
     assert vault == {}
-    assert not fallback.exists()
+    assert fallback.read_text(encoding='utf-8') == 'secret'
 
 
 @pytest.fixture
@@ -327,7 +328,9 @@ def assert_plaintext_fallback_round_trip(fallback: Path, caplog: pytest.LogCaptu
         assert stat.S_IMODE(fallback.stat().st_mode) == 0o600
 
 
-@pytest.mark.parametrize('no_keyring', [NoKeyringError, InitError, RuntimeError], indirect=True)
+@pytest.mark.parametrize(
+    'no_keyring', [NoKeyringError, InitError, RuntimeError, KeyringLocked, KeyringError], indirect=True
+)
 def test_file_fallback_when_no_keyring(fallback: Path, no_keyring: None, caplog: pytest.LogCaptureFixture) -> None:
     assert_plaintext_fallback_round_trip(fallback, caplog)
 
@@ -392,37 +395,48 @@ def test_file_fallback_with_kwallet_like_backend(
     monkeypatch.setattr(keyring.core, '_keyring_backend', UnopenableKWalletBackend())
     assert_plaintext_fallback_round_trip(fallback, caplog)
 
+
+def test_file_fallback_with_a_locked_secret_service(
+    fallback: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Headless Linux: Secret Service is present, but nothing can unlock its collection."""
+
     class LockedSecretServiceBackend(keyring.backend.KeyringBackend):
         def get_password(self, service: str, username: str) -> str | None:
             raise KeyringLocked('Failed to unlock the collection!')
 
         def set_password(self, service: str, username: str, password: str) -> None:
-            pass  # pragma: no cover
+            raise KeyringLocked('Failed to unlock the collection!')  # pragma: no cover
 
         def delete_password(self, service: str, username: str) -> None:
             pass  # pragma: no cover
 
-    class ChainedBackend(keyring.backend.KeyringBackend):
-        def __init__(self, backends: list[keyring.backend.KeyringBackend]) -> None:
-            self.backends = backends
+    monkeypatch.setattr(keyring, 'get_password', keyring.core.get_password)
+    monkeypatch.setattr(keyring, 'set_password', keyring.core.set_password)
+    monkeypatch.setattr(keyring.core, '_keyring_backend', LockedSecretServiceBackend())
+    assert_plaintext_fallback_round_trip(fallback, caplog)
 
-        def get_password(self, service: str, username: str) -> str | None:
-            for child in self.backends:  # pragma: no branch
-                return child.get_password(service, username)
-            return None  # pragma: no cover
 
-        def set_password(self, service: str, username: str, password: str) -> None:
-            pass  # pragma: no cover
+@pytest.mark.parametrize('error', [KeyringLocked, KeyringError])
+def test_a_save_while_locked_replaces_the_encrypted_copy(
+    vault: Vault, fallback: Path, monkeypatch: pytest.MonkeyPatch, error: type[Exception]
+) -> None:
+    """A refresh saved while the keyring is locked wins over the older encrypted login once it unlocks."""
+    save_codex_credentials(fallback=fallback, value='old')
+    stored = keyring.get_password
 
-        def delete_password(self, service: str, username: str) -> None:
-            pass  # pragma: no cover
+    def locked(service: str, account: str) -> str | None:
+        raise error('Failed to unlock the collection!')
 
+    monkeypatch.setattr(keyring, 'get_password', locked)
     new_session()
-    monkeypatch.setattr(
-        keyring.core, '_keyring_backend', ChainedBackend([LockedSecretServiceBackend(), UnopenableKWalletBackend()])
-    )
-    with pytest.raises(KeyringLocked):
-        save_codex_credentials(fallback=fallback, value='{"access_token":"secret"}')
+    assert load_codex_credentials(fallback=fallback) is None
+    save_codex_credentials(fallback=fallback, value='refreshed')
+    assert load_codex_credentials(fallback=fallback) == 'refreshed'
+    assert list(fallback.parent.glob('credentials.*')) == [fallback]
+    monkeypatch.setattr(keyring, 'get_password', stored)
+    new_session()
+    assert load_codex_credentials(fallback=fallback) == 'refreshed'
 
 
 def test_planted_staging_symlink_is_not_followed(
@@ -465,18 +479,6 @@ def test_stale_staging_files_are_cleared(fallback: Path, no_keyring: None) -> No
     save_codex_credentials(fallback=fallback, value='{"access_token":"fresh"}')
     assert not stale.exists()
     assert unrelated.read_text() == 'mine'
-
-
-def test_locked_keyring_is_not_a_fallback(fallback: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def locked(*args: str) -> None:
-        raise KeyringLocked('Unlock the keyring first')
-
-    monkeypatch.setattr(keyring, 'get_password', locked)
-    with pytest.raises(KeyringLocked):
-        save_codex_credentials(fallback=fallback, value='secret')
-    assert not fallback.exists()
-    with pytest.raises(KeyringLocked):
-        load_codex_credentials(fallback=fallback)
 
 
 def test_keyring_save_removes_plaintext_copy(vault: Vault, fallback: Path) -> None:
@@ -573,14 +575,23 @@ def test_an_older_per_entry_login_counts_as_signed_in_and_moves_into_its_file(
     assert lookups == ['github-copilot'], 'an account without an older entry is looked up once'
 
 
-def test_a_locked_keyring_is_signed_out_until_it_unlocks(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_locked_keyring_is_signed_out_until_the_next_session(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A locked keyring is no keyring, so an older per-entry login is found once a new session can read it."""
     stored = keyring.get_password
 
     def locked(service: str, account: str) -> str | None:
-        raise KeyringLocked('Unlock the keyring first')
+        raise KeyringLocked('Failed to unlock the collection!')
 
     monkeypatch.setattr(keyring, 'get_password', locked)
     vault[LEGACY] = '{"access_token":"legacy"}'
     assert not has_credentials(account='openai-codex')
     monkeypatch.setattr(keyring, 'get_password', stored)
+    credential_store._NO_OLDER_ENTRY.clear()  # pyright: ignore[reportPrivateUsage]
+    assert has_credentials(account='openai-codex')
+
+
+def test_an_unreadable_older_entry_is_looked_up_again(vault: Vault) -> None:
+    vault[LEGACY] = 'clai-chunks-v1:bad'
+    assert not has_credentials(account='openai-codex')
+    vault[LEGACY] = '{"access_token":"legacy"}'
     assert has_credentials(account='openai-codex'), 'a failed lookup is tried again'

@@ -15,7 +15,7 @@ from pathlib import Path
 
 import keyring
 from cryptography.fernet import Fernet, InvalidToken
-from keyring.errors import InitError, KeyringError, KeyringLocked, NoKeyringError, PasswordDeleteError, PasswordSetError
+from keyring.errors import InitError, KeyringError, NoKeyringError, PasswordDeleteError, PasswordSetError
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config.private_files import write_private as _write_private
@@ -30,41 +30,26 @@ _KEY_ACCOUNT = 'encryption-key'
 _PREFIX = 'clai-chunks-v1:'
 _SLASH = '%2F'
 """How `/` is written in a credential file name; no account name Pax stores otherwise contains `%`."""
-# A locked keyring is not "no keyring", except `kwallet.DBusKeyring`, which raises `KeyringLocked`
-# whenever `connected()` returns `False` (`handle < 0`, e.g. when KWallet is disabled, unconfigured, or
-# cannot open a wallet on KDE / Steam Deck) and cannot distinguish that from a user-cancelled unlock.
-# `SecretService` and `kwallet` also raise plain `RuntimeError` during backend priority/init when D-Bus or
-# Secret Service is missing, and `kwallet.DBusKeyring.set_password` raises `PasswordSetError` when the
-# wallet cannot be opened; `_get_password` and `_set_password` wrap keyring calls so `UserError` (a
-# `RuntimeError` subclass raised by `_decrypt` and `_chunk_services`) is never caught as `_NO_KEYRING`.
+# Any keyring error on a read or write means no usable keyring. On headless Linux, `SecretService` raises
+# `KeyringLocked` when nothing can unlock its collection, and `kwallet.DBusKeyring` whenever it cannot open
+# a wallet; both also raise plain `RuntimeError` during backend priority/init when D-Bus or Secret Service
+# is missing. `_get_password` and `_set_password` wrap keyring calls so `UserError` (a `RuntimeError`
+# subclass raised by `_decrypt` and `_chunk_services`) is never caught as `_NO_KEYRING`.
 _NO_KEYRING = (NoKeyringError, InitError, PasswordSetError)
 _logger = logging.getLogger(__name__)
-
-
-def _is_kwallet_locked(exc: KeyringLocked) -> bool:
-    tb = exc.__traceback__
-    while tb is not None:
-        if tb.tb_frame.f_code.co_qualname.endswith('DBusKeyring.get_password'):
-            return True
-        tb = tb.tb_next
-    return False
 
 
 def _get_password(*, service: str, account: str) -> str | None:
     try:
         return keyring.get_password(service, account)
-    except KeyringLocked as exc:
-        if _is_kwallet_locked(exc):
-            raise NoKeyringError(str(exc)) from exc
-        raise
-    except RuntimeError as exc:
+    except (KeyringError, RuntimeError) as exc:
         raise NoKeyringError(str(exc)) from exc
 
 
 def _set_password(*, service: str, account: str, value: str) -> None:
     try:
         keyring.set_password(service, account, value)
-    except RuntimeError as exc:
+    except (KeyringError, RuntimeError) as exc:
         raise NoKeyringError(str(exc)) from exc
 
 
@@ -107,7 +92,7 @@ def has_credentials(*, account: str) -> bool:
     try:
         found = load_codex_credentials(account=account) is not None
     except (KeyringError, UserError):
-        return False  # A locked keyring or a lost key: look again next time.
+        return False  # An unreadable older entry: look again next time.
     if not found:
         _NO_OLDER_ENTRY.add(account)
     return found
@@ -228,6 +213,7 @@ def save_codex_credentials(*, value: str, account: str = _ACCOUNT, fallback: Pat
     except _NO_KEYRING:
         _warn_plaintext_fallback()
         write_private(path=plaintext, value=value)
+        encrypted.unlink(missing_ok=True)  # Read first once the keyring unlocks, it would shadow this newer value.
         return
     write_private(path=encrypted, value=cipher.encrypt(value.encode()).decode())
     _delete_keyring(account=account)

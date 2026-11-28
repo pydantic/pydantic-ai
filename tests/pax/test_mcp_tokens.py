@@ -6,7 +6,6 @@ from collections.abc import Callable
 from pathlib import Path
 
 import anyio
-import keyring
 import pytest
 from fastmcp.client.auth import OAuth
 from fastmcp.client.auth.oauth import TokenStorageAdapter
@@ -241,10 +240,10 @@ async def test_rename_signs_out_the_old_name(tmp_path: Path, vault: Vault) -> No
 
 
 async def test_locked_keyring_does_not_break_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def locked(service: str, account: str) -> str | None:
+    def locked(*, account: str) -> str | None:
         raise KeyringLocked('locked')
 
-    monkeypatch.setattr(keyring, 'get_password', locked)
+    monkeypatch.setattr('pydantic_ai_pax.mcp.tokens.load_codex_credentials', locked)
     command, store = make(tmp_path)
     store.put('docs', HTTPServer(type='http', url=HttpUrl(URL), auth='oauth'))
     assert TokenStore('docs').signed_in() is None
