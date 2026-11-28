@@ -3062,6 +3062,13 @@ def recover_output_with_banana(
     return Banana(length=1)
 
 
+def replace_output_with_banana(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any) -> Banana:
+    return Banana(length=1)
+
+
+UNION_ALIASED_IDS_PICKED = json.dumps({'result': {'kind': 'union_aliased_ids_to_str', 'data': {'ids': [1, 2]}}})
+
+
 @pytest.mark.parametrize(
     'output_type_factory',
     [
@@ -3072,14 +3079,15 @@ def recover_output_with_banana(
 @pytest.mark.parametrize(
     'text,capabilities,expected',
     [
-        pytest.param(
-            json.dumps({'result': {'kind': 'union_aliased_ids_to_str', 'data': {'ids': [1, 2]}}}),
-            [],
-            [1, 2],
-            id='picked',
-        ),
+        pytest.param(UNION_ALIASED_IDS_PICKED, [], [1, 2], id='picked'),
         pytest.param(
             'not json', [Hooks(output_validate_error=recover_output_with_banana)], Banana(length=1), id='recovered'
+        ),
+        pytest.param(
+            UNION_ALIASED_IDS_PICKED,
+            [Hooks(before_output_process=replace_output_with_banana)],
+            Banana(length=1),
+            id='replaced-by-hook',
         ),
     ],
 )
@@ -3091,7 +3099,8 @@ def test_output_type_union_new_type_over_uncheckable_alias_member(
 ):
     """A union member whose `NewType` argument wraps a type that neither `isinstance` nor its origin can check, such as
     a generic type alias, matches no value instead of raising `TypeError`. Picking it returns the validated argument
-    without running the function, and error recovery to another member returns that member.
+    without running the function, and error recovery or a hook replacing the output with another member returns that
+    member.
     """
 
     def return_text(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
