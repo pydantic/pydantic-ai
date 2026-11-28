@@ -301,7 +301,7 @@ async def test_parallel_maps_with_downstream_join_id():
             'nested-map',
             'items',
             snapshot(
-                "Join 'outer' has parent fork 'inner_map', but no run of 'inner_map' encloses this point of the run: the enclosing forks are ['__start__', 'outer_map']. If a map sets `downstream_join_id='outer'`, the join's parent fork must be that map or a fork every path to the map passes through: set the join's `parent_fork_id` to such a fork, or set `downstream_join_id` to a join whose parent fork is such a fork."
+                "Join 'outer' has parent fork 'inner_map', but no run of 'inner_map' encloses this point of the run: the enclosing forks are ['__start__', 'outer_map']. Set the join's `parent_fork_id` to a fork whose run encloses every item that reaches the join. If a map sets `downstream_join_id='outer'`, that run must also enclose the map's items, or the map's `downstream_join_id` must name a join whose parent fork's run does."
             ),
             id='nested-map-items',
         ),
@@ -309,7 +309,7 @@ async def test_parallel_maps_with_downstream_join_id():
             'nested-map',
             'empty',
             snapshot(
-                "Join 'outer' has parent fork 'inner_map', but no run of 'inner_map' encloses this point of the run: the enclosing forks are ['__start__', 'outer_map']. If a map sets `downstream_join_id='outer'`, the join's parent fork must be that map or a fork every path to the map passes through: set the join's `parent_fork_id` to such a fork, or set `downstream_join_id` to a join whose parent fork is such a fork."
+                "Join 'outer' has parent fork 'inner_map', but no run of 'inner_map' encloses this point of the run: the enclosing forks are ['__start__', 'outer_map']. Set the join's `parent_fork_id` to a fork whose run encloses every item that reaches the join. If a map sets `downstream_join_id='outer'`, that run must also enclose the map's items, or the map's `downstream_join_id` must name a join whose parent fork's run does."
             ),
             id='nested-map-empty',
         ),
@@ -317,7 +317,7 @@ async def test_parallel_maps_with_downstream_join_id():
             'sibling-map',
             'items',
             snapshot(
-                "Join 'join_b' has parent fork 'map_b', but no run of 'map_b' encloses this point of the run: the enclosing forks are ['__start__', 'broadcast', 'map_a']. If a map sets `downstream_join_id='join_b'`, the join's parent fork must be that map or a fork every path to the map passes through: set the join's `parent_fork_id` to such a fork, or set `downstream_join_id` to a join whose parent fork is such a fork."
+                "Join 'join_b' has parent fork 'map_b', but no run of 'map_b' encloses this point of the run: the enclosing forks are ['__start__', 'broadcast', 'map_a']. Set the join's `parent_fork_id` to a fork whose run encloses every item that reaches the join. If a map sets `downstream_join_id='join_b'`, that run must also enclose the map's items, or the map's `downstream_join_id` must name a join whose parent fork's run does."
             ),
             id='sibling-map-items',
         ),
@@ -325,7 +325,7 @@ async def test_parallel_maps_with_downstream_join_id():
             'sibling-map',
             'empty',
             snapshot(
-                "Join 'join_b' has parent fork 'map_b', but no run of 'map_b' encloses this point of the run: the enclosing forks are ['__start__', 'broadcast', 'map_a']. If a map sets `downstream_join_id='join_b'`, the join's parent fork must be that map or a fork every path to the map passes through: set the join's `parent_fork_id` to such a fork, or set `downstream_join_id` to a join whose parent fork is such a fork."
+                "Join 'join_b' has parent fork 'map_b', but no run of 'map_b' encloses this point of the run: the enclosing forks are ['__start__', 'broadcast', 'map_a']. Set the join's `parent_fork_id` to a fork whose run encloses every item that reaches the join. If a map sets `downstream_join_id='join_b'`, that run must also enclose the map's items, or the map's `downstream_join_id` must name a join whose parent fork's run does."
             ),
             id='sibling-map-empty',
         ),
@@ -333,7 +333,7 @@ async def test_parallel_maps_with_downstream_join_id():
             'explicit-parent-fork',
             'items',
             snapshot(
-                "Join 'join_b' has parent fork 'map_a', but no run of 'map_a' encloses this point of the run: the enclosing forks are ['__start__', 'broadcast', 'map_b']. If a map sets `downstream_join_id='join_b'`, the join's parent fork must be that map or a fork every path to the map passes through: set the join's `parent_fork_id` to such a fork, or set `downstream_join_id` to a join whose parent fork is such a fork."
+                "Join 'join_b' has parent fork 'map_a', but no run of 'map_a' encloses this point of the run: the enclosing forks are ['__start__', 'broadcast', 'map_b']. Set the join's `parent_fork_id` to a fork whose run encloses every item that reaches the join. If a map sets `downstream_join_id='join_b'`, that run must also enclose the map's items, or the map's `downstream_join_id` must name a join whose parent fork's run does."
             ),
             id='explicit-parent-fork-items',
         ),
