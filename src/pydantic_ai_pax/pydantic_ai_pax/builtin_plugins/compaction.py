@@ -309,5 +309,5 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         # Reported against the status row's figure, which the per-message counts exceed when requests sent
         # less than the history holds, such as tool results cleared per request.
         context = estimate_context_tokens(before)
-        saved = saved * context // tokens
-        return f'Compacted {len(before)} messages down to {len(after)}; about {saved:,} of {context:,} tokens saved.'
+        reported = max(saved * context // tokens, 1)
+        return f'Compacted {len(before)} messages down to {len(after)}; about {reported:,} of {context:,} tokens saved.'
