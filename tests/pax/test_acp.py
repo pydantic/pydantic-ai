@@ -221,6 +221,17 @@ def test_the_model_follows_the_flag_then_the_environment_then_your_settings(
     )
 
 
+def test_ctrl_c_ends_acp_with_status_130(run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A client, or you in the terminal it started, interrupting the server: `pax acp` exits 130, as `pax -p` does."""
+
+    async def run_agent(agent: PaxACPAgent, **kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(acp, 'run_agent', run_agent)
+    result = run_cli('acp', '-m', 'test')
+    assert (result.returncode, result.stdout) == (130, '')
+
+
 def test_without_a_model_acp_says_how_to_choose_one(run_cli: CliRunner, served: list[PaxACPAgent]) -> None:
     SettingsStore().set('model', None)
     result = run_cli('acp')

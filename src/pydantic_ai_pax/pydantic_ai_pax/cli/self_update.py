@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 PACKAGES = (
     'pydantic-ai-pax',
     'pydantic-clai2',
-    'pydantic-ai-harness[acp,coder,skills]',
+    'pydantic-ai-harness[coder,skills]',
     'pydantic-ai-slim[anthropic,google,mcp,openai]',
     'pydantic-graph',
 )

@@ -4133,7 +4133,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Pax installs `pydantic-ai-harness[acp]`, which provides `run_acp_stdio`. Each approval becomes an ACP
+Pax installs the ACP SDK that `run_acp_stdio` needs, as `pydantic-ai-harness[acp]` does. Each approval becomes an ACP
 permission request. Every session works in `workspace`. To follow the folder each
 client session opens instead, return a `workspace` from a `session_config`, as
 [Rooting tools at the workspace](../../../docs/harness/acp.md#rooting-tools-at-the-workspace)
