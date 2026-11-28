@@ -2831,6 +2831,13 @@ def union_user_id_to_str(user_id: UnionUserId) -> str:
 
 
 @pytest.mark.parametrize(
+    'replaced_by_hook',
+    [
+        pytest.param(False, id='picked'),
+        pytest.param(True, id='replaced-by-hook'),
+    ],
+)
+@pytest.mark.parametrize(
     'output_type_factory',
     [
         pytest.param(NativeOutput, id='native'),
@@ -2838,10 +2845,12 @@ def union_user_id_to_str(user_id: UnionUserId) -> str:
     ],
 )
 @pytest.mark.parametrize(
-    'output_function,kind,data,expected',
+    'output_function,kind,data,argument,expected',
     [
-        pytest.param(union_point_to_str, 'UnionPoint', {'x': 1, 'y': 2}, 'point 1,2', id='typed-dict-arg'),
-        pytest.param(union_user_id_to_str, 'union_user_id_to_str', {'user_id': 5}, 'user 5', id='new-type-arg'),
+        pytest.param(
+            union_point_to_str, 'UnionPoint', {'x': 1, 'y': 2}, {'x': 1, 'y': 2}, 'point 1,2', id='typed-dict-arg'
+        ),
+        pytest.param(union_user_id_to_str, 'union_user_id_to_str', {'user_id': 5}, 5, 'user 5', id='new-type-arg'),
     ],
 )
 def test_output_type_union_function_member_runtime_uncheckable_arg(
@@ -2849,17 +2858,31 @@ def test_output_type_union_function_member_runtime_uncheckable_arg(
     output_function: Callable[..., str],
     kind: str,
     data: dict[str, Any],
+    argument: Any,
     expected: str,
+    replaced_by_hook: bool,
 ):
     """A union output picking an output function whose argument is a `TypedDict` or `NewType` runs the function,
     instead of returning its validated argument because `isinstance` can't check those types.
+
+    The function also runs when the model picks another member and a hook replaces that output with the function's
+    argument, which makes the union resolve the member by value.
     """
 
+    def replace_output_with_argument(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any) -> Any:
+        return argument
+
+    sent_kind, sent_data = ('Banana', {'length': 1.0}) if replaced_by_hook else (kind, data)
+
     def return_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        text = json.dumps({'result': {'kind': kind, 'data': data}})
+        text = json.dumps({'result': {'kind': sent_kind, 'data': sent_data}})
         return ModelResponse(parts=[TextPart(content=text)])
 
-    agent = Agent(FunctionModel(return_member), output_type=output_type_factory([output_function, Banana]))
+    agent = Agent(
+        FunctionModel(return_member),
+        output_type=output_type_factory([output_function, Banana]),
+        capabilities=[Hooks(before_output_process=replace_output_with_argument)] if replaced_by_hook else [],
+    )
     result = agent.run_sync('Hello')
     assert result.output == expected
 
@@ -2877,6 +2900,13 @@ def union_int_to_str(number: int) -> str:
     [
         pytest.param(NativeOutput, id='native'),
         pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'reversed_order',
+    [
+        pytest.param(False, id='as-listed'),
+        pytest.param(True, id='reversed'),
     ],
 )
 @pytest.mark.parametrize(
@@ -2904,16 +2934,19 @@ def test_output_type_union_function_member_next_to_same_runtime_type_member(
     output_type_factory: Callable[[Any], Any],
     output_functions: list[Callable[..., str]],
     picks: list[tuple[str, dict[str, Any], str]],
+    reversed_order: bool,
 ):
     """A `TypedDict` or `NewType` argument's function runs when the model picks it, and a sibling function whose
-    argument takes the same runtime value (a plain `dict`, the type the `NewType` wraps) runs when the model picks that.
+    argument takes the same runtime value (a plain `dict`, the type the `NewType` wraps) runs when the model picks that,
+    in either union order.
     """
     responses = iter(json.dumps({'result': {'kind': kind, 'data': data}}) for kind, data, _ in picks)
 
     def return_next_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[TextPart(content=next(responses))])
 
-    agent = Agent(FunctionModel(return_next_member), output_type=output_type_factory(output_functions))
+    members = output_functions[::-1] if reversed_order else output_functions
+    agent = Agent(FunctionModel(return_next_member), output_type=output_type_factory(members))
     assert [agent.run_sync('Hello').output for _ in picks] == [expected for _, _, expected in picks]
 
 
