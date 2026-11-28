@@ -1884,7 +1884,7 @@ def test_add_invalid_evaluator():
 
 
 def test_evaluator_schema_with_type_checking_only_hint():
-    """A parameter whose hint resolves only under `TYPE_CHECKING` is left out of the schema with a warning.
+    """A parameter whose hint resolves only under `TYPE_CHECKING` is left out of the schema.
 
     Schema generation makes no model request, so there is nothing to record.
     """
@@ -1897,13 +1897,7 @@ def test_evaluator_schema_with_type_checking_only_hint():
         def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
             return True
 
-    with pytest.warns(UserWarning) as record:
-        schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([PricedEvaluator])
-    assert [str(warning.message) for warning in record] == snapshot(
-        [
-            "Evaluator 'PricedEvaluator': the type hints of `rate` could not be resolved (NameError: name 'Decimal' is not defined), so the `Dataset` schema leaves out `rate`. Import those types at runtime in `tests.evals.test_dataset`."
-        ]
-    )
+    schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([PricedEvaluator])
     assert {key: schema['$defs'][key] for key in schema['$defs'] if key.endswith('_PricedEvaluator')} == snapshot(
         {
             'short_spec_PricedEvaluator': {
@@ -1952,7 +1946,7 @@ def test_evaluator_schema_with_type_checking_only_hint_and_hand_written_init():
 
 
 def test_evaluator_schema_with_type_checking_only_hint_and_no_spec_form():
-    """An evaluator left with no spec form by a required `Callable` still warns about the hints that didn't resolve.
+    """An evaluator with a required `Callable` and a hint that doesn't resolve gets no spec form, and the schema builds.
 
     Schema generation makes no model request, so there is nothing to record.
     """
@@ -1965,13 +1959,7 @@ def test_evaluator_schema_with_type_checking_only_hint_and_no_spec_form():
         def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
             return True
 
-    with pytest.warns(UserWarning) as record:
-        schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([PricedHookEvaluator])
-    assert [str(warning.message) for warning in record] == snapshot(
-        [
-            "Evaluator 'PricedHookEvaluator': the type hints of `rate` could not be resolved (NameError: name 'Decimal' is not defined), so the `Dataset` schema leaves out `rate`. Import those types at runtime in `tests.evals.test_dataset`."
-        ]
-    )
+    schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([PricedHookEvaluator])
     assert [key for key in schema['$defs'] if key.endswith('_PricedHookEvaluator')] == []
 
 
@@ -1990,8 +1978,7 @@ def test_evaluator_schema_with_type_checking_only_hint_before_other_parameter():
         def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
             return True
 
-    with pytest.warns(UserWarning):
-        schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([ScaleEvaluator])
+    schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([ScaleEvaluator])
     assert sorted(key for key in schema['$defs'] if key.endswith('_ScaleEvaluator')) == snapshot(
         ['spec_ScaleEvaluator', 'spec_params_ScaleEvaluator']
     )
@@ -2022,8 +2009,7 @@ def test_evaluator_schema_with_type_checking_only_hint_short_and_keyword_forms()
         def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
             return True
 
-    with pytest.warns(UserWarning):
-        schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([Scored])
+    schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([Scored])
     assert sorted(key for key in schema['$defs'] if key.endswith('_Scored')) == snapshot(
         ['spec_Scored', 'spec_params_Scored']
     )
@@ -2052,8 +2038,7 @@ def test_evaluator_schema_with_type_checking_only_hint_and_self_and_cls_fields()
         def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
             return True
 
-    with pytest.warns(UserWarning):
-        schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([EvSelf, EvCls])
+    schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([EvSelf, EvCls])
     assert {name: list(schema['$defs'][f'spec_params_{name}']['properties']) for name in ('EvSelf', 'EvCls')} == (
         snapshot({'EvSelf': ['self'], 'EvCls': ['cls']})
     )

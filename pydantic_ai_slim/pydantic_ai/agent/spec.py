@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import warnings
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from pathlib import Path
@@ -15,7 +14,6 @@ from pydantic_core.core_schema import SerializationInfo, SerializerFunctionWrapH
 from pydantic_ai._agent_graph import EndStrategy
 from pydantic_ai._spec import (
     CapabilitySpec,
-    UnresolvedHints,
     build_registry,
     build_schema_types,
     has_generated_dataclass_init,
@@ -346,20 +344,7 @@ def load_capability_from_nested_spec(spec: CapabilitySpec | dict[str, Any] | str
 
 def _build_capability_schema_types(registry: Mapping[str, type[Any]]) -> list[Any]:
     """Build a list of schema types for capabilities from a registry."""
-    return build_schema_types(
-        registry,
-        get_schema_target=_capability_schema_target,
-        on_unresolved_hints=lambda hints: warnings.warn(
-            f'Capability {hints.name!r}: {hints.describe("agent spec schema")}. '
-            + (
-                'Override `from_spec` with the parameters a spec can set, or import those types at runtime'
-                if _uses_default_from_spec(registry[hints.name])
-                else 'Import those types at runtime'
-            )
-            + f'{hints.module_clause}.',
-            UserWarning,
-        ),
-    )
+    return build_schema_types(registry, get_schema_target=_capability_schema_target)
 
 
 def _capability_schema_target(cls: type[Any]) -> Any:
@@ -371,17 +356,13 @@ def _capability_schema_target(cls: type[Any]) -> Any:
     try:
         get_function_type_hints(cls.__init__)
         return cls.__init__
-    except (NameError, TypeError, AttributeError) as e:
-        error = f'{type(e).__name__}: {e}'
+    except (NameError, TypeError, AttributeError):
+        pass
     # build_schema_types resolves the hints of an `__init__` that `@dataclass` generated one parameter at a time, so a
     # hint that doesn't resolve (e.g. a TYPE_CHECKING import) leaves only its own parameter unannotated. Any other
     # `__init__` may take parameters its signature doesn't show. Fall back to from_spec, which publishes only the name,
     # if a superclass overrides it, the `__init__` isn't generated, or the spec forms can't be built.
-    if not _uses_default_from_spec(cls):
-        return cls.from_spec
-    if not has_generated_dataclass_init(cls):
-        _warn_name_only(cls, f'the type hints of its `__init__` could not be resolved ({error})')
-    elif _init_spec_forms_build(cls):
+    if _uses_default_from_spec(cls) and has_generated_dataclass_init(cls) and _init_spec_forms_build(cls):
         return cls.__init__
     return cls.from_spec
 
@@ -394,19 +375,14 @@ def _uses_default_from_spec(cls: type[Any]) -> bool:
 
 
 def _init_spec_forms_build(cls: type[Any]) -> bool:
-    """Whether `cls.__init__` has spec forms that can be built from the type hints that resolve, warning if not.
+    """Whether `cls.__init__` has spec forms that can be built from the type hints that resolve.
 
     Only a class whose `@dataclass`-generated `__init__` has hints that don't all resolve together gets here. Any
     exception while building its spec forms, or a parameter type that would rename a definition the agent spec schema
-    finds by name, leaves it on `from_spec`, which publishes only its name. It warns unless every hint resolved, each
-    in the module of the class declaring its field.
+    finds by name, leaves it on `from_spec`, which publishes only its name.
     """
-    unresolved: list[UnresolvedHints] = []
-    schema_types: list[Any] | None = None
     try:
-        schema_types = build_schema_types(
-            {cls.__name__: cls}, get_schema_target=lambda _: cls.__init__, on_unresolved_hints=unresolved.append
-        )
+        schema_types = build_schema_types({cls.__name__: cls}, get_schema_target=lambda _: cls.__init__)
         for schema_type in schema_types:
             TypeAdapter(schema_type).json_schema()
         # The agent spec schema finds its `ModelSettings` and `CapabilitySpec` definitions by name, and a type sharing
@@ -420,31 +396,9 @@ def _init_spec_forms_build(cls: type[Any]) -> bool:
                 *((index, 'validation', TypeAdapter(schema_type)) for index, schema_type in enumerate(schema_types)),
             ]
         )
-        defs = combined['$defs']
-    except Exception as e:
-        reason = f'the schema for its parameters could not be built ({type(e).__name__})'
-    else:
-        renamed = [f'`{name}`' for name in ('ModelSettings', 'CapabilitySpec') if name not in defs]
-        if schema_types and not renamed:
-            return True
-        reason = (
-            f"a parameter's type shares its name with the agent spec schema's {' and '.join(renamed)} definition"
-            if renamed
-            else 'a required parameter takes a type with no JSON form'
-        )
-    # `schema_types` stays `None` when `build_schema_types` raised before its hints were all resolved.
-    if unresolved or schema_types is None:
-        _warn_name_only(cls, reason + ''.join(f', and {hints.cause}' for hints in unresolved))
-    return False
-
-
-def _warn_name_only(cls: type[Any], reason: str) -> None:
-    """Warn that the agent spec schema publishes only the name of `cls`, because of `reason`."""
-    warnings.warn(
-        f'Capability {cls.get_serialization_name()!r}: the agent spec schema publishes only its name, because '
-        f'{reason}. Override `from_spec` with the parameters a spec can set.',
-        UserWarning,
-    )
+    except Exception:
+        return False
+    return bool(schema_types) and all(name in combined['$defs'] for name in ('ModelSettings', 'CapabilitySpec'))
 
 
 def _replace_capability_spec_refs(schema: dict[str, Any], cap_items_schema: dict[str, Any]) -> None:
