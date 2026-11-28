@@ -2910,11 +2910,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         Either guess fails the next request when it's wrong: OpenAI rejects the duplicate items of a response sent
         again, and a tool result whose call the conversation lacks.
         """
-        cut_off = response.state == 'interrupted' or (
-            # A stream records a raw finish reason only from its terminal event, while a non-streamed response that's
-            # still pending records its status as one.
-            response.state == 'incomplete' and 'finish_reason' not in (response.provider_details or {})
-        )
+        # A stream records a raw finish reason only from its terminal event, while a non-streamed response that's still
+        # pending records its status as one.
+        ended_early = response.state == 'incomplete' and 'finish_reason' not in (response.provider_details or {})
+        cut_off = response.state == 'interrupted' or ended_early
         if not cut_off or response.finish_reason is not None:
             return True
         item_ids = {
@@ -2923,15 +2922,13 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if not isinstance(part, NativeToolReturnPart | NativeToolSearchReturnPart) and part.id
         }
         if not item_ids:
-            return response.state == 'incomplete'
+            return ended_early
         extra_headers, timeout = self._build_request_options(model_settings)
         with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
             items = await with_max_retries(self.client, model_settings).conversations.items.list(
                 conversation_id, order='desc', limit=100, extra_headers=extra_headers, timeout=timeout
             )
-        return not item_ids.isdisjoint(item.id for item in items.data) or (
-            response.state == 'incomplete' and items.has_more is True
-        )
+        return not item_ids.isdisjoint(item.id for item in items.data) or (ended_early and items.has_more is True)
 
     async def _map_messages(
         self,
