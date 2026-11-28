@@ -5,6 +5,7 @@ The adapter is driven over an in-memory socket pair, through the ACP SDK's real 
 One test starts `pax acp` as a process and speaks ACP over its real stdin and stdout.
 """
 
+import asyncio
 import json
 import os
 import sys
@@ -22,6 +23,7 @@ from pydantic_ai.usage import UsageLimits
 from pydantic_ai_pax.cli import acp as pax_acp
 from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, PaxACPAgent, open_acp_agent
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from tests.conftest import IsStr
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
 from tests.harness.experimental.acp._wire import wire_agent
 from tests.pax.cli_runner import CliRunner
@@ -105,16 +107,41 @@ async def test_a_session_works_in_the_folder_the_client_opens(
     assert 'The MCP servers the client offered are not connected: docs.' in captured.err
 
 
-@pytest.mark.parametrize('terminal', [True, False])
-async def test_terminal_auth_is_offered_to_clients_that_run_it(tmp_path: Path, terminal: bool) -> None:
-    """The client runs the agent's command without `acp`, the shell where `/login` and `/keys` sign in."""
+REGISTRY_VALIDATOR_CAPABILITIES = {
+    'terminal': True,
+    'fs': {'readTextFile': True, 'writeTextFile': True},
+    '_meta': {'terminal_output': True, 'terminal-auth': True},
+}
+"""What the ACP Registry's `verify_agents.py --auth-check` sends, which needs a `terminal` or `agent` method back.
+
+From https://github.com/agentclientprotocol/registry/blob/main/.github/workflows/client.py.
+"""
+
+
+@pytest.mark.parametrize(
+    'capabilities, terminal',
+    [
+        pytest.param(schema.ClientCapabilities(auth=schema.AuthCapabilities(terminal=True)), True, id='auth'),
+        pytest.param(
+            schema.ClientCapabilities.model_validate(REGISTRY_VALIDATOR_CAPABILITIES), True, id='registry-meta'
+        ),
+        pytest.param(schema.ClientCapabilities(auth=schema.AuthCapabilities(terminal=False)), False, id='declined'),
+        pytest.param(schema.ClientCapabilities(), False, id='unsaid'),
+        pytest.param(None, False, id='none'),
+    ],
+)
+async def test_terminal_auth_is_offered_to_clients_that_run_it(
+    tmp_path: Path, capabilities: schema.ClientCapabilities | None, terminal: bool
+) -> None:
+    """The client runs the agent's command without `acp`, the shell where `/login` and `/keys` sign in.
+
+    A client says it can with ACP's `auth.terminal`, or, as older clients and the ACP Registry's validator do,
+    with `_meta['terminal-auth']`.
+    """
     store = SettingsStore(tmp_path / 'config.db')
     async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
         async with wire_agent(adapter) as (conn, _client):
-            response = await conn.initialize(
-                protocol_version=acp.PROTOCOL_VERSION,
-                client_capabilities=schema.ClientCapabilities(auth=schema.AuthCapabilities(terminal=terminal)),
-            )
+            response = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION, client_capabilities=capabilities)
     assert response.agent_info is not None
     assert response.agent_info.name == 'pax'
     methods = [method.model_dump(exclude_none=True) for method in response.auth_methods or ()]
@@ -225,12 +252,53 @@ def test_options_acp_cannot_take(run_cli: CliRunner, served: list[PaxACPAgent], 
 
 
 @pytest.mark.subprocess(reason='stdout must carry nothing but the protocol, which only a real stdio peer shows')
-async def test_pax_acp_answers_initialize_over_stdio(tmp_path: Path) -> None:
+async def test_pax_acp_passes_the_registry_auth_check_over_stdio(tmp_path: Path) -> None:
+    """The ACP Registry's handshake, as its validator writes it: the first line on stdout must be the answer.
+
+    It needs an auth method of type `terminal` or `agent`; then a session opens in the folder sent.
+    """
     env = {name: value for name, value in os.environ.items() if not name.startswith('COVERAGE_')}
-    command = (sys.executable, '-m', 'pydantic_ai_pax', 'acp', '-m', 'test')
-    async with acp.spawn_agent_process(RecordingClientBase(), *command, env=env, cwd=tmp_path) as (conn, _process):
-        response = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
-        session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
-    assert response.agent_info is not None
-    assert response.agent_info.name == 'pax'
-    assert session.session_id
+    process = await asyncio.create_subprocess_exec(
+        *(sys.executable, '-m', 'pydantic_ai_pax', 'acp', '-m', 'test'),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert process.stdin is not None and process.stdout is not None
+
+    async def call(request_id: int, method: str, params: dict[str, object]) -> dict[str, object]:
+        assert process.stdin is not None and process.stdout is not None
+        request = {'jsonrpc': '2.0', 'id': request_id, 'method': method, 'params': params}
+        process.stdin.write(json.dumps(request).encode() + b'\n')
+        await process.stdin.drain()
+        response = json.loads(await process.stdout.readline())
+        assert response['id'] == request_id, response
+        return response['result']
+
+    try:
+        initialized = await call(
+            1,
+            'initialize',
+            {
+                'protocolVersion': 1,
+                'clientInfo': {'name': 'ACP Registry Validator', 'version': '1.0.0'},
+                'clientCapabilities': REGISTRY_VALIDATOR_CAPABILITIES,
+            },
+        )
+        session = await call(2, 'session/new', {'cwd': str(tmp_path), 'mcpServers': []})
+    finally:
+        process.stdin.close()
+        await process.wait()
+    assert initialized['agentInfo'] == {'name': 'pax', 'version': IsStr()}
+    assert initialized['authMethods'] == [
+        {
+            'id': TERMINAL_AUTH_ID,
+            'name': 'Sign in with pax',
+            'description': 'Opens pax, where /login signs in to a subscription and /keys saves an API key.',
+            'args': [],
+            'type': 'terminal',
+        }
+    ]
+    assert session['sessionId'] == IsStr()

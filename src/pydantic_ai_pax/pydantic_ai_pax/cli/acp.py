@@ -44,9 +44,7 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
         **kwargs: object,
     ) -> schema.InitializeResponse:
         response = await super().initialize(protocol_version, client_capabilities, client_info, **kwargs)
-        auth = client_capabilities.auth if client_capabilities is not None else None
-        # A client lists `terminal` support in `auth`; only then may the agent offer a terminal method.
-        if not isinstance(auth, schema.AuthCapabilities) or not auth.terminal:
+        if not _runs_terminal_auth(client_capabilities):
             return response
         name = command_name()
         method = schema.TerminalAuthMethod(
@@ -57,6 +55,19 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
             args=[],
         )
         return response.model_copy(update={'auth_methods': [method]})
+
+
+def _runs_terminal_auth(capabilities: schema.ClientCapabilities | None) -> bool:
+    """Whether the client can run a terminal authentication method, so the agent may offer one.
+
+    ACP's `auth.terminal` says so; clients from before it, and the ACP Registry's validator, set
+    `_meta['terminal-auth']` instead.
+    """
+    if capabilities is None:
+        return False
+    if isinstance(capabilities.auth, schema.AuthCapabilities) and capabilities.auth.terminal:
+        return True
+    return (capabilities.field_meta or {}).get('terminal-auth') is True
 
 
 async def _session_config(session: ACPSession, *, store: SettingsStore) -> ACPSessionConfig[None]:
