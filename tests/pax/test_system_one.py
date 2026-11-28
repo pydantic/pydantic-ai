@@ -66,6 +66,14 @@ async def test_model_settings_opens_for_the_decision_model_without_adding_it(tmp
     assert 'Saved' in await model_settings_command(context, [NAME], runners=script.runners)
     assert context.store.model_settings(NAME) == {'base_url': 'http://localhost:11434'}
     assert NAME not in context.store.models()
+    # The picker bare `/model settings` opens lists it too, after the saved models.
+    script = Script(
+        lists=[pick(NAME), pick('base_url'), MenuResult(cancelled=True), MenuResult(cancelled=True)],
+        choices=[],
+        texts=[typed('http://decisions.lan:11434')],
+    )
+    assert 'Saved' in await model_settings_command(context, [], runners=script.runners)
+    assert context.store.model_settings(NAME) == {'base_url': 'http://decisions.lan:11434'}
 
 
 async def test_the_model_is_built_with_its_saved_base_url_and_api_key(
