@@ -23,9 +23,11 @@ async def test_discovery(token: str) -> None:
         assert request.headers.get('authorization') == (f'Bearer {token}' if token else None)
         return httpx.Response(200, json={'data': [{'id': 'b'}, {'id': 'a'}, {'id': 'a'}]})
 
-    assert await vllm.discover(
+    served = await vllm.discover(
         vllm.Connection(url='http://localhost:8000', token=SecretStr(token)), transport=httpx.MockTransport(response)
-    ) == {'a': None, 'b': None}
+    )
+    assert served == {'a': None, 'b': None}
+    assert list(served) == ['a', 'b'], 'the picker lists them sorted'
 
 
 @pytest.mark.parametrize('status', [401, 302, 200])

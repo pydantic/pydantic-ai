@@ -17,6 +17,7 @@ from rich.console import Console
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent, ModelHTTPError, capture_run_messages
+from pydantic_ai.capabilities import ResolveModelId
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import (
     CompactionPart,
@@ -882,3 +883,20 @@ async def test_a_chain_selection_compacts_with_its_models_saved_window(tmp_path:
     session.plugins = plugin.capabilities
     await session.prompt('hello')
     assert plugin.host.status.context_window == 8_000
+
+
+async def test_a_saved_window_leaves_another_resolvers_model_to_it(tmp_path: Path) -> None:
+    """A name only the agent's own resolver knows still runs on its model, with that model's window."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings('custom:model', {'context_window': 8_000})
+    custom = TestModel(profile={'context_window': 4_000})
+    agent = Agent(
+        TestModel(), capabilities=[ResolveModelId(lambda ctx, model_id: custom if model_id == 'custom:model' else None)]
+    )
+    session = Session(agent, deps=None)
+    session.resolve_model = ModelResolver(console=Console(file=io.StringIO()), store=store).resolve
+    session.model = 'custom:model'
+    plugin = make_plugin(session)
+    session.plugins = plugin.capabilities
+    await session.prompt('hello')
+    assert plugin.host.status.context_window == 4_000

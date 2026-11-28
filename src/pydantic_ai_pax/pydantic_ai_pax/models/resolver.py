@@ -208,14 +208,21 @@ class ModelResolver:
         return await to_thread.run_sync(lambda: saved_context_window(store, name), abandon_on_cancel=True)
 
     async def _windowed(self, model: Model | str, window: int | None) -> Model | str:
-        """`model` with `window` as its profile's `context_window`; unchanged without one."""
+        """`model` with `window` as its profile's `context_window`; unchanged without one.
+
+        A name core cannot build stays a name, so the run's other resolvers still resolve it.
+        """
         if window is None:
             return model
         from pydantic_ai.models import infer_model
         from pydantic_ai_pax.models.context_window import ContextWindowModel
 
-        built = await to_thread.run_sync(infer_model, model, abandon_on_cancel=True)
-        return ContextWindowModel(built, window=window)
+        if isinstance(model, str):
+            try:
+                model = await to_thread.run_sync(infer_model, model, abandon_on_cancel=True)
+            except UserError:
+                return model
+        return ContextWindowModel(model, window=window)
 
     async def _built(self, name: str) -> dict[str, str]:
         """The `base_url` and `api_key` saved for building `name`, when set."""

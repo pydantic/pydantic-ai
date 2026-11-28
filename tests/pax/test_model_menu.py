@@ -680,3 +680,11 @@ def test_a_chain_has_no_context_window_row(tmp_path: Path) -> None:
     store.save_chain(name='pair', models=['anthropic:claude-sonnet-4-5', 'openai:gpt-5'])
     source = ModelSettingsSource(store, 'chain:pair', settings_as='anthropic:claude-sonnet-4-5')
     assert 'context_window' not in [row.key for row in source.rows()]
+
+
+def test_model_details_show_the_saved_context_window(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    menu = ModelMenu(context)
+    priced = next(item for item in menu.items() if str(item.value).startswith('anthropic:claude'))
+    context.store.save_model_settings(str(priced.value), {'context_window': 32768})
+    assert 'context   32,768 tokens' in menu.details(priced)

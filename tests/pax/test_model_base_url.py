@@ -303,11 +303,20 @@ async def test_an_unset_context_window_keeps_the_detected_one(tmp_path: Path, en
     assert resolve_context_window(CLAUDE) == infer_model_profile(CLAUDE).get('context_window')
 
 
-@pytest.mark.parametrize('name', [CLAUDE, 'anthropic@default:claude-sonnet-4-5'])
-async def test_a_saved_context_window_is_the_built_models_profile(tmp_path: Path, environment: None, name: str) -> None:
-    """Saved for the plain model, it also applies to its default account, as a saved `base_url` does."""
+@pytest.mark.parametrize(
+    ('saved_as', 'name'),
+    [
+        (CLAUDE, CLAUDE),
+        (CLAUDE, 'anthropic@default:claude-sonnet-4-5'),
+        ('anthropic@*:claude-sonnet-4-5', 'anthropic@default:claude-sonnet-4-5'),
+    ],
+)
+async def test_a_saved_context_window_is_the_built_models_profile(
+    tmp_path: Path, environment: None, saved_as: str, name: str
+) -> None:
+    """Saved for the plain model or every account, it also applies to one account, as a saved `base_url` does."""
     store = SettingsStore(tmp_path / 'config.db')
-    store.save_model_settings(CLAUDE, {'context_window': 32_000})
+    store.save_model_settings(saved_as, {'context_window': 32_000})
     model = await resolver(store).resolve(name)
     assert isinstance(model, ContextWindowModel)
     assert model.profile == {**model.wrapped.profile, 'context_window': 32_000}
@@ -322,3 +331,9 @@ async def test_each_chain_model_keeps_its_own_context_window(tmp_path: Path, env
     model = await resolver(store).resolve('chain:pair')
     assert isinstance(model, FallbackModel)
     assert model.context_window == 8_000, 'the smallest window of its models, not one saved for the chain'
+
+
+async def test_a_context_window_leaves_a_name_core_cannot_build_to_other_resolvers(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings('custom:model', {'context_window': 32_000})
+    assert await resolver(store).resolve('custom:model') == 'custom:model'
