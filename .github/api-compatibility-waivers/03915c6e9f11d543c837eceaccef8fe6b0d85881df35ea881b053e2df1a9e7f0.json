@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "Not a compatibility impact: `self_update.PACKAGES` only adds the harness `acp` extra, so `pax update` installs the new `pax acp` dependency (`agent-client-protocol`). Every package and extra it listed before is still installed.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15139"
+}
