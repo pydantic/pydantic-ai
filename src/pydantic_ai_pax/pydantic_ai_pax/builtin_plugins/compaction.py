@@ -5,7 +5,7 @@ The built-in `compaction` plugin: Code Puppy's compaction chain from harness, `/
 The chain is `FallbackCompaction` over `SummarizingCompaction` then `SlidingWindowCompaction`, so a
 failed or over-budget summary degrades to truncation. `compact_now` drives the chain for `/compact`,
 which raises a summary the model got wrong instead, so the user sees the summarizer's error. While the
-`decision_model` setting names a model, `RelevanceCompaction` judged by it leads the automatic chain.
+`run.decision_model` setting names a model, `RelevanceCompaction` judged by it leads the automatic chain.
 """
 
 from collections.abc import Sequence

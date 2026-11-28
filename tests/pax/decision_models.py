@@ -1,4 +1,4 @@
-"""Stub decision models, and plugin hosts with the `decision_model` setting, for the plugins that read it."""
+"""Stub decision models, and plugin hosts with the `run.decision_model` setting, for the plugins that read it."""
 
 import io
 
@@ -73,7 +73,7 @@ def decision_host(
     conversation: Transcript | None = None,
     **settings: JsonValue,
 ) -> PluginHost[None]:
-    """A host whose `decision_model` setting is `decision_model`, which resolves to `judge`."""
+    """A host whose `run.decision_model` setting is `decision_model`, which resolves to `judge`."""
 
     async def resolve(model: str) -> Model | str:
         assert model == NAME
@@ -84,7 +84,7 @@ def decision_host(
         console=console or Console(file=io.StringIO()),
         settings=dict(settings),
         conversation=conversation,
-        setting=lambda key: {'decision_model': decision_model}[key],
+        setting=lambda key: {'run.decision_model': decision_model}[key],
         resolve_model=resolve,
     )
 

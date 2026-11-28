@@ -322,7 +322,7 @@ SETTING_FIELDS = {
     'accounts.pool': 'pool_accounts',
     'sessions.naming': 'session_namer',
     'sessions.naming_model': 'session_namer_model',
-    'decision_model': 'decision_model',
+    'run.decision_model': 'decision_model',
     'updates.channel': 'update_channel',
     'repo_context.walk_up_roots': 'repo_context_walk_up_roots',
     'repo_context.autoload_symlink_roots': 'repo_context_autoload_symlink_roots',

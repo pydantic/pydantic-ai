@@ -564,7 +564,7 @@ def test_decision_model_is_unset_in_older_databases_and_survives_other_edits(tmp
     loaded = store.load()
     assert loaded.decision_model is None and 'decision_model' not in loaded.model_fields_set
     assert loaded.session_namer is False
-    store.set('decision_model', 'system-one:nimble')
+    store.set('run.decision_model', 'system-one:nimble')
     store.reset('sessions.naming')
     assert SettingsStore(path).load().decision_model == 'system-one:nimble'
 

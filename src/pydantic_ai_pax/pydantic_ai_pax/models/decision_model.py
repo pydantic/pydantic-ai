@@ -1,4 +1,4 @@
-"""The `decision_model` setting: the System One decision model the `system_one` and `compaction` plugins use."""
+"""The `run.decision_model` setting: the System One decision model the `system_one` and `compaction` plugins use."""
 
 from anyio import to_thread
 
@@ -6,12 +6,12 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model, infer_model
 from pydantic_ai_pax.plugins import DepsT, PluginHost
 
-DECISION_MODEL = 'decision_model'
+DECISION_MODEL = 'run.decision_model'
 """The setting naming the decision model."""
 
 
 async def decision_model(host: PluginHost[DepsT]) -> Model | None:
-    """The `decision_model` setting's model, built with its saved settings; `None` while unset.
+    """The `run.decision_model` setting's model, built with its saved settings; `None` while unset.
 
     Built now, so a model with no endpoint raises `UserError` at load rather than on a later request.
     """

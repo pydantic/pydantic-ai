@@ -122,7 +122,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `accounts.pool` | `true` | A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, as @* does. PROVIDER@default:MODEL runs the default account alone. |
 | `sessions.naming` | `true` | Name saved sessions in the background using a model, at extra cost. By default only sessions held with the current model are named; once saved, even as true, every session from any workspace is. |
 | `sessions.naming_model` | `null` | Naming model override; null uses the current model. |
-| `decision_model` | `null` | System One decision model, such as system-one:nimble, that judges smart_search and relevance compaction and answers the system_one tool; null turns them off. Its /model settings set its base_url and api_key. Applies at next start or /reload. See [A System One decision model](#a-system-one-decision-model). |
+| `run.decision_model` | `null` | System One decision model, such as system-one:nimble, that judges smart_search and relevance compaction and answers the system_one tool; null turns them off. Its /model settings set its base_url and api_key. Applies at next start or /reload. See [A System One decision model](#a-system-one-decision-model). |
 | `updates.channel` | `stable` | Where /update looks: stable PyPI releases, or main for the newest Pax commit on main. |
 | `repo_context.walk_up_roots` | `["~"]` | User-only JSON list of inclusive stops for instruction autoload when the plugin's `walk_up` is on; the nearest one containing the workspace applies, and with none the walk stops at the repository root. |
 | `repo_context.autoload_symlink_roots` | `[]` | User-only JSON list of authorized external instruction-symlink target directories, for autoload only. |
@@ -2417,11 +2417,11 @@ per run rather than bound to the agent. The model is told to do the work itself 
 
 A [decision model](https://pydantic.dev/docs/ai/models/decision/) answers typed questions about a text with
 probabilities and writes no text, so it is never the model a conversation runs on. Name one served over the
-[System One API](https://pydantic.dev/docs/ai/models/system-one/) with `decision_model`, such as Nimble from a
+[System One API](https://pydantic.dev/docs/ai/models/system-one/) with `run.decision_model`, such as Nimble from a
 local Ollama:
 
 ```text
-/set decision_model system-one:nimble
+/set run.decision_model system-one:nimble
 /model settings system-one:nimble
 ```
 
@@ -2435,13 +2435,13 @@ compaction is off and runs as before. From the next start or `/reload`, the mode
 - answers the `system_one` tool, from the same plugin: a yes/no question about a text returns the probability
   of `yes` and of `no`, and a question with `options` the probability of each option;
 - judges harness `RelevanceCompaction`, which leads the `compaction` plugin's chain (the `compaction` plugin
-  reads `decision_model` itself, so this holds with `system_one` off): it keeps, reduces, or drops
+  reads `run.decision_model` itself, so this holds with `system_one` off): it keeps, reduces, or drops
   each older step by what the task still needs, reducing with the summary (or, with `strategy` `truncation`,
   by cutting tool results), and a failed judgment falls back to the rest of the chain. `/compact` runs the
   chain without it: it keeps a history that already fits its target, which would leave `/compact` nothing to do.
 
 The searched code, the texts the `system_one` tool is asked about, and the conversation's older steps go to that
-model's server. `/set decision_model null` turns all three off.
+model's server. `/set run.decision_model null` turns all three off.
 
 ### Compacting the conversation
 

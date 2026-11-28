@@ -1,6 +1,6 @@
 """Ask a System One decision model about a text, and search code by behavior with it.
 
-The built-in `system_one` plugin. While the `decision_model` setting names a model, such as
+The built-in `system_one` plugin. While the `run.decision_model` setting names a model, such as
 `system-one:nimble`, it adds the `system_one` tool and harness `SmartSearch` judged by that model. The
 `compaction` plugin reads the same setting for harness `RelevanceCompaction`. Unset, it adds nothing.
 The model's endpoint and key are its `/model settings` (`base_url`, and `api_key` naming a `/keys` entry),
@@ -61,14 +61,15 @@ def system_one_toolset(model: Model) -> FunctionToolset[DepsT]:
             raise ModelRetry('Give at least two options, or none for a yes/no question.')
         choice = _agent(model, Choices(options, description=question))
         result = await choice.run(text, usage=ctx.usage, usage_limits=limits)
-        details = result.response.provider_details or {}
+        details = result.response.provider_details
+        assert details is not None, 'a decision model reports the probabilities of a pick-one'
         return _PROBABILITIES.validate_python(details['probabilities']['response'])
 
     return FunctionToolset([system_one])
 
 
 class SystemOnePlugin(Plugin[NoSettings, DepsT]):
-    """`system_one` and `smart_search` on the `decision_model` setting's model, while it is set."""
+    """`system_one` and `smart_search` on the `run.decision_model` setting's model, while it is set."""
 
     def __init__(self, host: PluginHost[DepsT], settings: NoSettings) -> None:
         super().__init__(host, settings)

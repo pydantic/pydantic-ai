@@ -1,4 +1,4 @@
-"""The `decision_model` setting, the decision model it resolves to, and the `system_one` plugin it turns on."""
+"""The `run.decision_model` setting, the decision model it resolves to, and the `system_one` plugin it turns on."""
 
 import io
 from pathlib import Path
@@ -32,29 +32,33 @@ from tests.pax.menu_script import Script, make_context, pick, typed
 
 def test_the_setting_takes_a_system_one_model_and_is_unset_by_default() -> None:
     assert Settings().decision_model is None
-    assert resolve_settings({'decision_model': NAME}).decision_model == NAME
+    assert resolve_settings({'run.decision_model': NAME}).decision_model == NAME
     assert (
-        resolve_settings({'decision_model': 'system-one@lab:clm-latest'}).decision_model == 'system-one@lab:clm-latest'
+        resolve_settings({'run.decision_model': 'system-one@lab:clm-latest'}).decision_model
+        == 'system-one@lab:clm-latest'
     )
     with pytest.raises(ValidationError, match='String should match pattern'):
-        resolve_settings({'decision_model': 'openai:gpt-5'})
+        resolve_settings({'run.decision_model': 'openai:gpt-5'})
 
 
 def test_set_takes_the_model_as_text_and_null_turns_it_off(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'config.db')
     context = CommandContext(settings=store.load(), store=store, apply_setting=lambda key, settings: None)
-    assert context.set_setting(['decision_model', NAME]) == 'Saved decision_model. Applies at next start or /reload.'
-    assert context.setting('decision_model') == NAME
+    assert (
+        context.set_setting(['run.decision_model', NAME])
+        == 'Saved run.decision_model. Applies at next start or /reload.'
+    )
+    assert context.setting('run.decision_model') == NAME
     assert store.load().decision_model == NAME
-    context.set_setting(['decision_model', 'null'])
-    assert context.setting('decision_model') is None
+    context.set_setting(['run.decision_model', 'null'])
+    assert context.setting('run.decision_model') is None
 
 
 async def test_model_settings_opens_for_the_decision_model_without_adding_it(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     with pytest.raises(ValueError, match='Model not added'):
         await model_settings_command(context, [NAME])
-    context.set_setting(['decision_model', NAME])
+    context.set_setting(['run.decision_model', NAME])
     script = Script(
         lists=[pick('base_url'), MenuResult(cancelled=True)], choices=[], texts=[typed('http://localhost:11434')]
     )
