@@ -16,6 +16,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config.api_keys import load_keys
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import github_copilot, openrouter, vllm
+from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.key_profiles import key_variables
 from pydantic_ai_pax.models.model_catalog import CatalogModel, catalog, github_copilot_models
 from pydantic_ai_pax.models.model_options import model_options, validate_model_options
@@ -252,11 +253,12 @@ class ModelMenu:
         if model is None:
             return ''
         overrides = self._context.store.model_settings(model.name)
+        window = saved_context_window(self._context.store, model.name) or model.context_window
         lines = [
             model.label,
             '',
             f'provider  {model.provider}',
-            f'context   {_tokens(model.context_window) or "unknown"}',
+            f'context   {_tokens(window) or "unknown"}',
             f'prices    {model.prices or "unknown"}',
             f'settings  {", ".join(f"{key}={shown(value)}" for key, value in overrides.items()) or "none"}',
         ]

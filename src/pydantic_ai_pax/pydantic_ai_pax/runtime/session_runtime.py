@@ -73,6 +73,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore, canonical_plugi
 from pydantic_ai_pax.errors import error_message
 from pydantic_ai_pax.models import login_names
 from pydantic_ai_pax.models.chains import settings_model as chain_settings_model
+from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.profiles import base_model, provider_of
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import (
@@ -1499,8 +1500,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     def show_model(self) -> None:
         """Show the model the next prompt runs on in the status row, forgetting the last one's window if it changed.
 
-        Its known window, a plugin model's taken from its `settings_from` provider, and the conversation's last
-        response's context (zero when empty) show until a turn on it measures them.
+        Its known window (one `/model settings` saved, else a plugin model's from its `settings_from` provider), and
+        the conversation's last response's context (zero when empty) show until a turn on it measures them.
         """
         if not self.turning:
             self.status.restore_text_age(self.session.messages)
@@ -1515,7 +1516,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             # A request left the window unresolved, as for a fallback model: the selected one's would be a guess.
             self.status.model_window = None
         elif (profiled := self._window_model()) is not None:
-            self.status.model_window = infer_model_profile(profiled).get('context_window')
+            saved = saved_context_window(self.context.store, model)
+            self.status.model_window = saved or infer_model_profile(profiled).get('context_window')
         else:
             assert isinstance(agent_model, Model), "only the agent's own `Model` gives no model to profile"
             self.status.model_window = agent_model.context_window

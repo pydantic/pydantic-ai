@@ -86,6 +86,7 @@ what exists once on the first and what each session has on the second (see "Per 
 | `ui/menus/account_usage.py` | `UsageBoard`: `/accounts` usage loaded in the background while the menu is open; the menu thread redraws itself from `read_key`, never another thread |
 | `models/chains.py` | `chain:NAME` fallback chains, run with core's `ModelFallback` capability; a chain shows its first model's `/model settings` controls, its overrides apply to every model, and each model gets its own family's defaults. Made in the `/model` picker (`/chain` is an alias of `/model chains`) |
 | `models/model_settings.py` | `ModelSettingsForm`, the editable subset of `ModelSettings` |
+| `models/context_window.py` | `saved_context_window`, the window `/model settings` saved for a model, and `ContextWindowModel`, which `ModelResolver` wraps a model in so its profile carries it |
 | `models/custom_params.py` | dotted custom-parameter validation and expansion, independent of menus |
 | `ui/menus/custom_params.py` | `edit_custom_params`, the editor for custom model parameters, asking through `Dialogs` |
 | `builtin_plugins/logfire.py` | the default-enabled `observability` plugin, configuring Logfire locally over core `Instrumentation` and pointing `Agent.instrument_all` at it while loaded (restored on unload); `token` picks a `/keys` write token, `variables_key` a `/keys` API key for managed variables, `ui_events` subscribes it to UI telemetry; its declared `settings_menu` has a project row whose action runs `logfire_setup` |

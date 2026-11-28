@@ -25,7 +25,7 @@ async def test_discovery(token: str) -> None:
 
     assert await vllm.discover(
         vllm.Connection(url='http://localhost:8000', token=SecretStr(token)), transport=httpx.MockTransport(response)
-    ) == ['a', 'b']
+    ) == {'a': None, 'b': None}
 
 
 @pytest.mark.parametrize('status', [401, 302, 200])
@@ -64,8 +64,8 @@ async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome:
                 assert is_password
             return next(values)
 
-    async def discovery(connection: vllm.Connection) -> list[str]:
-        return ['my/model']
+    async def discovery(connection: vllm.Connection) -> dict[str, int | None]:
+        return {'my/model': None}
 
     monkeypatch.setattr(vllm, 'PromptSession', Prompt)
     monkeypatch.setattr(vllm, 'discover', discovery)
@@ -95,9 +95,9 @@ async def test_saved_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         assert action == 'configure'
         return connection
 
-    async def discovery(saved: vllm.Connection) -> list[str]:
+    async def discovery(saved: vllm.Connection) -> dict[str, int | None]:
         assert saved == connection
-        return ['my/model']
+        return {'my/model': None}
 
     def choose(names: list[str]) -> str:
         return names[0]
