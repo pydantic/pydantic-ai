@@ -589,7 +589,7 @@ class BadEvaluator(Evaluator):
 
 ### Parameter Missing From Schema
 
-**Problem**: `to_file()` warns that the type hints of a custom evaluator's parameters could not be resolved, and the schema leaves those parameters out.
+**Problem**: The schema that `to_file()` writes leaves out a parameter of a custom `@dataclass` evaluator whose type hint can't be resolved at runtime, or accepts any value for it if it's required. An evaluator that defines its own `__init__` makes `to_file()` raise `NameError` instead.
 
 **Solution**: The schema takes each parameter's type from its type hint, so the type has to be importable at runtime in the evaluator's module, not only under `if TYPE_CHECKING:`.
 
