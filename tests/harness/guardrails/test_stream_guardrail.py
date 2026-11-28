@@ -11,8 +11,9 @@ from inline_snapshot import snapshot
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from pydantic import BaseModel, field_validator
 
-from pydantic_ai import Agent, AgentRunResultEvent, ModelResponseRejectedEvent, ModelRetry
+from pydantic_ai import Agent, AgentRunResultEvent, ModelResponseRejectedEvent, ModelRetry, NativeOutput
 from pydantic_ai.capabilities import CapabilityOrdering, Instrumentation, ProcessEventStream
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -23,6 +24,7 @@ from pydantic_ai.messages import (
     PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
+    RetryFeedbackPart,
     TextPart,
     TextPartDelta,
     ThinkingPart,
@@ -40,6 +42,7 @@ from pydantic_ai.models.function import (
     FunctionModel,
 )
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.output import OutputDataT
 from pydantic_ai.realtime import RealtimeModel, RealtimeModelProfile, RealtimeModelSettings
 from pydantic_ai.realtime.codec import RealtimeConnection
 from pydantic_ai.tools import RunContext
@@ -107,6 +110,28 @@ class _RealtimeModel(RealtimeModel):
     ) -> AsyncGenerator[RealtimeConnection]:  # pragma: no cover
         raise NotImplementedError
         yield
+
+
+async def _run_with_events(agent: Agent[None, OutputDataT]) -> tuple[list[AgentStreamEvent], list[ModelMessage]]:
+    """The events a run's `event_stream_handler` received, and the run's messages."""
+    events: list[AgentStreamEvent] = []
+
+    async def handler(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        events.extend([event async for event in stream])
+
+    result = await agent.run('weather?', event_stream_handler=handler)
+    return events, result.all_messages()
+
+
+class _Forecast(BaseModel):
+    summary: str
+
+    @field_validator('summary')
+    @classmethod
+    def _no_ssn(cls, summary: str) -> str:
+        if 'SSN' in summary:
+            raise ValueError('contains an SSN')
+        return summary
 
 
 def _redact_ssn(part: StreamGuardrailPart) -> GuardrailResult:
@@ -480,6 +505,54 @@ class TestStreamGuardrail:
         rejected = [event for event in events if isinstance(event, ModelResponseRejectedEvent)]
         assert [event.response.parts for event in rejected] == [[]]
         assert 'SSN 123' not in repr(events)
+
+    @pytest.mark.parametrize('output', ['text', 'native'])
+    async def test_a_rejected_response_reaches_the_caller_without_feedback_quoting_it(self, output: str):
+        """Retry feedback can quote the rejected response: a `ModelRetry` message, or a validation error's `input`.
+
+        The `ModelResponseRejectedEvent` carries it with its `content` left empty, while the retry still sends the
+        model the feedback in full.
+        """
+        if output == 'text':
+
+            async def ssn_then_answer(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+                yield 'Sunny' if len(messages) > 1 else 'SSN 123'
+
+            text_agent = Agent(
+                FunctionModel(stream_function=ssn_then_answer), capabilities=[StreamGuardrail(guard=_redact_ssn)]
+            )
+
+            @text_agent.output_validator
+            def quote_the_ssn(output: str) -> str:
+                if 'SSN' in output:
+                    raise ModelRetry(f'Leave out the SSN from {output!r}.')
+                return output
+
+            events, messages = await _run_with_events(text_agent)
+        else:
+
+            async def ssn_json_then_answer(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+                yield '{"summary": "Sunny"}' if len(messages) > 1 else '{"summary": "SSN 123"}'
+
+            native_agent = Agent(
+                FunctionModel(stream_function=ssn_json_then_answer),
+                output_type=NativeOutput(_Forecast),
+                capabilities=[StreamGuardrail(guard=_redact_ssn)],
+            )
+            events, messages = await _run_with_events(native_agent)
+
+        rejected = [event for event in events if isinstance(event, ModelResponseRejectedEvent)]
+        assert [event.response.parts for event in rejected] == [[]]
+        assert [event.reason.content for event in rejected if isinstance(event.reason, RetryFeedbackPart)] == ['']
+        assert 'SSN 123' not in repr(events)
+        retry = next(
+            part
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, RetryFeedbackPart)
+        )
+        assert 'SSN 123' in repr(retry.content)
 
     async def test_other_parts_pass_through_unscreened(self):
         async def events() -> AsyncIterator[AgentStreamEvent]:

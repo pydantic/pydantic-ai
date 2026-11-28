@@ -17,6 +17,7 @@ from pydantic_ai.messages import (
     PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
+    RetryFeedbackPart,
     TextPart,
     ThinkingPart,
     ToolCallPart,
@@ -210,7 +211,8 @@ class StreamGuardrail(AbstractCapability[AgentDepsT]):
     argument to a run, `node.stream()` under `iter()`, and UI adapters. A
     [`ModelResponseRejectedEvent`][pydantic_ai.messages.ModelResponseRejectedEvent] passes with its
     response's text, thinking and tool-call parts left out, as the stream already carried what the
-    guard released of them. A `ProcessEventStream`
+    guard released of them, and with its retry feedback's `content`, which can quote them, left
+    empty. A `ProcessEventStream`
     capability and an `on_event` hook see each event before the guard, so they are not screened.
     `run_stream()` is not screened: its `stream_text()`, `stream_output()` and `stream_response()`
     read the accumulated response, which never carries a replacement and can hold the start of a
@@ -266,8 +268,13 @@ class StreamGuardrail(AbstractCapability[AgentDepsT]):
             if isinstance(event, ModelResponseRejectedEvent):
                 # The verdicts apply to the part events, so the rejected response's own parts are as the model
                 # streamed them: a value the guard redacted, or a part cut short before the guard saw it complete.
+                # Retry feedback can quote them, like a `ModelRetry` message or an output validation error's `input`;
+                # the retry sends the model the feedback the history holds, not this copy.
                 parts = [part for part in event.response.parts if not _is_part(part)]
-                event = replace(event, response=replace(event.response, parts=parts))
+                reason = event.reason
+                if isinstance(reason, RetryFeedbackPart):
+                    reason = replace(reason, content='')
+                event = replace(event, response=replace(event.response, parts=parts), reason=reason)
             for released in await hold.feed(event):
                 yield released
         for released in await hold.finish():
