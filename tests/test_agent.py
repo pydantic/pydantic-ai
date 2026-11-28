@@ -13,10 +13,10 @@ from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, NewType, Sel
 import anyio
 import pytest
 from dirty_equals import IsJson
-from pydantic import AliasChoices, AliasPath, BaseModel, Field, TypeAdapter, field_validator
+from pydantic import AliasChoices, AliasPath, BaseModel, Field, TypeAdapter, ValidationError, field_validator
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import ErrorDetails, to_json
-from typing_extensions import TypedDict
+from typing_extensions import TypeAliasType, TypedDict
 
 from pydantic_ai import (
     AbstractToolset,
@@ -3041,6 +3041,68 @@ def test_output_type_union_typed_dict_member_next_to_dict_arg_function(
         capabilities=capabilities,
     )
     assert agent.run_sync('Hello').output == {'x': 1, 'y': 2}
+
+
+UnionIntsAlias = TypeAliasType('UnionIntsAlias', list[T], type_params=(T,))
+UnionAliasedIds = NewType('UnionAliasedIds', UnionIntsAlias[int])
+
+
+def union_aliased_ids_to_str(ids: UnionAliasedIds) -> str:
+    return f'ids {ids}'  # pragma: no cover
+
+
+def recover_output_with_banana(
+    ctx: RunContext[Any],
+    /,
+    *,
+    output_context: OutputContext,
+    output: str | dict[str, Any],
+    error: ValidationError | ModelRetry,
+) -> Banana:
+    return Banana(length=1)
+
+
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'text,capabilities,expected',
+    [
+        pytest.param(
+            json.dumps({'result': {'kind': 'union_aliased_ids_to_str', 'data': {'ids': [1, 2]}}}),
+            [],
+            [1, 2],
+            id='picked',
+        ),
+        pytest.param(
+            'not json', [Hooks(output_validate_error=recover_output_with_banana)], Banana(length=1), id='recovered'
+        ),
+    ],
+)
+def test_output_type_union_new_type_over_uncheckable_alias_member(
+    output_type_factory: Callable[[Any], Any],
+    text: str,
+    capabilities: list[AbstractCapability[Any]],
+    expected: Any,
+):
+    """A union member whose `NewType` argument wraps a type that neither `isinstance` nor its origin can check, such as
+    a generic type alias, matches no value instead of raising `TypeError`. Picking it returns the validated argument
+    without running the function, and error recovery to another member returns that member.
+    """
+
+    def return_text(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content=text)])
+
+    agent = Agent(
+        FunctionModel(return_text),
+        output_type=output_type_factory([union_aliased_ids_to_str, Banana]),
+        capabilities=capabilities,
+    )
+    assert agent.run_sync('Hello').output == expected
 
 
 def test_output_type_union_text_fallback_invalid_data_retries():

@@ -134,7 +134,11 @@ def _isinstance_maybe_generic(value: Any, type_: type[Any] | NewType) -> bool:
         return value in get_args(type_)
     if typing_objects.is_newtype(type_):
         # `isinstance` can't check a `NewType`; its values are instances of the type it wraps.
-        return _isinstance_maybe_generic(value, type_.__supertype__)
+        try:
+            return _isinstance_maybe_generic(value, type_.__supertype__)
+        except TypeError:
+            # The wrapped type is one neither `isinstance` nor its origin can check, like a generic type alias.
+            return False
     if is_typeddict(get_origin(type_) or type_):
         # `isinstance` can't check a `TypedDict`, nor the origin of a parametrized generic one; its values are plain dicts.
         return isinstance(value, dict)
