@@ -210,6 +210,7 @@ class _Step(BaseModel):
 class _Job(BaseModel):
     name: str = ''
     condition: str = Field(default='', alias='if')
+    environment: str = ''
     permissions: dict[str, str] = Field(default_factory=dict[str, str])
     steps: list[_Step]
 
@@ -248,18 +249,32 @@ def test_review_workflow_uses_only_trusted_code_and_pinned_status_targets():
         "github.event.workflow_run.conclusion != 'skipped'))"
     )
     publisher = workflow.jobs['review-statuses']
+    # `GITHUB_TOKEN` only reads; every status goes out with the app's token.
     assert publisher.permissions == {
         'contents': 'read',
         'actions': 'read',
         'issues': 'read',
         'pull-requests': 'read',
-        'statuses': 'write',
     }
-    assert all(step.condition == "steps.pending.outputs.active == 'true'" for step in publisher.steps[1:])
-    for step in (publisher.steps[0], publisher.steps[-1]):
+    assert publisher.environment == 'review-gates'
+    token, pending, *rest = publisher.steps
+    assert token.uses.startswith('actions/create-github-app-token@')
+    assert token.settings == {
+        'client-id': '${{ vars.REVIEW_GATES_APP_CLIENT_ID }}',
+        'private-key': '${{ secrets.REVIEW_GATES_APP_PRIVATE_KEY }}',
+        'permission-statuses': 'write',
+    }
+    status_token = f'${{{{ steps.{token.id}.outputs.token }}}}'
+    assert pending.id == 'pending'
+    assert pending.settings['github-token'] == status_token
+    assert all(step.condition == "steps.pending.outputs.active == 'true'" for step in rest)
+    evaluate = rest[-1]
+    assert evaluate.env['GATE_STATUS_TOKEN'] == status_token
+    for step in (pending, evaluate):
+        assert step.env['GH_TOKEN'] == '${{ github.token }}'
         assert step.env['EXPECTED_HEAD_SHA'] == '${{ needs.review-target.outputs.head }}'
         assert step.env['EXPECTED_HEAD_REPOSITORY_ID'] == '${{ needs.review-target.outputs.repository }}'
-    assert all(context in publisher.steps[0].settings['script'] for context in review_gates.REVIEW_CONTEXTS.values())
+    assert all(context in pending.settings['script'] for context in review_gates.REVIEW_CONTEXTS.values())
     checkout = next(step for step in publisher.steps if step.uses.startswith('actions/checkout@'))
     assert checkout.settings['ref'] == '${{ github.event.repository.default_branch }}'
     for job in workflow.jobs.values():
@@ -340,7 +355,7 @@ def test_observer_cannot_choose_the_status_target():
         ('foreign-pr', 'error'),
         ('wrong-sha', 'error'),
         ('wrong-repository', 'error'),
-        ('ambiguous', 'error'),
+        ('shared-head', 'active'),
         ('crowded-branch', 'error'),
         ('closed-association', 'error'),
         ('wrong-source', 'error'),
@@ -357,7 +372,7 @@ def test_observer_cannot_choose_the_status_target():
     ]
     workflow = _Workflow.model_validate(yaml.load(REVIEW_WORKFLOW.read_text(), Loader=yaml.BaseLoader))
     resolve = workflow.jobs['review-target'].steps[0].settings['script']
-    pending = workflow.jobs['review-statuses'].steps[0].settings['script']
+    pending = next(step for step in workflow.jobs['review-statuses'].steps if step.id == 'pending').settings['script']
     # Execute the actual JavaScript host steps; Python cannot run these in-process.
     harness = (
         """
@@ -387,7 +402,7 @@ if (data.scenario === 'wrong-repository') {
   serverRun.event = 'pull_request';
 }
 if (data.scenario === 'closed-association') associations[0].state = 'closed';
-if (data.scenario === 'ambiguous') associations.push({...structuredClone(source), number: 9});
+if (data.scenario === 'shared-head') associations.push({...structuredClone(source), number: 9});
 if (data.scenario === 'moved-while-queued') live.head.sha = data.otherHead;
 if (data.scenario === 'repository-changed') live.head.repo.id = 777;
 if (data.scenario === 'closed-while-queued') live.state = 'closed';
@@ -424,7 +439,7 @@ if (data.scenario === 'group') context.eventName = 'merge_group';
 const github = {
   rest: {
     actions: {getWorkflowRun: async args => {calls.push(['run', args]); return {data: serverRun};}},
-    pulls: {list: 'pull-list', get: async args => {calls.push(['live', args]); return {data: live};}},
+    pulls: {list: 'pull-list'},
     repos: {createCommitStatus: async value => {writes.push(value);}}
   },
   paginate: async (method, args) => {
@@ -443,6 +458,8 @@ const github = {
     return {repository: {pullRequests: {pageInfo: {hasNextPage: data.scenario === 'crowded-branch'}, nodes}}};
   }
 };
+// `github-token` gives the pending step's `github` the status token; it reads the PR with `GH_TOKEN`.
+const getOctokit = token => ({rest: {pulls: {get: async args => {calls.push(['live', token, args]); return {data: live};}}}});
 async function resolve() {
 """
         + resolve
@@ -453,6 +470,7 @@ async function pending() {
   process.env.EXPECTED_HEAD_SHA = outputs.head || '';
   process.env.EXPECTED_HEAD_REPOSITORY_ID = String(outputs.repository || '');
   process.env.MERGE_GROUP_SHA = outputs.group || '';
+  process.env.GH_TOKEN = 'github-token';
 """
         + pending
         + """
@@ -509,7 +527,11 @@ console.log(JSON.stringify(results));
                 else ['branch', {'owner': 'pydantic', 'name': 'pydantic-ai', 'branch': 'attacker-branch'}]
             )
             assert output['calls'][:2] == [['run', {'owner': 'pydantic', 'repo': 'pydantic-ai', 'run_id': 900}], lookup]
-            assert output['calls'][-1] == ['live', {'owner': 'pydantic', 'repo': 'pydantic-ai', 'pull_number': 8}]
+            assert output['calls'][-1] == [
+                'live',
+                'github-token',
+                {'owner': 'pydantic', 'repo': 'pydantic-ai', 'pull_number': 8},
+            ]
         if outcome == 'active':
             assert [(write['sha'], write['context'], write['state']) for write in output['writes']] == [
                 (OLD_HEAD, context, 'pending') for context in review_gates.REVIEW_CONTEXTS.values()
@@ -574,6 +596,8 @@ class ReviewGitHub:
     statuses: list[tuple[str, review_gates.ReviewGate, review_gates.CommitStatus]] = field(
         default_factory=list[tuple[str, review_gates.ReviewGate, review_gates.CommitStatus]]
     )
+    # The other open PRs at the head.
+    shared: list[int] = field(default_factory=list[int])
 
     def pull_request(self) -> review_gates.ReviewPullRequest:
         return review_gates.ReviewPullRequest.model_validate(
@@ -593,6 +617,9 @@ class ReviewGitHub:
 
     def changed_files(self) -> list[ChangedFile]:
         return self.files.copy()
+
+    def pulls_sharing_head(self, pull: review_gates.ReviewPullRequest) -> list[int]:
+        return self.shared.copy()
 
     def size(self, pull: review_gates.ReviewPullRequest) -> review_gates.Size:
         return self.size_label
@@ -1013,6 +1040,71 @@ def test_merge_group_skips_metadata_and_reports_every_gate():
     ]
 
 
+@pytest.mark.parametrize('opened', ['before', 'during'])
+def test_every_gate_fails_on_a_head_that_several_open_prs_share(opened: str):
+    class Shared(ReviewGitHub):
+        def review_comments(self) -> list[review_gates.ReviewComment]:
+            self.shared = [9, 11]
+            return super().review_comments()
+
+    github = ReviewGitHub(shared=[9, 11]) if opened == 'before' else Shared()
+    assert review_gates.reconcile_reviews(github, ENV) == 0
+    assert github.statuses == [
+        (HEAD, 'douwebot', 'failure'),
+        (HEAD, 'github-dir', 'failure'),
+        (HEAD, 'dispositions', 'failure'),
+    ]
+
+
+def test_gh_cli_reads_with_the_github_token_and_writes_statuses_with_the_status_token(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    pull = ReviewGitHub().pull_request()
+    heads = {7: HEAD, 9: HEAD, 11: HEAD, 12: OLD_HEAD, 13: HEAD}
+    # #11 closed at the head; #13 moved off it after the ref listing.
+    pulls = {
+        'repos/o/r/pulls/7': pull.model_dump_json(),
+        'repos/o/r/pulls/9': json.dumps({'state': 'open', 'head': {'sha': HEAD}}),
+        'repos/o/r/pulls/11': json.dumps({'state': 'closed', 'head': {'sha': HEAD}}),
+        'repos/o/r/pulls/13': json.dumps({'state': 'open', 'head': {'sha': OLD_HEAD}}),
+        f'repos/o/r/statuses/{HEAD}': '{}',
+    }
+    calls: list[tuple[str, str | None]] = []
+
+    def fake_run(
+        args: list[str], *, env: dict[str, str] | None = None, **_: object
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append((args[-1], None if env is None else env['GH_TOKEN']))
+        if args[:2] == ['git', 'ls-remote']:
+            refs = ''.join(f'{sha}\trefs/pull/{number}/head\n' for number, sha in heads.items())
+            return subprocess.CompletedProcess(args, 0, refs, '')
+        return subprocess.CompletedProcess(args, 0, pulls[args[-1]], '')
+
+    monkeypatch.setattr(pr_gates.subprocess, 'run', fake_run)
+    github = review_gates.ReviewGhCli('o/r', 7, 'status-token')
+
+    assert github.pull_request() == pull
+    assert github.pulls_sharing_head(pull) == [9]
+    github.status(HEAD, 'github-dir', 'success', 'Review requirement satisfied.', 'url')
+    assert calls == [
+        ('repos/o/r/pulls/7', None),
+        ('refs/pull/*/head', None),
+        ('repos/o/r/pulls/9', None),
+        ('repos/o/r/pulls/11', None),
+        ('repos/o/r/pulls/13', None),
+        (f'repos/o/r/statuses/{HEAD}', 'status-token'),
+    ]
+
+
+def test_an_unlisted_head_fails_closed(monkeypatch: pytest.MonkeyPatch):
+    def fake_run(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, 128, '', 'fatal: unable to access')
+
+    monkeypatch.setattr(pr_gates.subprocess, 'run', fake_run)
+    with pytest.raises(GateError, match='Cannot list pull request heads: fatal: unable to access'):
+        review_gates.ReviewGhCli('o/r', 7, 'status-token').pulls_sharing_head(ReviewGitHub().pull_request())
+
+
 VERIA = review_gates.ReviewUser(id=4, login='veria-ai[bot]', type='Bot')
 RECORDINGS = Path(__file__).parent / 'fixtures' / 'review_dispositions'
 
@@ -1269,7 +1361,7 @@ def test_gh_cli_answers_disposition_lookups(listed: int):
     calls: list[str] = []
 
     class Metadata(review_gates.ReviewGhCli):
-        def _api(self, *args: str, input: str | None = None) -> str:
+        def _api(self, *args: str, input: str | None = None, token: str | None = None) -> str:
             calls.append(args[-1])
             match args[-1]:
                 case 'repos/o/r/pulls/7/commits?per_page=100':
@@ -1302,7 +1394,7 @@ def test_gh_cli_answers_disposition_lookups(listed: int):
                 case _:
                     raise GateError(f'Unexpected {args[-1]} (HTTP 500)')
 
-    github = Metadata('o/r', 7)
+    github = Metadata('o/r', 7, 'status-token')
     assert github.own_commits(OLD_HEAD, HEAD, set()) == set()
     assert calls == []
     found = github.own_commits(OLD_HEAD, HEAD, {'1234abc', 'abcdef0', 'baseba5', '7777777'})
@@ -1450,7 +1542,7 @@ def test_gh_cli_reads_the_head_branch_activity_and_github_dir_tree():
     calls: list[tuple[str, ...]] = []
 
     class Metadata(review_gates.ReviewGhCli):
-        def _api(self, *args: str, input: str | None = None) -> str:
+        def _api(self, *args: str, input: str | None = None, token: str | None = None) -> str:
             calls.append(args)
             match args[-1]:
                 case 'repos/fork/r/activity?ref=refs%2Fheads%2Ffix%2Fa%26b&per_page=100':
@@ -1484,7 +1576,7 @@ def test_gh_cli_reads_the_head_branch_activity_and_github_dir_tree():
                 case _:
                     raise GateError(f'Unexpected {args[-1]} (HTTP 500)')
 
-    github = Metadata('o/r', 7)
+    github = Metadata('o/r', 7, 'status-token')
     assert github.head_pushes('fork/r', 'fix/a&b') == [push(BRANCHED, HEAD, APP), push(NO_COMMIT, BRANCHED, None)]
     assert calls[0][:2] == ('--paginate', '--slurp')
     assert github.github_dir_files(HEAD) == {
@@ -1685,7 +1777,7 @@ def test_gh_cli_verifies_both_jobs_and_originating_run(
     path: str, event: str, run_head: str, conclusion: str, job_conclusion: str, valid: bool
 ):
     class Metadata(review_gates.ReviewGhCli):
-        def _api(self, *args: str, input: str | None = None) -> str:
+        def _api(self, *args: str, input: str | None = None, token: str | None = None) -> str:
             if args[-1].endswith('/jobs?per_page=100'):
                 assert args[:2] == ('--paginate', '--slurp')
                 return json.dumps(
@@ -1706,12 +1798,12 @@ def test_gh_cli_verifies_both_jobs_and_originating_run(
                 }
             )
 
-    assert Metadata('o/r', 7).verified_review_run(20, HEAD) is valid
+    assert Metadata('o/r', 7, 'status-token').verified_review_run(20, HEAD) is valid
 
 
 def test_gh_cli_reads_all_review_pages_and_posts_exact_context():
     class Metadata(review_gates.ReviewGhCli):
-        def _api(self, *args: str, input: str | None = None) -> str:
+        def _api(self, *args: str, input: str | None = None, token: str | None = None) -> str:
             if args[-1].endswith('/reviews?per_page=100'):
                 assert args[:2] == ('--paginate', '--slurp')
                 return json.dumps(
@@ -1732,6 +1824,7 @@ def test_gh_cli_reads_all_review_pages_and_posts_exact_context():
 
                 return json.dumps([page(True, 30), page(False, 31)])
             assert args == ('--method', 'POST', '--input', '-', f'repos/o/r/statuses/{HEAD}')
+            assert token == 'status-token'
             assert input is not None
             assert json.loads(input) == {
                 'context': 'Gate: clean douwebot approval',
@@ -1741,7 +1834,7 @@ def test_gh_cli_reads_all_review_pages_and_posts_exact_context():
             }
             return '{}'
 
-    github = Metadata('o/r', 7)
+    github = Metadata('o/r', 7, 'status-token')
     assert len(github.reviews()) == 2
     assert github.review_comments()[0].pull_request_review_id == 10
     assert github.resolved_comment_ids() == {30}
@@ -1780,6 +1873,6 @@ def test_gate_uses_shared_calculator_with_base_attributes(
     pull = ReviewGitHub().pull_request().model_copy(update={'changed_files': total})
     if fails:
         with pytest.raises((GateError, review_gates.ValidationError)):
-            review_gates.ReviewGhCli('o/r', 7).size(pull)
+            review_gates.ReviewGhCli('o/r', 7, 'status-token').size(pull)
     else:
-        assert review_gates.ReviewGhCli('o/r', 7).size(pull) == 'size: M'
+        assert review_gates.ReviewGhCli('o/r', 7, 'status-token').size(pull) == 'size: M'

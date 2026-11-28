@@ -224,8 +224,8 @@ prompted the guard).
 **`Gate: .github changes by a maintainer` is the merge gate for `.github/`.** `PR Review Gates`
 publishes that commit status from default-branch `review_gates.py`. It applies this guard's author
 rule and also checks who pushed each change; see
-[PR metadata gates enforce the merge bar](#pr-metadata-gates-enforce-the-merge-bar). It blocks only
-once the `main` ruleset lists it as a required status check; until then it is advisory. The guard
+[PR metadata gates enforce the merge bar](#pr-metadata-gates-enforce-the-merge-bar). The
+`pydantic-ai-review-gates` app posts it, and the `main` ruleset requires it from that app. The guard
 job, `.github Directory Guard`, reports the author verdict early and posts the explanation, but the
 PR's own copy runs it.
 
@@ -276,9 +276,10 @@ holds for approval, `PR Review Gates` does not wake, and the `Gate:` status stay
 
 `pr-gates.yml` checks that a PR adding an API compatibility waiver has the `compatibility impact` label.
 It runs the PR's copy of `pr_gates.py` with a read-only token. The separate `pr-review-gates.yml`
-workflow runs default-branch `review_gates.py` with permission to publish commit statuses, so it
-never executes contribution code with a write token. The workflows have distinct job names because
-GitHub matches required checks by job name, even across workflows and event types.
+workflow runs default-branch `review_gates.py`, which posts commit statuses as the
+`pydantic-ai-review-gates` app, so it never executes contribution code with a write token. The
+workflows have distinct job names because GitHub matches required checks by job name, even across
+workflows and event types.
 
 `Gate: .github changes by a maintainer` fails a PR that changes a file under `.github/`, or renames
 one out of it, unless its author is a `User` with `write` or `admin` permission, or `dependabot[bot]`.
@@ -339,10 +340,10 @@ review-thread trigger, so resolving an optional finding's thread updates the sta
 `PR Review Gates`, which also runs on PR Bots and `PR Review Checks` completion, outside merge groups. These
 cover writes by `GITHUB_TOKEN`, which cannot trigger the observer. Do not add a `pull_request_target` trigger to `PR Review Gates`:
 GitHub blocks that event by default in public repositories (#12961). The publisher binds each
-wake-up to the unique open PR GitHub reports for its exact head SHA and repository. A review or
+wake-up to an open PR GitHub reports for its exact head SHA and repository. A review or
 inline-comment run reports the base repository as its head repository, even for a fork PR, so that
-wake-up binds to the unique open PR at its exact head SHA and branch, from any repository. It ignores
-titles and artifacts, and a stale or ambiguous event cannot write statuses to another head. Fork
+wake-up binds to an open PR at its exact head SHA and branch, from any repository. It ignores
+titles and artifacts, and a stale event cannot write statuses to another head. Fork
 observers may need contributor approval.
 
 The `Gate: …` commit statuses carry the review verdict. The publisher job succeeds after publishing
@@ -354,6 +355,19 @@ default-branch `PR Review Gates` run to recover from an API failure or delayed o
 branch-selectable dispatch to this privileged workflow. Do not rerun a run whose `Resolve review gate target` job
 was skipped. That run woke on a cancelled run, a merge group, or a skipped `PR Review Checks` run, and its rerun
 skips again.
+
+The publisher job posts every `Gate:` status with a token from the `pydantic-ai-review-gates` app,
+which holds only the commit statuses permission. Its key, `REVIEW_GATES_APP_PRIVATE_KEY`, and
+`REVIEW_GATES_APP_CLIENT_ID` live in the `review-gates` environment. That environment admits `main`
+and `gh-readonly-queue/main/*`, the branches of the job's `workflow_run` and `merge_group` runs.
+Every read uses `GITHUB_TOKEN`, which holds no statuses permission. A run that cannot create the app
+token therefore writes no status, and the head keeps its earlier `Gate:` statuses until a run
+creates the token.
+
+Commit statuses belong to the head commit, so open PRs at one head share them. When another open PR
+has the same head, every `Gate:` status on that head fails. Close the other PRs and rerun the head's
+`PR Review Gates` run, or push a new commit.
+
 Workflows and scripts remain owned in `.github/CODEOWNERS`.
 
 # `PR Review Checks` reviews every same-repository pull request head
