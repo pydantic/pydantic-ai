@@ -667,20 +667,29 @@ async def test_a_fragment_wider_than_the_terminal_gives_way_to_the_built_in_fiel
     assert Text.from_ansi(output.getvalue()).plain.endswith('m | context: ?/? tokens | ready')
 
 
+CLAUDE = 'anthropic:claude-sonnet-4-5'
+
+
 @pytest.mark.parametrize(
-    ('selected', 'saved'),
-    [('anthropic:claude-sonnet-4-5', None), ('anthropic:claude-sonnet-4-5', 32_000), ('chain:pair', 32_000)],
+    ('selected', 'saved_as', 'saved'),
+    [
+        (CLAUDE, CLAUDE, None),
+        (CLAUDE, CLAUDE, 32_000),
+        ('chain:pair', CLAUDE, 32_000),
+        ('anthropic@work:claude-sonnet-4-5', 'anthropic@work:claude-sonnet-4-5', 32_000),
+        ('anthropic@work:claude-sonnet-4-5', 'anthropic@*:claude-sonnet-4-5', 32_000),
+        ('anthropic@work:claude-sonnet-4-5', CLAUDE, 32_000),
+    ],
 )
 async def test_the_status_row_shows_the_saved_context_window(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selected: str, saved: int | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selected: str, saved_as: str, saved: int | None
 ) -> None:
-    """Before a request, the window saved for the selected model, or a chain's first model, else the catalog's."""
+    """Before a request, the window saved for the selected model, its accounts or plain name, or a chain's first model."""
     monkeypatch.setenv('ANTHROPIC_API_KEY', 'test-key')
-    claude = 'anthropic:claude-sonnet-4-5'
     store = SettingsStore(tmp_path / 'config.db')
-    store.save_chain(name='pair', models=[claude, 'openai:gpt-5'])
+    store.save_chain(name='pair', models=[CLAUDE, 'openai:gpt-5'])
     if saved is not None:
-        store.save_model_settings(claude, {'context_window': saved})
+        store.save_model_settings(saved_as, {'context_window': saved})
     shell = create_shell(
         Agent(TestModel()),
         deps=None,
@@ -696,7 +705,7 @@ async def test_the_status_row_shows_the_saved_context_window(
     )
     try:
         shell.show_model()
-        assert shell.status.model_window == (saved or infer_model_profile(claude).get('context_window'))
+        assert shell.status.model_window == (saved or infer_model_profile(CLAUDE).get('context_window'))
     finally:
         await shell.close('exit')
 

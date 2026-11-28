@@ -241,11 +241,16 @@ async def test_provider_owns_its_http_client() -> None:
 
 async def test_discovery_keeps_the_served_context_length() -> None:
     def response(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={'data': [{'id': 'base', 'max_model_len': 131072}, {'id': 'lora'}]})
+        return httpx.Response(
+            200,
+            json={
+                'data': [{'id': 'base', 'max_model_len': 131072}, {'id': 'lora'}, {'id': 'odd', 'max_model_len': '32k'}]
+            },
+        )
 
     assert await vllm.discover(
         vllm.Connection(url='http://localhost:8000'), transport=httpx.MockTransport(response)
-    ) == {'base': 131072, 'lora': None}
+    ) == {'base': 131072, 'lora': None, 'odd': None}
 
 
 @pytest.mark.parametrize(

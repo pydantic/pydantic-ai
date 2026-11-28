@@ -9,7 +9,16 @@ import httpx2
 from anyio import to_thread
 from openai import AsyncOpenAI
 from prompt_toolkit import PromptSession
-from pydantic import BaseModel, Field, HttpUrl, SecretStr, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    Field,
+    HttpUrl,
+    SecretStr,
+    TypeAdapter,
+    ValidationError,
+    ValidatorFunctionWrapHandler,
+    field_validator,
+)
 from termflow.tui import MenuBuilder, MenuItem
 from typing_extensions import override
 
@@ -77,6 +86,15 @@ class ServedModel(BaseModel):
     id: str = Field(min_length=1)
     max_model_len: int | None = None
     """The context length vLLM serves the model with; LoRA cards and other OpenAI-compatible servers omit it."""
+
+    @field_validator('max_model_len', mode='wrap')
+    @classmethod
+    def optional_length(cls, value: object, handler: ValidatorFunctionWrapHandler) -> int | None:
+        """Drop a length that is not a whole number instead of rejecting the model list."""
+        try:
+            return handler(value)
+        except ValidationError:
+            return None
 
 
 class ModelList(BaseModel):
