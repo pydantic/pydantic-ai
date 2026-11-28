@@ -500,7 +500,8 @@ async def model_settings_command(context: CommandContext, args: list[str], *, ru
         messages = await _pick_model_settings(context, runners)
         return '\n'.join(messages) or 'No changes.'
     name = args[0]
-    if name not in context.store.models():
+    # The decision model is never a chat model, so it is configured here without being added.
+    if name not in context.store.models() and name != context.settings.decision_model:
         raise ValueError(f'Model not added: {name}. Use /model add {name} first.')
     messages = await run_settings_menu(
         model_settings_menu(context.store, name, settings_as=context.settings_model(name)), runners

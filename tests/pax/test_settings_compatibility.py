@@ -554,6 +554,20 @@ def test_session_naming_keeps_saved_choices(tmp_path: Path) -> None:
     assert 'session_namer' not in SettingsStore(tmp_path / 'fresh.db').load().model_fields_set
 
 
+def test_decision_model_is_unset_in_older_databases_and_survives_other_edits(tmp_path: Path) -> None:
+    path = tmp_path / 'config.db'
+    SettingsStore(path)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("INSERT INTO settings VALUES ('sessions.naming', 'false')")
+    store = SettingsStore(path)
+    loaded = store.load()
+    assert loaded.decision_model is None and 'decision_model' not in loaded.model_fields_set
+    assert loaded.session_namer is False
+    store.set('decision_model', 'system-one:nimble')
+    store.reset('sessions.naming')
+    assert SettingsStore(path).load().decision_model == 'system-one:nimble'
+
+
 def test_session_naming_is_on_by_default_unless_turned_off(tmp_path: Path) -> None:
     """Naming is on again by default (#13748 had made it opt-in); a saved `false` still turns it off."""
     assert Settings().session_namer is True

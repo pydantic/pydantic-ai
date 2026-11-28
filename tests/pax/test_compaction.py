@@ -1,4 +1,4 @@
-"""The built-in `compaction` plugin, loaded with `load_plugin` and driven through one `chat()` run."""
+"""The built-in `compaction` plugin, loaded with `collect` and driven through one `chat()` run."""
 
 import asyncio
 import io
@@ -61,7 +61,7 @@ from pydantic_ai_pax.plugins import (
     TaskInfo,
     Transcript,
     TurnEnd,
-    load_plugin,
+    collect,
 )
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.session_runtime import create_shell
@@ -77,7 +77,7 @@ def make_plugin(
     host = PluginHost[None](
         name='compaction', console=Console(file=io.StringIO()), settings=dict(settings), conversation=conversation
     )
-    return load_plugin(CompactionPlugin, host)
+    return collect(CompactionPlugin.from_host(host))
 
 
 def summary_prompt(summary_run: Sequence[ModelMessage]) -> str:
@@ -588,7 +588,7 @@ async def test_configure_shows_the_settings_menu(
         settings={},
         save_settings=saved.append,
     )
-    plugin = load_plugin(CompactionPlugin, host).plugin
+    plugin = collect(CompactionPlugin.from_host(host)).plugin
     monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
     assert await plugin.configure() == shown
     assert saved == saves
@@ -812,7 +812,7 @@ async def test_a_finished_task_drops_its_background_summary() -> None:
         settings={'context_window': 10_000, 'protected_tokens': 0, 'background_compaction': True},
         tasks=lambda: tasks,
     )
-    plugin = load_plugin(CompactionPlugin, host)
+    plugin = collect(CompactionPlugin.from_host(host))
     assert isinstance(plugin.plugin, CompactionPlugin)
     chain = plugin.plugin.chain
     task = Agent(FunctionModel(model, stream_function=reply), deps_type=type(None), capabilities=plugin.capabilities)

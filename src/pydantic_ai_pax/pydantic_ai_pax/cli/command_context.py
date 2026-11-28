@@ -181,7 +181,7 @@ class CommandContext:
         adapter: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
         value: JsonValue = (
             raw
-            if key in STRING_SETTINGS or (key == 'sessions.naming_model' and raw != 'null')
+            if key in STRING_SETTINGS or (key in ('sessions.naming_model', 'decision_model') and raw != 'null')
             else adapter.validate_json(raw)
         )
         # Unset fields stay unset, so a field the user never chose keeps reading as Pax's default.
@@ -268,6 +268,8 @@ class CommandContext:
 
     def _when(self, key: str) -> str:
         when = 'Applies at next startup.' if key in ('display.splash', 'display.full_screen') else 'Applied.'
+        if key == 'decision_model':
+            when = 'Applies at next start or /reload.'
         if self.from_project(key):
             when += ' The project file sets it again at next start.'
         return when
