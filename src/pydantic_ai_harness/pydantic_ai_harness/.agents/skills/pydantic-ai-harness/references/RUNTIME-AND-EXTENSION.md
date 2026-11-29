@@ -689,6 +689,10 @@ Gotchas: root tools at `session.cwd` through `session_config`, not a static `Fil
 loop. Silence the warning with `warnings.filterwarnings('ignore', category=HarnessExperimentalWarning)`
 (importing `pydantic_ai_harness.experimental` itself does not warn).
 
+For a ready-made coding agent over ACP, Pax's `pax acp` (or `uvx pydantic-ai-pax acp`) serves its stock
+agent through this adapter, each session rooted at the folder the client opens and every file write and
+command sent to the client for approval.
+
 ## GitHub Agentic Workflows
 
 The gh-aw `pydantic-ai` engine runs a Pydantic AI agent in GitHub Actions on issues, PRs, or a schedule.

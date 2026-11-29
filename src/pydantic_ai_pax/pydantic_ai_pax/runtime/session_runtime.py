@@ -73,6 +73,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore, canonical_plugi
 from pydantic_ai_pax.errors import error_message
 from pydantic_ai_pax.models import login_names
 from pydantic_ai_pax.models.chains import settings_model as chain_settings_model
+from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.profiles import base_model, provider_of
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import (
@@ -339,6 +340,7 @@ def create_shell(
     models = ModelResolver(console=console, store=store, codex_providers=process.codex_providers)
     session.resolve_model = models.resolve
     session.expand_model = models.expand
+    session.saved_context_window = partial(saved_context_window, store)
     if session.model is None and agent.model is None:
         console.print('Add a model with /model add.', style=theme.color(theme.INFO))
 
@@ -1112,6 +1114,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.trust = self.session.trust
         child.resolve_model = self.session.resolve_model
         child.expand_model = self.session.expand_model
+        child.saved_context_window = self.session.saved_context_window
         child.model_settings = self.context.live_model_overrides(child.model or _model_label(self.agent))
         child.model_defaults = self.context.model_defaults(child.model or _model_label(self.agent))
         child.on_setup_error = self.capability_failed
@@ -1499,8 +1502,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     def show_model(self) -> None:
         """Show the model the next prompt runs on in the status row, forgetting the last one's window if it changed.
 
-        Its known window, a plugin model's taken from its `settings_from` provider, and the conversation's last
-        response's context (zero when empty) show until a turn on it measures them.
+        Its known window (one `/model settings` saved for it or a chain's first model, else a plugin model's from its
+        `settings_from` provider), and the conversation's last response's context (zero when empty) show until a
+        turn on it measures them.
         """
         if not self.turning:
             self.status.restore_text_age(self.session.messages)
@@ -1515,7 +1519,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             # A request left the window unresolved, as for a fallback model: the selected one's would be a guess.
             self.status.model_window = None
         elif (profiled := self._window_model()) is not None:
-            self.status.model_window = infer_model_profile(profiled).get('context_window')
+            saved = saved_context_window(self.context.store, chain_settings_model(self.context.store, model))
+            self.status.model_window = saved or infer_model_profile(profiled).get('context_window')
         else:
             assert isinstance(agent_model, Model), "only the agent's own `Model` gives no model to profile"
             self.status.model_window = agent_model.context_window
