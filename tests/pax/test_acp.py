@@ -160,6 +160,21 @@ async def test_terminal_auth_is_offered_to_clients_that_run_it(
     assert methods == (expected if terminal else [])
 
 
+async def test_the_agent_keeps_its_name_under_another_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under the deprecated `clai2` command, clients still see `pax`, and Terminal Auth names the command it opens."""
+    monkeypatch.setattr(pax_acp, 'command_name', lambda: 'clai2')
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
+        async with wire_agent(adapter) as (conn, _client):
+            response = await conn.initialize(
+                protocol_version=acp.PROTOCOL_VERSION,
+                client_capabilities=schema.ClientCapabilities(auth=schema.AuthCapabilities(terminal=True)),
+            )
+    assert response.agent_info is not None
+    assert response.agent_info.name == 'pax'
+    assert [method.name for method in response.auth_methods or ()] == ['Sign in with clai2']
+
+
 async def test_authenticate_needs_nothing_more(tmp_path: Path) -> None:
     """Credentials are read when a turn runs, so authenticating after the terminal sign-in just succeeds."""
     store = SettingsStore(tmp_path / 'config.db')
@@ -271,6 +286,8 @@ def test_a_fallback_chain_stops_acp_at_launch(
         (['acp', '--update'], '`acp` cannot be combined with --prompt'),
         (['acp', '--resume', 'abc'], '`acp` cannot be combined with --prompt'),
         (['acp', '-c'], '`acp` cannot be combined with --prompt'),
+        (['acp', '--session-id', 'abc'], '`acp` cannot be combined with --prompt'),
+        (['acp', '--fork-session'], '`acp` cannot be combined with --prompt'),
         (['acp', '--worktree'], '`acp` cannot be combined with --prompt'),
         (['acp', '-a', 'module:agent'], '`acp` cannot be combined with --prompt'),
         (['acp', '-x', 'sandbox'], '`acp` cannot be combined with --prompt'),
