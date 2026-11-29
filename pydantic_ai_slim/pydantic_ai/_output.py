@@ -126,7 +126,8 @@ def _isinstance_maybe_generic(value: object, type_: type[Any] | NewType) -> bool
     `isinstance(x, list[Bar])` raises `TypeError`; we fall back to the generic origin
     (here `list`), so union output resolution still matches the collection type when the
     element type can't be checked at runtime. A `TypedDict`, generic or not, matches a `dict`,
-    and a `NewType` matches the type it wraps.
+    a `NewType` matches the type it wraps, a `Union` matches any of its members, and a
+    `TypeAliasType` matches the type it aliases.
     """
     type_ = _utils.unwrap_annotated(type_)
     if get_origin(type_) is Literal:
@@ -143,11 +144,27 @@ def _isinstance_maybe_generic(value: object, type_: type[Any] | NewType) -> bool
         # `isinstance` can't check a `TypedDict`, nor the origin of a parametrized generic one;
         # its values are plain dicts.
         return isinstance(value, dict)
+    if typing_objects.is_typealiastype(type_):
+        # `isinstance` can't check a `TypeAliasType`; its values are instances
+        # of the type it aliases.
+        # For a subscripted generic alias, `type_` is a generic alias whose
+        # origin is the `TypeAliasType`, which the fallback below reaches by
+        # recursing on the origin.
+        return _isinstance_maybe_generic(value, type_.__value__)
+    if union_args := _utils.get_union_args(type_):
+        # `isinstance` can't check a `Union` (or a `X | Y`); a value matches
+        # it if it matches any member.
+        return any(_isinstance_maybe_generic(value, arg) for arg in union_args)
     try:
         return isinstance(value, type_)
     except TypeError:
         origin = get_origin(type_)
-        return origin is not None and isinstance(value, origin)
+        if origin is None:
+            return False
+        # The origin may itself be a `TypeAliasType` or another uncheckable
+        # form; recurse instead of calling `isinstance` on it directly,
+        # which would raise the same `TypeError`.
+        return _isinstance_maybe_generic(value, origin)
 
 
 def is_incomplete_json(error: BaseException | None) -> bool:

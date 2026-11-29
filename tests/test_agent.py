@@ -3065,7 +3065,7 @@ UnionAliasedIds = NewType('UnionAliasedIds', UnionIntsAlias[int])
 
 
 def union_aliased_ids_to_str(ids: UnionAliasedIds) -> str:
-    return f'ids {ids}'  # pragma: no cover
+    return f'ids {ids}'
 
 
 def recover_output_with_banana(
@@ -3092,7 +3092,7 @@ UNION_ALIASED_IDS_PICKED = json.dumps({'result': {'kind': 'union_aliased_ids_to_
 @pytest.mark.parametrize(
     'text,capabilities,expected',
     [
-        pytest.param(UNION_ALIASED_IDS_PICKED, [], [1, 2], id='picked'),
+        pytest.param(UNION_ALIASED_IDS_PICKED, [], 'ids [1, 2]', id='picked'),
         pytest.param(
             'not json', [Hooks(output_validate_error=recover_output_with_banana)], Banana(length=1), id='recovered'
         ),
@@ -3110,13 +3110,11 @@ def test_output_type_union_new_type_over_uncheckable_alias_member(
     capabilities: list[AbstractCapability[Any]],
     expected: Any,
 ):
-    """A union member whose `NewType` argument wraps a type that neither `isinstance` nor its origin can check, such as
-    a generic type alias, matches no value instead of raising `TypeError`. Picking it returns the validated argument
-    without running the function, and error recovery or a hook replacing the output with another member returns that
-    member.
-
-    The `picked` expectation is the current behavior, not a contract: #15113 tracks matching values against type
-    aliases, which would make the function run.
+    """A union member whose `NewType` argument wraps a type that neither
+    `isinstance` nor its origin can check, such as a generic type alias,
+    still matches values of the aliased type, so picking it runs the
+    function. Error recovery or a hook replacing the output with another
+    member returns that member.
     """
 
     def return_text(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -3128,6 +3126,99 @@ def test_output_type_union_new_type_over_uncheckable_alias_member(
         capabilities=capabilities,
     )
     assert agent.run_sync('Hello').output == expected
+
+
+UnionGenericAliasPoint = TypeAliasType('UnionGenericAliasPoint', UnionGenericPoint[T], type_params=(T,))
+
+
+def union_pipe_point_to_str(point: UnionPoint | None) -> str:
+    if point is None:
+        return 'pipe point none'
+    return f'pipe point {point["x"]},{point["y"]}'
+
+
+def union_alias_point_to_str(point: UnionGenericAliasPoint[int]) -> str:
+    return f'alias point {point["x"]}'
+
+
+@pytest.mark.parametrize(
+    'replaced_by_hook',
+    [
+        pytest.param(False, id='picked'),
+        pytest.param(True, id='replaced-by-hook'),
+    ],
+)
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'output_function,kind,data,argument,expected',
+    [
+        pytest.param(
+            union_pipe_point_to_str,
+            'union_pipe_point_to_str',
+            {'point': {'x': 1, 'y': 2}},
+            {'x': 1, 'y': 2},
+            'pipe point 1,2',
+            id='optional-arg',
+        ),
+        pytest.param(
+            union_pipe_point_to_str,
+            'union_pipe_point_to_str',
+            {'point': None},
+            None,
+            'pipe point none',
+            id='optional-none-arg',
+        ),
+        pytest.param(
+            union_alias_point_to_str,
+            'union_alias_point_to_str',
+            {'point': {'x': 1}},
+            {'x': 1},
+            'alias point 1',
+            id='generic-alias-arg',
+        ),
+    ],
+)
+def test_output_type_union_function_member_optional_and_generic_alias_arg(
+    output_type_factory: Callable[[Any], Any],
+    output_function: Callable[..., str],
+    kind: str,
+    data: dict[str, Any],
+    argument: Any,
+    expected: str,
+    replaced_by_hook: bool,
+):
+    """A union output picking an output function whose argument is
+    `Optional[...]` (the same union as `X | None`) or a generic type alias
+    runs the function, instead of raising `TypeError` because `isinstance`
+    can't check those types.
+
+    The function also runs when the model picks another member and a hook
+    replaces that output with the function's argument, which makes the
+    union resolve the member by value.
+    """
+
+    def replace_output_with_argument(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any) -> Any:
+        return argument
+
+    sent_kind, sent_data = ('Banana', {'length': 1.0}) if replaced_by_hook else (kind, data)
+
+    def return_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        text = json.dumps({'result': {'kind': sent_kind, 'data': sent_data}})
+        return ModelResponse(parts=[TextPart(content=text)])
+
+    agent = Agent(
+        FunctionModel(return_member),
+        output_type=output_type_factory([output_function, Banana]),
+        capabilities=[Hooks(before_output_process=replace_output_with_argument)] if replaced_by_hook else [],
+    )
+    result = agent.run_sync('Hello')
+    assert result.output == expected
 
 
 def test_output_type_union_text_fallback_invalid_data_retries():
