@@ -12774,7 +12774,7 @@ def test_dump_messages_keeps_the_reserved_namespace_of_tool_return_text_server_s
 async def _client_run_id_turn(
     agent: Agent[None, str], store: InMemoryConversationStore, run_input: RunAgentInput
 ) -> list[BaseEvent]:
-    """One stored turn that runs the agent with the request's `runId`, as the docs show."""
+    """One stored turn that runs the agent with the request's `runId` as its `run_id`."""
     adapter = AGUIAdapter(agent, run_input, conversation_store=store)
     return [event async for event in adapter.run_stream(run_id=adapter.run_input.run_id)]
 
