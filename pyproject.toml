@@ -233,7 +233,11 @@ dev = [
     "tavily-python>=0.5.0",
     "markdownify>=1.2",
     "inline-snapshot>=0.32.5",
-    "pytest>=9.0.3",
+    # pytest 9.1 drops a folder's `conftest.py` fixtures when a file from a parent folder sits between that
+    # folder's file arguments (pytest-dev/pytest#14635). pytest 9.2 fixes that, but stops pytest-xdist 3.8's
+    # `--dist=loadgroup` from grouping `xdist_group` tests (pytest-dev/pytest-xdist#1386).
+    # Lift the cap once a pytest-xdist release ships that fix (#15171).
+    "pytest>=9.0.3,<9.1",
     "pytest-codspeed>=4.1.1",
     "pytest-examples>=0.0.18",
     "pytest-mock>=3.14.0",
