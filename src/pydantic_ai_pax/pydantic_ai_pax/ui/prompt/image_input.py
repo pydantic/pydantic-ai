@@ -115,7 +115,7 @@ def windows_clipboard_images(powershell: str) -> list[BinaryContent]:
     """Read the Windows clipboard as base64 PNG, since Pillow in WSL sees only a Linux one."""
     argv = [powershell, '-NoProfile', '-NonInteractive', '-STA', '-Command', _WINDOWS_CLIPBOARD_PNG]
     try:
-        result = subprocess.run(argv, capture_output=True, timeout=30, check=False)
+        result = subprocess.run(argv, capture_output=True, timeout=10, check=False)
     except subprocess.TimeoutExpired as exc:
         raise ChildProcessError('powershell.exe timed out reading the Windows clipboard') from exc
     if result.returncode:
