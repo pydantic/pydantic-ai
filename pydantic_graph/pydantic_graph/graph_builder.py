@@ -1001,7 +1001,13 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                     # downstream joins can still associate with the same fork run.
                     downstream_fork_stack = fork_stack
                 return x.node_run_id, downstream_fork_stack
-        raise RuntimeError('Parent fork run not found')  # pragma: no cover
+        raise RuntimeError(
+            f'Join {join_id!r} has parent fork {parent_fork_id!r}, but no run of {parent_fork_id!r} encloses this'
+            f" point of the run: the enclosing forks are {[item.fork_id for item in fork_stack]!r}. Set the join's"
+            ' `parent_fork_id` to a fork whose run encloses every item that reaches the join. If a map sets'
+            f" `downstream_join_id={join_id!r}`, that run must also enclose the map's items, or the map's"
+            " `downstream_join_id` must name a join whose parent fork's run does."
+        )
 
     def _get_completed_fork_runs(
         self,
