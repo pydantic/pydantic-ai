@@ -2942,31 +2942,60 @@ _INSTALL = re.compile(
     r'(?:\bpip3? install\b|\buv tool install\b|\buvx\b|\bpipx\b|\buv run\b[^\n;&|]*?--with[= ]|(?<!\S)--with[= ])'
     r'[^\n;&|]*'
 )
+# One of the two locks, from the checkout, from `setup-douwebot-tools`' own path, or from the copy
+# `publish-review` fetches.
 _LOCKED_INSTALL_FORM = re.compile(
-    r'pip install (?:--quiet )?--require-hashes --no-deps (?:--(?:target \S+|user) )?'
-    r'-r "?(?:\S*/)?(?:telemetry-)?requirements\.txt"?'
+    r'pip install (?:--quiet )?--require-hashes --no-deps (?:--(?:target \S+|user) )?-r '
+    r'(?:\.github/scripts/(?:telemetry-)?requirements\.txt'
+    r'|"\$GITHUB_ACTION_PATH/\.\./\.\./scripts/requirements\.txt"|"\$RUNNER_TEMP/requirements\.txt")'
 )
 _LOCK_INSTALL_PATH = re.compile(r'-r (\.github/scripts/\S*requirements\.txt)')
-# Every install that takes no `.github/scripts` dependency, matched by `re.search`, with why it installs by name.
+# Every install that takes no `.github/scripts` dependency, with why it installs by name. Each pattern matches
+# the whole install and names each package it takes, so a package added to the install fails the test.
 _UNLOCKED_INSTALLS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r'"pydantic-ai-harness\[coder\]=='), 'the gh-aw engine runtime, which the engine definition pins'),
-    (re.compile(r'"logfire>='), 'Logfire for the gh-aw engine runtime, from the same engine definition'),
-    (re.compile(r"'pydantic-ai-slim\[logfire,retries\]>="), 'the gh-aw shim runtime that stage-gh-aw-agent.sh stages'),
     (
-        re.compile(r' dist/(?:bleeding/)?\*\.(?:whl|tar\.gz)$|/clai2-web-dist/'),
+        re.compile(
+            r'pip install --quiet --user --disable-pip-version-check "pydantic-ai-harness\[coder\]==[^"]+"'
+            r' "pydantic-ai-pax==[^"]+" "pydantic-ai-slim\[[a-z,]+\]>=[^"]+" "cryptography>=[^"]+"'
+            r'(?: "logfire>=[^"]+")?'
+        ),
+        'the gh-aw engine runtime, which the engine definition pins',
+    ),
+    (
+        re.compile(r'pip install --quiet --user --disable-pip-version-check "logfire>=[^"]+"'),
+        'Logfire for the gh-aw engine runtime, from the same engine definition',
+    ),
+    (
+        re.compile(
+            r"pip install --quiet --user --disable-pip-version-check 'pydantic-ai-slim\[logfire,retries\]>=[^']+'"
+            r" 'fastmcp-slim\[client\]>=[^']+' 'mcp>=[^']+' 'opentelemetry-exporter-otlp-json-file>=[^']+'"
+        ),
+        'the gh-aw shim runtime that stage-gh-aw-agent.sh stages',
+    ),
+    (
+        re.compile(
+            r'pip install --python "[^"]+" (?:dist/(?:bleeding/)?\*\.(?:whl|tar\.gz)'
+            r'|--no-deps --reinstall "\$RUNNER_TEMP"/clai2-web-dist/\*\.\$kind)'
+        ),
         'a smoke install of the packages the run built',
     ),
-    (re.compile(r'"browser-use>='), 'a test dependency of one ci.yml job'),
+    (re.compile(r'pip install --no-config "browser-use>=[^"]+"'), 'a test dependency of one ci.yml job'),
     (
-        re.compile(r'^--with "fastmcp(?:-slim)?\$\{\{ matrix\.fastmcp\.spec \}\}"$'),
+        re.compile(r'--with "fastmcp(?:-slim)?\$\{\{ matrix\.fastmcp\.spec \}\}"'),
         'the FastMCP versions of the MCP test matrix',
     ),
-    (re.compile(r'\bhatchling\b'), 'hatchling, to read the package versions'),
-    (re.compile(r'^uvx twine '), 'twine, to check the built distributions'),
-    (re.compile(r'^uvx tinicly '), 'tinicly, to check the docs'),
-    (re.compile(r'--from opensandbox-server=='), 'the OpenSandbox server a live sandbox test starts'),
-    (re.compile(r'^uv tool install pre-commit$'), 'pre-commit, for the checks of the @claude job'),
-    (re.compile(r'^uv tool install ripgrep '), 'ripgrep, for the agent sandbox'),
+    (
+        re.compile(r'uv tool install --with uv-dynamic-versioning hatchling|uvx hatchling version\)'),
+        'hatchling, to read the package versions',
+    ),
+    (re.compile(r'uvx twine check --strict dist/\*'), 'twine, to check the built distributions'),
+    (re.compile(r'uvx tinicly docs --check'), 'tinicly, to check the docs'),
+    (
+        re.compile(r'uvx --from opensandbox-server==\S+ opensandbox-server\)'),
+        'the OpenSandbox server a live sandbox test starts',
+    ),
+    (re.compile(r'uv tool install pre-commit'), 'pre-commit, for the checks of the @claude job'),
+    (re.compile(r'uv tool install ripgrep --force --quiet'), 'ripgrep, for the agent sandbox'),
 ]
 
 
@@ -3007,11 +3036,12 @@ def test_every_install_takes_a_requirements_lock_or_has_a_listed_reason():
             if _LOCKED_INSTALL_FORM.fullmatch(install):
                 locked_installs += 1
                 continue
-            reasons = {reason for pattern, reason in _UNLOCKED_INSTALLS if pattern.search(install)}
+            reasons = {reason for pattern, reason in _UNLOCKED_INSTALLS if pattern.fullmatch(install)}
             assert reasons, (
                 f'{file_name}: `{install}` installs by name. Add the package to `.github/scripts/requirements.in`, '
                 'recompile `requirements.txt` with the command in its header, and install it with '
-                '`pip install --require-hashes --no-deps -r`.'
+                '`pip install --require-hashes --no-deps -r`. For a tool no script imports, add an '
+                '`_UNLOCKED_INSTALLS` entry that matches the whole install and says why.'
             )
             reasons_used |= reasons
     assert reasons_used == {reason for _, reason in _UNLOCKED_INSTALLS}
