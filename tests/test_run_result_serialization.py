@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import UUID
 
+import httpx2
 import pytest
 from inline_snapshot import snapshot
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -32,6 +37,7 @@ from pydantic_ai.capabilities import ProcessHistory
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.messages import ModelRequest, TextPart, UserPromptPart
+from pydantic_ai.models import ModelRequestParameters, ModelSettings, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.result import StreamedRunResult
@@ -313,6 +319,150 @@ async def test_cancelling_after_the_output_arrived_still_settles() -> None:
         await streamed.cancel()
 
         assert streamed.result.output == 'settled'
+
+
+@dataclass
+class _LiveTransportStream(StreamedResponse):
+    """Streams 'hello ', then blocks until closed, like a live HTTP stream."""
+
+    _closed: bool = False
+
+    async def _get_event_iterator(self) -> AsyncIterator[Any]:
+        for event in self._parts_manager.handle_text_delta(vendor_part_id=0, content='hello '):
+            yield event
+        while not self._closed:
+            await asyncio.sleep(0.01)
+        raise httpx2.ReadError('connection closed')
+
+    async def close_stream(self) -> None:
+        self._closed = True
+
+    @property
+    def model_name(self) -> str:
+        return 'live'
+
+    @property
+    def provider_name(self) -> str:
+        return 'live'
+
+    @property
+    def provider_url(self) -> str | None:
+        return None
+
+    @property
+    def timestamp(self) -> datetime:
+        return datetime.now(tz=UTC)
+
+
+class _LiveModel(TestModel):
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        yield _LiveTransportStream(model_request_parameters=model_request_parameters)
+
+
+@pytest.mark.parametrize('model', [_LiveModel(), TestModel(custom_output_text='hello world')])
+async def test_get_output_after_cancel_has_no_output_to_settle(model: TestModel) -> None:
+    agent = Agent(model)
+
+    async with agent.run_stream('q') as result:
+        assert await anext(result.stream_text(delta=True, debounce_by=None)) == 'hello '
+        await result.cancel()
+        assert result.response.state == 'interrupted'
+
+        # Settling directly is refused:
+        with pytest.raises(UserError, match='cancelled before it produced an output'):
+            _ = result.result
+
+        # Calling get_output() after cancel must also raise UserError rather than settling:
+        with pytest.raises(UserError, match='cancelled before it produced an output'):
+            await result.get_output()
+
+        # result remains refused after get_output():
+        with pytest.raises(UserError, match='cancelled before it produced an output'):
+            _ = result.result
+
+
+async def test_stream_output_with_midstream_cancel_refuses_settling() -> None:
+    agent = Agent(TestModel(custom_output_text='hello world'))
+
+    async with agent.run_stream('q') as result:
+        stream = result.stream_output(debounce_by=None)
+        await anext(stream)
+        await result.cancel()
+        assert result.response.state == 'interrupted'
+
+        # Continuing stream_output after cancel must not validate or cache final output
+        async for _ in stream:
+            pass
+
+        with pytest.raises(UserError, match='cancelled before it produced an output'):
+            _ = result.result
+
+
+@pytest.mark.parametrize('cancel_while_awaiting', [True, False])
+async def test_cancelling_while_final_output_validator_awaits_preserves_settling_and_completion(
+    cancel_while_awaiting: bool,
+) -> None:
+    """Natural provider completion during output validation must preserve normal finalization and completion callback."""
+    validator_entered = asyncio.Event()
+    validator_release = asyncio.Event()
+    completion_calls = 0
+
+    agent = Agent(TestModel(custom_output_text='answer'), instructions='Be helpful.')
+
+    @agent.output_validator
+    async def slow_validator(ctx: RunContext, output: str) -> str:
+        if not ctx.partial_output:
+            validator_entered.set()
+            await validator_release.wait()
+        return output
+
+    async with agent.run_stream('test') as streamed:
+        orig_on_complete = streamed._on_complete  # pyright: ignore[reportPrivateUsage]
+
+        async def counting_on_complete():
+            nonlocal completion_calls
+            completion_calls += 1
+            if orig_on_complete is not None:
+                await orig_on_complete()
+
+        streamed._on_complete = counting_on_complete  # pyright: ignore[reportPrivateUsage]
+
+        task = asyncio.create_task(streamed.get_output())
+        await validator_entered.wait()
+        assert streamed.response.state == 'complete'
+
+        if cancel_while_awaiting:
+            await streamed.cancel()
+
+        validator_release.set()
+        output = await task
+
+        assert output == 'answer'
+        assert streamed.result.output == 'answer'
+        assert completion_calls == 1
+        assert len([m for m in streamed.all_messages() if isinstance(m, ModelResponse)]) == 1
+
+
+async def test_cancelling_after_natural_completion_with_valid_none_output() -> None:
+    """A valid None output validated after natural completion still settles when cancelled defensively."""
+
+    def none_lookup(ctx: RunContext, key: Any) -> None:
+        return None
+
+    agent: Agent[None, None] = Agent(TestModel(), output_type=none_lookup)
+
+    async with agent.run_stream('test') as streamed:
+        output = await streamed.get_output()
+        assert output is None
+        await streamed.cancel()
+        assert streamed.result.output is None
 
 
 @pytest.mark.parametrize('method', ['stream_text', 'stream_text_delta', 'stream_response'])

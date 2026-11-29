@@ -127,7 +127,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
             except (ValidationError, exceptions.ModelRetry):
                 pass
 
-        if self._raw_stream_response.final_result_event is not None:  # pragma: no branch
+        if self._raw_stream_response.final_result_event is not None and not self._is_interrupted():  # pragma: no branch
             response = self.response
             # Final validation with allow_partial=False (the default).
             # We always yield the final result even if the content matches the last partial yield, because:
@@ -273,14 +273,30 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         """Get the timestamp of the response."""
         return self._raw_stream_response.timestamp
 
+    def _is_interrupted(self) -> bool:
+        return self.response.state == 'interrupted' or (self.cancelled and not self._output_validated)
+
     async def get_output(self) -> OutputDataT:
         """Stream the whole response, validate the output and return it."""
+        if self._is_interrupted():
+            raise exceptions.UserError(
+                'The stream was cancelled before it produced an output, so this run has no settled '
+                'result. The messages recorded up to the interruption are still available from '
+                '`all_messages()`.'
+            )
         if self._output_validated:
             return deepcopy(cast(OutputDataT, self._cached_output))
 
         # Iterate through any stream events
         async for _ in self:
             pass
+
+        if self._is_interrupted():
+            raise exceptions.UserError(
+                'The stream was cancelled before it produced an output, so this run has no settled '
+                'result. The messages recorded up to the interruption are still available from '
+                '`all_messages()`.'
+            )
 
         # Final validation with `allow_partial=False` (default)
         self._cached_output = await self.validate_response_output(self.response)
@@ -294,7 +310,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         so by then `_cached_output` holds it. Cancelling does not: it marks the stream complete
         without a final response, and there is no output to settle on.
         """
-        if self._cached_output is None and self.cancelled:
+        if self.response.state == 'interrupted' or not self._output_validated:
             raise exceptions.UserError(
                 'The stream was cancelled before it produced an output, so this run has no settled '
                 'result. The messages recorded up to the interruption are still available from '
@@ -1069,15 +1085,16 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
     async def _marked_completed(self, message: _messages.ModelResponse | None = None) -> None:
         from ._instrumentation import current_otel_traceparent
 
-        if self.is_complete:
-            return
-        self.is_complete = True
-        self._traceparent_value = current_otel_traceparent()
-        if message is not None:
-            self._record_response(message)
-        if self._on_complete is not None:
+        if not self.is_complete:
+            self.is_complete = True
+            self._traceparent_value = current_otel_traceparent()
+            if message is not None:
+                self._record_response(message)
+        if self._on_complete is not None and (message is None or message.state != 'interrupted'):
             try:
-                await self._on_complete()
+                on_complete = self._on_complete
+                self._on_complete = None
+                await on_complete()
             # `BaseException`, as a run cancelled while it finishes didn't finish either.
             except BaseException:
                 self._completion_raised = True
