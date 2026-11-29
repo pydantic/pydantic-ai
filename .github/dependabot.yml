@@ -8,6 +8,15 @@ updates:
   package-ecosystem: npm # zizmor: ignore[dependabot-cooldown] -- Security-only updates; cooldown applies only to version updates.
   schedule:
     interval: monthly
+# OpenCode bumps stay deliberate: the douwebot scripts parse the output of the version `package.json` pins.
+- directory: /.github/actions/setup-douwebot-tools
+  labels:
+  - dependencies
+  - pkg:core
+  open-pull-requests-limit: 0
+  package-ecosystem: npm # zizmor: ignore[dependabot-cooldown] -- Security-only updates; cooldown applies only to version updates.
+  schedule:
+    interval: monthly
 - cooldown:
     default-days: 7
   directories: [/, /.github/scripts]
