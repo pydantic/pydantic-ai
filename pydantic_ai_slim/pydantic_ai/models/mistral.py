@@ -1013,9 +1013,10 @@ class MistralStreamedResponse(StreamedResponse):
         yield from self._handle_tool_call_deltas(choice.delta.tool_calls or [])
 
     def _map_text_delta(self, text: str) -> Iterator[ModelResponseStreamEvent]:
-        # Attempt to produce an output tool call from the received text
+        # When text output is allowed, content is the text answer, as in `MistralModel._process_response`.
+        # Otherwise, attempt to produce an output tool call from the received text.
         output_tools = {c.name: c for c in self.model_request_parameters.output_tools}
-        if output_tools:
+        if output_tools and not self.model_request_parameters.allow_text_output:
             self._delta_content += text
             # TODO: Port to native "manual JSON" mode
             maybe_tool_call_part = self._try_get_output_tool_from_text(self._delta_content, output_tools)

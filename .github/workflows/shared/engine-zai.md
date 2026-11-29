@@ -13,8 +13,8 @@
 # recheck in `shared/provider-health.md` reports `account=backup`, else `ZAI_API_KEY`.
 # Z.AI Coding Plan exposes an Anthropic-compatible API at https://api.z.ai/api/anthropic.
 #
-# The public definition installs its published runtime. The repository policy is
-# staged outside the checkout and selected through the public PAI_AGENT seam.
+# The published runtime installs from the default branch's `engine-zai-requirements.txt`, in `steps:` below. The
+# repository policy is staged outside the checkout and selected through the public PAI_AGENT seam.
 #
 # Required repo variable:
 #   GH_AW_ZAI_MODEL — unchanged model ID, prefixed with anthropic/ by each workflow.
@@ -31,6 +31,21 @@ imports:
   - pydantic/pydantic-ai/src/pydantic_ai_harness/gh-aw/pydantic.md@2300ce936fe21676e62225171db8a04450acc117
 runtimes:
   uv: {}
+# gh-aw runs `steps:` after `Setup Python` and before the engine definition's pre-agent steps.
+# The engine's `Preinstall Pydantic AI coder agent` then finds every package it installs.
+steps:
+  - name: Install the engine runtime from its hash-locked requirements
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+    run: |
+      set -euo pipefail
+      # Without `ref`, the contents API serves the default branch, as for the provider-health script.
+      gh api -H 'Accept: application/vnd.github.raw+json' \
+        "repos/${GITHUB_REPOSITORY}/contents/.github/workflows/shared/engine-zai-requirements.txt" \
+        > "$RUNNER_TEMP/engine-zai-requirements.txt"
+      # -P keeps the checkout off sys.path. Only wheels install, so nothing is built.
+      python3 -P -m pip install --quiet --user --disable-pip-version-check \
+        --require-hashes --no-deps --only-binary :all: -r "$RUNNER_TEMP/engine-zai-requirements.txt"
 # Keep existing configurable budgets. AWF also has a fixed 10,000-credit cap.
 # Pricing here measures API-equivalent usage, not Coding Plan quota or charges.
 max-ai-credits: -1
@@ -166,9 +181,6 @@ safe-outputs:
         if: always() && steps.detector_checkout.outcome == 'success'
         continue-on-error: true
         uses: ./.gh-aw-detector/.github/actions/setup-douwebot-tools
-        env:
-          # The install has no lockfile. Skip dependency releases younger than 3 days, as gh-aw's Claude CLI install did.
-          NPM_CONFIG_MIN_RELEASE_AGE: '3'
       # A missing verdict concludes as a warning. Stop before the 20-minute job limit so it can.
       - name: Run OpenCode threat detection
         id: detection_agentic_execution
