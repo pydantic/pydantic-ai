@@ -14,7 +14,7 @@ pre-agent-steps:
   - name: Install repository workflow policy
     id: workflow-policy
     run: bash .github/scripts/stage-gh-aw-agent.sh
-  # Install ripgrep and expose uv+rg inside the AWF chroot.
+  # Expose rg and uv inside the AWF chroot. The engine runtime lock (`engine-zai.md`) installs rg.
   # AWF auto-merges /opt/hostedtoolcache/**/bin into the container PATH
   # and also reads $GITHUB_PATH entries added before the engine step.
   - name: Install tools for AWF sandbox (ripgrep)

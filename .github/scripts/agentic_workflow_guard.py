@@ -809,9 +809,10 @@ def check_engine_runtime_lock(lock: Path) -> list[Violation]:
         Violation(
             str(lock),
             'engine-runtime-lock',
-            'The agent job must fetch `.github/workflows/shared/engine-zai-requirements.txt` from the default '
-            f'branch and run `{shlex.join(ENGINE_RUNTIME_INSTALL)}` before any other package install. '
-            'Keep that step in `shared/engine-zai.md` and recompile.',
+            'The agent job must install `.github/workflows/shared/engine-zai-requirements.txt`, fetched from the '
+            'default branch, with `--require-hashes --no-deps`, wheels only, before any other package '
+            'install. Keep the `Install the engine runtime from its hash-locked requirements` step of '
+            '`shared/engine-zai.md` as it is and recompile.',
         )
     ]
 
