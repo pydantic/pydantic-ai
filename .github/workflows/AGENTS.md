@@ -36,6 +36,8 @@ previous label-as-switch design left a window in which a push got *neither* revi
 checked again when `CI` passes; a label or dispatch must be repeated. Nothing removes the
 `final-review` label: to retry a skipped request, remove and reapply it. A head that
 already has a `CI Review` is not reviewed again.
+An approval or `final-review` label requests a review only on a pull request into the default
+branch.
 
 `CI Review` starts on `workflow_run`, `pull_request_review`, `pull_request` (the
 `final-review` label) and `workflow_dispatch`. `workflow_run` and `workflow_dispatch`
@@ -205,6 +207,12 @@ to read the same events again, at most 3 hours back. When no sweep succeeds for 
 the guard never judges the older events. A close lands up to one interval after its event, later
 when GitHub delays the schedule.
 
+# Scripts' Python dependencies install from a hash-locked file
+
+To add a package a script needs, add it to `.github/scripts/requirements.in`, recompile
+`requirements.txt` with the command in its header, and install it with
+`pip install --require-hashes --no-deps -r .github/scripts/requirements.txt`.
+
 # `Protect .github` keeps external changes out of this directory
 
 `protect-github-dir.yml` fails a PR that changes anything under `.github/` unless its
@@ -214,10 +222,12 @@ maintainer carries legitimate ones forward in their own PR (#7024 is the case th
 prompted the guard).
 
 **`Gate: .github changes by a maintainer` is the merge gate for `.github/`.** `PR Review Gates`
-publishes that commit status from default-branch `review_gates.py`, with the same rule as this
-guard. It blocks only once the `main` ruleset lists it as a required status check; until then it is
-advisory. The guard job, `.github Directory Guard`, reports the same verdict early and posts the
-explanation, but the PR's own copy runs it.
+publishes that commit status from default-branch `review_gates.py`. It applies this guard's author
+rule and also checks who pushed each change; see
+[PR metadata gates enforce the merge bar](#pr-metadata-gates-enforce-the-merge-bar). It blocks only
+once the `main` ruleset lists it as a required status check; until then it is advisory. The guard
+job, `.github Directory Guard`, reports the author verdict early and posts the explanation, but the
+PR's own copy runs it.
 
 A required check must also report on every merge group, or the queue waits until the check times
 out. The guard therefore runs on `merge_group` and passes there without reading anything: each PR
@@ -272,7 +282,18 @@ GitHub matches required checks by job name, even across workflows and event type
 
 `Gate: .github changes by a maintainer` fails a PR that changes a file under `.github/`, or renames
 one out of it, unless its author is a `User` with `write` or `admin` permission, or `dependabot[bot]`.
-It applies at every size. `Gate: clean douwebot approval` requires a clean douwebot approval for M/L/XL.
+It also fails when the head still carries such a change from a push by any other account. The
+repository activity log names the account behind each push, whether it came from `git push` or the
+API; a commit's author and committer name only whoever wrote the commit. A push counts for a file only
+when it changed the file and the head still differs from the file before that push. A merge of the
+base branch that changes only other files, or a push a later push reverts, does not count. A merge
+that combines the base branch's change to a file with the pull request's own change to that file
+does count. Once an account that may not change `.github/` pushes a change to a file there, the gate
+fails while the head's copy of that file differs from its content before that push: to keep the
+change, move it to a branch a maintainer pushes, and restoring the file also clears the failure.
+The log must trace the branch back to its creation or to a commit on its base, or the
+gate fails. It applies at every size.
+`Gate: clean douwebot approval` requires a clean douwebot approval for M/L/XL.
 The status fails until exactly one size label matches the shared PR Bots calculation; changing a label cannot
 lower the computed bar. PR Bots recalculates on open, push and PR edits, including base-branch changes.
 PR Bots labels only a trusted pull request; see
@@ -637,6 +658,19 @@ Leave it unset in pydantic/pydantic-ai: unset, each job runs on its fallback lab
 The release and docs-deploy jobs run only in pydantic/pydantic-ai, so a tag pushed to a copy
 starts none of them.
 
+# `PRIORITY_SLA_POST` turns on the scheduled priority SLA comments
+
+`priority-sla.yml` comments on each open P1 or P2 issue that sat past its window.
+`issue_pr_attention_monitor.py` → `priority_sla` holds the rules that decide which issues are due.
+
+- A scheduled run posts only when the `PRIORITY_SLA_POST` repository variable is `true`.
+- Unset or any other value makes a scheduled run a dry run. Its summary lists the comments it
+  would post, and it posts nothing.
+- A manual run ignores the variable. It posts only when its `dry_run` input is off.
+
+Edit the variable under **Settings → Secrets and variables → Actions → Variables**. The next
+scheduled run reads the new value without a pull request.
+
 # Code owners review dependency, CI config and durable runtime changes
 
 `.github/CODEOWNERS` owns three scopes:
@@ -675,7 +709,7 @@ v1.3.1 grants `id-token: write` to every lock's `activation` and `conclusion` jo
 gh-aw emits admission steps only when `aw.json` sets `"admission": true` or a source sets `on.admission`.
 Neither is set here, so no step in these locks mints a token.
 `shared/engine-zai.md` sets `max-ai-credits: -1`; AWF accepts that value only from v0.29.1.
-`shared/engine-zai.md` imports the public Pydantic AI engine and explicitly pins runtime 0.70.0. Keep each workflow's
+`shared/engine-zai.md` imports the public Pydantic AI engine and explicitly pins runtime 0.76.0. Keep each workflow's
 root engine block model-only; the shared import owns identity and credentials.
 Each workflow reads its model from the `GH_AW_ZAI_MODEL` repository variable.
 Keep `GH_AW_MODEL` on `glm-5.3-flash`, so a lock from before #14254 cannot reach `glm-5.4`.

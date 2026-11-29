@@ -31,6 +31,7 @@ if TYPE_CHECKING:
         PruneToolResults,
         RelevanceCompaction,
         ReportContextUsage,
+        ResetCompaction,
         SlidingWindowCompaction,
         SummarizingCompaction,
         TieredCompaction,
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
     from .current_time import CurrentTime
     from .day_ai import DayAI
     from .daytona_sandbox import DaytonaSandbox, DaytonaSandboxBackend
+    from .dbos import DBOSDurability
     from .deny_unanswered import DenyUnanswered
     from .detect_loops import DetectLoops
     from .docker_container import DockerContainer, DockerContainerBackend
@@ -84,6 +86,7 @@ if TYPE_CHECKING:
     from .pixeltable import Pixeltable
     from .planning import Planning
     from .posthog import PostHog
+    from .prefect import PrefectDurability
     from .prompt_injection_defender import PromptInjectionDefender
     from .pydantic_ai_docs import PydanticAIDocs
     from .pylon import Pylon
@@ -107,12 +110,14 @@ if TYPE_CHECKING:
     from .step_persistence import StepPersistence
     from .sub_agents import SubAgent, SubAgents
     from .system_reminders import SystemReminders
+    from .temporal import TemporalDurability
     from .tool_bridge import ToolBridge
     from .tool_budgets import ToolBudgets
     from .tool_call_judge import ToolCallJudge
     from .tool_output_limits import ToolOutputLimits
     from .trajectory_judge import TrajectoryJudge
     from .warn_on_cache_busts import WarnOnCacheBusts
+    from .work_log import WorkLog
     from .wrap_up_at_limits import DEFAULT_WRAP_UP_PROMPT, WrapUpAtLimits, wrapped_up_by
     from .youdotcom import YouResearch, YouSearch
 
@@ -153,6 +158,7 @@ __all__ = [
     'DayAI',
     'DaytonaSandbox',
     'DaytonaSandboxBackend',
+    'DBOSDurability',
     'DeduplicateFileReads',
     'DenyUnanswered',
     'DetectLoops',
@@ -201,6 +207,7 @@ __all__ = [
     'Pixeltable',
     'Planning',
     'PostHog',
+    'PrefectDurability',
     'PromptInjectionDefender',
     'PruneToolResults',
     'PydanticAIDocs',
@@ -218,6 +225,7 @@ __all__ = [
     'RepoContext',
     'RequireVerification',
     'Researcher',
+    'ResetCompaction',
     'SSHWorkspace',
     'SSHWorkspaceBackend',
     'Shell',
@@ -237,6 +245,7 @@ __all__ = [
     'SubAgents',
     'SummarizingCompaction',
     'SystemReminders',
+    'TemporalDurability',
     'TieredCompaction',
     'ToolBridge',
     'ToolBudgets',
@@ -246,6 +255,7 @@ __all__ = [
     'TrajectoryJudge',
     'WarnNearLimits',
     'WarnOnCacheBusts',
+    'WorkLog',
     'WrapUpAtLimits',
     'wrapped_up_by',
     'YouResearch',
@@ -284,6 +294,7 @@ _LAZY_EXPORTS = {
     'DayAI': 'day_ai',
     'DaytonaSandbox': 'daytona_sandbox',
     'DaytonaSandboxBackend': 'daytona_sandbox',
+    'DBOSDurability': 'dbos',
     'DeduplicateFileReads': 'compaction',
     'DEFAULT_CROSS_MODEL_NOTICE': 'label_cross_model_history',
     'DEFAULT_REFINE_OUTPUT_INSTRUCTIONS': 'refine_output',
@@ -335,6 +346,7 @@ _LAZY_EXPORTS = {
     'Pixeltable': 'pixeltable',
     'Planning': 'planning',
     'PostHog': 'posthog',
+    'PrefectDurability': 'prefect',
     'PromptInjectionDefender': 'prompt_injection_defender',
     'PruneToolResults': 'compaction',
     'PydanticAIDocs': 'pydantic_ai_docs',
@@ -352,6 +364,7 @@ _LAZY_EXPORTS = {
     'ReportToolErrors': 'report_tool_errors',
     'RequireVerification': 'require_verification',
     'Researcher': 'researcher',
+    'ResetCompaction': 'compaction',
     'Shell': 'shell',
     'Skills': 'skills',
     'SlidingWindowCompaction': 'compaction',
@@ -371,6 +384,7 @@ _LAZY_EXPORTS = {
     'SubAgents': 'sub_agents',
     'SummarizingCompaction': 'compaction',
     'SystemReminders': 'system_reminders',
+    'TemporalDurability': 'temporal',
     'TieredCompaction': 'compaction',
     'ToolBridge': 'tool_bridge',
     'ToolBudgets': 'tool_budgets',
@@ -380,6 +394,7 @@ _LAZY_EXPORTS = {
     'TrajectoryJudge': 'trajectory_judge',
     'WarnNearLimits': 'compaction',
     'WarnOnCacheBusts': 'warn_on_cache_busts',
+    'WorkLog': 'work_log',
     'WrapUpAtLimits': 'wrap_up_at_limits',
     'wrapped_up_by': 'wrap_up_at_limits',
     'YouResearch': 'youdotcom',
