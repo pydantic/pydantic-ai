@@ -1225,7 +1225,7 @@ async def test_stream_text_not_allowed_content_is_text(
     async with agent.run_stream('User prompt value', model=stream_model) as result:
         assert await result.get_output() == CityLocation(city='Paris', country='France')
     assert result.all_messages()[1].parts == [TextPart(content=content)]
-    assert len(get_mock_chat_completion_kwargs(stream_client)) == requests
+    assert [kwargs['tool_choice'] for kwargs in get_mock_chat_completion_kwargs(stream_client)] == ['any'] * requests
 
     run_client = MockMistralAI.create_mock(
         [
@@ -1237,7 +1237,7 @@ async def test_stream_text_not_allowed_content_is_text(
     run_result = await agent.run('User prompt value', model=run_model)
     assert run_result.output == CityLocation(city='Paris', country='France')
     assert run_result.all_messages()[1].parts == [TextPart(content=content)]
-    assert len(get_mock_chat_completion_kwargs(run_client)) == requests
+    assert [kwargs['tool_choice'] for kwargs in get_mock_chat_completion_kwargs(run_client)] == ['any'] * requests
 
 
 async def test_stream_result_type_primitif_dict(allow_model_requests: None):
