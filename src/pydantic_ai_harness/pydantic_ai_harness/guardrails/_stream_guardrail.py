@@ -211,8 +211,8 @@ class StreamGuardrail(AbstractCapability[AgentDepsT]):
     argument to a run, `node.stream()` under `iter()`, and UI adapters. A
     [`ModelResponseRejectedEvent`][pydantic_ai.messages.ModelResponseRejectedEvent] passes with its
     response's text, thinking and tool-call parts left out, as the stream already carried what the
-    guard released of them, and with its retry feedback's `content`, which can quote them, left
-    empty. A `ProcessEventStream`
+    guard released of them, and with what can quote them, its response's `provider_details` and its
+    retry feedback's `content`, left empty. A `ProcessEventStream`
     capability and an `on_event` hook see each event before the guard, so they are not screened.
     `run_stream()` is not screened: its `stream_text()`, `stream_output()` and `stream_response()`
     read the accumulated response, which never carries a replacement and can hold the start of a
@@ -268,13 +268,15 @@ class StreamGuardrail(AbstractCapability[AgentDepsT]):
             if isinstance(event, ModelResponseRejectedEvent):
                 # The verdicts apply to the part events, so the rejected response's own parts are as the model
                 # streamed them: a value the guard redacted, or a part cut short before the guard saw it complete.
-                # Retry feedback can quote them, like a `ModelRetry` message or an output validation error's `input`;
-                # the retry sends the model the feedback the history holds, not this copy.
+                # Retry feedback and provider details can quote them, like a `ModelRetry` message, an output
+                # validation error's `input` or the logprobs of an OpenAI Chat model; the history keeps them, and the
+                # retry sends the model the feedback the history holds, not this copy.
                 parts = [part for part in event.response.parts if not _is_part(part)]
                 reason = event.reason
                 if isinstance(reason, RetryFeedbackPart):
                     reason = replace(reason, content='')
-                event = replace(event, response=replace(event.response, parts=parts), reason=reason)
+                response = replace(event.response, parts=parts, provider_details=None)
+                event = replace(event, response=response, reason=reason)
             for released in await hold.feed(event):
                 yield released
         for released in await hold.finish():

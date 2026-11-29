@@ -28,6 +28,7 @@ from pydantic_ai.messages import (
     PartEndEvent,
     PartStartEvent,
     RetryFeedbackPart,
+    RetryInfo,
     TextPart,
     TextPartDelta,
     ThinkingPart,
@@ -556,6 +557,31 @@ class TestStreamGuardrail:
             if isinstance(part, RetryFeedbackPart)
         )
         assert 'SSN 123' in repr(retry.content)
+
+    async def test_a_rejected_response_reaches_the_caller_without_its_provider_details(self):
+        """Provider details can quote the response, like the token strings `openai_logprobs` streams with a Chat model.
+
+        The `ModelResponseRejectedEvent` leaves them out with the parts; the history keeps the response as streamed.
+        """
+        response = ModelResponse(
+            parts=[TextPart('SSN 123')], provider_details={'logprobs': [{'token': 'SSN', 'logprob': -0.1}]}
+        )
+        reason = RetryFeedbackPart(content='Leave out the SSN.', retry=RetryInfo(cause='model_retry'))
+
+        async def events() -> AsyncIterator[AgentStreamEvent]:
+            yield ModelResponseRejectedEvent(response=response, reason=reason, run_step=1, attempt=1)
+
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+        guardrail = StreamGuardrail(guard=_redact_ssn)
+        released = [event async for event in guardrail.wrap_run_event_stream(ctx, stream=events())]
+
+        assert [event.response for event in released if isinstance(event, ModelResponseRejectedEvent)] == [
+            replace(response, parts=[], provider_details=None)
+        ]
+        assert 'SSN' not in repr(
+            [event.response for event in released if isinstance(event, ModelResponseRejectedEvent)]
+        )
+        assert response.provider_details == {'logprobs': [{'token': 'SSN', 'logprob': -0.1}]}
 
     async def test_a_replaced_response_is_reported_with_its_attempt_as_is(self):
         """A response a capability replaced is rejected for a `ModelRequestAttempt`, which quotes none of its parts.
