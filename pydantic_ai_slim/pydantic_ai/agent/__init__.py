@@ -2160,6 +2160,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
 
         workspace, explicit_workspace, offered_ref = self._run_workspace_request(workspace, historical_workspace_ref)
+        # The workspace is selected before `for_run`, like the bootstrap model above, so `for_run` can use
+        # it. Selecting does no I/O: a backend creates or attaches on its first operation.
         selected_workspace, pre_run_root = _select_pre_run_workspace(
             initial_ctx,
             workspace=workspace,
@@ -2581,8 +2583,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # Like `override(model=)`, the override wins over the run's own argument.
         if (override_workspace := self._override_workspace.get()) is not None:
             workspace = override_workspace.value
-        # The workspace is selected before `for_run`, like the bootstrap model above, so `for_run` can use
-        # it. Selecting does no I/O: a backend creates or attaches on its first operation.
         if isinstance(workspace, AbstractCapability):
             raise TypeError(
                 f'`{type(workspace).__name__}` is a capability: pass it in `capabilities=[...]`, '
