@@ -679,6 +679,7 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
     active_reducers: dict[tuple[JoinID, NodeRunID], JoinState] = field(init=False)
     iter_stream_sender: MemoryObjectSendStream[_GraphTaskResult] = field(init=False)
     iter_stream_receiver: MemoryObjectReceiveStream[_GraphTaskResult] = field(init=False)
+    ended: bool = field(default=False, init=False)
 
     def __post_init__(self):
         self.cancel_scopes = {}
@@ -727,11 +728,8 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                         for join_id, fork_run_id in self._ready_reducers():
                             new_tasks = self._finalize_join(join_id, fork_run_id)
                             maybe_overridden_result = yield new_tasks
-                            if isinstance(maybe_overridden_result, EndMarker):  # pragma: no cover
-                                # This is theoretically reachable but it would be awkward.
-                                # Probably a better way to get coverage here would be to unify the code path
-                                # with the `'end'` case above.
-                                self.task_group.cancel_scope.cancel()
+                            if isinstance(maybe_overridden_result, EndMarker):
+                                self._cancel_remaining_tasks()
                                 return
                             assert not isinstance(maybe_overridden_result, ErrorMarker)
                             await self._finish_dropped_tasks(new_tasks, maybe_overridden_result)
@@ -827,8 +825,11 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                 await self._finish_task(t.task_id)
 
     def _cancel_remaining_tasks(self) -> None:
-        if self.active_tasks:
-            self.task_group.cancel_scope.cancel()
+        # Cancel each task through its own scope, not the task group's: that scope also covers the caller's code inside
+        # `graph.iter()`, which keeps running after the end. A task that has not started yet cancels itself when it does.
+        self.ended = True
+        for scope in self.cancel_scopes.values():
+            scope.cancel()
 
     def _ready_reducers(self) -> Iterator[tuple[JoinID, NodeRunID]]:
         """Yield an active reducer that is ready to finalize, until none is.
@@ -885,6 +886,8 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
     async def _run_tracked_task(self, t_: GraphTask):
         with CancelScope() as scope:
             self.cancel_scopes[t_.task_id] = scope
+            if self.ended:
+                scope.cancel()
             try:
                 result = await self._run_task(t_)
             except BaseException as exc:
