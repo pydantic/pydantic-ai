@@ -1272,8 +1272,8 @@ def check_provider_health_agent_start(workflows_dir: Path = WORKFLOWS_DIR) -> li
                     'provider-health-agent-start',
                     'The agent job must rerun the default-branch provider-health check with the gate environment '
                     'before engine execution, then fail before inference unless it reports ready. The steps must '
-                    'keep the names in `agent_provider_health.AGENT_START_HEALTH_STEPS`, the recheck its id '
-                    f'`{AGENT_START_HEALTH_STEP_ID}`, and the gate the Z.AI key.',
+                    'keep the names in `agent_provider_health.AGENT_START_HEALTH_STEPS`, and the recheck its id '
+                    f'`{AGENT_START_HEALTH_STEP_ID}`. The gate must pass `ZAI_API_KEY`.',
                 )
             )
     return violations
@@ -1325,7 +1325,7 @@ def _records_host_result(job: Mapping[str, object], gate_env: Mapping[str, objec
     }
     record_command = (
         f'python3 -I {controller} record --agent-session agent/agent-session.jsonl '
-        '--health-artifact provider-health/provider-health.json --output provider-health/run-result.json'
+        '--output provider-health/run-result.json'
     )
     record = next(
         (

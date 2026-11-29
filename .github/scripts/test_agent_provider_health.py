@@ -4225,7 +4225,7 @@ def test_a_blocked_decision_exports_its_unknown_quota_diagnostic(
 def test_record_checks_the_zai_api_key_without_reading_a_passed_health_artifact(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A lock compiled while the gate chose between two accounts still passes `--health-artifact`; the record ignores it."""
+    """An older lock passes `--health-artifact`; the record accepts it and checks `ZAI_API_KEY` without reading it."""
     session = _agent_session(tmp_path, monkeypatch, _zai_error(401, '1000'))
 
     record, probes = _record(

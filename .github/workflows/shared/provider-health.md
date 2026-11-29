@@ -92,7 +92,6 @@ jobs:
         run: |
           python3 -I .github/scripts/agent_provider_health.py record \
             --agent-session agent/agent-session.jsonl \
-            --health-artifact provider-health/provider-health.json \
             --output provider-health/run-result.json
       - name: Add the host-recorded agent result to the health decision artifact
         if: hashFiles('provider-health/run-result.json') != ''

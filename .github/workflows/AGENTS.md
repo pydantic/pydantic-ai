@@ -502,8 +502,9 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
   restarts the review. The last link's rejected answer fails the review.
 
 The next link runs the whole run again from scratch, as its own `Attempt`. Each link runs a run at most once. Outside
-`PR Review Checks`, the Coding Plan is the last link, so a run never restarts, and a `provider.quota` after a step fails
-the job. The chain leaves out a link without its key.
+`PR Review Checks`, no caller passes `restart_errors`, so Go hands a run on only before its first step, and a
+`provider.quota` after a step fails the job. The Coding Plan, the last link there, never restarts a run. The chain
+leaves out a link without its key.
 
 OpenCode 2.2.5 types any HTTP 402, and a Z.AI HTTP 429 whose message names a plan, quota or balance limit,
 `provider.quota`. Those 429s include the 5-hour, weekly and monthly windows (`1308`, `1310`, `1316` to `1321`), an
@@ -624,7 +625,8 @@ the `PR Review Checks` cases included:
   `provider.quota` or `provider.rate-limit` before the run's first step, and restarts it after a `provider.rate-limit`
   once it took steps, as the Coding Plan does. It also restarts a run after the `PR Review Checks` failures that
   restart a Go link. Mistral's per-minute token limit does not count cached prompt tokens. A Mistral run sends Mistral
-  the same content a Go run sends Go.
+  the same content a Go run sends Go. Model training is off in the key's Mistral org; its Vibe toggle (Admin → Vibe →
+  Privacy) and its API toggle (Admin → Privacy) are [separate](https://help.mistral.ai/en/articles/455207).
 
 This value runs the chain above, then falls back to Hy4 Flash on Go, then to Hy4 Flash on Zen's free tier:
 
@@ -848,8 +850,8 @@ Every decision, the gate's and the agent-start recheck's, also exports one
   gh-aw's agent-job trace. The gate runs before gh-aw starts that trace, so its span starts its own;
   join the two by the `github.run_id` resource attribute.
 - The span carries `provider_health.ready` and `.reason`, and repeats them with the artifact's quota
-  fields as `provider_health.primary.ready`, `.reason` and `.quota.*`. Those names keep the prefix
-  of the earlier two-account gate, so queries over its decisions still match.
+  fields as `provider_health.primary.ready`, `.reason` and `.quota.*`. These names are kept so
+  existing Logfire queries keep matching.
 - `PR Review Checks` gives the controller to the `telemetry` check as a joint path, so the
   `general` check still reviews it.
 
@@ -889,7 +891,7 @@ to the `provider-health` artifact. gh-aw's parser wrote that `agent-session.json
 host from the engine's verified recording. The record keeps the failure kind the runner
 reported. It marks a provider-scope kind confirmed only when the job's own Z.ai check observes
 the same condition: the credential rejected with HTTP 401 or 403, or the plan's quota exhausted.
-That check uses `ZAI_API_KEY`. The record still accepts `--health-artifact`, which older locks pass, and ignores it.
+That check uses `ZAI_API_KEY`. The record accepts `--health-artifact` without reading it, because older locks pass it.
 gh-aw runs the job only after threat detection passes cleanly, and detection skips the model
 when the agent left no output or patch. A failed record does not fail the run. Without a valid
 record (the run predates the job, detection did not pass, or the record failed), the monitor
@@ -922,7 +924,9 @@ in place: `pydanty:meta` keeps the automatic `@claude` issue/comment workflow fr
 starting on controller metadata. Do not create a second issue for the same open
 provider, workflow, or task incident.
 
-A provider incident, marker key `zai`, blocks every Z.AI workflow. Open one only on provider-wide evidence:
+A provider incident, marker key `zai`, blocks every Z.AI workflow. An incident with any other provider key, such as
+`minimax` or `zai:backup`, blocks nothing, and no recovery closes it; close it by hand. Open one only on provider-wide
+evidence:
 exhausted or unverifiable quota, rejected credentials, or a 429 whose Z.AI code is a
 documented account or plan limit (runner kind `plan_limit`). A rejected credential or plan
 limit from the agent run needs the host record's confirmation; unconfirmed, it opens a

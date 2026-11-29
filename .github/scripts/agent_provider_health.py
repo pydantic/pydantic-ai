@@ -1315,7 +1315,7 @@ def _export_decision_span(health: Health, started_ns: int) -> None:
     }
     if health.recovery_issue is not None:
         values['provider_health.recovery_issue'] = health.recovery_issue
-    # The `primary` prefix keeps these names matching Logfire queries over earlier decisions.
+    # These names are kept so existing Logfire queries keep matching.
     values['provider_health.primary.ready'] = health.ready
     values['provider_health.primary.reason'] = health.reason
     for name, value in _quota_json(health.quota).items():
@@ -1731,7 +1731,7 @@ def main(argv: list[str] | None = None) -> int:
     record = commands.add_parser('record', help='record the terminal agent result on the host after inference')
     record.add_argument('--agent-session', type=Path, required=True)
     record.add_argument('--output', type=Path, required=True)
-    # Older locks still pass it, and argparse rejects an unknown argument. The record no longer reads it.
+    # Older locks pass it, and argparse rejects an unknown argument. Its value is unused.
     record.add_argument('--health-artifact', type=Path)
     record.set_defaults(handler=_record_command)
     monitor = commands.add_parser('monitor', help='reconcile a completed agent workflow or provider recovery')
