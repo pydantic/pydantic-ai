@@ -294,7 +294,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     """Directories whose instruction files Strategy 1 put in the instructions, which Strategy 3 never repeats."""
 
     _checked_dirs: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
-    """Directories whose instruction file Strategy 3 read this run, so a note in history isn't compared with it again."""
+    """Directories Strategy 3 probed for an instruction file this run, so a note in history isn't compared with it again."""
 
     _pending_inlined: dict[str, str] = field(default_factory=dict[str, str], init=False, repr=False, compare=False)
     """The contents each pending note inlined, counted against `nested_max_chars` until it's in history."""

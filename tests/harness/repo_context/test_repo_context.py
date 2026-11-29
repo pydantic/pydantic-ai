@@ -1560,9 +1560,13 @@ class TestNestedTraversal:
             ]
         )
 
-    async def test_a_note_an_earlier_version_saved_is_not_repeated(self, tmp_path: Path) -> None:
-        """A history saved before nested notes were capability parts holds them as user text marked by metadata."""
-        _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED BODY')
+    @pytest.mark.parametrize('body', ['NESTED BODY', 'EDITED BODY'])
+    async def test_a_note_an_earlier_version_saved_is_not_repeated(self, tmp_path: Path, body: str) -> None:
+        """A history saved before nested notes were capability parts holds them as user text marked by metadata.
+
+        Such a note isn't compared with the file, so an edit since it was saved isn't sent either.
+        """
+        _write(tmp_path / 'sub' / 'AGENTS.md', body)
         _write(tmp_path / 'sub' / 'one.py', 'one')
         legacy = {'origin': 'pydantic-ai-harness.repo_context.nested_note.v1', 'directory': str(tmp_path / 'sub')}
         history: list[ModelMessage] = [
