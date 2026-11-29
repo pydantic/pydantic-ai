@@ -1033,9 +1033,9 @@ these files are per user, so `--database PATH` does not move them; `/login` says
 confirmation. Reading or writing one logs a single warning per process, ending with the keyring's
 error when it raised one. A locked Secret Service collection counts as missing even when you dismiss
 its unlock prompt, since Pax cannot tell that from no agent to ask; any other locked keyring, such as a
-denied macOS Keychain prompt, is not, so unlock it instead. While Secret Service is locked, logins
-saved encrypted read as signed out, and saving one again writes the plaintext file and deletes the
-encrypted one. Once a keyring becomes available, the next login or token
+denied macOS Keychain prompt, is not, so unlock it instead. Pax asks Secret Service to unlock at
+most once per process. While it is locked, logins saved encrypted read as signed out (the warning
+says why), and saving one again writes the plaintext file and deletes the encrypted one. Once a keyring becomes available, the next login or token
 refresh encrypts the credentials and deletes the plaintext file. To keep Pax off Secret Service, set
 `PYTHON_KEYRING_BACKEND` to another backend (`keyring.backends.null.Keyring` keeps nothing, so Pax
 uses the plaintext files), or provide API keys through [environment variables](#environment-variables).

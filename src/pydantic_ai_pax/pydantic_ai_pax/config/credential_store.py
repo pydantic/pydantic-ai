@@ -44,11 +44,24 @@ _NO_KEYRING = (NoKeyringError, InitError, PasswordSetError)
 _logger = logging.getLogger(__name__)
 
 
-def _is_unusable_lock(exc: KeyringLocked) -> bool:
+_SECRET_SERVICE_LOCKED: list[KeyringLocked] = []
+"""The lock that left Secret Service unusable this process, so later reads do not ask to unlock it again."""
+
+
+def _is_kwallet_locked(exc: KeyringLocked) -> bool:
+    tb = exc.__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code.co_qualname.endswith('DBusKeyring.get_password'):
+            return True
+        tb = tb.tb_next
+    return False
+
+
+def _is_secret_service_locked(exc: KeyringLocked) -> bool:
     tb = exc.__traceback__
     while tb is not None:
         frame = tb.tb_frame
-        if frame.f_code.co_qualname.endswith('DBusKeyring.get_password') or (
+        if (
             frame.f_globals.get('__name__') == 'keyring.backends.SecretService'
             and frame.f_code.co_qualname == 'Keyring.get_preferred_collection'
         ):
@@ -58,10 +71,15 @@ def _is_unusable_lock(exc: KeyringLocked) -> bool:
 
 
 def _get_password(*, service: str, account: str) -> str | None:
+    if _SECRET_SERVICE_LOCKED:
+        raise NoKeyringError(str(_SECRET_SERVICE_LOCKED[0])) from _SECRET_SERVICE_LOCKED[0]
     try:
         return keyring.get_password(service, account)
     except KeyringLocked as exc:
-        if _is_unusable_lock(exc):
+        if _is_secret_service_locked(exc):
+            _SECRET_SERVICE_LOCKED.append(exc)
+            raise NoKeyringError(str(exc)) from exc
+        if _is_kwallet_locked(exc):
             raise NoKeyringError(str(exc)) from exc
         raise
     except RuntimeError as exc:
@@ -231,6 +249,8 @@ def load_codex_credentials(*, account: str = _ACCOUNT, fallback: Path | None = N
         root, reason = None, exc
     if root is not None:
         return _migrate(root=root, account=account, encrypted=encrypted, plaintext=plaintext)
+    if reason is not None and encrypted.is_file():
+        _warn_plaintext_fallback(reason)  # An encrypted login reads as signed out; say why.
     if not plaintext.is_file():
         return None
     _warn_plaintext_fallback(reason)
