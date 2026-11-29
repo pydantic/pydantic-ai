@@ -27,7 +27,7 @@ runs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/douwebot-tools
-        key: douwebot-tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.image }}-${{ steps.key.outputs.python }}-${{ hashFiles('.github/actions/setup-douwebot-tools/action.yml', '.github/actions/setup-douwebot-tools/package-lock.json') }}
+        key: douwebot-tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.image }}-${{ steps.key.outputs.python }}-${{ hashFiles('.github/actions/setup-douwebot-tools/action.yml', '.github/actions/setup-douwebot-tools/package-lock.json', '.github/scripts/requirements.txt') }}
 
     - name: Install fallback tools on cache miss
       if: steps.restore.outputs.cache-hit != 'true'
@@ -52,7 +52,8 @@ runs:
         opencode="$tools/opencode/node_modules/@opencode"
         ln -f "$opencode/cli-linux-x64/bin/opencode" "$opencode/cli/bin/opencode.exe"
         "$tools/opencode/node_modules/.bin/opencode" --version
-        python3 -m pip install --quiet --target "$tools/python" 'pydantic==2.13.4'
+        python3 -m pip install --quiet --require-hashes --no-deps --target "$tools/python" \
+          -r "$GITHUB_ACTION_PATH/../../scripts/requirements.txt"
 
     # Save only on push, before a reviewer processes any PR content.
     - name: Save fallback tools
