@@ -741,13 +741,13 @@ jobs:
         run: >-
           uv run --no-sync pytest
           tests/test_examples.py
-          tests/harness/test_docs_installation.py
           tests/test_docs_parity.py
           tests/test_docs_navigation.py
+          tests/harness/test_docs_installation.py
           tests/harness/test_docs_parity.py
-          tests/pax/test_docs_parity.py
           tests/harness/test_doc_snippets.py
           tests/harness/test_workspace_quickstarts.py
+          tests/pax/test_docs_parity.py
           -n logical --dist=loadgroup
 
   content-checks:
