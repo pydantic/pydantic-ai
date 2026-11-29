@@ -20,8 +20,18 @@ def layout(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> pytest
     return pytester
 
 
-def test_a_parent_file_between_a_directorys_files_refuses_the_run(layout: pytest.Pytester):
-    result = layout.runpytest_inprocess('-p', 'tests.collection_guard', 'sub/test_a.py', 'test_b.py', 'sub/test_c.py')
+@pytest.mark.parametrize(
+    'selection',
+    [
+        pytest.param((), id='all'),
+        # Only `sub/test_c.py` runs, under the second node: the one without `sub/conftest.py`.
+        pytest.param(('-k', 'test_c'), id='first-node-deselected'),
+    ],
+)
+def test_a_parent_file_between_a_directorys_files_refuses_the_run(layout: pytest.Pytester, selection: tuple[str, ...]):
+    result = layout.runpytest_inprocess(
+        '-p', 'tests.collection_guard', 'sub/test_a.py', 'test_b.py', 'sub/test_c.py', *selection
+    )
     assert result.ret == pytest.ExitCode.USAGE_ERROR
     assert (
         'pytest collected `sub` more than once, so some of its tests would run without its `conftest.py` fixtures'

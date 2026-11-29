@@ -19,16 +19,22 @@ import pytest
 
 PLUGIN_NAME = 'pydantic_ai_collection_guard'
 
+_COLLECTED = pytest.StashKey[dict[Path, set[pytest.Directory]]]()
+"""Each directory pytest collected, with every node it collected it as."""
 
-@pytest.hookimpl(trylast=True)
-def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Checked after deselection, so only the tests that would run count."""
-    collectors: dict[Path, set[pytest.Directory]] = {}
-    for item in items:
-        for node in item.listchain():
-            if isinstance(node, pytest.Directory):
-                collectors.setdefault(node.path, set()).add(node)
-    duplicated = sorted(path for path, nodes in collectors.items() if len(nodes) > 1)
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.stash[_COLLECTED] = {}
+
+
+def pytest_collectstart(collector: pytest.Collector) -> None:
+    # Recorded as collected, not from the items: the first node's tests may be deselected, or it may hold none.
+    if isinstance(collector, pytest.Directory):
+        collector.config.stash[_COLLECTED].setdefault(collector.path, set()).add(collector)
+
+
+def pytest_collection_modifyitems(config: pytest.Config) -> None:
+    duplicated = sorted(path for path, nodes in config.stash[_COLLECTED].items() if len(nodes) > 1)
     if duplicated:
         names = ', '.join(f'`{path.relative_to(config.rootpath)}`' for path in duplicated)
         raise pytest.UsageError(
