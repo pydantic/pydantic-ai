@@ -365,7 +365,11 @@ class LivePrompt:
         return value.text
 
     def paste(self, text: str | None) -> None:
-        """Attach clipboard/path images, or insert a literal bracketed paste."""
+        """Attach clipboard/path images, or insert a literal bracketed paste.
+
+        An empty paste reads the clipboard image, as Windows Terminal pastes no text for an image.
+        """
+        text = text or None
         self.images.retain(self.drafts)
         self.images.notice = ''
         try:
