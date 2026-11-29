@@ -370,13 +370,11 @@ def _run_preinstall(
     return completed, [(token, shlex.split(arguments)) for token, arguments in calls]
 
 
-@pytest.mark.parametrize('version', ['', 'locked'])
-def test_the_runtime_installs_from_the_hash_locked_requirements(tmp_path: Path, version: str) -> None:
+@pytest.mark.parametrize('pinned', [True, False], ids=['lock-version', 'no-version'])
+def test_the_runtime_installs_from_the_hash_locked_requirements(tmp_path: Path, pinned: bool) -> None:
     """Only the lock request reads the token, and pip installs exactly the verified lock."""
-    lock_version = _preinstall_value('lock_version')
-    completed, calls = _run_preinstall(
-        tmp_path, {'GH_AW_ENGINE_VERSION': lock_version if version else '', 'OTEL_EXPORTER_OTLP_ENDPOINT': 'x'}
-    )
+    version = _preinstall_value('lock_version') if pinned else ''
+    completed, calls = _run_preinstall(tmp_path, {'GH_AW_ENGINE_VERSION': version, 'OTEL_EXPORTER_OTLP_ENDPOINT': 'x'})
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert '::warning::' not in completed.stdout
     lock = str(tmp_path / 'pydantic-ai-engine-requirements.txt')

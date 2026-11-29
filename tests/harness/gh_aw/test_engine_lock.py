@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import re
+import shutil
+import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -93,3 +95,42 @@ def test_the_compile_applies_the_root_projects_exclude_newer_window(engine_lock:
     # The root table's own entries, then the workspace packages the root project builds from source.
     assert {'pydantic-ai-harness=false', 'pydantic-monty=false', 'logfire=false'} <= exempt
     assert {'pydantic-ai-slim=false', 'pydantic-ai-pax=false', 'pydantic-graph=false'} <= exempt
+
+
+def test_compile_pins_the_runtime_and_points_the_definition_at_the_new_lock(
+    engine_lock: _EngineLockModule, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """`uv` stands in as a recorder: the compile itself resolves against PyPI."""
+    for name in ('pydantic.md', 'requirements.in'):
+        shutil.copy(ENGINE / name, tmp_path / name)
+    calls: list[list[str]] = []
+
+    def run(arguments: list[str], *, cwd: Path, check: bool) -> None:
+        assert cwd == tmp_path and check
+        calls.append(arguments)
+        (tmp_path / 'requirements.txt').write_bytes(b'pydantic-ai-harness==9.9.9\npydantic-ai-pax==9.9.9\n')
+
+    monkeypatch.setattr(engine_lock, 'ENGINE', tmp_path)
+    monkeypatch.setattr(subprocess, 'run', run)
+    monkeypatch.setattr(sys, 'argv', ['gh_aw_engine_lock.py', 'compile', '9.9.9'])
+
+    assert engine_lock.main() == 0
+
+    (arguments,) = calls
+    assert arguments[:13] == [
+        *('uv', 'pip', 'compile', '--no-config', '--quiet', '--upgrade', '--universal'),
+        *('--python-version', '3.12', '--only-binary', ':all:', '--generate-hashes', '--exclude-newer'),
+    ]
+    assert arguments[-5:] == [
+        '--custom-compile-command',
+        'uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py compile <version>',
+        *('requirements.in', '-o', 'requirements.txt'),
+    ]
+    requirements_in = (tmp_path / 'requirements.in').read_text()
+    assert 'pydantic-ai-harness[coder]==9.9.9\npydantic-ai-pax==9.9.9\n' in requirements_in
+    assert (
+        engine_lock.problems(
+            (tmp_path / 'pydantic.md').read_text(), requirements_in, (tmp_path / 'requirements.txt').read_bytes()
+        )
+        == []
+    )
