@@ -1545,7 +1545,7 @@ rich==15.0.0 \
     #   fastmcp-slim
     #   logfire-sdk
     #   pydantic-ai-pax
-ripgrep==14.1.0 ; sys_platform != 'android' \
+ripgrep==14.1.0 \
     --hash=sha256:17c866fdee1bf9e1c92ed1057bfd5f253c428ba73145553b59cbef8b4db6fca1 \
     --hash=sha256:1fe90507ea2f8a08c1b462043062d81800297a953dc58e25b1b28a3d9d505394 \
     --hash=sha256:2048f2b64a0bfe8c425df0dea6729d9795f2d8df6cda77bf76cf718439c41453 \
@@ -1561,7 +1561,9 @@ ripgrep==14.1.0 ; sys_platform != 'android' \
     --hash=sha256:c380549562662316d10fb1712856ed13b48d24d1b9d3c69d20aab610536cf5ab \
     --hash=sha256:d20c74dfa4b1085712ffc6528eb10cdccf4022050539053a5f9203f3959b34e0 \
     --hash=sha256:e73652f3609cf9fe99e0b181979fe3a5c7726b7f8992cba5d452aae4dca82ecd
-    # via pydantic-ai-harness
+    # via
+    #   -r engine-zai-requirements.in
+    #   pydantic-ai-harness
 rpds-py==2026.9.1 \
     --hash=sha256:00ba2d8c7dd4ee537978ddf4b3fbd712bef2d8751603f7f3146b3f4287768e25 \
     --hash=sha256:01445c8d194aa032a08e944f16567672da1c62dbdbefd8b6d0693032e290cf68 \

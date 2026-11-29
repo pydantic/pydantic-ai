@@ -13,3 +13,5 @@ fastmcp-slim[client]>=3.4.7,<4
 mcp>=1.28.1,<2
 # The JSON file exporter writes the spans `PAI_OTEL_EXPORT_PATH` names (`engine-zai.md`).
 opentelemetry-exporter-otlp-json-file>=0.64b0
+# The `rg` binary, which `.github/scripts/install-sandbox-tools.sh` exposes inside the agent sandbox.
+ripgrep

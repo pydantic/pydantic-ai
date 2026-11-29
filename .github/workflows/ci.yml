@@ -573,9 +573,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           version=$(yq --front-matter=extract '.engine.version' .github/workflows/shared/engine-zai.md)
-          # The step of `shared/engine-zai.md` that installs the runtime before the engine.
+          # The step of `shared/engine-zai.md` that installs the runtime before the engine, from this
+          # checkout's lock rather than the default branch's.
           python3 -P -m pip install --quiet --user --disable-pip-version-check \
             --require-hashes --no-deps --only-binary :all: -r .github/workflows/shared/engine-zai-requirements.txt
+          # `install-sandbox-tools.sh` exposes this binary inside the agent sandbox.
+          "$HOME/.local/bin/rg" --version
           # Copied from the "Preinstall Pydantic AI coder agent" step of the engine definition revision
           # `shared/engine-zai.md` imports, with the Logfire install that the workflows' OTLP endpoint
           # turns on. Update it when that import changes. `--no-index` fails it when the lock above

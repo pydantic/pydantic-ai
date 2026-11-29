@@ -795,10 +795,14 @@ jobs:
 """
 _LOCKED_RUNTIME_STEP = """
       - name: Install the engine runtime from its hash-locked requirements
-        run: >-
-          python3 -P -m pip install --quiet --user --disable-pip-version-check
-          --require-hashes --no-deps --only-binary :all:
-          -r .github/workflows/shared/engine-zai-requirements.txt
+        run: |
+          set -euo pipefail
+          # Without `ref`, the contents API serves the default branch.
+          gh api -H 'Accept: application/vnd.github.raw+json' \\
+            "repos/${GITHUB_REPOSITORY}/contents/.github/workflows/shared/engine-zai-requirements.txt" \\
+            > "$RUNNER_TEMP/engine-zai-requirements.txt"
+          python3 -P -m pip install --quiet --user --disable-pip-version-check \\
+            --require-hashes --no-deps --only-binary :all: -r "$RUNNER_TEMP/engine-zai-requirements.txt"
 """
 # The engine definition's own install, which the locked install satisfies.
 _ENGINE_INSTALL_STEP = """
@@ -828,6 +832,14 @@ def test_compiled_runner_contract_accepts_the_public_engine(tmp_path: Path):
         ),
         pytest.param('--require-hashes ', '', id='no-hashes'),
         pytest.param(' --only-binary :all:', '', id='sdists'),
+        pytest.param(
+            '-r "$RUNNER_TEMP/engine-zai-requirements.txt"',
+            '-r .github/workflows/shared/engine-zai-requirements.txt',
+            id='workspace-lock',
+        ),
+        pytest.param(
+            'engine-zai-requirements.txt" \\\n', 'engine-zai-requirements.txt?ref=${GITHUB_SHA}" \\\n', id='ref-lock'
+        ),
     ],
 )
 def test_engine_runtime_lock_requires_the_locked_install_first(tmp_path: Path, old: str, new: str):
@@ -835,9 +847,7 @@ def test_engine_runtime_lock_requires_the_locked_install_first(tmp_path: Path, o
     lock = _write(tmp_path / 'w.lock.yml', _PUBLIC_ENGINE_LOCK.replace(old, new))
     violations = check_engine_runtime_lock(lock)
     assert [violation.check for violation in violations] == ['engine-runtime-lock']
-    assert '-r .github/workflows/shared/engine-zai-requirements.txt` before any other package install' in (
-        violations[0].message
-    )
+    assert 'from the default branch and run `' in violations[0].message
 
 
 def test_compiled_runner_contract_rejects_the_clai2_command(tmp_path: Path):

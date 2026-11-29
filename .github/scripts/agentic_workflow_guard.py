@@ -155,8 +155,14 @@ ENGINE_CREDENTIAL = (
 ENGINE_RUNTIME_INSTALL = [
     *('python3', '-P', '-m', 'pip', 'install', '--quiet', '--user', '--disable-pip-version-check'),
     *('--require-hashes', '--no-deps', '--only-binary', ':all:'),
-    *('-r', '.github/workflows/shared/engine-zai-requirements.txt'),
+    *('-r', '$RUNNER_TEMP/engine-zai-requirements.txt'),
 ]
+# The same step fetches the requirements through the contents API with no `ref`, which serves the
+# default branch. A workspace copy can come from the PR's merge commit.
+ENGINE_RUNTIME_FETCH = re.compile(
+    r'/contents/\.github/workflows/shared/engine-zai-requirements\.txt"(?:\s|\\)*>\s*'
+    r'"\$RUNNER_TEMP/engine-zai-requirements\.txt"'
+)
 
 NEEDS_REFERENCE = re.compile(r'\bneeds\.([A-Za-z_][A-Za-z0-9_-]*)')
 EXPRESSION_BLOCK = re.compile(r'\$\{\{(.*?)\}\}', re.DOTALL)
@@ -786,24 +792,25 @@ def check_daily_aic_guardrail(lock: Path) -> list[Violation]:
 
 
 def check_engine_runtime_lock(lock: Path) -> list[Violation]:
-    """The agent job's first package install must be the hash-locked engine runtime install."""
+    """The agent job's first package install must install the default branch's engine runtime lock."""
     workflow = _as_mapping(yaml.safe_load(lock.read_text(encoding='utf-8')))
     steps = _as_mapping(_as_mapping(workflow.get('jobs')).get('agent')).get('steps')
     installs = [
-        command
+        (run, command)
         for raw_step in (steps if _is_object_sequence(steps) else ())
         for run in [_as_mapping(raw_step).get('run')]
         if isinstance(run, str)
         for command in shell_commands(run)
         if any(token in {'pip', 'pip3'} and command[i + 1 : i + 2] == ['install'] for i, token in enumerate(command))
     ]
-    if installs[:1] == [ENGINE_RUNTIME_INSTALL]:
+    if installs and installs[0][1] == ENGINE_RUNTIME_INSTALL and ENGINE_RUNTIME_FETCH.search(installs[0][0]):
         return []
     return [
         Violation(
             str(lock),
             'engine-runtime-lock',
-            f'The agent job must run `{shlex.join(ENGINE_RUNTIME_INSTALL)}` before any other package install. '
+            'The agent job must fetch `.github/workflows/shared/engine-zai-requirements.txt` from the default '
+            f'branch and run `{shlex.join(ENGINE_RUNTIME_INSTALL)}` before any other package install. '
             'Keep that step in `shared/engine-zai.md` and recompile.',
         )
     ]
