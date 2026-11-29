@@ -1,4 +1,4 @@
-"""The built-in `compaction` plugin, loaded with `load_plugin` and driven through one `chat()` run."""
+"""The built-in `compaction` plugin, loaded with `collect` and driven through one `chat()` run."""
 
 import asyncio
 import io
@@ -19,7 +19,7 @@ from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent, ModelHTTPError, RunContext, capture_run_messages
 from pydantic_ai.capabilities import AbstractCapability, ResolveModelId
-from pydantic_ai.exceptions import UnexpectedModelBehavior
+from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -39,8 +39,10 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness.compaction import (
     FallbackCompaction,
+    RelevanceCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
+    compact_now,
     estimate_context_tokens,
     estimate_message_tokens,
     resolve_context_window,
@@ -68,12 +70,19 @@ from pydantic_ai_pax.plugins import (
     TaskInfo,
     Transcript,
     TurnEnd,
-    load_plugin,
+    collect,
 )
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus import dialogs
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.decision_models import (
+    NAME,
+    BrokenDecisionModel,
+    StubDecisionModel,
+    decision_host,
+    load_prepared,
+)
 from tests.pax.menu_script import Script, pick, typed
 from tests.pax.test_app_edges import inputs
 
@@ -84,7 +93,7 @@ def make_plugin(
     host = PluginHost[None](
         name='compaction', console=Console(file=io.StringIO()), settings=dict(settings), conversation=conversation
     )
-    return load_plugin(CompactionPlugin, host)
+    return collect(CompactionPlugin.from_host(host))
 
 
 def summary_prompt(summary_run: Sequence[ModelMessage]) -> str:
@@ -634,7 +643,7 @@ async def test_configure_shows_the_settings_menu(
         settings={},
         save_settings=saved.append,
     )
-    plugin = load_plugin(CompactionPlugin, host).plugin
+    plugin = collect(CompactionPlugin.from_host(host)).plugin
     monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
     assert await plugin.configure() == shown
     assert saved == saves
@@ -858,7 +867,7 @@ async def test_a_finished_task_drops_its_background_summary() -> None:
         settings={'context_window': 10_000, 'protected_tokens': 0, 'background_compaction': True},
         tasks=lambda: tasks,
     )
-    plugin = load_plugin(CompactionPlugin, host)
+    plugin = collect(CompactionPlugin.from_host(host))
     assert isinstance(plugin.plugin, CompactionPlugin)
     chain = plugin.plugin.chain
     task = Agent(FunctionModel(model, stream_function=reply), deps_type=type(None), capabilities=plugin.capabilities)
@@ -902,6 +911,79 @@ async def test_background_settings_are_tagged_for_older_builds(tmp_path: Path) -
         }
     finally:
         await plugins.close('exit')
+
+
+@pytest.mark.parametrize('decision_model', [None, NAME])
+async def test_the_chain_without_a_decision_model_is_unchanged(
+    decision_model: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unset, or set to a model with no endpoint, which is said once and leaves compaction as it was."""
+    monkeypatch.delenv('SYSTEM_ONE_BASE_URL', raising=False)
+    output = io.StringIO()
+    console = Console(file=output, width=500)
+    plugin_host = decision_host('compaction', decision_model=decision_model, judge=NAME, console=console)
+    compaction = (await load_prepared(CompactionPlugin, plugin_host)).plugin
+    assert isinstance(compaction, CompactionPlugin)
+    assert [type(strategy) for strategy in compaction.chain.fallback_chain] == [
+        SummarizingCompaction,
+        SlidingWindowCompaction,
+    ]
+    notice = output.getvalue()
+    assert ('Relevance compaction is off' in notice) == (decision_model is not None)
+    assert decision_model is None or 'Or set base_url in /model settings system-one:nimble.' in notice
+
+
+@pytest.mark.parametrize(
+    ('strategy', 'chain'),
+    [
+        ('summarization', [RelevanceCompaction, SummarizingCompaction, SlidingWindowCompaction]),
+        ('truncation', [RelevanceCompaction, SlidingWindowCompaction]),
+    ],
+)
+async def test_a_decision_model_puts_relevance_compaction_first(strategy: str, chain: list[type[object]]) -> None:
+    judge = StubDecisionModel()
+    plugin_host = decision_host(
+        'compaction', decision_model=NAME, judge=judge, strategy=strategy, protected_tokens=9000
+    )
+    compaction = (await load_prepared(CompactionPlugin, plugin_host)).plugin
+    assert isinstance(compaction, CompactionPlugin)
+    assert [type(strategy) for strategy in compaction.chain.fallback_chain] == chain
+    relevance = compaction.chain.fallback_chain[0]
+    assert isinstance(relevance, RelevanceCompaction)
+    assert relevance.model is judge and relevance.keep_tokens == 9000
+    assert (relevance.summarizer is not None) == (strategy == 'summarization')
+
+
+@pytest.mark.parametrize('strategy', ['summarization', 'truncation'])
+@pytest.mark.parametrize(
+    'error',
+    [UnexpectedModelBehavior('Invalid System One answer.'), UsageLimitExceeded('The request_limit of 1 is used up')],
+)
+@pytest.mark.usefixtures('allow_model_requests')  # The stub decision model sends nothing.
+async def test_a_failed_judgment_falls_back_to_the_rest_of_the_chain(strategy: str, error: Exception) -> None:
+    judge = BrokenDecisionModel(error)
+    settings = CompactionSettings.model_validate(
+        {'strategy': strategy, 'threshold': 0.5, 'protected_tokens': 1, 'context_window': 1000}
+    )
+    before = tool_rounds(6, 400)
+    chain = build_chain(settings, judge=judge)
+    after = await compact_now(chain, before, model=TestModel(custom_output_text='the gist'))
+    assert judge.judged and len(after) < len(before)
+    summarized = any(isinstance(part, CompactionPart) for message in after for part in message.parts)
+    assert summarized == (strategy == 'summarization')
+
+
+@pytest.mark.usefixtures('allow_model_requests')  # The stub decision model sends nothing.
+async def test_compact_summarizes_without_the_decision_model() -> None:
+    """`RelevanceCompaction` keeps a history under its target, so `/compact` leaves it out and still summarizes."""
+    judge = BrokenDecisionModel()
+    transcript = Transcript(messages=two_turns(), model=TestModel(custom_output_text='the gist'))
+    plugin_host = decision_host(
+        'compaction', decision_model=NAME, judge=judge, conversation=transcript, protected_tokens=0
+    )
+    notice = await (await load_prepared(CompactionPlugin, plugin_host)).commands.execute_async('/compact')
+    assert not judge.judged and notice is not None and notice.startswith('Compacted 4 messages down to 3')
+    assert any(isinstance(part, CompactionPart) for message in transcript.messages for part in message.parts)
 
 
 async def test_the_saved_context_window_is_each_request_models_profile(tmp_path: Path) -> None:
