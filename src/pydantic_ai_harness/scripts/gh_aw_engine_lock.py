@@ -1,0 +1,211 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pydantic>=2", "pyyaml>=6.0.2"]
+# ///
+"""Check or regenerate the hash-locked runtime of `gh-aw/pydantic.md`.
+
+`gh-aw/requirements.in` names the engine runtime, and `gh-aw/requirements.txt` pins and hashes its
+whole closure. The definition's preinstall step names that lock by its git blob id and its sha256,
+fetches it, and installs it with `--require-hashes`, so a workflow that imports a fixed revision of
+the definition installs fixed bytes.
+
+`check` fails when the lock does not pin `pydantic-ai-harness` and `pydantic-ai-pax` at
+`engine.version`, or when the step names anything but the committed lock. The lint job runs it.
+
+`compile <version>` pins both packages at `<version>`, recompiles the lock, and rewrites
+`engine.version` and the step's values. The release run calls it for a pin bump. It applies the root
+project's exclude-newer window: the root `pyproject.toml`'s `exclude-newer`, its
+`[tool.uv.exclude-newer-package]` table, and the workspace's own packages, which that table leaves out
+because the root project builds them from source.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field
+
+ENGINE = Path(__file__).resolve().parent.parent / 'gh-aw'
+ROOT = ENGINE.parents[2]
+COMPILE_COMMAND = 'uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py compile <version>'
+PINNED_PACKAGES = ('pydantic-ai-harness', 'pydantic-ai-pax')
+# The shell assignments in the preinstall step that name the lock.
+STEP_VALUES = {'lock_version': r'\S+', 'lock_blob': '[0-9a-f]{40}', 'lock_sha256': '[0-9a-f]{64}'}
+
+
+class _Version(BaseModel):
+    model_config = ConfigDict(extra='ignore')
+
+    version: str
+
+
+class _Runtimes(BaseModel):
+    model_config = ConfigDict(extra='ignore')
+
+    python: _Version
+
+
+class _Frontmatter(BaseModel):
+    model_config = ConfigDict(extra='ignore')
+
+    engine: _Version
+    runtimes: _Runtimes
+
+
+class _Workspace(BaseModel):
+    model_config = ConfigDict(extra='ignore')
+
+    members: list[str]
+
+
+class _Uv(BaseModel):
+    model_config = ConfigDict(extra='ignore')
+
+    exclude_newer: str = Field(alias='exclude-newer')
+    exclude_newer_package: dict[str, Literal[False] | str] = Field(alias='exclude-newer-package')
+    workspace: _Workspace
+
+
+class _Tool(BaseModel):
+    model_config = ConfigDict(extra='ignore')
+
+    uv: _Uv
+
+
+class _RootProject(BaseModel):
+    model_config = ConfigDict(extra='ignore')
+
+    tool: _Tool
+
+
+class _Name(BaseModel):
+    model_config = ConfigDict(extra='ignore')
+
+    name: str
+
+
+class _MemberProject(BaseModel):
+    model_config = ConfigDict(extra='ignore')
+
+    project: _Name
+
+
+def blob_id(data: bytes) -> str:
+    """Return the git blob id of `data`, which GitHub's blob API serves it under."""
+    return hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest()
+
+
+def _frontmatter(definition: str) -> _Frontmatter:
+    _, frontmatter, _ = definition.split('---\n', 2)
+    return _Frontmatter.model_validate(yaml.safe_load(frontmatter))
+
+
+def _step_values(version: str, requirements: bytes) -> dict[str, str]:
+    return {
+        'lock_version': version,
+        'lock_blob': blob_id(requirements),
+        'lock_sha256': hashlib.sha256(requirements).hexdigest(),
+    }
+
+
+def problems(definition: str, requirements_in: str, requirements: bytes) -> list[str]:
+    """Return how the definition, `requirements.in` and `requirements.txt` disagree."""
+    version = _frontmatter(definition).engine.version
+    found: list[str] = []
+    for package in PINNED_PACKAGES:
+        for name, text in (('requirements.in', requirements_in), ('requirements.txt', requirements.decode())):
+            pins = re.findall(rf'^{package}(?:\[[a-z,]+\])?==(\S+)', text, re.M)
+            if pins != [version]:
+                found.append(f'{name} pins {package} at {pins}, not at engine.version {version}.')
+    for name, value in _step_values(version, requirements).items():
+        named = re.findall(rf'^ *{name}=({STEP_VALUES[name]})$', definition, re.M)
+        if named != [value]:
+            found.append(f'The preinstall step sets {name} to {named}, but the committed lock needs {value}.')
+    return found
+
+
+def exclude_newer_arguments(root_project: str) -> list[str]:
+    """Return the `uv pip compile` arguments for the root project's exclude-newer window."""
+    uv = _RootProject.model_validate(tomllib.loads(root_project)).tool.uv
+    packages = dict(uv.exclude_newer_package)
+    for member in uv.workspace.members:
+        project = tomllib.loads((ROOT / member / 'pyproject.toml').read_text())
+        packages.setdefault(_MemberProject.model_validate(project).project.name, False)
+    arguments = ['--exclude-newer', uv.exclude_newer]
+    for name, cutoff in packages.items():
+        arguments += ['--exclude-newer-package', f'{name}={"false" if cutoff is False else cutoff}']
+    return arguments
+
+
+def pinned(definition: str, version: str, requirements: bytes) -> str:
+    """Return the definition with `engine.version` and the step's values naming `requirements` at `version`."""
+    frontmatter, separator, body = definition.partition('\n---\n')
+    # Only the engine's own key: `runtimes.python.version` is indented further.
+    frontmatter, count = re.subn(r'^(  version: )"[^"]*"$', rf'\g<1>"{version}"', frontmatter, flags=re.M)
+    assert count == 1, count
+    text = frontmatter + separator + body
+    for name, value in _step_values(version, requirements).items():
+        text, count = re.subn(rf'^( *{name}=){STEP_VALUES[name]}$', rf'\g<1>{value}', text, flags=re.M)
+        assert count == 1, (name, count)
+    return text
+
+
+def compile_lock(version: str) -> None:
+    """Pin the runtime at `version`, recompile its lock, and point the definition at it."""
+    definition = ENGINE / 'pydantic.md'
+    requirements_in = ENGINE / 'requirements.in'
+    text, count = re.subn(
+        rf'^({"|".join(re.escape(package) for package in PINNED_PACKAGES)})(\[[a-z,]+\])?==\S+$',
+        rf'\g<1>\g<2>=={version}',
+        requirements_in.read_text(),
+        flags=re.M,
+    )
+    assert count == len(PINNED_PACKAGES), count
+    requirements_in.write_text(text)
+    python = _frontmatter(definition.read_text()).runtimes.python.version
+    subprocess.run(
+        [
+            'uv', 'pip', 'compile', '--no-config', '--quiet', '--upgrade', '--universal',
+            '--python-version', python, '--only-binary', ':all:', '--generate-hashes',
+            *exclude_newer_arguments((ROOT / 'pyproject.toml').read_text()),
+            '--custom-compile-command', COMPILE_COMMAND,
+            'requirements.in', '-o', 'requirements.txt',
+        ],
+        cwd=ENGINE,
+        check=True,
+    )  # fmt: skip
+    definition.write_text(pinned(definition.read_text(), version, (ENGINE / 'requirements.txt').read_bytes()))
+
+
+def main() -> int:
+    """Run `check` or `compile <version>`."""
+    parser = argparse.ArgumentParser(description='Check or regenerate the gh-aw engine runtime lock.')
+    commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('check', help='fail when the definition does not name the committed lock')
+    commands.add_parser('compile', help='pin the runtime at a version and recompile its lock').add_argument('version')
+    arguments = parser.parse_args()
+    if arguments.command == 'compile':
+        compile_lock(str(arguments.version))
+        return 0
+    found = problems(
+        (ENGINE / 'pydantic.md').read_text(),
+        (ENGINE / 'requirements.in').read_text(),
+        (ENGINE / 'requirements.txt').read_bytes(),
+    )
+    for problem in found:
+        print(problem, file=sys.stderr)
+    if found:
+        print(f'Regenerate the lock with `{COMPILE_COMMAND}`.', file=sys.stderr)
+    return 1 if found else 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

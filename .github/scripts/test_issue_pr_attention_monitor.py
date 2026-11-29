@@ -2949,14 +2949,16 @@ _INSTALL = re.compile(
     r'[^\n;&|]*'
 )
 # One of the two script locks, from the checkout, from `setup-douwebot-tools`' own path, or from the copy
-# `publish-review` fetches; or the gh-aw engine runtime lock, from the checkout or the copy
-# `shared/engine-zai.md` fetches.
+# `publish-review` fetches; the gh-aw engine runtime lock, from the checkout or the copy
+# `shared/engine-zai.md` fetches; or the published engine definition's runtime lock, from the checkout.
 _LOCKED_INSTALL_FORM = re.compile(
     r'pip install (?:--quiet )?--require-hashes --no-deps (?:--(?:target \S+|user) )?-r '
     r'(?:\.github/scripts/(?:telemetry-)?requirements\.txt'
     r'|"\$GITHUB_ACTION_PATH/\.\./\.\./scripts/requirements\.txt"|"\$RUNNER_TEMP/requirements\.txt")'
     r'|pip install --quiet --user --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r '
     r'(?:\.github/workflows/shared/engine-zai-requirements\.txt|"\$RUNNER_TEMP/engine-zai-requirements\.txt")'
+    r'|pip install --quiet --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r '
+    r'src/pydantic_ai_harness/gh-aw/requirements\.txt'
 )
 _LOCK_INSTALL_PATH = re.compile(r'-r (\.github/scripts/\S*requirements\.txt)')
 # Every install that takes no `.github/scripts` dependency, with why it installs by name. Each pattern matches
