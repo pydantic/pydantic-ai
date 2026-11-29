@@ -2904,12 +2904,13 @@ def _workflow_jobs() -> list[tuple[str, str, list[dict[str, Any]]]]:
 
 
 _SCRIPTS = Path(__file__).parent
+_LOCK_PIN = re.compile(r'^(\S+?)==(\S+)(?: \\\n +--hash=sha256:[0-9a-f]{64})+', re.M)
 
 
 def _lock_pins(stem: str) -> dict[str, str]:
     """Each package `<stem>.txt` pins, with its version; every requirement line must carry its hashes."""
     lock = (_SCRIPTS / f'{stem}.txt').read_text(encoding='utf-8')
-    entries = re.findall(r'^(\S+?)==(\S+)(?: \\\n +--hash=sha256:[0-9a-f]{64})+', lock, flags=re.M)
+    entries = _LOCK_PIN.findall(lock)
     assert [line for line in lock.splitlines() if line and not line.startswith((' ', '#'))] == [
         f'{name}=={version} \\' for name, version in entries
     ], stem
