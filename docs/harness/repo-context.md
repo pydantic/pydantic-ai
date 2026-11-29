@@ -155,9 +155,10 @@ message history before the next model request. A directory counts as surfaced wh
 is still in the conversation: a later run of the same conversation doesn't
 repeat it, and once compaction summarizes the note away, the next traversal
 surfaces it again. The exception is a file edited since a note inlined it: a
-run's first traversal of the directory reads the file again and sends the new
-text as a new note: a `ContextFilePart`, or a pointer when `nested_max_chars`
-leaves no room for it. A pointer isn't sent again, since following it
+run's first traversal of the directory reads the file again and surfaces the
+new text as a first traversal would: a `ContextFilePart`, or a pointer under
+`nested_inject='pointer'` or when `nested_max_chars` leaves no room for it. A
+pointer isn't sent again, since following it
 reads the file as it is now, and a deleted file's note stays in history until
 compaction summarizes it away. The working directory's files are not surfaced again when
 the walk-up already loaded them. A note is a `ContextFilePathPart` (pointer) or

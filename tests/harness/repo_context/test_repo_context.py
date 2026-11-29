@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Literal
 from unittest.mock import AsyncMock, MagicMock
 
+import anyio
 import anyio.to_thread
 import pytest
 from inline_snapshot import snapshot
@@ -1501,6 +1502,35 @@ class TestNestedTraversal:
         second = await self._read_files(tmp_path, ['sub/one.py', 'sub/two.py'], message_history=first.all_messages())
         # The note in history holds the old text, so the run's first read in `sub/` sends the new text, and only once.
         assert _repo_notes(second.new_messages()) == snapshot(
+            ['<context_file path="sub/AGENTS.md">NESTED RULE TWO</context_file>']
+        )
+
+    async def test_an_edit_after_the_runs_check_waits_for_the_next_run(self, tmp_path: Path) -> None:
+        nested = _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED RULE ONE')
+        _write(tmp_path / 'sub' / 'one.py', 'one')
+        _write(tmp_path / 'sub' / 'two.py', 'two')
+        first = await self._read_files(tmp_path, ['sub/one.py'])
+        history = first.all_messages()
+        reads = ['sub/one.py', 'sub/two.py']
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            done = _tool_returns(messages) - _tool_returns(history)
+            if done == 1:
+                # The run's read of `sub/one.py` already compared `sub/` with its note.
+                await anyio.Path(nested).write_text('NESTED RULE TWO', encoding='utf-8')
+            if done < len(reads):
+                args = json.dumps({'path': reads[done]})
+                yield {0: DeltaToolCall(name='read_file', json_args=args, tool_call_id=f'read{done}')}
+            else:
+                yield 'done'
+
+        second = await Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[FileSystem(root_dir=tmp_path), RepoContext(autoload_instructions=False)],
+        ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path), message_history=history)
+        third = await self._read_files(tmp_path, ['sub/two.py'], message_history=second.all_messages())
+        assert _repo_notes(second.new_messages()) == []
+        assert _repo_notes(third.new_messages()) == snapshot(
             ['<context_file path="sub/AGENTS.md">NESTED RULE TWO</context_file>']
         )
 

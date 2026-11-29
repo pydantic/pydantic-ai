@@ -666,7 +666,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     def _sync_surfaced_dirs(self, messages: Sequence[ModelMessage]) -> dict[str, str | None]:
         """Update the pending notes against history, and return the directories whose note is in the window.
 
-        Each maps to the contents its latest note inlined, or `None` for a pointer.
+        Each maps to the contents its latest note inlined, or `None` for a pointer or a note an earlier version saved.
 
         Call it once per traversal, before any `_surfaced` check.
 
