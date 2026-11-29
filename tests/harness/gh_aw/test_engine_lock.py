@@ -21,6 +21,7 @@ class _EngineLockModule(Protocol):
     blob_id: Callable[[bytes], str]
     problems: Callable[[str, str, bytes], list[str]]
     exclude_newer_arguments: Callable[[str], list[str]]
+    outside_root_requirements: Callable[[str, bytes], list[str]]
     pinned: Callable[[str, str, bytes], str]
     main: Callable[[], int]
 
@@ -134,3 +135,15 @@ def test_compile_pins_the_runtime_and_points_the_definition_at_the_new_lock(
         )
         == []
     )
+
+
+def test_check_names_a_pin_outside_the_root_projects_requirements(engine_lock: _EngineLockModule) -> None:
+    """The compile applies only the exclude-newer window, so `check` holds the pins to the root's specifiers."""
+    root_project = (ROOT / 'pyproject.toml').read_text()
+    requirements = b'cryptography==49.0.0 \\\n    --hash=sha256:00\npillow==12.3.0\nidna==3.20\n'
+
+    assert engine_lock.outside_root_requirements(root_project, requirements) == [
+        "requirements.txt pins cryptography==49.0.0, outside the root project's `cryptography>=50.0.0`.",
+        "requirements.txt pins pillow==12.3.0, outside the root project's `pillow>=13.0.0`.",
+    ]
+    assert engine_lock.outside_root_requirements(root_project, (ENGINE / 'requirements.txt').read_bytes()) == []

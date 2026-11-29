@@ -52,9 +52,10 @@ A workflow's own `engine: version:` overrides the package version the definition
 because gh-aw applies the imported definition's version only when the workflow left it empty
 (`applyEngineImportDefaults` in `pkg/workflow/compiler_orchestrator_engine.go`). When the
 override differs from the version `requirements.txt` pins, the engine installs the runtime by
-name instead, with `pydantic-ai-slim>=2.59.0` and `cryptography>=48.0.1` alongside it,
-`logfire>=4.39.0` when gh-aw supplies an OTLP endpoint, and their dependencies resolved at run
-time, and logs a warning. The override has to be 0.73.0 or newer: 0.73.0 is the first
+name instead: `pydantic-ai-harness[coder]` and `pydantic-ai-pax` at the override,
+`pydantic-ai-slim[anthropic,openai,mcp,spec]>=2.59.0` and `cryptography>=48.0.1` alongside them,
+the `logfire>=4.39.0` floor when gh-aw supplies an OTLP endpoint, and their dependencies resolved
+at run time. The step logs a warning. The override has to be 0.73.0 or newer: 0.73.0 is the first
 release of `pydantic-ai-pax`.
 
 `model` is required and must be `provider/model`. gh-aw accepts `copilot`,
@@ -402,4 +403,5 @@ hand, edit `requirements.in` and run
 `uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py compile <version>`, which
 recompiles `requirements.txt` and rewrites `engine.version` and the values the preinstall step
 names the lock by. The compile applies the root project's exclude-newer window. Lint runs the
-same script's `check`, which fails when the step names anything but the committed lock.
+same script's `check`, which fails when the step names anything but the committed lock, or when a
+pin falls outside the root project's `constraint-dependencies` or `override-dependencies`.

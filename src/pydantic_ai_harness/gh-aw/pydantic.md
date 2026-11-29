@@ -70,8 +70,8 @@ pre-agent-steps:
         # engine. The agent hooks and MCP composition require Pydantic AI 2.54, and
         # GITHUB_COPILOT_INTEGRATION_ID below requires 2.59.
         python3 -P -m pip install --quiet --user --disable-pip-version-check "pydantic-ai-harness[coder]==${GH_AW_ENGINE_VERSION}" "pydantic-ai-pax==${GH_AW_ENGINE_VERSION}" "pydantic-ai-slim[anthropic,openai,mcp,spec]>=2.59.0" "cryptography>=48.0.1"
-        # Logfire 4.39.0 is pydantic-ai-slim's compatibility floor. Install it only
-        # when gh-aw supplies an OTLP endpoint, so other runs pay no installation cost.
+        # Logfire 4.39.0 is pydantic-ai-slim's compatibility floor, which the
+        # engine's OTLP export needs.
         if [ -n "${OTEL_EXPORTER_OTLP_ENDPOINT:-}" ]; then
           python3 -P -m pip install --quiet --user --disable-pip-version-check "logfire>=4.39.0"
         fi

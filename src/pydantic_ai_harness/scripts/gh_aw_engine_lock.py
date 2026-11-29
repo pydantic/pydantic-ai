@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pydantic>=2", "pyyaml>=6.0.2"]
+# dependencies = ["packaging>=24", "pydantic>=2", "pyyaml>=6.0.2"]
 # ///
 """Check or regenerate the hash-locked runtime of `gh-aw/pydantic.md`.
 
@@ -10,7 +10,8 @@ fetches it, and installs it with `--require-hashes`, so a workflow that imports 
 the definition installs fixed bytes.
 
 `check` fails when the lock does not pin `pydantic-ai-harness` and `pydantic-ai-pax` at
-`engine.version`, or when the step names anything but the committed lock. The lint job runs it.
+`engine.version`, when the step names anything but the committed lock, or when a pin falls outside the
+root project's `constraint-dependencies` or `override-dependencies`. The lint job runs it.
 
 `compile <version>` pins both packages at `<version>`, recompiles the lock, and rewrites
 `engine.version` and the step's values. The release run calls it for a pin bump. It applies the root
@@ -31,6 +32,8 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 from pydantic import BaseModel, ConfigDict, Field
 
 ENGINE = Path(__file__).resolve().parent.parent / 'gh-aw'
@@ -71,6 +74,8 @@ class _Uv(BaseModel):
 
     exclude_newer: str = Field(alias='exclude-newer')
     exclude_newer_package: dict[str, Literal[False] | str] = Field(alias='exclude-newer-package')
+    constraint_dependencies: list[str] = Field(alias='constraint-dependencies')
+    override_dependencies: list[str] = Field(alias='override-dependencies')
     workspace: _Workspace
 
 
@@ -129,6 +134,20 @@ def problems(definition: str, requirements_in: str, requirements: bytes) -> list
         named = re.findall(rf'^ *{name}=({STEP_VALUES[name]})$', definition, re.M)
         if named != [value]:
             found.append(f'The preinstall step sets {name} to {named}, but the committed lock needs {value}.')
+    return found
+
+
+def outside_root_requirements(root_project: str, requirements: bytes) -> list[str]:
+    """Return each pin outside the root project's `constraint-dependencies` or `override-dependencies`."""
+    uv = _RootProject.model_validate(tomllib.loads(root_project)).tool.uv
+    pins = {match[1]: match[2] for match in re.finditer(r'^([a-z0-9][a-z0-9._-]*)==(\S+)', requirements.decode(), re.M)}
+    found: list[str] = []
+    for requirement in map(Requirement, dict.fromkeys([*uv.constraint_dependencies, *uv.override_dependencies])):
+        pin = pins.get(canonicalize_name(requirement.name))
+        if pin is not None and not requirement.specifier.contains(pin, prereleases=True):
+            found.append(
+                f"requirements.txt pins {requirement.name}=={pin}, outside the root project's `{requirement}`."
+            )
     return found
 
 
@@ -195,11 +214,9 @@ def main() -> int:
     if arguments.command == 'compile':
         compile_lock(str(arguments.version))
         return 0
-    found = problems(
-        (ENGINE / 'pydantic.md').read_text(),
-        (ENGINE / 'requirements.in').read_text(),
-        (ENGINE / 'requirements.txt').read_bytes(),
-    )
+    requirements = (ENGINE / 'requirements.txt').read_bytes()
+    found = problems((ENGINE / 'pydantic.md').read_text(), (ENGINE / 'requirements.in').read_text(), requirements)
+    found += outside_root_requirements((ROOT / 'pyproject.toml').read_text(), requirements)
     for problem in found:
         print(problem, file=sys.stderr)
     if found:
