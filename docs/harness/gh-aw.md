@@ -351,8 +351,9 @@ at the definition's `engine: version:`.
 
 A workflow's own `engine: version:` overrides the definition's. When it differs from the
 version the requirements pin, the engine installs the runtime by name instead: the harness and
-`pydantic-ai-pax` at the workflow's version, `pydantic-ai-slim>=2.59.0` alongside them, and
-their dependencies resolved at run time. The step logs a warning saying so. An override has to
+`pydantic-ai-pax` at the workflow's version, `pydantic-ai-slim>=2.59.0` and `cryptography>=48.0.1`
+alongside them, `logfire>=4.39.0` when gh-aw supplies an OTLP endpoint, and their dependencies
+resolved at run time. The step logs a warning saying so. An override has to
 be 0.73.0 or newer: 0.73.0 is the first release of `pydantic-ai-pax`. For a reproducible install
 of another release, import a revision of the definition that pins it instead.
 

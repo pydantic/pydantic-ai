@@ -52,8 +52,9 @@ A workflow's own `engine: version:` overrides the package version the definition
 because gh-aw applies the imported definition's version only when the workflow left it empty
 (`applyEngineImportDefaults` in `pkg/workflow/compiler_orchestrator_engine.go`). When the
 override differs from the version `requirements.txt` pins, the engine installs the runtime by
-name instead, with `pydantic-ai-slim>=2.59.0` alongside it and its dependencies resolved at
-run time, and logs a warning. The override has to be 0.73.0 or newer: 0.73.0 is the first
+name instead, with `pydantic-ai-slim>=2.59.0` and `cryptography>=48.0.1` alongside it,
+`logfire>=4.39.0` when gh-aw supplies an OTLP endpoint, and their dependencies resolved at run
+time, and logs a warning. The override has to be 0.73.0 or newer: 0.73.0 is the first
 release of `pydantic-ai-pax`.
 
 `model` is required and must be `provider/model`. gh-aw accepts `copilot`,
