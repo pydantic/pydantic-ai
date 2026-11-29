@@ -1492,6 +1492,18 @@ class TestNestedTraversal:
         assert len(_repo_notes(first.all_messages())) == 1
         assert _repo_notes(second.new_messages()) == []
 
+    async def test_a_later_run_resurfaces_a_nested_file_edited_since_its_note(self, tmp_path: Path) -> None:
+        nested = _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED RULE ONE')
+        _write(tmp_path / 'sub' / 'one.py', 'one')
+        _write(tmp_path / 'sub' / 'two.py', 'two')
+        first = await self._read_files(tmp_path, ['sub/one.py'])
+        nested.write_text('NESTED RULE TWO', encoding='utf-8')
+        second = await self._read_files(tmp_path, ['sub/one.py', 'sub/two.py'], message_history=first.all_messages())
+        # The note in history holds the old text, so the run's first read in `sub/` sends the new text, and only once.
+        assert _repo_notes(second.new_messages()) == snapshot(
+            ['<context_file path="sub/AGENTS.md">NESTED RULE TWO</context_file>']
+        )
+
     async def test_a_note_an_earlier_version_saved_is_not_repeated(self, tmp_path: Path) -> None:
         """A history saved before nested notes were capability parts holds them as user text marked by metadata."""
         _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED BODY')
