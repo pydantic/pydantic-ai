@@ -24,6 +24,7 @@ from publish_douwebot_review import (
 )
 
 WORKFLOW = Path(__file__).parent.parent / 'workflows' / 'bots.yml'
+SETUP_TOOLS = Path(__file__).parent.parent / 'actions' / 'setup-douwebot-tools'
 APPROVAL_LABEL = 'douwebot:review-agent-config'
 REPOSITORY = 'pydantic/pydantic-ai'
 PR_NUMBER = '1234'
@@ -703,3 +704,24 @@ def test_prior_findings_skip_only_heads_that_already_have_douwebot_findings(
 
     assert result.returncode == 0, result.stderr
     assert output.read_text(encoding='utf-8') == f'review_url={expected}\n'
+
+
+def test_setup_douwebot_tools_installs_opencode_from_its_lockfile():
+    """Every install gets the OpenCode build that `package-lock.json` pins, and a lockfile change misses the cache."""
+    steps = {step['name']: step for step in yaml.safe_load((SETUP_TOOLS / 'action.yml').read_text())['runs']['steps']}
+    install = steps['Install fallback tools on cache miss']['run']
+    assert not any(line.lstrip().startswith('npm install') for line in install.splitlines())
+    assert 'cp "$GITHUB_ACTION_PATH/package.json" "$GITHUB_ACTION_PATH/package-lock.json" "$tools/opencode/"' in install
+    assert 'npm ci --prefix "$tools/opencode" --ignore-scripts' in install
+    assert 'ln -f "$opencode/cli-linux-x64/bin/opencode" "$opencode/cli/bin/opencode.exe"' in install
+    assert "'.github/actions/setup-douwebot-tools/package-lock.json'" in steps['Restore fallback tools']['with']['key']
+
+    manifest = json.loads((SETUP_TOOLS / 'package.json').read_text())
+    lock = json.loads((SETUP_TOOLS / 'package-lock.json').read_text())
+    assert lock['packages']['']['dependencies'] == manifest['dependencies']
+    locked = {path: entry for path, entry in lock['packages'].items() if path}
+    for path, entry in locked.items():
+        assert entry['resolved'].startswith('https://registry.npmjs.org/'), path
+        assert entry['integrity'].startswith('sha512-'), path
+    version = manifest['dependencies']['@opencode/cli']
+    assert locked['node_modules/@opencode/cli']['version'] == locked['node_modules/@opencode/cli-linux-x64']['version'] == version
