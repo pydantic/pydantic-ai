@@ -9,6 +9,7 @@ import sys
 import textwrap
 import warnings
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -4275,6 +4276,105 @@ def test_strict_schema():
             'additionalProperties': False,
         }
     )
+
+
+@pytest.mark.parametrize('strict', [None, False, True])
+def test_strict_schema_recursive_union_root_keeps_anyof(strict: bool | None):
+    """A root `$ref` to a typeless (recursive) union definition keeps the definition's `anyOf` at the root.
+
+    A recursive union type such as a `JSONValue = str | list[JSONValue]` alias, or a `ToolDefinition`
+    handed over by a prepare function, produces exactly this shape. The walk used to leave the root
+    without its `anyOf`, silently sending a schema that accepts anything.
+    """
+    schema = {
+        '$ref': '#/$defs/U',
+        '$defs': {
+            'U': {
+                'anyOf': [{'type': 'string'}, {'type': 'array', 'items': {'$ref': '#/$defs/U'}}],
+                'title': 'U',
+            }
+        },
+    }
+
+    assert OpenAIJsonSchemaTransformer(deepcopy(schema), strict=strict).walk() == snapshot(
+        {
+            '$defs': {'U': {'anyOf': [{'type': 'string'}, {'type': 'array', 'items': {'$ref': '#'}}]}},
+            'anyOf': [{'type': 'string'}, {'type': 'array', 'items': {'$ref': '#'}}],
+        }
+    )
+
+
+def test_strict_schema_recursive_union_alias_output_schema():
+    """The schema pydantic builds for a recursive union alias keeps its root `anyOf` through the walk."""
+
+    from typing_extensions import TypeAliasType
+
+    JSONValue = TypeAliasType('JSONValue', str | list['JSONValue'])
+    schema = TypeAdapter(JSONValue).json_schema()
+    assert schema['$ref'] == '#/$defs/JSONValue'
+
+    assert OpenAIJsonSchemaTransformer(schema, strict=None).walk() == snapshot(
+        {
+            '$defs': {
+                'JSONValue': {'anyOf': [{'type': 'string'}, {'items': {'$ref': '#'}, 'type': 'array'}]},
+            },
+            'anyOf': [{'type': 'string'}, {'items': {'$ref': '#'}, 'type': 'array'}],
+        }
+    )
+
+
+def test_strict_schema_single_member_union_root_ref():
+    """A root `$ref` to a definition whose single-member union collapses keeps the member at the root."""
+    schema = {
+        '$ref': '#/$defs/S',
+        '$defs': {'S': {'anyOf': [{'type': 'string', 'title': 'S'}]}},
+    }
+
+    assert OpenAIJsonSchemaTransformer(deepcopy(schema), strict=None).walk() == snapshot(
+        {'$defs': {'S': {'type': 'string'}}, 'type': 'string'}
+    )
+
+
+def test_tool_schema_recursive_union_root_keeps_anyof_on_the_wire(allow_model_requests: None):
+    """A tool whose parameters a prepare function replaces with a recursive-union schema keeps its root `anyOf` in the request.
+
+    Tool schemas go through the transformer on every request (`Model.customize_request_parameters`), so
+    the dropped `anyOf` used to reach the wire: OpenAI received a root that accepts anything.
+    """
+    from dataclasses import replace as dc_replace
+
+    from typing_extensions import TypeAliasType
+
+    from pydantic_ai.toolsets.function import FunctionToolset
+    from pydantic_ai.toolsets.prepared import PreparedToolset
+
+    c = completion_message(ChatCompletionMessage(content='ok', role='assistant'))
+    mock_client = MockOpenAI.create_mock(c)
+    model = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(openai_client=mock_client))
+
+    JSONValue = TypeAliasType('JSONValue', str | list['JSONValue'])
+    schema = TypeAdapter(JSONValue).json_schema()
+
+    def prepare(ctx: RunContext[Any], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        return [dc_replace(tool_defs[0], parameters_json_schema=schema)]
+
+    def get_json() -> str:
+        return '{}'
+
+    agent = Agent(model, toolsets=[PreparedToolset(FunctionToolset([get_json]), prepare)])
+    agent.run_sync('hello')
+
+    tools = get_mock_chat_completion_kwargs(mock_client)[-1]['tools']
+    assert [t['function']['name'] for t in tools] == ['get_json']
+    assert tools[0]['function']['parameters'] == snapshot(
+        {
+            '$defs': {
+                'JSONValue': {'anyOf': [{'type': 'string'}, {'items': {'$ref': '#'}, 'type': 'array'}]},
+            },
+            'anyOf': [{'type': 'string'}, {'items': {'$ref': '#'}, 'type': 'array'}],
+        }
+    )
+    assert tools[0]['function']['strict'] is True
 
 
 def test_native_output_strict_mode(allow_model_requests: None):

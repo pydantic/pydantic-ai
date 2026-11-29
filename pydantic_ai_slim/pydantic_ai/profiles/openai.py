@@ -1041,7 +1041,16 @@ class OpenAIJsonSchemaTransformer(JsonSchemaTransformer):
         if self.root_ref is not None:
             result.pop('$ref', None)  # We replace references to the self.root_ref with just '#' in the transform method
             root_key = re.sub(r'^#/\$defs/', '', self.root_ref).replace('~1', '/').replace('~0', '~')
-            root_schema = self.defs.get(root_key)
+            # The walk transforms the entries of `self.defs` in place, and `_handle_union` pops the union
+            # keyword from the definition it walks and returns a copy, so a typeless union definition (e.g.
+            # a recursive union alias) leaves a gutted entry behind. The walked definition the result keeps
+            # under `$defs` carries every transformation, so take the root's from there and only fall back
+            # to `self.defs` for a root `$ref` that doesn't resolve.
+            walked_defs = result.get('$defs')
+            if isinstance(walked_defs, dict) and root_key in walked_defs:
+                root_schema = walked_defs[root_key]
+            else:
+                root_schema = self.defs.get(root_key)
             assert not isinstance(root_schema, bool)
             result.update(root_schema or {})
 
