@@ -78,11 +78,13 @@ class ReviewUser(BaseModel):
 
 class _Repository(BaseModel):
     id: int = Field(gt=0)
+    full_name: str
 
 
 class _Branch(Commit):
-    """A pull request's head or base: its commit and the repository that holds it."""
+    """A pull request's head or base: its branch, its commit and the repository that holds it."""
 
+    ref: str
     repo: _Repository
 
 
@@ -209,7 +211,7 @@ class ReviewGitHub(Protocol):
     def verified_review_run(self, run_id: int, head: str) -> bool: ...
     def own_commits(self, base: str, head: str, shas: set[str]) -> set[str]: ...
     def merge_base(self, base: str, head: str) -> str: ...
-    def head_pushes(self) -> list[Push]: ...
+    def head_pushes(self, repo: str, ref: str) -> list[Push]: ...
     def github_dir_files(self, sha: str) -> dict[str, str]: ...
     def issue_created_at(self, number: int) -> datetime | None: ...
     def status(self, head: str, gate: ReviewGate, state: CommitStatus, description: str, url: str) -> None: ...
@@ -298,7 +300,7 @@ def github_dir_push_failures(github: ReviewGitHub, pull: ReviewPullRequest, prot
     files: dict[str, dict[str, str]] = {}
     pushed: dict[str, set[str]] = {}
     expected = head
-    for push in github.head_pushes():
+    for push in github.head_pushes(pull.head.repo.full_name, pull.head.ref):
         # Updates after the evaluated head, and those of an earlier branch with the same name, lead elsewhere.
         if push.after != expected:
             continue
@@ -618,19 +620,6 @@ class _Issue(BaseModel):
     created_at: datetime
 
 
-class _HeadRepository(BaseModel):
-    full_name: str
-
-
-class _HeadBranch(BaseModel):
-    ref: str
-    repo: _HeadRepository
-
-
-class _HeadPull(BaseModel):
-    head: _HeadBranch
-
-
 class _TreeEntry(BaseModel):
     path: str
     mode: str
@@ -791,13 +780,10 @@ class ReviewGhCli(GhCli):
                 own.add(sha)
         return own
 
-    def head_pushes(self) -> list[Push]:
-        """Every recorded update of the head branch, newest first, from the repository that holds the branch."""
-        head = _HeadPull.model_validate_json(self._api(self._pull)).head
-        query = urlencode({'ref': f'refs/heads/{head.ref}', 'per_page': 100})
-        pages = _PUSH_PAGES.validate_json(
-            self._api('--paginate', '--slurp', f'repos/{head.repo.full_name}/activity?{query}')
-        )
+    def head_pushes(self, repo: str, ref: str) -> list[Push]:
+        """Every recorded update of branch `ref`, newest first, from `repo`, the repository that holds the branch."""
+        query = urlencode({'ref': f'refs/heads/{ref}', 'per_page': 100})
+        pages = _PUSH_PAGES.validate_json(self._api('--paginate', '--slurp', f'repos/{repo}/activity?{query}'))
         return [push for page in pages for push in page]
 
     def github_dir_files(self, sha: str) -> dict[str, str]:

@@ -282,7 +282,10 @@ API; a commit's author and committer name only whoever wrote the commit. A push 
 when it changed the file and the head still differs from the file before that push. A merge of the
 base branch that changes only other files, or a push a later push reverts, does not count. A merge
 that combines the base branch's change to a file with the pull request's own change to that file
-does count. The log must trace the branch back to its creation or to a commit on its base, or the
+does count. Once an account that may not change `.github/` pushes a change to a file there, the gate
+fails while the head's copy of that file differs from its content before that push: to keep the
+change, move it to a branch a maintainer pushes, and restoring the file also clears the failure.
+The log must trace the branch back to its creation or to a commit on its base, or the
 gate fails. It applies at every size.
 `Gate: clean douwebot approval` requires a clean douwebot approval for M/L/XL.
 The status fails until exactly one size label matches the shared PR Bots calculation; changing a label cannot

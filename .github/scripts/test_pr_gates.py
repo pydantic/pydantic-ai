@@ -582,8 +582,8 @@ class ReviewGitHub:
                 'number': 7,
                 'html_url': 'https://github.com/o/r/pull/7',
                 'user': {'id': 5, 'login': self.author[0], 'type': self.author[1]},
-                'head': {'sha': self.head, 'repo': {'id': self.repository}},
-                'base': {'sha': OLD_HEAD, 'repo': {'id': 888}},
+                'head': {'sha': self.head, 'ref': 'feature', 'repo': {'id': self.repository, 'full_name': 'head/r'}},
+                'base': {'sha': OLD_HEAD, 'ref': 'main', 'repo': {'id': 888, 'full_name': 'o/r'}},
                 'changed_files': 1,
                 'labels': [{'name': label} for label in self.labels if label]
                 if self.labels is not None
@@ -616,7 +616,8 @@ class ReviewGitHub:
     def merge_base(self, base: str, head: str) -> str:
         return head if head in self.on_base else base
 
-    def head_pushes(self) -> list[review_gates.Push]:
+    def head_pushes(self, repo: str, ref: str) -> list[review_gates.Push]:
+        assert (repo, ref) == ('head/r', 'feature')
         if self.pushes is None:
             author = review_gates.ReviewUser(id=5, login=self.author[0], type=self.author[1])
             return [push(review_gates.NO_COMMIT, self.head, author)]
@@ -1452,8 +1453,6 @@ def test_gh_cli_reads_the_head_branch_activity_and_github_dir_tree():
         def _api(self, *args: str, input: str | None = None) -> str:
             calls.append(args)
             match args[-1]:
-                case 'repos/o/r/pulls/7':
-                    return json.dumps({'head': {'ref': 'fix/a&b', 'repo': {'full_name': 'fork/r'}}})
                 case 'repos/fork/r/activity?ref=refs%2Fheads%2Ffix%2Fa%26b&per_page=100':
                     activity = {'id': 1, 'ref': 'refs/heads/fix/a&b', 'activity_type': 'push'}
                     return json.dumps(
@@ -1486,8 +1485,8 @@ def test_gh_cli_reads_the_head_branch_activity_and_github_dir_tree():
                     raise GateError(f'Unexpected {args[-1]} (HTTP 500)')
 
     github = Metadata('o/r', 7)
-    assert github.head_pushes() == [push(BRANCHED, HEAD, APP), push(NO_COMMIT, BRANCHED, None)]
-    assert calls[1][:2] == ('--paginate', '--slurp')
+    assert github.head_pushes('fork/r', 'fix/a&b') == [push(BRANCHED, HEAD, APP), push(NO_COMMIT, BRANCHED, None)]
+    assert calls[0][:2] == ('--paginate', '--slurp')
     assert github.github_dir_files(HEAD) == {
         SCRIPT: f'100644 {"3" * 40}',
         '.github/scripts/pr_size.sh': f'100755 {"4" * 40}',
