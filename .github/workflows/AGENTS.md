@@ -207,6 +207,12 @@ to read the same events again, at most 3 hours back. When no sweep succeeds for 
 the guard never judges the older events. A close lands up to one interval after its event, later
 when GitHub delays the schedule.
 
+# Scripts' Python dependencies install from a hash-locked file
+
+To add a package a script needs, add it to `.github/scripts/requirements.in`, recompile
+`requirements.txt` with the command in its header, and install it with
+`pip install --require-hashes --no-deps -r`.
+
 # `Protect .github` keeps external changes out of this directory
 
 `protect-github-dir.yml` fails a PR that changes anything under `.github/` unless its

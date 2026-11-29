@@ -2904,24 +2904,13 @@ def _workflow_jobs() -> list[tuple[str, str, list[dict[str, Any]]]]:
 
 
 _SCRIPTS = Path(__file__).parent
-_LOCKED_INSTALL = 'pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt'
-
-
-def _run_commands(node: object) -> list[str]:
-    """Every `run:` script under `node`, with line continuations joined and whitespace collapsed."""
-    if isinstance(node, dict):
-        run = node.get('run')
-        own = [re.sub(r'[ \t]+', ' ', run.replace('\\\n', ' '))] if isinstance(run, str) else []
-        return own + [command for value in node.values() for command in _run_commands(value)]
-    if isinstance(node, list):
-        return [command for value in node for command in _run_commands(value)]
-    return []
+_LOCK_PIN = re.compile(r'^(\S+?)==(\S+)(?: \\\n +--hash=sha256:[0-9a-f]{64})+', re.M)
 
 
 def _lock_pins(stem: str) -> dict[str, str]:
     """Each package `<stem>.txt` pins, with its version; every requirement line must carry its hashes."""
     lock = (_SCRIPTS / f'{stem}.txt').read_text(encoding='utf-8')
-    entries = re.findall(r'^(\S+?)==(\S+)(?: \\\n +--hash=sha256:[0-9a-f]{64})+', lock, flags=re.M)
+    entries = _LOCK_PIN.findall(lock)
     assert [line for line in lock.splitlines() if line and not line.startswith((' ', '#'))] == [
         f'{name}=={version} \\' for name, version in entries
     ], stem
@@ -2945,25 +2934,87 @@ def test_the_telemetry_lock_adds_logfire_to_the_requirements_lock_at_the_same_pi
     assert 'logfire' in telemetry
 
 
-def test_script_dependencies_install_only_from_the_requirements_locks():
-    """Each install of a lock checks its hashes; no workflow or action names a `requirements.txt` package itself.
+_LOCKED_INSTALL = 'pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt'
+_BLANKS = re.compile(r'[ \t]+')
+# One package install: pip, pip3, `python -m pip`, `uv pip`, `uv tool install`, uvx, pipx, or a `--with`
+# package, also on its own line of a command split over several lines.
+_INSTALL = re.compile(
+    r'(?:\bpip3? install\b|\buv tool install\b|\buvx\b|\bpipx\b|\buv run\b[^\n;&|]*?--with[= ]|(?<!\S)--with[= ])'
+    r'[^\n;&|]*'
+)
+_LOCKED_INSTALL_FORM = re.compile(
+    r'pip install (?:--quiet )?--require-hashes --no-deps (?:--(?:target \S+|user) )?'
+    r'-r "?(?:\S*/)?(?:telemetry-)?requirements\.txt"?'
+)
+_LOCK_INSTALL_PATH = re.compile(r'-r (\.github/scripts/\S*requirements\.txt)')
+# Every install that takes no `.github/scripts` dependency, matched by `re.search`, with why it installs by name.
+_UNLOCKED_INSTALLS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r'"pydantic-ai-harness\[coder\]=='), 'the gh-aw engine runtime, which the engine definition pins'),
+    (re.compile(r'"logfire>='), 'Logfire for the gh-aw engine runtime, from the same engine definition'),
+    (re.compile(r"'pydantic-ai-slim\[logfire,retries\]>="), 'the gh-aw shim runtime that stage-gh-aw-agent.sh stages'),
+    (
+        re.compile(r' dist/(?:bleeding/)?\*\.(?:whl|tar\.gz)$|/clai2-web-dist/'),
+        'a smoke install of the packages the run built',
+    ),
+    (re.compile(r'"browser-use>='), 'a test dependency of one ci.yml job'),
+    (
+        re.compile(r'^--with "fastmcp(?:-slim)?\$\{\{ matrix\.fastmcp\.spec \}\}"$'),
+        'the FastMCP versions of the MCP test matrix',
+    ),
+    (re.compile(r'\bhatchling\b'), 'hatchling, to read the package versions'),
+    (re.compile(r'^uvx twine '), 'twine, to check the built distributions'),
+    (re.compile(r'^uvx tinicly '), 'tinicly, to check the docs'),
+    (re.compile(r'--from opensandbox-server=='), 'the OpenSandbox server a live sandbox test starts'),
+    (re.compile(r'^uv tool install pre-commit$'), 'pre-commit, for the checks of the @claude job'),
+    (re.compile(r'^uv tool install ripgrep '), 'ripgrep, for the agent sandbox'),
+]
 
-    The gh-aw engine runtime pins its own `logfire`, so the telemetry lock's extra packages are not checked by name.
+
+def _script_lines(script: str) -> str:
+    """`script` with line continuations joined, blanks collapsed, and comment lines dropped."""
+    lines = (_BLANKS.sub(' ', line).strip() for line in script.replace('\\\n', ' ').splitlines())
+    return '\n'.join(line for line in lines if not line.startswith(('#', '//')))
+
+
+def _run_commands(node: object) -> list[str]:
+    """Every `run:` script under `node`, through `_script_lines`."""
+    if isinstance(node, dict):
+        run = node.get('run')
+        own = [_script_lines(run)] if isinstance(run, str) else []
+        return own + [command for value in node.values() for command in _run_commands(value)]
+    if isinstance(node, list):
+        return [command for value in node for command in _run_commands(value)]
+    return []
+
+
+def test_every_install_takes_a_requirements_lock_or_has_a_listed_reason():
+    """Each install in a workflow, compiled lock, local action or `.github/scripts` shell script installs a lock.
+
+    The lock install checks the hashes of every package it installs. An install by name needs an entry in
+    `_UNLOCKED_INSTALLS` that says why it takes no script dependency.
     """
     github = _SCRIPTS.parent
-    packages = set(_lock_pins('requirements'))
+    scripts = [
+        (path.name, command)
+        for path in sorted([*(github / 'workflows').glob('*.yml'), *(github / 'actions').glob('*/action.yml')])
+        for command in _run_commands(yaml.safe_load(path.read_text(encoding='utf-8')))
+    ]
+    scripts += [(path.name, _script_lines(path.read_text(encoding='utf-8'))) for path in sorted(_SCRIPTS.glob('*.sh'))]
     locked_installs = 0
-    for path in sorted([*(github / 'workflows').glob('*.yml'), *(github / 'actions').glob('*/action.yml')]):
-        for command in _run_commands(yaml.safe_load(path.read_text(encoding='utf-8'))):
-            installs = re.findall(r'pip install [^\n;&|]*', command)
-            for install in installs:
-                if 'requirements.txt' in install:
-                    assert '--require-hashes' in install and '--no-deps' in install, (path.name, install)
-                    locked_installs += 1
-            requested = [arg for install in installs for arg in install.split()[2:]]
-            requested += re.findall(r'--with[= ](\S+)', command)
-            names = {re.split(r'[\[=<>~!;]', arg.strip('\'"'))[0].lower() for arg in requested}
-            assert not names & packages, (path.name, command)
+    reasons_used: set[str] = set()
+    for file_name, script in scripts:
+        for install in (match.strip() for match in _INSTALL.findall(script)):
+            if _LOCKED_INSTALL_FORM.fullmatch(install):
+                locked_installs += 1
+                continue
+            reasons = {reason for pattern, reason in _UNLOCKED_INSTALLS if pattern.search(install)}
+            assert reasons, (
+                f'{file_name}: `{install}` installs by name. Add the package to `.github/scripts/requirements.in`, '
+                'recompile `requirements.txt` with the command in its header, and install it with '
+                '`pip install --require-hashes --no-deps -r`.'
+            )
+            reasons_used |= reasons
+    assert reasons_used == {reason for _, reason in _UNLOCKED_INSTALLS}
     assert locked_installs >= 19, locked_installs
 
 
@@ -2994,7 +3045,7 @@ def test_every_sparse_checkout_fetches_the_whole_import_closure_of_the_scripts_i
         if not checkout.strip():
             continue
         runs = '\n'.join(str(step.get('run', '')) for step in steps)
-        for lock in re.findall(r'-r (\.github/scripts/\S*requirements\.txt)', runs):
+        for lock in _LOCK_INSTALL_PATH.findall(runs):
             assert lock in checkout, (file_name, job_name, lock)
         for name in sources:
             if f'.github/scripts/{name}' in runs and f'.github/scripts/{name}' in checkout:
