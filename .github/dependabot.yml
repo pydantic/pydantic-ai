@@ -10,7 +10,7 @@ updates:
     interval: monthly
 - cooldown:
     default-days: 7
-  directory: /
+  directories: [/, /.github/scripts]
   groups:
     python-packages:
       patterns:
