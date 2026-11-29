@@ -2283,6 +2283,8 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         """
         assert self.name is None, 'Name already set'
         if function_frame is None or not (parent_frame := function_frame.f_back):
+            # Defensive: `inspect.currentframe()` is `None` only on an interpreter without stack frames,
+            # and the frame of a method called from Python always has a parent.
             return  # pragma: no cover
         for name, item in parent_frame.f_locals.items():
             if item is self:
