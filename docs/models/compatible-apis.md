@@ -479,6 +479,27 @@ Compatibility with one API does not imply support for the other or for every Ope
 
 [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] also takes a `base_url`, but it's for OpenAI itself, or a transparent proxy to it: it assumes OpenAI's models and features, and sends OpenAI's encrypted reasoning and compaction items to the endpoint.
 
+### Atlara {#atlara}
+
+[Atlara](https://atlara.ai) serves open and frontier models through an [OpenAI-compatible Chat Completions API](https://cloud.atlara.ai/docs) at `https://api.atlara.ai/v1`, routing each request across cloud providers and its own compute network. Create an API key under **API Keys** in the [Atlara dashboard](https://cloud.atlara.ai) and pass it as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'atlara',
+    base_url='https://api.atlara.ai/v1',
+    api_key='your-atlara-api-key',
+)
+model = OpenAIChatModel('deepseek/deepseek-v4-pro', provider=provider)
+agent = Agent(model)
+...
+```
+
+A model named `<vendor>/<model>`, like the one above, gets the profile of its family, as [Other endpoints](#other-endpoints) explains. Other Atlara model IDs, such as `GLM-5.3`, get the profile OpenAI-compatible APIs share, and `auto` lets Atlara pick a model for each request. `GET https://api.atlara.ai/v1/model-catalogue` lists the current model IDs with their context windows and prices without an API key.
+
 ### Oracle Cloud Infrastructure (OCI) Generative AI {#oci-generative-ai}
 
 [OCI Generative AI](https://docs.oracle.com/en-us/iaas/Content/generative-ai/home.htm) serves an [OpenAI-compatible API](https://docs.oracle.com/en-us/iaas/Content/generative-ai/openai-compatible-api.htm) at `https://inference.generativeai.<region>.oci.oraclecloud.com/openai/v1`. Create a [Generative AI API key](https://docs.oracle.com/en-us/iaas/Content/generative-ai/api-keys.htm) in the region of the model you want to use, and pass it as `api_key`:
