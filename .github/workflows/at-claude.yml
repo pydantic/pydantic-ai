@@ -35,6 +35,7 @@ jobs:
         github.event.comment.author_association ||
         github.event.review.author_association ||
         github.event.issue.author_association)
+      && !(github.event.pull_request.user.login == 'dependabot[bot]' && startsWith(github.event.pull_request.head.ref, 'dependabot/github_actions/'))
     runs-on: ubuntu-latest
     outputs:
       is_fork: ${{ steps.pr-info.outputs.is_fork }}

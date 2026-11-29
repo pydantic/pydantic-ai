@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import operator
 import os
 import re
 import subprocess
@@ -449,11 +450,13 @@ def evaluate_expression(expression: str, values: dict[str, str | bool | int]) ->
         expression = expression.replace(name, repr(values[name]))
     expression = re.sub(r'!(?!=)', ' not ', expression.replace('&&', ' and ').replace('||', ' or '))
     return eval(
-        expression.strip(),
+        f'({expression.strip()})',
         {
             '__builtins__': {},
             'format': str.format,
             'cancelled': lambda: False,
+            'contains': operator.contains,
+            'fromJSON': json.loads,
             'startsWith': str.startswith,
         },
     )
@@ -531,19 +534,53 @@ def test_review_gate_wake_ups_collapse_per_head(
 
 
 DOCS_NAVIGATION = '.github/workflows/docs-navigation.yml'
+CI_DURATION_REPORT = '.github/workflows/ci-duration-report.yml'
+AT_CLAUDE = '.github/workflows/at-claude.yml'
 ACTION_UPDATE_BRANCH = 'dependabot/github_actions/github-actions-0123456789'
+LABELED: dict[str, str | bool | int] = {'github.event_name': 'pull_request', 'github.event.action': 'labeled'}
 
 
 @pytest.mark.parametrize(
-    ('path', 'job', 'label'),
+    ('path', 'job', 'event'),
     [
-        (BOTS, 'category-classify', 'trusted:ci-run'),
-        (BOTS, 'prior-findings', 'douwebot'),
-        (BOTS, 'review', 'douwebot'),
-        (BOTS, 'review', 'douwebot:review-agent-config'),
-        (REVIEW_CHECKS, 'gate', 'trusted:ci-run'),
-        (REVIEW_CHECKS, 'gate', 'pr-review-checks:accepted'),
-        (DOCS_NAVIGATION, 'dispatch', 'trigger:docs-preview'),
+        (BOTS, 'category-classify', {**LABELED, 'github.event.label.name': 'trusted:ci-run'}),
+        (BOTS, 'prior-findings', {**LABELED, 'github.event.label.name': 'douwebot'}),
+        (BOTS, 'review', {**LABELED, 'github.event.label.name': 'douwebot'}),
+        (BOTS, 'review', {**LABELED, 'github.event.label.name': 'douwebot:review-agent-config'}),
+        (REVIEW_CHECKS, 'gate', {**LABELED, 'github.event.label.name': 'trusted:ci-run'}),
+        (REVIEW_CHECKS, 'gate', {**LABELED, 'github.event.label.name': 'pr-review-checks:accepted'}),
+        (DOCS_NAVIGATION, 'dispatch', {**LABELED, 'github.event.label.name': 'trigger:docs-preview'}),
+        (CI_DURATION_REPORT, 'report', {**LABELED, 'github.event.label.name': 'trigger:ci-duration-report'}),
+        (
+            AT_CLAUDE,
+            'get-pr-info',
+            {
+                'github.event_name': 'pull_request_review',
+                'github.event.review.body': '@claude look at this',
+                'github.event.review.author_association': 'MEMBER',
+            },
+        ),
+        (
+            AT_CLAUDE,
+            'get-pr-info',
+            {
+                'github.event_name': 'pull_request_review_comment',
+                'github.event.comment.body': '@claude look at this',
+                'github.event.comment.author_association': 'MEMBER',
+            },
+        ),
+    ],
+    ids=[
+        'category-classify',
+        'prior-findings',
+        'douwebot',
+        'douwebot-review-agent-config',
+        'pr-review-checks-run',
+        'pr-review-checks-accepted',
+        'docs-preview',
+        'ci-duration-report',
+        'at-claude-review',
+        'at-claude-review-comment',
     ],
 )
 @pytest.mark.parametrize(
@@ -555,17 +592,23 @@ ACTION_UPDATE_BRANCH = 'dependabot/github_actions/github-actions-0123456789'
     ],
     ids=['dependabot-github-actions', 'dependabot-uv', 'maintainer'],
 )
-def test_label_jobs_skip_dependabot_github_actions_updates(
-    path: str, job: str, label: str, author: str, branch: str, runs: bool
+def test_maintainer_started_jobs_skip_dependabot_github_actions_updates(
+    path: str, job: str, event: dict[str, str | bool | int], author: str, branch: str, runs: bool
 ):
-    """A maintainer's label starts these jobs on a same-repository PR unless Dependabot opened it to update GitHub Actions."""
+    """A maintainer's label or `@claude` review mention starts these jobs unless Dependabot opened the PR to update GitHub Actions."""
     workflow = TypeAdapter(dict[str | bool, object]).validate_python(yaml.safe_load((ROOT / path).read_text()))
     jobs = TypeAdapter(dict[str, dict[str, object]]).validate_python(workflow['jobs'])
     values: dict[str, str | bool | int] = {
-        'github.event_name': 'pull_request',
-        'github.event.action': 'labeled',
-        'github.event.label.name': label,
+        'github.event.label.name': '',
         'github.event.changes.base': False,
+        'github.event.comment.body': '',
+        'github.event.review.body': '',
+        'github.event.issue.body': '',
+        'github.event.issue.title': '',
+        'github.event.issue.labels.*.name': '',
+        'github.event.comment.author_association': '',
+        'github.event.review.author_association': '',
+        'github.event.issue.author_association': '',
         'github.event.pull_request.head.repo.full_name': 'pydantic/pydantic-ai',
         'github.repository': 'pydantic/pydantic-ai',
         'github.actor': 'maintainer',
@@ -573,6 +616,7 @@ def test_label_jobs_skip_dependabot_github_actions_updates(
         'github.event.pull_request.head.ref': branch,
         'needs.trust.outputs.trusted': 'true',
         'needs.prior-findings.outputs.review_url': '',
+        **event,
     }
     assert evaluate_expression(TypeAdapter(str).validate_python(jobs[job]['if']), values) == runs
 
