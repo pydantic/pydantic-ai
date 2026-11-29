@@ -479,6 +479,30 @@ Compatibility with one API does not imply support for the other or for every Ope
 
 [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] also takes a `base_url`, but it's for OpenAI itself, or a transparent proxy to it: it assumes OpenAI's models and features, and sends OpenAI's encrypted reasoning and compaction items to the endpoint.
 
+### IteraCompute {#iteracompute}
+
+[IteraCompute](https://iteracompute.com/models/) provides an OpenAI-compatible Chat Completions endpoint at `https://api.iteracompute.com/v1`. Set `ITERACOMPUTE_API_KEY` to your API key and use the complete model ID from the catalog.
+
+```python {test="skip" gateway_toggle="skip"}
+import os
+
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+model = OpenAIChatModel(
+    'deepseek/deepseek-v4.1-flash-1017',
+    provider=OpenAICompatibleProvider(
+        'iteracompute',
+        base_url='https://api.iteracompute.com/v1',
+        api_key=os.environ['ITERACOMPUTE_API_KEY'],
+    ),
+)
+agent = Agent(model, model_settings={'max_tokens': 256})
+result = agent.run_sync('Summarize what an API key is in one short sentence.')
+print(result.output)
+```
+
 ### Oracle Cloud Infrastructure (OCI) Generative AI {#oci-generative-ai}
 
 [OCI Generative AI](https://docs.oracle.com/en-us/iaas/Content/generative-ai/home.htm) serves an [OpenAI-compatible API](https://docs.oracle.com/en-us/iaas/Content/generative-ai/openai-compatible-api.htm) at `https://inference.generativeai.<region>.oci.oraclecloud.com/openai/v1`. Create a [Generative AI API key](https://docs.oracle.com/en-us/iaas/Content/generative-ai/api-keys.htm) in the region of the model you want to use, and pass it as `api_key`:
