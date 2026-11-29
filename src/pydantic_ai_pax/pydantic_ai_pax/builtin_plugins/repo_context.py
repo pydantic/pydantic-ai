@@ -71,9 +71,9 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
     async def on_turn_end(self, event: TurnEnd) -> None:
         """Note whether the turn sent the model an instruction file whose text differs from what it had sent.
 
-        A walk-up change is appended to the `RepoContext` block; a file in a subdirectory, or an ancestor's below
-        `'operator'` authority, is sent again as a `ContextFilePart`. A directory's first file, and one sent again
-        unchanged, as after a compaction, change nothing.
+        A walk-up change is appended to the `RepoContext` block. A file sent as a `ContextFilePart`, as an ancestor's
+        below `'operator'` authority is, counts when its text differs from the directory's earlier one; a
+        directory's first file, and one sent again unchanged, as after a compaction, change nothing.
         """
         if event.result is None:
             return

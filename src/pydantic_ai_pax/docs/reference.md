@@ -2009,10 +2009,13 @@ fragments move and hide together through `plugins`, not as individual fields.
 
 After a turn that sent the model an instruction file you changed, such as an
 edited `AGENTS.md`, the built-in `repo_context` plugin adds `AGENTS.md updated`
-to the `plugins` group until your next prompt; `/system_prompt` shows the new
-text. To hide it, hide `plugins`, which hides every plugin's fragment, or turn
-the plugin off with `/plugins disable repo_context`, which also stops the
-instruction files from loading.
+to the `plugins` group until your next prompt. `/system_prompt` shows the new
+text when the file went to the model as instructions. An untrusted folder's
+ancestor file goes as the repository's data instead, so the notice shows and
+`/system_prompt` does not list it. To hide the notice, hide `plugins`, which
+hides every plugin's fragment, or turn the plugin off with
+`/plugins disable repo_context`, which also stops the instruction files from
+loading.
 
 When the row is wider than the terminal, `workspace` shortens to its last folder
 (`…/jsonrc`), then fields are hidden, least important first, until it fits:
@@ -2240,7 +2243,7 @@ and replace none of them.
 | --- | --- |
 | Your instructions | Shows their first line and how many lines they have. Enter opens them in an editor; saving an empty text removes them. `r` removes them, so only Pax's defaults are sent. |
 | Append to yours | Opens an empty editor; what you write is added as a new paragraph. |
-| Full system prompt | The instructions sent with the conversation's latest request, yours included, then each change appended to them since, such as an edited `AGENTS.md`, in a scrollable view. |
+| Full system prompt | The instructions sent with the conversation's latest request, yours included, then each change appended to them since, such as an edited `AGENTS.md` in a trusted folder, in a scrollable view. |
 
 The web UI shows the same menu as its Settings window's **System prompt** section, with a
 multi-line dialog for the editor.
