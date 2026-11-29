@@ -207,6 +207,12 @@ to read the same events again, at most 3 hours back. When no sweep succeeds for 
 the guard never judges the older events. A close lands up to one interval after its event, later
 when GitHub delays the schedule.
 
+# Scripts' Python dependencies install from a hash-locked file
+
+To add a package a script needs, add it to `.github/scripts/requirements.in`, recompile
+`requirements.txt` with the command in its header, and install it with
+`pip install --require-hashes --no-deps -r .github/scripts/requirements.txt`.
+
 # `Protect .github` keeps external changes out of this directory
 
 `protect-github-dir.yml` fails a PR that changes anything under `.github/` unless its
@@ -216,10 +222,12 @@ maintainer carries legitimate ones forward in their own PR (#7024 is the case th
 prompted the guard).
 
 **`Gate: .github changes by a maintainer` is the merge gate for `.github/`.** `PR Review Gates`
-publishes that commit status from default-branch `review_gates.py`, with the same rule as this
-guard. It blocks only once the `main` ruleset lists it as a required status check; until then it is
-advisory. The guard job, `.github Directory Guard`, reports the same verdict early and posts the
-explanation, but the PR's own copy runs it.
+publishes that commit status from default-branch `review_gates.py`. It applies this guard's author
+rule and also checks who pushed each change; see
+[PR metadata gates enforce the merge bar](#pr-metadata-gates-enforce-the-merge-bar). It blocks only
+once the `main` ruleset lists it as a required status check; until then it is advisory. The guard
+job, `.github Directory Guard`, reports the author verdict early and posts the explanation, but the
+PR's own copy runs it.
 
 A required check must also report on every merge group, or the queue waits until the check times
 out. The guard therefore runs on `merge_group` and passes there without reading anything: each PR
@@ -274,7 +282,18 @@ GitHub matches required checks by job name, even across workflows and event type
 
 `Gate: .github changes by a maintainer` fails a PR that changes a file under `.github/`, or renames
 one out of it, unless its author is a `User` with `write` or `admin` permission, or `dependabot[bot]`.
-It applies at every size. `Gate: clean douwebot approval` requires a clean douwebot approval for M/L/XL.
+It also fails when the head still carries such a change from a push by any other account. The
+repository activity log names the account behind each push, whether it came from `git push` or the
+API; a commit's author and committer name only whoever wrote the commit. A push counts for a file only
+when it changed the file and the head still differs from the file before that push. A merge of the
+base branch that changes only other files, or a push a later push reverts, does not count. A merge
+that combines the base branch's change to a file with the pull request's own change to that file
+does count. Once an account that may not change `.github/` pushes a change to a file there, the gate
+fails while the head's copy of that file differs from its content before that push: to keep the
+change, move it to a branch a maintainer pushes, and restoring the file also clears the failure.
+The log must trace the branch back to its creation or to a commit on its base, or the
+gate fails. It applies at every size.
+`Gate: clean douwebot approval` requires a clean douwebot approval for M/L/XL.
 The status fails until exactly one size label matches the shared PR Bots calculation; changing a label cannot
 lower the computed bar. PR Bots recalculates on open, push and PR edits, including base-branch changes.
 PR Bots labels only a trusted pull request; see
