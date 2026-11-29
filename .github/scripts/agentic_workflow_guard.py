@@ -37,6 +37,8 @@ budget before anyone noticed, documented in #6766:
   and exhausted the repo's `GITHUB_TOKEN` rate limit to total credits that were always 0.
 - `engine_sys_path_order` — #10347 imported an engine revision from before #12818, so
   every lock's wrapper put the checkout ahead of installed packages on `sys.path` (#12815).
+- `engine_runtime_lock` — an agent job that does not install the default branch's hash-locked
+  engine runtime first gets dependency versions that vary from run to run.
 - `compiler_version_compatibility` — the compiler version in every generated lock
   must not appear in gh-aw's live blocked-version policy.
 - `lock_regenerated` — `.github/workflows/AGENTS.md` requires a recompiled
