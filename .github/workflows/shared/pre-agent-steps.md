@@ -4,8 +4,9 @@
 # These steps run after checkout but before the agent container starts, so
 # they still have open-network access.
 #
-# The engine import installs Pax. These steps stage repository policy after
-# checkout and install its dependencies before the firewall starts.
+# `shared/engine-zai.md` installs Pax and this policy's dependencies from the
+# engine runtime lock. These steps stage the policy after checkout and expose
+# rg and uv before the firewall starts.
 #
 # Usage:
 #   imports:
