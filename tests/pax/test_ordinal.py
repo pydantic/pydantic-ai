@@ -549,10 +549,10 @@ async def test_logout_ends_the_browser_session(vault: Vault, monkeypatch: pytest
 async def test_unreadable_keyring_is_reported(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
     plugin = load_ordinal(plugin_host())
 
-    def locked(*, account: str) -> str | None:
+    def locked(service: str, account: str) -> str | None:
         raise KeyringLocked('locked')
 
-    monkeypatch.setattr('pydantic_ai_pax.mcp.tokens.load_codex_credentials', locked)
+    monkeypatch.setattr(keyring, 'get_password', locked)
     assert await run(plugin) == 'Could not tell whether Ordinal is signed in: the keyring could not be read.'
 
 

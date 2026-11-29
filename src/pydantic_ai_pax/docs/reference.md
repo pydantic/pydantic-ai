@@ -1021,20 +1021,24 @@ in an interactive session, then retry your message. This replaces the generic
 connection error that can hide an expired login. Headless runs show the same
 advice on stderr and exit with code 1. Pax does not retry the turn automatically.
 
-When no usable keyring backend exists (reading or saving the key raises any keyring error or
-`RuntimeError`, including a locked keyring such as Secret Service's `Failed to unlock the collection!`,
+When no usable keyring backend exists (keyring raises `NoKeyringError`,
+`InitError`, `RuntimeError`, or `PasswordSetError`, `kwallet.DBusKeyring`
+cannot open a wallet, Secret Service's default collection stays locked (`Failed to unlock the collection!`),
 or the backend does not retain the key, typical on a headless
 Linux box, over SSH or WSL, or on KDE / Steam Deck with KWallet disabled or unconfigured), credentials go to a
 `0600` file in `$XDG_CONFIG_HOME/pydantic-ai-pax/` (`~/.config/pydantic-ai-pax/` by
 default) instead, named for the account: Codex uses `credentials-openai-codex.json`,
 and the GitHub Copilot, vllm and openrouter connections use their own files. Like keyring entries,
 these files are per user, so `--database PATH` does not move them; `/login` says so in its
-confirmation. Reading or writing one logs a single warning per process. While the keyring is
-locked, logins saved encrypted read as signed out; saving one again writes the plaintext file and
-deletes the encrypted one. Once a keyring becomes available, the next login or token
-refresh encrypts the credentials and deletes the plaintext file. To skip the keyring entirely, set
-`PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring` (or another backend), or provide API keys
-through [environment variables](#environment-variables).
+confirmation. Reading or writing one logs a single warning per process, ending with the keyring's
+error when it raised one. A locked Secret Service collection counts as missing even when you dismiss
+its unlock prompt, since Pax cannot tell that from no agent to ask; any other locked keyring, such as a
+denied macOS Keychain prompt, is not, so unlock it instead. While Secret Service is locked, logins
+saved encrypted read as signed out, and saving one again writes the plaintext file and deletes the
+encrypted one. Once a keyring becomes available, the next login or token
+refresh encrypts the credentials and deletes the plaintext file. To keep Pax off Secret Service, set
+`PYTHON_KEYRING_BACKEND` to another backend (`keyring.backends.null.Keyring` keeps nothing, so Pax
+uses the plaintext files), or provide API keys through [environment variables](#environment-variables).
 
 The default Coder shell runs under your OS identity, without a sandbox. Commands
 can read files and access credential backends available to that identity, including

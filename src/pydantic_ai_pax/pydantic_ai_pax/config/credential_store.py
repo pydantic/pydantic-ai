@@ -8,6 +8,7 @@ most once per process; each account's secret is an encrypted file next to its lo
 import logging
 import re
 import sqlite3
+import threading
 from collections.abc import Generator
 from contextlib import closing, contextmanager, suppress
 from functools import cache
@@ -15,7 +16,7 @@ from pathlib import Path
 
 import keyring
 from cryptography.fernet import Fernet, InvalidToken
-from keyring.errors import InitError, KeyringError, NoKeyringError, PasswordDeleteError, PasswordSetError
+from keyring.errors import InitError, KeyringError, KeyringLocked, NoKeyringError, PasswordDeleteError, PasswordSetError
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config.private_files import write_private as _write_private
@@ -30,35 +31,65 @@ _KEY_ACCOUNT = 'encryption-key'
 _PREFIX = 'clai-chunks-v1:'
 _SLASH = '%2F'
 """How `/` is written in a credential file name; no account name Pax stores otherwise contains `%`."""
-# Any keyring error on a read or write means no usable keyring. On headless Linux, `SecretService` raises
-# `KeyringLocked` when nothing can unlock its collection, and `kwallet.DBusKeyring` whenever it cannot open
-# a wallet; both also raise plain `RuntimeError` during backend priority/init when D-Bus or Secret Service
-# is missing. `_get_password` and `_set_password` wrap keyring calls so `UserError` (a `RuntimeError`
-# subclass raised by `_decrypt` and `_chunk_services`) is never caught as `_NO_KEYRING`.
+# A locked keyring is not "no keyring", except `kwallet.DBusKeyring`, which raises `KeyringLocked`
+# whenever `connected()` returns `False` (`handle < 0`, e.g. when KWallet is disabled, unconfigured, or
+# cannot open a wallet on KDE / Steam Deck), and a `SecretService` default collection that stays locked
+# after asking to unlock it (headless Linux, SSH, or WSL, where no agent can unlock it). Neither can be
+# told apart from a user-cancelled unlock.
+# `SecretService` and `kwallet` also raise plain `RuntimeError` during backend priority/init when D-Bus or
+# Secret Service is missing, and `kwallet.DBusKeyring.set_password` raises `PasswordSetError` when the
+# wallet cannot be opened; `_get_password` and `_set_password` wrap keyring calls so `UserError` (a
+# `RuntimeError` subclass raised by `_decrypt` and `_chunk_services`) is never caught as `_NO_KEYRING`.
 _NO_KEYRING = (NoKeyringError, InitError, PasswordSetError)
 _logger = logging.getLogger(__name__)
+
+
+def _is_unusable_lock(exc: KeyringLocked) -> bool:
+    tb = exc.__traceback__
+    while tb is not None:
+        frame = tb.tb_frame
+        if frame.f_code.co_qualname.endswith('DBusKeyring.get_password') or (
+            frame.f_globals.get('__name__') == 'keyring.backends.SecretService'
+            and frame.f_code.co_qualname == 'Keyring.get_preferred_collection'
+        ):
+            return True
+        tb = tb.tb_next
+    return False
 
 
 def _get_password(*, service: str, account: str) -> str | None:
     try:
         return keyring.get_password(service, account)
-    except (KeyringError, RuntimeError) as exc:
+    except KeyringLocked as exc:
+        if _is_unusable_lock(exc):
+            raise NoKeyringError(str(exc)) from exc
+        raise
+    except RuntimeError as exc:
         raise NoKeyringError(str(exc)) from exc
 
 
 def _set_password(*, service: str, account: str, value: str) -> None:
     try:
         keyring.set_password(service, account, value)
-    except (KeyringError, RuntimeError) as exc:
+    except RuntimeError as exc:
         raise NoKeyringError(str(exc)) from exc
 
 
-@cache
-def _warn_plaintext_fallback() -> None:
-    """Log a single warning per process when falling back to plaintext credential files."""
+_PLAINTEXT_WARNED = threading.Event()
+
+
+def _warn_plaintext_fallback(reason: Exception | None = None) -> None:
+    """Log a single warning per process when falling back to plaintext credential files, with the keyring's error."""
+    if _PLAINTEXT_WARNED.is_set():
+        return
+    _PLAINTEXT_WARNED.set()
+    detail = ''
+    if reason is not None:
+        error = reason.__cause__ or reason
+        detail = f' ({type(error).__name__}: {error})'
     _logger.warning(
         'OS keyring is unavailable or has no saved entry; using 0600 plaintext credential files. '
-        'Configure an OS keyring backend to encrypt credentials at rest.'
+        f'Configure an OS keyring backend to encrypt credentials at rest.{detail}'
     )
 
 
@@ -92,7 +123,7 @@ def has_credentials(*, account: str) -> bool:
     try:
         found = load_codex_credentials(account=account) is not None
     except (KeyringError, UserError):
-        return False  # An unreadable older entry: look again next time.
+        return False  # A locked keyring or a lost key: look again next time.
     if not found:
         _NO_OLDER_ENTRY.add(account)
     return found
@@ -191,17 +222,18 @@ def _decrypt(path: Path) -> str:
 def load_codex_credentials(*, account: str = _ACCOUNT, fallback: Path | None = None) -> str | None:
     """Read the encrypted file, a login saved per keyring entry by an older Pax, or the plaintext fallback."""
     encrypted, plaintext = _files(account=account, fallback=fallback)
+    reason: Exception | None = None
     try:
         if encrypted.is_file():
             return _decrypt(encrypted)
         root = _get_password(service=_LEGACY_SERVICE, account=account)
-    except _NO_KEYRING:
-        root = None
+    except _NO_KEYRING as exc:
+        root, reason = None, exc
     if root is not None:
         return _migrate(root=root, account=account, encrypted=encrypted, plaintext=plaintext)
     if not plaintext.is_file():
         return None
-    _warn_plaintext_fallback()
+    _warn_plaintext_fallback(reason)
     return plaintext.read_text(encoding='utf-8')
 
 
@@ -210,8 +242,8 @@ def save_codex_credentials(*, value: str, account: str = _ACCOUNT, fallback: Pat
     encrypted, plaintext = _files(account=account, fallback=fallback)
     try:
         cipher = _create_cipher()
-    except _NO_KEYRING:
-        _warn_plaintext_fallback()
+    except _NO_KEYRING as exc:
+        _warn_plaintext_fallback(exc)
         write_private(path=plaintext, value=value)
         encrypted.unlink(missing_ok=True)  # Loads read it first once the keyring unlocks.
         return
@@ -251,8 +283,8 @@ def _migrate(*, root: str, account: str, encrypted: Path, plaintext: Path) -> st
     value = _join_chunks(root=root, account=account)
     try:
         cipher = _create_cipher()
-    except _NO_KEYRING:
-        _warn_plaintext_fallback()
+    except _NO_KEYRING as exc:
+        _warn_plaintext_fallback(exc)
         write_private(path=plaintext, value=value)
         _delete_entries(root=root, account=account)
         return value
