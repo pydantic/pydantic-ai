@@ -3040,8 +3040,8 @@ def test_every_install_takes_a_requirements_lock_or_has_a_listed_reason():
             assert reasons, (
                 f'{file_name}: `{install}` installs by name. Add the package to `.github/scripts/requirements.in`, '
                 'recompile `requirements.txt` with the command in its header, and install it with '
-                '`pip install --require-hashes --no-deps -r`. For a tool no script imports, add an '
-                '`_UNLOCKED_INSTALLS` entry that matches the whole install and says why.'
+                '`pip install --require-hashes --no-deps -r .github/scripts/requirements.txt`. For a tool no '
+                'script imports, add an `_UNLOCKED_INSTALLS` entry that matches the whole install and says why.'
             )
             reasons_used |= reasons
     assert reasons_used == {reason for _, reason in _UNLOCKED_INSTALLS}

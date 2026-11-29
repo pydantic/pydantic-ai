@@ -211,7 +211,7 @@ when GitHub delays the schedule.
 
 To add a package a script needs, add it to `.github/scripts/requirements.in`, recompile
 `requirements.txt` with the command in its header, and install it with
-`pip install --require-hashes --no-deps -r`.
+`pip install --require-hashes --no-deps -r .github/scripts/requirements.txt`.
 
 # `Protect .github` keeps external changes out of this directory
 
