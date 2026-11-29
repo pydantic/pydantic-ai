@@ -555,6 +555,272 @@ def _request_initial_compaction(state: _agent_graph.GraphAgentState, compact: bo
     )
 
 
+def _merge_spec_run_arguments(
+    resolved: _ResolvedSpec | None,
+    *,
+    model: models.Model | models.KnownModelName | str | None,
+    instructions: AgentInstructions[AgentDepsT],
+    model_settings: AgentModelSettings[AgentDepsT] | None,
+    metadata: AgentMetadata[AgentDepsT] | None,
+) -> tuple[
+    models.Model | models.KnownModelName | str | None,
+    AgentInstructions[AgentDepsT],
+    AgentModelSettings[AgentDepsT] | None,
+    AgentMetadata[AgentDepsT] | None,
+]:
+    """Merge a run's `spec=` contributions under its own `model`, instructions, model settings and metadata."""
+    if resolved is None:
+        return model, instructions, model_settings, metadata
+    # Model: spec as fallback (run param > spec > agent)
+    if model is None and resolved.model is not None:
+        model = resolved.model
+    # Instructions: spec instructions are additional
+    if resolved.instructions:
+        extra = resolved.instructions
+        if instructions is not None:
+            existing = _instructions.normalize_instructions(instructions)
+            existing.extend(extra)
+            instructions = existing
+        else:
+            instructions = extra
+    # Model settings: merge spec settings under run settings (only static dicts)
+    if resolved.model_settings is not None:
+        if model_settings is None or not callable(model_settings):
+            model_settings = merge_model_settings(resolved.model_settings, model_settings)
+        # If model_settings is a callable, spec model_settings are handled via the capability layer
+    # Metadata: merge spec metadata under run metadata
+    if resolved.metadata is not None:
+        metadata = _merge_spec_metadata(resolved.metadata, metadata)
+    return model, instructions, model_settings, metadata
+
+
+def _merge_spec_metadata(
+    spec_metadata: dict[str, Any], metadata: AgentMetadata[AgentDepsT] | None
+) -> AgentMetadata[AgentDepsT]:
+    """Merge a run's spec metadata under the run's own, deferring the merge when the run's is a callable."""
+    if metadata is None:
+        return spec_metadata
+    if callable(metadata):
+        return functools.partial(_spec_metadata_under, spec_metadata, metadata)
+    return {**spec_metadata, **metadata}
+
+
+def _spec_metadata_under(
+    spec_metadata: dict[str, Any],
+    metadata: Callable[[RunContext[AgentDepsT]], dict[str, Any]],
+    ctx: RunContext[AgentDepsT],
+) -> dict[str, Any]:
+    """The metadata a run's callable `metadata` returns for `ctx`, merged over its spec metadata."""
+    return {**spec_metadata, **metadata(ctx)}
+
+
+def _spec_and_run_capabilities(
+    resolved: _ResolvedSpec | None, capabilities: Sequence[AgentCapability[AgentDepsT]] | None
+) -> list[AbstractCapability[AgentDepsT]]:
+    """The capabilities a run adds to the agent's: its spec's, then its own, before they're bound to the agent."""
+    extra_capabilities: list[AbstractCapability[AgentDepsT]] = []
+    if resolved is not None and resolved.capability is not None:
+        extra_capabilities.append(resolved.capability)
+    extra_capabilities.extend(wrap_capability_funcs(capabilities))
+    return extra_capabilities
+
+
+async def _run_clock_and_deadline(
+    capability: AbstractCapability[AgentDepsT], run_id: str, timeout: float | None
+) -> tuple[Callable[[], datetime], datetime | None]:
+    """The clock a run measures its remaining time against, and its deadline, if it has one."""
+    # The deadline is absolute wall-clock time. Inside a durable workflow or flow, the durability
+    # capability supplies a replay-safe clock and start time, so a replayed or recovered run keeps
+    # the deadline it started with. A run started inside another run can only shorten its deadline, and
+    # without a clock of its own measures it against the clock the outer run set it with.
+    run_clock = capability.get_run_clock() or current_run_clock()
+    deadline = inherited_run_deadline()
+    if timeout is not None:
+        start = await capability.get_run_start_time(run_id) or run_clock()
+        own_deadline = start + timedelta(seconds=timeout)
+        deadline = own_deadline if deadline is None else min(own_deadline, deadline)
+    return run_clock, deadline
+
+
+def _history_workspace_ref(message_history: Sequence[_messages.ModelMessage]) -> WorkspaceRef | None:
+    """The workspace the last response in `message_history` ran in, if any."""
+    historical_response = next(
+        (message for message in reversed(message_history) if isinstance(message, _messages.ModelResponse)),
+        None,
+    )
+    return historical_response.workspace_ref if historical_response is not None else None
+
+
+def _validate_static_tool_choice(
+    model_settings: ModelSettings | None,
+    agent_model_settings: AgentModelSettings[AgentDepsT] | None,
+    run_model_settings: AgentModelSettings[AgentDepsT] | None,
+    output_toolset: OutputToolset[AgentDepsT] | None,
+) -> None:
+    """Reject a static `tool_choice` that leaves the run no output tool to produce its final response with.
+
+    Validated on the static baseline: the model's `model_settings`, then the agent's and the run's static
+    layers. Callable layers (agent-level callable, run-level callable, capability-supplied) may inject
+    `'required'` or `list[str]` per-step and are trusted to adapt across steps.
+    """
+    baseline_settings = model_settings
+    if not callable(agent_model_settings):
+        baseline_settings = merge_model_settings(baseline_settings, agent_model_settings)
+    if not callable(run_model_settings):
+        baseline_settings = merge_model_settings(baseline_settings, run_model_settings)
+    if baseline_settings:
+        tool_choice = baseline_settings.get('tool_choice')
+        if tool_choice == 'required':
+            raise exceptions.UserError(
+                f'`tool_choice={tool_choice!r}` prevents the agent from producing a final response '
+                f'because output tools are excluded. Use `ToolOrOutput` to combine specific function '
+                f"tools with output capability, return a callable from a capability's "
+                f'`get_model_settings()` to vary `tool_choice` per step, or use '
+                f'`pydantic_ai.direct.model_request` for single-shot model calls.'
+            )
+        if isinstance(tool_choice, list):
+            output_tool_names = set(output_toolset.processors) if output_toolset is not None else set[str]()
+            if output_tool_names.isdisjoint(tool_choice):
+                raise exceptions.UserError(
+                    f'`tool_choice={tool_choice!r}` names no output tool, so the agent cannot produce a final '
+                    f'response because it must call one of the listed tools on every step. Name an output tool '
+                    f'in the list, use `ToolOrOutput` to combine specific function tools with output capability, '
+                    f"return a callable from a capability's `get_model_settings()` to vary `tool_choice` per "
+                    f'step, or use `pydantic_ai.direct.model_request` for single-shot model calls.'
+                )
+
+
+def _select_pre_run_workspace(
+    initial_ctx: RunContext[AgentDepsT],
+    *,
+    workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None,
+    explicit: WorkspaceBackend | None,
+    offered_ref: WorkspaceRef | None,
+    base_capability: AbstractCapability[AgentDepsT],
+    extra_capabilities: Sequence[AbstractCapability[AgentDepsT]],
+) -> tuple[Workspace | None, AbstractCapability[AgentDepsT]]:
+    """Select the run's workspace before `for_run`, so `for_run` can use it, setting it on `initial_ctx`.
+
+    Returns the selected workspace, if any, and the root capability it was selected from.
+    """
+    pre_run_root: AbstractCapability[AgentDepsT] = base_capability
+    selected = None
+    if workspace is not None or any(cap._has_get_workspace for cap in (base_capability, *extra_capabilities)):  # pyright: ignore[reportPrivateUsage]
+        # Composed like the run's tree, so a run's workspace capability overrides the agent's namesake.
+        _, pre_run_layer, pre_run_root = _compose_run_capabilities([base_capability], extra_capabilities)
+        if explicit is not None:
+            selected = explicit if isinstance(explicit, Workspace) else Workspace(explicit)
+        else:
+            selected = select_workspace(pre_run_root, initial_ctx, ref=offered_ref, run_layer=pre_run_layer)
+        if selected is not None:
+            initial_ctx.workspace = pre_run_root._prepare_workspace(  # pyright: ignore[reportPrivateUsage]
+                replace(initial_ctx, root_capability=pre_run_root), selected, explicit=explicit is not None
+            )
+        initial_ctx.root_capability = pre_run_root
+    return selected, pre_run_root
+
+
+def _select_post_for_run_workspace(
+    initial_ctx: RunContext[AgentDepsT],
+    resolved_caps: _ResolvedRunCapabilities[AgentDepsT],
+    *,
+    workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None,
+    explicit: WorkspaceBackend | None,
+    offered_ref: WorkspaceRef | None,
+    selected: Workspace | None,
+    pre_run_root: AbstractCapability[AgentDepsT],
+    history_ref: WorkspaceRef | None,
+    model_layers_unchanged: bool,
+) -> None:
+    """Ask a workspace capability that exists only after `for_run`, and raise when the run's workspace is unresolved.
+
+    A capability function's workspace capability is asked now, setting the workspace on `initial_ctx`. One
+    selected before `for_run` is final: `for_run` may have used it.
+    """
+    run_capability = resolved_caps.run_capability
+    if explicit is None and not model_layers_unchanged and run_capability._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
+        candidate = select_workspace(run_capability, initial_ctx, ref=offered_ref, run_layer=resolved_caps.run_layer)
+        if selected is None:
+            selected = candidate
+            if selected is not None:
+                initial_ctx.workspace = run_capability._prepare_workspace(  # pyright: ignore[reportPrivateUsage]
+                    initial_ctx, selected, explicit=False
+                )
+        elif candidate is None or (workspace_layers(candidate), candidate.ref) != (
+            workspace_layers(selected),
+            selected.ref,
+        ):
+            raise exceptions.UserError(
+                "A capability's `for_run` changed the workspace this run selected before `for_run`. The "
+                'workspace is selected first so that `for_run` can use it; configure it on the capability the '
+                'agent is built with, or pass it to the run with `workspace=`.'
+            )
+    if selected is None:
+        _raise_for_unresolved_workspace(
+            workspace,
+            history_ref=history_ref,
+            has_resolvers=pre_run_root._has_get_workspace or run_capability._has_get_workspace,  # pyright: ignore[reportPrivateUsage]
+        )
+
+
+@dataclasses.dataclass
+class _StepModelSettingsResolver(Generic[AgentDepsT]):
+    """Resolves a graph run's model settings for each model-request step.
+
+    Merges the layers via `_resolve_layered_model_settings` (agent -> capability -> run order, on the step
+    model's own settings), and warns once per model the run uses when a broader layer overrides `thinking`.
+    """
+
+    agent_model_settings: AgentModelSettings[AgentDepsT] | None
+    agent_model_settings_overridden: bool
+    """Whether `agent_model_settings` comes from `override(model_settings=...)`."""
+    cap_model_settings: AgentModelSettings[AgentDepsT] | None
+    run_model_settings: AgentModelSettings[AgentDepsT] | None
+    _thinking_checked_model_ids: set[int] = dataclasses.field(default_factory=set[int], init=False)
+    """The ids of the models this run has checked for a thinking override, so each warns once per run."""
+
+    def resolve(self, run_context: RunContext[AgentDepsT]) -> _agent_graph.StepModelSettings:
+        # A capability can select a different model per step, so the base is the step's live
+        # `run_context.model` settings, not a captured initial model. A graph run always uses a
+        # request-response `Model` here; realtime has its own settings path and never reaches this.
+        # (Hoisted to a local first so pyright narrows cleanly after `RunContext.model` widened to
+        # `AbstractModel`; member access on the narrowed attribute directly trips a false positive.)
+        step_model = run_context.model
+        # Warn when a provider-specific thinking setting from a broader static layer replaces a narrower
+        # `thinking`, for each model a step uses. Callable layers are not checked, as for `tool_choice`.
+        # Passing the model's own settings as the base keeps `Model.prepare_request` from repeating it.
+        step_model_id = id(step_model)
+        if isinstance(step_model, models.Model) and step_model_id not in self._thinking_checked_model_ids:
+            self._thinking_checked_model_ids.add(step_model_id)
+            step_model._warn_if_thinking_overridden(  # pyright: ignore[reportPrivateUsage]
+                [
+                    _SettingsLayer("the model's `settings`", step_model.settings),
+                    _SettingsLayer(
+                        '`override(model_settings=...)`'
+                        if self.agent_model_settings_overridden
+                        else "the agent's `model_settings`",
+                        None if callable(self.agent_model_settings) else self.agent_model_settings,
+                    ),
+                    # A capability like `Thinking` sets only `thinking`, so the warning doesn't suggest setting
+                    # the provider-specific one there.
+                    _SettingsLayer(
+                        'a capability',
+                        None if callable(self.cap_model_settings) else self.cap_model_settings,
+                        settable=False,
+                    ),
+                    _SettingsLayer(
+                        "the run's `model_settings`",
+                        None if callable(self.run_model_settings) else self.run_model_settings,
+                    ),
+                ]
+            )
+        return _resolve_layered_model_settings(
+            run_context,
+            (self.agent_model_settings, self.cap_model_settings, self.run_model_settings),
+            base=step_model.settings if isinstance(step_model, models.Model) else None,
+        )
+
+
 @dataclasses.dataclass(init=False)
 class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
     """Class for defining "agents" - a way to have a specific type of "conversation" with an LLM.
@@ -1687,7 +1953,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             async with prepared.open() as agent_run:
                 yield agent_run
 
-    async def _prepare_run(  # noqa: C901
+    async def _prepare_run(
         self,
         user_prompt: str | Sequence[_messages.UserContent] | None = None,
         *,
@@ -1738,60 +2004,12 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         # Resolve spec contributions (additive at run time)
         resolved = self._resolve_spec(spec)
-
-        effective_output_retries = retry_overrides.get('output')
-        effective_tool_retries = retry_overrides.get('tools')
-        if resolved is not None:
-            # Model: spec as fallback (run param > spec > agent)
-            if model is None and resolved.model is not None:
-                model = resolved.model
-            # Output retries: run param > spec > agent default
-            if effective_output_retries is None and resolved.output_retries is not None:
-                effective_output_retries = resolved.output_retries
-            # Tool retries: run param > spec > agent default
-            if effective_tool_retries is None and resolved.tool_retries is not None:
-                effective_tool_retries = resolved.tool_retries
-            # Instructions: spec instructions are additional
-            if resolved.instructions:
-                extra = resolved.instructions
-                if instructions is not None:
-                    existing = _instructions.normalize_instructions(instructions)
-                    existing.extend(extra)
-                    instructions = existing
-                else:
-                    instructions = extra
-            # Model settings: merge spec settings under run settings (only static dicts)
-            if resolved.model_settings is not None:
-                if model_settings is None or not callable(model_settings):
-                    model_settings = merge_model_settings(resolved.model_settings, model_settings)
-                # If model_settings is a callable, spec model_settings are handled via the capability layer
-            # Metadata: merge spec metadata under run metadata
-            if resolved.metadata is not None:
-                if metadata is not None:
-                    if callable(metadata):
-                        _spec_meta = resolved.metadata
-                        _orig_metadata = metadata
-
-                        def _merged_meta(ctx: RunContext[AgentDepsT]) -> dict[str, Any]:
-                            return {**(_spec_meta or {}), **_orig_metadata(ctx)}
-
-                        metadata = _merged_meta
-                    else:
-                        metadata = {**resolved.metadata, **metadata}
-                else:
-                    metadata = resolved.metadata
-
-        # `override(retries=...)` wins over the run kwarg + spec, matching the precedence
-        # of `model`/`deps`/`instructions`/etc. (see `Agent._get_model`). This keeps testing
-        # fixtures that wrap call sites in `agent.override(retries=N)` effective even when
-        # production code passes its own `run(retries=...)`.
-        override_output_retries = self._override_output_retries.get()
-        if override_output_retries is not None:
-            effective_output_retries = override_output_retries.value
-        effective_tool_retries_resolved = self._resolve_tool_retries(effective_tool_retries)
-
-        # Resolve the effective per-output-tool default: override > run arg > spec > agent init default
-        effective_output_toolset_max_retries = self._resolve_output_retries(effective_output_retries)
+        model, instructions, model_settings, metadata = _merge_spec_run_arguments(
+            resolved, model=model, instructions=instructions, model_settings=model_settings, metadata=metadata
+        )
+        effective_output_retries, effective_tool_retries_resolved, effective_output_toolset_max_retries = (
+            self._resolve_run_retries(retry_overrides, resolved)
+        )
 
         deps = self._get_deps(deps)
         usage = usage or _usage.RunUsage()
@@ -1799,48 +2017,23 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # Run/spec capabilities that already exist before `for_run()` can participate in
         # bootstrap model selection and ID resolution. A capability function may only
         # contribute after a bootstrap model exists because its contract requires RunContext.
-        extra_capabilities: list[AbstractCapability[AgentDepsT]] = []
-        if resolved is not None and resolved.capability is not None:
-            extra_capabilities.append(resolved.capability)
-        extra_capabilities.extend(wrap_capability_funcs(capabilities))
-        extra_capabilities = self._bind_run_capabilities(extra_capabilities)
+        extra_capabilities = self._bind_run_capabilities(_spec_and_run_capabilities(resolved, capabilities))
         model_layers: list[AbstractCapability[AgentDepsT]] = [base_capability, *extra_capabilities]
-        bootstrap_capability: AbstractCapability[AgentDepsT]
-        if len(model_layers) > 1:
-            bootstrap_capability = CombinedCapability(model_layers)
-        else:
-            bootstrap_capability = model_layers[0]
+        bootstrap_capability: AbstractCapability[AgentDepsT] = (
+            CombinedCapability(model_layers) if len(model_layers) > 1 else model_layers[0]
+        )
         resolved_models_by_selection: dict[tuple[int, str], models.Model] = {}
         # Models this run built from a name, which it enters so their HTTP clients close when it ends.
         run_built_models: list[models.Model] = []
 
-        # Explicit run/spec/override models are authoritative. Otherwise the capability model
-        # contribution selects the initial model needed to construct RunContext and resolve
-        # `for_run()`; dynamic contributions are evaluated again for later request steps.
-        model_is_explicit = model is not None or self._override_model.get() is not None
-        model_contribution = None if model_is_explicit else bootstrap_capability.get_model()
-        self._check_dynamic_model_resume(model_contribution, message_history)
-
-        has_default_model = self._has_model(model)
-
-        # The string the run's model was selected from, if any — carried through to
-        # `ModelRequestContext.model_id` so durable-execution capabilities can round-trip
-        # the original selection token (e.g. an alias only a `resolve_model_id` capability
-        # can resolve) across the activity/step/task boundary.
-        model_id: str | None = None
-        default_model_id: str | None = None
-        default_model: models.Model | None = None
-        if has_default_model:
-            raw_model = self._pick_raw_model(model)
-            model_id = raw_model if isinstance(raw_model, str) else None
-            default_model_id = model_id
-            default_model = await self._resolve_model_selection(
-                raw_model,
-                capability=bootstrap_capability,
-                deps=deps,
-                resolved_models=resolved_models_by_selection,
-                run_built_models=run_built_models,
-            )
+        model_is_explicit, model_contribution, default_model_id, default_model = await self._bootstrap_model(
+            model,
+            capability=bootstrap_capability,
+            deps=deps,
+            message_history=message_history,
+            resolved_models=resolved_models_by_selection,
+            run_built_models=run_built_models,
+        )
 
         # Build the initial state before the step-one model selector runs (but after the default model is
         # resolved, as before), so its `ModelSelectionContext` sees the run's ids, deadline and usage limits
@@ -1878,46 +2071,29 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
         _request_initial_compaction(state, compact)
 
-        # The deadline is absolute wall-clock time. Inside a durable workflow or flow, the durability
-        # capability supplies a replay-safe clock and start time, so a replayed or recovered run keeps
-        # the deadline it started with. A run started inside another run can only shorten its deadline, and
-        # without a clock of its own measures it against the clock the outer run set it with.
-        run_clock = bootstrap_capability.get_run_clock() or current_run_clock()
-        deadline = inherited_run_deadline()
-        if timeout is not None:
-            start = await bootstrap_capability.get_run_start_time(resolved_run_id) or run_clock()
-            own_deadline = start + timedelta(seconds=timeout)
-            deadline = own_deadline if deadline is None else min(own_deadline, deadline)
+        run_clock, deadline = await _run_clock_and_deadline(bootstrap_capability, resolved_run_id, timeout)
         usage_limits = usage_limits or _usage.UsageLimits()
 
-        if model_contribution is not None:
-            selection_messages, selection_prompt = _agent_graph.first_step_selection_messages(
-                message_history, user_prompt, has_deferred_tool_results=deferred_tool_results is not None
-            )
-            selection_ctx = models.ModelSelectionContext(
-                agent=self,
-                deps=deps,
-                model=default_model,
-                run_step=1,
-                prompt=selection_prompt,
-                messages=selection_messages,
-                usage=usage,
-                max_retries=effective_output_toolset_max_retries,
-                usage_limits=usage_limits,
-                deadline=deadline,
-                run_id=state.run_id,
-                conversation_id=state.conversation_id,
-            )
-            model_used, model_id = await self._evaluate_model_contribution(
-                model_contribution,
-                capability=bootstrap_capability,
-                ctx=selection_ctx,
-                resolved_models=resolved_models_by_selection,
-            )
-        elif default_model is not None:
-            model_used = default_model
-        else:
-            raise exceptions.UserError('`model` must either be set on the agent or included when calling it.')
+        # `model_id` is the string the run's model was selected from, if any — carried through to
+        # `ModelRequestContext.model_id` so durable-execution capabilities can round-trip
+        # the original selection token (e.g. an alias only a `resolve_model_id` capability
+        # can resolve) across the activity/step/task boundary.
+        model_used, model_id = await self._select_first_step_model(
+            model_contribution,
+            default_model=default_model,
+            default_model_id=default_model_id,
+            capability=bootstrap_capability,
+            state=state,
+            deps=deps,
+            user_prompt=user_prompt,
+            message_history=message_history,
+            has_deferred_tool_results=deferred_tool_results is not None,
+            usage=usage,
+            max_retries=effective_output_toolset_max_retries,
+            usage_limits=usage_limits,
+            deadline=deadline,
+            resolved_models=resolved_models_by_selection,
+        )
         del model
         output_schema = self._prepare_output_schema(output_type)
 
@@ -1928,69 +2104,23 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # typecast reasonable, even though it is possible to violate it with otherwise-type-checked code.
         output_validators = self._output_validators
 
-        output_toolset = self._output_toolset
-        if output_schema != self._output_schema or output_validators:
-            output_toolset = output_schema.toolset
-            if output_toolset:
-                # Clone before mutating max_retries when the toolset is the shared agent-level
-                # instance (output_schema == self._output_schema, branch hit via output_validators);
-                # when output_schema differs, output_schema.toolset is already a fresh per-run instance.
-                if output_toolset is self._output_toolset and effective_output_retries is not None:
-                    output_toolset = copy(output_toolset)
-                if output_toolset.max_retries is None or effective_output_retries is not None:
-                    output_toolset.max_retries = effective_output_toolset_max_retries
-                output_toolset.output_validators = output_validators
-        elif output_toolset is not None and effective_output_retries is not None:
-            # Clone before mutating max_retries so concurrent runs don't race on the
-            # shared agent-level toolset.
-            output_toolset = copy(output_toolset)
-            output_toolset.max_retries = effective_output_toolset_max_retries
+        output_toolset = self._run_output_toolset(
+            output_schema,
+            output_validators,
+            output_retries=effective_output_retries,
+            max_retries=effective_output_toolset_max_retries,
+        )
 
         # Build the graph
         graph = _agent_graph.build_agent_graph(self.name, self._deps_type, output_type_)
 
-        historical_response = next(
-            (message for message in reversed(state.message_history) if isinstance(message, _messages.ModelResponse)),
-            None,
-        )
-        historical_workspace_ref = historical_response.workspace_ref if historical_response is not None else None
+        historical_workspace_ref = _history_workspace_ref(state.message_history)
 
         # Build a resolver that computes model settings per-step, in order of precedence: run > agent > model
-        model_settings_override = self._override_model_settings.get()
-        agent_model_settings = (
-            model_settings_override.value if model_settings_override is not None else self.model_settings
+        agent_model_settings, run_model_settings, agent_model_settings_overridden = self._run_model_settings_layers(
+            model_settings
         )
-        run_model_settings = model_settings if model_settings_override is None else None
-
-        # Validate `tool_choice` on the static baseline. Callable layers (agent-level callable,
-        # run-level callable, capability-supplied) may inject `'required'` or `list[str]` per-step
-        # and are trusted to adapt across steps. A static forcing choice must leave at least one
-        # output tool available so the agent can produce a final response.
-        baseline_settings: ModelSettings | None = model_used.settings
-        if not callable(agent_model_settings):
-            baseline_settings = merge_model_settings(baseline_settings, agent_model_settings)
-        if not callable(run_model_settings):
-            baseline_settings = merge_model_settings(baseline_settings, run_model_settings)
-        if baseline_settings:
-            tool_choice = baseline_settings.get('tool_choice')
-            if tool_choice == 'required':
-                raise exceptions.UserError(
-                    f'`tool_choice={tool_choice!r}` prevents the agent from producing a final response '
-                    f'because output tools are excluded. Use `ToolOrOutput` to combine specific function '
-                    f"tools with output capability, return a callable from a capability's "
-                    f'`get_model_settings()` to vary `tool_choice` per step, or use '
-                    f'`pydantic_ai.direct.model_request` for single-shot model calls.'
-                )
-            if isinstance(tool_choice, list):
-                output_tool_names = set(output_toolset.processors) if output_toolset is not None else set[str]()
-                if output_tool_names.isdisjoint(tool_choice):
-                    raise exceptions.UserError(
-                        f'`tool_choice={tool_choice!r}` names no output tool, so the agent cannot produce a final '
-                        f'response because it must call one of the listed tools on every step. Name an output tool '
-                        f'in the list, use `ToolOrOutput` to combine specific function tools with output capability, '
-                        f"return a callable from a capability's `get_model_settings()` to vary `tool_choice` per "
-                        f'step, or use `pydantic_ai.direct.model_request` for single-shot model calls.'
-                    )
+        _validate_static_tool_choice(model_used.settings, agent_model_settings, run_model_settings, output_toolset)
 
         # Resolve instrumentation: an explicit `InstrumentedModel` (passed by the user
         # to `Agent(model=...)`, e.g. by `logfire.instrument_pydantic_ai(model)`) wins,
@@ -2037,47 +2167,15 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             _cancellation=cancellation,
         )
 
-        # Like `override(model=)`, the override wins over the run's own argument.
-        if (override_workspace := self._override_workspace.get()) is not None:
-            workspace = override_workspace.value
-        # The workspace is selected before `for_run`, like the bootstrap model above, so `for_run` can use
-        # it. Selecting does no I/O: a backend creates or attaches on its first operation.
-        if isinstance(workspace, AbstractCapability):
-            raise TypeError(
-                f'`{type(workspace).__name__}` is a capability: pass it in `capabilities=[...]`, '
-                'or pass a backend such as `LocalWorkspaceBackend(path)` as `workspace=`'
-            )
-        if workspace is not None and workspace != 'new' and not isinstance(workspace, (WorkspaceRef, WorkspaceBackend)):
-            raise TypeError(
-                'workspace= must be a Workspace, WorkspaceBackend, WorkspaceRef(provider=..., id=...), '
-                "or 'new'; use LocalWorkspaceBackend(path) for a str or Path"
-            )
-        requested_ref = workspace if isinstance(workspace, WorkspaceRef) else None
-        # `'new'` asks for a fresh environment, so the ref in history is not offered.
-        # A run's automatic `NO_WORKSPACE` is not an explicit refusal: a child can choose its own
-        # capability. A caller-built `UnavailableWorkspace` remains explicit.
-        # Do not inspect `.backend` on `DurableWorkspace`: workflow-side backend access is forbidden.
-        is_unattached = type(workspace) is Workspace and workspace.backend is NO_WORKSPACE
-        offered_ref = historical_workspace_ref if workspace is None or is_unattached else requested_ref
-        explicit = (
-            None
-            if workspace is None or workspace == 'new' or isinstance(workspace, WorkspaceRef) or is_unattached
-            else workspace
+        workspace, explicit_workspace, offered_ref = self._run_workspace_request(workspace, historical_workspace_ref)
+        selected_workspace, pre_run_root = _select_pre_run_workspace(
+            initial_ctx,
+            workspace=workspace,
+            explicit=explicit_workspace,
+            offered_ref=offered_ref,
+            base_capability=base_capability,
+            extra_capabilities=extra_capabilities,
         )
-        pre_run_root = base_capability
-        selected = None
-        if workspace is not None or any(cap._has_get_workspace for cap in (base_capability, *extra_capabilities)):  # pyright: ignore[reportPrivateUsage]
-            # Composed like the run's tree, so a run's workspace capability overrides the agent's namesake.
-            _, pre_run_layer, pre_run_root = _compose_run_capabilities([base_capability], extra_capabilities)
-            if explicit is not None:
-                selected = explicit if isinstance(explicit, Workspace) else Workspace(explicit)
-            else:
-                selected = select_workspace(pre_run_root, initial_ctx, ref=offered_ref, run_layer=pre_run_layer)
-            if selected is not None:
-                initial_ctx.workspace = pre_run_root._prepare_workspace(  # pyright: ignore[reportPrivateUsage]
-                    replace(initial_ctx, root_capability=pre_run_root), selected, explicit=explicit is not None
-                )
-            initial_ctx.root_capability = pre_run_root
         # An explicit `Instrumentation` capability (agent- or call-level) replaces the one injected from
         # `instrumentation_settings` (see `_resolve_run_capabilities`), so `for_run` hooks and metadata
         # factories are shown the settings of the one that will actually instrument the run.
@@ -2100,7 +2198,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # `realtime_session` via `_resolve_run_capabilities` so both wire capabilities up identically;
         # this call site keeps the graph-only surroundings: the `InstrumentedModel` unwrap and
         # instrumentation-settings resolution above, the deferred loader (`inject_deferred_loader=True`),
-        # the output toolset below, and the layered `get_model_settings` closure. Keep those in sync
+        # the output toolset below, and the layered `_StepModelSettingsResolver`. Keep those in sync
         # with the realtime call site.
         resolved_caps = await self._resolve_run_capabilities(
             initial_ctx,
@@ -2133,74 +2231,26 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # A workspace capability that exists only after `for_run` (a capability function's) is asked now.
         # One selected before `for_run` is final: `for_run` may have used it.
         initial_ctx.root_capability = run_capability
-        if explicit is None and not model_layers_unchanged and run_capability._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
-            candidate = select_workspace(
-                run_capability, initial_ctx, ref=offered_ref, run_layer=resolved_caps.run_layer
-            )
-            if selected is None:
-                selected = candidate
-                if selected is not None:
-                    initial_ctx.workspace = run_capability._prepare_workspace(  # pyright: ignore[reportPrivateUsage]
-                        initial_ctx, selected, explicit=False
-                    )
-            elif candidate is None or (workspace_layers(candidate), candidate.ref) != (
-                workspace_layers(selected),
-                selected.ref,
-            ):
-                raise exceptions.UserError(
-                    "A capability's `for_run` changed the workspace this run selected before `for_run`. The "
-                    'workspace is selected first so that `for_run` can use it; configure it on the capability the '
-                    'agent is built with, or pass it to the run with `workspace=`.'
-                )
-        if selected is None:
-            _raise_for_unresolved_workspace(
-                workspace,
-                history_ref=historical_workspace_ref,
-                has_resolvers=pre_run_root._has_get_workspace or run_capability._has_get_workspace,  # pyright: ignore[reportPrivateUsage]
-            )
-
-        # The ids of the models this run has checked for a thinking override, so each warns once per run.
-        thinking_checked_model_ids: set[int] = set()
+        _select_post_for_run_workspace(
+            initial_ctx,
+            resolved_caps,
+            workspace=workspace,
+            explicit=explicit_workspace,
+            offered_ref=offered_ref,
+            selected=selected_workspace,
+            pre_run_root=pre_run_root,
+            history_ref=historical_workspace_ref,
+            model_layers_unchanged=model_layers_unchanged,
+        )
 
         # Build model settings resolver using per-run capability, via `_resolve_layered_model_settings`
         # (agent -> capability -> run order, on the step model's own settings). Resolved per model-request step.
-        def get_model_settings(run_context: RunContext[AgentDepsT]) -> _agent_graph.StepModelSettings:
-            # A capability can select a different model per step, so the base is the step's live
-            # `run_context.model` settings, not a captured initial model. A graph run always uses a
-            # request-response `Model` here; realtime has its own settings path and never reaches this.
-            # (Hoisted to a local first so pyright narrows cleanly after `RunContext.model` widened to
-            # `AbstractModel`; member access on the narrowed attribute directly trips a false positive.)
-            step_model = run_context.model
-            # Warn when a provider-specific thinking setting from a broader static layer replaces a narrower
-            # `thinking`, for each model a step uses. Callable layers are not checked, as for `tool_choice` above.
-            # Passing the model's own settings as the base keeps `Model.prepare_request` from repeating it.
-            step_model_id = id(step_model)
-            if isinstance(step_model, models.Model) and step_model_id not in thinking_checked_model_ids:
-                thinking_checked_model_ids.add(step_model_id)
-                step_model._warn_if_thinking_overridden(  # pyright: ignore[reportPrivateUsage]
-                    [
-                        _SettingsLayer("the model's `settings`", step_model.settings),
-                        _SettingsLayer(
-                            '`override(model_settings=...)`'
-                            if model_settings_override is not None
-                            else "the agent's `model_settings`",
-                            None if callable(agent_model_settings) else agent_model_settings,
-                        ),
-                        # A capability like `Thinking` sets only `thinking`, so the warning doesn't suggest setting
-                        # the provider-specific one there.
-                        _SettingsLayer(
-                            'a capability', None if callable(cap_model_settings) else cap_model_settings, settable=False
-                        ),
-                        _SettingsLayer(
-                            "the run's `model_settings`", None if callable(run_model_settings) else run_model_settings
-                        ),
-                    ]
-                )
-            return _resolve_layered_model_settings(
-                run_context,
-                (agent_model_settings, cap_model_settings, run_model_settings),
-                base=step_model.settings if isinstance(step_model, models.Model) else None,
-            )
+        model_settings_resolver = _StepModelSettingsResolver[AgentDepsT](
+            agent_model_settings=agent_model_settings,
+            agent_model_settings_overridden=agent_model_settings_overridden,
+            cap_model_settings=cap_model_settings,
+            run_model_settings=run_model_settings,
+        )
 
         # Build toolset with per-run capability contributions
         toolset = self._get_toolset(
@@ -2237,47 +2287,26 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
         discovered_tool_names = parse_discovered_tools(message_history) if message_history else set[str]()
 
-        run_model_contribution = None if model_is_explicit else run_capability.get_model()
-        self._check_dynamic_model_resume(run_model_contribution, message_history)
-        model_selector: ModelSelector[AgentDepsT] | None
-        model_selected_for_step: int | None
-        capability_owns_current_model: bool
-        if model_layers_unchanged:
-            model_selector = (
-                model_contribution if callable(model_contribution) and not _is_model(model_contribution) else None
-            )
-            model_selected_for_step = 1 if model_selector is not None else None
-            capability_owns_current_model = model_contribution is not None
-        elif callable(run_model_contribution) and not _is_model(run_model_contribution):
-            # The bootstrap model was only needed to construct RunContext for `for_run`.
-            # The replacement selector makes the authoritative step-one choice in the graph,
-            # but the discarded bootstrap model still needs its lifecycle managed.
-            model_selector = run_model_contribution
-            model_selected_for_step = None
-            capability_owns_current_model = True
-        elif run_model_contribution is not None:
-            model_used = await self._resolve_model_selection(
-                run_model_contribution,
-                capability=run_capability,
-                deps=deps,
-                resolved_models=resolved_models_by_selection,
-                run_built_models=run_built_models,
-            )
-            model_id = run_model_contribution if isinstance(run_model_contribution, str) else None
-            model_selector = None
-            model_selected_for_step = None
-            capability_owns_current_model = True
-        elif default_model is not None:
-            model_used = default_model
-            # The bootstrap contribution was withdrawn in `for_run`, so provenance reverts to the run's default.
-            model_id = default_model_id
-            model_selector = None
-            model_selected_for_step = None
-            capability_owns_current_model = False
-        else:
-            raise exceptions.UserError(
-                'A capability removed the bootstrap model in `for_run()` but the agent has no default model.'
-            )
+        (
+            model_used,
+            model_id,
+            model_selector,
+            model_selected_for_step,
+            capability_owns_current_model,
+        ) = await self._choose_run_model(
+            run_capability,
+            model=model_used,
+            model_id=model_id,
+            model_is_explicit=model_is_explicit,
+            model_contribution=model_contribution,
+            model_layers_unchanged=model_layers_unchanged,
+            default_model=default_model,
+            default_model_id=default_model_id,
+            message_history=message_history,
+            deps=deps,
+            resolved_models=resolved_models_by_selection,
+            run_built_models=run_built_models,
+        )
 
         async def evaluate_model_selector(
             selector: ModelSelector[AgentDepsT], selection_ctx: models.ModelSelectionContext[AgentDepsT]
@@ -2337,7 +2366,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             model_selected_for_step=model_selected_for_step,
             evaluate_model_selector=evaluate_model_selector,
             enter_model=model_resources.enter_selected_model,
-            get_model_settings=get_model_settings,
+            get_model_settings=model_settings_resolver.resolve,
             usage_limits=usage_limits,
             max_output_retries=effective_output_toolset_max_retries,
             end_strategy=self.end_strategy,
@@ -2393,6 +2422,264 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             concurrency_limiter=self._concurrency_limiter,
             resolve_metadata=functools.partial(self._resolve_and_store_metadata, metadata=metadata),
         )
+
+    def _resolve_run_retries(
+        self, retry_overrides: AgentRetries, resolved: _ResolvedSpec | None
+    ) -> tuple[int | None, int, int]:
+        """Resolve a run's retry budgets across the override, run, spec and agent layers.
+
+        Returns the run's output-retry value (`None` when neither the run, its spec nor an override sets one),
+        the default tool-retry budget, and the per-output-tool default.
+        """
+        effective_output_retries = retry_overrides.get('output')
+        effective_tool_retries = retry_overrides.get('tools')
+        if resolved is not None:
+            # Output retries: run param > spec > agent default
+            if effective_output_retries is None and resolved.output_retries is not None:
+                effective_output_retries = resolved.output_retries
+            # Tool retries: run param > spec > agent default
+            if effective_tool_retries is None and resolved.tool_retries is not None:
+                effective_tool_retries = resolved.tool_retries
+
+        # `override(retries=...)` wins over the run kwarg + spec, matching the precedence
+        # of `model`/`deps`/`instructions`/etc. (see `Agent._get_model`). This keeps testing
+        # fixtures that wrap call sites in `agent.override(retries=N)` effective even when
+        # production code passes its own `run(retries=...)`.
+        override_output_retries = self._override_output_retries.get()
+        if override_output_retries is not None:
+            effective_output_retries = override_output_retries.value
+        effective_tool_retries_resolved = self._resolve_tool_retries(effective_tool_retries)
+
+        # Resolve the effective per-output-tool default: override > run arg > spec > agent init default
+        effective_output_toolset_max_retries = self._resolve_output_retries(effective_output_retries)
+        return effective_output_retries, effective_tool_retries_resolved, effective_output_toolset_max_retries
+
+    async def _bootstrap_model(
+        self,
+        model: models.Model | models.KnownModelName | str | None,
+        *,
+        capability: AbstractCapability[AgentDepsT],
+        deps: AgentDepsT,
+        message_history: Sequence[_messages.ModelMessage] | None,
+        resolved_models: dict[tuple[int, str], models.Model],
+        run_built_models: list[models.Model],
+    ) -> tuple[bool, AgentModel[AgentDepsT] | None, str | None, models.Model | None]:
+        """Resolve the model a run starts from, before capabilities' `for_run` hooks.
+
+        Returns whether the run, its spec or an override named the model, the bootstrap capability's model
+        contribution when none did, and the run's default model with the string it was selected from, if any.
+        """
+        # Explicit run/spec/override models are authoritative. Otherwise the capability model
+        # contribution selects the initial model needed to construct RunContext and resolve
+        # `for_run()`; dynamic contributions are evaluated again for later request steps.
+        model_is_explicit = model is not None or self._override_model.get() is not None
+        model_contribution = None if model_is_explicit else capability.get_model()
+        self._check_dynamic_model_resume(model_contribution, message_history)
+
+        if not self._has_model(model):
+            return model_is_explicit, model_contribution, None, None
+        raw_model = self._pick_raw_model(model)
+        default_model = await self._resolve_model_selection(
+            raw_model,
+            capability=capability,
+            deps=deps,
+            resolved_models=resolved_models,
+            run_built_models=run_built_models,
+        )
+        return model_is_explicit, model_contribution, raw_model if isinstance(raw_model, str) else None, default_model
+
+    async def _select_first_step_model(
+        self,
+        model_contribution: AgentModel[AgentDepsT] | None,
+        *,
+        default_model: models.Model | None,
+        default_model_id: str | None,
+        capability: AbstractCapability[AgentDepsT],
+        state: _agent_graph.GraphAgentState,
+        deps: AgentDepsT,
+        user_prompt: str | Sequence[_messages.UserContent] | None,
+        message_history: Sequence[_messages.ModelMessage] | None,
+        has_deferred_tool_results: bool,
+        usage: _usage.RunUsage,
+        max_retries: int,
+        usage_limits: _usage.UsageLimits,
+        deadline: datetime | None,
+        resolved_models: dict[tuple[int, str], models.Model],
+    ) -> tuple[models.Model, str | None]:
+        """Select the model the run's first step uses before `for_run`, and the string it was selected from."""
+        if model_contribution is not None:
+            selection_messages, selection_prompt = _agent_graph.first_step_selection_messages(
+                message_history, user_prompt, has_deferred_tool_results=has_deferred_tool_results
+            )
+            selection_ctx = models.ModelSelectionContext(
+                agent=self,
+                deps=deps,
+                model=default_model,
+                run_step=1,
+                prompt=selection_prompt,
+                messages=selection_messages,
+                usage=usage,
+                max_retries=max_retries,
+                usage_limits=usage_limits,
+                deadline=deadline,
+                run_id=state.run_id,
+                conversation_id=state.conversation_id,
+            )
+            return await self._evaluate_model_contribution(
+                model_contribution,
+                capability=capability,
+                ctx=selection_ctx,
+                resolved_models=resolved_models,
+            )
+        elif default_model is not None:
+            return default_model, default_model_id
+        else:
+            raise exceptions.UserError('`model` must either be set on the agent or included when calling it.')
+
+    def _run_output_toolset(
+        self,
+        output_schema: _output.OutputSchema[Any],
+        output_validators: list[_output.OutputValidator[AgentDepsT, Any]],
+        *,
+        output_retries: int | None,
+        max_retries: int,
+    ) -> OutputToolset[AgentDepsT] | None:
+        """The run's output toolset, with its retry budget and output validators."""
+        output_toolset = self._output_toolset
+        if output_schema != self._output_schema or output_validators:
+            output_toolset = output_schema.toolset
+            if output_toolset:
+                # Clone before mutating max_retries when the toolset is the shared agent-level
+                # instance (output_schema == self._output_schema, branch hit via output_validators);
+                # when output_schema differs, output_schema.toolset is already a fresh per-run instance.
+                if output_toolset is self._output_toolset and output_retries is not None:
+                    output_toolset = copy(output_toolset)
+                if output_toolset.max_retries is None or output_retries is not None:
+                    output_toolset.max_retries = max_retries
+                output_toolset.output_validators = output_validators
+        elif output_toolset is not None and output_retries is not None:
+            # Clone before mutating max_retries so concurrent runs don't race on the
+            # shared agent-level toolset.
+            output_toolset = copy(output_toolset)
+            output_toolset.max_retries = max_retries
+        return output_toolset
+
+    def _run_model_settings_layers(
+        self, model_settings: AgentModelSettings[AgentDepsT] | None
+    ) -> tuple[AgentModelSettings[AgentDepsT] | None, AgentModelSettings[AgentDepsT] | None, bool]:
+        """The agent's and the run's model settings layers, and whether `override(model_settings=...)` is in force.
+
+        An override replaces the agent's layer and drops the run's.
+        """
+        model_settings_override = self._override_model_settings.get()
+        agent_model_settings = (
+            model_settings_override.value if model_settings_override is not None else self.model_settings
+        )
+        run_model_settings = model_settings if model_settings_override is None else None
+        return agent_model_settings, run_model_settings, model_settings_override is not None
+
+    def _run_workspace_request(
+        self,
+        workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None,
+        historical_workspace_ref: WorkspaceRef | None,
+    ) -> tuple[WorkspaceBackend | WorkspaceRef | Literal['new'] | None, WorkspaceBackend | None, WorkspaceRef | None]:
+        """Validate the workspace a run asks for, returning it, the explicit backend it names, and the ref to offer.
+
+        The explicit backend is `None` unless the run names one: `'new'`, a ref and an unattached workspace
+        leave the choice to the capabilities, which are offered the ref returned.
+        """
+        # Like `override(model=)`, the override wins over the run's own argument.
+        if (override_workspace := self._override_workspace.get()) is not None:
+            workspace = override_workspace.value
+        # The workspace is selected before `for_run`, like the bootstrap model above, so `for_run` can use
+        # it. Selecting does no I/O: a backend creates or attaches on its first operation.
+        if isinstance(workspace, AbstractCapability):
+            raise TypeError(
+                f'`{type(workspace).__name__}` is a capability: pass it in `capabilities=[...]`, '
+                'or pass a backend such as `LocalWorkspaceBackend(path)` as `workspace=`'
+            )
+        if workspace is not None and workspace != 'new' and not isinstance(workspace, (WorkspaceRef, WorkspaceBackend)):
+            raise TypeError(
+                'workspace= must be a Workspace, WorkspaceBackend, WorkspaceRef(provider=..., id=...), '
+                "or 'new'; use LocalWorkspaceBackend(path) for a str or Path"
+            )
+        requested_ref = workspace if isinstance(workspace, WorkspaceRef) else None
+        # `'new'` asks for a fresh environment, so the ref in history is not offered.
+        # A run's automatic `NO_WORKSPACE` is not an explicit refusal: a child can choose its own
+        # capability. A caller-built `UnavailableWorkspace` remains explicit.
+        # Do not inspect `.backend` on `DurableWorkspace`: workflow-side backend access is forbidden.
+        is_unattached = type(workspace) is Workspace and workspace.backend is NO_WORKSPACE
+        offered_ref = historical_workspace_ref if workspace is None or is_unattached else requested_ref
+        explicit = (
+            None
+            if workspace is None or workspace == 'new' or isinstance(workspace, WorkspaceRef) or is_unattached
+            else workspace
+        )
+        return workspace, explicit, offered_ref
+
+    async def _choose_run_model(
+        self,
+        run_capability: AbstractCapability[AgentDepsT],
+        *,
+        model: models.Model,
+        model_id: str | None,
+        model_is_explicit: bool,
+        model_contribution: AgentModel[AgentDepsT] | None,
+        model_layers_unchanged: bool,
+        default_model: models.Model | None,
+        default_model_id: str | None,
+        message_history: Sequence[_messages.ModelMessage] | None,
+        deps: AgentDepsT,
+        resolved_models: dict[tuple[int, str], models.Model],
+        run_built_models: list[models.Model],
+    ) -> tuple[models.Model, str | None, ModelSelector[AgentDepsT] | None, int | None, bool]:
+        """Choose the run's model once capabilities' `for_run` hooks have run.
+
+        Returns the model the run starts with and the string it was selected from, the selector later steps
+        call, the step that selector already selected for, and whether a capability owns the model.
+        """
+        run_model_contribution = None if model_is_explicit else run_capability.get_model()
+        self._check_dynamic_model_resume(run_model_contribution, message_history)
+        model_selector: ModelSelector[AgentDepsT] | None
+        model_selected_for_step: int | None
+        capability_owns_current_model: bool
+        if model_layers_unchanged:
+            model_selector = (
+                model_contribution if callable(model_contribution) and not _is_model(model_contribution) else None
+            )
+            model_selected_for_step = 1 if model_selector is not None else None
+            capability_owns_current_model = model_contribution is not None
+        elif callable(run_model_contribution) and not _is_model(run_model_contribution):
+            # The bootstrap model was only needed to construct RunContext for `for_run`.
+            # The replacement selector makes the authoritative step-one choice in the graph,
+            # but the discarded bootstrap model still needs its lifecycle managed.
+            model_selector = run_model_contribution
+            model_selected_for_step = None
+            capability_owns_current_model = True
+        elif run_model_contribution is not None:
+            model = await self._resolve_model_selection(
+                run_model_contribution,
+                capability=run_capability,
+                deps=deps,
+                resolved_models=resolved_models,
+                run_built_models=run_built_models,
+            )
+            model_id = run_model_contribution if isinstance(run_model_contribution, str) else None
+            model_selector = None
+            model_selected_for_step = None
+            capability_owns_current_model = True
+        elif default_model is not None:
+            model = default_model
+            # The bootstrap contribution was withdrawn in `for_run`, so provenance reverts to the run's default.
+            model_id = default_model_id
+            model_selector = None
+            model_selected_for_step = None
+            capability_owns_current_model = False
+        else:
+            raise exceptions.UserError(
+                'A capability removed the bootstrap model in `for_run()` but the agent has no default model.'
+            )
+        return model, model_id, model_selector, model_selected_for_step, capability_owns_current_model
 
     def _get_run_id_inputs(
         self,
