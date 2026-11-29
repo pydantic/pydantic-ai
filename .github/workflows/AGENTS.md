@@ -626,9 +626,9 @@ the `PR Review Checks` cases included:
   `provider.quota` or `provider.rate-limit` before the run's first step, and restarts it after a `provider.rate-limit`
   once it took steps, as the Coding Plan does. It also restarts a run after the `PR Review Checks` failures that
   restart a Go link. Mistral's per-minute token limit does not count cached prompt tokens. A Mistral run sends Mistral
-  the same content a Go run sends Go. Model training is off in the key's Mistral org. Its Vibe toggle (Admin panel →
-  Manage → Vibe → Privacy) and its API toggle (Admin panel → Privacy) are
-  [separate](https://help.mistral.ai/en/articles/455207).
+  the same content a Go run sends Go. Before a chain names a Mistral link, turn model training off in the key's
+  Mistral org, in both its Vibe toggle (Admin panel → Manage → Vibe → Privacy) and its API toggle (Admin panel →
+  Privacy), which are [separate](https://help.mistral.ai/en/articles/455207).
 
 This value runs the chain above, then falls back to Hy4 Flash on Go, then to Hy4 Flash on Zen's free tier:
 
