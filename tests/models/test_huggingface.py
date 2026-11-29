@@ -807,6 +807,43 @@ async def test_tool_call_arguments_sent_in_message_history(
     )
 
 
+@pytest.mark.parametrize('stream', [False, True])
+async def test_default_provider_provider_url(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    """The default provider has no `base_url`/`provider_name`; the response still reports the router it went to.
+
+    https://github.com/pydantic/pydantic-ai/issues/12154
+    """
+    request_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        request_urls.append(str(request.url))
+        if stream:
+            body = f'data: {json.dumps(_TEXT_CHUNK)}\n\ndata: [DONE]\n\n'
+            return httpx.Response(200, content=body.encode(), headers={'content-type': 'text/event-stream'})
+        return httpx.Response(200, json=_completion_body({'role': 'assistant', 'content': 'Hello'}))
+
+    monkeypatch.setattr(
+        huggingface_hub.utils._http,
+        '_GLOBAL_ASYNC_CLIENT_FACTORY',
+        lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    agent = Agent(HuggingFaceModel('Qwen/Qwen3-32B', provider=HuggingFaceProvider(api_key='hf_test-key')))
+
+    if stream:
+        async with agent.run_stream('hi') as result:
+            assert await result.get_output() == 'Hello'
+            response = result.response
+    else:
+        run_result = await agent.run('hi')
+        assert run_result.output == 'Hello'
+        response = run_result.response
+
+    assert request_urls == ['https://router.huggingface.co/v1/chat/completions']
+    assert response.provider_url == 'https://router.huggingface.co/v1'
+
+
 def test_model_status_error(allow_model_requests: None) -> None:
     error = HfHubHTTPError(
         message='test_error',
