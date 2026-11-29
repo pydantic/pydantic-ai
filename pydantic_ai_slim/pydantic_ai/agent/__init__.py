@@ -4162,21 +4162,21 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         if not ignore_overrides and (some_user_toolsets := self._override_toolsets.get()):
             toolsets.extend(some_user_toolsets.value)
-        else:
-            toolsets.extend(self._user_toolsets)
-            dynamic_toolsets = (
-                self._dynamic_toolsets[: self._constructor_dynamic_toolset_count]
-                if ignore_overrides
-                else self._dynamic_toolsets
-            )
-            toolsets.extend(dynamic_toolsets)
-            for cap_ts in cap_toolsets if cap_toolsets is not None else self._cap_toolsets:
-                if isinstance(cap_ts, AbstractToolset):
-                    toolsets.append(cap_ts)  # pyright: ignore[reportUnknownArgumentType]
-                else:  # pragma: no cover
-                    # `get_toolset()` always returns an `AbstractToolset`.
-                    toolsets.append(DynamicToolset(cap_ts))
+            return toolsets
 
+        toolsets.extend(self._user_toolsets)
+        dynamic_toolsets = (
+            self._dynamic_toolsets[: self._constructor_dynamic_toolset_count]
+            if ignore_overrides
+            else self._dynamic_toolsets
+        )
+        toolsets.extend(dynamic_toolsets)
+        for cap_ts in cap_toolsets if cap_toolsets is not None else self._cap_toolsets:
+            if isinstance(cap_ts, AbstractToolset):
+                toolsets.append(cap_ts)  # pyright: ignore[reportUnknownArgumentType]
+            else:  # pragma: no cover
+                # `get_toolset()` always returns an `AbstractToolset`.
+                toolsets.append(DynamicToolset(cap_ts))
         return toolsets
 
     @overload
@@ -4845,35 +4845,35 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         This is a no-op if the agent has already been entered.
         """
         async with self._enter_lock:
-            if self._entered_count == 0:
-                async with AsyncExitStack() as exit_stack:
-                    toolset = self._get_toolset()
-                    await exit_stack.enter_async_context(toolset)
+            if self._entered_count != 0:
+                self._entered_count += 1
+                return self
+            async with AsyncExitStack() as exit_stack:
+                toolset = self._get_toolset()
+                await exit_stack.enter_async_context(toolset)
 
-                    capability = self._effective_root_capability()
-                    capability_model = capability.get_model()
-                    override_model = self._override_model.get()
-                    if override_model is not None:
-                        static_selection = override_model.value
-                    elif callable(capability_model) and not _is_model(capability_model):
-                        # Dynamic capability models are entered by the run that selects them.
-                        static_selection = None
-                    elif capability_model is not None:
-                        static_selection = capability_model
-                    else:
-                        static_selection = self.model
-                    if static_selection is not None and not (
-                        isinstance(static_selection, str) and capability.has_resolve_model_id
-                    ):
-                        model = (
-                            static_selection if _is_model(static_selection) else models.infer_model(static_selection)
-                        )
-                        await exit_stack.enter_async_context(model)
-                        self._entered_model_ids.add(id(model))
-                        if isinstance(static_selection, str):
-                            self._entered_models_by_name[static_selection] = model
+                capability = self._effective_root_capability()
+                capability_model = capability.get_model()
+                override_model = self._override_model.get()
+                if override_model is not None:
+                    static_selection = override_model.value
+                elif callable(capability_model) and not _is_model(capability_model):
+                    # Dynamic capability models are entered by the run that selects them.
+                    static_selection = None
+                elif capability_model is not None:
+                    static_selection = capability_model
+                else:
+                    static_selection = self.model
+                if static_selection is not None and not (
+                    isinstance(static_selection, str) and capability.has_resolve_model_id
+                ):
+                    model = static_selection if _is_model(static_selection) else models.infer_model(static_selection)
+                    await exit_stack.enter_async_context(model)
+                    self._entered_model_ids.add(id(model))
+                    if isinstance(static_selection, str):
+                        self._entered_models_by_name[static_selection] = model
 
-                    self._exit_stack = exit_stack.pop_all()
+                self._exit_stack = exit_stack.pop_all()
             self._entered_count += 1
         return self
 
@@ -5463,10 +5463,8 @@ def _run_instrumentation_settings(
     instrumentations: list[InstrumentationCap] = []
     for capability in capabilities:
         for leaf in leaf_capabilities(capability):
-            while isinstance(leaf, WrapperCapability):
-                leaf = leaf.wrapped
-            if isinstance(leaf, InstrumentationCap):
-                instrumentations.append(leaf)
+            if isinstance(inner := _innermost_capability(leaf), InstrumentationCap):
+                instrumentations.append(inner)
     return instrumentations[-1].settings if instrumentations else default
 
 
@@ -5558,6 +5556,13 @@ def _inject_auto_capabilities(capabilities: list[AbstractCapability[Any]]) -> No
             capabilities.append(cap_type())
 
 
+def _innermost_capability(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+    """The capability inside every `WrapperCapability` around `capability`, or `capability` itself."""
+    while isinstance(capability, WrapperCapability):
+        capability = capability.wrapped
+    return capability
+
+
 def _reject_second_of_a_kind(capabilities: Sequence[AbstractCapability[Any]]) -> None:
     """Refuse two capabilities of a kind an agent can hold only one of (see `_one_per_agent`).
 
@@ -5571,9 +5576,8 @@ def _reject_second_of_a_kind(capabilities: Sequence[AbstractCapability[Any]]) ->
     """
     by_kind: dict[str, list[AbstractCapability[Any]]] = {}
     for root in capabilities:
-        for capability in leaf_capabilities(root):
-            while isinstance(capability, WrapperCapability):
-                capability = capability.wrapped
+        for leaf in leaf_capabilities(root):
+            capability = _innermost_capability(leaf)
             if (kind := capability._one_per_agent) is not None:  # pyright: ignore[reportPrivateUsage]
                 by_kind.setdefault(kind, []).append(capability)
             if is_deferred_group(capability):
@@ -5589,9 +5593,8 @@ def _reject_second_of_a_kind(capabilities: Sequence[AbstractCapability[Any]]) ->
 
 def _reject_one_per_agent_in_group(group: CombinedCapability[Any]) -> None:
     """Reject a durable execution engine inside a deferred group: it must wrap every toolset from the first request."""
-    for inner in leaf_capabilities(group):
-        while isinstance(inner, WrapperCapability):
-            inner = inner.wrapped
+    for leaf in leaf_capabilities(group):
+        inner = _innermost_capability(leaf)
         if (kind := inner._one_per_agent) is not None:  # pyright: ignore[reportPrivateUsage]
             raise exceptions.UserError(
                 f'`{type(inner).__name__}` is inside capability {group.id!r}, but a {kind} must be passed to '
@@ -5647,11 +5650,12 @@ def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) ->
         # repeat is a property of the pair, so reading it off the later capability alone would let
         # one order through and reject the other.
         owner = owners.get(cap.id)
-        if owner is not None:
-            _reject_class_crossing_id(cap.id, {type(owner), type(cap)})
-            if not _declares_default_id(type(cap)):
-                raise exceptions.UserError(_repeated_id_message(cap.id, [owner, cap]))
-        owners.setdefault(cap.id, cap)
+        if owner is None:
+            owners[cap.id] = cap
+            continue
+        _reject_class_crossing_id(cap.id, {type(owner), type(cap)})
+        if not _declares_default_id(type(cap)):
+            raise exceptions.UserError(_repeated_id_message(cap.id, [owner, cap]))
     return set(owners)
 
 

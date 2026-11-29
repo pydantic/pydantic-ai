@@ -2282,18 +2282,18 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         RunUsage should be `self._infer_name(inspect.currentframe())`.
         """
         assert self.name is None, 'Name already set'
-        if function_frame is not None:  # pragma: no branch
-            if parent_frame := function_frame.f_back:  # pragma: no branch
-                for name, item in parent_frame.f_locals.items():
-                    if item is self:
-                        self.name = name
-                        return
-                if parent_frame.f_locals != parent_frame.f_globals:  # pragma: no branch
-                    # if we couldn't find the agent in locals and globals are a different dict, try globals
-                    for name, item in parent_frame.f_globals.items():
-                        if item is self:
-                            self.name = name
-                            return
+        if function_frame is None or not (parent_frame := function_frame.f_back):
+            return  # pragma: no cover
+        for name, item in parent_frame.f_locals.items():
+            if item is self:
+                self.name = name
+                return
+        if parent_frame.f_locals != parent_frame.f_globals:  # pragma: no branch
+            # if we couldn't find the agent in locals and globals are a different dict, try globals
+            for name, item in parent_frame.f_globals.items():
+                if item is self:
+                    self.name = name
+                    return
 
     @staticmethod
     @contextmanager
