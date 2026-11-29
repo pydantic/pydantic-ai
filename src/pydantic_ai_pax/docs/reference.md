@@ -81,11 +81,13 @@ Plugins add their own commands, such as `/notion login` or `/google_workspace`. 
 | `-w`, `--worktree [NAME]` | Start in a Git worktree; see [Git worktrees](#git-worktrees) |
 | `--update`, `pax update` | Install the newest Pax from `updates.channel`, print how it went, and exit; see [Updating](#updating) |
 | `--request-limit N` | The full prompt's model-request budget |
+| `--login [NAME[@PROFILE]]` | Sign in as `/login NAME[@PROFILE]` does, or pick a sign-in, then exit; status 0 once signed in. `pax acp --login` does the same; see [Serving it over ACP](#serving-it-over-acp) |
 | `--version` | Print the installed Pax version, plus the commit for a `main` install, and exit |
 | `--database PATH` | Use another settings database (and session folder) |
 | `pax config show\|get\|set\|reset` | Read or write saved settings from your shell. A change that could let the agent do more, such as a wider `run.permissions`, is refused: make it with `/config` in a session, since the agent can run `pax` too |
 | `pax plugins list` | List saved plugin declarations from your shell; add, enable, disable, and remove them with `/plugins` in a session |
 | `pax sessions` | On Unix, list live sessions by unique ID prefix, folder name, status, title, and workspace |
+| `pax acp` | Serve Pax's coding agent to an editor or another Agent Client Protocol client on stdin and stdout; takes `-m`, `--request-limit`, and `--database`; see [Serving it over ACP](#serving-it-over-acp) |
 
 ### Settings
 
@@ -784,6 +786,13 @@ that cache implicitly or not at all ignore it. Set it to `false` to turn caching
 to `1h` to keep the cache longer. Saved `anthropic_cache*` settings still apply and take precedence
 over it. These are CLI defaults only; plain Pydantic AI agents are unchanged.
 
+Every model has a **Context Window** row (`context_window`): the tokens it reads per request. Unset, Pax
+uses the window the model's profile or the genai-prices catalog gives, if any. Set, it replaces that window
+for the status row, compaction, and the `/model add` details pane, as the model's
+`profile={'context_window': N}`. It is not sent to the provider. Saved for `PROVIDER:NAME`, it also applies
+to that model on other accounts, as a saved base URL does. A chain has no such row: each model in it
+keeps its own. The `compaction` plugin's own `context_window` setting still overrides it for compaction.
+
 In the web UI, `/model` typed in the composer opens the Settings window's **Models** section
 instead: the model for the next prompt, each saved model's settings (this editor's rows), and
 adding and removing models. `/effort` opens a dialog with the active model's settings, effort
@@ -1192,7 +1201,7 @@ For response-header details, see the [plugin contract](../PLUGINS.md#run-models-
 
 ### vllm connection
 
-Open `/model add`, choose `vllm`, then enter a trusted HTTP(S) server root or `/v1` URL, and optionally a token. Pax queries `/v1/models` and opens a searchable model picker. HTTP sends tokens unencrypted; use HTTPS outside trusted local networks. The connection is saved like Codex's, see [Codex authentication](#codex-authentication).
+Open `/model add`, choose `vllm`, then enter a trusted HTTP(S) server root or `/v1` URL, and optionally a token. Pax queries `/v1/models` and opens a searchable model picker. When the server lists the picked model's `max_model_len`, as vLLM does, Pax saves it as that model's **Context Window** in `/model settings`, unless one is saved already; reset the row there to clear it. HTTP sends tokens unencrypted; use HTTPS outside trusted local networks. The connection is saved like Codex's, see [Codex authentication](#codex-authentication).
 
 A `vllm` model retries each failed request up to 5 times, with exponential backoff and jitter. Besides the usual transient errors (408, 409, 429, 5xx, and connection errors), it retries 403, which a gateway in front of the server, such as Cloudflare, can return under load even for a valid key. A 401 fails at once, and a key that keeps getting 403 fails after the last retry.
 
@@ -2431,7 +2440,7 @@ messages to summarise; the protected tail can exceed that cap by the whole messa
 `/compact don't lose the "auth" decisions`. The focus is passed to the summariser
 as written, including quotes, backslashes, and line breaks; no shell escaping is needed.
 You get one line with the message counts before and after and the tokens saved out
-of the total, counted as the provider reported them where the history has them. When compacting would not make the conversation
+of the total, which is the context size the status row shows, or the size of the messages when that is smaller, as right after an earlier `/compact`. When compacting would not make the conversation
 smaller, for example because the summary is longer than what it replaces, the
 conversation is left as it was and you are told so. An empty or one-message
 conversation sends nothing.
@@ -3730,7 +3739,11 @@ emitted.
 
 The built-in `herdr` plugin is enabled by default inside a [herdr](https://herdr.dev)
 pane. It reports Pax's state, session reference, model/token metadata, and
-conversation title, and lets herdr reopen the conversation after a herdr restart.
+conversation title under the agent name `pax` (`clai2` before this release),
+and lets herdr reopen the conversation after a herdr restart. Show the
+`$model`, `$tokens`, and `$context` metadata through your herdr sidebar's
+`[ui.sidebar.agents] rows`, not `rows_by_agent`, which herdr rejects for agents
+it does not detect itself.
 It does nothing outside herdr, on Windows, or without a terminal. Use
 `/plugins disable herdr` to opt out. The new default also applies on upgrade;
 an existing saved opt-out is preserved.
@@ -4055,9 +4068,64 @@ delegated tasks carry them too.
 
 #### Serving it over ACP
 
-Harness [`run_acp_stdio`](../../../docs/harness/acp.md) serves the agent to an ACP
-client, such as an editor. This script asks the client before every shell command
-and file change:
+`pax acp` serves this stock agent to an [Agent Client Protocol](https://agentclientprotocol.com)
+(ACP) client, such as [Zed](https://zed.dev/docs/ai/external-agents), which starts it and talks to it
+over stdin and stdout. Nothing but the protocol goes to stdout; notices go to stderr. It needs no
+install: `uvx pydantic-ai-pax acp` runs the latest release. In Zed's `settings.json`:
+
+```json
+{
+  "agent_servers": {
+    "Pax": {
+      "type": "custom",
+      "command": "uvx",
+      "args": ["pydantic-ai-pax", "acp"]
+    }
+  }
+}
+```
+
+What it serves:
+
+- **The model** is `-m`, else `CLAI_MODEL`, else your saved `model`, as in `pax`. `--request-limit`
+  and `--database` work as in `pax` too. Model names resolve as in `pax`, so `openai-codex:` and
+  `github-copilot:` use the sign-ins saved with `/login`; `/model settings` does not apply. A
+  `chain:` fallback chain cannot run here, so `pax acp` stops at launch when the model is one.
+- **Each session works in the folder the client opens**: its file and shell tools, and the
+  instruction files `repo_context` reads, are that folder's, not the one `pax acp` started in. Agent
+  Skills in that folder are too, but those in the folders above it, up to the repository root, still
+  come from the folder `pax acp` started in
+  ([#15146](https://github.com/pydantic/pydantic-ai/issues/15146)).
+- **Every file write and shell command asks the client first**, as under `/permissions read-only`, and
+  the client shows each one as a permission request. An "always allow" answer covers the same call for
+  the rest of that session. Your saved `run.permissions` does not apply.
+- **Folder trust is never asked**, as with `pax -p`: a session takes the decision you made for its
+  folder in `pax`, and a folder you never decided about stays untrusted, which stderr says. See
+  [Folder trust](#folder-trust).
+- **The plugins are this agent's**: `coder`, `repo_context`, and `compaction`, with `coder`'s
+  `sub_agents` off, since a delegated task cannot yet pass an approval up to the client
+  ([#4302](https://github.com/pydantic/pydantic-ai/issues/4302)). No saved, drop-in, or project
+  plugins load, and `.clai/settings.json` is not read. MCP servers the client offers are not
+  connected yet; stderr names them.
+- **Signing in**: what works is what `pax acp` reads without your settings database. That is
+  `/login openai-codex` and `/login github-copilot`, a key saved with `/login PROVIDER@PROFILE`
+  for `-m PROVIDER@PROFILE:MODEL`, and provider keys in the environment, such as
+  `ANTHROPIC_API_KEY`, when the client passes them on. A `/keys` entry reaches a model only through
+  `/model settings`, so it does not apply. To a client that can run ACP Terminal Auth, `pax acp`
+  offers `--login`, which the client adds to the command it runs `pax acp` with: `pax acp --login`
+  (or `pax --login`, for a client that replaces the arguments) opens the `openai-codex` and
+  `github-copilot` sign-in picker and exits when it is done, with status 0 once signed in. For a
+  key, run `pax --login PROVIDER@PROFILE` in a terminal yourself. A client says it can run Terminal
+  Auth with `auth.terminal`, or with `_meta["terminal-auth"]`, as older clients and the ACP
+  Registry's check do.
+- **Sessions are not saved**: they end with the connection, and `/resume` does not list them.
+
+`pax acp` cannot be combined with `-p`, `--web`, `--update`, `--resume`, `--continue`,
+`--session-id`, `--fork-session`, `--worktree`, `--agent`, or `--plugin`.
+
+To serve the agent with settings of your own, open it yourself and hand it to harness
+[`run_acp_stdio`](../../../docs/harness/acp.md). This script asks the client before every shell
+command and file change:
 
 ```python
 import asyncio
@@ -4087,7 +4155,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Install `pydantic-ai-harness[acp]` for `run_acp_stdio`. Each approval becomes an ACP
+Pax installs the ACP SDK that `run_acp_stdio` needs, as `pydantic-ai-harness[acp]` does. Each approval becomes an ACP
 permission request. Every session works in `workspace`. To follow the folder each
 client session opens instead, return a `workspace` from a `session_config`, as
 [Rooting tools at the workspace](../../../docs/harness/acp.md#rooting-tools-at-the-workspace)
