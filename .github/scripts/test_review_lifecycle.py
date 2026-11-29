@@ -543,6 +543,7 @@ LABELED: dict[str, str | bool | int] = {'github.event_name': 'pull_request', 'gi
 @pytest.mark.parametrize(
     ('path', 'job', 'event'),
     [
+        (BOTS, 'size-label', {**LABELED, 'github.event.label.name': 'trusted:ci-run'}),
         (BOTS, 'category-classify', {**LABELED, 'github.event.label.name': 'trusted:ci-run'}),
         (BOTS, 'prior-findings', {**LABELED, 'github.event.label.name': 'douwebot'}),
         (BOTS, 'review', {**LABELED, 'github.event.label.name': 'douwebot'}),
@@ -571,6 +572,7 @@ LABELED: dict[str, str | bool | int] = {'github.event_name': 'pull_request', 'gi
         ),
     ],
     ids=[
+        'size-label',
         'category-classify',
         'prior-findings',
         'douwebot',

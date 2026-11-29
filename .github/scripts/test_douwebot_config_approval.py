@@ -305,7 +305,7 @@ def test_workflow_routes_events_and_cancellation_without_relying_on_label_presen
         "|| (github.event.action == 'labeled' && github.event.label.name == 'trusted:ci-run'))"
     )
     assert jobs['size-label']['needs'] == 'trust'
-    assert jobs['size-label']['if'] == "needs.trust.outputs.trusted == 'true'"
+    assert jobs['size-label']['if'] == f"needs.trust.outputs.trusted == 'true' && {not_action_update}"
     labelling = "needs.trust.outputs.trusted == 'true' && github.event.action != 'edited'"
     for name in ('category-classify', 'durable-exec-label'):
         assert jobs[name]['needs'] == 'trust'

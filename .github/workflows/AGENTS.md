@@ -187,12 +187,13 @@ secrets these jobs use, and a re-run keeps those privileges. So the labelling jo
 
 A Dependabot GitHub Actions update is a PR whose author is `dependabot[bot]` and whose head branch
 starts with `dependabot/github_actions/`. Neither changes after Dependabot opens the PR. On such a
-PR, `trusted:ci-run` starts only the size and durable-exec labels. `Category Classify`,
-`PR Review Checks`, the `douwebot`, `douwebot:review-agent-config`, `trigger:docs-preview` and
-`trigger:ci-duration-report` labels, and an `@claude` mention in a review or review comment skip
-it. `dependabot.yml` gives it the `chore` category. Its `CI` run and the `Gate:`
-statuses still report. The match relies on Dependabot's default branch names, so
-`dependabot.yml` sets no `pull-request-branch-name`.
+PR, of the jobs that a specific label or an `@claude` mention starts, only the `Trusted Pull Request`
+check, `durable-exec-label` and `CI Review` run. A new job that a label or mention starts skips these
+updates by default. `dependabot.yml` gives them the `chore` category. A maintainer adds the size
+label that `Gate: clean douwebot approval` names. On an update of size M or larger, that status keeps
+failing, and a maintainer's review takes douwebot's place. `CI` and the other `Gate:` statuses still
+report on these updates. The match relies on Dependabot's default branch names, so `dependabot.yml`
+sets no `pull-request-branch-name`.
 
 The review and report labels check their own sender instead. `douwebot`,
 `douwebot:review-agent-config`, `trigger:docs-preview` and `trigger:ci-duration-report` each require
