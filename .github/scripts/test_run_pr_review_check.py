@@ -639,12 +639,15 @@ def _provider_error(kind: str) -> str:
     return json.dumps({'type': 'error', 'error': {'type': kind, 'message': 'Rate limit reached', 'status': 200}})
 
 
-@pytest.mark.parametrize('kind', ['provider.transport', 'provider.internal', 'provider.invalid-output'])
 @pytest.mark.parametrize(
-    ('steps', 'restart'),
+    ('kind', 'steps', 'restart'),
     [
-        pytest.param(shlex.quote(_step(10)), {'pr_review_checks.restarted': True}, id='after-a-step'),
-        pytest.param('', {}, id='before-a-step'),
+        pytest.param(kind, shlex.quote(_step(10)), {'pr_review_checks.restarted': True}, id=f'{kind}-after-a-step')
+        for kind in ['provider.transport', 'provider.internal', 'provider.invalid-output', 'provider.quota']
+    ]
+    + [
+        pytest.param(kind, '', {}, id=f'{kind}-before-a-step')
+        for kind in ['provider.transport', 'provider.internal', 'provider.invalid-output']
     ],
 )
 def test_go_provider_failure_restarts_the_review_on_the_next_link(
@@ -656,9 +659,10 @@ def test_go_provider_failure_restarts_the_review_on_the_next_link(
     steps: str,
     restart: dict[str, object],
 ) -> None:
-    """A transport, internal or invalid-output failure on Go reruns the review.
+    """A transport, internal, invalid-output or quota failure on Go reruns the review.
 
-    The next link reviews from scratch, whether or not Go's run took a step.
+    The next link reviews from scratch, whether or not Go's run took a step. A quota before a step is Go's own refusal,
+    which hands the run on instead.
     """
     answer = f'printf "%s\\n" {" ".join(shlex.quote(line) for line in ANSWER)}'
     launches = _fake_opencode(
