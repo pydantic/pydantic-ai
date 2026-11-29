@@ -304,7 +304,7 @@ NOT_RETAINED = 'The credential backend did not retain the key.'
 
 def warning(error: type[Exception], message: str = NO_BACKEND) -> str:
     """The fallback warning, ending with the keyring error that caused it."""
-    return f'{PLAINTEXT_WARNING} ({error.__name__}: {message})'
+    return f'{PLAINTEXT_WARNING} (`{error.__name__}`: {message})'
 
 
 @pytest.fixture
@@ -502,7 +502,7 @@ def test_a_save_while_secret_service_is_locked_replaces_the_encrypted_copy(
         assert load_codex_credentials(fallback=fallback) is None
     assert caplog.messages == [
         'Saved logins are encrypted with a key in the OS keyring, which cannot be read; they read as signed out '
-        'until it can. (KeyringLocked: Failed to unlock the collection!)'
+        'until it can. (`KeyringLocked`: Failed to unlock the collection!)'
     ]
     save_codex_credentials(fallback=fallback, value='refreshed')
     assert list(fallback.parent.glob('credentials.*')) == [fallback]

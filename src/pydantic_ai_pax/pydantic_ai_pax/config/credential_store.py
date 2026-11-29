@@ -105,7 +105,7 @@ def _warn_once(warned: threading.Event, message: str, reason: Exception | None) 
     warned.set()
     if reason is not None:
         error = reason.__cause__ or reason
-        message += f' ({type(error).__name__}: {error})'
+        message += f' (`{type(error).__name__}`: {error})'
     _logger.warning(message)
 
 
