@@ -72,29 +72,17 @@ OPENCODE_GO = Provider(
     frozenset({'provider.go-limit', 'provider.quota'}),
     restart_on_failure=True,
 )
-# Each Coding Plan account hands a run its quota or rate limit refused to the other account. A rate limit after the
-# run took steps restarts the run on the other account too.
-CODING_PLAN_HANDOVER_ERRORS = frozenset({'provider.quota', 'provider.rate-limit'})
-# The GLM Coding Plan, on its own coding endpoint. OpenCode 2.2.5 reads its key from `ZHIPU_API_KEY` only.
+# The GLM Coding Plan, on its own coding endpoint. OpenCode 2.2.5 reads its key from `ZHIPU_API_KEY` only. A configured
+# chain's next link takes a run the Coding Plan's quota or rate limit refused, and restarts a run it rate-limited after
+# steps.
 ZAI = Provider(
     'zai-coding-plan',
     'zai-coding-plan/glm-5.4',
     'ZHIPU_API_KEY',
     'ZAI_API_KEY',
-    'the primary Coding Plan',
+    'the Coding Plan',
     'opencode-zai',
-    CODING_PLAN_HANDOVER_ERRORS,
-    restart_on_rate_limit=True,
-    declares_model=True,
-)
-ZAI_BACKUP = Provider(
-    'zai-coding-plan',
-    'zai-coding-plan/glm-5.4',
-    'ZHIPU_API_KEY',
-    'ZAI_BACKUP_API_KEY',
-    'the backup Coding Plan',
-    'opencode-zai',
-    CODING_PLAN_HANDOVER_ERRORS,
+    frozenset({'provider.quota', 'provider.rate-limit'}),
     restart_on_rate_limit=True,
     declares_model=True,
 )
@@ -144,8 +132,7 @@ MISTRAL = Provider(
 # douwebot passes no configured chain, so no douwebot receipt names a link's `review_engine`. Give each served model
 # its own `ReviewEngine` before douwebot runs a configured chain.
 CHAIN_LINKS = {
-    (provider.name, provider.secret_variable): provider
-    for provider in (OPENCODE_GO, ZAI, ZAI_BACKUP, OPENCODE_ZEN_FREE, MISTRAL)
+    (provider.name, provider.secret_variable): provider for provider in (OPENCODE_GO, ZAI, OPENCODE_ZEN_FREE, MISTRAL)
 }
 
 
@@ -468,7 +455,7 @@ def run_with_fallback(
     restart_errors: frozenset[str] = frozenset(),
     validate: Callable[[T], object] = lambda result: None,
 ) -> tuple[T, Provider]:
-    """Launch OpenCode on Go, then on one Z.AI Coding Plan account, then on the other, while each refuses the run.
+    """Launch OpenCode on Go, then on the Z.AI Coding Plan, while Go refuses the run.
 
     `configured_chain`, a `PR_REVIEW_MODEL_CHAIN` value, replaces that chain with its own links, each one of
     `CHAIN_LINKS` running its entry's model. A link whose secret is empty is left out. A value that is invalid, or
@@ -478,14 +465,14 @@ def run_with_fallback(
     in `restart_errors`, whether or not the run finished a step. Every link but the last passes the result it served to
     `validate`, which raises `AnswerRejected` to hand the run on too; the caller checks the last link's result itself.
     The next link runs the run from scratch, and each link runs it at most once. The workflow's run number plus
-    `matrix_index`, the run's place in its job matrix, rotates each run of consecutive links on one model, so the Coding
-    Plan account tried first is the primary when the sum is even and the backup when it is odd. `launch` runs the
-    command in the environment it is given and writes the event stream to the stream it is given, which `output` holds
-    after each run. Each run gets a config that allows only its provider, and an environment whose only provider key is
-    that account's. A run whose process fails prints its model, OpenCode error type, status and provider code, and for a
-    `provider.go-limit` the Go usage window and its retry-after. Each run appends an `Attempt` to `attempts`, so a
-    caller can report a chain that raised. The returned result and `output` come from the run that served, so a run
-    the chain moved past shows only as its `Attempt` and its span, which count that run's own steps and tokens.
+    `matrix_index`, the run's place in its job matrix, rotates each run of consecutive links on one model, so such links
+    take turns being tried first. `launch` runs the command in the environment it is given and writes the event stream
+    to the stream it is given, which `output` holds after each run. Each run gets a config that allows only its
+    provider, and an environment whose only provider key is that account's. A run whose process fails prints its model,
+    OpenCode error type, status and provider code, and for a `provider.go-limit` the Go usage window and its
+    retry-after. Each run appends an `Attempt` to `attempts`, so a caller can report a chain that raised. The returned
+    result and `output` come from the run that served, so a run the chain moved past shows only as its `Attempt` and its
+    span, which count that run's own steps and tokens.
 
     With `LOGFIRE_TOKEN` set, OpenCode exports its spans and logs to Logfire over OTLP/HTTP. Their resource attributes
     name the repository, the workflow run, its attempt and job, then `attributes`, then the run's plan and its place in
@@ -600,8 +587,8 @@ def run_with_fallback(
         # Every workflow that runs the default chain passes Go's key, so an empty one is a broken secret binding.
         if not _has_key(OPENCODE_GO):
             raise ValueError(f'{OPENCODE_GO.secret_variable} is empty')
-        keyed = [link for link in (OPENCODE_GO, ZAI, ZAI_BACKUP) if _has_key(link)]
-    # Run numbers count up within a workflow, so a burst of runs, and the checks of one matrix, alternate accounts.
+        keyed = [link for link in (OPENCODE_GO, ZAI) if _has_key(link)]
+    # Run numbers count up within a workflow, so a burst of runs, and the checks of one matrix, take turns.
     turn = int(os.environ['GITHUB_RUN_NUMBER']) + matrix_index
     chain: list[Provider] = []
     for _, group in itertools.groupby(keyed, key=lambda link: link.model):

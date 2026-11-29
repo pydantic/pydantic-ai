@@ -28,7 +28,6 @@ from douwebot_opencode_run import (
     OPENCODE_GO,
     OPENCODE_ZEN_FREE,
     ZAI,
-    ZAI_BACKUP,
     Provider,
     check_symlinks,
     read_only_config,
@@ -123,7 +122,6 @@ def review_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv('REVIEW_PROMPT', prompt)
     monkeypatch.setenv('OPENCODE_API_KEY', 'go-key')
     monkeypatch.setenv('ZAI_API_KEY', 'zai-key')
-    monkeypatch.setenv('ZAI_BACKUP_API_KEY', 'zai-backup-key')
     monkeypatch.setenv('MISTRAL_API_KEY', 'mistral-key')
     monkeypatch.setenv('GITHUB_RUN_NUMBER', '3188')
     monkeypatch.setenv('GH_TOKEN', 'fake-github-token')
@@ -249,7 +247,7 @@ def assert_runs_on(launch: Launch, provider: Provider) -> None:
     secrets = {
         'OPENCODE_API_KEY': 'go-key',
         'ZAI_API_KEY': 'zai-key',
-        'ZAI_BACKUP_API_KEY': 'zai-backup-key',
+        'SECOND_ZAI_KEY': 'second-zai-key',
         'MISTRAL_API_KEY': 'mistral-key',
     }
     names = {*secrets, OPENCODE_GO.key_variable, ZAI.key_variable}
@@ -259,10 +257,9 @@ def assert_runs_on(launch: Launch, provider: Provider) -> None:
     assert 'GH_TOKEN' not in launch.env
 
 
-@pytest.mark.parametrize('provider', [ZAI, ZAI_BACKUP])
-def test_coding_plan_runs_declare_glm_5_4_with_its_limits_at_low_effort(provider: Provider) -> None:
+def test_coding_plan_runs_declare_glm_5_4_with_its_limits_at_low_effort() -> None:
     """OpenCode 2.2.5's catalog lacks GLM-5.4, so each Coding Plan run declares its limits and Z.AI's low effort."""
-    assert read_only_config(agent='reviewer', provider=provider)['providers'] == {
+    assert read_only_config(agent='reviewer', provider=ZAI)['providers'] == {
         'zai-coding-plan': {
             'models': {
                 'glm-5.4': {
@@ -337,9 +334,9 @@ GO_LIMIT_LOG = (
 NO_TYPE_LOG = 'OpenCode run on opencode-go/deepseek-v4.1-flash on OpenCode Go failed with no error type.'
 TO_ZAI_LOG = (
     'opencode-go/deepseek-v4.1-flash refused the run before its first step; '
-    'retrying on zai-coding-plan/glm-5.4 on the primary Coding Plan.'
+    'retrying on zai-coding-plan/glm-5.4 on the Coding Plan.'
 )
-ZAI_LOG = 'OpenCode run on zai-coding-plan/glm-5.4 on the primary Coding Plan'
+ZAI_LOG = 'OpenCode run on zai-coding-plan/glm-5.4 on the Coding Plan'
 # What OpenCode 2.2.5 writes when the Coding Plan's quota refuses the first request: Z.AI code 1308 or 1310.
 PLAN_REFUSED: list[dict[str, object]] = [
     REFUSED[0],
@@ -358,7 +355,7 @@ def zai_error(kind: str, code: object) -> dict[str, object]:
 def test_go_refusal_reruns_the_review_on_the_coding_plan(
     review_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], kind: str
 ) -> None:
-    """A run Go refused before its first step did no work, so the primary Coding Plan reviews and the receipt says so."""
+    """A run Go refused before its first step did no work, so the Coding Plan reviews and the receipt says so."""
     refused: list[dict[str, object]] = [
         REFUSED[0],
         {'type': 'error', 'error': {'type': kind, 'message': LIMIT, 'status': 429}},
@@ -372,123 +369,39 @@ def test_go_refusal_reruns_the_review_on_the_coding_plan(
     assert capsys.readouterr().out == (
         f'OpenCode run on opencode-go/deepseek-v4.1-flash on OpenCode Go failed with error type {kind}, status 429.\n'
         f'{TO_ZAI_LOG}\n'
-        'OpenCode run served by zai-coding-plan/glm-5.4 on the primary Coding Plan.\n'
-    )
-
-
-@pytest.mark.parametrize('kind', ['provider.quota', 'provider.rate-limit'])
-@pytest.mark.parametrize(
-    ('run_number', 'first', 'second'),
-    [pytest.param('3188', ZAI, ZAI_BACKUP, id='even-run'), pytest.param('3189', ZAI_BACKUP, ZAI, id='odd-run')],
-)
-def test_coding_plan_refusal_reruns_the_review_on_the_other_account(
-    review_env: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    kind: str,
-    run_number: str,
-    first: Provider,
-    second: Provider,
-) -> None:
-    """A Coding Plan account whose quota or rate limit refused the run hands it to the other account's key."""
-    monkeypatch.setenv('GITHUB_RUN_NUMBER', run_number)
-    refusal = subprocess.CalledProcessError(1, 'opencode')
-    plan_refused = [REFUSED[0], {'type': 'error', 'error': {'type': kind, 'status': 429}}]
-    invoked = fake_opencode(monkeypatch, (REFUSED, refusal), (plan_refused, refusal), (FINISHED, None))
-    douwebot_opencode_run.main()
-    assert [launch.input for launch in invoked] == [invoked[0].input] * 3
-    assert_runs_on(invoked[1], first)
-    assert_runs_on(invoked[2], second)
-    assert review_env.read_text(encoding='utf-8') == 'engine=opencode-zai\n'
-    model = 'zai-coding-plan/glm-5.4'
-    assert capsys.readouterr().out == (
-        f'{GO_LIMIT_LOG}\n'
-        f'opencode-go/deepseek-v4.1-flash refused the run before its first step; retrying on {model} on {first.plan}.\n'
-        f'OpenCode run on {model} on {first.plan} failed with error type {kind}, status 429.\n'
-        f'{model} refused the run before its first step; retrying on {model} on {second.plan}.\n'
-        f'OpenCode run served by {model} on {second.plan}.\n'
+        'OpenCode run served by zai-coding-plan/glm-5.4 on the Coding Plan.\n'
     )
 
 
 @pytest.mark.parametrize(
-    ('run_number', 'matrix_index', 'first'),
+    ('events', 'described'),
     [
-        ('3188', 0, ZAI),
-        ('3188', 1, ZAI_BACKUP),
-        ('3188', 2, ZAI),
-        ('3189', 0, ZAI_BACKUP),
-        ('3189', 1, ZAI),
-    ],
-)
-def test_run_number_and_matrix_place_alternate_the_first_account(
-    review_env: Path, monkeypatch: pytest.MonkeyPatch, run_number: str, matrix_index: int, first: Provider
-) -> None:
-    """Consecutive runs of a workflow, and consecutive checks of one matrix, start on alternate accounts."""
-    monkeypatch.setenv('GITHUB_RUN_NUMBER', run_number)
-    invoked = fake_opencode(monkeypatch, (REFUSED, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
-    assert review_on(review_env, '', matrix_index) == first
-    assert_runs_on(invoked[1], first)
-
-
-def test_go_refusal_skips_a_coding_plan_account_without_a_key(
-    review_env: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The chain leaves out the primary account when only the backup key is set."""
-    monkeypatch.delenv('ZAI_API_KEY')
-    invoked = fake_opencode(monkeypatch, (REFUSED, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
-    douwebot_opencode_run.main()
-    assert_runs_on(invoked[1], ZAI_BACKUP)
-
-
-@pytest.mark.parametrize(
-    ('run_number', 'backup_key', 'events', 'described'),
-    [
-        pytest.param('3188', None, PLAN_REFUSED, 'error type provider.quota, status 429', id='no-backup-key'),
-        # Without the backup account, an odd run starts on the primary, as an even one does.
-        pytest.param('3189', None, PLAN_REFUSED, 'error type provider.quota, status 429', id='no-backup-key-odd-run'),
+        pytest.param(PLAN_REFUSED, 'error type provider.quota, status 429', id='quota'),
         pytest.param(
-            '3188',
-            None,
             [REFUSED[0], {'type': 'error', 'error': zai_error('provider.rate-limit', '1302')}],
             'error type provider.rate-limit, status 429, code 1302',
-            id='no-backup-key-rate-limit',
+            id='rate-limit',
         ),
-        pytest.param('3188', '', PLAN_REFUSED, 'error type provider.quota, status 429', id='empty-backup-key'),
-        pytest.param(
-            '3188',
-            'zai-backup-key',
-            [*FINISHED, PLAN_REFUSED[1]],
-            'error type provider.quota, status 429',
-            id='quota-after-a-step',
-        ),
+        pytest.param([*FINISHED, PLAN_REFUSED[1]], 'error type provider.quota, status 429', id='quota-after-a-step'),
         # Z.AI codes 1302 and 1305: OpenCode retried the 429 within the run before it failed.
         pytest.param(
-            '3188',
-            None,
             [*FINISHED, {'type': 'error', 'error': zai_error('provider.rate-limit', '1305')}],
             'error type provider.rate-limit, status 429, code 1305',
-            id='no-backup-key-rate-limit-after-a-step',
+            id='rate-limit-after-a-step',
         ),
     ],
 )
-def test_coding_plan_failure_stays_on_the_primary_account(
+def test_coding_plan_refusal_or_failure_fails_the_job(
     review_env: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    run_number: str,
-    backup_key: str | None,
     events: list[dict[str, object]],
     described: str,
 ) -> None:
-    """Only a quota or rate-limit refusal before the first step, or a rate limit after it, reaches the backup.
+    """The Coding Plan is the default chain's last link, so its quota or rate limit fails the job, before a step or after.
 
-    The backup needs its key. The job fails otherwise.
+    Each link runs the review at most once, so a rate limit after steps does not restart the review on the Coding Plan.
     """
-    monkeypatch.setenv('GITHUB_RUN_NUMBER', run_number)
-    if backup_key is None:
-        monkeypatch.delenv('ZAI_BACKUP_API_KEY')
-    else:
-        monkeypatch.setenv('ZAI_BACKUP_API_KEY', backup_key)
     refusal = subprocess.CalledProcessError(1, 'opencode')
     invoked = fake_opencode(monkeypatch, (REFUSED, refusal), (events, refusal))
     with pytest.raises(subprocess.CalledProcessError):
@@ -538,15 +451,14 @@ def test_logfire_token_exports_a_span_per_run(
 ) -> None:
     """Each run exports a span as it ends, with its plan, place, usage and how it failed, even when the chain raised."""
     refusal = subprocess.CalledProcessError(1, 'opencode')
-    handover = [REFUSED[0], {'type': 'error', 'error': zai_error('provider.rate-limit', '1302')}]
-    fake_opencode(monkeypatch, (REFUSED, refusal), (handover, refusal), (last_run, refusal if raised else None))
+    fake_opencode(monkeypatch, (REFUSED, refusal), (last_run, refusal if raised else None))
     with pytest.raises(raised) if raised else contextlib.nullcontext():
         douwebot_opencode_run.main()
     runs = exported
-    assert [span['name'] for span in runs] == ['OpenCode run'] * 3
+    assert [span['name'] for span in runs] == ['OpenCode run'] * 2
     assert len({span['traceId'] for span in runs}) == 1
     assert not [span for span in runs if 'parentSpanId' in span]
-    assert [span.get('status') for span in runs] == [{'code': 2}, {'code': 2}, {'code': 2} if raised else None]
+    assert [span.get('status') for span in runs] == [{'code': 2}, {'code': 2} if raised else None]
     assert [span_attributes(span) for span in runs] == [
         {
             **RUN,
@@ -564,21 +476,8 @@ def test_logfire_token_exports_a_span_per_run(
         },
         {
             **RUN,
-            'opencode_fallback.plan': 'the primary Coding Plan',
+            'opencode_fallback.plan': 'the Coding Plan',
             'opencode_fallback.attempt': '2',
-            'opencode_fallback.provider': 'zai-coding-plan',
-            'opencode_fallback.model': 'zai-coding-plan/glm-5.4',
-            'opencode_fallback.steps': '0',
-            'opencode_fallback.tokens': '0',
-            'opencode_fallback.error_type': 'provider.rate-limit',
-            'opencode_fallback.error_status': '429',
-            'opencode_fallback.error_code': '1302',
-            'opencode_fallback.step_finish': False,
-        },
-        {
-            **RUN,
-            'opencode_fallback.plan': 'the backup Coding Plan',
-            'opencode_fallback.attempt': '3',
             'opencode_fallback.provider': 'zai-coding-plan',
             'opencode_fallback.model': 'zai-coding-plan/glm-5.4',
             'opencode_fallback.steps': '1',
@@ -600,75 +499,6 @@ def test_run_span_counts_steps_and_tokens_past_lines_that_are_not_events(
     _, served = exported
     usage = {key: value for key, value in span_attributes(served).items() if key.endswith(('.steps', '.tokens'))}
     assert usage == {'opencode_fallback.steps': '2', 'opencode_fallback.tokens': '90'}
-
-
-@pytest.mark.parametrize(
-    ('run_number', 'first', 'second'),
-    [pytest.param('3188', ZAI, ZAI_BACKUP, id='even-run'), pytest.param('3189', ZAI_BACKUP, ZAI, id='odd-run')],
-)
-def test_coding_plan_rate_limit_after_a_step_restarts_the_review_on_the_other_account(
-    review_env: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    run_number: str,
-    first: Provider,
-    second: Provider,
-) -> None:
-    """A Coding Plan account that rate-limits the review after it took steps hands the review to the other account.
-
-    The restart is its own attempt, and its log line tells it from a refusal before the first step.
-    """
-    monkeypatch.setenv('GITHUB_RUN_NUMBER', run_number)
-    refusal = subprocess.CalledProcessError(1, 'opencode')
-    invoked = fake_opencode(monkeypatch, (REFUSED, refusal), (RATE_LIMITED_AFTER_A_STEP, refusal), (FINISHED, None))
-    attempts: list[douwebot_opencode_run.Attempt] = []
-    provider = douwebot_opencode_run.run_read_only(
-        'Review.',
-        cwd=review_env.parent,
-        agent='reviewer',
-        output=review_env.parent / 'review.ndjson',
-        attempts=attempts,
-    )
-    assert provider == second
-    assert [launch.input for launch in invoked] == ['Review.'] * 3
-    assert_runs_on(invoked[1], first)
-    assert_runs_on(invoked[2], second)
-    assert [(attempt.provider, attempt.error_type, attempt.code, attempt.finished) for attempt in attempts] == [
-        (OPENCODE_GO, 'provider.go-limit', None, False),
-        (first, 'provider.rate-limit', '1302', True),
-        (second, None, None, None),
-    ]
-    model = 'zai-coding-plan/glm-5.4'
-    assert capsys.readouterr().out == (
-        f'{GO_LIMIT_LOG}\n'
-        f'opencode-go/deepseek-v4.1-flash refused the run before its first step; retrying on {model} on {first.plan}.\n'
-        f'OpenCode run on {model} on {first.plan} failed with error type provider.rate-limit, status 429, code 1302.\n'
-        f'{model} rate-limited the run after it took steps; restarting the run on {model} on {second.plan}.\n'
-        f'OpenCode run served by {model} on {second.plan}.\n'
-    )
-
-
-@pytest.mark.parametrize(
-    'first_events',
-    [
-        pytest.param([REFUSED[0], {'type': 'error', 'error': zai_error('provider.rate-limit', '1302')}], id='handover'),
-        pytest.param(RATE_LIMITED_AFTER_A_STEP, id='restart'),
-    ],
-)
-def test_last_coding_plan_account_rate_limit_after_a_step_fails_the_job(
-    review_env: Path, monkeypatch: pytest.MonkeyPatch, first_events: list[Mapping[str, object]]
-) -> None:
-    """Each account runs the review at most once, so a rate limit after steps on the last account fails the job."""
-    refusal = subprocess.CalledProcessError(1, 'opencode')
-    invoked = fake_opencode(
-        monkeypatch, (REFUSED, refusal), (first_events, refusal), (RATE_LIMITED_AFTER_A_STEP, refusal)
-    )
-    with pytest.raises(subprocess.CalledProcessError):
-        douwebot_opencode_run.main()
-    assert len(invoked) == 3
-    assert_runs_on(invoked[1], ZAI)
-    assert_runs_on(invoked[2], ZAI_BACKUP)
-    assert review_env.read_text(encoding='utf-8') == ''
 
 
 @pytest.mark.parametrize(
@@ -743,7 +573,6 @@ def test_go_failure_stays_on_go(
 
     A failed process names its error type in the job log. A timeout is not a failed process.
     """
-    monkeypatch.delenv('ZAI_BACKUP_API_KEY')
     if zai_key is None:
         monkeypatch.delenv('ZAI_API_KEY')
     else:
@@ -799,7 +628,6 @@ def test_go_limit_names_its_window_and_retry_after(
 ) -> None:
     """A Go limit's job log names its window and retry-after only when each is shaped like one, never its workspace."""
     monkeypatch.delenv('ZAI_API_KEY')
-    monkeypatch.delenv('ZAI_BACKUP_API_KEY')
     fake_opencode(
         monkeypatch, ([REFUSED[0], {'type': 'error', 'error': error}], subprocess.CalledProcessError(1, 'opencode'))
     )
@@ -876,8 +704,14 @@ GO_HY4 = replace(OPENCODE_GO, model='opencode-go/hy4-flash-free', declares_model
 ZEN_HY4 = replace(OPENCODE_ZEN_FREE, declares_model=True)
 
 
-def review_on(review_env: Path, configured_chain: str, matrix_index: int = 0) -> Provider:
-    """Run the fallback chain with `configured_chain` and `matrix_index`; return the provider that served."""
+def review_on(
+    review_env: Path,
+    configured_chain: str,
+    matrix_index: int = 0,
+    attempts: list[douwebot_opencode_run.Attempt] | None = None,
+) -> Provider:
+    """Run the fallback chain with `configured_chain` and `matrix_index`, appending each run to `attempts`; return the
+    provider that served."""
     _, provider = douwebot_opencode_run.run_with_fallback(
         lambda command, env, stream: subprocess.run(
             command, input='', text=True, cwd=review_env.parent, env=env, stdout=stream, check=True, timeout=None
@@ -885,6 +719,7 @@ def review_on(review_env: Path, configured_chain: str, matrix_index: int = 0) ->
         agent='reviewer',
         output=review_env.parent / 'review.ndjson',
         matrix_index=matrix_index,
+        attempts=attempts,
         configured_chain=configured_chain,
     )
     return provider
@@ -906,18 +741,16 @@ def test_configured_chain_runs_each_link_in_order_and_zen_without_a_key(
         monkeypatch,
         (REFUSED, refusal),
         (plan_refused, refusal),
-        (plan_refused, refusal),
         (REFUSED, refusal),
         (FINISHED, None),
     )
     assert review_on(review_env, HY4_CHAIN) == ZEN_HY4
     assert_runs_on(invoked[0], GO_DEEPSEEK)
     assert_runs_on(invoked[1], replace(ZAI, declares_model=True))
-    assert_runs_on(invoked[2], replace(ZAI_BACKUP, declares_model=True))
-    assert_runs_on(invoked[3], GO_HY4)
-    assert_runs_on(invoked[4], ZEN_HY4)
+    assert_runs_on(invoked[2], GO_HY4)
+    assert_runs_on(invoked[3], ZEN_HY4)
     assert [span_attributes(span)['opencode_fallback.model'] for span in exported] == [
-        link.model for link in (GO_DEEPSEEK, ZAI, ZAI_BACKUP, GO_HY4, ZEN_HY4)
+        link.model for link in (GO_DEEPSEEK, ZAI, GO_HY4, ZEN_HY4)
     ]
     limit = 'failed with error type provider.go-limit, status 429, 5 hour limit, retry after 120000 ms.'
     go_hy4 = 'opencode-go/hy4-flash-free on OpenCode Go'
@@ -926,8 +759,6 @@ def test_configured_chain_runs_each_link_in_order_and_zen_without_a_key(
         f'{GO_LIMIT_LOG}\n'
         f'opencode-go/deepseek-v4.1-flash refused the run before its first step; retrying on {GLM} on {ZAI.plan}.\n'
         f'OpenCode run on {GLM} on {ZAI.plan} failed with error type provider.quota, status 429.\n'
-        f'{GLM} refused the run before its first step; retrying on {GLM} on {ZAI_BACKUP.plan}.\n'
-        f'OpenCode run on {GLM} on {ZAI_BACKUP.plan} failed with error type provider.quota, status 429.\n'
         f'{GLM} refused the run before its first step; retrying on {go_hy4}.\n'
         f'OpenCode run on {go_hy4} {limit}\n'
         f'opencode-go/hy4-flash-free refused the run before its first step; retrying on {zen}.\n'
@@ -944,6 +775,34 @@ def test_zen_free_tier_refusal_hands_the_run_on(review_env: Path, monkeypatch: p
     assert review_on(review_env, json.dumps(chain)) == replace(ZAI, declares_model=True)
     assert_runs_on(invoked[0], ZEN_HY4)
     assert_runs_on(invoked[1], replace(ZAI, declares_model=True))
+
+
+def test_coding_plan_rate_limit_after_a_step_restarts_the_review_on_the_next_link(
+    review_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A Coding Plan link that rate-limits the review after it took steps hands the review to the next link.
+
+    The restart is its own attempt, and its log line tells it from a refusal before the first step.
+    """
+    invoked = fake_opencode(
+        monkeypatch, (RATE_LIMITED_AFTER_A_STEP, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None)
+    )
+    attempts: list[douwebot_opencode_run.Attempt] = []
+    chain = [{'model': GLM, 'secret': 'ZAI_API_KEY'}, {'model': ZEN_HY4.model, 'secret': None}]
+    assert review_on(review_env, json.dumps(chain), attempts=attempts) == ZEN_HY4
+    zai = replace(ZAI, declares_model=True)
+    assert_runs_on(invoked[0], zai)
+    assert_runs_on(invoked[1], ZEN_HY4)
+    assert [(attempt.provider, attempt.error_type, attempt.code, attempt.finished) for attempt in attempts] == [
+        (zai, 'provider.rate-limit', '1302', True),
+        (ZEN_HY4, None, None, None),
+    ]
+    zen = f'{ZEN_HY4.model} on {ZEN_HY4.plan}'
+    assert capsys.readouterr().out == (
+        f'OpenCode run on {GLM} on {ZAI.plan} failed with error type provider.rate-limit, status 429, code 1302.\n'
+        f'{GLM} rate-limited the run after it took steps; restarting the run on {zen}.\n'
+        f'OpenCode run served by {zen}.\n'
+    )
 
 
 MISTRAL_DEEPSEEK = replace(MISTRAL, declares_model=True)
@@ -1029,15 +888,29 @@ def test_rejected_mistral_key_fails_the_review(review_env: Path, monkeypatch: py
     assert len(invoked) == 1
 
 
-@pytest.mark.parametrize(('run_number', 'first'), [('3188', ZAI), ('3189', ZAI_BACKUP)])
+SECOND_ZAI = replace(ZAI, secret_variable='SECOND_ZAI_KEY', plan='a second Coding Plan')
+
+
+@pytest.mark.parametrize(
+    ('run_number', 'matrix_index', 'first'),
+    [
+        ('3188', 0, ZAI),
+        ('3188', 1, SECOND_ZAI),
+        ('3188', 2, ZAI),
+        ('3189', 0, SECOND_ZAI),
+        ('3189', 1, ZAI),
+    ],
+)
 def test_configured_chain_alternates_consecutive_links_on_one_model(
-    review_env: Path, monkeypatch: pytest.MonkeyPatch, run_number: str, first: Provider
+    review_env: Path, monkeypatch: pytest.MonkeyPatch, run_number: str, matrix_index: int, first: Provider
 ) -> None:
-    """Consecutive links on one model rotate with the run number, as the default chain's Coding Plan accounts do."""
+    """Consecutive links on one model rotate with the run number plus the run's place in its job matrix."""
+    monkeypatch.setitem(douwebot_opencode_run.CHAIN_LINKS, ('zai-coding-plan', 'SECOND_ZAI_KEY'), SECOND_ZAI)
+    monkeypatch.setenv('SECOND_ZAI_KEY', 'second-zai-key')
     monkeypatch.setenv('GITHUB_RUN_NUMBER', run_number)
-    accounts = [{'model': GLM, 'secret': 'ZAI_API_KEY'}, {'model': GLM, 'secret': 'ZAI_BACKUP_API_KEY'}]
+    accounts = [{'model': GLM, 'secret': 'ZAI_API_KEY'}, {'model': GLM, 'secret': 'SECOND_ZAI_KEY'}]
     invoked = fake_opencode(monkeypatch, (FINISHED, None))
-    assert review_on(review_env, json.dumps(accounts)) == replace(first, declares_model=True)
+    assert review_on(review_env, json.dumps(accounts), matrix_index) == replace(first, declares_model=True)
     assert_runs_on(invoked[0], replace(first, declares_model=True))
 
 
@@ -1053,17 +926,13 @@ def test_configured_chain_leaves_out_a_link_without_its_key(
     """A link whose secret is empty is left out, even Go's, and a chain with no link left runs the default chain."""
     monkeypatch.setenv('OPENCODE_API_KEY', '')
     monkeypatch.delenv('ZAI_API_KEY')
-    plan_refused = [REFUSED[0], {'type': 'error', 'error': {'type': 'provider.quota', 'status': 429}}]
-    invoked = fake_opencode(
-        monkeypatch, (plan_refused, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None), (FINISHED, None)
-    )
+    invoked = fake_opencode(monkeypatch, (FINISHED, None), (FINISHED, None))
     assert review_on(review_env, HY4_CHAIN) == ZEN_HY4
-    assert_runs_on(invoked[0], replace(ZAI_BACKUP, declares_model=True))
-    assert_runs_on(invoked[1], ZEN_HY4)
+    assert_runs_on(invoked[0], ZEN_HY4)
     assert INVALID_CHAIN_WARNING not in capsys.readouterr().out
     monkeypatch.setenv('OPENCODE_API_KEY', 'go-key')
     assert review_on(review_env, json.dumps([{'model': GLM, 'secret': 'ZAI_API_KEY'}])) == OPENCODE_GO
-    assert_runs_on(invoked[2], OPENCODE_GO)
+    assert_runs_on(invoked[1], OPENCODE_GO)
     assert capsys.readouterr().out.splitlines()[0] == INVALID_CHAIN_WARNING
 
 
@@ -1126,7 +995,6 @@ def classify_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     )
     monkeypatch.setenv('OPENCODE_API_KEY', 'go-key')
     monkeypatch.setenv('ZAI_API_KEY', 'zai-key')
-    monkeypatch.setenv('ZAI_BACKUP_API_KEY', 'zai-backup-key')
     monkeypatch.setenv('GITHUB_RUN_NUMBER', '3188')
     monkeypatch.setenv('GH_TOKEN', 'fake-github-token')
     monkeypatch.delenv('LOGFIRE_TOKEN', raising=False)
