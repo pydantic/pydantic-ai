@@ -47,6 +47,7 @@ def new_session() -> None:
     """Forget the key and fallback warning a previous process cached, as a restart would."""
     credential_store._stored_key.cache_clear()  # pyright: ignore[reportPrivateUsage]
     credential_store._PLAINTEXT_WARNED.clear()  # pyright: ignore[reportPrivateUsage]
+    credential_store._ENCRYPTED_SKIPPED_WARNED.clear()  # pyright: ignore[reportPrivateUsage]
     credential_store._SECRET_SERVICE_LOCKED.clear()  # pyright: ignore[reportPrivateUsage]
 
 
@@ -499,7 +500,10 @@ def test_a_save_while_secret_service_is_locked_replaces_the_encrypted_copy(
     new_session()
     with caplog.at_level('WARNING', logger=credential_store.__name__):
         assert load_codex_credentials(fallback=fallback) is None
-    assert caplog.messages == [SECRET_SERVICE_LOCKED], 'an encrypted login reads as signed out, and the log says why'
+    assert caplog.messages == [
+        'Saved logins are encrypted with a key in the OS keyring, which cannot be read; they read as signed out '
+        'until it can. (KeyringLocked: Failed to unlock the collection!)'
+    ]
     save_codex_credentials(fallback=fallback, value='refreshed')
     assert list(fallback.parent.glob('credentials.*')) == [fallback]
     monkeypatch.setattr(keyring, 'get_password', unlocked[0])

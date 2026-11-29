@@ -94,20 +94,26 @@ def _set_password(*, service: str, account: str, value: str) -> None:
 
 
 _PLAINTEXT_WARNED = threading.Event()
+_ENCRYPTED_SKIPPED_WARNED = threading.Event()
+
+
+def _warn_once(warned: threading.Event, message: str, reason: Exception | None) -> None:
+    """Log `message` once per process, ending with the keyring error behind it."""
+    if warned.is_set():
+        return
+    warned.set()
+    if reason is not None:
+        error = reason.__cause__ or reason
+        message += f' ({type(error).__name__}: {error})'
+    _logger.warning(message)
 
 
 def _warn_plaintext_fallback(reason: Exception | None = None) -> None:
-    """Log a single warning per process when falling back to plaintext credential files, with the keyring's error."""
-    if _PLAINTEXT_WARNED.is_set():
-        return
-    _PLAINTEXT_WARNED.set()
-    detail = ''
-    if reason is not None:
-        error = reason.__cause__ or reason
-        detail = f' ({type(error).__name__}: {error})'
-    _logger.warning(
+    _warn_once(
+        _PLAINTEXT_WARNED,
         'OS keyring is unavailable or has no saved entry; using 0600 plaintext credential files. '
-        f'Configure an OS keyring backend to encrypt credentials at rest.{detail}'
+        'Configure an OS keyring backend to encrypt credentials at rest.',
+        reason,
     )
 
 
@@ -250,7 +256,12 @@ def load_codex_credentials(*, account: str = _ACCOUNT, fallback: Path | None = N
     if root is not None:
         return _migrate(root=root, account=account, encrypted=encrypted, plaintext=plaintext)
     if reason is not None and encrypted.is_file():
-        _warn_plaintext_fallback(reason)  # An encrypted login reads as signed out; say why.
+        _warn_once(
+            _ENCRYPTED_SKIPPED_WARNED,
+            'Saved logins are encrypted with a key in the OS keyring, which cannot be read; '
+            'they read as signed out until it can.',
+            reason,
+        )
     if not plaintext.is_file():
         return None
     _warn_plaintext_fallback(reason)
