@@ -9,8 +9,10 @@ what exists once on the first and what each session has on the second (see "Per 
 
 | File | Holds |
 |---|---|
-| `cli/cli.py` | argument parsing, startup, `--agent`, `-x` / `--plugin`, `--update` / `update`, `--version`, `sessions` |
-| `cli/install.py` | which package installed the running Pax (`pydantic-ai-pax`, or the `pydantic-clai2` shim in a `uv tool` environment under that name) and so which command starts it, `pax` or `clai2` |
+| `cli/cli.py` | argument parsing, startup, `--agent`, `-x` / `--plugin`, `--update` / `update`, `--version`, `--login`, `sessions`, `acp` |
+| `cli/acp.py` | `pax acp`: `open_stock_agent` served on stdio by harness's ACP adapter (`PaxACPAgent`, which offers Terminal Auth to a client that supports it), every file write and command held for the client's approval, `sub_agents` off, and each session rooted at the folder the client opens with the trust saved for it |
+| `cli/login.py` | `pax --login` (and `pax acp --login`, which ACP Terminal Auth runs): one `/login` sign-in without a session, exiting 0 once signed in and 1 when cancelled or failed |
+| `cli/install.py` | which package installed the running Pax (`pydantic-ai-pax`, or the `pydantic-clai2` shim in a `uv tool` environment under that name) and so which command starts it, `pax` or `clai2`; `agent_name`, the name integrations such as herdr show, which a distribution replaces |
 | `cli/agent_import.py` | resolves `--agent MODULE:ATTR` to an agent instance |
 | `cli/self_update.py` | `/update now`, `pax --update`, the update menu's check (`Updates.check`), and the status-row notice: PyPI (`stable`) or the `clai2-bleeding` GitHub release (`main`: sdists built from the `main` branch by `.github/workflows/clai2-bleeding.yml` with `scripts/build_bleeding.sh`, installed with `--overrides`, no git or GitHub API; `CLAI_BLEEDING_URL` points it elsewhere), reinstalled with `uv tool install --force --compile-bytecode`, refused while another `pax` holds a lock in the environment's `clai2-running` folder (`hold_environment`, `running_elsewhere`); `InstallProgress` tells plugins how the install goes, and `Relaunch` carries a `WebHandoff` so the new build serves the web UI again |
 | `app.py` | `chat`, the terminal app around the session it starts (the first-run trust question, `_decide_trust`; startup resume, `/reload`, `/update` restarts) and the ones the web UI opens beside it (`_opener`), and `open_stock_agent`, the stock agent for code outside the terminal |
@@ -86,6 +88,7 @@ what exists once on the first and what each session has on the second (see "Per 
 | `ui/menus/account_usage.py` | `UsageBoard`: `/accounts` usage loaded in the background while the menu is open; the menu thread redraws itself from `read_key`, never another thread |
 | `models/chains.py` | `chain:NAME` fallback chains, run with core's `ModelFallback` capability; a chain shows its first model's `/model settings` controls, its overrides apply to every model, and each model gets its own family's defaults. Made in the `/model` picker (`/chain` is an alias of `/model chains`) |
 | `models/model_settings.py` | `ModelSettingsForm`, the editable subset of `ModelSettings` |
+| `models/context_window.py` | `saved_context_window`, the window `/model settings` saved for a model, and `ContextWindowModel`, which `runtime/session.py`'s `SavedContextWindows` wraps each step's model in so its profile carries it |
 | `models/custom_params.py` | dotted custom-parameter validation and expansion, independent of menus |
 | `ui/menus/custom_params.py` | `edit_custom_params`, the editor for custom model parameters, asking through `Dialogs` |
 | `builtin_plugins/logfire.py` | the default-enabled `observability` plugin, configuring Logfire locally over core `Instrumentation` and pointing `Agent.instrument_all` at it while loaded (restored on unload); `token` picks a `/keys` write token, `variables_key` a `/keys` API key for managed variables, `ui_events` subscribes it to UI telemetry; its declared `settings_menu` has a project row whose action runs `logfire_setup` |
