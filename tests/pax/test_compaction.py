@@ -5,6 +5,7 @@ import io
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 import anyio
@@ -16,7 +17,8 @@ from pydantic import JsonValue, ValidationError
 from rich.console import Console
 from termflow.tui.menu import MenuResult
 
-from pydantic_ai import Agent, ModelHTTPError, capture_run_messages
+from pydantic_ai import Agent, ModelHTTPError, RunContext, capture_run_messages
+from pydantic_ai.capabilities import AbstractCapability, ResolveModelId
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import (
     CompactionPart,
@@ -29,6 +31,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
@@ -38,7 +41,9 @@ from pydantic_ai_harness.compaction import (
     FallbackCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
+    estimate_context_tokens,
     estimate_message_tokens,
+    resolve_context_window,
 )
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS, Session, chat
@@ -52,6 +57,8 @@ from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.context_window import saved_context_window
+from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
     LoadedPlugin,
@@ -207,6 +214,45 @@ async def test_compact_counts_tokens_the_provider_reported() -> None:
     first, summary, *tail = transcript.messages
     assert isinstance(summary.parts[0], CompactionPart) and first is history[0]
     assert tail == history[-4:], 'at least the last 15,000 reported tokens are kept verbatim'
+
+
+def cleared_tool_results(input_tokens: int) -> list[ModelMessage]:
+    """40 tool results of 10,000 tokens each, cleared per request, so every response reports `input_tokens`."""
+    history: list[ModelMessage] = [ModelRequest.user_text_prompt('fix the bug')]
+    for index in range(40):
+        history.append(
+            ModelResponse(
+                parts=[ToolCallPart('read', {'n': index}, tool_call_id=f'call{index}')],
+                usage=RequestUsage(input_tokens=input_tokens, output_tokens=100),
+            )
+        )
+        history.append(ModelRequest(parts=[ToolReturnPart('read', 'x' * 40_000, tool_call_id=f'call{index}')]))
+    history.append(
+        ModelResponse(parts=[TextPart('done')], usage=RequestUsage(input_tokens=input_tokens, output_tokens=100))
+    )
+    return history
+
+
+async def test_compact_reports_the_context_size_the_status_row_shows() -> None:
+    """Summing per-message counts once reported about 1.6M of a 1.1M window while the row showed 473k."""
+    history = cleared_tool_results(60_000)
+    assert estimate_context_tokens(history) == 60_100 and sum(estimate_message_tokens(history)) > 400_000
+    transcript = Transcript(messages=history, model=TestModel(custom_output_text='the gist'))
+    notice = await make_plugin(transcript, strategy='truncation').commands.execute_async('/compact')
+    assert sum(estimate_message_tokens(transcript.messages)) == 50_602, 'the kept tool results are sent in full'
+    assert notice == 'Compacted 82 messages down to 12; about 9,498 of 60,100 tokens saved.'
+    # The kept responses still report the context from before; the second total is the history's own size.
+    notice = await make_plugin(transcript, strategy='truncation').commands.execute_async('/compact')
+    saved = 50_602 - sum(estimate_message_tokens(transcript.messages))
+    assert (
+        notice == f'Compacted 12 messages down to {len(transcript.messages)}; about {saved:,} of 50,602 tokens saved.'
+    )
+
+
+async def test_compact_claims_no_saving_when_the_kept_tail_outweighs_the_context() -> None:
+    transcript = Transcript(messages=cleared_tool_results(30_000), model=TestModel(custom_output_text='the gist'))
+    notice = await make_plugin(transcript, strategy='truncation').commands.execute_async('/compact')
+    assert notice == 'Compacted 82 messages down to 12.'
 
 
 async def test_compact_is_traced_with_the_global_agent_instrumentation() -> None:
@@ -856,3 +902,63 @@ async def test_background_settings_are_tagged_for_older_builds(tmp_path: Path) -
         }
     finally:
         await plugins.close('exit')
+
+
+async def test_the_saved_context_window_is_each_request_models_profile(tmp_path: Path) -> None:
+    """Compaction and the gauge run after it, so they see the saved window over the model's own."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings('test', {'context_window': 32_000})
+    seen: list[Model] = []
+
+    class Seen(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            seen.append(request_context.model)
+            return request_context
+
+    model = TestModel(profile={'context_window': 1_000_000})
+    session = Session(Agent(model, deps_type=type(None), capabilities=[Seen()]), deps=None)
+    session.saved_context_window = partial(saved_context_window, store)
+    plugin = make_plugin(session)
+    session.plugins = plugin.capabilities
+    await session.prompt('hello')
+    assert plugin.host.status.context_window == 32_000
+    assert seen[0].profile == {**model.profile, 'context_window': 32_000}
+    assert resolve_context_window(seen[0]) == 32_000
+
+
+async def test_a_chain_selection_compacts_with_its_models_saved_window(tmp_path: Path) -> None:
+    """A session runs a chain's models by name, each with the window `/model settings` saved for it."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_chain(name='pair', models=['test'])
+    store.save_model_settings('test', {'context_window': 8_000})
+    models = ModelResolver(console=Console(file=io.StringIO()), store=store)
+    session = Session(Agent(TestModel()), deps=None)
+    session.resolve_model, session.expand_model = models.resolve, models.expand
+    session.saved_context_window = partial(saved_context_window, store)
+    session.model = 'chain:pair'
+    plugin = make_plugin(session)
+    session.plugins = plugin.capabilities
+    await session.prompt('hello')
+    assert plugin.host.status.context_window == 8_000
+
+
+async def test_a_saved_window_applies_to_the_model_another_resolver_builds(tmp_path: Path) -> None:
+    """Saving a window never changes which model serves the request, only the window it is measured against."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings('custom:model', {'context_window': 8_000})
+    custom = TestModel(custom_output_text='from the custom resolver', profile={'context_window': 4_000})
+    agent = Agent(
+        TestModel(), capabilities=[ResolveModelId(lambda ctx, model_id: custom if model_id == 'custom:model' else None)]
+    )
+    session = Session(agent, deps=None)
+    session.resolve_model = ModelResolver(console=Console(file=io.StringIO()), store=store).resolve
+    session.saved_context_window = partial(saved_context_window, store)
+    session.model = 'custom:model'
+    plugin = make_plugin(session)
+    session.plugins = plugin.capabilities
+    await session.prompt('hello')
+    assert plugin.host.status.context_window == 8_000
+    response = session.messages[-1]
+    assert isinstance(response, ModelResponse) and response.text == 'from the custom resolver'
