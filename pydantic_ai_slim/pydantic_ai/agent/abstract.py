@@ -1,6 +1,7 @@
 from __future__ import annotations as _annotations
 
 import asyncio
+import functools
 import inspect
 from abc import ABC, abstractmethod
 from collections.abc import (
@@ -17,14 +18,14 @@ from concurrent.futures import Executor
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from types import FrameType, TracebackType
-from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypeAlias, cast, overload
+from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypeAlias, overload
 
 import anyio
 from anyio.streams.memory import MemoryObjectReceiveStream
 from pydantic import TypeAdapter
 from typing_extensions import TypedDict, TypeIs, TypeVar
 
-from pydantic_graph import End
+from pydantic_graph import End, GraphRunContext
 
 from .. import (
     _agent_graph,
@@ -391,6 +392,99 @@ def _recorded_at_pause(output: object, added: list[_messages.ModelMessage]) -> l
     return added if isinstance(output, DeferredToolRequests) else []
 
 
+async def _hand_events_to(
+    handler: EventStreamHandler[Any] | None,
+    run_ctx: RunContext[Any],
+    events: AsyncIterable[_messages.AgentStreamEvent],
+) -> None:
+    """Hand a node's events to `handler`, if any, then drain whatever it left unconsumed.
+
+    The drain lets the node finish through any stream wrappers. Cancellation paths interrupt the handler and do not
+    reach it.
+    """
+    if handler is not None:
+        await handler(run_ctx, events)
+    async for _ in events:
+        pass
+
+
+@dataclass
+class _FinalResultCut:
+    """Truncates a model request's event stream at its `FinalResultEvent`, keeping that event."""
+
+    final_result_event: _messages.FinalResultEvent | None = None
+
+    async def events(self, stream: AgentStream[Any, Any]) -> AsyncIterator[_messages.AgentStreamEvent]:
+        async for event in stream:
+            yield event
+            if isinstance(event, _messages.FinalResultEvent):
+                self.final_result_event = event
+                break
+
+
+async def _complete_streamed_run(
+    agent_run: AgentRun[Any, Any],
+    graph_ctx: GraphRunContext[_agent_graph.GraphAgentState, _agent_graph.GraphAgentDeps[Any, Any]],
+    stream: AgentStream[Any, Any],
+    messages: list[_messages.ModelMessage],
+    final_result: FinalResult[Any],
+    event_stream_handler: EventStreamHandler[Any] | None,
+) -> None:
+    """Called when the stream `run_stream()` yielded has completed.
+
+    The model response will have been added to messages by now
+    by `StreamedRunResult._marked_completed`.
+    """
+    final_result = FinalResult(await stream.get_output(), final_result.tool_name, final_result.tool_call_id)
+
+    # When we get here, the `ModelRequestNode` has completed streaming after the final result was found.
+    # When running an agent with `agent.run`, we'd then move to `CallToolsNode` to execute the tool calls and
+    # find the final result.
+    # We also want to execute tool calls (in case `agent.end_strategy` is not `'early'`) here, but
+    # we don't want to run the `CallToolsNode` logic to determine the final output, as it would be
+    # wasteful and could produce a different result (e.g. when text output is followed by tool calls).
+    # So we call `process_tool_calls` directly and then end the run with the found final result.
+
+    parts: list[_messages.ModelRequestPart] = []
+    # A response the provider is still working on ended the run as `PendingModelResponse`,
+    # so its tool calls aren't complete and don't run.
+    pending = isinstance(final_result.output, PendingModelResponse)
+    async for _event in _agent_graph.process_tool_calls(
+        tool_manager=graph_ctx.deps.tool_manager,
+        tool_calls=[] if pending else stream.response.tool_calls,
+        tool_call_results=None,
+        tool_call_metadata=None,
+        final_result=final_result,
+        ctx=graph_ctx,
+        output_parts=parts,
+    ):
+        pass
+
+    # To allow this message history to be used in a future run without dangling tool calls,
+    # append a new ModelRequest using the tool returns and retries
+    if parts:
+        messages.append(_agent_graph.final_tool_results_request(parts, graph_ctx.state, final_result.output))
+
+    # Like `next()`, but events emitted as the run ends also reach `event_stream_handler`.
+    # Content queued at a deferred pause is recorded as the run ends, after `messages`
+    # was copied, so it's carried over even if a handler fails on its event. Any other
+    # end leaves `messages` as copied.
+    recorded_from = len(graph_ctx.state.message_history)
+    try:
+        await agent_run._run_node_with_hooks(  # pyright: ignore[reportPrivateUsage]
+            _agent_graph.SetFinalResult(final_result),
+            agent_run._stream_and_advance,  # pyright: ignore[reportPrivateUsage]
+            event_stream_handler,
+        )
+    finally:
+        messages.extend(_recorded_at_pause(final_result.output, graph_ctx.state.message_history[recorded_from:]))
+
+    # The tool calls above (and any agents they delegated to) added usage to the run
+    # after the stream snapshotted it. The final response itself is only recorded once
+    # this node finishes, so the stream still adds it on top of the refreshed snapshot.
+    stream._refresh_initial_run_ctx_usage()  # pyright: ignore[reportPrivateUsage]
+
+
 class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
     """Abstract superclass for [`Agent`][pydantic_ai.agent.Agent], [`WrapperAgent`][pydantic_ai.agent.WrapperAgent], and your own custom agent implementations."""
 
@@ -717,13 +811,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                             # `node.stream()` applies the capability chain, so the handler sees the same
                             # events a capability's `wrap_run_event_stream` yields.
                             async with n.stream(agent_run.ctx) as stream:
-                                run_ctx = _agent_graph.build_run_context(agent_run.ctx)
-                                await _handler(run_ctx, stream)
-                                # If the handler returns normally, drain whatever it left unconsumed so the
-                                # node can finish through any stream wrappers. Cancellation paths interrupt
-                                # the handler and do not reach this drain.
-                                async for _ in stream:
-                                    pass
+                                await _hand_events_to(_handler, _agent_graph.build_run_context(agent_run.ctx), stream)
                         return await agent_run._advance_graph(n)  # pyright: ignore[reportPrivateUsage]
 
                     _stream_step = _stream_and_advance
@@ -1118,7 +1206,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
     ) -> AbstractAsyncContextManager[result.StreamedRunResult[AgentDepsT, RunOutputDataT]]: ...
 
     @asynccontextmanager
-    async def run_stream(  # noqa: C901
+    async def run_stream(
         self,
         user_prompt: str | Sequence[_messages.UserContent] | None = None,
         *,
@@ -1214,11 +1302,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             The result of the run.
         """
         if infer_name and self.name is None:
-            # f_back because `asynccontextmanager` adds one frame
-            if frame := inspect.currentframe():  # pragma: no branch
-                self._infer_name(frame.f_back)
-            # This generator's frame would otherwise refer to itself and keep `deps` alive until garbage collection.
-            del frame
+            self._infer_name_from_generator(inspect.currentframe())
 
         event_stream_handler = event_stream_handler or self.event_stream_handler
 
@@ -1271,108 +1355,34 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
 
                 if self.is_model_request_node(node):
                     async with node.stream(graph_ctx) as stream:
-                        final_result_event = None
+                        # `node.stream()` applies the capability chain, so `cut` truncates the handler's view at the
+                        # final result without hiding later events from capabilities: the rest of the stream still
+                        # flows through them as it's consumed.
+                        cut = _FinalResultCut()
+                        truncated = cut.events(stream)
+                        # Drains after the handler (same as the `run()` path) so the response is fully built.
+                        await _hand_events_to(event_stream_handler, run_ctx, truncated)
 
-                        async def stream_to_final(
-                            stream: AgentStream,
-                        ) -> AsyncIterator[_messages.AgentStreamEvent]:
-                            nonlocal final_result_event
-                            async for event in stream:
-                                yield event
-                                if isinstance(event, _messages.FinalResultEvent):
-                                    final_result_event = event
-                                    break
-
-                        # `node.stream()` applies the capability chain, so `stream_to_final` truncates
-                        # the handler's view at the final result without hiding later events from
-                        # capabilities: the rest of the stream still flows through them as it's consumed.
-                        truncated = stream_to_final(stream)
-                        if event_stream_handler is not None:
-                            await event_stream_handler(run_ctx, truncated)
-                        # Drain after the handler (same as the `run()` path) so the response is fully
-                        # built; cancellation/`break` interrupt the handler and don't reach here.
-                        async for _ in truncated:
-                            pass
-
-                        if final_result_event is not None:
+                        if cut.final_result_event is not None:
                             final_result = FinalResult(
-                                None, final_result_event.tool_name, final_result_event.tool_call_id
+                                None, cut.final_result_event.tool_name, cut.final_result_event.tool_call_id
                             )
                             yielded = True
 
                             messages = graph_ctx.state.message_history.copy()
-
-                            async def on_complete() -> None:
-                                """Called when the stream has completed.
-
-                                The model response will have been added to messages by now
-                                by `StreamedRunResult._marked_completed`.
-                                """
-                                nonlocal final_result
-                                final_result = FinalResult(
-                                    await stream.get_output(), final_result.tool_name, final_result.tool_call_id
-                                )
-
-                                # When we get here, the `ModelRequestNode` has completed streaming after the final result was found.
-                                # When running an agent with `agent.run`, we'd then move to `CallToolsNode` to execute the tool calls and
-                                # find the final result.
-                                # We also want to execute tool calls (in case `agent.end_strategy` is not `'early'`) here, but
-                                # we don't want to run the `CallToolsNode` logic to determine the final output, as it would be
-                                # wasteful and could produce a different result (e.g. when text output is followed by tool calls).
-                                # So we call `process_tool_calls` directly and then end the run with the found final result.
-
-                                parts: list[_messages.ModelRequestPart] = []
-                                # A response the provider is still working on ended the run as `PendingModelResponse`,
-                                # so its tool calls aren't complete and don't run.
-                                pending = isinstance(final_result.output, PendingModelResponse)
-                                async for _event in _agent_graph.process_tool_calls(
-                                    tool_manager=graph_ctx.deps.tool_manager,
-                                    tool_calls=[] if pending else stream.response.tool_calls,
-                                    tool_call_results=None,
-                                    tool_call_metadata=None,
-                                    final_result=final_result,
-                                    ctx=graph_ctx,
-                                    output_parts=parts,
-                                ):
-                                    pass
-
-                                # To allow this message history to be used in a future run without dangling tool calls,
-                                # append a new ModelRequest using the tool returns and retries
-                                if parts:
-                                    messages.append(
-                                        _agent_graph.final_tool_results_request(
-                                            parts, graph_ctx.state, final_result.output
-                                        )
-                                    )
-
-                                # Like `next()`, but events emitted as the run ends also reach `event_stream_handler`.
-                                # Content queued at a deferred pause is recorded as the run ends, after `messages`
-                                # was copied, so it's carried over even if a handler fails on its event. Any other
-                                # end leaves `messages` as copied.
-                                recorded_from = len(graph_ctx.state.message_history)
-                                try:
-                                    await agent_run._run_node_with_hooks(  # pyright: ignore[reportPrivateUsage]
-                                        _agent_graph.SetFinalResult(final_result),
-                                        agent_run._stream_and_advance,  # pyright: ignore[reportPrivateUsage]
-                                        event_stream_handler,
-                                    )
-                                finally:
-                                    messages.extend(
-                                        _recorded_at_pause(
-                                            final_result.output, graph_ctx.state.message_history[recorded_from:]
-                                        )
-                                    )
-
-                                # The tool calls above (and any agents they delegated to) added usage to the run
-                                # after the stream snapshotted it. The final response itself is only recorded once
-                                # this node finishes, so the stream still adds it on top of the refreshed snapshot.
-                                stream._refresh_initial_run_ctx_usage()  # pyright: ignore[reportPrivateUsage]
-
                             streamed_result = StreamedRunResult(
                                 messages,
                                 graph_ctx.deps.new_message_index,
                                 stream,
-                                on_complete,
+                                functools.partial(
+                                    _complete_streamed_run,
+                                    agent_run,
+                                    graph_ctx,
+                                    stream,
+                                    messages,
+                                    final_result,
+                                    event_stream_handler,
+                                ),
                                 compactions=graph_ctx.state.compactions,
                             )
                             streamed_result._settled_from = (  # pyright: ignore[reportPrivateUsage]
@@ -1387,12 +1397,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                             break
                 elif self.is_call_tools_node(node):
                     async with node.stream(agent_run.ctx) as stream:
-                        if event_stream_handler is not None:
-                            await event_stream_handler(run_ctx, stream)
-                        # Drain after the handler, same as the `ModelRequestNode` branch above, so the
+                        # Drains after the handler, same as the `ModelRequestNode` branch above, so the
                         # capability chain `node.stream()` wrapped around the node's events finalizes here.
-                        async for _ in stream:
-                            pass
+                        await _hand_events_to(event_stream_handler, run_ctx, stream)
 
                 # Advance through the documented streaming exception: `before_node_run` already
                 # fired above, so `wrap_node_run` encloses graph advancement only, followed by the
@@ -1405,26 +1412,26 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                     agent_run._advance_graph,  # pyright: ignore[reportPrivateUsage]
                     event_stream_handler,
                 )
-                if isinstance(next_node, End) and agent_run.result is not None:
-                    # A final output could have been produced by the CallToolsNode rather than the ModelRequestNode,
-                    # if a tool function raised CallDeferred or ApprovalRequired.
-                    # In this case there's no response to stream, but we still let the user access the output etc as normal.
-                    yield StreamedRunResult(
-                        graph_ctx.state.message_history,
-                        graph_ctx.deps.new_message_index,
-                        run_result=agent_run.result,
-                    )
-                    yielded = True
-                    break
-                if not isinstance(next_node, _agent_graph.AgentNode):
-                    raise exceptions.AgentRunError(  # pragma: lax no cover
-                        'Should have produced a StreamedRunResult before getting here'
-                    )
-                node = cast(_agent_graph.AgentNode[Any, Any], next_node)
+                match next_node:
+                    case End() if agent_run.result is not None:
+                        # A final output could have been produced by the CallToolsNode rather than the ModelRequestNode,
+                        # if a tool function raised CallDeferred or ApprovalRequired.
+                        # In this case there's no response to stream, but we still let the user access the output etc as normal.
+                        yield StreamedRunResult(
+                            graph_ctx.state.message_history,
+                            graph_ctx.deps.new_message_index,
+                            run_result=agent_run.result,
+                        )
+                        yielded = True
+                        break
+                    case _agent_graph.AgentNode():
+                        node = next_node
+                    case _:  # pragma: lax no cover
+                        raise exceptions.AgentRunError('Should have produced a StreamedRunResult before getting here')
 
             # A model request hook (e.g. `after_model_request`) runs once the consumer is done with the
             # stream, so its `ModelRetry` can only be seen here, after the response was already streamed.
-            if self.is_model_request_node(node) and isinstance(node._result, _agent_graph.ModelRequestNode):  # pyright: ignore[reportPrivateUsage]
+            if self._retried_after_streaming(node):
                 raise exceptions.UnexpectedModelBehavior(
                     'A model request hook rejected the streamed response with `ModelRetry`, and retries are not supported in `run_stream()`'
                 )
@@ -2275,6 +2282,18 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         """
         raise NotImplementedError
         yield  # pragma: no cover
+
+    def _retried_after_streaming(self, node: _agent_graph.AgentNode[Any, Any]) -> bool:
+        """Whether a model request hook rejected the response `run_stream()` streamed with `ModelRetry`."""
+        return self.is_model_request_node(node) and isinstance(node._result, _agent_graph.ModelRequestNode)  # pyright: ignore[reportPrivateUsage]
+
+    def _infer_name_from_generator(self, generator_frame: FrameType | None) -> None:
+        """Infer the agent name for a method that runs as an `asynccontextmanager` generator, from its caller's frame.
+
+        `asynccontextmanager` adds one frame between the generator and its caller.
+        """
+        if generator_frame is not None:  # pragma: no branch
+            self._infer_name(generator_frame.f_back)
 
     def _infer_name(self, function_frame: FrameType | None) -> None:
         """Infer the agent name from the call frame.
