@@ -1038,9 +1038,10 @@ macOS Keychain prompt, is not, so unlock it instead. Pax asks Secret Service to 
 once per process. While it is locked, logins saved encrypted read as signed out, with a warning
 that says so, and saving one again writes the plaintext file and deletes the encrypted one. Once
 a keyring becomes available (after a locked Secret Service, in the next Pax process), the next
-login or token refresh encrypts the credentials and deletes the plaintext file. To keep Pax off Secret Service, set `PYTHON_KEYRING_BACKEND` to
-another backend (`keyring.backends.null.Keyring` keeps nothing, so Pax uses the plaintext
-files), or provide API keys through [environment variables](#environment-variables).
+login or token refresh encrypts the credentials and deletes the plaintext file. To keep Pax off
+Secret Service, set `PYTHON_KEYRING_BACKEND` to another backend (`keyring.backends.null.Keyring`
+keeps nothing, so Pax uses the plaintext files), or provide API keys through
+[environment variables](#environment-variables).
 
 The default Coder shell runs under your OS identity, without a sandbox. Commands
 can read files and access credential backends available to that identity, including
