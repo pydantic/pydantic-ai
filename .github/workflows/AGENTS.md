@@ -496,7 +496,8 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
   its error; see [`step.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/runner/step.ts)
   and [`model-retry.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/model-retry.ts). So such an
   error in the stream either outlasted those retries or was one OpenCode does not retry, and another provider can still
-  serve the review. A quota spent mid-review, such as Mistral's Vibe budget, leaves the next link's account untouched.
+  serve the review. A quota spent mid-review, such as Mistral's Vibe budget, is not the next link's quota, so the next
+  link can still serve.
   The job log says that model failed the run with that type, and names the link that restarts it.
 - A link other than the last served an answer the review rejects. The job log names the reason and the link that
   restarts the review. The last link's rejected answer fails the review.
@@ -625,8 +626,9 @@ the `PR Review Checks` cases included:
   `provider.quota` or `provider.rate-limit` before the run's first step, and restarts it after a `provider.rate-limit`
   once it took steps, as the Coding Plan does. It also restarts a run after the `PR Review Checks` failures that
   restart a Go link. Mistral's per-minute token limit does not count cached prompt tokens. A Mistral run sends Mistral
-  the same content a Go run sends Go. Model training is off in the key's Mistral org; its Vibe toggle (Admin → Vibe →
-  Privacy) and its API toggle (Admin → Privacy) are [separate](https://help.mistral.ai/en/articles/455207).
+  the same content a Go run sends Go. Model training is off in the key's Mistral org. Its Vibe toggle (Admin panel →
+  Manage → Vibe → Privacy) and its API toggle (Admin panel → Privacy) are
+  [separate](https://help.mistral.ai/en/articles/455207).
 
 This value runs the chain above, then falls back to Hy4 Flash on Go, then to Hy4 Flash on Zen's free tier:
 
