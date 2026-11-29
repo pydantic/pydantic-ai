@@ -1057,6 +1057,8 @@ async def test_stream_text_allowed_content_is_text(allow_model_requests: None, c
     """With text output allowed, streamed content is the text answer, even where it parses as an output tool's JSON.
 
     `agent.run` returns the same text for the same content, since `MistralModel` maps content to a `TextPart`.
+    A mock stream, since a live model offered output tools doesn't reliably answer with these exact contents instead of
+    calling a tool.
     """
 
     class CityLocation(BaseModel):
@@ -1085,7 +1087,8 @@ async def test_stream_structured_output_tool_from_content(allow_model_requests: 
     """With text output not allowed, content that parses as the output tool's arguments streams as that tool's call.
 
     Pins each event, the response after it, the final parts and the output: routing text-allowed content to text must
-    not move them. Each chunk that parses rebuilds the call under a new id.
+    not move them. Each chunk that parses rebuilds the call under a new id. A mock stream, since the request sends
+    `tool_choice='any'`, so a live model doesn't reliably write the arguments as content, or split them at these chunks.
     """
 
     class CityLocation(BaseModel):
