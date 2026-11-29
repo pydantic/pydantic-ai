@@ -601,17 +601,8 @@ def _merge_spec_metadata(
     if metadata is None:
         return spec_metadata
     if callable(metadata):
-        return functools.partial(_spec_metadata_under, spec_metadata, metadata)
+        return lambda ctx: {**spec_metadata, **metadata(ctx)}
     return {**spec_metadata, **metadata}
-
-
-def _spec_metadata_under(
-    spec_metadata: dict[str, Any],
-    metadata: Callable[[RunContext[AgentDepsT]], dict[str, Any]],
-    ctx: RunContext[AgentDepsT],
-) -> dict[str, Any]:
-    """The metadata a run's callable `metadata` returns for `ctx`, merged over its spec metadata."""
-    return {**spec_metadata, **metadata(ctx)}
 
 
 def _spec_and_run_capabilities(
@@ -2538,8 +2529,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
     def _run_output_toolset(
         self,
-        output_schema: _output.OutputSchema[Any],
-        output_validators: list[_output.OutputValidator[AgentDepsT, Any]],
+        output_schema: _output.OutputSchema[object],
+        output_validators: list[_output.OutputValidator[AgentDepsT, OutputDataT]],
         *,
         output_retries: int | None,
         max_retries: int,
