@@ -25,17 +25,24 @@ from pydantic_ai_pax.runtime.session import local_workspace
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
 
 TERMINAL_AUTH_ID = 'terminal'
-"""The id of the one authentication method `pax acp` offers: the interactive shell, run by the client."""
+"""The id of the one authentication method `pax acp` offers: `--login`, run by the client in a terminal."""
+
+TERMINAL_AUTH_ARGS = ['--login']
+"""What the client adds to the command it starts `pax acp` with.
+
+ACP's auth-methods RFD and Zed append it, giving `pax acp --login`; the ACP Registry's docs say it replaces the
+arguments, giving `pax --login`. Both sign in and exit, as the RFD asks.
+"""
 
 
 class PaxACPAgent(PydanticAIACPAgent[None, str]):
     """Harness's ACP adapter, offering Terminal Auth to a client that supports it.
 
-    The client runs the agent's command without the `acp` argument, which opens the interactive shell. Only the
-    sign-ins kept with your credentials reach `open_stock_agent`'s models: `/login openai-codex`, `/login
-    github-copilot`, and `/login PROVIDER@PROFILE` for `PROVIDER@PROFILE:MODEL`. A `/keys` entry reaches a model
-    only through `/model settings`, in the settings database `open_stock_agent` does not read, so it is not
-    offered. `authenticate` stays harness's no-op: credentials are read when a turn runs.
+    The client runs `pax acp --login` (or `pax --login`) in a terminal: the sign-in picker, which exits when done.
+    Only the sign-ins kept with your credentials reach `open_stock_agent`'s models: `openai-codex`,
+    `github-copilot`, and `PROVIDER@PROFILE` for `PROVIDER@PROFILE:MODEL`. A `/keys` entry reaches a model only
+    through `/model settings`, in the settings database `open_stock_agent` does not read, so it is not offered.
+    `authenticate` stays harness's no-op: credentials are read when a turn runs.
     """
 
     async def initialize(
@@ -54,10 +61,10 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
             id=TERMINAL_AUTH_ID,
             name=f'Sign in with {name}',
             description=(
-                f'Opens {name}, where /login openai-codex or /login github-copilot signs in to that subscription, '
-                'and /login PROVIDER@PROFILE saves an API key for PROVIDER@PROFILE:MODEL models.'
+                f'Runs {name} --login to sign in to openai-codex or github-copilot, then exits. For an API key '
+                f'used as PROVIDER@PROFILE:MODEL, run {name} --login PROVIDER@PROFILE in a terminal.'
             ),
-            args=[],
+            args=TERMINAL_AUTH_ARGS,
         )
         return response.model_copy(update={'auth_methods': [method]})
 

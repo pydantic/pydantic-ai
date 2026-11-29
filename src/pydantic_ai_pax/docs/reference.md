@@ -81,6 +81,7 @@ Plugins add their own commands, such as `/notion login` or `/google_workspace`. 
 | `-w`, `--worktree [NAME]` | Start in a Git worktree; see [Git worktrees](#git-worktrees) |
 | `--update`, `pax update` | Install the newest Pax from `updates.channel`, print how it went, and exit; see [Updating](#updating) |
 | `--request-limit N` | The full prompt's model-request budget |
+| `--login [NAME[@PROFILE]]` | Sign in as `/login NAME[@PROFILE]` does, or pick a sign-in, then exit; status 0 once signed in. `pax acp --login` does the same; see [Serving it over ACP](#serving-it-over-acp) |
 | `--version` | Print the installed Pax version, plus the commit for a `main` install, and exit |
 | `--database PATH` | Use another settings database (and session folder) |
 | `pax config show\|get\|set\|reset` | Read or write saved settings from your shell. A change that could let the agent do more, such as a wider `run.permissions`, is refused: make it with `/config` in a session, since the agent can run `pax` too |
@@ -4111,9 +4112,12 @@ What it serves:
   for `-m PROVIDER@PROFILE:MODEL`, and provider keys in the environment, such as
   `ANTHROPIC_API_KEY`, when the client passes them on. A `/keys` entry reaches a model only through
   `/model settings`, so it does not apply. To a client that can run ACP Terminal Auth, `pax acp`
-  offers to run `pax` itself, with no arguments, for those `/login` sign-ins. A client says it can
-  with `auth.terminal`, or with `_meta["terminal-auth"]`, as older clients and the ACP Registry's
-  check do.
+  offers `--login`, which the client adds to the command it runs `pax acp` with: `pax acp --login`
+  (or `pax --login`, for a client that replaces the arguments) opens the `openai-codex` and
+  `github-copilot` sign-in picker and exits when it is done, with status 0 once signed in. For a
+  key, run `pax --login PROVIDER@PROFILE` in a terminal yourself. A client says it can run Terminal
+  Auth with `auth.terminal`, or with `_meta["terminal-auth"]`, as older clients and the ACP
+  Registry's check do.
 - **Sessions are not saved**: they end with the connection, and `/resume` does not list them.
 
 `pax acp` cannot be combined with `-p`, `--web`, `--update`, `--resume`, `--continue`,

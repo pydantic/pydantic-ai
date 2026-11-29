@@ -20,9 +20,10 @@ from inline_snapshot import snapshot
 from pydantic_ai.messages import ModelMessage, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_pax.cli import acp as pax_acp
+from pydantic_ai_pax.cli import acp as pax_acp, login as pax_login
 from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, PaxACPAgent, open_acp_agent
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
 from tests.harness.experimental.acp._wire import wire_agent
@@ -133,7 +134,7 @@ From https://github.com/agentclientprotocol/registry/blob/main/.github/workflows
 async def test_terminal_auth_is_offered_to_clients_that_run_it(
     tmp_path: Path, capabilities: schema.ClientCapabilities | None, terminal: bool
 ) -> None:
-    """The client runs the agent's command without `acp`: the shell, where `/login` signs in.
+    """The client appends `--login` to the command it runs `pax acp` with: the sign-in, which exits when done.
 
     A client says it can with ACP's `auth.terminal`, or, as older clients and the ACP Registry's validator do,
     with `_meta['terminal-auth']`.
@@ -150,10 +151,10 @@ async def test_terminal_auth_is_offered_to_clients_that_run_it(
             'id': TERMINAL_AUTH_ID,
             'name': 'Sign in with pax',
             'description': (
-                'Opens pax, where /login openai-codex or /login github-copilot signs in to that subscription, '
-                'and /login PROVIDER@PROFILE saves an API key for PROVIDER@PROFILE:MODEL models.'
+                'Runs pax --login to sign in to openai-codex or github-copilot, then exits. For an API key '
+                'used as PROVIDER@PROFILE:MODEL, run pax --login PROVIDER@PROFILE in a terminal.'
             ),
-            'args': [],
+            'args': ['--login'],
             'type': 'terminal',
         }
     ]
@@ -239,6 +240,104 @@ def test_the_model_follows_the_flag_then_the_environment_then_your_settings(
     )
 
 
+@pytest.fixture
+def logins(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """The `/login` arguments each `--login` runs, answering as a sign-in that succeeded."""
+    seen: list[list[str]] = []
+
+    async def login_command(args: list[str], **kwargs: object) -> str:
+        seen.append(args)
+        return 'openai@work connected, saved in the OS credential store. Use openai@work:MODEL.'
+
+    monkeypatch.setattr(pax_login, 'login_command', login_command)
+    return seen
+
+
+@pytest.mark.parametrize(
+    'args, target',
+    [
+        pytest.param(['--login'], [], id='replaced'),
+        pytest.param(['acp', '--login'], [], id='appended'),
+        pytest.param(['acp', '-m', 'test', '--request-limit', '7', '--login'], [], id='appended-to-options'),
+        pytest.param(['--login', 'openai@work'], ['openai@work'], id='named'),
+    ],
+)
+def test_login_signs_in_and_exits(
+    run_cli: CliRunner, served: list[PaxACPAgent], logins: list[list[str]], args: list[str], target: list[str]
+) -> None:
+    """Terminal Auth's `--login` works whether the client appends it to `pax acp` or replaces the arguments with it.
+
+    It signs in and exits 0 without serving ACP, so the client reconnects, as ACP's auth-methods RFD asks.
+    """
+    result = run_cli(*args)
+    assert (result.returncode, result.stdout.strip()) == (
+        0,
+        'openai@work connected, saved in the OS credential store. Use openai@work:MODEL.',
+    )
+    assert logins == [target]
+    assert served == []
+
+
+@pytest.mark.parametrize(
+    'answer, error',
+    [
+        pytest.param('', 'Sign-in cancelled.', id='picker-dismissed'),
+        pytest.param('GitHub Copilot sign-in cancelled.', 'GitHub Copilot sign-in cancelled.', id='prompt-cancelled'),
+    ],
+)
+def test_a_cancelled_login_exits_1(
+    run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch, answer: str, error: str
+) -> None:
+    """A client treats a non-zero exit as a failed sign-in, and stays where it was."""
+
+    async def login_command(args: list[str], **kwargs: object) -> str:
+        return answer
+
+    monkeypatch.setattr(pax_login, 'login_command', login_command)
+    result = run_cli('acp', '--login')
+    assert (result.returncode, result.stdout) == (1, '')
+    assert error in result.stderr
+
+
+def test_a_login_pax_cannot_run_exits_1(run_cli: CliRunner) -> None:
+    result = run_cli('--login', 'nonsense')
+    assert (result.returncode, result.stdout) == (1, '')
+    assert 'openai-codex' in result.stderr
+
+
+def test_ctrl_c_ends_a_login_with_status_130(run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def login_command(args: list[str], **kwargs: object) -> str:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(pax_login, 'login_command', login_command)
+    assert run_cli('acp', '--login').returncode == 130
+
+
+@pytest.mark.parametrize(
+    'args',
+    [
+        ['--login', '-p', 'hi'],
+        ['--login', '--web'],
+        ['--login', '--update'],
+        ['--login', '--resume', 'abc'],
+        ['--login', '-c'],
+        ['--login', '--session-id', 'abc'],
+        ['--login', '--fork-session'],
+        ['--login', '--worktree'],
+        ['--login', '-a', 'module:agent'],
+        ['--login', '-x', 'sandbox'],
+        ['plugins', 'list'],
+    ],
+)
+def test_options_login_cannot_take(run_cli: CliRunner, logins: list[list[str]], args: list[str]) -> None:
+    if args[0] == 'plugins':
+        args = ['--login=openai@work', *args]
+    result = run_cli(*args)
+    assert result.returncode == 2
+    assert '--login can only be combined with acp, --model, --request-limit, and --database' in result.stderr
+    assert logins == []
+
+
 def test_ctrl_c_ends_acp_with_status_130(run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
     """A client, or you in the terminal it started, interrupting the server: `pax acp` exits 130, as `pax -p` does."""
 
@@ -322,7 +421,9 @@ async def test_pax_acp_passes_the_registry_auth_check_over_stdio(tmp_path: Path)
         request = {'jsonrpc': '2.0', 'id': request_id, 'method': method, 'params': params}
         process.stdin.write(json.dumps(request).encode() + b'\n')
         await process.stdin.drain()
-        response = json.loads(await process.stdout.readline())
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):  # A server that never answers fails, not hangs.
+            line = await process.stdout.readline()
+        response = json.loads(line)
         assert response['id'] == request_id, response
         return response['result']
 
@@ -346,10 +447,10 @@ async def test_pax_acp_passes_the_registry_auth_check_over_stdio(tmp_path: Path)
             'id': TERMINAL_AUTH_ID,
             'name': 'Sign in with pax',
             'description': (
-                'Opens pax, where /login openai-codex or /login github-copilot signs in to that subscription, '
-                'and /login PROVIDER@PROFILE saves an API key for PROVIDER@PROFILE:MODEL models.'
+                'Runs pax --login to sign in to openai-codex or github-copilot, then exits. For an API key '
+                'used as PROVIDER@PROFILE:MODEL, run pax --login PROVIDER@PROFILE in a terminal.'
             ),
-            'args': [],
+            'args': ['--login'],
             'type': 'terminal',
         }
     ]
