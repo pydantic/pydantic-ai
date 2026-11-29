@@ -2103,41 +2103,38 @@ class TestGoogle:
         )
 
 
-def _load_stsb_bert_tiny_model():
-    from sentence_transformers import SentenceTransformer
-
-    # The pinned commit revision lets huggingface_hub serve every model file
-    # straight from a warm cache without revalidating it against the Hub.
-    # Construction still fires a few metadata requests (model card, repo tree,
-    # adapter probe); those tolerate Hub HTTP errors, and connection-level
-    # failures fall through to the skip below. CI warms the cache out-of-band
-    # (see ci.yml); a cold cache downloads the model here on first use.
-    try:
-        model = SentenceTransformer(STSB_BERT_TINY_MODEL, revision=STSB_BERT_TINY_REVISION)
-    except (OSError, RuntimeError, httpx.HTTPError) as e:
-        # Skip only when the Hub is unavailable (see `_hf_hub_unavailable`) so a
-        # HF outage never reds the whole suite; anything else (bad pin, auth
-        # problem, corrupt cache, dependency mismatch) fails loudly.
-        if not _hf_hub_unavailable(e):
-            raise
-        pytest.skip(f'sentence-transformers test model unavailable (HF Hub): {e}')
-    # If the model card didn't load, `model_id` is unset and the model reports
-    # its name as 'unknown'. Set it explicitly so the reported name is
-    # deterministic (a no-op when the card did load).
-    model.model_card_data.model_id = STSB_BERT_TINY_MODEL
-    model.model_card_data.generate_widget_examples = False  # Disable widget examples generation for testing
-    return model
-
-
-# Module level: pytest 9.2 deprecates a session-scoped fixture defined as an instance method.
-@pytest.fixture(scope='session')
-def stsb_bert_tiny_model():
-    return _load_stsb_bert_tiny_model()
-
-
 @pytest.mark.skipif(not sentence_transformers_installed, reason='SentenceTransformers not installed')
 @pytest.mark.usefixtures('sentence_transformers_imported')
 class TestSentenceTransformers:
+    def _load_stsb_bert_tiny_model(self):
+        from sentence_transformers import SentenceTransformer
+
+        # The pinned commit revision lets huggingface_hub serve every model file
+        # straight from a warm cache without revalidating it against the Hub.
+        # Construction still fires a few metadata requests (model card, repo tree,
+        # adapter probe); those tolerate Hub HTTP errors, and connection-level
+        # failures fall through to the skip below. CI warms the cache out-of-band
+        # (see ci.yml); a cold cache downloads the model here on first use.
+        try:
+            model = SentenceTransformer(STSB_BERT_TINY_MODEL, revision=STSB_BERT_TINY_REVISION)
+        except (OSError, RuntimeError, httpx.HTTPError) as e:
+            # Skip only when the Hub is unavailable (see `_hf_hub_unavailable`) so a
+            # HF outage never reds the whole suite; anything else (bad pin, auth
+            # problem, corrupt cache, dependency mismatch) fails loudly.
+            if not _hf_hub_unavailable(e):
+                raise
+            pytest.skip(f'sentence-transformers test model unavailable (HF Hub): {e}')
+        # If the model card didn't load, `model_id` is unset and the model reports
+        # its name as 'unknown'. Set it explicitly so the reported name is
+        # deterministic (a no-op when the card did load).
+        model.model_card_data.model_id = STSB_BERT_TINY_MODEL
+        model.model_card_data.generate_widget_examples = False  # Disable widget examples generation for testing
+        return model
+
+    @pytest.fixture(scope='session')
+    def stsb_bert_tiny_model(self):
+        return self._load_stsb_bert_tiny_model()
+
     def test_model_unavailable(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(
             'sentence_transformers.SentenceTransformer', MagicMock(side_effect=httpx.ConnectTimeout('offline'))
@@ -2146,7 +2143,7 @@ class TestSentenceTransformers:
         monkeypatch.setattr(pytest, 'skip', skip)
 
         with pytest.raises(RuntimeError, match='skipped'):
-            _load_stsb_bert_tiny_model()
+            self._load_stsb_bert_tiny_model()
         skip.assert_called_once_with('sentence-transformers test model unavailable (HF Hub): offline')
 
     @pytest.fixture
