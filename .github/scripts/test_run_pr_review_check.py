@@ -29,6 +29,7 @@ import douwebot_opencode_run
 import run_pr_review_check
 from douwebot_opencode_run import (
     CHAIN_LINKS,
+    MISTRAL,
     OPENCODE_GO,
     ZAI,
     ZAI_BACKUP,
@@ -669,6 +670,26 @@ def test_go_provider_failure_restarts_the_review_on_the_next_link(
     ]
 
 
+@pytest.mark.parametrize('kind', ['provider.transport', 'provider.internal', 'provider.invalid-output'])
+@pytest.mark.usefixtures('exported')
+def test_mistral_provider_failure_restarts_the_review_on_the_next_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], kind: str
+) -> None:
+    """A Mistral link that fails a review with a transport, internal or invalid-output error hands it on, as Go does."""
+    failure = f'printf "%s\\n" {shlex.quote(_step(10))} {shlex.quote(_provider_error(kind))}; exit 1'
+    answer = f'printf "%s\\n" {" ".join(shlex.quote(line) for line in ANSWER)}'
+    launches = _fake_opencode(tmp_path, monkeypatch, 'exit 1', f'case "$4" in mistral/*) {failure} ;; *) {answer} ;; esac')
+    monkeypatch.setenv('MISTRAL_API_KEY', 'mistral-key')
+    chain = [{'model': MISTRAL.model, 'secret': 'MISTRAL_API_KEY'}, {'model': ZAI.model, 'secret': 'ZAI_API_KEY'}]
+    monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', json.dumps(chain))
+    run_pr_review_check.main()
+    assert [line.split()[0] for line in launches.read_text().splitlines()] == [MISTRAL.model, ZAI.model]
+    assert (
+        f'{MISTRAL.model} failed the run with {kind}; restarting the run on {ZAI.model} on {ZAI.plan}.'
+        in capsys.readouterr().out.splitlines()
+    )
+
+
 @pytest.mark.parametrize(
     ('go', 'zai', 'models'),
     [
@@ -691,7 +712,10 @@ def test_go_provider_failure_restarts_the_review_on_the_next_link(
 def test_other_provider_failures_still_fail_the_review(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, go: str, zai: str, models: list[str]
 ) -> None:
-    """Only Go's transport, internal and invalid-output failures restart a review; a Coding Plan account's do not."""
+    """Only Go and Mistral links restart a review after a transport, internal or invalid-output failure.
+
+    Go's content filter, and a Coding Plan account's transport failure, fail the review.
+    """
     launches = _fake_opencode(tmp_path, monkeypatch, go, zai)
     monkeypatch.setenv('ZAI_BACKUP_API_KEY', 'zai-backup-key')
     with pytest.raises(subprocess.CalledProcessError):

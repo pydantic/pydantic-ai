@@ -499,8 +499,9 @@ A run moves to the next provider when OpenCode exited non-zero, the next account
 
 `PR Review Checks` hands a review on in two more cases, which no other caller does:
 
-- An OpenCode Go link failed the run with `provider.transport`, `provider.internal` or `provider.invalid-output`, before
-  or after the run took steps. OpenCode 2.2.5 retries a failed step up to 10 times when `isRetryable` in
+- An OpenCode Go or Mistral link failed the run with `provider.transport`, `provider.internal` or
+  `provider.invalid-output`, before or after the run took steps. OpenCode 2.2.5 retries a failed step up to 10 times
+  when `isRetryable` in
   [`provider-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts) accepts
   its error; see [`step.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/runner/step.ts)
   and [`model-retry.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/model-retry.ts). So such an
@@ -631,7 +632,10 @@ the `PR Review Checks` cases included:
   types one that outlasts its retries `provider.rate-limit`; see Mistral's
   [error codes](https://docs.mistral.ai/resources/error-glossary). A Mistral link hands a run on after
   `provider.quota` or `provider.rate-limit` before the run's first step, and restarts it after a `provider.rate-limit`
-  once it took steps, as a Coding Plan account does. A Mistral run sends Mistral the same content a Go run sends Go.
+  once it took steps, as a Coding Plan account does. It also restarts a run after the `PR Review Checks` failures that
+  restart a Go link. Mistral's per-minute token limit leaves out cached prompt tokens: a request that repeated a
+  47,308-token prompt cost 77 tokens in `X-Ratelimit-Tokens-Query-Cost`. A Mistral run sends Mistral the same content a
+  Go run sends Go.
 
 This value runs the chain above, then falls back to Hy4 Flash on Go, then to Hy4 Flash on Zen's free tier:
 

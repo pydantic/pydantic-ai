@@ -335,7 +335,7 @@ def main() -> None:
             # provider can still serve. See `isRetryable` in
             # https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts, and its callers in
             # packages/core/src/session/runner/step.ts and packages/core/src/model-retry.ts.
-            go_restart_errors=frozenset({'provider.transport', 'provider.internal', 'provider.invalid-output'}),
+            restart_errors=frozenset({'provider.transport', 'provider.internal', 'provider.invalid-output'}),
             # A rejected answer hands the review to the next link; the last link's answer fails it below.
             validate=lambda served: check_result(check, files, stream, served, changed=changed),
         )

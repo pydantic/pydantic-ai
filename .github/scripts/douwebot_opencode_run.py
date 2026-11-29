@@ -51,6 +51,8 @@ class Provider:
     """OpenCode error types that hand a run this provider refused to the next provider in the chain."""
     restart_on_rate_limit: bool = False
     """Whether a `provider.rate-limit` after the run finished a step hands the run to the next provider anew."""
+    restart_on_failure: bool = False
+    """Whether an error in the caller's `restart_errors` hands the run to the next provider anew, after steps or not."""
     declares_model: bool = False
     """Whether the run's config declares `model`, so OpenCode 2.2.5 runs a model its bundled catalog lacks."""
 
@@ -68,6 +70,7 @@ OPENCODE_GO = Provider(
     'OpenCode Go',
     'opencode',
     frozenset({'provider.go-limit', 'provider.quota'}),
+    restart_on_failure=True,
 )
 # Each Coding Plan account hands a run its quota or rate limit refused to the other account. A rate limit after the
 # run took steps restarts the run on the other account too.
@@ -134,6 +137,7 @@ MISTRAL = Provider(
     'opencode',
     frozenset({'provider.quota', 'provider.rate-limit'}),
     restart_on_rate_limit=True,
+    restart_on_failure=True,
 )
 # The links a `PR_REVIEW_MODEL_CHAIN` entry can name, by provider and the secret the entry names. An entry changes
 # only the model, so it can hand a key only to the provider that key belongs to, and only Zen runs without a key.
@@ -434,7 +438,7 @@ def _has_key(provider: Provider) -> bool:
     return provider.secret_variable is None or bool(os.environ.get(provider.secret_variable))
 
 
-def _handover(attempt: Attempt, go_restart_errors: frozenset[str]) -> str | None:
+def _handover(attempt: Attempt, restart_errors: frozenset[str]) -> str | None:
     """Why the chain hands a run whose process failed to the next link, or `None` when the failure ends the chain."""
     provider = attempt.provider
     # OpenCode 2.2.5 does not retry a quota rejection. It writes `step_start`, then an `error` event whose type
@@ -444,7 +448,7 @@ def _handover(attempt: Attempt, go_restart_errors: frozenset[str]) -> str | None
         return f'{provider.model} refused the run before its first step; retrying'
     if attempt.finished and provider.restart_on_rate_limit and attempt.error_type == 'provider.rate-limit':
         return f'{provider.model} rate-limited the run after it took steps; restarting the run'
-    if provider.name == OPENCODE_GO.name and attempt.error_type in go_restart_errors:
+    if provider.restart_on_failure and attempt.error_type in restart_errors:
         return f'{provider.model} failed the run with {attempt.error_type}; restarting the run'
     return None
 
@@ -461,7 +465,7 @@ def run_with_fallback(
     trace_id: str | None = None,
     parent_id: str | None = None,
     configured_chain: str = '',
-    go_restart_errors: frozenset[str] = frozenset(),
+    restart_errors: frozenset[str] = frozenset(),
     validate: Callable[[T], object] = lambda result: None,
 ) -> tuple[T, Provider]:
     """Launch OpenCode on Go, then on one Z.AI Coding Plan account, then on the other, while each refuses the run.
@@ -470,8 +474,8 @@ def run_with_fallback(
     `CHAIN_LINKS` running its entry's model. A link whose secret is empty is left out. A value that is invalid, or
     leaves no link, warns and leaves the chain as it is. A provider hands the run to the next link only when it refused
     the run with one of its `handover_errors` before the run finished a step, or, with `restart_on_rate_limit`,
-    rate-limited it after. An OpenCode Go link also hands it on after an error in `go_restart_errors`, whether or not
-    the run finished a step. Every link but the last passes the result it served to `validate`, which raises
+    rate-limited it after. A link with `restart_on_failure`, OpenCode Go's or Mistral's, also hands it on after an error
+    in `restart_errors`, whether or not the run finished a step. Every link but the last passes the result it served to `validate`, which raises
     `AnswerRejected` to hand the run on too; the caller checks the last link's result itself. The next link runs the
     run from scratch, and each link runs it at most once. The workflow's run number plus `matrix_index`, the run's
     place in its job matrix, rotates each run of consecutive links on one model, so the Coding Plan account tried first
@@ -610,7 +614,7 @@ def run_with_fallback(
         except AnswerRejected as rejection:
             print(f'{rejection}, from {provider.model}; restarting the run on {successor.model} on {successor.plan}.')
         except subprocess.CalledProcessError:
-            if (handover := _handover(attempts[-1], go_restart_errors)) is None:
+            if (handover := _handover(attempts[-1], restart_errors)) is None:
                 raise
             print(f'{handover} on {successor.model} on {successor.plan}.')
     return run_on(chain[-1], lambda result: None)
