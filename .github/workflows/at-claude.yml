@@ -168,6 +168,7 @@ jobs:
           include_comments_by_actor: ${{ needs.get-pr-info.outputs.included_comment_authors }}
           additional_permissions: |
             actions: read
+          # Without `--permission-mode`, the action starts `@claude` sessions in auto mode.
           claude_args: |
             --permission-mode acceptEdits
             --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh pr checks:*),Bash(gh pr list:*),Bash(gh pr create:*),Bash(gh issue view:*),Bash(gh issue list:*),Bash(gh run view:*),Bash(gh run list:*),Bash(git log:*),Bash(git diff:*),Bash(git grep:*),Bash(git show:*),Bash(git status:*),Bash(git add:*),Bash(git checkout:*),Bash(git commit:*),Bash(git push:*),Bash(rg:*),Bash(ls:*),Bash(tree:*),Bash(grep:*),Bash(uv run:*),Bash(make:*)"
@@ -287,6 +288,7 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
+          # Without `--permission-mode`, the action starts `@claude` sessions in auto mode.
           claude_args: |
             --permission-mode acceptEdits
             --setting-sources user
