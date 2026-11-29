@@ -2107,7 +2107,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         historical_workspace_ref = _history_workspace_ref(state.message_history)
 
-        # Build a resolver that computes model settings per-step, in order of precedence: run > agent > model
+        # The agent's and the run's model settings layers: `override(model_settings=...)` replaces the agent's
+        # and drops the run's.
         agent_model_settings, run_model_settings, agent_model_settings_overridden = self._run_model_settings_layers(
             model_settings
         )
@@ -2219,8 +2220,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             resolved_layers[model_layer_start + index] is layer for index, layer in enumerate(model_layers)
         )
 
-        # A workspace capability that exists only after `for_run` (a capability function's) is asked now.
-        # One selected before `for_run` is final: `for_run` may have used it.
         initial_ctx.root_capability = run_capability
         _select_post_for_run_workspace(
             initial_ctx,
