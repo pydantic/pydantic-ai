@@ -2903,6 +2903,37 @@ def _workflow_jobs() -> list[tuple[str, str, list[dict[str, Any]]]]:
     return entries
 
 
+_SCRIPTS = Path(__file__).parent
+_LOCK_PIN = re.compile(r'^(\S+?)==(\S+)(?: \\\n +--hash=sha256:[0-9a-f]{64})+', re.M)
+
+
+def _lock_pins(stem: str) -> dict[str, str]:
+    """Each package `<stem>.txt` pins, with its version; every requirement line must carry its hashes."""
+    lock = (_SCRIPTS / f'{stem}.txt').read_text(encoding='utf-8')
+    entries = _LOCK_PIN.findall(lock)
+    assert [line for line in lock.splitlines() if line and not line.startswith((' ', '#'))] == [
+        f'{name}=={version} \\' for name, version in entries
+    ], stem
+    return dict(entries)
+
+
+@pytest.mark.parametrize('stem', ['requirements', 'telemetry-requirements'])
+def test_each_requirements_lock_pins_and_hashes_every_package_of_its_input(stem: str):
+    """`--require-hashes --no-deps` installs exactly a lock's lines, so each pins one version and carries its hashes."""
+    pins = _lock_pins(stem)
+    for line in (_SCRIPTS / f'{stem}.in').read_text(encoding='utf-8').splitlines():
+        if line and not line.startswith(('#', '-')):
+            name, _, version = line.partition('==')
+            assert name in pins, (stem, line)
+            assert version in ('', pins[name]), (stem, line)
+
+
+def test_the_telemetry_lock_adds_logfire_to_the_requirements_lock_at_the_same_pins():
+    telemetry = _lock_pins('telemetry-requirements')
+    assert _lock_pins('requirements').items() <= telemetry.items()
+    assert 'logfire' in telemetry
+
+
 def test_every_script_running_job_installs_the_same_pinned_boundary_dependency():
     """pydantic is the scripts' one required package; every job that runs one pins it and its whole closure, to one set.
 
