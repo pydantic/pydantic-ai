@@ -827,6 +827,21 @@ def test_go_limit_names_its_window_and_retry_after(
         pytest.param(zai_error('unknown', '1302130213'), 'error type unknown, status 429', id='code-too-long'),
         pytest.param(zai_error('unknown', True), 'error type unknown, status 429', id='code-not-a-number'),
         pytest.param(
+            {'type': 'unknown', 'status': 429, 'response': {'body': json.dumps({'message': 'x', 'code': '1300'})}},
+            'error type unknown, status 429, code 1300',
+            id='top-level-code',
+        ),
+        pytest.param(
+            {'type': 'unknown', 'status': 429, 'response': {'body': json.dumps({'code': '1300: sk-key'})}},
+            'error type unknown, status 429',
+            id='top-level-code-not-all-digits',
+        ),
+        pytest.param(
+            {'type': 'unknown', 'status': 429, 'response': {'body': json.dumps({'error': {}, 'code': '1300'})}},
+            'error type unknown, status 429',
+            id='error-object-without-code',
+        ),
+        pytest.param(
             {'type': 'unknown', 'status': 429, 'response': {'body': 'code 1302'}},
             'error type unknown, status 429',
             id='body-not-json',
