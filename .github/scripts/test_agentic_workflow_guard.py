@@ -847,7 +847,7 @@ def test_engine_runtime_lock_requires_the_locked_install_first(tmp_path: Path, o
     lock = _write(tmp_path / 'w.lock.yml', _PUBLIC_ENGINE_LOCK.replace(old, new))
     violations = check_engine_runtime_lock(lock)
     assert [violation.check for violation in violations] == ['engine-runtime-lock']
-    assert 'fetched from the default branch, with `--require-hashes --no-deps`, wheels only' in (violations[0].message)
+    assert 'fetched from the default branch, with `--require-hashes --no-deps`, wheels only' in violations[0].message
 
 
 def test_compiled_runner_contract_rejects_the_clai2_command(tmp_path: Path):
