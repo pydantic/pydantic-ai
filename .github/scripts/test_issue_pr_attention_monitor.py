@@ -2959,7 +2959,7 @@ _UNLOCKED_INSTALLS: list[tuple[re.Pattern[str], str]] = [
             r' "pydantic-ai-pax==[^"]+" "pydantic-ai-slim\[[a-z,]+\]>=[^"]+" "cryptography>=[^"]+"'
             r'(?: "logfire>=[^"]+")?'
         ),
-        'the gh-aw engine runtime, which the engine definition pins',
+        'the gh-aw engine runtime, from the engine definition',
     ),
     (
         re.compile(r'pip install --quiet --user --disable-pip-version-check "logfire>=[^"]+"'),
