@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import category_classify_opencode
 import douwebot_opencode_run
 from douwebot_opencode_run import (
+    MISTRAL,
     MODEL_DECLARATIONS,
     OPENCODE_GO,
     OPENCODE_ZEN_FREE,
@@ -123,6 +124,7 @@ def review_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv('OPENCODE_API_KEY', 'go-key')
     monkeypatch.setenv('ZAI_API_KEY', 'zai-key')
     monkeypatch.setenv('ZAI_BACKUP_API_KEY', 'zai-backup-key')
+    monkeypatch.setenv('MISTRAL_API_KEY', 'mistral-key')
     monkeypatch.setenv('GITHUB_RUN_NUMBER', '3188')
     monkeypatch.setenv('GH_TOKEN', 'fake-github-token')
     monkeypatch.delenv('LOGFIRE_TOKEN', raising=False)
@@ -244,7 +246,12 @@ def assert_runs_on(launch: Launch, provider: Provider) -> None:
     model = provider.model.partition('/')[2]
     declared = {provider.name: {'models': {model: MODEL_DECLARATIONS.get(provider.model, {})}}}
     assert launch.config.providers == (declared if provider.declares_model else {})
-    secrets = {'OPENCODE_API_KEY': 'go-key', 'ZAI_API_KEY': 'zai-key', 'ZAI_BACKUP_API_KEY': 'zai-backup-key'}
+    secrets = {
+        'OPENCODE_API_KEY': 'go-key',
+        'ZAI_API_KEY': 'zai-key',
+        'ZAI_BACKUP_API_KEY': 'zai-backup-key',
+        'MISTRAL_API_KEY': 'mistral-key',
+    }
     names = {*secrets, OPENCODE_GO.key_variable, ZAI.key_variable}
     assert {name: value for name, value in launch.env.items() if name in names} == (
         {provider.key_variable: secrets[provider.secret_variable]} if provider.secret_variable else {}
@@ -924,6 +931,78 @@ def test_zen_free_tier_refusal_hands_the_run_on(review_env: Path, monkeypatch: p
     assert_runs_on(invoked[1], replace(ZAI, declares_model=True))
 
 
+MISTRAL_DEEPSEEK = replace(MISTRAL, declares_model=True)
+MISTRAL_LOG = f'OpenCode run on {MISTRAL.model} on {MISTRAL.plan}'
+MISTRAL_THEN_GLM = json.dumps(
+    [{'model': MISTRAL.model, 'secret': 'MISTRAL_API_KEY'}, {'model': GLM, 'secret': 'ZAI_API_KEY'}]
+)
+
+
+def mistral_error(kind: str, status: int, code: str, message: str) -> dict[str, object]:
+    """The `error` OpenCode 2.2.5 writes for a Mistral response whose body carries Mistral's `code` at its top level.
+
+    See https://docs.mistral.ai/resources/error-glossary
+    """
+    body = json.dumps({'object': 'error', 'message': message, 'type': 'error', 'param': None, 'code': code})
+    return {'type': kind, 'message': message, 'status': status, 'response': {'body': body}}
+
+
+@pytest.mark.parametrize(
+    'error',
+    [
+        pytest.param(mistral_error('provider.quota', 402, '2304', 'Vibe budget exhausted.'), id='vibe-budget'),
+        pytest.param(mistral_error('provider.rate-limit', 429, '1300', 'Rate limit exceeded'), id='rate-limit'),
+        pytest.param(
+            mistral_error('provider.rate-limit', 429, '3505', 'Not enough capacity available for this request.'),
+            id='capacity',
+        ),
+    ],
+)
+def test_mistral_refusal_hands_the_run_on(
+    review_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], error: dict[str, object]
+) -> None:
+    """A spent Vibe budget, or a Mistral 429 that outlasted OpenCode's retries, hands the run to the next link.
+
+    The Mistral link runs with only its own key, and the job log names Mistral's code.
+    """
+    refused = [REFUSED[0], {'type': 'error', 'error': error}]
+    invoked = fake_opencode(monkeypatch, (refused, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
+    assert review_on(review_env, MISTRAL_THEN_GLM) == replace(ZAI, declares_model=True)
+    assert_runs_on(invoked[0], MISTRAL_DEEPSEEK)
+    assert_runs_on(invoked[1], replace(ZAI, declares_model=True))
+    body = json.loads(TypeAdapter(dict[str, str]).validate_python(error['response'])['body'])
+    assert capsys.readouterr().out == (
+        f'{MISTRAL_LOG} failed with error type {error["type"]}, status {error["status"]}, code {body["code"]}.\n'
+        f'{MISTRAL.model} refused the run before its first step; retrying on {GLM} on {ZAI.plan}.\n'
+        f'OpenCode run served by {GLM} on {ZAI.plan}.\n'
+    )
+
+
+def test_mistral_rate_limit_after_a_step_restarts_the_review(
+    review_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A Mistral 429 that outlasted OpenCode's retries after the run took steps restarts the run on the next link."""
+    capacity = mistral_error('provider.rate-limit', 429, '3505', 'Not enough capacity available for this request.')
+    refusal = subprocess.CalledProcessError(1, 'opencode')
+    invoked = fake_opencode(monkeypatch, ([*FINISHED, {'type': 'error', 'error': capacity}], refusal), (FINISHED, None))
+    assert review_on(review_env, MISTRAL_THEN_GLM) == replace(ZAI, declares_model=True)
+    assert_runs_on(invoked[0], MISTRAL_DEEPSEEK)
+    assert capsys.readouterr().out == (
+        f'{MISTRAL_LOG} failed with error type provider.rate-limit, status 429, code 3505.\n'
+        f'{MISTRAL.model} rate-limited the run after it took steps; restarting the run on {GLM} on {ZAI.plan}.\n'
+        f'OpenCode run served by {GLM} on {ZAI.plan}.\n'
+    )
+
+
+def test_rejected_mistral_key_fails_the_review(review_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A rejected key is not a refusal another link can serve past, so it fails the review on the Mistral link."""
+    rejected = [REFUSED[0], {'type': 'error', 'error': {'type': 'provider.auth', 'status': 401}}]
+    invoked = fake_opencode(monkeypatch, (rejected, subprocess.CalledProcessError(1, 'opencode')))
+    with pytest.raises(subprocess.CalledProcessError):
+        review_on(review_env, MISTRAL_THEN_GLM)
+    assert len(invoked) == 1
+
+
 @pytest.mark.parametrize(('run_number', 'first'), [('3188', ZAI), ('3189', ZAI_BACKUP)])
 def test_configured_chain_alternates_consecutive_links_on_one_model(
     review_env: Path, monkeypatch: pytest.MonkeyPatch, run_number: str, first: Provider
@@ -979,6 +1058,9 @@ def test_configured_chain_leaves_out_a_link_without_its_key(
         pytest.param([{'model': 'opencode-go/hy4-flash-free', 'secret': None}], id='keyless-go'),
         pytest.param([{'model': GLM, 'secret': None}], id='keyless-zai'),
         pytest.param([{'model': 'opencode/hy4-flash-free', 'secret': 'OPENCODE_API_KEY'}], id='keyed-zen'),
+        pytest.param([{'model': MISTRAL.model, 'secret': None}], id='keyless-mistral'),
+        pytest.param([{'model': MISTRAL.model, 'secret': 'OPENCODE_API_KEY'}], id='go-key-to-mistral'),
+        pytest.param([{'model': GLM, 'secret': 'MISTRAL_API_KEY'}], id='mistral-key-to-zai'),
     ],
 )
 def test_invalid_configured_chain_runs_the_default_chain(

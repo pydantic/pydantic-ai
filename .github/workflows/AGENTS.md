@@ -529,7 +529,8 @@ so each Z.AI run sets that variable to its account's key. Each run's config allo
 model and the plan that served the run. When a run's process fails, the job log names that run's model, its plan, and the
 `type` and `status` of its stream's last `error` event. It also names the provider's `error.code` from that event's
 response body, such as Z.AI's `1302` request-rate limit or `1305` overload, both of which OpenCode types
-`provider.rate-limit`. For a `provider.go-limit`, it also names the OpenCode Go usage window that refused the run,
+`provider.rate-limit`. A body without an `error` object gives its top-level `code` instead, such as Mistral's `1300`
+rate limit. For a `provider.go-limit`, it also names the OpenCode Go usage window that refused the run,
 from the response body's `metadata.limitName`, such as `5 hour`, `weekly` or `monthly`, and the event's `retryAfterMs`,
 which OpenCode sets from the response's `Retry-After`; see `goLimit` and `providerError` in
 [`to-session-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/to-session-error.ts).
@@ -599,6 +600,7 @@ outside this table makes the whole value invalid:
 | `opencode-go`, OpenCode Go | `OPENCODE_API_KEY` | `OpenCode Go` |
 | `zai-coding-plan`, the GLM Coding Plan | `ZAI_API_KEY` or `ZAI_BACKUP_API_KEY` | `the primary Coding Plan` or `the backup Coding Plan` |
 | `opencode`, OpenCode Zen | `null` | `the OpenCode Zen free tier` |
+| `mistral`, Mistral's API | `MISTRAL_API_KEY` | `Mistral Vibe` |
 
 The review step passes each secret by a fixed `secrets.<NAME>` expression, never by `secrets[...]`. The runner hands
 an entry's key only to the provider the table pairs it with. So the variable cannot send a key to another provider,
@@ -623,6 +625,13 @@ the `PR Review Checks` cases included:
 - A Zen run sends Zen the same content a Go run sends Go. Zen offers free models
   for a limited time. Before you add one, check its data retention on
   [Zen's model list](https://opencode.ai/v2/docs/console/models/).
+- A Mistral link runs on `api.mistral.ai` with the Mistral Vibe subscription's key. OpenCode 2.2.5's bundled catalog
+  lists `mistral/deepseek-v4-1-flash-1017`. OpenCode 2.2.5 types every Mistral 402, such as a spent Vibe budget
+  (`2304`), `provider.quota`. It retries every Mistral 429, a `1300` rate limit or a `3505` lack of capacity, and
+  types one that outlasts its retries `provider.rate-limit`; see Mistral's
+  [error codes](https://docs.mistral.ai/resources/error-glossary). A Mistral link hands a run on after
+  `provider.quota` or `provider.rate-limit` before the run's first step, and restarts it after a `provider.rate-limit`
+  once it took steps, as a Coding Plan account does. A Mistral run sends Mistral the same content a Go run sends Go.
 
 This value runs the chain above, then falls back to Hy4 Flash on Go, then to Hy4 Flash on Zen's free tier:
 

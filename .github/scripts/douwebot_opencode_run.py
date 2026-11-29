@@ -27,7 +27,7 @@ _EVENT = TypeAdapter(dict[str, object])
 _TOKENS = TypeAdapter(dict[str, float | dict[str, float]])
 # The shape of every error type OpenCode 2.2.5 sets, such as `provider.auth` or `unknown`.
 ERROR_TYPE = re.compile(r'[a-z][a-z.-]*')
-# The shape of a provider's own error code, such as Z.AI's `1302` request-rate limit or `1305` overload.
+# The shape of a provider's own error code, such as Z.AI's `1302` request-rate limit or Mistral's `2304` Vibe budget.
 PROVIDER_CODE = re.compile(r'[0-9]{1,6}')
 # The shape of an OpenCode Go usage window's name, such as `5 hour`, `weekly` or `monthly`.
 GO_LIMIT_NAME = re.compile(r'(?:[0-9]{1,3} )?[a-z]{1,10}')
@@ -119,13 +119,29 @@ OPENCODE_ZEN_FREE = Provider(
     'opencode',
     frozenset({'provider.free-limit', 'provider.quota', 'provider.rate-limit'}),
 )
+# Mistral's API with the Mistral Vibe subscription's key, which OpenCode 2.2.5 reads from `MISTRAL_API_KEY`. OpenCode
+# 2.2.5 types every Mistral 402, such as a spent Vibe budget (`2304`) or spending limit (`2300`), `provider.quota`. It
+# retries every Mistral 429, a `1300` rate limit or a `3505` lack of capacity, and types one that outlasts its retries
+# `provider.rate-limit`: `classifyProviderFailure` in
+# https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts, for the codes in
+# https://docs.mistral.ai/resources/error-glossary
+MISTRAL = Provider(
+    'mistral',
+    'mistral/deepseek-v4-1-flash-1017',
+    'MISTRAL_API_KEY',
+    'MISTRAL_API_KEY',
+    'Mistral Vibe',
+    'opencode',
+    frozenset({'provider.quota', 'provider.rate-limit'}),
+    restart_on_rate_limit=True,
+)
 # The links a `PR_REVIEW_MODEL_CHAIN` entry can name, by provider and the secret the entry names. An entry changes
 # only the model, so it can hand a key only to the provider that key belongs to, and only Zen runs without a key.
 # douwebot passes no configured chain, so no douwebot receipt names a link's `review_engine`. Give each served model
 # its own `ReviewEngine` before douwebot runs a configured chain.
 CHAIN_LINKS = {
     (provider.name, provider.secret_variable): provider
-    for provider in (OPENCODE_GO, ZAI, ZAI_BACKUP, OPENCODE_ZEN_FREE)
+    for provider in (OPENCODE_GO, ZAI, ZAI_BACKUP, OPENCODE_ZEN_FREE, MISTRAL)
 }
 
 
@@ -161,7 +177,7 @@ class Attempt:
     error_type: str | None = None
     status: int | None = None
     code: str | None = None
-    """The provider's own error code from the response body, such as Z.AI's `1302`."""
+    """The provider's own error code from the response body, such as Z.AI's `1302` or Mistral's `1300`."""
     limit_name: str | None = None
     """The OpenCode Go usage window that refused the run with `provider.go-limit`, such as `5 hour`."""
     retry_after_ms: int | None = None
@@ -381,7 +397,8 @@ def _report_failure(attempt: Attempt, output: Path) -> None:
         # Z.AI's response body is `{"error": {"code": "1302", "message": ...}}`.
         code = str(_EVENT.validate_python(body.get('error')).get('code'))
     except ValidationError:
-        code = ''
+        # Mistral's is `{"code": "1300", "message": ..., ...}`.
+        code = str(body.get('code', ''))
     # Job logs are public, and the error's message and response body can repeat the provider's response.
     # OpenCode names its own error types; print only a value shaped like one, and only a code of one to six digits.
     kind, status = error.get('type'), error.get('status')
