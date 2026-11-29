@@ -44,7 +44,7 @@ _NO_KEYRING = (NoKeyringError, InitError, PasswordSetError)
 _logger = logging.getLogger(__name__)
 
 
-_SECRET_SERVICE_LOCKED: list[KeyringLocked] = []
+_secret_service_lock: KeyringLocked | None = None
 """The lock that left Secret Service unusable this process, so later reads do not ask to unlock it again."""
 
 
@@ -71,13 +71,14 @@ def _is_secret_service_locked(exc: KeyringLocked) -> bool:
 
 
 def _get_password(*, service: str, account: str) -> str | None:
-    if _SECRET_SERVICE_LOCKED:
-        raise NoKeyringError(str(_SECRET_SERVICE_LOCKED[0])) from _SECRET_SERVICE_LOCKED[0]
+    global _secret_service_lock
+    if (lock := _secret_service_lock) is not None:
+        raise NoKeyringError(str(lock)) from lock
     try:
         return keyring.get_password(service, account)
     except KeyringLocked as exc:
         if _is_secret_service_locked(exc):
-            _SECRET_SERVICE_LOCKED.append(exc)
+            _secret_service_lock = exc
             raise NoKeyringError(str(exc)) from exc
         if _is_kwallet_locked(exc):
             raise NoKeyringError(str(exc)) from exc

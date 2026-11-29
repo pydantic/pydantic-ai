@@ -48,7 +48,7 @@ def new_session() -> None:
     credential_store._stored_key.cache_clear()  # pyright: ignore[reportPrivateUsage]
     credential_store._PLAINTEXT_WARNED.clear()  # pyright: ignore[reportPrivateUsage]
     credential_store._ENCRYPTED_SKIPPED_WARNED.clear()  # pyright: ignore[reportPrivateUsage]
-    credential_store._SECRET_SERVICE_LOCKED.clear()  # pyright: ignore[reportPrivateUsage]
+    credential_store._secret_service_lock = None  # pyright: ignore[reportPrivateUsage]
 
 
 def legacy_chunks(vault: Vault, value: str, *, count: int = 3) -> None:
