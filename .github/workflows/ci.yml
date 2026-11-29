@@ -573,10 +573,17 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           version=$(yq --front-matter=extract '.engine.version' .github/workflows/shared/engine-zai.md)
+          # The step of `shared/engine-zai.md` that installs the runtime before the engine, from this
+          # checkout's lock rather than the default branch's.
+          python3 -P -m pip install --quiet --user --disable-pip-version-check \
+            --require-hashes --no-deps --only-binary :all: -r .github/workflows/shared/engine-zai-requirements.txt
+          # `install-sandbox-tools.sh` exposes this binary inside the agent sandbox.
+          "$HOME/.local/bin/rg" --version
           # Copied from the "Preinstall Pydantic AI coder agent" step of the engine definition revision
           # `shared/engine-zai.md` imports, with the Logfire install that the workflows' OTLP endpoint
-          # turns on. Update it when that import changes.
-          python3 -P -m pip install --quiet --user --disable-pip-version-check \
+          # turns on. Update it when that import changes. `--no-index` fails it when the lock above
+          # leaves out a package it would install.
+          python3 -P -m pip install --quiet --user --disable-pip-version-check --no-index \
             "pydantic-ai-harness[coder]==$version" "pydantic-ai-pax==$version" \
             "pydantic-ai-slim[anthropic,openai,mcp,spec]>=2.59.0" "cryptography>=48.0.1" "logfire>=4.39.0"
           bash .github/scripts/stage-gh-aw-agent.sh
@@ -720,13 +727,13 @@ jobs:
         run: >-
           uv run --no-sync pytest
           tests/test_examples.py
-          tests/harness/test_docs_installation.py
           tests/test_docs_parity.py
           tests/test_docs_navigation.py
+          tests/harness/test_docs_installation.py
           tests/harness/test_docs_parity.py
-          tests/pax/test_docs_parity.py
           tests/harness/test_doc_snippets.py
           tests/harness/test_workspace_quickstarts.py
+          tests/pax/test_docs_parity.py
           -n logical --dist=loadgroup
 
   content-checks:

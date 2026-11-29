@@ -679,6 +679,7 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
     active_reducers: dict[tuple[JoinID, NodeRunID], JoinState] = field(init=False)
     iter_stream_sender: MemoryObjectSendStream[_GraphTaskResult] = field(init=False)
     iter_stream_receiver: MemoryObjectReceiveStream[_GraphTaskResult] = field(init=False)
+    ended: bool = field(default=False, init=False)
 
     def __post_init__(self):
         self.cancel_scopes = {}
@@ -727,11 +728,8 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                         for join_id, fork_run_id in self._ready_reducers():
                             new_tasks = self._finalize_join(join_id, fork_run_id)
                             maybe_overridden_result = yield new_tasks
-                            if isinstance(maybe_overridden_result, EndMarker):  # pragma: no cover
-                                # This is theoretically reachable but it would be awkward.
-                                # Probably a better way to get coverage here would be to unify the code path
-                                # with the `'end'` case above.
-                                self.task_group.cancel_scope.cancel()
+                            if isinstance(maybe_overridden_result, EndMarker):
+                                self._cancel_remaining_tasks()
                                 return
                             assert not isinstance(maybe_overridden_result, ErrorMarker)
                             await self._finish_dropped_tasks(new_tasks, maybe_overridden_result)
@@ -827,20 +825,29 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                 await self._finish_task(t.task_id)
 
     def _cancel_remaining_tasks(self) -> None:
-        if self.active_tasks:
-            self.task_group.cancel_scope.cancel()
+        # Cancel each task through its own scope, not the task group's: that scope also covers the caller's code inside
+        # `graph.iter()`, which keeps running after the end. A task that has not started yet cancels itself when it does.
+        self.ended = True
+        for scope in self.cancel_scopes.values():
+            scope.cancel()
 
     def _ready_reducers(self) -> Iterator[tuple[JoinID, NodeRunID]]:
-        """Yield each active reducer that is ready to finalize, checking each only once the one before it is handled.
+        """Yield an active reducer that is ready to finalize, until none is.
 
-        An earlier join in this pass may have dispatched tasks that feed a later one.
+        Each pick checks every reducer still active, so the caller must finalize the one it got before asking for the
+        next. Finalizing a join can dispatch tasks that feed another join, or, when the caller drops those tasks, leave
+        ready a join that was waiting on it.
         """
-        for (join_id, fork_run_id), join_state in list(self.active_reducers.items()):
-            if not self._is_fork_run_completed(self.active_tasks.values(), join_id, fork_run_id):
-                continue
-            if self._waits_on_intermediate_join(join_id, join_state):
-                continue
-            yield join_id, fork_run_id
+        while ready := next(
+            (
+                (join_id, fork_run_id)
+                for (join_id, fork_run_id), join_state in self.active_reducers.items()
+                if self._is_fork_run_completed(self.active_tasks.values(), join_id, fork_run_id)
+                and not self._waits_on_intermediate_join(join_id, join_state)
+            ),
+            None,
+        ):
+            yield ready
 
     def _waits_on_intermediate_join(self, join_id: JoinID, join_state: JoinState) -> bool:
         """Whether an intermediate join of `join_id` is still an active reducer in the same run of its parent fork."""
@@ -879,6 +886,8 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
     async def _run_tracked_task(self, t_: GraphTask):
         with CancelScope() as scope:
             self.cancel_scopes[t_.task_id] = scope
+            if self.ended:
+                scope.cancel()
             try:
                 result = await self._run_task(t_)
             except BaseException as exc:
@@ -992,7 +1001,13 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                     # downstream joins can still associate with the same fork run.
                     downstream_fork_stack = fork_stack
                 return x.node_run_id, downstream_fork_stack
-        raise RuntimeError('Parent fork run not found')  # pragma: no cover
+        raise RuntimeError(
+            f'Join {join_id!r} has parent fork {parent_fork_id!r}, but no run of {parent_fork_id!r} encloses this'
+            f" point of the run: the enclosing forks are {[item.fork_id for item in fork_stack]!r}. Set the join's"
+            ' `parent_fork_id` to a fork whose run encloses every item that reaches the join. If a map sets'
+            f" `downstream_join_id={join_id!r}`, that run must also enclose the map's items, or the map's"
+            " `downstream_join_id` must name a join whose parent fork's run does."
+        )
 
     def _get_completed_fork_runs(
         self,
@@ -1060,13 +1075,7 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             # still fires (with its initial value) even when the mapped iterable is empty and no items ever
             # reach it.
             if (join_id := node.downstream_join_id) is not None:
-                join_node = self.graph.nodes[join_id]
-                assert isinstance(join_node, Join)
-                child_fork_stack = fork_stack + (ForkStackItem(node.id, node_run_id, 0),)
-                fork_run_id, downstream_fork_stack = self._resolve_join_fork_run(join_id, child_fork_stack)
-                self.active_reducers.setdefault(
-                    (join_id, fork_run_id), JoinState(join_node.initial_factory(), downstream_fork_stack)
-                )
+                self._start_downstream_join(node, join_id, node_run_id, fork_stack)
 
             # Eagerly raise a clear error if the input value is not iterable as expected
             if _is_any_iterable(inputs):
@@ -1085,6 +1094,21 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             for i, path in enumerate(edges):
                 new_tasks += self._handle_path(path, inputs, fork_stack + (ForkStackItem(node.id, node_run_id, i),))
         return new_tasks
+
+    def _start_downstream_join(
+        self, node: Fork[Any, Any], join_id: JoinID, node_run_id: NodeRunID, fork_stack: ForkStack
+    ) -> None:
+        join_node = self.graph.nodes.get(join_id)
+        if not isinstance(join_node, Join):
+            raise RuntimeError(
+                f'Map {node.id!r} sets `downstream_join_id={join_id!r}`, but {join_id!r} is not the ID of a join'
+                ' in this graph.'
+            )
+        child_fork_stack = fork_stack + (ForkStackItem(node.id, node_run_id, 0),)
+        fork_run_id, downstream_fork_stack = self._resolve_join_fork_run(join_id, child_fork_stack)
+        self.active_reducers.setdefault(
+            (join_id, fork_run_id), JoinState(join_node.initial_factory(), downstream_fork_stack)
+        )
 
     async def _map_async_iterable(
         self,
