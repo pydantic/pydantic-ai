@@ -1,25 +1,25 @@
 ---
-title: AgentCore Sandbox
+title: Bedrock AgentCore Sandbox
 description: "Run a Pydantic AI agent's commands and file edits in an Amazon Bedrock AgentCore Code Interpreter session instead of on your machine."
 ---
 
-# AgentCore Sandbox
+# Bedrock AgentCore Sandbox
 
 Run your agent's commands and file edits in an isolated [Amazon Bedrock AgentCore Code Interpreter](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/code-interpreter-tool.html) session in your AWS account instead of on your machine.
 
-[Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/agentcore_sandbox/)
+[Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/bedrock_agentcore_sandbox/)
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
-![The model calls Coder, Shell or FileSystem tools such as run_command and edit_file. AgentCoreSandbox's get_workspace hook gives the run an AgentCore Code Interpreter session as ctx.workspace, so each command and file operation goes over the AgentCore API, authenticated with your AWS credentials, and runs in the session's microVM; output comes back to the tool. The first use starts the session, its WorkspaceRef is saved in the message history and on the result, a later run reattaches with it, and destroy(ref) stops it. When session_timeout runs out, 15 minutes by default, the session ends with its files, and a run that names it raises WorkspaceUnavailableError.](../img/harness/agentcore-sandbox.svg)
+![The model calls Coder, Shell or FileSystem tools such as run_command and edit_file. BedrockAgentCoreSandbox's get_workspace hook gives the run an AgentCore Code Interpreter session as ctx.workspace, so each command and file operation goes over the AgentCore API, authenticated with your AWS credentials, and runs in the session's microVM; output comes back to the tool. The first use starts the session, its WorkspaceRef is saved in the message history and on the result, a later run reattaches with it, and destroy(ref) stops it. When session_timeout runs out, 15 minutes by default, the session ends with its files, and a run that names it raises WorkspaceUnavailableError.](../img/harness/bedrock-agentcore-sandbox.svg)
 
 ## Install
 
 ```bash
-pip/uv-add "pydantic-ai-harness[coder,agentcore,anthropic]"
+pip/uv-add "pydantic-ai-harness[coder,bedrock-agentcore,anthropic]"
 ```
 
-The `agentcore` extra installs `boto3`. The `coder` extra is there because the examples use `Coder`; the sandbox itself doesn't need it. The `anthropic` extra is there because the examples use an Anthropic model; swap it for your model provider's extra, and set `ANTHROPIC_API_KEY` for the examples.
+The `bedrock-agentcore` extra installs `boto3`. The `coder` extra is there because the examples use `Coder`; the sandbox itself doesn't need it. The `anthropic` extra is there because the examples use an Anthropic model; swap it for your model provider's extra, and set `ANTHROPIC_API_KEY` for the examples.
 
 AWS credentials and the region come from boto3's usual configuration: environment variables, `~/.aws`, or an instance role. They need the `bedrock-agentcore:StartCodeInterpreterSession`, `bedrock-agentcore:InvokeCodeInterpreter` and `bedrock-agentcore:StopCodeInterpreterSession` permissions.
 
@@ -27,18 +27,18 @@ AWS credentials and the region come from boto3's usual configuration: environmen
 
 ```python {names="defined"}
 from pydantic_ai import Agent
-from pydantic_ai_harness.agentcore_sandbox import AgentCoreSandbox
+from pydantic_ai_harness.bedrock_agentcore_sandbox import BedrockAgentCoreSandbox
 from pydantic_ai_harness.coder import Coder
 
-agent = Agent('{{ anthropic:large }}', capabilities=[AgentCoreSandbox(region_name='us-east-1'), Coder()])
+agent = Agent('{{ anthropic:large }}', capabilities=[BedrockAgentCoreSandbox(region_name='us-east-1'), Coder()])
 result = agent.run_sync('Write a script that prints the first 20 prime numbers, run it, and show me the output.')
 ```
 
 `Coder`'s shell and file tools now run in the session, not on your machine. With `Coder`, `RepoContext` starts the session when the run starts, even without a tool call; use `Coder(repo_context=False)` to start it on the first tool call instead. It keeps running, and billing, after the run ends; see [Clean up](#clean-up).
 
-A session lives for 15 minutes (`session_timeout=900`), counted from its start, not from its last use. AgentCore allows up to `AgentCoreSandbox(session_timeout=28800)`, 8 hours. When it runs out, the session ends and its files go with it: it cannot be resumed.
+A session lives for 15 minutes (`session_timeout=900`), counted from its start, not from its last use. AgentCore allows up to `BedrockAgentCoreSandbox(session_timeout=28800)`, 8 hours. When it runs out, the session ends and its files go with it: it cannot be resumed.
 
-Commands run as `sh -c` and start in the session's home directory, `/opt/amazon/genesis1p-tools/var`. Pass a project directory, such as `AgentCoreSandbox(working_dir='/tmp/project')`, to keep the project apart from it; it is created for you in a new session.
+Commands run as `sh -c` and start in the session's home directory, `/opt/amazon/genesis1p-tools/var`. Pass a project directory, such as `BedrockAgentCoreSandbox(working_dir='/tmp/project')`, to keep the project apart from it; it is created for you in a new session.
 
 The AWS-managed code interpreter, `aws.codeinterpreter.v1`, has Python 3.12 with pip, Node.js and ripgrep, but not git. It runs in sandbox network mode, which reaches Amazon S3 but not the internet, so `pip install` from PyPI fails there. For internet access or your VPC, [create a code interpreter](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/code-interpreter-resource-management.html) in public or VPC network mode and pass its id as `code_interpreter=`.
 
@@ -46,10 +46,10 @@ The AWS-managed code interpreter, `aws.codeinterpreter.v1`, has Python 3.12 with
 
 ```python {names="defined"}
 from pydantic_ai import Agent
-from pydantic_ai_harness.agentcore_sandbox import AgentCoreSandbox
+from pydantic_ai_harness.bedrock_agentcore_sandbox import BedrockAgentCoreSandbox
 from pydantic_ai_harness.coder import Coder
 
-agent = Agent('{{ anthropic:large }}', capabilities=[AgentCoreSandbox(region_name='us-east-1'), Coder()])
+agent = Agent('{{ anthropic:large }}', capabilities=[BedrockAgentCoreSandbox(region_name='us-east-1'), Coder()])
 result = agent.run_sync('Write a script that prints the first 20 prime numbers, run it, and show me the output.')
 
 followup = agent.run_sync('Make the script take the count as an argument.', message_history=result.all_messages())
@@ -63,11 +63,11 @@ For a narrower agent, use [`Shell`](shell.md) and [`FileSystem`](filesystem.md) 
 
 ```python {names="defined"}
 from pydantic_ai import Agent, RunContext
-from pydantic_ai_harness.agentcore_sandbox import AgentCoreSandbox
+from pydantic_ai_harness.bedrock_agentcore_sandbox import BedrockAgentCoreSandbox
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.shell import Shell
 
-agent = Agent('{{ anthropic:large }}', capabilities=[AgentCoreSandbox(region_name='us-east-1'), Shell(), FileSystem()])
+agent = Agent('{{ anthropic:large }}', capabilities=[BedrockAgentCoreSandbox(region_name='us-east-1'), Shell(), FileSystem()])
 
 
 @agent.tool
@@ -91,10 +91,10 @@ To come back to the session without the message history, store the run's workspa
 
 ```python {names="defined"}
 from pydantic_ai import Agent
-from pydantic_ai_harness.agentcore_sandbox import AgentCoreSandbox
+from pydantic_ai_harness.bedrock_agentcore_sandbox import BedrockAgentCoreSandbox
 from pydantic_ai_harness.coder import Coder
 
-agent = Agent('{{ anthropic:large }}', capabilities=[AgentCoreSandbox(region_name='us-east-1'), Coder()])
+agent = Agent('{{ anthropic:large }}', capabilities=[BedrockAgentCoreSandbox(region_name='us-east-1'), Coder()])
 
 result = agent.run_sync('Write a script that prints the first 20 prime numbers, run it, and show me the output.')
 ref = result.workspace.ref  # store this, e.g. in your database
@@ -115,14 +115,14 @@ import asyncio
 
 from pydantic_ai import Agent
 from pydantic_ai.workspaces import Workspace
-from pydantic_ai_harness.agentcore_sandbox import AgentCoreSandbox, AgentCoreSandboxBackend
+from pydantic_ai_harness.bedrock_agentcore_sandbox import BedrockAgentCoreSandbox, BedrockAgentCoreSandboxBackend
 from pydantic_ai_harness.coder import Coder
 
-agent = Agent('{{ anthropic:large }}', capabilities=[AgentCoreSandbox(region_name='us-east-1'), Coder()])
+agent = Agent('{{ anthropic:large }}', capabilities=[BedrockAgentCoreSandbox(region_name='us-east-1'), Coder()])
 
 
 async def main() -> None:
-    backend = AgentCoreSandboxBackend(region_name='us-east-1', working_dir='/tmp/project')
+    backend = BedrockAgentCoreSandboxBackend(region_name='us-east-1', working_dir='/tmp/project')
     try:
         workspace = Workspace(backend)
         await workspace.write_text('calc.py', 'def add(a, b):\n    return a - b\n')
@@ -131,7 +131,7 @@ async def main() -> None:
     finally:
         ref = backend.ref  # set once the session exists
         if ref is not None:
-            await AgentCoreSandbox(region_name='us-east-1').destroy(ref)
+            await BedrockAgentCoreSandbox(region_name='us-east-1').destroy(ref)
 
 
 if __name__ == '__main__':
@@ -146,14 +146,14 @@ The session keeps running, and billing, after the run ends, until its `session_t
 
 ```python {names="defined"}
 from pydantic_ai.workspaces import WorkspaceRef
-from pydantic_ai_harness.agentcore_sandbox import AgentCoreSandbox
+from pydantic_ai_harness.bedrock_agentcore_sandbox import BedrockAgentCoreSandbox
 
 
 async def stop_session(ref: WorkspaceRef) -> None:
-    await AgentCoreSandbox(region_name='us-east-1').destroy(ref)
+    await BedrockAgentCoreSandbox(region_name='us-east-1').destroy(ref)
 ```
 
-`AgentCoreSandbox.backend(ref)` constructs an attached backend without I/O; `destroy(ref)` stops the session by its id without attaching. Stopping a session that has already ended returns quietly.
+`BedrockAgentCoreSandbox.backend(ref)` constructs an attached backend without I/O; `destroy(ref)` stops the session by its id without attaching. Stopping a session that has already ended returns quietly.
 
 A failed run returns no result, so there is no ref to store. To stop its session, clean up in an `on_run_error` hook; `after_run` doesn't run when a run fails:
 
@@ -165,10 +165,10 @@ import anyio
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.run import AgentRunResult
-from pydantic_ai_harness.agentcore_sandbox import AgentCoreSandbox
+from pydantic_ai_harness.bedrock_agentcore_sandbox import BedrockAgentCoreSandbox
 from pydantic_ai_harness.coder import Coder
 
-sandbox = AgentCoreSandbox(region_name='us-east-1')
+sandbox = BedrockAgentCoreSandbox(region_name='us-east-1')
 hooks = Hooks()
 
 
@@ -199,14 +199,14 @@ agent = Agent('{{ anthropic:large }}', capabilities=[sandbox, Coder(), hooks])
 
 `code_interpreter` and `session_timeout` only shape a new session. The other options also apply when you reattach, and `destroy` uses `region_name`.
 
-`AgentCoreSandbox` works under asyncio and Trio: boto3 calls run in worker threads.
+`BedrockAgentCoreSandbox` works under asyncio and Trio: boto3 calls run in worker threads.
 
 ## Durable execution
 
 Install the `temporal` extra too:
 
 ```bash
-pip/uv-add "pydantic-ai-harness[coder,agentcore,anthropic,temporal]"
+pip/uv-add "pydantic-ai-harness[coder,bedrock-agentcore,anthropic,temporal]"
 ```
 
 Run a Temporal dev server on `localhost:7233` first. The agent and workflow must be defined at module level for activity registration.
@@ -217,7 +217,7 @@ import uuid
 
 from pydantic_ai import Agent
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
-from pydantic_ai_harness.agentcore_sandbox import AgentCoreSandbox
+from pydantic_ai_harness.bedrock_agentcore_sandbox import BedrockAgentCoreSandbox
 from pydantic_ai_harness.coder import Coder
 from temporalio import workflow
 from temporalio.client import Client
@@ -225,8 +225,8 @@ from temporalio.worker import Worker
 
 agent = Agent(
     '{{ anthropic:large }}',
-    name='agentcore_coder',
-    capabilities=[AgentCoreSandbox(region_name='us-east-1'), Coder(), TemporalDurability()],
+    name='bedrock_agentcore_coder',
+    capabilities=[BedrockAgentCoreSandbox(region_name='us-east-1'), Coder(), TemporalDurability()],
 )
 
 
@@ -260,10 +260,10 @@ Removing a capability while workflows using it are still running changes their r
 
 ## Telemetry
 
-`AgentCoreSandbox` emits no spans of its own. Core's [instrumentation](../capabilities/instrumentation.md) records the session on the agent run span as `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`, and each command or file operation a tool makes runs inside that tool call's span; operations at run start, such as `RepoContext` loading repo instructions, run in the agent run span. Starting a session also logs `Started AgentCore Code Interpreter session <id>` at INFO on the `pydantic_ai_harness.agentcore_sandbox._backend` logger, so the id is on record even if the run ends before it is stored.
+`BedrockAgentCoreSandbox` emits no spans of its own. Core's [instrumentation](../capabilities/instrumentation.md) records the session on the agent run span as `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`, and each command or file operation a tool makes runs inside that tool call's span; operations at run start, such as `RepoContext` loading repo instructions, run in the agent run span. Starting a session also logs `Started AgentCore Code Interpreter session <id>` at INFO on the `pydantic_ai_harness.bedrock_agentcore_sandbox._backend` logger, so the id is on record even if the run ends before it is stored.
 
 ## API reference
 
-::: pydantic_ai_harness.agentcore_sandbox.AgentCoreSandbox
+::: pydantic_ai_harness.bedrock_agentcore_sandbox.BedrockAgentCoreSandbox
 
-::: pydantic_ai_harness.agentcore_sandbox.AgentCoreSandboxBackend
+::: pydantic_ai_harness.bedrock_agentcore_sandbox.BedrockAgentCoreSandboxBackend

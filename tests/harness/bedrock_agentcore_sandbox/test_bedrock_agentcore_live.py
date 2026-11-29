@@ -5,13 +5,13 @@ written fake could not catch: each test names the assumption the fake encodes th
 against the real service.
 
 Gating:
-  * `agentcore_live` marker separates this tier from the fake-backed tests.
-  * skipped unless `PYDANTIC_AI_HARNESS_AGENTCORE_LIVE=1` opts in and boto3 finds AWS credentials;
+  * `bedrock_agentcore_live` marker separates this tier from the fake-backed tests.
+  * skipped unless `PYDANTIC_AI_HARNESS_BEDROCK_AGENTCORE_LIVE=1` opts in and boto3 finds AWS credentials;
     the gate is `pytest_runtest_setup` in `conftest.py`.
   * every session a test starts is stopped when it ends; the region is `AWS_REGION` (default `us-east-1`).
 
 Run locally:
-`PYDANTIC_AI_HARNESS_AGENTCORE_LIVE=1 uv run pytest -m agentcore_live tests/harness/agentcore_sandbox/`
+`PYDANTIC_AI_HARNESS_BEDROCK_AGENTCORE_LIVE=1 uv run pytest -m bedrock_agentcore_live tests/harness/bedrock_agentcore_sandbox/`
 """
 
 from __future__ import annotations
@@ -29,36 +29,36 @@ from pydantic_ai.workspaces import (
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
-from pydantic_ai_harness.agentcore_sandbox import AgentCoreSandbox, AgentCoreSandboxBackend
+from pydantic_ai_harness.bedrock_agentcore_sandbox import BedrockAgentCoreSandbox, BedrockAgentCoreSandboxBackend
 
 from .._docs_examples import documented_cleanup, python_blocks, run_block
 from .conftest import LIVE_REGION
 
-pytestmark = [pytest.mark.agentcore_live, pytest.mark.anyio]
+pytestmark = [pytest.mark.bedrock_agentcore_live, pytest.mark.anyio]
 
 
 @pytest.fixture
-async def new_backend() -> AsyncIterator[Callable[[], AgentCoreSandboxBackend]]:
+async def new_backend() -> AsyncIterator[Callable[[], BedrockAgentCoreSandboxBackend]]:
     """Build backends in `LIVE_REGION`, and stop every session they started when the test ends."""
-    created: list[AgentCoreSandboxBackend] = []
+    created: list[BedrockAgentCoreSandboxBackend] = []
 
-    def build() -> AgentCoreSandboxBackend:
-        backend = AgentCoreSandboxBackend(region_name=LIVE_REGION, working_dir=f'/tmp/live-{uuid.uuid4().hex}')
+    def build() -> BedrockAgentCoreSandboxBackend:
+        backend = BedrockAgentCoreSandboxBackend(region_name=LIVE_REGION, working_dir=f'/tmp/live-{uuid.uuid4().hex}')
         created.append(backend)
         return backend
 
     yield build
     for backend in created:
         if backend.ref is not None:
-            await AgentCoreSandbox[None](region_name=LIVE_REGION).destroy(backend.ref)
+            await BedrockAgentCoreSandbox[None](region_name=LIVE_REGION).destroy(backend.ref)
 
 
-async def _alive(backend: AgentCoreSandboxBackend, pid: str) -> bool:
+async def _alive(backend: BedrockAgentCoreSandboxBackend, pid: str) -> bool:
     return (await backend.run(['sh', '-c', 'kill -0 "$1" 2>/dev/null', 'sh', pid])).exit_code == 0
 
 
 async def test_a_timeout_stops_the_command_child_and_returns_its_output(
-    new_backend: Callable[[], AgentCoreSandboxBackend],
+    new_backend: Callable[[], BedrockAgentCoreSandboxBackend],
 ) -> None:
     """Fake: `stopTask` kills the child the wrapper `sh -c` runs, and the files hold the output so far."""
     backend = new_backend()
@@ -73,7 +73,7 @@ async def test_a_timeout_stops_the_command_child_and_returns_its_output(
 
 
 async def test_a_command_cancelled_before_its_start_answers_never_runs_on(
-    new_backend: Callable[[], AgentCoreSandboxBackend],
+    new_backend: Callable[[], BedrockAgentCoreSandboxBackend],
 ) -> None:
     """Fake: a start that is still in flight at the deadline is fenced, so the command it started is stopped."""
     backend = new_backend()
@@ -87,7 +87,7 @@ async def test_a_command_cancelled_before_its_start_answers_never_runs_on(
 
 
 async def test_stopping_the_session_mid_command_is_unavailable(
-    new_backend: Callable[[], AgentCoreSandboxBackend],
+    new_backend: Callable[[], BedrockAgentCoreSandboxBackend],
 ) -> None:
     """Fake: AgentCore refuses calls on a stopped session with `ValidationException` saying it is not active."""
     backend = new_backend()
@@ -98,7 +98,7 @@ async def test_stopping_the_session_mid_command_is_unavailable(
     async def stop_soon() -> None:
         # real-wait: lets the live command start before the session is stopped under it
         await anyio.sleep(3)
-        await AgentCoreSandbox[None](region_name=LIVE_REGION).destroy(ref)
+        await BedrockAgentCoreSandbox[None](region_name=LIVE_REGION).destroy(ref)
 
     async with anyio.create_task_group() as group:
         group.start_soon(stop_soon)
@@ -106,19 +106,23 @@ async def test_stopping_the_session_mid_command_is_unavailable(
             await backend.run(['sleep', '60'], timeout=45)
 
 
-async def test_attaching_after_destroy_is_unavailable(new_backend: Callable[[], AgentCoreSandboxBackend]) -> None:
+async def test_attaching_after_destroy_is_unavailable(
+    new_backend: Callable[[], BedrockAgentCoreSandboxBackend],
+) -> None:
     """Fake: an ended session is refused on attach, and destroying it again returns quietly (`ConflictException`)."""
     backend = new_backend()
     await backend.working_dir()
     assert backend.ref is not None
-    capability = AgentCoreSandbox[None](region_name=LIVE_REGION)
+    capability = BedrockAgentCoreSandbox[None](region_name=LIVE_REGION)
     await capability.destroy(backend.ref)
     await capability.destroy(backend.ref)
     with pytest.raises(WorkspaceUnavailableError, match='is not active in this region'):
         await capability.backend(backend.ref).exists('/tmp')
 
 
-async def test_output_over_the_limit_raises_with_previews(new_backend: Callable[[], AgentCoreSandboxBackend]) -> None:
+async def test_output_over_the_limit_raises_with_previews(
+    new_backend: Callable[[], BedrockAgentCoreSandboxBackend],
+) -> None:
     """Fake: the 4 MiB cap is measured on the redirected files, and the previews are their first 64 KiB."""
     backend = new_backend()
     with pytest.raises(WorkspaceOutputLimitError) as caught:
@@ -126,7 +130,9 @@ async def test_output_over_the_limit_raises_with_previews(new_backend: Callable[
     assert (caught.value.stdout, caught.value.stderr) == ('a' * 65536, 'err')
 
 
-async def test_env_values_reach_the_command_as_written(new_backend: Callable[[], AgentCoreSandboxBackend]) -> None:
+async def test_env_values_reach_the_command_as_written(
+    new_backend: Callable[[], BedrockAgentCoreSandboxBackend],
+) -> None:
     """Fake: `env --` passes names and values through, including spaces, `=` and quotes."""
     backend = new_backend()
     value = 'a b = "c" $HOME'
@@ -135,7 +141,7 @@ async def test_env_values_reach_the_command_as_written(new_backend: Callable[[],
 
 
 async def test_a_failing_program_is_reported_from_its_traceback(
-    new_backend: Callable[[], AgentCoreSandboxBackend],
+    new_backend: Callable[[], BedrockAgentCoreSandboxBackend],
 ) -> None:
     """Fake: an exception `executeCode` raises comes back as `isError` with the traceback as text content."""
     backend = new_backend()
@@ -143,7 +149,7 @@ async def test_a_failing_program_is_reported_from_its_traceback(
         await backend.read_bytes('/tmp/bad\x00name')
 
 
-_DOCS_BLOCKS = python_blocks('docs/harness/agentcore-sandbox.md')
+_DOCS_BLOCKS = python_blocks('docs/harness/bedrock-agentcore-sandbox.md')
 
 
 @pytest.mark.parametrize('example', [pytest.param(block, id=f'line {block.start_line}') for block in _DOCS_BLOCKS])

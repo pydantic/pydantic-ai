@@ -77,20 +77,22 @@ if TYPE_CHECKING:
 
     from pydantic_ai.workspaces import WorkspaceCommand
 
-__all__ = ('AgentCoreSandboxBackend',)
+__all__ = ('BedrockAgentCoreSandboxBackend',)
 
 try:
     import boto3
     from botocore.config import Config
     from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError
 except ImportError as _import_error:
-    raise ImportError('Install `pydantic-ai-harness[agentcore]` to use AgentCoreSandbox.') from _import_error
+    raise ImportError(
+        'Install `pydantic-ai-harness[bedrock-agentcore]` to use BedrockAgentCoreSandbox.'
+    ) from _import_error
 
 logger = logging.getLogger(__name__)
 
 _T = TypeVar('_T')
 
-PROVIDER = 'agentcore'
+PROVIDER = 'bedrock-agentcore'
 DEFAULT_CODE_INTERPRETER = 'aws.codeinterpreter.v1'
 # AgentCore's own default, and the most it allows (8 hours).
 DEFAULT_SESSION_TIMEOUT = 900
@@ -395,13 +397,13 @@ def _decode(encoded: str) -> str:
     return base64.b64decode(encoded).decode(errors='replace')
 
 
-class AgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem, SupportsRealpath):
+class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem, SupportsRealpath):
     """An [Amazon Bedrock AgentCore Code Interpreter](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/code-interpreter-tool.html) session as a Pydantic AI [`WorkspaceBackend`][pydantic_ai.workspaces.WorkspaceBackend].
 
     Commands and file operations run inside the session's microVM, not on the host.
 
     Building one does no I/O. The first operation starts a session, or attaches to the one `ref`
-    names. The backend does not stop the session: `AgentCoreSandbox.destroy(ref)` does, or it ends
+    names. The backend does not stop the session: `BedrockAgentCoreSandbox.destroy(ref)` does, or it ends
     on its own when `session_timeout` runs out. A session that has ended cannot be resumed.
 
     Each command runs as a background task under `sh -c`, with its output redirected to files that

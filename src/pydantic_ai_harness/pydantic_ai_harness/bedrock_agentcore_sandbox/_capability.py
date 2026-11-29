@@ -18,18 +18,18 @@ from pydantic_ai_harness._workspace_provider import (
     check_working_dir,
     reject_defer_loading,
 )
-from pydantic_ai_harness.agentcore_sandbox._backend import (
+from pydantic_ai_harness.bedrock_agentcore_sandbox._backend import (
     DEFAULT_CODE_INTERPRETER,
     DEFAULT_SESSION_TIMEOUT,
     MAX_SESSION_TIMEOUT,
     PROVIDER,
-    AgentCoreSandboxBackend,
+    BedrockAgentCoreSandboxBackend,
     stop_session,
 )
 
 
 @dataclass(kw_only=True)
-class AgentCoreSandbox(AbstractCapability[AgentDepsT]):
+class BedrockAgentCoreSandbox(AbstractCapability[AgentDepsT]):
     """Supply an isolated [Amazon Bedrock AgentCore Code Interpreter](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/code-interpreter-tool.html) session as the run's workspace.
 
     A run with no reference starts a fresh session on first use; pass a `WorkspaceRef` to attach to
@@ -84,7 +84,7 @@ class AgentCoreSandbox(AbstractCapability[AgentDepsT]):
     See [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of]."""
 
     def __post_init__(self) -> None:
-        reject_defer_loading('AgentCoreSandbox', self.defer_loading)
+        reject_defer_loading('BedrockAgentCoreSandbox', self.defer_loading)
         check_integer('session_timeout', self.session_timeout)
         if self.session_timeout > MAX_SESSION_TIMEOUT:
             raise UserError(f'session_timeout must be at most {MAX_SESSION_TIMEOUT}, got {self.session_timeout!r}.')
@@ -95,9 +95,9 @@ class AgentCoreSandbox(AbstractCapability[AgentDepsT]):
         except (TypeError, ValueError) as error:
             raise UserError(f'`env`: {error}.') from None
 
-    def backend(self, ref: WorkspaceRef) -> AgentCoreSandboxBackend:
+    def backend(self, ref: WorkspaceRef) -> BedrockAgentCoreSandboxBackend:
         """Attach lazily to a running session."""
-        return AgentCoreSandboxBackend(
+        return BedrockAgentCoreSandboxBackend(
             ref=ref, region_name=self.region_name, working_dir=self.working_dir, env=self.env
         )
 
@@ -110,11 +110,11 @@ class AgentCoreSandbox(AbstractCapability[AgentDepsT]):
         del ctx
         return with_authority(self._run_backend(ref), self.authority, self.path_authority)
 
-    def _run_backend(self, ref: WorkspaceRef | None) -> AgentCoreSandboxBackend | None:
+    def _run_backend(self, ref: WorkspaceRef | None) -> BedrockAgentCoreSandboxBackend | None:
         """Build the backend for this run. No I/O here: it starts or attaches on first use."""
         if ref is not None and ref.provider != PROVIDER:
             return None
-        return AgentCoreSandboxBackend(
+        return BedrockAgentCoreSandboxBackend(
             ref=ref,
             region_name=self.region_name,
             code_interpreter=self.code_interpreter,

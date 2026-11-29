@@ -1,4 +1,4 @@
-"""Shared fixtures for AgentCoreSandbox tests."""
+"""Shared fixtures for BedrockAgentCoreSandbox tests."""
 
 from __future__ import annotations
 
@@ -15,7 +15,12 @@ _HAS_BOTO3 = importlib.util.find_spec('boto3') is not None
 collect_ignore = (
     []
     if _HAS_BOTO3
-    else ['test_agentcore_live.py', 'test_agentcore_sandbox.py', 'test_backend.py', 'test_conformance.py']
+    else [
+        'test_bedrock_agentcore_live.py',
+        'test_bedrock_agentcore_sandbox.py',
+        'test_backend.py',
+        'test_conformance.py',
+    ]
 )
 
 # AWS region of the live tier; the session it starts lives there.
@@ -34,17 +39,19 @@ def _has_aws_credentials() -> bool:  # pragma: no cover - live job
 def pytest_runtest_setup(item: pytest.Item) -> None:
     """Gate the live tier, before any live fixture can start a session.
 
-    It runs only with `PYDANTIC_AI_HARNESS_AGENTCORE_LIVE=1` and AWS credentials boto3 can find.
-    Otherwise it skips, unless `AGENTCORE_REQUIRE_LIVE=1`, where missing credentials fail instead:
+    It runs only with `PYDANTIC_AI_HARNESS_BEDROCK_AGENTCORE_LIVE=1` and AWS credentials boto3 can find.
+    Otherwise it skips, unless `BEDROCK_AGENTCORE_REQUIRE_LIVE=1`, where missing credentials fail instead:
     a live job that tested nothing must not pass as a silent skip.
     """
-    if item.get_closest_marker('agentcore_live') is None:
+    if item.get_closest_marker('bedrock_agentcore_live') is None:
         return
-    if os.getenv('PYDANTIC_AI_HARNESS_AGENTCORE_LIVE') == '1' and _has_aws_credentials():  # pragma: no cover - live job
+    if (
+        os.getenv('PYDANTIC_AI_HARNESS_BEDROCK_AGENTCORE_LIVE') == '1' and _has_aws_credentials()
+    ):  # pragma: no cover - live job
         return
-    reason = 'requires PYDANTIC_AI_HARNESS_AGENTCORE_LIVE=1 and AWS credentials'
-    if os.getenv('AGENTCORE_REQUIRE_LIVE') == '1':  # pragma: no cover - live job
-        pytest.fail(f'AGENTCORE_REQUIRE_LIVE=1 but the live tier cannot run: it {reason}.')
+    reason = 'requires PYDANTIC_AI_HARNESS_BEDROCK_AGENTCORE_LIVE=1 and AWS credentials'
+    if os.getenv('BEDROCK_AGENTCORE_REQUIRE_LIVE') == '1':  # pragma: no cover - live job
+        pytest.fail(f'BEDROCK_AGENTCORE_REQUIRE_LIVE=1 but the live tier cannot run: it {reason}.')
     pytest.skip(reason)
 
 
@@ -57,18 +64,18 @@ class _PoisonedBoto3(types.ModuleType):
 
     def __getattr__(self, name: str) -> object:  # pragma: no cover - tripwire, hit only by a misbehaving test
         raise AssertionError(
-            'An agentcore_sandbox unit test touched the real `boto3` package. '
-            'Use the `fake_agentcore` fixture, or mark the test `agentcore_live`.'
+            'An bedrock_agentcore_sandbox unit test touched the real `boto3` package. '
+            'Use the `fake_agentcore` fixture, or mark the test `bedrock_agentcore_live`.'
         )
 
 
 @pytest.fixture(autouse=True)
 def _no_real_boto3(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Poison `boto3` for every test here except the opt-in live tier."""
-    if 'agentcore_live' in request.keywords:  # pragma: no cover - live tier runs without coverage
+    if 'bedrock_agentcore_live' in request.keywords:  # pragma: no cover - live tier runs without coverage
         yield
         return
-    monkeypatch.setattr('pydantic_ai_harness.agentcore_sandbox._backend.boto3', _PoisonedBoto3('boto3'))
+    monkeypatch.setattr('pydantic_ai_harness.bedrock_agentcore_sandbox._backend.boto3', _PoisonedBoto3('boto3'))
     yield
 
 
@@ -78,9 +85,9 @@ if _HAS_BOTO3:  # pragma: no branch - the fixture cannot be defined without its 
     def fake_agentcore(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[FakeAgentCore]:
         """Swap `boto3` for the fake, whose sessions run commands and code in a temporary host directory."""
         fake = FakeAgentCore(home=tmp_path.resolve())
-        monkeypatch.setattr('pydantic_ai_harness.agentcore_sandbox._backend.boto3', fake.module)
+        monkeypatch.setattr('pydantic_ai_harness.bedrock_agentcore_sandbox._backend.boto3', fake.module)
         # Nothing here waits on a real service.
-        monkeypatch.setattr('pydantic_ai_harness.agentcore_sandbox._backend._POLL_INTERVAL', 0.01)
+        monkeypatch.setattr('pydantic_ai_harness.bedrock_agentcore_sandbox._backend._POLL_INTERVAL', 0.01)
         try:
             yield fake
         finally:

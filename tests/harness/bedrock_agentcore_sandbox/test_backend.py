@@ -1,4 +1,4 @@
-"""`AgentCoreSandboxBackend` behavior over the fake client, beyond what the conformance suite checks."""
+"""`BedrockAgentCoreSandboxBackend` behavior over the fake client, beyond what the conformance suite checks."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from pydantic_ai.workspaces import (
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
-from pydantic_ai_harness.agentcore_sandbox import AgentCoreSandboxBackend
+from pydantic_ai_harness.bedrock_agentcore_sandbox import BedrockAgentCoreSandboxBackend
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .fake_agentcore import FakeAgentCore, Hold, client_error
@@ -31,33 +31,33 @@ from .fake_agentcore import FakeAgentCore, Hold, client_error
 @pytest.mark.parametrize(
     ('ref', 'message'),
     [
-        (WorkspaceRef(provider='e2b', id='x'), "unsupported workspace provider 'e2b'; expected 'agentcore'"),
+        (WorkspaceRef(provider='e2b', id='x'), "unsupported workspace provider 'e2b'; expected 'bedrock-agentcore'"),
         (
-            WorkspaceRef(provider='agentcore', id='no-slash'),
+            WorkspaceRef(provider='bedrock-agentcore', id='no-slash'),
             "must be '<code interpreter>/<session id>', got 'no-slash'",
         ),
-        (WorkspaceRef(provider='agentcore', id='interpreter/'), "got 'interpreter/'"),
+        (WorkspaceRef(provider='bedrock-agentcore', id='interpreter/'), "got 'interpreter/'"),
     ],
 )
 def test_an_invalid_ref_fails_at_construction(ref: WorkspaceRef, message: str) -> None:
     with pytest.raises(ValueError, match=re.escape(message)):
-        AgentCoreSandboxBackend(ref=ref)
+        BedrockAgentCoreSandboxBackend(ref=ref)
 
 
 @pytest.mark.parametrize('session_timeout', [0, 28_801, 1.5, True])
 def test_an_invalid_session_timeout_fails_at_construction(session_timeout: object) -> None:
     with pytest.raises(ValueError, match='session_timeout must be an integer from 1 to 28800'):
-        AgentCoreSandboxBackend(session_timeout=session_timeout)  # pyright: ignore[reportArgumentType]
+        BedrockAgentCoreSandboxBackend(session_timeout=session_timeout)  # pyright: ignore[reportArgumentType]
 
 
 def test_an_arn_ref_keeps_the_whole_code_interpreter() -> None:
     arn = 'arn:aws:bedrock-agentcore:us-east-1:123456789012:code-interpreter/my-interpreter-abc'
-    ref = WorkspaceRef(provider='agentcore', id=f'{arn}/session1')
-    assert AgentCoreSandboxBackend(ref=ref).ref == ref
+    ref = WorkspaceRef(provider='bedrock-agentcore', id=f'{arn}/session1')
+    assert BedrockAgentCoreSandboxBackend(ref=ref).ref == ref
 
 
 async def test_calls_a_second_attempt_would_change_make_only_one(fake_agentcore: FakeAgentCore) -> None:
-    backend = AgentCoreSandboxBackend(region_name='us-west-2')
+    backend = BedrockAgentCoreSandboxBackend(region_name='us-west-2')
     path = str(fake_agentcore.home / 'file')
     await backend.write_bytes(path, b'data')
     assert await backend.read_bytes(path) == b'data'
@@ -99,13 +99,13 @@ async def test_calls_a_second_attempt_would_change_make_only_one(fake_agentcore:
 
 @pytest.mark.parametrize('anyio_backend', ['trio'])
 async def test_works_on_trio(fake_agentcore: FakeAgentCore) -> None:
-    backend = AgentCoreSandboxBackend()
+    backend = BedrockAgentCoreSandboxBackend()
     assert (await backend.run(['printf', 'trio'])).stdout == 'trio'
     assert backend.ref is not None
 
 
 async def test_concurrent_first_use_starts_one_session(fake_agentcore: FakeAgentCore) -> None:
-    backend = AgentCoreSandboxBackend()
+    backend = BedrockAgentCoreSandboxBackend()
     async with anyio.create_task_group() as group:
         for _ in range(3):
             group.start_soon(backend.working_dir)
@@ -130,7 +130,7 @@ async def test_a_start_that_cannot_succeed_is_unavailable(
     fake_agentcore: FakeAgentCore, error: Exception, message: str
 ) -> None:
     fake_agentcore.queue('start', error)
-    backend = AgentCoreSandboxBackend()
+    backend = BedrockAgentCoreSandboxBackend()
     with pytest.raises(WorkspaceUnavailableError, match=message):
         await backend.working_dir()
     assert backend.ref is None
@@ -138,13 +138,13 @@ async def test_a_start_that_cannot_succeed_is_unavailable(
 
 async def test_an_unknown_code_interpreter_is_unavailable(fake_agentcore: FakeAgentCore) -> None:
     with pytest.raises(WorkspaceUnavailableError, match='Code Interpreter not found: missing'):
-        await AgentCoreSandboxBackend(code_interpreter='missing').working_dir()
+        await BedrockAgentCoreSandboxBackend(code_interpreter='missing').working_dir()
 
 
 async def test_a_transient_start_failure_propagates_and_a_retry_starts_a_session(fake_agentcore: FakeAgentCore) -> None:
     throttled = client_error('ThrottlingException', 'slow down', 'StartCodeInterpreterSession')
     fake_agentcore.queue('start', throttled)
-    backend = AgentCoreSandboxBackend()
+    backend = BedrockAgentCoreSandboxBackend()
     with pytest.raises(ClientError, match='slow down'):
         await backend.working_dir()
     await backend.working_dir()
@@ -152,7 +152,7 @@ async def test_a_transient_start_failure_propagates_and_a_retry_starts_a_session
 
 
 async def test_transient_invoke_failures_propagate_unchanged(fake_agentcore: FakeAgentCore) -> None:
-    backend = AgentCoreSandboxBackend()
+    backend = BedrockAgentCoreSandboxBackend()
     await backend.working_dir()
     fake_agentcore.queue('executeCode', client_error('InternalServerException', 'try again'))
     with pytest.raises(ClientError, match='try again'):
@@ -164,18 +164,18 @@ async def test_transient_invoke_failures_propagate_unchanged(fake_agentcore: Fak
 
 
 async def test_an_attached_session_must_have_the_working_dir(fake_agentcore: FakeAgentCore) -> None:
-    session = AgentCoreSandboxBackend()
+    session = BedrockAgentCoreSandboxBackend()
     await session.working_dir()
     assert session.ref is not None
     missing = str(fake_agentcore.home / 'missing')
-    attached = AgentCoreSandboxBackend(ref=session.ref, working_dir=missing)
+    attached = BedrockAgentCoreSandboxBackend(ref=session.ref, working_dir=missing)
     with pytest.raises(WorkspaceError, match=re.escape(f'working_dir {missing!r} does not exist')):
         await attached.working_dir()
     assert not (fake_agentcore.home / 'missing').exists()
 
 
 async def test_a_session_that_ended_under_a_held_backend_is_unavailable(fake_agentcore: FakeAgentCore) -> None:
-    backend = AgentCoreSandboxBackend()
+    backend = BedrockAgentCoreSandboxBackend()
     note = str(fake_agentcore.home / 'note.txt')
     await backend.write_bytes(note, b'kept')
     [session] = fake_agentcore.sessions.values()
@@ -189,14 +189,14 @@ async def test_a_session_that_ended_under_a_held_backend_is_unavailable(fake_age
 
 async def test_a_started_session_creates_the_working_dir(fake_agentcore: FakeAgentCore) -> None:
     work = fake_agentcore.home / 'a' / 'b'
-    backend = AgentCoreSandboxBackend(working_dir=str(work))
+    backend = BedrockAgentCoreSandboxBackend(working_dir=str(work))
     assert await backend.working_dir() == str(work)
     assert (await backend.run(['pwd'])).stdout == f'{work}\n'
 
 
 async def test_a_command_whose_working_dir_was_removed_fails(fake_agentcore: FakeAgentCore) -> None:
     work = fake_agentcore.home / 'work'
-    backend = AgentCoreSandboxBackend(working_dir=str(work))
+    backend = BedrockAgentCoreSandboxBackend(working_dir=str(work))
     await backend.working_dir()
     work.rmdir()
     with pytest.raises(WorkspaceError, match='no longer exists in AgentCore session'):
@@ -206,10 +206,10 @@ async def test_a_command_whose_working_dir_was_removed_fails(fake_agentcore: Fak
 async def test_output_over_the_limit_raises_with_its_beginning(
     fake_agentcore: FakeAgentCore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr('pydantic_ai_harness.agentcore_sandbox._backend._MAX_OUTPUT_BYTES', 8)
-    monkeypatch.setattr('pydantic_ai_harness.agentcore_sandbox._backend._READ_CHUNK_BYTES', 4)
-    monkeypatch.setattr('pydantic_ai_harness.agentcore_sandbox._backend._OUTPUT_PREVIEW_BYTES', 4)
-    backend = AgentCoreSandboxBackend()
+    monkeypatch.setattr('pydantic_ai_harness.bedrock_agentcore_sandbox._backend._MAX_OUTPUT_BYTES', 8)
+    monkeypatch.setattr('pydantic_ai_harness.bedrock_agentcore_sandbox._backend._READ_CHUNK_BYTES', 4)
+    monkeypatch.setattr('pydantic_ai_harness.bedrock_agentcore_sandbox._backend._OUTPUT_PREVIEW_BYTES', 4)
+    backend = BedrockAgentCoreSandboxBackend()
     with pytest.raises(WorkspaceOutputLimitError) as caught:
         await backend.run(['sh', '-c', 'printf 0123456789; printf abcdef >&2'])
     assert (caught.value.stdout, caught.value.stderr, caught.value.limit) == ('0123', 'abcd', 8)
@@ -218,10 +218,10 @@ async def test_output_over_the_limit_raises_with_its_beginning(
 async def test_output_a_background_process_adds_after_the_exit_is_capped(
     fake_agentcore: FakeAgentCore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr('pydantic_ai_harness.agentcore_sandbox._backend._MAX_OUTPUT_BYTES', 8)
-    monkeypatch.setattr('pydantic_ai_harness.agentcore_sandbox._backend._READ_CHUNK_BYTES', 4)
-    monkeypatch.setattr('pydantic_ai_harness.agentcore_sandbox._backend._OUTPUT_PREVIEW_BYTES', 4)
-    backend = AgentCoreSandboxBackend()
+    monkeypatch.setattr('pydantic_ai_harness.bedrock_agentcore_sandbox._backend._MAX_OUTPUT_BYTES', 8)
+    monkeypatch.setattr('pydantic_ai_harness.bedrock_agentcore_sandbox._backend._READ_CHUNK_BYTES', 4)
+    monkeypatch.setattr('pydantic_ai_harness.bedrock_agentcore_sandbox._backend._OUTPUT_PREVIEW_BYTES', 4)
+    backend = BedrockAgentCoreSandboxBackend()
     await backend.working_dir()
     go, written = fake_agentcore.home / 'go', fake_agentcore.home / 'written'
     os.mkfifo(go)
@@ -266,7 +266,7 @@ async def test_a_command_that_replaces_its_output_file_fails_without_blocking_th
 ) -> None:
     # The command directory takes its name from this id, which the command needs to swap the file.
     directory = _pin_command_directory(monkeypatch)
-    backend = AgentCoreSandboxBackend()
+    backend = BedrockAgentCoreSandboxBackend()
     # Without the regular-file check, the kernel's `open` of the FIFO waits for a writer that never comes.
     with pytest.raises(WorkspaceError, match='replaced an output file'):
         await backend.run(['sh', '-c', 'rm -f -- "$1"; mkfifo -- "$1"; echo swapped >&2', 'sh', f'{directory}/out'])
@@ -278,7 +278,7 @@ async def test_a_timed_out_command_that_replaced_its_output_file_still_reports_t
     fake_agentcore: FakeAgentCore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     directory = _pin_command_directory(monkeypatch)
-    backend = AgentCoreSandboxBackend()
+    backend = BedrockAgentCoreSandboxBackend()
     await backend.working_dir()
     ready = fake_agentcore.home / 'ready'
     os.mkfifo(ready)
@@ -319,9 +319,9 @@ async def test_a_timed_out_command_that_replaced_its_output_file_still_reports_t
 async def test_files_and_output_travel_in_chunks(
     fake_agentcore: FakeAgentCore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr('pydantic_ai_harness.agentcore_sandbox._backend._READ_CHUNK_BYTES', 4)
-    monkeypatch.setattr('pydantic_ai_harness.agentcore_sandbox._backend._WRITE_CHUNK_BYTES', 3)
-    backend = AgentCoreSandboxBackend()
+    monkeypatch.setattr('pydantic_ai_harness.bedrock_agentcore_sandbox._backend._READ_CHUNK_BYTES', 4)
+    monkeypatch.setattr('pydantic_ai_harness.bedrock_agentcore_sandbox._backend._WRITE_CHUNK_BYTES', 3)
+    backend = BedrockAgentCoreSandboxBackend()
     path = str(fake_agentcore.home / 'chunked.bin')
     fake_agentcore.calls.clear()
     await backend.write_bytes(path, b'0123456789')
@@ -332,12 +332,12 @@ async def test_files_and_output_travel_in_chunks(
 
 async def test_an_empty_write_creates_the_file(fake_agentcore: FakeAgentCore) -> None:
     path = fake_agentcore.home / 'empty'
-    await AgentCoreSandboxBackend().write_bytes(str(path), b'')
+    await BedrockAgentCoreSandboxBackend().write_bytes(str(path), b'')
     assert path.read_bytes() == b''
 
 
 async def test_a_timeout_returns_the_partial_output_and_stops_the_task(fake_agentcore: FakeAgentCore) -> None:
-    backend = AgentCoreSandboxBackend()
+    backend = BedrockAgentCoreSandboxBackend()
     await backend.working_dir()
     ready = fake_agentcore.home / 'ready'
     os.mkfifo(ready)
@@ -374,7 +374,7 @@ async def test_a_timeout_returns_the_partial_output_and_stops_the_task(fake_agen
 
 
 async def test_a_failed_start_still_cleans_up(fake_agentcore: FakeAgentCore) -> None:
-    backend = AgentCoreSandboxBackend()
+    backend = BedrockAgentCoreSandboxBackend()
     await backend.working_dir()
     fake_agentcore.queue('startCommandExecution', client_error('ThrottlingException', 'slow down'))
     with pytest.raises(ClientError, match='slow down'):
@@ -383,7 +383,7 @@ async def test_a_failed_start_still_cleans_up(fake_agentcore: FakeAgentCore) -> 
 
 
 async def test_unexpected_service_replies_are_workspace_errors(fake_agentcore: FakeAgentCore) -> None:
-    backend = AgentCoreSandboxBackend()
+    backend = BedrockAgentCoreSandboxBackend()
     await backend.working_dir()
 
     fake_agentcore.queue_task('startCommandExecution', taskStatus='submitted')
@@ -409,7 +409,7 @@ async def test_unexpected_service_replies_are_workspace_errors(fake_agentcore: F
 
 
 async def test_a_command_that_left_no_exit_code_fails(fake_agentcore: FakeAgentCore) -> None:
-    backend = AgentCoreSandboxBackend()
+    backend = BedrockAgentCoreSandboxBackend()
     await backend.working_dir()
     fake_agentcore.queue_code_reply(
         '{"ok": {"exit_code": null, "size": 0, "out": null, "err": null, "replaced": false}}'
@@ -420,11 +420,11 @@ async def test_a_command_that_left_no_exit_code_fails(fake_agentcore: FakeAgentC
 
 async def test_a_program_that_fails_outside_the_filesystem_is_a_workspace_error(fake_agentcore: FakeAgentCore) -> None:
     with pytest.raises(WorkspaceError, match=r'(?s)AgentCore executeCode failed: .*ValueError: .*embedded null'):
-        await AgentCoreSandboxBackend().read_bytes('/tmp/bad\x00name')
+        await BedrockAgentCoreSandboxBackend().read_bytes('/tmp/bad\x00name')
 
 
 async def test_a_refused_call_in_a_live_session_fails_only_that_call(fake_agentcore: FakeAgentCore) -> None:
-    backend = AgentCoreSandboxBackend()
+    backend = BedrockAgentCoreSandboxBackend()
     await backend.working_dir()
     fake_agentcore.queue('startCommandExecution', client_error('ValidationException', 'command is too long'))
     with pytest.raises(WorkspaceError, match=r'AgentCore refused the request: .*command is too long') as caught:
@@ -435,12 +435,12 @@ async def test_a_refused_call_in_a_live_session_fails_only_that_call(fake_agentc
 
 async def test_an_invalid_command_env_fails_before_running(fake_agentcore: FakeAgentCore) -> None:
     with pytest.raises(ValueError, match='env keys must be non-empty without `=`'):
-        await AgentCoreSandboxBackend().run(['true'], env={'A=B': 'x'})
+        await BedrockAgentCoreSandboxBackend().run(['true'], env={'A=B': 'x'})
     assert not fake_agentcore.calls
 
 
 async def test_small_output_comes_back_with_the_exit_code(fake_agentcore: FakeAgentCore) -> None:
-    backend = AgentCoreSandboxBackend()
+    backend = BedrockAgentCoreSandboxBackend()
     await backend.working_dir()
     fake_agentcore.calls.clear()
     assert (await backend.run(['sh', '-c', 'printf out; printf err >&2; exit 4'])).exit_code == 4
@@ -450,7 +450,7 @@ async def test_small_output_comes_back_with_the_exit_code(fake_agentcore: FakeAg
 
 async def test_a_cancel_during_a_slow_start_still_stops_the_command(fake_agentcore: FakeAgentCore) -> None:
     """The caller is cancelled while AgentCore has started the command but not yet answered with its task id."""
-    backend = AgentCoreSandboxBackend()
+    backend = BedrockAgentCoreSandboxBackend()
     await backend.working_dir()
     await _cancel_when_reached(fake_agentcore.hold('startCommandExecution'), lambda: backend.run(['sleep', '30']))
     assert 'stopTask' in fake_agentcore.calls
@@ -460,7 +460,7 @@ async def test_a_cancel_during_a_slow_start_still_stops_the_command(fake_agentco
 
 async def test_a_native_cancel_during_a_slow_start_still_stops_the_command(fake_agentcore: FakeAgentCore) -> None:
     """`Task.cancel()` passes AnyIO shields, so the start runs to its end in a task of its own."""
-    backend = AgentCoreSandboxBackend()
+    backend = BedrockAgentCoreSandboxBackend()
     await backend.working_dir()
     [session] = fake_agentcore.sessions.values()
     hold = fake_agentcore.hold('startCommandExecution')
@@ -486,7 +486,7 @@ async def test_a_native_cancel_during_a_slow_start_still_stops_the_command(fake_
 async def test_a_failed_stop_still_reads_the_output_and_cleans_up(
     fake_agentcore: FakeAgentCore, error: Exception
 ) -> None:
-    backend = AgentCoreSandboxBackend()
+    backend = BedrockAgentCoreSandboxBackend()
     await backend.working_dir()
     fake_agentcore.queue('stopTask', error)
     await _cancel_when_reached(fake_agentcore.hold('startCommandExecution'), lambda: backend.run(['sleep', '30']))
@@ -495,7 +495,7 @@ async def test_a_failed_stop_still_reads_the_output_and_cleans_up(
 
 async def test_stopping_a_task_that_already_ended_still_cleans_up(fake_agentcore: FakeAgentCore) -> None:
     """The caller is cancelled after the command ended but before a poll saw it, so AgentCore refuses the stop."""
-    backend = AgentCoreSandboxBackend()
+    backend = BedrockAgentCoreSandboxBackend()
     await backend.working_dir()
     [session] = fake_agentcore.sessions.values()
     # The first poll must not see the command finished, or nothing would be cancelled; a queued reply is held too.

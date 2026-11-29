@@ -18,7 +18,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import AuthorityWorkspace, Workspace, WorkspaceRef, WorkspaceUnavailableError
-from pydantic_ai_harness.agentcore_sandbox import AgentCoreSandbox, AgentCoreSandboxBackend
+from pydantic_ai_harness.bedrock_agentcore_sandbox import BedrockAgentCoreSandbox, BedrockAgentCoreSandboxBackend
 from pydantic_ai_harness.coder import Coder
 
 from .._tool_calls import call_tools
@@ -32,22 +32,24 @@ def _ctx() -> RunContext[None]:
 def test_root_package_exports_the_capability_and_backend() -> None:
     import pydantic_ai_harness
 
-    assert pydantic_ai_harness.AgentCoreSandbox is AgentCoreSandbox
-    assert pydantic_ai_harness.AgentCoreSandboxBackend is AgentCoreSandboxBackend
-    assert {'AgentCoreSandbox', 'AgentCoreSandboxBackend'} <= set(pydantic_ai_harness.__all__)
+    assert pydantic_ai_harness.BedrockAgentCoreSandbox is BedrockAgentCoreSandbox
+    assert pydantic_ai_harness.BedrockAgentCoreSandboxBackend is BedrockAgentCoreSandboxBackend
+    assert {'BedrockAgentCoreSandbox', 'BedrockAgentCoreSandboxBackend'} <= set(pydantic_ai_harness.__all__)
 
 
-def test_missing_agentcore_extra_has_an_install_hint(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_bedrock_agentcore_extra_has_an_install_hint(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, 'boto3', None)
-    for name in [name for name in sys.modules if name.startswith('pydantic_ai_harness.agentcore_sandbox')]:
+    for name in [name for name in sys.modules if name.startswith('pydantic_ai_harness.bedrock_agentcore_sandbox')]:
         monkeypatch.delitem(sys.modules, name)
-    with pytest.raises(ImportError, match=r'^Install `pydantic-ai-harness\[agentcore\]` to use AgentCoreSandbox\.$'):
-        importlib.import_module('pydantic_ai_harness.agentcore_sandbox')
+    with pytest.raises(
+        ImportError, match=r'^Install `pydantic-ai-harness\[bedrock-agentcore\]` to use BedrockAgentCoreSandbox\.$'
+    ):
+        importlib.import_module('pydantic_ai_harness.bedrock_agentcore_sandbox')
 
 
 def test_env_is_not_shown_in_repr() -> None:
     secret = 'sensitive-credential-value'
-    assert secret not in repr(AgentCoreSandbox(env={'TOKEN': secret}))
+    assert secret not in repr(BedrockAgentCoreSandbox(env={'TOKEN': secret}))
 
 
 @pytest.mark.parametrize(
@@ -59,7 +61,7 @@ def test_env_is_not_shown_in_repr() -> None:
         ({'session_timeout': 28_801}, 'session_timeout must be at most 28800, got 28801'),
         ({'env': {'PORT': 3000}}, '`env`: env keys and values must be strings.'),
         ({'env': {'A=B': 'x'}}, '`env`: env keys must be non-empty without `=` or NUL'),
-        ({'defer_loading': True}, '`AgentCoreSandbox` does not support `defer_loading=True`'),
+        ({'defer_loading': True}, '`BedrockAgentCoreSandbox` does not support `defer_loading=True`'),
         (
             {'path_authority': {'~/repo': 'none'}},
             "`path_authority` paths are paths on the sandbox or host, so `~` is not expanded: got '~/repo'",
@@ -68,28 +70,30 @@ def test_env_is_not_shown_in_repr() -> None:
 )
 def test_invalid_settings_fail_at_construction(settings: dict[str, object], message: str) -> None:
     with pytest.raises(UserError, match=re.escape(message)):
-        AgentCoreSandbox(**settings)  # pyright: ignore[reportArgumentType]
+        BedrockAgentCoreSandbox(**settings)  # pyright: ignore[reportArgumentType]
 
 
 def test_capability_declines_a_foreign_reference() -> None:
-    assert AgentCoreSandbox[None]().get_workspace(_ctx(), ref=WorkspaceRef(provider='e2b', id='x')) is None
+    assert BedrockAgentCoreSandbox[None]().get_workspace(_ctx(), ref=WorkspaceRef(provider='e2b', id='x')) is None
 
 
 def test_capability_attaches_to_its_own_reference() -> None:
-    ref = WorkspaceRef(provider='agentcore', id='my-interpreter-abc/session1')
-    backend = AgentCoreSandbox[None]().get_workspace(_ctx(), ref=ref)
-    assert isinstance(backend, AgentCoreSandboxBackend)
+    ref = WorkspaceRef(provider='bedrock-agentcore', id='my-interpreter-abc/session1')
+    backend = BedrockAgentCoreSandbox[None]().get_workspace(_ctx(), ref=ref)
+    assert isinstance(backend, BedrockAgentCoreSandboxBackend)
     assert backend.ref == ref
-    assert AgentCoreSandbox[None]().backend(ref).ref == ref
+    assert BedrockAgentCoreSandbox[None]().backend(ref).ref == ref
 
 
 async def test_backend_for_a_ref_attaches_with_the_capability_settings(fake_agentcore: FakeAgentCore) -> None:
-    started = AgentCoreSandboxBackend()
+    started = BedrockAgentCoreSandboxBackend()
     await started.working_dir()
     assert started.ref is not None
     work = fake_agentcore.home / 'work'
     work.mkdir()
-    capability = AgentCoreSandbox[None](region_name='eu-central-1', working_dir=str(work), env={'GREETING': 'hello'})
+    capability = BedrockAgentCoreSandbox[None](
+        region_name='eu-central-1', working_dir=str(work), env={'GREETING': 'hello'}
+    )
     backend = capability.backend(started.ref)
     assert await backend.working_dir() == str(work)
     assert (await backend.run(['sh', '-c', 'echo "$GREETING"'])).stdout == 'hello\n'
@@ -98,7 +102,7 @@ async def test_backend_for_a_ref_attaches_with_the_capability_settings(fake_agen
 
 
 async def test_agent_runs_start_fresh_sessions_without_history(fake_agentcore: FakeAgentCore) -> None:
-    agent = Agent(TestModel(call_tools=['run_command']), capabilities=[AgentCoreSandbox()])
+    agent = Agent(TestModel(call_tools=['run_command']), capabilities=[BedrockAgentCoreSandbox()])
 
     @agent.tool
     async def run_command(ctx: RunContext[object]) -> str:
@@ -110,7 +114,7 @@ async def test_agent_runs_start_fresh_sessions_without_history(fake_agentcore: F
 
 
 async def test_a_session_with_lowered_authority_keeps_it_when_attached_again(fake_agentcore: FakeAgentCore) -> None:
-    capability = AgentCoreSandbox(authority='none', path_authority={'own': 'operator'})
+    capability = BedrockAgentCoreSandbox(authority='none', path_authority={'own': 'operator'})
     agent = Agent(TestModel(call_tools=['authority_of']), capabilities=[capability])
     seen: list[tuple[str, str]] = []
 
@@ -128,8 +132,8 @@ async def test_a_session_with_lowered_authority_keeps_it_when_attached_again(fak
 
 
 def test_agent_spec_schema_publishes_the_settings() -> None:
-    definitions = AgentSpec.model_json_schema_with_capabilities([AgentCoreSandbox])['$defs']
-    assert sorted(definitions['spec_params_AgentCoreSandbox']['properties']) == [
+    definitions = AgentSpec.model_json_schema_with_capabilities([BedrockAgentCoreSandbox])['$defs']
+    assert sorted(definitions['spec_params_BedrockAgentCoreSandbox']['properties']) == [
         'authority',
         'code_interpreter',
         'defer_loading',
@@ -155,11 +159,11 @@ def test_from_spec_forwards_the_settings() -> None:
         'authority': 'user',
         'path_authority': {'/work/vendor': 'none'},
     }
-    assert AgentCoreSandbox[None].from_spec(**settings) == AgentCoreSandbox[None](**settings)
+    assert BedrockAgentCoreSandbox[None].from_spec(**settings) == BedrockAgentCoreSandbox[None](**settings)
 
 
 async def test_agent_without_workspace_use_starts_no_session(fake_agentcore: FakeAgentCore) -> None:
-    agent = Agent(TestModel(custom_output_text='done'), capabilities=[AgentCoreSandbox()])
+    agent = Agent(TestModel(custom_output_text='done'), capabilities=[BedrockAgentCoreSandbox()])
     assert (await agent.run('hello')).output == 'done'
     assert not fake_agentcore.sessions
 
@@ -169,7 +173,7 @@ async def test_capability_forwards_its_settings_and_a_run_does_not_stop_the_sess
 ) -> None:
     fake_agentcore.code_interpreters.add('my-interpreter-abc')
     work = fake_agentcore.home / 'work'
-    capability = AgentCoreSandbox(
+    capability = BedrockAgentCoreSandbox(
         region_name='eu-central-1',
         code_interpreter='my-interpreter-abc',
         session_timeout=3600,
@@ -188,7 +192,9 @@ async def test_capability_forwards_its_settings_and_a_run_does_not_stop_the_sess
     assert (session.code_interpreter, session.timeout, session.active) == ('my-interpreter-abc', 3600, True)
     assert fake_agentcore.clients[0]['region_name'] == 'eu-central-1'
     assert isinstance(result.workspace, Workspace)
-    assert result.workspace.ref == WorkspaceRef(provider='agentcore', id=f'my-interpreter-abc/{session.session_id}')
+    assert result.workspace.ref == WorkspaceRef(
+        provider='bedrock-agentcore', id=f'my-interpreter-abc/{session.session_id}'
+    )
 
 
 async def test_agent_history_attaches_the_same_session(fake_agentcore: FakeAgentCore) -> None:
@@ -198,7 +204,7 @@ async def test_agent_history_attaches_the_same_session(fake_agentcore: FakeAgent
             return ModelResponse(parts=[TextPart(content='done')])
         return ModelResponse(parts=[ToolCallPart(tool_name='remember', args={}, tool_call_id='call')])
 
-    agent = Agent(FunctionModel(model), capabilities=[AgentCoreSandbox()])
+    agent = Agent(FunctionModel(model), capabilities=[BedrockAgentCoreSandbox()])
     seen: list[str] = []
 
     @agent.tool
@@ -218,7 +224,7 @@ async def test_agent_history_attaches_the_same_session(fake_agentcore: FakeAgent
 
 async def test_coder_works_in_the_session(fake_agentcore: FakeAgentCore) -> None:
     shell_output, read_output = await call_tools(
-        [AgentCoreSandbox(), Coder()],
+        [BedrockAgentCoreSandbox(), Coder()],
         [('shell', {'command': 'echo made-in-session > note.txt'}), ('read_file', {'path': 'note.txt'})],
     )
     assert '"exit_code": 0' in shell_output
@@ -227,32 +233,34 @@ async def test_coder_works_in_the_session(fake_agentcore: FakeAgentCore) -> None
 
 
 async def test_destroy_stops_the_session_and_is_idempotent(fake_agentcore: FakeAgentCore) -> None:
-    backend = AgentCoreSandboxBackend()
+    backend = BedrockAgentCoreSandboxBackend()
     await backend.working_dir()
     assert backend.ref is not None
-    capability = AgentCoreSandbox[None]()
+    capability = BedrockAgentCoreSandbox[None]()
     await capability.destroy(backend.ref)
     await capability.destroy(backend.ref)
-    await capability.destroy(WorkspaceRef(provider='agentcore', id='aws.codeinterpreter.v1/never-existed'))
+    await capability.destroy(WorkspaceRef(provider='bedrock-agentcore', id='aws.codeinterpreter.v1/never-existed'))
     assert not list(fake_agentcore.active())
     with pytest.raises(WorkspaceUnavailableError, match='is not active in this region'):
-        await AgentCoreSandboxBackend(ref=backend.ref).working_dir()
+        await BedrockAgentCoreSandboxBackend(ref=backend.ref).working_dir()
 
 
 async def test_destroy_maps_refused_credentials_and_passes_transient_errors(fake_agentcore: FakeAgentCore) -> None:
-    ref = WorkspaceRef(provider='agentcore', id='aws.codeinterpreter.v1/session1')
+    ref = WorkspaceRef(provider='bedrock-agentcore', id='aws.codeinterpreter.v1/session1')
     fake_agentcore.queue('stop', client_error('AccessDeniedException', 'not allowed', 'StopCodeInterpreterSession'))
     with pytest.raises(
         WorkspaceUnavailableError, match=r'^AgentCore refused the AWS credentials \(AccessDeniedException\)\.$'
     ):
-        await AgentCoreSandbox[None]().destroy(ref)
+        await BedrockAgentCoreSandbox[None]().destroy(ref)
     throttled = client_error('ThrottlingException', 'slow down', 'StopCodeInterpreterSession')
     fake_agentcore.queue('stop', throttled)
     with pytest.raises(type(throttled), match='slow down'):
-        await AgentCoreSandbox[None]().destroy(ref)
+        await BedrockAgentCoreSandbox[None]().destroy(ref)
 
 
 async def test_destroy_rejects_a_foreign_reference(fake_agentcore: FakeAgentCore) -> None:
-    with pytest.raises(ValueError, match=re.escape("unsupported workspace provider 'e2b'; expected 'agentcore'")):
-        await AgentCoreSandbox[None]().destroy(WorkspaceRef(provider='e2b', id='x'))
+    with pytest.raises(
+        ValueError, match=re.escape("unsupported workspace provider 'e2b'; expected 'bedrock-agentcore'")
+    ):
+        await BedrockAgentCoreSandbox[None]().destroy(WorkspaceRef(provider='e2b', id='x'))
     assert not fake_agentcore.clients

@@ -1,4 +1,4 @@
-"""A host-backed fake of the `bedrock-agentcore` client calls `AgentCoreSandboxBackend` makes.
+"""A host-backed fake of the `bedrock-agentcore` client calls `BedrockAgentCoreSandboxBackend` makes.
 
 Each session works in `home`: `startCommandExecution` runs `/bin/sh -c` there in a process group
 of its own, and `executeCode` runs the Python program in this process with `exec`, with `print`
