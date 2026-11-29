@@ -21,11 +21,14 @@ from pydantic_ai import (
     AgentStreamEvent,
     BinaryContent,
     DocumentUrl,
+    FinalResultEvent,
     ImageUrl,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     PartDeltaEvent,
+    PartEndEvent,
+    PartStartEvent,
     RetryInfo,
     RunContext,
     StructuredDict,
@@ -58,7 +61,16 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 
 from .._inline_snapshot import snapshot
 from ..cassette_utils import request_json
-from ..conftest import IsDatetime, IsInstance, IsNow, IsStr, RequestCapture, raise_if_exception, try_import
+from ..conftest import (
+    IsDatetime,
+    IsInstance,
+    IsNow,
+    IsSameStr,
+    IsStr,
+    RequestCapture,
+    raise_if_exception,
+    try_import,
+)
 from .mock_async_stream import MockAsyncStream
 
 with try_import() as imports_successful:
@@ -1031,6 +1043,226 @@ async def test_stream_structured_with_all_type(allow_model_requests: None):
 
         # double check usage matches stream count
         assert result.usage.output_tokens == len(stream)
+
+
+@pytest.mark.parametrize(
+    'chunks',
+    [
+        pytest.param(['Paris is', ' lovely.'], id='prose'),
+        pytest.param(['42'], id='non_object_json'),
+        pytest.param(['{"city": "Par', 'is", "country": "France"}'], id='output_tool_json'),
+    ],
+)
+async def test_stream_text_allowed_content_is_text(allow_model_requests: None, chunks: list[str]):
+    """With text output allowed, streamed content is the text answer, even where it parses as an output tool's JSON.
+
+    `agent.run` returns the same text for the same content, since `MistralModel` maps content to a `TextPart`.
+    A mock stream, since a live model offered output tools doesn't reliably answer with these exact contents instead of
+    calling a tool.
+    """
+
+    class CityLocation(BaseModel):
+        city: str
+        country: str
+
+    content = ''.join(chunks)
+    stream_client = MockMistralAI.create_stream_mock(
+        [text_chunk(text) for text in chunks[:-1]] + [text_chunk(chunks[-1], finish_reason='stop')]
+    )
+    agent = Agent(
+        MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=stream_client)),
+        output_type=[str, CityLocation],
+    )
+
+    async with agent.run_stream('User prompt value') as result:
+        assert await result.get_output() == content
+    assert result.response.parts == [TextPart(content=content)]
+
+    run_client = MockMistralAI.create_mock(completion_message(MistralAssistantMessage(content=content)))
+    run_model = MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=run_client))
+    assert (await agent.run('User prompt value', model=run_model)).output == content
+
+
+async def test_stream_structured_output_tool_from_content(allow_model_requests: None):
+    """With text output not allowed, content that parses as the output tool's arguments streams as that tool's call.
+
+    Pins each event, the response after it, the final parts and the output: routing text-allowed content to text must
+    not move them. Each chunk that parses rebuilds the call under a new id. A mock stream, since the request sends
+    `tool_choice='any'`, so a live model doesn't reliably write the arguments as content, or split them at these chunks.
+    """
+
+    class CityLocation(BaseModel):
+        city: str
+        country: str
+
+    mock_client = MockMistralAI.create_stream_mock(
+        [
+            text_chunk('{"city": "Paris", "coun'),
+            text_chunk('try": "Fr'),
+            text_chunk('ance"}', finish_reason='stop'),
+        ]
+    )
+    agent = Agent(
+        MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=mock_client)),
+        output_type=CityLocation,
+    )
+
+    steps: list[tuple[AgentStreamEvent, ModelResponse]] = []
+    async with agent.iter('User prompt value') as run:
+        async for node in run:
+            if Agent.is_model_request_node(node):
+                async with node.stream(run.ctx) as stream:
+                    async for event in stream:
+                        steps.append((event, stream.response))
+
+    assert run.result is not None
+    assert run.result.output == CityLocation(city='Paris', country='France')
+    first_id, second_id = IsSameStr(), IsSameStr()
+    assert steps == snapshot(
+        [
+            (
+                PartStartEvent(
+                    index=0,
+                    part=ToolCallPart(
+                        tool_name='final_result',
+                        args={'city': 'Paris', 'country': 'Fr'},
+                        tool_call_id=first_id,
+                    ),
+                ),
+                ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args={'city': 'Paris', 'country': 'Fr'},
+                            tool_call_id=first_id,
+                        )
+                    ],
+                    usage=RequestUsage(input_tokens=2, output_tokens=2),
+                    model_name='gpt-4',
+                    model_id='mistral:mistral-large-latest',
+                    timestamp=IsDatetime(),
+                    provider_name='mistral',
+                    provider_url='https://api.mistral.ai',
+                    provider_details={'timestamp': IsDatetime()},
+                    provider_response_id='x',
+                    state='incomplete',
+                ),
+            ),
+            (
+                FinalResultEvent(tool_name='final_result', tool_call_id=first_id),
+                ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args={'city': 'Paris', 'country': 'Fr'},
+                            tool_call_id=first_id,
+                        )
+                    ],
+                    usage=RequestUsage(input_tokens=2, output_tokens=2),
+                    model_name='gpt-4',
+                    model_id='mistral:mistral-large-latest',
+                    timestamp=IsDatetime(),
+                    provider_name='mistral',
+                    provider_url='https://api.mistral.ai',
+                    provider_details={'timestamp': IsDatetime()},
+                    provider_response_id='x',
+                    state='incomplete',
+                ),
+            ),
+            (
+                PartEndEvent(
+                    index=0,
+                    part=ToolCallPart(
+                        tool_name='final_result',
+                        args={'city': 'Paris', 'country': 'France'},
+                        tool_call_id=second_id,
+                    ),
+                    next_part_kind='tool-call',
+                ),
+                ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args={'city': 'Paris', 'country': 'France'},
+                            tool_call_id=second_id,
+                        )
+                    ],
+                    usage=RequestUsage(input_tokens=3, output_tokens=3),
+                    model_name='gpt-4',
+                    model_id='mistral:mistral-large-latest',
+                    timestamp=IsDatetime(),
+                    provider_name='mistral',
+                    provider_url='https://api.mistral.ai',
+                    provider_details={'timestamp': IsDatetime(), 'finish_reason': 'stop'},
+                    provider_response_id='x',
+                    finish_reason='stop',
+                    state='incomplete',
+                ),
+            ),
+            (
+                PartStartEvent(
+                    index=0,
+                    part=ToolCallPart(
+                        tool_name='final_result',
+                        args={'city': 'Paris', 'country': 'France'},
+                        tool_call_id=second_id,
+                    ),
+                    previous_part_kind='tool-call',
+                ),
+                ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args={'city': 'Paris', 'country': 'France'},
+                            tool_call_id=second_id,
+                        )
+                    ],
+                    usage=RequestUsage(input_tokens=3, output_tokens=3),
+                    model_name='gpt-4',
+                    model_id='mistral:mistral-large-latest',
+                    timestamp=IsDatetime(),
+                    provider_name='mistral',
+                    provider_url='https://api.mistral.ai',
+                    provider_details={'timestamp': IsDatetime(), 'finish_reason': 'stop'},
+                    provider_response_id='x',
+                    finish_reason='stop',
+                    state='incomplete',
+                ),
+            ),
+            (
+                PartEndEvent(
+                    index=0,
+                    part=ToolCallPart(
+                        tool_name='final_result',
+                        args={'city': 'Paris', 'country': 'France'},
+                        tool_call_id=second_id,
+                    ),
+                ),
+                ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args={'city': 'Paris', 'country': 'France'},
+                            tool_call_id=second_id,
+                        )
+                    ],
+                    usage=RequestUsage(input_tokens=3, output_tokens=3),
+                    model_name='gpt-4',
+                    model_id='mistral:mistral-large-latest',
+                    timestamp=IsDatetime(),
+                    provider_name='mistral',
+                    provider_url='https://api.mistral.ai',
+                    provider_details={'timestamp': IsDatetime(), 'finish_reason': 'stop'},
+                    provider_response_id='x',
+                    finish_reason='stop',
+                    state='incomplete',
+                ),
+            ),
+        ]
+    )
+    assert run.result.response.parts == [
+        ToolCallPart(tool_name='final_result', args={'city': 'Paris', 'country': 'France'}, tool_call_id=second_id)
+    ]
 
 
 async def test_stream_result_type_primitif_dict(allow_model_requests: None):
