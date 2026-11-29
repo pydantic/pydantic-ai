@@ -719,7 +719,8 @@ The step reads the lock from the default branch through the contents API, like t
 `stage-gh-aw-agent.sh` stages, and `ripgrep`, whose `rg` binary `install-sandbox-tools.sh` exposes in the sandbox.
 Neither script installs anything itself. When you change the runtime pin, change the harness and Pax pins in the
 `.in` file to match and regenerate the `.txt` with the command in its header. A run on the pull request that changes
-them still installs the default branch's lock.
+them still installs the default branch's lock. Dependabot's `uv` entry for `/.github/workflows/shared` updates the rest
+of the closure, with `pydantic-ai-harness` and `pydantic-ai-pax` ignored because they follow `engine.version`.
 The `quality` job of `ci.yml` installs the lock, then runs the engine's own install with `--no-index`, so it fails when
 the lock leaves out a package that install needs.
 Each workflow reads its model from the `GH_AW_ZAI_MODEL` repository variable.
