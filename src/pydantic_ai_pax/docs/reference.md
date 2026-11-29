@@ -4091,7 +4091,10 @@ What it serves:
   `github-copilot:` use the sign-ins saved with `/login`; `/model settings` does not apply. A
   `chain:` fallback chain cannot run here, so `pax acp` stops at launch when the model is one.
 - **Each session works in the folder the client opens**: its file and shell tools, and the
-  instruction files `repo_context` reads, are that folder's, not the one `pax acp` started in.
+  instruction files `repo_context` reads, are that folder's, not the one `pax acp` started in. Agent
+  Skills in that folder are too, but those in the folders above it, up to the repository root, still
+  come from the folder `pax acp` started in
+  ([#15146](https://github.com/pydantic/pydantic-ai/issues/15146)).
 - **Every file write and shell command asks the client first**, as under `/permissions read-only`, and
   the client shows each one as a permission request. An "always allow" answer covers the same call for
   the rest of that session. Your saved `run.permissions` does not apply.
