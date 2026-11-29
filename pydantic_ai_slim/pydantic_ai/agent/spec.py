@@ -372,8 +372,6 @@ def _capability_schema_target(cls: type[Any]) -> Any:
     # raise: its name-only entry always builds.
     try:
         schema_types = build_schema_types({cls.__name__: cls}, get_schema_target=lambda _: cls.__init__)
-        for schema_type in schema_types:
-            TypeAdapter(schema_type).json_schema()
         # The agent spec schema finds its `ModelSettings` and `CapabilitySpec` definitions by name, and a type sharing
         # one of their names renames both.
         agent_spec_types = TypeAdapter(
