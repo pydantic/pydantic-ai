@@ -831,16 +831,22 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             self.task_group.cancel_scope.cancel()
 
     def _ready_reducers(self) -> Iterator[tuple[JoinID, NodeRunID]]:
-        """Yield each active reducer that is ready to finalize, checking each only once the one before it is handled.
+        """Yield an active reducer that is ready to finalize, until none is.
 
-        An earlier join in this pass may have dispatched tasks that feed a later one.
+        Each pick checks every reducer still active, so the caller must finalize the one it got before asking for the
+        next. Finalizing a join can dispatch tasks that feed another join, or, when the caller drops those tasks, leave
+        ready a join that was waiting on it.
         """
-        for (join_id, fork_run_id), join_state in list(self.active_reducers.items()):
-            if not self._is_fork_run_completed(self.active_tasks.values(), join_id, fork_run_id):
-                continue
-            if self._waits_on_intermediate_join(join_id, join_state):
-                continue
-            yield join_id, fork_run_id
+        while ready := next(
+            (
+                (join_id, fork_run_id)
+                for (join_id, fork_run_id), join_state in self.active_reducers.items()
+                if self._is_fork_run_completed(self.active_tasks.values(), join_id, fork_run_id)
+                and not self._waits_on_intermediate_join(join_id, join_state)
+            ),
+            None,
+        ):
+            yield ready
 
     def _waits_on_intermediate_join(self, join_id: JoinID, join_state: JoinState) -> bool:
         """Whether an intermediate join of `join_id` is still an active reducer in the same run of its parent fork."""

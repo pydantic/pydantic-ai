@@ -440,6 +440,7 @@ closes; it stays saved, so click it to pick it up again. See
 
 - `pax -p "Explain this repository"` runs one prompt and prints only the answer.
 - `pax --agent my_module:agent` chats with your own Pydantic AI agent.
+- `pax acp` serves Pax's coding agent to an editor such as Zed over the Agent Client Protocol.
 - `open_stock_agent(...)` gives your Python code Pax's coding agent, without the terminal.
 - `chat(agent, deps=...)` opens the Pax terminal on any agent.
 
