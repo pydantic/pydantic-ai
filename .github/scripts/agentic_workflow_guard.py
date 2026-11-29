@@ -150,6 +150,14 @@ ENGINE_CREDENTIAL = (
     '&& secrets.ZAI_BACKUP_API_KEY || secrets.ZAI_API_KEY }}'
 )
 
+# The agent job's first package install: the engine runtime from the hash-locked requirements
+# `shared/engine-zai.md` installs, so every later install by name finds its packages installed.
+ENGINE_RUNTIME_INSTALL = [
+    *('python3', '-P', '-m', 'pip', 'install', '--quiet', '--user', '--disable-pip-version-check'),
+    *('--require-hashes', '--no-deps', '--only-binary', ':all:'),
+    *('-r', '.github/workflows/shared/engine-zai-requirements.txt'),
+]
+
 NEEDS_REFERENCE = re.compile(r'\bneeds\.([A-Za-z_][A-Za-z0-9_-]*)')
 EXPRESSION_BLOCK = re.compile(r'\$\{\{(.*?)\}\}', re.DOTALL)
 
@@ -773,6 +781,30 @@ def check_daily_aic_guardrail(lock: Path) -> list[Violation]:
             "lists each recent run's artifacts and exhausts the `GITHUB_TOKEN` rate limit. With `-1` only "
             'in an import, that scan is skipped but its conclusion-job cache steps still run whenever the conclusion job runs. '
             "Set `max-daily-ai-credits: -1` in the source's own frontmatter and recompile.",
+        )
+    ]
+
+
+def check_engine_runtime_lock(lock: Path) -> list[Violation]:
+    """The agent job's first package install must be the hash-locked engine runtime install."""
+    workflow = _as_mapping(yaml.safe_load(lock.read_text(encoding='utf-8')))
+    steps = _as_mapping(_as_mapping(workflow.get('jobs')).get('agent')).get('steps')
+    installs = [
+        command
+        for raw_step in (steps if _is_object_sequence(steps) else ())
+        for run in [_as_mapping(raw_step).get('run')]
+        if isinstance(run, str)
+        for command in shell_commands(run)
+        if any(token in {'pip', 'pip3'} and command[i + 1 : i + 2] == ['install'] for i, token in enumerate(command))
+    ]
+    if installs[:1] == [ENGINE_RUNTIME_INSTALL]:
+        return []
+    return [
+        Violation(
+            str(lock),
+            'engine-runtime-lock',
+            f'The agent job must run `{shlex.join(ENGINE_RUNTIME_INSTALL)}` before any other package install. '
+            'Keep that step in `shared/engine-zai.md` and recompile.',
         )
     ]
 
@@ -1842,6 +1874,7 @@ def run_checks(
         violations += check_ai_credits_accounting(lock)
         violations += check_daily_aic_guardrail(lock)
         violations += check_engine_sys_path_order(lock)
+        violations += check_engine_runtime_lock(lock)
     for source in sources:
         violations += check_safe_output_job_max(source)
         violations += check_timeout_declared(source)
