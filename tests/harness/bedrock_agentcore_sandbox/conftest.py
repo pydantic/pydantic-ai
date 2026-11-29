@@ -64,7 +64,7 @@ class _PoisonedBoto3(types.ModuleType):
 
     def __getattr__(self, name: str) -> object:  # pragma: no cover - tripwire, hit only by a misbehaving test
         raise AssertionError(
-            'An bedrock_agentcore_sandbox unit test touched the real `boto3` package. '
+            'A bedrock_agentcore_sandbox unit test touched the real `boto3` package. '
             'Use the `fake_agentcore` fixture, or mark the test `bedrock_agentcore_live`.'
         )
 
