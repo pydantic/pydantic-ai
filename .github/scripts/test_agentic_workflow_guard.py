@@ -36,6 +36,7 @@ from agentic_workflow_guard import (
     check_compiler_versions,
     check_daily_aic_guardrail,
     check_dangling_needs,
+    check_engine_runtime_lock,
     check_engine_sys_path_order,
     check_job_timeout_env,
     check_lock_regenerated,
@@ -768,7 +769,7 @@ def test_compiled_runner_contract_rejects_the_legacy_runner(tmp_path: Path):
     assert 'public Pax harness' in violations[0].message
 
 
-_PUBLIC_ENGINE_LOCK = """
+_PUBLIC_ENGINE_EXECUTION = """
 jobs:
   agent:
     env:
@@ -792,12 +793,61 @@ jobs:
           GH_AW_PROTECTED_SESSION_CAPTURE: 1
           GH_AW_PROTECTED_CAPTURE_ID: run-attempt-job
 """
+_LOCKED_RUNTIME_STEP = """
+      - name: Install the engine runtime from its hash-locked requirements
+        run: |
+          set -euo pipefail
+          # Without `ref`, the contents API serves the default branch.
+          gh api -H 'Accept: application/vnd.github.raw+json' \\
+            "repos/${GITHUB_REPOSITORY}/contents/.github/workflows/shared/engine-zai-requirements.txt" \\
+            > "$RUNNER_TEMP/engine-zai-requirements.txt"
+          python3 -P -m pip install --quiet --user --disable-pip-version-check \\
+            --require-hashes --no-deps --only-binary :all: -r "$RUNNER_TEMP/engine-zai-requirements.txt"
+"""
+# The engine definition's own install, which the locked install satisfies.
+_ENGINE_INSTALL_STEP = """
+      - name: Preinstall Pydantic AI coder agent
+        run: |
+          python3 -P -m pip install --quiet --user "pydantic-ai-harness[coder]==${GH_AW_ENGINE_VERSION}"
+          "$HOME/.local/bin/pax" --help
+"""
+_PUBLIC_ENGINE_LOCK = _PUBLIC_ENGINE_EXECUTION + _LOCKED_RUNTIME_STEP + _ENGINE_INSTALL_STEP
 
 
 def test_compiled_runner_contract_accepts_the_public_engine(tmp_path: Path):
     """The public engine retains policy, model and proxy credential exclusion."""
     lock = _write(tmp_path / 'w.lock.yml', _PUBLIC_ENGINE_LOCK)
     assert check_compiled_runner_contract(lock) == []
+    assert check_engine_runtime_lock(lock) == []
+
+
+@pytest.mark.parametrize(
+    ('old', 'new'),
+    [
+        pytest.param(_LOCKED_RUNTIME_STEP, '', id='no-locked-install'),
+        pytest.param(
+            _LOCKED_RUNTIME_STEP + _ENGINE_INSTALL_STEP,
+            _ENGINE_INSTALL_STEP + _LOCKED_RUNTIME_STEP,
+            id='engine-install-first',
+        ),
+        pytest.param('--require-hashes ', '', id='no-hashes'),
+        pytest.param(' --only-binary :all:', '', id='sdists'),
+        pytest.param(
+            '-r "$RUNNER_TEMP/engine-zai-requirements.txt"',
+            '-r .github/workflows/shared/engine-zai-requirements.txt',
+            id='workspace-lock',
+        ),
+        pytest.param(
+            'engine-zai-requirements.txt" \\\n', 'engine-zai-requirements.txt?ref=${GITHUB_SHA}" \\\n', id='ref-lock'
+        ),
+    ],
+)
+def test_engine_runtime_lock_requires_the_locked_install_first(tmp_path: Path, old: str, new: str):
+    """The engine's own install by name must find every package the locked install put there."""
+    lock = _write(tmp_path / 'w.lock.yml', _PUBLIC_ENGINE_LOCK.replace(old, new))
+    violations = check_engine_runtime_lock(lock)
+    assert [violation.check for violation in violations] == ['engine-runtime-lock']
+    assert 'fetched from the default branch, with `--require-hashes --no-deps`, wheels only' in violations[0].message
 
 
 def test_compiled_runner_contract_rejects_the_clai2_command(tmp_path: Path):
