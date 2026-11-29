@@ -123,6 +123,7 @@ from .conftest import (
     IsSameStr,
     IsStr,
     conversation_view,
+    history_with_server_system_prompts,
     iter_message_parts,
     legacy_retry_prompt_part,
     message,
@@ -171,6 +172,7 @@ with try_import() as imports_successful:
     from pydantic_ai.ui import (
         DEFAULT_ALLOWED_CONTENT_TYPES,
         SSE_CONTENT_TYPE,
+        NativeEvent,
         OnCompleteFunc,
         StateDeps,
         ag_ui as ag_ui_package,
@@ -826,6 +828,136 @@ async def test_run_stream_error_closes_open_tool_call() -> None:
             'RUN_ERROR',
         ]
     )
+
+
+async def _encode_restarted_part(events: AsyncIterator[NativeEvent]) -> list[dict[str, Any]]:
+    """AG-UI events for a republished part, without timestamps.
+
+    Pinned to the declared floor, so the thinking envelope is the same on every installed SDK.
+    """
+    event_stream = AGUIEventStream[None, str](thread_id='thread_1', run_id='run_1', ag_ui_version='0.1.10')
+    return [
+        {k: v for k, v in json.loads(event.removeprefix('data: ')).items() if k != 'timestamp'}
+        async for event in event_stream.encode_stream(event_stream.transform_stream(events))
+    ]
+
+
+async def test_restarted_part_ends_open_text() -> None:
+    """A republished `PartStartEvent` ends the open text message before the new one starts. #11734
+
+    A retried durable activity republishes the model events it already published, so the client sees the first
+    attempt's partial message as its own, ended message, followed by the retry's full message.
+    """
+
+    async def event_generator() -> AsyncIterator[NativeEvent]:
+        yield PartStartEvent(index=0, part=TextPart(content='Hel'))
+        yield PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='lo'))
+        yield PartStartEvent(index=0, part=TextPart(content='Hel'))
+        yield PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='lo, world'))
+        yield PartEndEvent(index=0, part=TextPart(content='Hello, world'))
+
+    events = await _encode_restarted_part(event_generator())
+
+    assert events == snapshot(
+        [
+            {'type': 'RUN_STARTED', 'threadId': 'thread_1', 'runId': 'run_1'},
+            {'type': 'TEXT_MESSAGE_START', 'messageId': (first_id := IsSameStr()), 'role': 'assistant'},
+            {'type': 'TEXT_MESSAGE_CONTENT', 'messageId': first_id, 'delta': 'Hel'},
+            {'type': 'TEXT_MESSAGE_CONTENT', 'messageId': first_id, 'delta': 'lo'},
+            {'type': 'TEXT_MESSAGE_END', 'messageId': first_id},
+            {'type': 'TEXT_MESSAGE_START', 'messageId': (second_id := IsSameStr()), 'role': 'assistant'},
+            {'type': 'TEXT_MESSAGE_CONTENT', 'messageId': second_id, 'delta': 'Hel'},
+            {'type': 'TEXT_MESSAGE_CONTENT', 'messageId': second_id, 'delta': 'lo, world'},
+            {'type': 'TEXT_MESSAGE_END', 'messageId': second_id},
+            {'type': 'RUN_FINISHED', 'threadId': 'thread_1', 'runId': 'run_1'},
+        ]
+    )
+    assert len({e['messageId'] for e in events if 'messageId' in e}) == 2
+
+
+async def test_restarted_part_ends_open_thinking() -> None:
+    """A republished `PartStartEvent` ends the open thinking message before the new one starts. #11734"""
+
+    async def event_generator() -> AsyncIterator[NativeEvent]:
+        yield PartStartEvent(index=0, part=ThinkingPart(content='Hel'))
+        yield PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='lo'))
+        yield PartStartEvent(index=0, part=ThinkingPart(content='Hel'))
+        yield PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='lo, world'))
+        yield PartEndEvent(index=0, part=ThinkingPart(content='Hello, world'))
+
+    events = await _encode_restarted_part(event_generator())
+
+    assert events == snapshot(
+        [
+            {'type': 'RUN_STARTED', 'threadId': 'thread_1', 'runId': 'run_1'},
+            {'type': 'THINKING_START'},
+            {'type': 'THINKING_TEXT_MESSAGE_START'},
+            {'type': 'THINKING_TEXT_MESSAGE_CONTENT', 'delta': 'Hel'},
+            {'type': 'THINKING_TEXT_MESSAGE_CONTENT', 'delta': 'lo'},
+            {'type': 'THINKING_TEXT_MESSAGE_END'},
+            {'type': 'THINKING_END'},
+            {'type': 'THINKING_START'},
+            {'type': 'THINKING_TEXT_MESSAGE_START'},
+            {'type': 'THINKING_TEXT_MESSAGE_CONTENT', 'delta': 'Hel'},
+            {'type': 'THINKING_TEXT_MESSAGE_CONTENT', 'delta': 'lo, world'},
+            {'type': 'THINKING_TEXT_MESSAGE_END'},
+            {'type': 'THINKING_END'},
+            {'type': 'RUN_FINISHED', 'threadId': 'thread_1', 'runId': 'run_1'},
+        ]
+    )
+
+
+async def test_restarted_part_ends_open_tool_call() -> None:
+    """A republished `PartStartEvent` ends the open tool call before the new one starts. #11734"""
+
+    def call_part(args: str) -> ToolCallPart:
+        return ToolCallPart(tool_name='get_time', args=args, tool_call_id='call_0')
+
+    async def event_generator() -> AsyncIterator[NativeEvent]:
+        yield PartStartEvent(index=0, part=call_part('{"tz": '))
+        yield PartDeltaEvent(index=0, delta=ToolCallPartDelta(tool_call_id='call_0', args_delta='"U'))
+        yield PartStartEvent(index=0, part=call_part('{"tz": '))
+        yield PartDeltaEvent(index=0, delta=ToolCallPartDelta(tool_call_id='call_0', args_delta='"UTC"}'))
+        yield PartEndEvent(index=0, part=call_part('{"tz": "UTC"}'))
+        yield FunctionToolCallEvent(part=call_part('{"tz": "UTC"}'), args_valid=True)
+        yield FunctionToolResultEvent(part=ToolReturnPart(tool_name='get_time', tool_call_id='call_0', content='12:00'))
+
+    events = await _encode_restarted_part(event_generator())
+
+    assert events == snapshot(
+        [
+            {'type': 'RUN_STARTED', 'threadId': 'thread_1', 'runId': 'run_1'},
+            {'type': 'TEXT_MESSAGE_START', 'messageId': (parent_id := IsSameStr()), 'role': 'assistant'},
+            {'type': 'TEXT_MESSAGE_END', 'messageId': parent_id},
+            {
+                'type': 'TOOL_CALL_START',
+                'toolCallId': 'call_0',
+                'toolCallName': 'get_time',
+                'parentMessageId': parent_id,
+            },
+            {'type': 'TOOL_CALL_ARGS', 'toolCallId': 'call_0', 'delta': '{"tz": '},
+            {'type': 'TOOL_CALL_ARGS', 'toolCallId': 'call_0', 'delta': '"U'},
+            {'type': 'TOOL_CALL_END', 'toolCallId': 'call_0'},
+            {
+                'type': 'TOOL_CALL_START',
+                'toolCallId': 'call_0',
+                'toolCallName': 'get_time',
+                'parentMessageId': parent_id,
+            },
+            {'type': 'TOOL_CALL_ARGS', 'toolCallId': 'call_0', 'delta': '{"tz": '},
+            {'type': 'TOOL_CALL_ARGS', 'toolCallId': 'call_0', 'delta': '"UTC"}'},
+            {'type': 'TOOL_CALL_END', 'toolCallId': 'call_0'},
+            {
+                'type': 'TOOL_CALL_RESULT',
+                'messageId': IsSameStr(),
+                'toolCallId': 'call_0',
+                'content': '12:00',
+                'role': 'tool',
+            },
+            {'type': 'RUN_FINISHED', 'threadId': 'thread_1', 'runId': 'run_1'},
+        ]
+    )
+    assert len({e['messageId'] for e in events if 'messageId' in e}) == 2
 
 
 async def test_ag_ui_id_only_tool_call_delta_emits_no_args_fragment() -> None:
@@ -12265,6 +12397,65 @@ async def test_server_message_history_drops_a_tool_result_for_no_pending_call():
     assert conversation_view(requests[-1]) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: and now?'])
 
 
+@pytest.mark.parametrize('held', ['message_history', 'server message_history', 'conversation_store'])
+async def test_server_system_prompt_keeps_trusted_history_system_prompts(held: str):
+    """`manage_system_prompt='server'` replaces only the stale prompt opening the trusted history (#13768).
+
+    The server's other system prompts reach the model, and the client's is still stripped.
+    """
+    agent, requests, _ = server_history_agent(system_prompt='Server prompt')
+    stored = history_with_server_system_prompts()
+    run_input = create_input(
+        SystemMessage(id='s1', content='Client prompt'), UserMessage(id='u2', content='and now?'), thread_id='chat'
+    )
+    message_history: list[ModelMessage] | None = stored
+    if held == 'conversation_store':
+        store = InMemoryConversationStore()
+        await store.save(Conversation(messages=stored, conversation_id='chat'))
+        adapter = AGUIAdapter(agent, run_input, conversation_store=store)
+        message_history = None
+    elif held == 'server message_history':
+        adapter = AGUIAdapter(agent, run_input, manage_message_history='server')
+    else:
+        adapter = AGUIAdapter(agent, run_input)
+    results: list[AgentRunResult[Any]] = []
+
+    with pytest.warns(UserWarning, match='Parts carrying the system voice were stripped'):
+        async for _ in adapter.run_stream(message_history=message_history, on_complete=results.append):
+            pass
+
+    [result] = results
+    assert conversation_view(requests[-1]) == snapshot(
+        [
+            'system-prompt: Server prompt',
+            'user-prompt: where am I?',
+            'call loc-1',
+            'return loc-1: Paris',
+            'user-prompt: <system>Enqueued in an earlier run</system>',
+            'text: ok',
+            'user-prompt: <system>Server context</system>',
+            'user-prompt: hi',
+            'text: ok',
+            'user-prompt: and now?',
+        ]
+    )
+    assert conversation_view(result.all_messages()) == snapshot(
+        [
+            'system-prompt: Server prompt',
+            'user-prompt: where am I?',
+            'call loc-1',
+            'return loc-1: Paris',
+            'system-prompt: Enqueued in an earlier run',
+            'text: ok',
+            'system-prompt: Server context',
+            'user-prompt: hi',
+            'text: ok',
+            'user-prompt: and now?',
+            'text: ok',
+        ]
+    )
+
+
 async def test_server_message_history_frontend_tool_result():
     """`@ag-ui/client` sends its whole history, a frontend tool's result included, on every run."""
     agent, requests, _ = server_history_agent()
@@ -12580,71 +12771,42 @@ def test_dump_messages_keeps_the_reserved_namespace_of_tool_return_text_server_s
     assert marked.metadata == reserved
 
 
-def _stored_run_ids(conversation: Conversation | None) -> list[str | None]:
-    assert conversation is not None
-    return [message.run_id for message in conversation.messages]
+async def _client_run_id_turn(
+    agent: Agent[None, str], store: InMemoryConversationStore, run_input: RunAgentInput
+) -> list[BaseEvent]:
+    """One stored turn that runs the agent with the request's `runId`, as the docs show."""
+    adapter = AGUIAdapter(agent, run_input, conversation_store=store)
+    return [event async for event in adapter.run_stream(run_id=adapter.run_input.run_id)]
 
 
-async def test_run_id_defaults_to_run_input_run_id():
-    """The agent run takes the request's `runId`, so the stored messages carry the run ID the client saw on `RUN_STARTED`."""
+async def test_run_id_from_run_input_lines_up_stored_messages():
+    """Passing `run_id=adapter.run_input.run_id` makes the stored messages carry the `runId` the client saw on `RUN_STARTED`."""
     agent = Agent(model=FunctionModel(stream_function=simple_stream))
     store = InMemoryConversationStore()
     first = create_input(UserMessage(id='u1', content='Hi'), thread_id='thread').model_copy(update={'run_id': 'run-1'})
-    events = await _stored_turn(agent, store, first)
+    events = await _client_run_id_turn(agent, store, first)
     second = create_input(
         UserMessage(id='u1', content='Hi'), UserMessage(id='u2', content='Again'), thread_id='thread'
     ).model_copy(update={'run_id': 'run-2'})
-    await _stored_turn(agent, store, second)
+    await _client_run_id_turn(agent, store, second)
 
-    [started] = [event for event in events if isinstance(event, RunStartedEvent)]
-    assert started.run_id == 'run-1'
-    assert _stored_run_ids(await store.load('thread')) == ['run-1', 'run-1', 'run-2', 'run-2']
+    assert [event.run_id for event in events if isinstance(event, RunStartedEvent)] == ['run-1']
+    conversation = await store.load('thread')
+    assert conversation is not None
+    assert [message.run_id for message in conversation.messages] == ['run-1', 'run-1', 'run-2', 'run-2']
 
 
-async def test_resent_run_id_falls_back_to_a_run_id_of_the_agents_own():
-    """A `runId` the stored history already has would fail the run, so the agent picks its own `run_id`."""
+async def test_resent_run_input_run_id_fails_the_run():
+    """A `runId` the stored history already has fails the run, as any repeated `run_id` does."""
     agent = Agent(model=FunctionModel(stream_function=simple_stream))
     store = InMemoryConversationStore()
     first = create_input(UserMessage(id='u1', content='Hi'), thread_id='thread').model_copy(update={'run_id': 'run-1'})
-    await _stored_turn(agent, store, first)
+    await _client_run_id_turn(agent, store, first)
     resent = create_input(
         UserMessage(id='u1', content='Hi'), UserMessage(id='u2', content='Again'), thread_id='thread'
     ).model_copy(update={'run_id': 'run-1'})
 
-    events = await _stored_turn(agent, store, resent)
+    events = await _client_run_id_turn(agent, store, resent)
 
-    assert not [event for event in events if isinstance(event, RunErrorEvent)]
-    [started] = [event for event in events if isinstance(event, RunStartedEvent)]
-    assert started.run_id == 'run-1'
-    run_ids = _stored_run_ids(await store.load('thread'))
-    assert run_ids[:2] == ['run-1', 'run-1']
-    assert run_ids[2] == run_ids[3] == IsStr() and run_ids[2] != 'run-1'
-
-
-async def test_run_id_argument_wins_over_run_input_run_id():
-    """An explicit `run_id` is used as is, and still raises when the history already has it."""
-    agent = Agent(model=FunctionModel(stream_function=simple_stream))
-    run_input = create_input(UserMessage(id='u1', content='Hi')).model_copy(update={'run_id': 'run-1'})
-    adapter = AGUIAdapter(agent, run_input)
-    results: list[AgentRunResult[Any]] = []
-    async for _ in adapter.run_stream(run_id='explicit', on_complete=results.append):
-        pass
-    [result] = results
-    assert result.run_id == 'explicit'
-
-    adapter = AGUIAdapter(agent, create_input(UserMessage(id='u2', content='Again')))
-    events = [event async for event in adapter.run_stream(run_id='explicit', message_history=result.all_messages())]
     errors = [event.message for event in events if isinstance(event, RunErrorEvent)]
-    assert errors == [IsStr(regex=r"^`run_id='explicit'` already appears in `message_history`\..*")]
-
-
-async def test_empty_run_input_run_id_leaves_the_run_id_to_the_agent():
-    """An empty `runId` is no ID to correlate by, so the agent mints its own `run_id`."""
-    agent = Agent(model=FunctionModel(stream_function=simple_stream))
-    run_input = create_input(UserMessage(id='u1', content='Hi')).model_copy(update={'run_id': ''})
-    adapter = AGUIAdapter(agent, run_input)
-    results: list[AgentRunResult[Any]] = []
-    async for _ in adapter.run_stream(on_complete=results.append):
-        pass
-    [result] = results
-    assert result.run_id == IsStr(min_length=1)
+    assert errors == [IsStr(regex=r"^`run_id='run-1'` already appears in `message_history`\..*")]

@@ -3,7 +3,8 @@
 The built-in `compaction` plugin: Code Puppy's compaction chain from harness, `/compact`, and a context gauge.
 
 The chain is `FallbackCompaction` over `SummarizingCompaction` then `SlidingWindowCompaction`, so a
-failed or over-budget summary degrades to truncation. `compact_now` drives the chain for `/compact`.
+failed or over-budget summary degrades to truncation. `compact_now` drives the chain for `/compact`,
+which raises a summary the model got wrong instead, so the user sees the summarizer's error.
 """
 
 from collections.abc import Sequence
@@ -22,7 +23,7 @@ from pydantic import (
 
 from pydantic_ai import ModelMessage, ModelResponse, RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, on_event
-from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UsageLimitExceeded
+from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai_harness.compaction import (
     ContextUsageMeasuredEvent,
     FallbackCompaction,
@@ -30,6 +31,7 @@ from pydantic_ai_harness.compaction import (
     SlidingWindowCompaction,
     SummarizingCompaction,
     compact_now,
+    estimate_context_tokens,
     estimate_message_tokens,
 )
 from pydantic_ai_pax.commands import Command
@@ -163,8 +165,15 @@ class CompactionSource:
         return f'Reset {row.label}.'
 
 
-def build_chain(config: CompactionSettings) -> FallbackCompaction[None]:
-    """Code Puppy's chain: summarise, and truncate when the summary fails or blows the usage limit."""
+def build_chain(config: CompactionSettings, *, explicit: bool = False) -> FallbackCompaction[None]:
+    """Code Puppy's chain: summarise, and truncate when the summary fails or blows the usage limit.
+
+    With `explicit`, for `/compact`, a summary the model got wrong (`UnexpectedModelBehavior`) is raised
+    rather than truncated, so the user sees why their compaction didn't summarize.
+    """
+    fallback_on: tuple[type[Exception], ...] = (ModelAPIError, FallbackExceptionGroup, UsageLimitExceeded)
+    if not explicit:
+        fallback_on = (*fallback_on, UnexpectedModelBehavior)
     sliding: SlidingWindowCompaction[None] = SlidingWindowCompaction(
         max_messages=1, keep_tokens=config.protected_tokens
     )
@@ -179,7 +188,7 @@ def build_chain(config: CompactionSettings) -> FallbackCompaction[None]:
         fallback_chain=[summarizer, sliding],
         max_fraction=config.threshold,
         context_window=config.context_window,
-        fallback_on=(ModelAPIError, FallbackExceptionGroup, UsageLimitExceeded),
+        fallback_on=fallback_on,
         background_start=config.background_start if config.background_compaction else None,
     )
 
@@ -291,10 +300,16 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             # would otherwise trade a sliver of its head for a summary plus the kept first prompt, and grow.
             # The kept messages can still exceed it by the whole message that crosses it.
             tail = min(self.settings.protected_tokens, tokens // 2)
-            chain = build_chain(self.settings.model_copy(update={'protected_tokens': tail}))
+            chain = build_chain(self.settings.model_copy(update={'protected_tokens': tail}), explicit=True)
             after = await compact_now(chain, before, model=model, focus=focus, tracer=tracer)
-        saved = tokens - sum(estimate_message_tokens(after))
-        if saved <= 0:
+        remaining = sum(estimate_message_tokens(after))
+        if remaining >= tokens:
             return 'Nothing to compact: compacting would not make the conversation smaller.'
         await conversation.commit_messages(after)
-        return f'Compacted {len(before)} messages down to {len(after)}; about {saved:,} of {tokens:,} tokens saved.'
+        # The status row's figure, which the per-message counts exceed when requests sent less than the history
+        # holds (tool results cleared per request), but which still measures the old history after a compaction.
+        context = min(estimate_context_tokens(before), tokens)
+        compacted = f'Compacted {len(before)} messages down to {len(after)}'
+        if remaining >= context:
+            return f'{compacted}.'
+        return f'{compacted}; about {context - remaining:,} of {context:,} tokens saved.'

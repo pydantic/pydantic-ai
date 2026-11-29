@@ -64,7 +64,12 @@ from pydantic_ai.messages import (
     _is_tool_result_part,  # pyright: ignore[reportPrivateUsage]
     _sanitize_messages,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_ai.models import KnownModelName, Model, ModelRequestContext
+from pydantic_ai.models import (
+    KnownModelName,
+    Model,
+    ModelRequestContext,
+    _standing_system_prompt_count,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.output import OutputDataT, OutputSpec
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.settings import ModelSettings
@@ -761,6 +766,34 @@ def _report_store_failure(action: str, error: Exception) -> None:
         pass
 
 
+@dataclass
+class _ServerSystemPromptReinjector(ReinjectSystemPrompt[AgentDepsT]):
+    """The reinjector `manage_system_prompt='server'` adds, which keeps the server's own system prompts in the history.
+
+    The adapter strips every system prompt from the client's messages, so the ones left in the history a run starts
+    with came from the trusted `message_history` or `conversation_store`. Of those, it replaces the standing prompt
+    that opens the history, which can be a stale copy of the agent's own, and every rendering of a dynamic system
+    prompt, which the agent renders again. The base class also replaces any of the rest that repeats the agent's
+    configured prompt. A server-authored part in that standing prompt, like context right after the agent's prompt,
+    is replaced with it: nothing tells it apart from a stale prompt.
+    """
+
+    def _spared_history_parts(self, messages: Sequence[ModelMessage]) -> list[SystemPromptPart]:
+        first_request = next((message for message in messages if isinstance(message, ModelRequest)), None)
+        standing: Sequence[ModelRequestPart] = (
+            first_request.parts[: _standing_system_prompt_count(first_request)] if first_request else []
+        )
+        return [
+            part
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, SystemPromptPart)
+            and part.dynamic_ref is None
+            and not any(part is standing_part for standing_part in standing)
+        ]
+
+
 def pending_tool_calls(message_history: Sequence[ModelMessage]) -> list[ToolCallPart]:
     """The tool calls of `message_history`'s last response that no request after it answers."""
     history = list(message_history)
@@ -900,6 +933,13 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     requests), and the agent's own system prompt is reinjected at the head of the
     first request via the
     [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt] capability.
+    When the history comes from the server (a `message_history` passed to a run method, or the
+    conversation loaded from the
+    [`conversation_store`][pydantic_ai.ui.UIAdapter.conversation_store]), the reinjector replaces
+    the system prompt that history opens with, which can be a stale copy of the agent's own, plus
+    any other copy or dynamic rendering of the agent's prompt. It keeps the history's other system
+    prompts, such as one an earlier run enqueued. A system prompt the server put right after the
+    agent's, in the opening request, is replaced along with it.
     Request-level [`instructions`][pydantic_ai.messages.ModelRequest.instructions] on
     frontend messages are reset to `None` as well.
 
@@ -1221,34 +1261,6 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         (e.g. AG-UI's `RunAgentInput.threadId`, Vercel AI's top-level chat `id`).
         """
         return None
-
-    @property
-    def _request_run_id(self) -> str | None:
-        """The agent `run_id` the protocol's run input names, used when the run methods get no `run_id`.
-
-        Not a public property, since not every UI protocol has a run ID: AG-UI's `RunAgentInput.runId`
-        does, Vercel AI has no counterpart.
-        """
-        return None
-
-    def _agent_run_id(
-        self, run_id: str | None, conversation: Conversation | None, message_history: Sequence[ModelMessage] | None
-    ) -> str | None:
-        """The `run_id` to run the agent with: the one passed, else the request's own, else `None` to leave it to the agent.
-
-        The client mints the request's ID, so one it resends would fail the run with the `UserError` a
-        `run_id` already on the history raises; the agent picks its own instead. That's silent: the client, not
-        the caller, supplied the ID, so there's nothing for the caller to change.
-        """
-        if run_id is not None:
-            return run_id
-        request_run_id = self._request_run_id
-        if not request_run_id:
-            return None
-        history = conversation.messages if conversation is not None else message_history or ()
-        if any(message.run_id == request_run_id for message in history):
-            return None
-        return request_run_id
 
     def sanitize_messages(
         self,
@@ -1627,7 +1639,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 [`manage_message_history`][pydantic_ai.ui.UIAdapter.manage_message_history] is `'server'`.
             deferred_tool_results: Optional results for deferred tool calls in the message history.
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
-            run_id: Optional ID for this agent run. If omitted, the run input's own run ID (AG-UI's `runId`) is used unless it's empty or already appears on the run's history. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. Otherwise, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
+            run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
@@ -1695,8 +1707,11 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             # occupies the `reinject_system_prompt` slot a user's own reinjector may hold. Keeping the
             # default here would make a user reinjector supplied for this run a hard duplicate-id
             # error, and silently supersede an agent-level one. Server mode stays authoritative
-            # either way: this instance always runs, deriving a distinct id when it has to.
-            run_capabilities.append(ReinjectSystemPrompt(replace_existing=True, id=None))
+            # either way: this instance always runs, deriving a distinct id when it has to. It replaces
+            # the history's standing prompt and any other copy or rendering of the agent's own, and
+            # keeps the server's other system prompts, since `sanitize_messages` already stripped the
+            # client's.
+            run_capabilities.append(_ServerSystemPromptReinjector(replace_existing=True, id=None))
         run_capabilities.extend(self._ui_visibility_capabilities())
         if capabilities:
             run_capabilities.extend(capabilities)
@@ -1709,7 +1724,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 message_history=message_history,
                 deferred_tool_results=deferred_tool_results,
                 conversation_id=None if conversation is not None else conversation_id,
-                run_id=self._agent_run_id(run_id, conversation, message_history),
+                run_id=run_id,
                 cancellation_token=cancellation_token,
                 timeout=timeout,
                 model=model,
@@ -1773,7 +1788,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 [`manage_message_history`][pydantic_ai.ui.UIAdapter.manage_message_history] is `'server'`.
             deferred_tool_results: Optional results for deferred tool calls in the message history.
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
-            run_id: Optional ID for this agent run. If omitted, the run input's own run ID (AG-UI's `runId`) is used unless it's empty or already appears on the run's history. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. Otherwise, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
+            run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
@@ -1873,7 +1888,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 [`manage_message_history`][pydantic_ai.ui.UIAdapter.manage_message_history] is `'server'`.
             deferred_tool_results: Optional results for deferred tool calls in the message history.
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
-            run_id: Optional ID for this agent run. If omitted, the run input's own run ID (AG-UI's `runId`) is used unless it's empty or already appears on the run's history. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. Otherwise, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
+            run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.

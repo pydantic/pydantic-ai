@@ -662,7 +662,7 @@ forked = agent.run_sync(
 assert forked.conversation_id != result1.conversation_id
 ```
 
-The [UI adapters](ui/overview.md) auto-populate `conversation_id` from the protocol's own thread/chat ID, so frontends using these protocols get conversation correlation for free. [`AGUIAdapter`][pydantic_ai.ui.ag_ui.AGUIAdapter] also uses AG-UI's `runId` as the agent's `run_id`, so the stored messages carry the run ID the frontend saw on `RUN_STARTED`. Pass `run_id=` on [`AGUIAdapter.run_stream`][pydantic_ai.ui.ag_ui.AGUIAdapter.run_stream] / [`dispatch_request`][pydantic_ai.ui.ag_ui.AGUIAdapter.dispatch_request] to choose another. As the client mints the `runId`, one that already appears in the history, such as a resent request's, would fail the run, so the agent picks its own `run_id` instead. Being the client's choice, the default `run_id` is also neither authenticated nor unique across conversations: pass a server-minted `run_id=` where anything keyed on it, such as a [`SpendLimits`](harness/spend.md) run window, must not trust the client. The Vercel AI protocol has no run ID, so its runs get a fresh `run_id`.
+The [UI adapters](ui/overview.md) auto-populate `conversation_id` from the protocol's own thread/chat ID, so frontends using these protocols get conversation correlation for free. Protocol-level run IDs (for example AG-UI's `runId`) are **not** mapped into the agent's `run_id`, which stays server-minted. For the stored messages to carry the run ID the frontend saw on `RUN_STARTED`, build the adapter with [`AGUIAdapter.from_request()`][pydantic_ai.ui.ag_ui.AGUIAdapter.from_request] and pass `run_id=adapter.run_input.run_id` to [`run_stream()`][pydantic_ai.ui.ag_ui.AGUIAdapter.run_stream]. The client chooses that ID, so it's neither authenticated nor unique across conversations: a `runId` the history already has, such as a resent request's, fails the run with the `UserError` above, and anything keyed on `run_id` beyond the conversation, such as [`SpendLimits`](harness/spend.md) run windows, [`StepPersistence`](harness/step-persistence.md) and [`SubAgents`](harness/subagents.md), then trusts the client. A client that reuses or guesses another conversation's `runId` can make that conversation's runs fail or share their per-run state, so do this only when you trust the client.
 
 When one agent run starts another, for example a sub-agent called from a tool, the inner run usually gets its own `conversation_id`. Its spans then have a different `gen_ai.conversation.id` from the top-level run (the run that isn't inside any other run), so adding up cost by `gen_ai.conversation.id` leaves the inner run's cost out of the conversation.
 
@@ -818,7 +818,11 @@ assert loaded.result.all_messages() == result.all_messages()
 ```
 
 The round-trip preserves the output, messages and new-message boundary, output tool name, usage, run and
-conversation IDs, metadata, and trace context. Run-local state used only while the agent is executing is not stored.
+conversation IDs, metadata, trace context, and the run's [`compactions`][pydantic_ai.agent.AgentRunResult.compactions].
+A compaction record's [`replaced`][pydantic_ai.messages.CompactionRecord.replaced] history, and so its `summarized`
+messages, is held in memory only and isn't stored, also when the result is pickled (copying a record on its own keeps it); see
+[storing the full conversation](capabilities/compaction.md#storing-the-full-conversation). Run-local state used only
+while the agent is executing is not stored.
 
 A [`StreamedRunResult`][pydantic_ai.result.StreamedRunResult] reads its values off the stream that is
 producing them, so it lasts only as long as that stream. Once the stream has finished, take
@@ -946,6 +950,7 @@ To keep that history in your database with each message stored once, conflicting
 | --- | --- | --- |
 | [`StepPersistence`](https://pydantic.dev/docs/ai/harness/step-persistence/) | A record of each run for recovering it, not a session store: message snapshots taken at settled points in a run, alongside an event log and a tool-effect ledger, so a run that ends early can be continued or forked from its last settled point rather than restarted | `conversation_id` and `run_id` |
 | [`ConversationSearch`](https://pydantic.dev/docs/ai/harness/conversation-search/) | Nothing of its own: it ranks the history `StepPersistence` already stored and gives the model a tool to pull earlier turns back into context on demand, including turns [compaction](capabilities/compaction.md) dropped | `conversation_id` |
+| [`WorkLog`](https://pydantic.dev/docs/ai/harness/work-log/) | Each tool call with its full result, including calls made inside Code Mode, and the model's replies, which the model searches and reads back after [compaction](capabilities/compaction.md) cleared them from context | `conversation_id` |
 | [`Memory`](https://pydantic.dev/docs/ai/harness/memory/) | Markdown notes the agent writes and reads itself, deliberately outliving any single conversation | A namespace you choose |
 
 `StepPersistence` ships in-memory, file, SQLite, PostgreSQL, and MongoDB backends, and its store is a protocol you can implement against your own database.
