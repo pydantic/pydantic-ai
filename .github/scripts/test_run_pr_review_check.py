@@ -678,7 +678,8 @@ def test_mistral_provider_failure_restarts_the_review_on_the_next_link(
     """A Mistral link that fails a review with a transport, internal or invalid-output error hands it on, as Go does."""
     failure = f'printf "%s\\n" {shlex.quote(_step(10))} {shlex.quote(_provider_error(kind))}; exit 1'
     answer = f'printf "%s\\n" {" ".join(shlex.quote(line) for line in ANSWER)}'
-    launches = _fake_opencode(tmp_path, monkeypatch, 'exit 1', f'case "$4" in mistral/*) {failure} ;; *) {answer} ;; esac')
+    mistral_then_zai = f'case "$4" in mistral/*) {failure} ;; *) {answer} ;; esac'
+    launches = _fake_opencode(tmp_path, monkeypatch, 'exit 1', mistral_then_zai)
     monkeypatch.setenv('MISTRAL_API_KEY', 'mistral-key')
     chain = [{'model': MISTRAL.model, 'secret': 'MISTRAL_API_KEY'}, {'model': ZAI.model, 'secret': 'ZAI_API_KEY'}]
     monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', json.dumps(chain))

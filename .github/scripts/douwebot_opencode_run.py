@@ -475,9 +475,9 @@ def run_with_fallback(
     leaves no link, warns and leaves the chain as it is. A provider hands the run to the next link only when it refused
     the run with one of its `handover_errors` before the run finished a step, or, with `restart_on_rate_limit`,
     rate-limited it after. A link with `restart_on_failure`, OpenCode Go's or Mistral's, also hands it on after an error
-    in `restart_errors`, whether or not the run finished a step. Every link but the last passes the result it served to `validate`, which raises
-    `AnswerRejected` to hand the run on too; the caller checks the last link's result itself. The next link runs the
-    run from scratch, and each link runs it at most once. The workflow's run number plus `matrix_index`, the run's
+    in `restart_errors`, whether or not the run finished a step. Every link but the last passes the result it served to
+    `validate`, which raises `AnswerRejected` to hand the run on too; the caller checks the last link's result itself.
+    The next link runs the run from scratch, and each link runs it at most once. The workflow's run number plus `matrix_index`, the run's
     place in its job matrix, rotates each run of consecutive links on one model, so the Coding Plan account tried first
     is the primary when the sum is even and the backup when it is odd. `launch` runs the command in the environment it
     is given and writes the event stream to the stream it is given, which `output` holds after each run. Each run gets a

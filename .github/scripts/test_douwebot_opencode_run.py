@@ -953,22 +953,32 @@ MISTRAL_THEN_GLM = json.dumps(
 )
 
 
-def mistral_error(kind: str, status: int, code: str, message: str) -> dict[str, object]:
-    """The `error` OpenCode 2.2.5 writes for a Mistral response whose body carries Mistral's `code` at its top level.
+CAPACITY = 'Not enough capacity available for this request, please retry later.'
 
+
+def mistral_error(kind: str, status: int, code: str, name: str, message: str) -> dict[str, object]:
+    """The `error` OpenCode 2.2.5 writes for a Mistral response whose body carries Mistral's `code` and error `name`.
+
+    Mistral's chat completions endpoint answers an error with a flat body, such as
+    `{"object": "error", "message": "Invalid model: x", "type": "invalid_model", "param": null, "code": "1500"}`.
     See https://docs.mistral.ai/resources/error-glossary
     """
-    body = json.dumps({'object': 'error', 'message': message, 'type': 'error', 'param': None, 'code': code})
+    body = json.dumps({'object': 'error', 'message': message, 'type': name, 'param': None, 'code': code})
     return {'type': kind, 'message': message, 'status': status, 'response': {'body': body}}
 
 
 @pytest.mark.parametrize(
     'error',
     [
-        pytest.param(mistral_error('provider.quota', 402, '2304', 'Vibe budget exhausted.'), id='vibe-budget'),
-        pytest.param(mistral_error('provider.rate-limit', 429, '1300', 'Rate limit exceeded'), id='rate-limit'),
         pytest.param(
-            mistral_error('provider.rate-limit', 429, '3505', 'Not enough capacity available for this request.'),
+            mistral_error('provider.quota', 402, '2304', 'billing_vibe_budget_exhausted', 'Vibe budget exhausted.'),
+            id='vibe-budget',
+        ),
+        pytest.param(
+            mistral_error('provider.rate-limit', 429, '1300', 'rate_limited', 'Rate limit exceeded'), id='rate-limit'
+        ),
+        pytest.param(
+            mistral_error('provider.rate-limit', 429, '3505', 'backend_out_of_capacity', CAPACITY),
             id='capacity',
         ),
     ],
@@ -997,7 +1007,7 @@ def test_mistral_rate_limit_after_a_step_restarts_the_review(
     review_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A Mistral 429 that outlasted OpenCode's retries after the run took steps restarts the run on the next link."""
-    capacity = mistral_error('provider.rate-limit', 429, '3505', 'Not enough capacity available for this request.')
+    capacity = mistral_error('provider.rate-limit', 429, '3505', 'backend_out_of_capacity', CAPACITY)
     refusal = subprocess.CalledProcessError(1, 'opencode')
     invoked = fake_opencode(monkeypatch, ([*FINISHED, {'type': 'error', 'error': capacity}], refusal), (FINISHED, None))
     assert review_on(review_env, MISTRAL_THEN_GLM) == replace(ZAI, declares_model=True)

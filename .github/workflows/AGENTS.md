@@ -626,16 +626,15 @@ the `PR Review Checks` cases included:
 - A Zen run sends Zen the same content a Go run sends Go. Zen offers free models
   for a limited time. Before you add one, check its data retention on
   [Zen's model list](https://opencode.ai/v2/docs/console/models/).
-- A Mistral link runs on `api.mistral.ai` with the Mistral Vibe subscription's key. OpenCode 2.2.5's bundled catalog
-  lists `mistral/deepseek-v4-1-flash-1017`. OpenCode 2.2.5 types every Mistral 402, such as a spent Vibe budget
-  (`2304`), `provider.quota`. It retries every Mistral 429, a `1300` rate limit or a `3505` lack of capacity, and
-  types one that outlasts its retries `provider.rate-limit`; see Mistral's
+- A Mistral link runs on `api.mistral.ai` with the key the `MISTRAL_API_KEY` secret holds, the Mistral Vibe
+  subscription's. OpenCode 2.2.5's bundled catalog lists `mistral/deepseek-v4-1-flash-1017`. OpenCode 2.2.5 types every
+  Mistral 402, such as a spent Vibe budget (`2304`), `provider.quota`. It retries every Mistral 429, a `1300` rate limit
+  or a `3505` lack of capacity, and types one that outlasts its retries `provider.rate-limit`; see Mistral's
   [error codes](https://docs.mistral.ai/resources/error-glossary). A Mistral link hands a run on after
   `provider.quota` or `provider.rate-limit` before the run's first step, and restarts it after a `provider.rate-limit`
   once it took steps, as a Coding Plan account does. It also restarts a run after the `PR Review Checks` failures that
-  restart a Go link. Mistral's per-minute token limit leaves out cached prompt tokens: a request that repeated a
-  47,308-token prompt cost 77 tokens in `X-Ratelimit-Tokens-Query-Cost`. A Mistral run sends Mistral the same content a
-  Go run sends Go.
+  restart a Go link. Mistral's per-minute token limit does not count cached prompt tokens. A Mistral run sends Mistral
+  the same content a Go run sends Go.
 
 This value runs the chain above, then falls back to Hy4 Flash on Go, then to Hy4 Flash on Zen's free tier:
 
