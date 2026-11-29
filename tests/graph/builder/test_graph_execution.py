@@ -49,20 +49,34 @@ def test_run_sync_replaces_closed_event_loop(closed_event_loop: asyncio.Abstract
 
 
 async def test_map_to_end_node_cancels_pending():
-    """Test that mapping directly to end_node cancels pending tasks"""
+    """Mapping directly to the end node ends the run with the first item to arrive, and cancels the items still running."""
     g = GraphBuilder(state_type=ExecutionState, output_type=int)
+
+    pending = [2, 3, 4, 5]
+    waiting: list[int] = []
+    cancelled: list[int] = []
+    all_pending_waiting = Event()
+    release = Event()
 
     @g.step
     async def generate(ctx: StepContext[ExecutionState, None, None]) -> list[int]:
-        return [1, 2, 3, 4, 5]
+        return [1, *pending]
 
     @g.step
     async def early_exit(ctx: StepContext[ExecutionState, None, int]) -> int:
-        # First item returns immediately
         if ctx.inputs == 1:
+            # Reach the end node only once every other item is waiting, so each one is still running then.
+            with fail_after(READINESS_WAIT_TIMEOUT):
+                await all_pending_waiting.wait()
             return ctx.inputs
-        # Others would take longer
-        await asyncio.sleep(1)
+        waiting.append(ctx.inputs)
+        if len(waiting) == len(pending):
+            all_pending_waiting.set()
+        try:
+            await release.wait()
+        except anyio.get_cancelled_exc_class():
+            cancelled.append(ctx.inputs)
+            raise
         return ctx.inputs  # pragma: no cover
 
     g.add(
@@ -72,9 +86,15 @@ async def test_map_to_end_node_cancels_pending():
     )
 
     graph = g.build()
-    result = await graph.run(state=ExecutionState())
-    # Should complete quickly with the first result
-    assert result in [1, 2, 3, 4, 5]
+    async with graph.iter(state=ExecutionState()) as run:
+        async for _ in run:
+            pass
+        # An item the end left running would wait for this forever, so leaving one running fails the asserts below
+        # instead of hanging the run's exit.
+        release.set()
+
+    assert run.output == 1
+    assert sorted(cancelled) == pending
 
 
 async def test_map_non_iterable_raises_error():
@@ -413,19 +433,25 @@ async def test_multiple_sequential_joins():
 
 
 @pytest.mark.parametrize(
-    'include_plain_producer, skip_fan_result, expected',
+    'include_plain_producer, plain_result_first, skip_fan_result, expected',
     [
-        pytest.param(False, False, [[10, 20, 30]], id='fan-only'),
-        pytest.param(True, False, [[-1], [10, 20, 30]], id='mixed-producers'),
-        pytest.param(True, True, [[-1]], id='discarded-fan-tail'),
+        pytest.param(False, False, False, [[10, 20, 30]], id='fan-only'),
+        pytest.param(True, False, False, [[-1], [10, 20, 30]], id='mixed-producers'),
+        pytest.param(True, False, True, [[-1]], id='discarded-fan-tail'),
+        pytest.param(True, True, True, [[-1]], id='discarded-fan-tail-after-plain-result'),
     ],
 )
 async def test_join_with_fanned_producer(
-    include_plain_producer: bool, skip_fan_result: bool, expected: list[list[int]]
+    include_plain_producer: bool, plain_result_first: bool, skip_fan_result: bool, expected: list[list[int]]
 ):
-    """A join waits for the fanned producer's tail, unless the caller discards it."""
+    """A join waits for the fanned producer's tail, unless the caller discards it.
+
+    With `plain_result_first`, the join receives the plain producer's result before the fan starts, so its
+    reducer opens before the fan join's.
+    """
     g = GraphBuilder(input_type=str, output_type=list[list[int]])
     fan_started = Event()
+    merge_received = Event()
     execution_order: list[str] = []
 
     @g.step
@@ -434,6 +460,9 @@ async def test_join_with_fanned_producer(
 
     @g.step
     async def fan_prepare(ctx: StepContext[None, None, str]) -> list[int]:
+        if plain_result_first:
+            with fail_after(READINESS_WAIT_TIMEOUT):
+                await merge_received.wait()
         fan_started.set()
         return [1, 2, 3]
 
@@ -448,7 +477,11 @@ async def test_join_with_fanned_producer(
         execution_order.append('fan_result')
         return sorted(ctx.inputs)
 
-    merge = g.join(reduce_list_append, initial_factory=list[list[int]], node_id='merge')
+    def collect(current: list[list[int]], inputs: list[int]) -> list[list[int]]:
+        merge_received.set()
+        return reduce_list_append(current, inputs)
+
+    merge = g.join(collect, initial_factory=list[list[int]], node_id='merge')
 
     @g.step
     async def downstream(ctx: StepContext[None, None, list[list[int]]]) -> list[list[int]]:
@@ -461,8 +494,9 @@ async def test_join_with_fanned_producer(
 
         @g.step
         async def plain_producer(ctx: StepContext[None, None, str]) -> list[int]:
-            with fail_after(READINESS_WAIT_TIMEOUT):
-                await fan_started.wait()
+            if not plain_result_first:
+                with fail_after(READINESS_WAIT_TIMEOUT):
+                    await fan_started.wait()
             return [-1]
 
         g.add_edge(root, plain_producer)
