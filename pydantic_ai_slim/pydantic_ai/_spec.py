@@ -315,7 +315,17 @@ def _target_schema_types(name: str, cls: type[Any], target: Callable[..., object
     # When the hints were resolved one at a time, the schema may not describe every parameter, which shapes the spec
     # forms below.
     hints, per_parameter = _spec_annotation_hints(target, cls, receiver)
-    spec_type_hints = _spec_param_type_hints(target, hints, _skipped_params(receiver, per_parameter))
+    # `self` and `cls`, the first parameters of unbound instance and class methods, aren't spec parameters. When the
+    # schema may not describe every parameter, neither are the receiver of an `__init__` and `cls`, which would collide
+    # with the first parameter of the default `from_spec(cls, *args, **kwargs)` the `__init__` stands in for. A class's
+    # signature leaves out its receiver.
+    if not per_parameter:
+        skipped: tuple[str, ...] = ('self', 'cls')
+    elif receiver is None:
+        skipped = ()
+    else:
+        skipped = (receiver, 'cls')
+    spec_type_hints = _spec_param_type_hints(target, hints, skipped)
     if spec_type_hints is None:
         return []
     type_hints, required_type_hints = spec_type_hints
@@ -337,24 +347,18 @@ def _target_schema_types(name: str, cls: type[Any], target: Callable[..., object
         object_rejecting_type = _object_rejecting_type(target, name, type_hint_type)
         schema_types.append(_make_typed_dict('short_spec', name, {name: object_rejecting_type or type_hint_type}))
 
-    if _needs_keyword_form(type_hints, keyword_only_params, object_rejecting_type, per_parameter):
+    # Keyword form: needed for keyword-only or multiple parameters, or a sole parameter accepting an object. When the
+    # schema may not describe every parameter, it's published for any parameter, so a keyword can set each one.
+    if (
+        (per_parameter and type_hints)
+        or len(type_hints) > 1
+        or keyword_only_params
+        or object_rejecting_type is not None
+    ):
         params_td = _make_typed_dict('spec_params', name, type_hints)
         schema_types.append(_make_typed_dict('spec', name, {name: params_td}))
 
     return schema_types
-
-
-def _skipped_params(receiver: str | None, per_parameter: bool) -> tuple[str, ...]:
-    """The names of the positional parameters of a schema target that aren't spec parameters.
-
-    They're `self` and `cls`, the first parameters of unbound instance and class methods. When the schema may not
-    describe every parameter, they're the `receiver` of an `__init__` and `cls`, and none for a class, whose signature
-    leaves out its receiver.
-    """
-    if not per_parameter:
-        return ('self', 'cls')
-    # An `__init__` stands in for the default `from_spec(cls, *args, **kwargs)`, which a keyword `cls` collides with.
-    return () if receiver is None else (receiver, 'cls')
 
 
 def _short_form_binds(
@@ -374,19 +378,6 @@ def _short_form_binds(
         p.name for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) and p.name != receiver
     )
     return next(positional, None) == name
-
-
-def _needs_keyword_form(
-    type_hints: dict[str, Any], keyword_only_params: set[str], object_rejecting_type: object, per_parameter: bool
-) -> bool:
-    """Whether the spec forms include the keyword form.
-
-    It's needed for keyword-only or multiple parameters, or a sole parameter accepting an object. When the schema may
-    not describe every parameter, it's published for any parameter, so a keyword can set each one.
-    """
-    if per_parameter:
-        return bool(type_hints)
-    return len(type_hints) > 1 or bool(keyword_only_params) or object_rejecting_type is not None
 
 
 def _spec_param_type_hints(

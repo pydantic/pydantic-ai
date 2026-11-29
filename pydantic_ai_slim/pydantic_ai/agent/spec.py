@@ -361,26 +361,15 @@ def _capability_schema_target(cls: type[Any]) -> Any:
     # build_schema_types resolves the hints of an `__init__` that `@dataclass` generated one parameter at a time, so a
     # hint that doesn't resolve (e.g. a TYPE_CHECKING import) leaves only its own parameter unannotated. Any other
     # `__init__` may take parameters its signature doesn't show. Fall back to from_spec, which publishes only the name,
-    # if a superclass overrides it, the `__init__` isn't generated, or the spec forms can't be built.
-    if _uses_default_from_spec(cls) and has_generated_dataclass_init(cls) and _init_spec_forms_build(cls):
-        return cls.__init__
-    return cls.from_spec
-
-
-def _uses_default_from_spec(cls: type[Any]) -> bool:
-    """Whether `cls` neither overrides `from_spec` nor inherits an override, which may be a `staticmethod`."""
+    # if a superclass overrides it (perhaps as a `staticmethod`), the `__init__` isn't generated, or the spec forms
+    # can't be built.
     from pydantic_ai.capabilities.abstract import AbstractCapability
 
-    return getattr(cls.from_spec, '__func__', None) is AbstractCapability.from_spec.__func__
-
-
-def _init_spec_forms_build(cls: type[Any]) -> bool:
-    """Whether `cls.__init__` has spec forms that can be built from the type hints that resolve.
-
-    Only a class whose `@dataclass`-generated `__init__` has hints that don't all resolve together gets here. Any
-    exception while building its spec forms, or a parameter type that would rename a definition the agent spec schema
-    finds by name, leaves it on `from_spec`, which publishes only its name.
-    """
+    overridden = getattr(cls.from_spec, '__func__', None) is not AbstractCapability.from_spec.__func__
+    if overridden or not has_generated_dataclass_init(cls):
+        return cls.from_spec
+    # Any exception while building the spec forms keeps the class on from_spec, not only the ones a hint is known to
+    # raise: its name-only entry always builds.
     try:
         schema_types = build_schema_types({cls.__name__: cls}, get_schema_target=lambda _: cls.__init__)
         for schema_type in schema_types:
@@ -397,8 +386,10 @@ def _init_spec_forms_build(cls: type[Any]) -> bool:
             ]
         )
     except Exception:
-        return False
-    return bool(schema_types) and all(name in combined['$defs'] for name in ('ModelSettings', 'CapabilitySpec'))
+        return cls.from_spec
+    if schema_types and all(name in combined['$defs'] for name in ('ModelSettings', 'CapabilitySpec')):
+        return cls.__init__
+    return cls.from_spec
 
 
 def _replace_capability_spec_refs(schema: dict[str, Any], cap_items_schema: dict[str, Any]) -> None:
