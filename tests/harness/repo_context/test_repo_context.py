@@ -1504,6 +1504,62 @@ class TestNestedTraversal:
             ['<context_file path="sub/AGENTS.md">NESTED RULE TWO</context_file>']
         )
 
+    async def test_a_pointer_is_not_resent_when_its_file_changes(self, tmp_path: Path) -> None:
+        nested = _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED RULE ONE')
+        _write(tmp_path / 'sub' / 'one.py', 'one')
+        first = await self._read_files(tmp_path, ['sub/one.py'], nested_inject='pointer')
+        nested.write_text('NESTED RULE TWO', encoding='utf-8')
+        second = await self._read_files(
+            tmp_path, ['sub/one.py'], nested_inject='pointer', message_history=first.all_messages()
+        )
+        assert _repo_notes(first.all_messages()) == snapshot(['<context_file_path>sub/AGENTS.md</context_file_path>'])
+        # A pointer holds no contents to go stale: following it reads the file as it is now.
+        assert _repo_notes(second.new_messages()) == []
+
+    async def test_a_deleted_nested_file_sends_nothing(self, tmp_path: Path) -> None:
+        nested = _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED RULE ONE')
+        _write(tmp_path / 'sub' / 'one.py', 'one')
+        first = await self._read_files(tmp_path, ['sub/one.py'])
+        nested.unlink()
+        second = await self._read_files(tmp_path, ['sub/one.py'], message_history=first.all_messages())
+        # Its note stays in history until a compaction summarizes it away.
+        assert _repo_notes(second.new_messages()) == []
+
+    async def test_a_resent_note_counts_against_the_budget_until_it_reaches_history(self, tmp_path: Path) -> None:
+        one = _write(tmp_path / 'one' / 'AGENTS.md', 'O' * 10)
+        _write(tmp_path / 'two' / 'AGENTS.md', 'T' * 10)
+        _write(tmp_path / 'one' / 'x.py', 'x')
+        _write(tmp_path / 'two' / 'x.py', 'x')
+        first = await self._read_files(tmp_path, ['one/x.py'], nested_max_chars=25)
+        one.write_text('P' * 10, encoding='utf-8')
+        history = first.all_messages()
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if _tool_returns(messages) == _tool_returns(history):
+                yield {
+                    0: DeltaToolCall(name='read_file', json_args='{"path":"one/x.py"}', tool_call_id='one'),
+                    1: DeltaToolCall(name='read_file', json_args='{"path":"two/x.py"}', tool_call_id='two'),
+                }
+            else:
+                yield 'done'
+
+        agent = Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[FileSystem(root_dir=tmp_path), RepoContext(autoload_instructions=False, nested_max_chars=25)],
+        )
+        # One call at a time, so `two/` is weighed while `one/`'s new note is enqueued behind its stale one.
+        with Agent.parallel_tool_call_execution_mode('sequential'):
+            second = await agent.run(
+                'go', workspace=LocalWorkspaceBackend(working_dir=tmp_path), message_history=history
+            )
+        # The stale note's 10 characters and the pending note's 10 leave no room for 10 more under 25.
+        assert _repo_notes(second.new_messages()) == snapshot(
+            [
+                '<context_file path="one/AGENTS.md">PPPPPPPPPP</context_file>',
+                '<context_file_path>two/AGENTS.md</context_file_path>',
+            ]
+        )
+
     async def test_a_note_an_earlier_version_saved_is_not_repeated(self, tmp_path: Path) -> None:
         """A history saved before nested notes were capability parts holds them as user text marked by metadata."""
         _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED BODY')
