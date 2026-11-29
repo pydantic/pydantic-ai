@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from inline_snapshot import snapshot
@@ -20,6 +21,8 @@ from pydantic_ai.messages import (
     AgentStreamEvent,
     ModelMessage,
     ModelRequest,
+    ModelRequestAttempt,
+    ModelResponse,
     NativeToolCallPart,
     PartDeltaEvent,
     PartEndEvent,
@@ -553,6 +556,30 @@ class TestStreamGuardrail:
             if isinstance(part, RetryFeedbackPart)
         )
         assert 'SSN 123' in repr(retry.content)
+
+    async def test_a_replaced_response_is_reported_with_its_attempt_as_is(self):
+        """A response a capability replaced is rejected for a `ModelRequestAttempt`, which quotes none of its parts.
+
+        Its parts are left out as for any rejected response, and the attempt passes unchanged.
+        """
+        attempt = ModelRequestAttempt(
+            model_name='model',
+            outcome='rejected',
+            timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+            duration=timedelta(seconds=1),
+        )
+        response = ModelResponse(parts=[TextPart('SSN 123')])
+
+        async def events() -> AsyncIterator[AgentStreamEvent]:
+            yield ModelResponseRejectedEvent(response=response, reason=attempt, run_step=1, attempt=1)
+
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+        guardrail = StreamGuardrail(guard=_redact_ssn)
+        released = [event async for event in guardrail.wrap_run_event_stream(ctx, stream=events())]
+
+        assert released == [
+            ModelResponseRejectedEvent(response=replace(response, parts=[]), reason=attempt, run_step=1, attempt=1)
+        ]
 
     async def test_other_parts_pass_through_unscreened(self):
         async def events() -> AsyncIterator[AgentStreamEvent]:
