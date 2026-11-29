@@ -215,13 +215,21 @@ def main() -> int:
         compile_lock(str(arguments.version))
         return 0
     requirements = (ENGINE / 'requirements.txt').read_bytes()
-    found = problems((ENGINE / 'pydantic.md').read_text(), (ENGINE / 'requirements.in').read_text(), requirements)
-    found += outside_root_requirements((ROOT / 'pyproject.toml').read_text(), requirements)
-    for problem in found:
+    stale = problems((ENGINE / 'pydantic.md').read_text(), (ENGINE / 'requirements.in').read_text(), requirements)
+    outside = outside_root_requirements((ROOT / 'pyproject.toml').read_text(), requirements)
+    for problem in [*stale, *outside]:
         print(problem, file=sys.stderr)
-    if found:
+    if stale:
         print(f'Regenerate the lock with `{COMPILE_COMMAND}`.', file=sys.stderr)
-    return 1 if found else 0
+    if outside:
+        # The compile does not apply these specifiers, so recompiling resolves the same pin until
+        # the newer release leaves the exclude-newer window or the dependency that caps it moves.
+        print(
+            'A package in the closure keeps the pin outside the root specifier: raise that package, '
+            'or add an exclude-newer-package entry for the release the specifier needs, then recompile.',
+            file=sys.stderr,
+        )
+    return 1 if stale or outside else 0
 
 
 if __name__ == '__main__':
