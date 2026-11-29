@@ -122,10 +122,10 @@ OPENCODE_ZEN_FREE = Provider(
     'opencode',
     frozenset({'provider.free-limit', 'provider.quota', 'provider.rate-limit'}),
 )
-# Mistral's API with the Mistral Vibe subscription's key, which OpenCode 2.2.5 reads from `MISTRAL_API_KEY`. OpenCode
-# 2.2.5 types every Mistral 402, such as a spent Vibe budget (`2304`) or spending limit (`2300`), `provider.quota`. It
-# retries every Mistral 429, a `1300` rate limit or a `3505` lack of capacity, and types one that outlasts its retries
-# `provider.rate-limit`: `classifyProviderFailure` in
+# Mistral's API with the key the `MISTRAL_API_KEY` secret holds, the Mistral Vibe subscription's. OpenCode 2.2.5 reads
+# the key from `MISTRAL_API_KEY`. It types every Mistral 402, such as a spent Vibe budget (`2304`) or spending limit
+# (`2300`), `provider.quota`. It retries every Mistral 429, a `1300` rate limit or a `3505` lack of capacity, and types
+# one that outlasts its retries `provider.rate-limit`: `classifyProviderFailure` in
 # https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts, for the codes in
 # https://docs.mistral.ai/resources/error-glossary
 MISTRAL = Provider(
@@ -477,15 +477,15 @@ def run_with_fallback(
     rate-limited it after. A link with `restart_on_failure`, OpenCode Go's or Mistral's, also hands it on after an error
     in `restart_errors`, whether or not the run finished a step. Every link but the last passes the result it served to
     `validate`, which raises `AnswerRejected` to hand the run on too; the caller checks the last link's result itself.
-    The next link runs the run from scratch, and each link runs it at most once. The workflow's run number plus `matrix_index`, the run's
-    place in its job matrix, rotates each run of consecutive links on one model, so the Coding Plan account tried first
-    is the primary when the sum is even and the backup when it is odd. `launch` runs the command in the environment it
-    is given and writes the event stream to the stream it is given, which `output` holds after each run. Each run gets a
-    config that allows only its provider, and an environment whose only provider key is that account's. A run whose
-    process fails prints its model, OpenCode error type, status and provider code, and for a `provider.go-limit` the Go
-    usage window and its retry-after. Each run appends an `Attempt` to `attempts`, so a caller can report a chain that
-    raised. The returned result and `output` come from the run that served, so a run the chain moved past shows only as
-    its `Attempt` and its span, which count that run's own steps and tokens.
+    The next link runs the run from scratch, and each link runs it at most once. The workflow's run number plus
+    `matrix_index`, the run's place in its job matrix, rotates each run of consecutive links on one model, so the Coding
+    Plan account tried first is the primary when the sum is even and the backup when it is odd. `launch` runs the
+    command in the environment it is given and writes the event stream to the stream it is given, which `output` holds
+    after each run. Each run gets a config that allows only its provider, and an environment whose only provider key is
+    that account's. A run whose process fails prints its model, OpenCode error type, status and provider code, and for a
+    `provider.go-limit` the Go usage window and its retry-after. Each run appends an `Attempt` to `attempts`, so a
+    caller can report a chain that raised. The returned result and `output` come from the run that served, so a run
+    the chain moved past shows only as its `Attempt` and its span, which count that run's own steps and tokens.
 
     With `LOGFIRE_TOKEN` set, OpenCode exports its spans and logs to Logfire over OTLP/HTTP. Their resource attributes
     name the repository, the workflow run, its attempt and job, then `attributes`, then the run's plan and its place in

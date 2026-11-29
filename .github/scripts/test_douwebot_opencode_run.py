@@ -959,9 +959,10 @@ CAPACITY = 'Not enough capacity available for this request, please retry later.'
 def mistral_error(kind: str, status: int, code: str, name: str, message: str) -> dict[str, object]:
     """The `error` OpenCode 2.2.5 writes for a Mistral response whose body carries Mistral's `code` and error `name`.
 
-    Mistral's chat completions endpoint answers an error with a flat body, such as
-    `{"object": "error", "message": "Invalid model: x", "type": "invalid_model", "param": null, "code": "1500"}`.
-    See https://docs.mistral.ai/resources/error-glossary
+    Mistral's chat completions endpoint answers an error with a flat body: on 2026-11-29, a request to
+    https://api.mistral.ai/v1/chat/completions for model `no-such-model` returned 400 with `{"object": "error",
+    "message": "Invalid model: no-such-model", "type": "invalid_model", "param": null, "code": "1500",
+    "raw_status_code": 400}`. See https://docs.mistral.ai/resources/error-glossary
     """
     body = json.dumps({'object': 'error', 'message': message, 'type': name, 'param': None, 'code': code})
     return {'type': kind, 'message': message, 'status': status, 'response': {'body': body}}
