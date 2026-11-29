@@ -1334,5 +1334,5 @@ def test_help_lists_update(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Captu
         cli_module.run()
     assert exited.value.code == 0
     text = capsys.readouterr().out
-    assert '{config,plugins,sessions,update}' in text
+    assert '{acp,config,plugins,sessions,update}' in text
     assert '--update' in text
