@@ -352,7 +352,9 @@ plugin remains enabled by default and is not automatically disabled inside herdr
 To avoid duplicate desktop alerts, use `/plugins disable notifications` if you
 prefer herdr's alerts.
 
-Reports use the source `pax`. Persisted sessions report their stable
+Reports use the source `pax`, and herdr shows the agent as `pax`, also when it
+runs as the deprecated `clai2` command. Releases before this one reported both
+as `clai2`. Persisted sessions report their stable
 conversation ID and SQLite database path, not a per-run ID, along with the
 command herdr (0.9.2 or later) runs to restore the pane after a herdr server
 restart:
@@ -372,10 +374,31 @@ persistence still report state and token metadata.
 Metadata has a 24-hour TTL and reports `$model`, `$tokens` (retained-history
 input plus output tokens), and `$context` (percentage from the compaction
 plugin's context events; cleared with JSON null when unknown so a prior turn's
-value does not linger). Add those fields to your herdr
-sidebar's `rows_by_agent.clai2` configuration to display them. No prompts,
-answers, or tool contents are sent; session IDs, database paths, and conversation
-titles are sent to the local herdr socket.
+value does not linger). To display them, add them to the `rows` of your herdr
+sidebar, which agents that report themselves use:
+
+```toml
+[ui.sidebar.agents]
+rows = [
+  ["state_icon", "agent", "$model"],
+  ["$tokens", "$context"],
+  ["workspace", "tab"],
+]
+```
+
+Herdr's `rows_by_agent` accepts only the agents herdr detects itself, and it
+rejects the whole configuration file for any other key, such as `pax` or
+`clai2`. If you followed earlier advice to add a `rows_by_agent.clai2` table,
+herdr has been using its default settings since; move those rows to `rows`
+(`herdr config check` shows the error). No prompts, answers, or tool contents
+are sent; session IDs, database paths, and conversation titles are sent to the
+local herdr socket.
+
+A distribution of Pax that ships under its own name replaces
+`pydantic_ai_pax.cli.install.agent_name` to have herdr show that name, as it
+replaces `command_name` for the resume command. Replace it everywhere it was
+imported, or before the herdr plugin loads. The source stays `pax`: it names
+this integration, not the agent.
 
 The pane title follows the persisted conversation title, including background
 naming and manual renames in `/resume`, as `on_conversation_changed` reports
@@ -1185,6 +1208,7 @@ settings using the former import paths are redirected to the new modules.
 | `persistence` | `pydantic_ai_pax.runtime.sessions` | `{}` | Harness step checkpoints for interrupted session recovery |
 | `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, and the context warning |
 | `refinement` | `pydantic_ai_pax.builtin_plugins.refinement` | `{}` | `/refine`: the model reviews and revises its last answer |
+| `system_one` | `pydantic_ai_pax.builtin_plugins.system_one` | `{}` | while the `run.decision_model` setting names a decision model, the `system_one` tool and `smart_search` judged by it; nothing while unset; `compaction` reads the same setting on its own; see [A System One decision model](docs/reference.md#a-system-one-decision-model) |
 | `hooks` | `pydantic_ai_pax.builtin_plugins.hooks` | `{}` | runs your commands before and after tool calls and turns; see [lifecycle hooks](#lifecycle-hooks-commands-from-settings) |
 | `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/sandbox`: runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; see [Sandboxes](docs/reference.md#sandboxes-sandbox) and [Computer use](docs/reference.md#computer-use-computer-use) |
 | `slack` (off until enabled) | `pydantic_ai_pax.builtin_plugins.slack` | `{}` | Slack's hosted tools as you, read-only by default; see [below](#slack-your-slack-workspace-as-you) |

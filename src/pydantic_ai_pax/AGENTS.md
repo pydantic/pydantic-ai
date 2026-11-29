@@ -273,12 +273,17 @@ greys their rows out. Their saved `enabled` flag is untouched, so turning the
 including plugin off loads them again. Add a row there; do not special-case ids.
 
 Compaction registers harness `FallbackCompaction` directly with `max_fraction`
-and `context_window` for both strategies. Harness owns the trigger; do not add
+and `context_window` for both strategies. While `run.decision_model` is set, `prepare` reads it
+(`models/decision_model.py`) and harness `RelevanceCompaction`, judged by that model, leads the automatic
+chain; a model with no endpoint prints a notice and leaves the plain chain. `/compact` builds its chain
+without the judge, since `RelevanceCompaction` keeps a history that already fits its target. Because the
+plugin overrides `prepare`, `load_plugin(CompactionPlugin, ...)` raises `TypeError`; tests use
+`collect(CompactionPlugin.from_host(...))`, or await `prepare` first. Harness owns the trigger; do not add
 threshold math or an orchestrator in Pax. Register the usage gauge after the
 chain so yellow means the compacted request still exceeds the threshold.
-`/compact` drives the same chain regardless of threshold, keeps the result only
+`/compact` drives the chain without the judge, regardless of threshold, keeps the result only
 when harness `estimate_message_tokens` (provider-reported usage) says it shrank,
-and passes `runtime/agent_instrumentation.tracer()` so it is traced. Only `ModelAPIError`,
+reports the saving out of the status row's `estimate_context_tokens` figure (capped at the per-message sum), and passes `runtime/agent_instrumentation.tracer()` so it is traced. Only `ModelAPIError`,
 `FallbackExceptionGroup`, and `UsageLimitExceeded` select truncation after a
 summary failure; other exceptions propagate. Its `configure` is a `FieldMenu`
 over `CompactionSettings`; the loader's reload builds the new chain. Background
@@ -291,9 +296,13 @@ chain's `take_background_compaction` (without a focus) or `discard_background_co
 row's window does not depend on it: `Session.on_context_window` reports each
 streamed request model's window, and the shell fills it in when no gauge has.
 Until a turn on the selected model runs in the conversation, `show_model` sets
-`Status.model_window` from its profile (`infer_model_profile`; a plugin model's from
+`Status.model_window` from the window `/model settings` saved for it, else its profile
+(`infer_model_profile`; a plugin model's from
 its `settings_from` provider's), which the row and web UI show while `context_window`
-is `None`; after one, an unresolved window stays `?`. A conversation without a figure
+is `None`; after one, an unresolved window stays `?`. A window `/model settings` saved for a model
+reaches compaction and the row through `SavedContextWindows`, an outermost capability that wraps each
+step's model in `ContextWindowModel`; never apply it in `ModelResolver`, where building the model would
+skip the run's other resolvers. A conversation without a figure
 yet, such as a resumed one, reads its last response's `context_tokens`.
 
 ## Adding or changing a Pax moment or contribution
