@@ -1056,7 +1056,6 @@ async def test_stream_structured_output_tool_call(allow_model_requests: None):
         city: str
         country: str
 
-    # Built inside the test so importing this module does not require the mistral package.
     fragments = [('c1', 'final_result', '{"city": "Paris", "coun'), ('null', '', 'try": "Fr'), ('null', '', 'ance"}')]
     mock_client = MockMistralAI.create_stream_mock(
         [
@@ -1392,7 +1391,7 @@ async def test_stream_result_type_numeric_json_retries_malformed_continuation(
     valid_value: str,
     expected: int | float,
 ) -> None:
-    """Reject a compatible numeric prefix when the completed JSON is malformed.
+    """A numeric prefix whose continuation makes the JSON malformed retries, and the next answer is the output.
 
     A live model cannot reliably reproduce the exact chunk boundary and malformed retry sequence.
     """
