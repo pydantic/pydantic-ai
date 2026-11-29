@@ -715,11 +715,20 @@ maintainers run them, not something this repo can show you.
   to the earlier review instead. Read the run conclusion and the captured-head reviews, as step 3 requires.
 - **Wait for a pydanty run.** It adds `pydanty:is-working` when it starts. Poll every 15 minutes for
   up to 2 hours 30 minutes. Never push to the branch and never touch a thread while
-  `pydanty:is-working` is set. `pydanty:review-branch` reports either a review, `pydanty:reviewed`
-  on a clean pass, or `pydanty:rb-pending` — which means it deferred on red or conflicted CI and
-  will retry on its own, so fix CI rather than re-applying. `pydanty:review-lite` posts a review and
-  sets neither label. If nothing has landed at 2 hours 30 minutes, stop and hand the PR back saying
-  the run has not reported.
+  `pydanty:is-working` is set. The run has ended when `pydanty:is-working` clears. Read its verdict
+  from the first line of pydanty's status comment, not from labels or reviews: an earlier run's
+  `pydanty:reviewed` or change request can stay on the PR.
+  - `Approve.`: a clean pass. Pydanty adds `pydanty:reviewed` and posts no review.
+  - `No verdict:`, or `Not approved:` naming review checks that did not finish: the PR has not
+    passed. Pydanty posts no review and removes `pydanty:reviewed`. Re-apply the same label once. If
+    the re-run also ends with no verdict, stop and hand the PR back with both runs.
+  - `Review analysis did not produce an accepted result.` or `Review publication withheld:`: the run
+    failed or was withheld, and posts no review. Stop and hand the PR back with the run.
+  - Any other verdict: pydanty requests changes in a review, except on a PR pydanty opened.
+
+  `pydanty:review-branch` can also defer without reviewing: it adds `pydanty:rb-pending` on red or
+  conflicted CI and retries on its own, so fix CI rather than re-applying. If the run has neither
+  ended nor deferred at 2 hours 30 minutes, stop and hand the PR back saying the run has not reported.
 - **A pydanty remediation commit is a new HEAD.** Fast-forward before acting on the verdict, or you
   will read a head behind the PR. Then treat it as the loop preamble requires of any head change:
   capture the new SHA and restart the loop against it. Classify the remediation delta under the pre-push gate above.
