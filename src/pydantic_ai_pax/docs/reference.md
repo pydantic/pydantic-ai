@@ -111,7 +111,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `display.footer_fields` | `["model", "workspace", "permissions", "context", "output", "cost", "activity", "plugins", "updates", "live", "queued"]` | Visible main-footer fields in display order, as a JSON list. An empty list hides the footer figures. Use /set to configure the layout or reset it. assistant_age is off by default. |
 | `display.splash` | `true` | Animate the startup splash. Takes effect next start. |
 | `display.full_screen` | `false` | Take the whole terminal height from the start, instead of starting compact below the shell and growing as the session needs room. Takes effect next start. |
-| `display.tool_calls` | `detailed` | How tool calls print: detailed gives each call its own line with arguments, and in the interactive prompt collapses consecutive file reads, searches, and listings into one `Explored` line Ctrl+O expands; grouped counts consecutive calls by tool on one live line. Grouped ignores display.tool_output and display.tool_arg_chars; file diffs still print. |
+| `display.tool_calls` | `detailed` | How tool calls print: detailed gives each call its own line with arguments, and in the interactive prompt collapses consecutive file reads, searches, and listings into one Explored line Ctrl+O expands; grouped counts consecutive calls by tool on one live line. Grouped ignores display.tool_output and display.tool_arg_chars; file diffs still print. |
 | `display.tool_output` | `false` | Show shell and grep output below tool summaries. File diffs are always shown. |
 | `display.shell_lines` | `20` | Shell preview lines when display.tool_output is enabled. |
 | `display.grep_lines` | `20` | Grep preview lines when display.tool_output is enabled. |
@@ -1813,8 +1813,8 @@ with secrets masked: the end of a long output (about 16 KB), marked where earlie
 out, and the full output stays in its log. Results that arrive later, while the output is shown,
 open shown too. `pax -p` and redirected output are unchanged.
 
-In the interactive prompt, consecutive `read_file`, `grep`, `find_files`, `glob`, and `list_files`
-calls, direct or from inside `run_code`, share one line that grows as they arrive, such as
+In the interactive prompt, consecutive calls of the read-only file tools (`read_file`, `file_info`,
+`list_directory`, `list_files`, `find_files`, `search_files`, and `grep`), direct or from inside `run_code`, share one line that grows as they arrive, such as
 `● Explored 3 files, 2 searches, 1 listing · ctrl+o to expand`. Ctrl+O lists each call under it,
 with the arguments its own line would show. Any other tool call, visible text or thinking, a diff,
 or a failed call's row ends the line, and the next such call starts a new one. A `grep` keeps its

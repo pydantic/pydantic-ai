@@ -152,10 +152,12 @@ class TestSandboxCallOrder:
 
         output = io.StringIO()
         renderer = StreamRenderer(Console(file=output), stop_loading=lambda: None, renderers=[plugin])
+        code = ToolCallPart(tool_name='run_code', args={'code': 'await read_file(path="a.py")'}, tool_call_id='parent')
+        await renderer.on_stream_event(FunctionToolCallEvent(code))
         call = ToolCallPart(tool_name='read_file', args={'path': 'a.py'}, tool_call_id='parent__1')
         await renderer.on_stream_event(SandboxCallStartedEvent(tool_call_id='parent__1', call=call))
-        assert seen == ['read_file']
-        assert output.getvalue().count('drawn by plugin') == 1
+        assert seen == ['run_code', 'read_file']
+        assert output.getvalue().count('drawn by plugin') == 2
 
     async def test_inner_calls_shown_first_leave_no_argless_run_code_header(self) -> None:
         output = io.StringIO()
