@@ -178,7 +178,7 @@ async def test_strict_tool_draft07_definitions(
     `transform_schema()` keeps only `$defs`, and Anthropic rejects a `$ref` into `definitions` it moved into the
     description with a 400. `pydantic.v1` and zod v4, through the MCP TypeScript SDK, write `definitions`.
     """
-    address = {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': ['city']}
+    address: dict[str, Any] = {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': ['city']}
     tool = ToolDefinition(
         name='save_addresses',
         description='Save the home and work addresses.',

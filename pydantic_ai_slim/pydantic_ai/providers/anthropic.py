@@ -352,7 +352,14 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
     of its entries, every entry is moved under `$defs` first.
     """
 
-    def __init__(self, schema: JsonSchema, *, strict: bool | None = None):
+    def __init__(
+        self,
+        schema: JsonSchema,
+        *,
+        strict: bool | None = None,
+        prefer_inlined_defs: bool = False,
+        simplify_nullable_unions: bool = False,
+    ):
         # `transform_schema()` keeps only `$defs`: it moves draft-07 `definitions`, where zod v4 and `pydantic.v1` put
         # subschemas, into the description, leaving the `$ref`s into them pointing at nothing. Anthropic also rejects a
         # strict schema that has both keys. So once a `$ref` outside `definitions` points into one of its entries,
@@ -380,7 +387,30 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
             for node, name, rest in self._refs_into_definitions(schema, definitions):
                 target = targets[name].replace('~', '~0').replace('/', '~1')
                 node['$ref'] = f'#/$defs/{target}{rest}'
-        super().__init__(schema, strict=strict)
+        super().__init__(
+            schema,
+            strict=strict,
+            prefer_inlined_defs=prefer_inlined_defs,
+            simplify_nullable_unions=simplify_nullable_unions,
+        )
+
+    def walk(self) -> JsonSchema:
+        schema = super().walk()
+
+        # The caller (pydantic_ai.models._customize_tool_def or _customize_output_object) coalesces
+        # - output_object.strict = self.is_strict_compatible
+        # - tool_def.strict = self.is_strict_compatible
+        # the reason we don't default to `strict=True` is that the transformation could be lossy
+        # so in order to change the behavior (default to True), we need to come up with logic that will check for lossiness
+        # https://github.com/pydantic/pydantic-ai/issues/3541
+        self.is_strict_compatible = self.strict is True  # not compatible when strict is False/None
+
+        if self.strict is True:
+            from anthropic import transform_schema
+
+            return transform_schema(schema)
+        else:
+            return schema
 
     @staticmethod
     def _refs_into_definitions(
@@ -401,24 +431,6 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
                     if (name := token.replace('~1', '/').replace('~0', '~')) in definitions:
                         yield node, name, f'{slash}{rest}'
                 pending.extend(iter_subschemas(node))
-
-    def walk(self) -> JsonSchema:
-        schema = super().walk()
-
-        # The caller (pydantic_ai.models._customize_tool_def or _customize_output_object) coalesces
-        # - output_object.strict = self.is_strict_compatible
-        # - tool_def.strict = self.is_strict_compatible
-        # the reason we don't default to `strict=True` is that the transformation could be lossy
-        # so in order to change the behavior (default to True), we need to come up with logic that will check for lossiness
-        # https://github.com/pydantic/pydantic-ai/issues/3541
-        self.is_strict_compatible = self.strict is True  # not compatible when strict is False/None
-
-        if self.strict is True:
-            from anthropic import transform_schema
-
-            return transform_schema(schema)
-        else:
-            return schema
 
     def _handle_object(self, schema: JsonSchema) -> JsonSchema:
         schema = super()._handle_object(schema)

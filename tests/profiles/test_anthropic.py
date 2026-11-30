@@ -436,14 +436,14 @@ def test_strict_true_draft07_definitions():
 
 
 def test_strict_true_draft07_definitions_name_collision():
-    """With strict=True, a `definitions` entry named like a `$defs` entry moves under a fresh name, and its `$ref`s follow.
+    """With strict=True, a `definitions` entry named like a `$defs` entry gets a fresh name, and its `$ref`s follow.
 
     Anthropic rejects a strict schema that has both `$defs` and `definitions`, so they can't stay apart. The fresh
     name skips names `definitions` itself uses, and a JSON pointer `$ref` into an entry keeps its path. Every entry
     moves, `Spare`, which nothing points into, included. A `$ref` to a name `definitions` doesn't have is left as
     written, rather than bound to the `$defs` entry of that name.
     """
-    schema = {
+    schema: dict[str, Any] = {
         'type': 'object',
         'properties': {
             'count': {'$ref': '#/$defs/W'},
@@ -497,7 +497,7 @@ def test_strict_true_unreferenced_draft07_definitions():
     It moves into the description, which Anthropic accepts. Under `$defs`, its untyped entry would make
     `transform_schema()` raise.
     """
-    schema = {
+    schema: dict[str, Any] = {
         'type': 'object',
         'properties': {'name': {'type': 'string'}},
         'required': ['name'],
@@ -521,6 +521,15 @@ def test_draft07_definitions_kept_without_strict(strict: bool | None):
     transformed = AnthropicJsonSchemaTransformer(_tree_schema('definitions'), strict=strict).walk()
 
     assert transformed == _tree_schema('definitions')
+
+
+def test_constructor_takes_the_base_keyword_arguments():
+    """The constructor still takes the keyword arguments it inherited before it handled `definitions`."""
+    transformer = AnthropicJsonSchemaTransformer(
+        _tree_schema('$defs'), strict=True, prefer_inlined_defs=True, simplify_nullable_unions=True
+    )
+
+    assert (transformer.prefer_inlined_defs, transformer.simplify_nullable_unions) == (True, True)
 
 
 # =============================================================================
