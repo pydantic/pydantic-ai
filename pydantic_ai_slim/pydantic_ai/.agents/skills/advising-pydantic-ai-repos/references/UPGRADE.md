@@ -18,9 +18,18 @@ Report the changes from that list whose APIs the repository uses, then continue 
 3. Read [Breaking Changes](https://pydantic.dev/docs/ai/project/changelog/#breaking-changes) for the releases in the same range: a few changes, such as the v2.60.0 message-history change, are explained there in more depth.
 4. Read [Deprecations](https://pydantic.dev/docs/ai/project/changelog/#deprecations). Deprecated APIs keep working until V3 and warn with `PydanticAIDeprecationWarning`, which names the replacement; report each one the repository uses.
 
+## Date the code
+
+The installed version says what the code runs on, not what it was written against: code written for an older release keeps that release's assumptions after the dependency is bumped, and can already be broken at the installed version. Estimate when each part of the code was written:
+
+1. Run `git blame` on the lines that use Pydantic AI in each importing file and take their author dates. In a shallow clone, deepen it first (`git fetch --shallow-since=<date>` or `--unshallow`); if no history is available, say so under blind spots and fall back to the oldest version the dependency constraints allow.
+2. Map each date to the latest Pydantic AI release published before it (the `upload_time` of each version in `https://pypi.org/pypi/pydantic-ai-slim/json`). That release is the version the code was most likely written against.
+3. Cross-check across parts of the codebase: group the dates by package or directory, and take the oldest era that several lines support as that part's **written-against version**, not a single outlier line (a moved or reformatted file carries a misleading date). Confirm with the lockfile's history where you can (`git log -p` on it shows when the dependency was added and bumped).
+4. Give the written-against version of each part in the run notes, next to the installed version.
+
 ## Sweep for every changed name
 
-Reading notes and then looking for the code they mention misses what you don't read, and some changes break code silently: an `isinstance` check that stops matching, a `getattr(..., None)` on a removed field, an exact-type check on an error that is now a subclass. Code written against an API from before the installed version can already be broken this way, so this sweep covers **every release up to the target, including releases older than the installed version**.
+Reading notes and then looking for the code they mention misses what you don't read, and some changes break code silently: an `isinstance` check that stops matching, a `getattr(..., None)` on a removed field, an exact-type check on an error that is now a subclass. Code written against an older API can already be broken this way at the installed version, so this sweep covers **every release from the oldest written-against version (see [Date the code](#date-the-code)) up to the target**, including releases older than the installed version. Releases before the written-against version don't need sweeping: the code was written after those changes.
 
 1. From the upgrade guide, list every name that a note says was removed, renamed, deprecated, or now behaves differently: classes, functions, attributes and fields, settings, parameters, module paths, message parts and events, error types, and literal values such as a `part_kind`. Take them from Catching up across V2 minor releases, Breaking Changes, Deprecations and, for a V1 repository, Changes not covered by deprecation warnings.
 2. Search the whole in-scope tree for each name, tests included: a test that inspects the framework passes silently once what it checks for stops happening. Use one search per name, or one pattern for many, rather than reading files and hoping to notice them.
