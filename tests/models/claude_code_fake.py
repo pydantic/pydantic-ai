@@ -140,6 +140,8 @@ class FakeSession(Transport):
         self.system_prompt: str | None = None
         """The system prompt Claude Code read from its file when it started."""
         self.system_prompt_mode: int | None = None
+        self.unkept: list[str] = []
+        """The transcript of a session Claude Code keeps none of, which no later session can fork."""
         """The permission bits of that file."""
         self.write_error: BaseException | None = None
         """Writing to the process fails with this error, as when it fails between requests."""
@@ -151,6 +153,11 @@ class FakeSession(Transport):
         """How many times the SDK asked for the MCP servers' status."""
         self._counter = 0
         self._tasks: set[asyncio.Task[None]] = set()
+
+    @property
+    def keeps_transcript(self) -> bool:
+        """Whether Claude Code writes this session's transcript, which a later session can then fork."""
+        return 'CLAUDE_CODE_SKIP_PROMPT_HISTORY' not in self.options.env
 
     async def connect(self) -> None:
         if self.script.missing:
@@ -167,7 +174,11 @@ class FakeSession(Transport):
                 raise ResultError(message, {'subtype': 'error_during_execution', 'errors': [message]}, exit_code=1)
             assert options.fork_session
             # A fork starts its transcript with the one it forked, up to the message it forked at.
-            self.script.transcripts[self.session_id] = kept[: kept.index(options.resume_session_at) + 1]
+            forked = kept[: kept.index(options.resume_session_at) + 1]
+            if self.keeps_transcript:
+                self.script.transcripts[self.session_id] = forked
+            else:
+                self.unkept = forked
 
     def is_ready(self) -> bool:  # pragma: no cover
         return not self.closed
@@ -387,7 +398,7 @@ class FakeSession(Transport):
             return
         # Claude Code reports the whole message before its `message_stop` event.
         assistant = {**message, 'content': response.blocks, 'stop_reason': response.stop_reason}
-        transcript = self.script.transcripts.setdefault(self.session_id, [])
+        transcript = self.script.transcripts.setdefault(self.session_id, []) if self.keeps_transcript else self.unkept
         transcript.append(f'{self.session_id}/{len(transcript)}')
         self._send(
             {

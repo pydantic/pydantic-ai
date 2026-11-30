@@ -17,7 +17,7 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, Text
 from ..conftest import try_import
 
 with try_import() as imports_successful:
-    from pydantic_ai.models.claude_agent import ClaudeAgentModel
+    from pydantic_ai.models.claude_agent import ClaudeAgentModel, ClaudeAgentModelSettings
     from pydantic_ai.providers import _claude_agent_sessions
     from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
 
@@ -33,7 +33,9 @@ def claude_agent(*responses: FakeResponse) -> tuple[Agent[None, str], FakeClaude
     fake = FakeClaudeCode(list(responses))
     provider = ClaudeAgentProvider()
     provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
-    model = ClaudeAgentModel('claude-sonnet-5-5', provider=provider, settings={'max_retries': 0})
+    # Claude Code keeps no transcript to fork unless asked.
+    settings = ClaudeAgentModelSettings(max_retries=0, claude_agent_keep_transcripts=True)
+    model = ClaudeAgentModel('claude-sonnet-5-5', provider=provider, settings=settings)
     return Agent(model), fake
 
 
@@ -74,6 +76,20 @@ async def test_the_next_run_forks_the_last_ones_transcript():
     assert all(session.options.fork_session == (index > 0) for index, session in enumerate(fake.sessions))
     assert [frame_shape(session) for session in fake.sessions] == snapshot(
         [[('user', ['text'], True)], [('user', ['text'], True)], [('user', ['text'], True)]]
+    )
+
+
+async def test_a_session_that_keeps_no_transcript_leaves_no_fork_point():
+    agent, fake = claude_agent(FakeResponse([text('One.')]), FakeResponse([text('Two.')]))
+    no_transcripts = ClaudeAgentModelSettings(claude_agent_keep_transcripts=False)
+
+    first = await agent.run('Count.', model_settings=no_transcripts)
+    await agent.run('Again.', message_history=first.all_messages())
+
+    assert fork_points(agent) == [('session-1', 'session-1/0')]
+    assert forked_from(fake.sessions[1]) == (None, None)
+    assert frame_shape(fake.sessions[1]) == snapshot(
+        [('user', ['text'], False), ('assistant', ['text'], True), ('user', ['text'], True)]
     )
 
 
