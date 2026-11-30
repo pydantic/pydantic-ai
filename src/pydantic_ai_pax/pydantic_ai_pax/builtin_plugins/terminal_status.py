@@ -100,7 +100,7 @@ class _Status:
 
 
 @dataclass
-class _Questions(AbstractCapability[None]):
+class _RunWaits(AbstractCapability[None]):
     """Track each run's open `ask_user` questions and the approvals it waits for."""
 
     status: _Status
@@ -150,7 +150,7 @@ class TerminalStatusPlugin(Plugin):
         self._unlisten: Callable[[], None] = lambda: None
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
-        return (_Questions(self._status),)
+        return (_RunWaits(self._status),)
 
     async def on_session_start(self, event: SessionStart) -> None:
         # The session being handled is this one, whose sign-ins open user waits.
