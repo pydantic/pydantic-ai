@@ -364,10 +364,10 @@ def estimate_context_tokens(
     while schemas named by availability deltas are still estimated from the pending request
     parameters.
 
-    The anchored count is never less than that text estimate of the whole history. The anchor only
-    measured what its request sent, and a history can hold more before it: a compaction that trimmed
-    only the request kept the full history for a conversation store or the next run, so a reloaded
-    history carries messages the anchor never counted.
+    A compaction records on the last request of the history it leaves how many messages that
+    history held. When the history before the anchor holds more, as one reloaded from a
+    conversation store does, which keeps every message, the earlier ones went uncounted by the
+    anchor's request, so their text estimate is added.
 
     A history rewritten *after* the anchor's request went out (a compaction strategy editing
     older messages mid-cycle) is overestimated, because the anchor still describes the
@@ -394,20 +394,37 @@ def estimate_context_tokens(
         if current_instructions != anchored_instructions:
             anchored += _count_segments(current_instructions, tokenizer)
             anchored -= _count_segments(anchored_instructions, tokenizer)
-        estimate = max(anchored + _count_segments(segments, tokenizer), 0)
-        return max(estimate, _estimate_text(messages, tokenizer, model_request_parameters))
-    return _estimate_text(messages, tokenizer, model_request_parameters)
-
-
-def _estimate_text(
-    messages: Sequence[ModelMessage],
-    tokenizer: Callable[[str], int] | None,
-    model_request_parameters: ModelRequestParameters | None,
-) -> int:
-    """The text estimate of the whole history, with the tool schemas its availability deltas name."""
+        segments.extend(_collect_message_text(_left_out_of_anchor(messages, index)))
+        return max(anchored + _count_segments(segments, tokenizer), 0)
     return _count_segments(
         [*_collect_text(messages), *_revealed_tool_schema_text(messages, model_request_parameters)], tokenizer
     )
+
+
+_COMPACTED_SIZE_KEY = 'pydantic_ai_harness.compaction.compacted_size'
+"""Request metadata: how many messages the compacted history that request went out in held."""
+
+
+def record_compacted_size(compacted: Sequence[ModelMessage]) -> None:
+    """Record on the request a compacted history ends with how many messages that history holds.
+
+    That request is the one about to be sent, new in the run, so a conversation store keeps it, and
+    the record with it. A history compacted between runs ends with a response whose request measured
+    the history before the compaction, so nothing is recorded.
+    """
+    if compacted and isinstance(last := compacted[-1], ModelRequest):
+        last.metadata = {**(last.metadata or {}), _COMPACTED_SIZE_KEY: len(compacted)}
+
+
+def _left_out_of_anchor(messages: Sequence[ModelMessage], index: int) -> Sequence[ModelMessage]:
+    """The earliest messages before the anchor at *index* that its compacted request didn't hold."""
+    for message in reversed(messages[:index]):
+        if isinstance(message, ModelRequest):
+            size = (message.metadata or {}).get(_COMPACTED_SIZE_KEY)
+            if isinstance(size, int) and 0 < size < index:
+                return messages[: index - size]
+            return ()
+    return ()
 
 
 def estimate_message_tokens(
@@ -744,6 +761,7 @@ async def compact_with_span(
         reset_receipt_scope(token)
     if not _history_changed(messages, compacted):
         return messages
+    record_compacted_size(compacted)
     with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
         if span.is_recording():
             span.set_attributes(
