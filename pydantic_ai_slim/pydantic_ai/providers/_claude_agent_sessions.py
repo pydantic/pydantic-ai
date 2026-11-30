@@ -127,6 +127,8 @@ _ENV = {
     # No transcript under `~/.claude/projects/` unless `claude_agent_keep_transcripts` asks for one: a session is sent
     # its history, so nothing reads it back (verified: with this, Claude Code writes none).
     'CLAUDE_CODE_SKIP_PROMPT_HISTORY': '1',
+    # No telemetry. `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` turns it off too; this is its documented opt-out.
+    'DISABLE_TELEMETRY': '1',
     'DISABLE_AUTO_COMPACT': '1',
     'DISABLE_COMPACT': '1',
     # Pydantic AI retries a failed request itself, as `max_retries` says (verified: with this, a 529 is sent once).

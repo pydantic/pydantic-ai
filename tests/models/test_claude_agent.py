@@ -113,6 +113,7 @@ async def test_safe_options_and_our_prompt():
         'include_partial_messages': options.include_partial_messages,
         'client_app': options.client_app,
         'nonessential_traffic': options.env.get('CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'),
+        'telemetry_disabled': options.env.get('DISABLE_TELEMETRY'),
         'max_output_tokens': options.env.get('CLAUDE_CODE_MAX_OUTPUT_TOKENS'),
         'credentials_from_env': {
             name: value for name, value in options.env.items() if name.startswith(('ANTHROPIC_', 'CLAUDE_CODE_USE_'))
@@ -130,6 +131,7 @@ async def test_safe_options_and_our_prompt():
             'include_partial_messages': True,
             'client_app': IsStr(regex=r'pydantic-ai/.+'),
             'nonessential_traffic': '1',
+            'telemetry_disabled': '1',
             'max_output_tokens': '128000',
             'credentials_from_env': {
                 'ANTHROPIC_API_KEY': '',
