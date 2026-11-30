@@ -4,7 +4,7 @@ import re
 import sys
 from collections import defaultdict
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Iterator, Sequence
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -13503,6 +13503,31 @@ def test_override_reset_after_context():
     req_orig = message(messages_orig, ModelRequest)
     assert req_new.instructions == 'NEW'
     assert req_orig.instructions == 'ORIG'
+
+
+RAISING_OVERRIDES: list[tuple[Callable[[Agent[str, str]], AbstractContextManager[None]], type[Exception]]] = [
+    (lambda agent: agent.override(name='leaked', deps='leaked-deps', model='no-such-provider:model'), UserError),
+    (lambda agent: agent.override(name='leaked', deps='leaked-deps', instructions=1), TypeError),  # pyright: ignore[reportArgumentType]
+]
+
+
+@pytest.mark.parametrize(('raising_override', 'error'), RAISING_OVERRIDES, ids=['model', 'instructions'])
+def test_override_that_raises_sets_no_override(
+    raising_override: Callable[[Agent[str, str]], AbstractContextManager[None]], error: type[Exception]
+):
+    """An `override` that raises before it yields leaves none of its overrides in force."""
+    agent = Agent(TestModel(), name='original', deps_type=str)
+
+    @agent.tool
+    def run_deps(ctx: RunContext[str]) -> str:
+        return ctx.deps
+
+    with pytest.raises(error):
+        with raising_override(agent):
+            pass  # pragma: no cover
+
+    assert agent.name == 'original'
+    assert agent.run_sync('Hi', deps='run-deps').output == snapshot('{"run_deps":"run-deps"}')
 
 
 def test_override_none_clears_instructions():
