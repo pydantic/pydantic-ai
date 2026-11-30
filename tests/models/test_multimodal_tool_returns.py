@@ -327,8 +327,9 @@ def create_model(
     xai_provider: Any = None,
     vertex_provider: Any = None,
     profile: ModelProfileSpec | None = None,
+    model_name: str | None = None,
 ) -> Model:
-    model_name = MODEL_CONFIGS[provider][0]
+    model_name = model_name or MODEL_CONFIGS[provider][0]
     if provider == 'anthropic':
         return AnthropicModel(model_name, provider=AnthropicProvider(api_key=api_keys['anthropic']), profile=profile)
     elif provider in ('bedrock_nova', 'bedrock_claude'):
