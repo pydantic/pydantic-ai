@@ -43,7 +43,7 @@ from ...messages import (
 )
 from ...output import OutputDataT
 from ...tools import AgentDepsT, DeferredToolRequests
-from .. import SSE_CONTENT_TYPE, NativeEvent, UIEventStream
+from .. import SSE_CONTENT_TYPE, NativeEvent, OnCancelFunc, OnCompleteFunc, UIEventStream
 from .._adapter import (
     capability_load_delta_payload,
     compaction_payload,
@@ -195,6 +195,23 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
     """
     _error: bool = False
     _cancelled_run: bool = False
+
+    async def transform_stream(
+        self,
+        stream: AsyncIterator[NativeEvent],
+        on_complete: OnCompleteFunc[BaseEvent] | None = None,
+        on_cancel: OnCancelFunc[BaseEvent] | None = None,
+    ) -> AsyncIterator[BaseEvent]:
+        """Transform the stream, treating an emitted `RUN_ERROR` as terminal, whoever emitted it.
+
+        `after_stream` suppresses `RUN_FINISHED` when `on_error` set `_error`, so an override that
+        yields its own `RunErrorEvent` without calling `super().on_error()` would otherwise leave the
+        client a protocol-invalid `RUN_ERROR` then `RUN_FINISHED` sequence.
+        """
+        async for event in super().transform_stream(stream, on_complete, on_cancel):
+            if isinstance(event, RunErrorEvent):
+                self._error = True
+            yield event
 
     def __post_init__(self) -> None:
         self._use_reasoning = parse_ag_ui_version(self.ag_ui_version) >= REASONING_VERSION

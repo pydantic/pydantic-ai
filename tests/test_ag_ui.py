@@ -156,6 +156,7 @@ with try_import() as imports_successful:
         SystemMessage,
         TextInputContent,
         TextMessageContentEvent,
+        TextMessageEndEvent,
         TextMessageStartEvent,
         Tool,
         ToolCall,
@@ -829,6 +830,72 @@ async def test_run_stream_error_closes_open_tool_call() -> None:
             'RUN_ERROR',
         ]
     )
+
+
+async def test_run_stream_on_error_override_emitting_run_error_suppresses_run_finished() -> None:
+    """An `on_error` override that yields `RunErrorEvent` without calling `super()` ends at `RUN_ERROR`.
+
+    `RUN_FINISHED` after `RUN_ERROR` is protocol-invalid; `@ag-ui/client` rejects the stream with
+    "The run has already errored". See #15354.
+    """
+
+    class LoggingEventStream(AGUIEventStream[None, str]):
+        async def on_error(self, error: Exception) -> AsyncIterator[BaseEvent]:
+            logged_errors.append(error)
+            yield RunErrorEvent(message='Something went wrong', timestamp=self._get_timestamp())
+
+    logged_errors: list[Exception] = []
+
+    def save(result: AgentRunResult[Any]) -> None:
+        raise ValueError('database is down')
+
+    agent: Agent[None, str] = Agent(TestModel(custom_output_text='hello'))
+    run_input = create_input(UserMessage(id='msg_1', content='Hello'))
+    adapter = AGUIAdapter[None, str](agent=agent, run_input=run_input)
+    adapter.build_event_stream = lambda: LoggingEventStream(run_input, accept=adapter.accept)
+    events = [event async for event in adapter.run_stream(on_complete=save)]
+
+    assert [type(error).__name__ for error in logged_errors] == ['ValueError']
+    assert [event.type for event in events] == snapshot(
+        [
+            EventType.RUN_STARTED,
+            EventType.TEXT_MESSAGE_START,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_END,
+            EventType.RUN_ERROR,
+        ]
+    )
+    assert [event.message for event in events if isinstance(event, RunErrorEvent)] == ['Something went wrong']
+
+
+async def test_run_stream_on_error_override_without_run_error_keeps_run_finished() -> None:
+    """An `on_error` override that turns the error into text events still ends with `RUN_FINISHED`."""
+
+    class TextErrorEventStream(AGUIEventStream[None, str]):
+        async def on_error(self, error: Exception) -> AsyncIterator[BaseEvent]:
+            message_id = self.new_message_id()
+            yield TextMessageStartEvent(message_id=message_id, role='assistant')
+            yield TextMessageContentEvent(message_id=message_id, delta=str(error))
+            yield TextMessageEndEvent(message_id=message_id)
+
+    def save(result: AgentRunResult[Any]) -> None:
+        raise ValueError('database is down')
+
+    agent: Agent[None, str] = Agent(TestModel(custom_output_text='hello'))
+    run_input = create_input(UserMessage(id='msg_1', content='Hello'))
+    adapter = AGUIAdapter[None, str](agent=agent, run_input=run_input)
+    adapter.build_event_stream = lambda: TextErrorEventStream(run_input, accept=adapter.accept)
+    events = [event async for event in adapter.run_stream(on_complete=save)]
+
+    event_types = [event.type for event in events]
+    assert event_types[-4:] == [
+        EventType.TEXT_MESSAGE_START,
+        EventType.TEXT_MESSAGE_CONTENT,
+        EventType.TEXT_MESSAGE_END,
+        EventType.RUN_FINISHED,
+    ]
+    assert EventType.RUN_ERROR not in event_types
 
 
 async def _encode_restarted_part(events: AsyncIterator[NativeEvent]) -> list[dict[str, Any]]:
