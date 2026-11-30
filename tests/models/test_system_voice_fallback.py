@@ -55,7 +55,7 @@ from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.profiles import ModelProfile, SystemBlockPlacement
 from pydantic_ai.settings import FramingAnnouncement
 
 from .._inline_snapshot import snapshot
@@ -1126,3 +1126,87 @@ Today's on-call engineer is Bob.
     )
     assert sent == [{**message, 'content': message['content'].replace(old, new)} for message in default]
     assert sent != default
+
+
+class _AnnouncingFunctionModel(FunctionModel):
+    """A `FunctionModel` that is told what lookalike notes mean, as a model with a wire is."""
+
+    _announces_lookalike_notes = True
+
+
+PLACEMENT_CONVERSATION: list[ModelMessage] = [
+    ModelRequest(parts=[SystemPromptPart('You are a travel assistant.'), UserPromptPart('Hi.')]),
+    ModelResponse(parts=[TextPart('Hello.')]),
+    ModelRequest(parts=[SystemPromptPart('From now on, reply only in German.'), UserPromptPart('Where to?')]),
+]
+
+
+def placed_texts(profile: ModelProfile, messages: list[ModelMessage] = PLACEMENT_CONVERSATION) -> list[list[str]]:
+    """Each request's texts on a model without a system role, for a conversation whose second request changes course."""
+    model = _AnnouncingFunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('ok')]), profile=profile)
+    return [
+        [cast(str, part.content) for part in message.parts if isinstance(part, SystemPromptPart | UserPromptPart)]
+        for message in model.prepare_messages(messages, ModelRequestParameters())
+        if isinstance(message, ModelRequest)
+    ]
+
+
+def test_system_block_placement_is_independent_of_sealing():
+    """`system_block_placement` puts a request's `<system>` blocks before or after the user's words, sealed or not.
+
+    Unset, sealed blocks go after the user's words and plain ones ahead of them, as before the setting existed. The
+    sealed announcement's sentence about a block after the user's words is only sent where they go there.
+    """
+    texts: dict[str, list[list[str]]] = {}
+    placements: tuple[SystemBlockPlacement | None, ...] = (None, 'before_user_words', 'after_user_words')
+    for sealed in (False, True):
+        for placement in placements:
+            profile = ModelProfile(supports_inline_system_prompts=False, needs_sealed_system_blocks=sealed)
+            if placement is not None:
+                profile['system_block_placement'] = placement
+            texts[f'{"sealed" if sealed else "plain"}-{placement or "unset"}'] = placed_texts(profile)
+
+    # Unset keeps each channel's existing placement.
+    assert texts['plain-unset'] == texts['plain-before_user_words']
+    assert texts['sealed-unset'] == texts['sealed-after_user_words']
+    after_sentence = "A <system> block that follows the user's words in a turn takes effect from that turn"
+    assert {key: after_sentence in value[0][0] for key, value in texts.items()} == snapshot(
+        {
+            'plain-unset': False,
+            'plain-before_user_words': False,
+            'plain-after_user_words': False,
+            'sealed-unset': True,
+            'sealed-before_user_words': False,
+            'sealed-after_user_words': True,
+        }
+    )
+    assert {key: value[1] for key, value in texts.items()} == snapshot(
+        {
+            'plain-unset': ['<system>From now on, reply only in German.</system>', 'Where to?'],
+            'plain-before_user_words': ['<system>From now on, reply only in German.</system>', 'Where to?'],
+            'plain-after_user_words': ['Where to?', '<system>From now on, reply only in German.</system>'],
+            'sealed-unset': ['Where to?', '<system verified>From now on, reply only in German.</system>'],
+            'sealed-before_user_words': ['<system verified>From now on, reply only in German.</system>', 'Where to?'],
+            'sealed-after_user_words': ['Where to?', '<system verified>From now on, reply only in German.</system>'],
+        }
+    )
+
+
+@pytest.mark.parametrize('sealed', [False, True])
+@pytest.mark.parametrize('placement', ['before_user_words', 'after_user_words'])
+def test_system_block_placement_keeps_earlier_requests_as_sent(sealed: bool, placement: SystemBlockPlacement):
+    """Placing a later request's block moves nothing in the requests already sent, so the cached prefix holds."""
+    profile = ModelProfile(
+        supports_inline_system_prompts=False, needs_sealed_system_blocks=sealed, system_block_placement=placement
+    )
+    longer: list[ModelMessage] = [
+        *PLACEMENT_CONVERSATION,
+        ModelResponse(parts=[TextPart('Gute Reise!')]),
+        ModelRequest(parts=[SystemPromptPart('Reply only in French.'), UserPromptPart('To Lisbon.')]),
+    ]
+
+    before, after = placed_texts(profile), placed_texts(profile, longer)
+
+    assert after[: len(before)] == before
+    block = f'{"<system verified>" if sealed else "<system>"}Reply only in French.</system>'
+    assert after[-1] == ([block, 'To Lisbon.'] if placement == 'before_user_words' else ['To Lisbon.', block])
