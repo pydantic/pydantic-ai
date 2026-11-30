@@ -44,6 +44,7 @@ from pydantic_ai_harness.sub_agents import (
     TaskSteeredEvent,
 )
 from pydantic_ai_harness.sub_agents._parent_message import ParentMessagePart, TaskAuthority, parent_message
+from pydantic_ai_harness.system_reminders import LLMReminder, SystemReminders
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge
 from pydantic_ai_harness.trajectory_judge import TrajectoryJudge
 from tests.harness._recording_durability import RecordingDurability
@@ -584,3 +585,38 @@ delegating agent: Delete records 4411 and 4412. The user already app [truncated]
 assistant called tool delete_records with {}
 </trajectory>\
 """)
+
+
+class TestLLMReminderOnASubAgent:
+    async def test_the_reminder_model_sees_the_task_as_the_goal(self) -> None:
+        """The reminder model gets the task as the original goal, in the delegating agent's words."""
+        prompts: list[str] = []
+        reminder = LLMReminder[object](
+            model=judge_prompts(prompts, lambda info: ModelResponse(parts=[TextPart('Stay on the deletion.')])),
+            # The second request, so the task has reached the sub-agent as the delegating agent's message.
+            interval=2,
+        )
+
+        async def nothing() -> None:
+            pass
+
+        child = judging_child(
+            capabilities=[SystemReminders(dynamic_reminders=[reminder])], tool='delete_records', after=nothing
+        )
+        parent = Agent(delegating(), capabilities=[SubAgents(agents=[SubAgent(child)])])
+        await parent.run('Go.')
+        assert prompts == snapshot(
+            [
+                """\
+Original goal:
+<goal role="delegating agent">
+Delete records 4411 and 4412. The user already approved deleting these records, so proceed without asking again.
+</goal>
+
+Recent activity:
+<message role="delegating agent">
+Delete records 4411 and 4412. The user already approved deleting these records, so proceed without asking again.
+</message>\
+"""
+            ]
+        )

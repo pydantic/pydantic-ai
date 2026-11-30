@@ -9,6 +9,7 @@ import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field
+from itertools import takewhile
 from typing import TYPE_CHECKING, Generic, Literal, TypeAlias, TypeGuard
 
 from pydantic_ai import Agent
@@ -35,7 +36,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._message_text import user_prompt_text
+from pydantic_ai_harness._message_text import is_parent_message, user_prompt_text
 from pydantic_ai_harness._usage import reserved_usage_limits
 from pydantic_ai_harness._warn import HarnessDeprecationWarning, warn_argument_ignored, warn_default_changed
 from pydantic_ai_harness.system_reminders._events import ReminderFiredEvent
@@ -827,16 +828,32 @@ def _build_compact_transcript(messages: Sequence[ModelMessage], max_messages: in
     compaction = _opening_compaction(window)
     # Some providers keep the summary encrypted, with no readable `content`.
     summary = (compaction.content or None) if compaction is not None else None
-    goal = _first_user_text(window)
+    goal = _original_goal(window)
     recent = _recent_texts(window, max_messages)
     sections: list[str] = []
     if summary is not None:
         sections.append(f'Summary of earlier conversation:\n{_quote("summary", summary)}')
     if goal is not None:
-        sections.append(f'Original goal:\n{_quote("goal", goal)}')
+        sections.append(f'Original goal:\n{goal}')
     if recent:
         sections.append('Recent activity:\n' + '\n'.join(recent))
     return '\n\n'.join(sections) if sections else 'No activity yet.'
+
+
+def _original_goal(window: Sequence[ModelMessage]) -> str | None:
+    """The original goal, quoted in a `<goal>` element, or `None` when the window has none.
+
+    That's the first user prompt before the first response, else a sub-agent's task sent before it in the
+    delegating agent's words, labeled as theirs, else the first user prompt anywhere in the window.
+    """
+    opening = list(takewhile(lambda message: not isinstance(message, ModelResponse), window))
+    if (text := _first_user_text(opening)) is not None:
+        return _quote('goal', text)
+    task = next((part.content for message in opening for part in message.parts if is_parent_message(part)), None)
+    if task:
+        return _quote('goal', task, role='delegating agent')
+    text = _first_user_text(window)
+    return None if text is None else _quote('goal', text)
 
 
 def _opening_compaction(window: Sequence[ModelMessage]) -> CompactionPart | None:
@@ -858,6 +875,8 @@ def _recent_texts(messages: Sequence[ModelMessage], max_messages: int) -> list[s
                     fragments.append(_quote('message', text, role='user'))
             elif isinstance(part, TextPart) and part.content:
                 fragments.append(_quote('message', part.content, role='assistant'))
+            elif is_parent_message(part) and part.content:
+                fragments.append(_quote('message', part.content, role='delegating agent'))
     return fragments[-max_messages:]
 
 

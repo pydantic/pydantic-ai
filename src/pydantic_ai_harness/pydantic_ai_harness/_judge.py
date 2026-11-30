@@ -12,14 +12,13 @@ import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import replace
-from typing import Any, Literal, TypeAlias, TypeGuard
+from typing import Any, Literal, TypeAlias
 
 from opentelemetry.trace import Span
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai._framing import neutralize_tags
 from pydantic_ai.messages import (
-    DataCapabilityPart,
     ModelMessage,
     ModelRequestPart,
     ModelResponsePart,
@@ -35,7 +34,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, user_prompt_text
+from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, is_parent_message, user_prompt_text
 
 JudgeAnswer: TypeAlias = Literal['yes', 'no', 'unsure']
 """The answer to a yes/no risk question about one tool call."""
@@ -52,11 +51,6 @@ SerializableToolSelector: TypeAlias = Literal['all'] | Sequence[str] | dict[str,
 _BLOCK_TAG_OPENER = re.compile(r'<(?=\s*(?:\\*/\s*)?(?:tool_call|conversation)(?=[\s/>"\\]|$))', re.IGNORECASE)
 
 _CONFIDENCE_ADAPTER = TypeAdapter(dict[str, float])
-
-_PARENT_MESSAGE_KIND = 'subagents.parent_message'
-"""The kind of the part a sub-agent's task and the delegating agent's messages reach it as.
-
-Matched by kind rather than by `ParentMessagePart`, so the judges don't import the sub-agents package."""
 
 
 def reported_confidence(provider_details: Mapping[str, object] | None) -> float | None:
@@ -163,11 +157,6 @@ def render_part(part: ModelRequestPart | ModelResponsePart) -> str | None:
             return f'delegating agent: {part.content}' if part.content else None
         case _:
             return None
-
-
-def is_parent_message(part: ModelRequestPart | ModelResponsePart) -> TypeGuard[DataCapabilityPart[str]]:
-    """Whether `part` is what the agent that delegated a sub-agent's task wrote for it: the task or a message."""
-    return isinstance(part, DataCapabilityPart) and part.kind == _PARENT_MESSAGE_KIND
 
 
 def claim_request(ctx: RunContext[Any]) -> None:
