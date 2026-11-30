@@ -601,6 +601,16 @@ def model_request_parameters_attributes(
 _PUBLIC_PACKAGES = frozenset({'pydantic_ai', 'pydantic_ai_harness'})
 
 
+def _is_framework_class(cls: type) -> bool:
+    """Whether `cls` is defined by Pydantic AI or Harness, rather than by the user."""
+    return cls.__module__.partition('.')[0] in _PUBLIC_PACKAGES
+
+
+def _is_framework_private(cls: type) -> bool:
+    """Whether `cls` is a private class of Pydantic AI or Harness, which the framework builds rather than the user."""
+    return _is_framework_class(cls) and cls.__name__.startswith('_')
+
+
 # Bounded, as user classes can be created dynamically (per request or tenant) and a cache entry keeps its class alive.
 @lru_cache(maxsize=1024)
 def public_class_path(cls: type[AbstractCapability[Any]] | type[AbstractToolset[Any]]) -> str:
@@ -613,11 +623,7 @@ def public_class_path(cls: type[AbstractCapability[Any]] | type[AbstractToolset[
     `pydantic_ai.capabilities._tool_search.ToolSearch`. A subpackage export is preferred over a
     top-level one so core classes read consistently, falling back to the top-level package.
     """
-    bases = [
-        base
-        for base in cls.__mro__
-        if base.__module__.partition('.')[0] in _PUBLIC_PACKAGES and not base.__name__.startswith('_')
-    ]
+    bases = [base for base in cls.__mro__ if _is_framework_class(base) and not _is_framework_private(base)]
     for base in bases:
         name = base.__name__
         parts = base.__module__.split('.')
@@ -657,7 +663,7 @@ def _component_record(
     record: _ComponentRecord = {}
     if component_id is not None:
         record['id'] = component_id
-    if include_content and cls.__module__.partition('.')[0] not in _PUBLIC_PACKAGES:
+    if include_content and not _is_framework_class(cls):
         record['user_class'] = f'{cls.__module__}.{cls.__qualname__}'
     return record
 
@@ -706,9 +712,7 @@ def _is_unnamed_piece(capability: AbstractCapability[Any], cls: type[AbstractCap
     Its class is private and it has no chosen id, so its record would only say "a capability" under an id the run
     assigned. It rolls up into the record of the capability the user configured, whose `active` it counts towards.
     """
-    return (
-        capability.id is None and cls.__module__.partition('.')[0] in _PUBLIC_PACKAGES and cls.__name__.startswith('_')
-    )
+    return capability.id is None and _is_framework_private(cls)
 
 
 def recorded_capability_ids(
@@ -749,7 +753,7 @@ def _is_bundle(capability: AbstractCapability[Any]) -> bool:
     cls = type(capability)
     if not isinstance(capability, CombinedCapability) or cls is CombinedCapability or _is_framework_internal(cls):
         return False
-    return not (cls.__module__.partition('.')[0] in _PUBLIC_PACKAGES and cls.__name__.startswith('_'))
+    return not _is_framework_private(cls)
 
 
 _CapabilityResolutions: TypeAlias = Mapping[int, tuple['AbstractCapability[Any]', 'AbstractCapability[Any]']]
