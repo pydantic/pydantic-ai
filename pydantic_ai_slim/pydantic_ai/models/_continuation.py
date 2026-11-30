@@ -441,6 +441,9 @@ class _ContinuationStreamedResponse(StreamedResponse):
     # Set once a failed continuation has cancelled the suspended server-side job, so `get()` no longer
     # reports it as a resumable detach and the graph doesn't cancel it a second time.
     _job_cancelled: bool = field(default=False, init=False)
+    # The error iterating the stream raised to its consumer, which the graph records on the request's span. The
+    # consumer raises its own errors outside the iteration, so this tells a failed stream apart from them.
+    iteration_error: Exception | None = field(default=None, init=False)
     # The inner segment stream owns each segment's `async with request_stream(...)`; keep it
     # separately because the outer cancel-guard's `async for` does not forward `aclose()`.
     _segment_stream: _utils.PeekableAsyncStream[ModelResponseStreamEvent] | None = field(default=None, init=False)
@@ -643,22 +646,26 @@ class _ContinuationStreamedResponse(StreamedResponse):
         # that still drains to completion — leaves `get()` reporting `'incomplete'`/
         # `'interrupted'` rather than `'complete'`.
         try:
-            async for event in iterator:
-                if self._first_chunk_monotonic is None:
-                    # First event surfaced to the consumer: stamp the monotonic clock so
-                    # `time_to_first_chunk` works, mirroring the base cancel-guard this replaces.
-                    self._first_chunk_monotonic = time.perf_counter()
-                yield event
-        except self.get_stream_cancel_errors():
-            if not self.cancelled:
-                raise
-        except ModelAPIError as e:
-            # Adapters map transport errors to `ModelAPIError`, so one caused by `cancel()` arrives wrapped.
-            if not (self.cancelled and isinstance(e.__cause__, self.get_stream_cancel_errors())):
-                raise
-        else:
-            if not (self._cancelled or self._detached):
-                self._finished = True
+            try:
+                async for event in iterator:
+                    if self._first_chunk_monotonic is None:
+                        # First event surfaced to the consumer: stamp the monotonic clock so
+                        # `time_to_first_chunk` works, mirroring the base cancel-guard this replaces.
+                        self._first_chunk_monotonic = time.perf_counter()
+                    yield event
+            except self.get_stream_cancel_errors():
+                if not self.cancelled:
+                    raise
+            except ModelAPIError as e:
+                # Adapters map transport errors to `ModelAPIError`, so one caused by `cancel()` arrives wrapped.
+                if not (self.cancelled and isinstance(e.__cause__, self.get_stream_cancel_errors())):
+                    raise
+            else:
+                if not (self._cancelled or self._detached):
+                    self._finished = True
+        except Exception as error:
+            self.iteration_error = error
+            raise
 
     def _count_continuation(
         self, response: ModelResponse, last_mode: MergeMode | None, accumulate_count: int, replace_count: int
