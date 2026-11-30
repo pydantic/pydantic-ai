@@ -371,26 +371,19 @@ class _BatchedEventDispatch:
             await producer
             await dispatcher
         finally:
+            # The producer closes the stream itself (see `_produce`). It always got to run before this: it was
+            # scheduled before this generator could resume.
             producer.cancel()
             dispatcher.cancel()
             await asyncio.gather(producer, dispatcher, return_exceptions=True)
-            await aclose_if_supported(self._stream)
 
     async def drain(self) -> None:
         """Wait until every event pulled so far has been dispatched, or its burst has failed (see `dispatch_error`)."""
-        pending = self._last_dispatched
-        if pending is None:
-            return
-        if not pending.done():
-            try:
-                # Shielded so that cancelling the waiting model request doesn't cancel the dispatch it waits for.
-                await asyncio.shield(pending)
-            except BaseException:
-                # `pending` failed, or was cancelled, which a failed burst does to the events after its first:
-                # `dispatch_error` says which. Only the caller's own cancellation propagates as is.
-                task = asyncio.current_task()
-                if task is not None and task.cancelling():
-                    raise
+        if (pending := self._last_dispatched) is not None:
+            # Not `asyncio.shield` (see `agent_docs/concurrency.md`): cancelling the waiting model request must not
+            # cancel the dispatch it waits for, and `asyncio.wait` neither forwards that cancellation into `pending`
+            # nor raises `pending`'s own failure, which `dispatch_error` reports.
+            await asyncio.wait((pending,))  # workflow-nondeterminism-ok: one future, no completion order
 
     async def _produce(self) -> None:
         try:
@@ -408,12 +401,18 @@ class _BatchedEventDispatch:
                 self._ready.append((event, acknowledged))
                 self._last_dispatched = acknowledged
                 self._available.set()
+        except asyncio.CancelledError:
+            # The consumer's teardown cancelled the producer: the task ends cancelled.
+            raise
         except BaseException as exc:
             self._output.put_nowait(exc)
         finally:
             self._producer_done = True
             self._available.set()
             self._output.put_nowait(None)
+            # Closed in the task and context that iterated it, so the stream's teardown (a `ContextVar` reset, a
+            # cancel scope's exit) runs where its setup did, even when the consumer stopped early.
+            await aclose_if_supported(self._stream)
 
     async def _dispatch(self) -> None:
         while True:
@@ -445,6 +444,11 @@ class _BatchedEventDispatch:
         burst = self._take_burst()
         try:
             await self._dispatch_events([event for event, _ in burst])
+        except asyncio.CancelledError:
+            # Teardown: nothing reads these futures' outcome any more.
+            for _, acknowledged in burst:
+                acknowledged.cancel()
+            raise
         except BaseException as exc:
             self.dispatch_error = exc
             burst[0][1].set_exception(exc)

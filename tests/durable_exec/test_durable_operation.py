@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import sys
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, fields, replace
 from typing import Any, Literal, assert_never, cast
 from unittest.mock import AsyncMock
@@ -30,6 +31,7 @@ from pydantic_ai import (
     Tool,
     ToolsetTool,
 )
+from pydantic_ai._utils import aclose_if_supported
 from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, ProcessEventStream
 from pydantic_ai.durable_exec import (
     DurabilityEngineSpec,
@@ -129,6 +131,7 @@ from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import Workspace
 
+from ..conftest import no_leaked_tasks
 from ..workspace_fakes import FakeWorkspace
 
 JOURNAL_OPERATION_NAMES = {
@@ -456,7 +459,6 @@ async def test_event_stream_dispatch_propagates_handler_failure_and_closes_strea
     durability = BatchingJournalDurability(event_stream_handler=handler)
     events = _tool_events(2)
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    tasks_before = asyncio.all_tasks()
 
     async def stream() -> AsyncIterator[AgentStreamEvent]:
         nonlocal stream_closed
@@ -466,14 +468,12 @@ async def test_event_stream_dispatch_propagates_handler_failure_and_closes_strea
         finally:
             stream_closed = True
 
-    with pytest.raises(RuntimeError, match='handler failed') as exc_info:
+    with no_leaked_tasks(), pytest.raises(RuntimeError, match='handler failed') as exc_info:
         async for _ in durability.wrap_run_event_stream(ctx, stream=stream()):
             pass
 
-    await asyncio.sleep(0)
     assert exc_info.value is handler_error
     assert stream_closed
-    assert asyncio.all_tasks() == tasks_before
 
 
 async def test_event_stream_dispatch_propagates_producer_failure_and_closes_stream() -> None:
@@ -508,6 +508,38 @@ async def test_event_stream_dispatch_propagates_producer_failure_and_closes_stre
     assert exc_info.value is producer_error
     assert received == [event]
     assert stream_closed
+
+
+async def test_event_stream_dispatch_tears_the_stream_down_where_it_ran_when_the_caller_stops_early() -> None:
+    """A caller stopping right after a model response event closes the node stream in the task and context it ran in.
+
+    Where a stream's teardown runs is task scheduling, which no cassette records, so the test stops consuming directly.
+    """
+    current: ContextVar[str] = ContextVar('current', default='outside')
+    seen_in_teardown: list[str] = []
+
+    async def handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        pass  # pragma: no cover
+
+    durability = BatchingJournalDurability(event_stream_handler=handler)
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    start = PartStartEvent(index=0, part=TextPart('hello'))
+
+    async def stream() -> AsyncIterator[AgentStreamEvent]:
+        token = current.set('stream')
+        try:
+            yield start
+        finally:
+            seen_in_teardown.append(current.get())
+            # Raises `ValueError` when run in a different context from the `set`.
+            current.reset(token)
+
+    with no_leaked_tasks():
+        events = aiter(durability.wrap_run_event_stream(ctx, stream=stream()))
+        assert await anext(events) is start
+        await aclose_if_supported(events)
+
+    assert seen_in_teardown == ['stream']
 
 
 async def test_event_stream_batching_preserves_model_delta_backpressure() -> None:
