@@ -83,9 +83,9 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
     _attempt: int = field(default=1, repr=False)
     """The attempt at the request step that the stream came from, which its events' `origin` records."""
     _origin: _messages.ModelResponseOrigin | None = field(default=None, init=False, repr=False)
+    """The origin the events of the current attempt are stamped with, built on its first event."""
     _response_started: bool = field(default=False, init=False, repr=False)
     """Whether a `ModelResponseStartEvent` was yielded whose `ModelResponseEndEvent` wasn't yet."""
-    """The origin the events of the current attempt are stamped with, built on its first event."""
 
     _events_iterator: AsyncIterator[AgentStreamEvent] | None = field(default=None, init=False)
     _initial_run_ctx_usage: RunUsage = field(init=False)

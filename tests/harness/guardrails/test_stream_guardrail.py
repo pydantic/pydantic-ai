@@ -758,11 +758,16 @@ class TestStreamGuardrail:
             ]
         )
 
-    async def test_a_redacted_response_end_drops_the_history_digest(self):
-        """The digest covers the parts as the model sent them, so a copy with a part replaced can't keep it."""
+    async def test_a_redacted_response_end_drops_what_can_quote_the_original_parts(self):
+        """A copy with a part replaced keeps neither the digest of the parts as sent nor the provider details.
+
+        The digest would let a reader check a guess at what was redacted, and provider details can quote the parts,
+        like the logprobs of an OpenAI Chat model.
+        """
         origin = ModelResponseOrigin(run_id='run', run_step=1)
         secret = TextPart(content='SSN 123')
         kept = TextPart(content='fine')
+        details = {'logprobs': [{'token': 'SSN'}]}
 
         async def events(response: ModelResponse) -> AsyncIterator[AgentStreamEvent]:
             yield ModelResponseStartEvent(origin=origin, model_name='a', provider_name=None)
@@ -771,13 +776,15 @@ class TestStreamGuardrail:
                 yield PartEndEvent(index=index, part=part)
             yield ModelResponseEndEvent(origin=origin, status='complete', response=response)
 
-        async def end_digest(response: ModelResponse) -> str | None:
+        async def screened_end(response: ModelResponse) -> ModelResponse:
             ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
             guardrail = StreamGuardrail(guard=_redact_ssn)
             released = [event async for event in guardrail.wrap_run_event_stream(ctx, stream=events(response))]
             end = released[-1]
             assert isinstance(end, ModelResponseEndEvent) and end.response is not None
-            return end.response.history_digest
+            return end.response
 
-        assert await end_digest(ModelResponse(parts=[secret], history_digest='digest')) is None
-        assert await end_digest(ModelResponse(parts=[kept], history_digest='digest')) == 'digest'
+        redacted = await screened_end(ModelResponse(parts=[secret], history_digest='digest', provider_details=details))
+        assert (redacted.history_digest, redacted.provider_details) == (None, None)
+        untouched = await screened_end(ModelResponse(parts=[kept], history_digest='digest', provider_details=details))
+        assert (untouched.history_digest, untouched.provider_details) == ('digest', details)

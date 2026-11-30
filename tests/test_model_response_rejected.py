@@ -514,17 +514,21 @@ async def test_response_a_wrapper_replaces_mid_stream_is_reported_before_the_rep
     # The cut-short part never ends, so only what replaced it shows as text.
     assert [type(event).__name__ for event in events] == snapshot(
         [
+            'ModelResponseStartEvent',
             'PartStartEvent',
             'FinalResultEvent',
+            'ModelResponseEndEvent',
             'ModelResponseRejectedEvent',
+            'ModelResponseStartEvent',
             'PartStartEvent',
             'FinalResultEvent',
             'PartEndEvent',
+            'ModelResponseEndEvent',
             'AgentRunResultEvent',
         ]
     )
-    assert isinstance(events[0], PartStartEvent) and isinstance(events[1], FinalResultEvent)
-    rejected = events[2]
+    assert isinstance(events[1], PartStartEvent) and isinstance(events[2], FinalResultEvent)
+    rejected = events[4]
     assert rejected == snapshot(
         ModelResponseRejectedEvent(
             response=ModelResponse(
@@ -548,11 +552,11 @@ async def test_response_a_wrapper_replaces_mid_stream_is_reported_before_the_rep
         )
     )
     # The rejection names the cut-short response's attempt, and the replacement streams as the next one.
-    replacement_start = events[3]
+    replacement_start = events[6]
     assert isinstance(replacement_start, PartStartEvent)
-    assert events[0].origin is not None and replacement_start.origin is not None
-    assert (events[0].origin.attempt, replacement_start.origin.attempt) == (1, 2)
-    assert summarize(events[3:]) == [('text', 'Blocked.'), ('output', 'Blocked.')]
+    assert events[1].origin is not None and replacement_start.origin is not None
+    assert (events[1].origin.attempt, replacement_start.origin.attempt) == (1, 2)
+    assert summarize(events[5:]) == [('text', 'Blocked.'), ('output', 'Blocked.')]
 
 
 async def test_retry_a_wrapper_raises_mid_stream_is_reported_before_the_retried_response():
@@ -589,8 +593,8 @@ async def test_consumer_leaving_the_stream_early_still_gets_the_rejection_before
 
     assert [[type(event).__name__ for event in events] for events in node_streams] == snapshot(
         [
-            ['PartStartEvent', 'FinalResultEvent'],
-            ['ModelResponseRejectedEvent', 'PartStartEvent', 'FinalResultEvent'],
+            ['ModelResponseStartEvent', 'PartStartEvent', 'FinalResultEvent'],
+            ['ModelResponseRejectedEvent', 'ModelResponseStartEvent', 'PartStartEvent', 'FinalResultEvent'],
         ]
     )
     assert run.result is not None
@@ -612,9 +616,11 @@ async def test_accepted_response_reports_nothing(capabilities: list[AbstractCapa
     events = await collect(Agent(FunctionModel(stream_function=always_announce), capabilities=capabilities))
 
     assert [type(event).__name__ for event in events] == [
+        'ModelResponseStartEvent',
         'PartStartEvent',
         'FinalResultEvent',
         'PartEndEvent',
+        'ModelResponseEndEvent',
         'AgentRunResultEvent',
     ]
 

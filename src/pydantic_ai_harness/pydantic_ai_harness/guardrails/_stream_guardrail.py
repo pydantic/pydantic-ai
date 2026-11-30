@@ -107,7 +107,8 @@ class _Hold:
 
     The response a `ModelResponseEndEvent` carries is released as screened too: each screened part as the guard
     left it, and without a part the guard never saw complete. When that changes its parts, it loses its
-    `history_digest`, which covers the parts as the model sent them.
+    `history_digest`, which covers the parts as the model sent them, and its `provider_details`, which can quote
+    them.
     """
 
     screen: _Screen
@@ -198,8 +199,9 @@ class _Hold:
         if parts == event.response.parts:
             return event
         # The digest covers the parts as the model sent them, and would let a reader check a guess at what was
-        # redacted, so a copy whose parts the guard changed doesn't keep it.
-        return replace(event, response=replace(event.response, parts=parts, history_digest=None))
+        # redacted, and provider details can quote them, like the logprobs of an OpenAI Chat model, so a copy whose
+        # parts the guard changed keeps neither.
+        return replace(event, response=replace(event.response, parts=parts, history_digest=None, provider_details=None))
 
 
 @dataclass
