@@ -34,15 +34,22 @@ pytestmark = [pytest.mark.skipif(os.name == 'nt', reason='POSIX shell commands a
 
 
 class StatusPolls(LocalWorkspaceBackend):
-    """Counts the reads of a job's `status.json`, so a test knows the call is waiting on its command."""
+    """Signals the first read of a job's `status.json`, so a test knows the call is waiting on its command.
 
-    def __init__(self, working_dir: Path) -> None:
+    With `hang`, that read never returns, as on a workspace that stopped answering, so the call is still in it when
+    its attempt is cancelled, however little time the attempt had.
+    """
+
+    def __init__(self, working_dir: Path, *, hang: bool = False) -> None:
         super().__init__(working_dir)
         self.polled = anyio.Event()
+        self.hang = hang
 
     async def read_bytes(self, path: str) -> bytes:
-        if Path(path).name == 'status.json':
+        if Path(path).name == 'status.json' and not self.polled.is_set():
             self.polled.set()
+            if self.hang:
+                await anyio.sleep_forever()
         return await super().read_bytes(path)
 
 
@@ -67,15 +74,25 @@ def _ctx(backend: LocalWorkspaceBackend) -> TemporalRunContext[None]:
 
 
 def _activity(
-    timeout: timedelta | None, *, attempt: int = 1, retry_policy: RetryPolicy | None = None
+    timeout: timedelta | None,
+    *,
+    schedule_to_close: timedelta | None = None,
+    scheduled_ago: timedelta = timedelta(0),
+    attempt: int = 1,
+    retry_policy: RetryPolicy | None = None,
 ) -> ActivityEnvironment:
-    """An activity attempt that started now and times out after `timeout`, if given."""
+    """An activity attempt that started now and times out after `timeout`, if given.
+
+    The activity was first scheduled `scheduled_ago`, and times out `schedule_to_close` after that, if given.
+    """
     env = ActivityEnvironment()
+    now = datetime.now(UTC)
     env.info = replace(
         env.info,
-        started_time=datetime.now(UTC),
+        started_time=now,
         start_to_close_timeout=timeout,
-        schedule_to_close_timeout=None,
+        scheduled_time=now - scheduled_ago,
+        schedule_to_close_timeout=schedule_to_close,
         attempt=attempt,
         retry_policy=retry_policy,
     )
@@ -86,14 +103,16 @@ def _pid(output: str) -> int:
     return int(output.split('PID: ')[1].split()[0])
 
 
+@pytest.mark.parametrize('schedule_to_close', [False, True], ids=['start_to_close', 'schedule_to_close'])
 async def test_foreground_wait_ends_before_the_activity_times_out(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, schedule_to_close: bool
 ) -> None:
     # The wait used to be counted in sleeps, so a 20 s `timeout` ran past a short activity timeout; Temporal then
     # retried the activity, and each attempt killed and launched the command again.
     monkeypatch.setattr('pydantic_ai_harness.shell._persistent._UNIT_RESERVE_MIN', 0.05)
     toolset = _toolset()
-    env = _activity(timedelta(seconds=0.5))
+    short = timedelta(seconds=0.5)
+    env = _activity(timedelta(minutes=5), schedule_to_close=short) if schedule_to_close else _activity(short)
     started = anyio.current_time()
     output = await env.run(toolset.shell, _ctx(LocalWorkspaceBackend(tmp_path)), 'sleep 60', timeout=20)
     elapsed = anyio.current_time() - started
@@ -159,23 +178,26 @@ async def test_an_abandoned_attempt_leaves_the_command_for_the_retry(
 
 
 @pytest.mark.parametrize(
-    'details, last_attempt',
+    'details, attempt',
     [
-        pytest.param(ActivityCancellationDetails(cancel_requested=True), False, id='cancel_requested'),
-        pytest.param(ActivityCancellationDetails(paused=True), False, id='paused'),
-        pytest.param(ActivityCancellationDetails(timed_out=True), True, id='last_attempt'),
+        pytest.param(ActivityCancellationDetails(cancel_requested=True), 'any', id='cancel_requested'),
+        pytest.param(ActivityCancellationDetails(paused=True), 'any', id='paused'),
+        pytest.param(ActivityCancellationDetails(timed_out=True), 'last', id='last_attempt'),
+        pytest.param(ActivityCancellationDetails(timed_out=True), 'past_schedule_to_close', id='schedule_to_close'),
     ],
 )
 async def test_a_cancellation_with_no_retry_to_attach_still_stops_the_command(
-    tmp_path: Path, details: ActivityCancellationDetails, last_attempt: bool
+    tmp_path: Path, details: ActivityCancellationDetails, attempt: str
 ) -> None:
     toolset = _toolset()
-    backend = StatusPolls(tmp_path)
-    env = (
-        _activity(timedelta(minutes=5), attempt=2, retry_policy=RetryPolicy(maximum_attempts=2))
-        if last_attempt
-        else None
-    )
+    backend = StatusPolls(tmp_path, hang=attempt == 'past_schedule_to_close')
+    env = None
+    if attempt == 'last':
+        env = _activity(timedelta(minutes=5), attempt=2, retry_policy=RetryPolicy(maximum_attempts=2))
+    elif attempt == 'past_schedule_to_close':
+        env = _activity(
+            timedelta(minutes=5), schedule_to_close=timedelta(minutes=5), scheduled_ago=timedelta(minutes=6)
+        )
     await _cancel_while_waiting(backend, toolset, 'sleep 60', details, env)
     assert not any((tmp_path / '.pydantic-ai-harness' / 'shell').iterdir())
 
