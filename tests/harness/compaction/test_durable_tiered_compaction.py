@@ -63,9 +63,28 @@ def _history() -> list[ModelMessage]:
 _summary_calls: list[str] = []
 
 
-def _summarizer(label: str, *, fail: bool = False, **kwargs: Any) -> SummarizingCompaction[None]:
+def _local_errors() -> tuple[type[Exception], type[Exception]]:
+    """An exception class defined in a function, which can't be imported by name, and a subclass of it."""
+
+    class SummaryError(Exception):
+        pass
+
+    class SummaryTimeout(SummaryError):
+        pass
+
+    return SummaryError, SummaryTimeout
+
+
+_SummaryError, _SummaryTimeout = _local_errors()
+
+
+def _summarizer(
+    label: str, *, fail: bool = False, error: type[Exception] | None = None, **kwargs: Any
+) -> SummarizingCompaction[None]:
     def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         _summary_calls.append(label)
+        if error is not None:
+            raise error(label)
         if fail:
             raise ModelHTTPError(503, label, 'unavailable')
         return ModelResponse(parts=[TextPart(f'{label} summary')])
@@ -142,6 +161,18 @@ _exhausted = _workflow(
     'exhausted_fallback',
     _agent('exhausted_fallback', FallbackCompaction([_summarizer('down', fail=True)], max_tokens=1, id='chain')),
 )
+_local_error = _workflow(
+    'local_error_fallback',
+    _agent(
+        'local_error_fallback',
+        FallbackCompaction(
+            [_summarizer('timeout', error=_SummaryTimeout), _summarizer('next')],
+            fallback_on=(_SummaryError,),
+            max_tokens=1,
+            id='chain',
+        ),
+    ),
+)
 _anonymous = _workflow(
     'anonymous_nested_summarizer',
     _agent('anonymous_nested_summarizer', TieredCompaction(tiers=[_summarizer('tier')], target_tokens=1)),
@@ -216,6 +247,15 @@ async def test_exhausted_fallback_reraises_the_original_error_class(dbos: DBOS) 
     assert type(raised.value) is ModelHTTPError
     assert (raised.value.status_code, raised.value.model_name, raised.value.body) == (503, 'down', 'unavailable')
     assert _summary_calls == ['down']
+
+
+async def test_fallback_matches_a_handled_class_that_cant_be_imported(dbos: DBOS) -> None:
+    """A subclass of a `fallback_on` class defined in a function still falls back after crossing the step."""
+    summaries, operations = await _run_twice(dbos, _local_error)
+
+    assert summaries == ['next summary']
+    assert _summary_calls == ['timeout', 'next']
+    assert operations == ['local_error_fallback__capability__chain.compact_strategy'] * 2
 
 
 async def test_anonymous_composite_holding_a_summarizer_asks_for_an_id(dbos: DBOS) -> None:

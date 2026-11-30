@@ -67,10 +67,16 @@ class StrategyFailure:
             message=error.message if isinstance(error, BaseExceptionGroup) else '',
         )
 
-    def restore(self) -> Exception:
-        """An instance of the recorded class, or of its nearest base that can be rebuilt."""
+    def restore(self, handled: tuple[type[Exception], ...] = ()) -> Exception:
+        """An instance of the recorded class, or of its nearest base that can be rebuilt.
+
+        A class in *handled*, the composite's `skip_on` or `fallback_on`, is found by name even when it
+        can't be imported, like one defined in a function, so the composite still matches the exception.
+        Walking the recorded bases finds it for a subclass that can't be rebuilt either.
+        """
+        by_name = {f'{cls.__module__}:{cls.__qualname__}': cls for cls in handled}
         for name in self.error_types:
-            cls = _exception_class(name)
+            cls = by_name.get(name) or _exception_class(name)
             if cls is None:
                 continue
             if issubclass(cls, BaseExceptionGroup):
@@ -174,7 +180,7 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
             return await strategy.compact(messages, ctx)
         result = await root._compact_strategy(ctx, list(path), messages, handle_errors)
         if isinstance(result, StrategyFailure):
-            raise result.restore()
+            raise result.restore(self._handled_errors() if handle_errors else ())
         return result
 
     @durable_operation('compact_strategy')
