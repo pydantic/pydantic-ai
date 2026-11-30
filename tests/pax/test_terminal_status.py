@@ -24,6 +24,7 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import (
+    ForkInfo,
     LoadedPlugin,
     PluginHost,
     SessionEnd,
@@ -142,14 +143,17 @@ async def test_session_lifecycle_through_the_shell(tmp_path: Path) -> None:
     await shell.loader.close('exit')
 
 
-async def test_loaded_mid_turn_reports_working(tmp_path: Path) -> None:
-    """`/plugins enable` runs during a turn, so the plugin can start after that turn's `turn_start`."""
+async def test_loaded_mid_turn_reports_working(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`/plugins enable` runs during a turn or a `/fork`, so the plugin can start after their `turn_start`."""
     output = _Tty()
     shell = status_shell(tmp_path, Console(file=output))
     shell.turning = True
+    fork = ForkInfo(id=1, model='test', prompt='private fork', status='running', elapsed=0, session_id=None)
+    monkeypatch.setattr(shell.forks, 'listing', lambda: (fork,))
     await shell.loader.load_all()
     await shell.loader.fire(TurnEnd(text='private prompt', outcome='completed'))
-    assert reports(output) == [WORKING, DONE]
+    await shell.loader.fire(TurnEnd(text='private fork', outcome='failed'))
+    assert reports(output) == [WORKING, WORKING, ERROR]
     await shell.loader.close('exit')
 
 

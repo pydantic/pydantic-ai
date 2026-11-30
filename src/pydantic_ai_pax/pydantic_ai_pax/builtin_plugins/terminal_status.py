@@ -170,8 +170,9 @@ class TerminalStatusPlugin(Plugin):
         self._status.live = handled_session()
         if self._status.live is not None:
             self._unlisten = self._status.live.listen(self._status.session_changed)
-            # `/plugins enable` can load it mid-turn, whose start it did not see.
-            self._status.turns = int(self._status.live.running)
+            # `/plugins enable` can load it during a turn or a `/fork`, whose start it did not see.
+            live = self._status.live
+            self._status.turns = int(live.running) + sum(fork.status == 'running' for fork in live.forks)
         self._status.shown = self._status.writable()
         self._status.report()
 
