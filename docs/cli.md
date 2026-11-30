@@ -181,6 +181,6 @@ The CLI will start with the provided conversation history, allowing the agent to
 
 ## Web Chat UI
 
-`clai web` serves Pydantic AI's browser chat UI, and `clai` is still what starts it. Both it and
+`clai web` serves Pydantic AI's browser chat UI. It and
 [`Agent.to_web()`][pydantic_ai.agent.Agent.to_web] are documented together on
 [Web Chat UI](web.md), including [the `clai web` options](web.md#clai-web).

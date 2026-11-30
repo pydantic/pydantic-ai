@@ -127,7 +127,7 @@ app = agent.to_web(models=['{{ anthropic:medium }}'])
 ```
 
 !!! note "Memory Tool"
-    The `memory` native tool is not supported via `to_web()` or `clai web`. If your agent needs memory, configure the [`MemoryTool`][pydantic_ai.native_tools.MemoryTool] directly on the agent at construction time.
+    The `memory` native tool is not supported via `to_web()` or `clai web`. If your agent needs memory, configure the [`MemoryTool`][pydantic_ai.native_tools.MemoryTool] directly on the agent at construction time, and serve that agent with `clai web --agent`.
 
 ## Extra Instructions
 
