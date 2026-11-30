@@ -125,8 +125,10 @@ _CLAUDE_AUTHORED_RESULT: dict[str, object] = {
 }
 
 
-# Message shapes the pinned Claude Code (2.1.330) writes: `api_error` is an error category,
-# `terminal_reason` a short name, and an API-error turn's `result` the API error text.
+# Hand-written from the result builder of the pinned Claude Code (2.1.330). It writes the fields of
+# the captured 2.1.310 files in `fixtures/claude-execution-output/` plus `api_error_type`: `api_error`
+# is an error category, `terminal_reason` a short name, and an API-error turn's `result` the API
+# error text.
 @pytest.mark.parametrize(
     ('messages', 'annotation'),
     [

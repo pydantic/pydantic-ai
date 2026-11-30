@@ -15,6 +15,14 @@ from pathlib import Path
 from typing import TypeGuard
 
 _SUBSCRIPTION_WINDOWS = {'five_hour', 'seven_day', 'seven_day_opus', 'seven_day_sonnet'}
+_RESULT_MESSAGE_TYPE = 'result'
+# A result message sets one of these only when its turn ended on an API error.
+_API_ERROR_SIGNALS = ('api_error_status', 'api_error')
+_DIAGNOSTIC_FIELDS = (*_API_ERROR_SIGNALS, 'terminal_reason')
+# On an API-error turn this field holds the API error text; on any other turn, text Claude wrote.
+_RESULT_TEXT_FIELD = 'result'
+_API_ERROR_DETAIL_FIELDS = ('api_error_type', _RESULT_TEXT_FIELD)
+_SESSION_FIELDS = ('is_error', 'num_turns')
 
 
 def _is_container(value: object) -> TypeGuard[list[object] | dict[object, object]]:
@@ -65,40 +73,35 @@ def is_usage_limit_file(path: str) -> bool:
     return is_usage_limit(_read_execution_file(path))
 
 
-def _no_signature_annotation(payload: object) -> str:
-    """Build the no-signature error annotation, including API details when present.
-
-    A turn that ended on an API error sets `api_error_status` or `api_error` on the result
-    message and carries the API error text in `result`. On every other turn `result` is text
-    Claude wrote, so it stays out of the log.
-    """
-    result: dict[object, object] = {}
-    if _is_container(payload) and isinstance(payload, list):
-        for message in payload:
-            if _is_container(message) and isinstance(message, dict) and message.get('type') == 'result':
-                result = message
-    fields = ['api_error_status', 'api_error', 'terminal_reason']
-    if result.get('api_error_status') is not None or result.get('api_error') is not None:
-        fields += ['api_error_type', 'result']
-    parts = ['Claude Code failed without the subscription-limit signature; not falling back to OpenCode.']
-    present = [field for field in fields if result.get(field) is not None]
-    if not present:
-        parts.append('session failed; no API-error fields were recorded in the execution file')
-        present = [field for field in ('is_error', 'num_turns') if result.get(field) is not None]
-    for field in present:
-        value = result[field]
-        rendered = value if isinstance(value, str) else json.dumps(value)
-        # `result` is prose; every other value is an SDK value, so it is quoted as code.
-        parts.append(f'`{field}`={rendered}' if field == 'result' else f'`{field}`=`{rendered}`')
-    # A workflow command is one line: escape `%` and line feeds, and drop carriage returns.
-    return '::error::' + ' '.join(parts).replace('%', '%25').replace('\r', '').replace('\n', '%0A')
-
-
 def main() -> None:
-    """Write `fallback=true` only for a subscription-limit execution file."""
+    """Write `fallback=true` only for a subscription-limit execution file.
+
+    Any other execution file fails the step with one error annotation that names the
+    diagnostic fields of the file's last result message.
+    """
     execution_file = os.environ.get('EXECUTION_FILE', '')
     if not is_usage_limit_file(execution_file):
-        print(_no_signature_annotation(_read_execution_file(execution_file)), file=sys.stderr)
+        payload = _read_execution_file(execution_file)
+        result: dict[object, object] = {}
+        if _is_container(payload) and isinstance(payload, list):
+            for message in payload:
+                if _is_container(message) and isinstance(message, dict) and message.get('type') == _RESULT_MESSAGE_TYPE:
+                    result = message
+        fields: tuple[str, ...] = _DIAGNOSTIC_FIELDS
+        if any(result.get(field) is not None for field in _API_ERROR_SIGNALS):
+            fields += _API_ERROR_DETAIL_FIELDS
+        parts = ['Claude Code failed without the subscription-limit signature; not falling back to OpenCode.']
+        present = [field for field in fields if result.get(field) is not None]
+        if not present:
+            parts.append('session failed; no API-error fields were recorded in the execution file')
+            present = [field for field in _SESSION_FIELDS if result.get(field) is not None]
+        for field in present:
+            value = result[field]
+            rendered = value if isinstance(value, str) else json.dumps(value)
+            # Prose stays bare; every other value is an SDK value, so it is quoted as code.
+            parts.append(f'`{field}`={rendered}' if field == _RESULT_TEXT_FIELD else f'`{field}`=`{rendered}`')
+        # A workflow command is one line: escape `%` and line feeds, and drop carriage returns.
+        print('::error::' + ' '.join(parts).replace('%', '%25').replace('\r', '').replace('\n', '%0A'), file=sys.stderr)
         raise SystemExit(1)
     output = os.environ.get('GITHUB_OUTPUT')
     if not output:
