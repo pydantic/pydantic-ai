@@ -1552,7 +1552,8 @@ def _declared_tool_names(capability: AbstractCapability[DepsT], names: list[str]
         declared = capability.get_toolset()
     except Exception:
         # Only informational, so a capability that can't answer before `for_agent` never fails a launch.
-        _LOGGER.debug('Could not list the tools of %r before a run', capability, exc_info=True)
+        # The type only: a capability's repr can hold credentials, such as an MCP server's headers.
+        _LOGGER.debug('Could not list the tools of %s before a run', type(capability).__name__, exc_info=True)
         return False
     # A toolset function builds its toolset per run, so its tools aren't known yet.
     return declared is None or (not callable(declared) and _toolset_tool_names(declared, names))
