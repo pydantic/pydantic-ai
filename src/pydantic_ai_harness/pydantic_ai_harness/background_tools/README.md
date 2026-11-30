@@ -125,8 +125,8 @@ Find follow-ups in history by that type: its `tool_name`, `tool_call_id` and `ou
 The Vercel AI and AG-UI message conversions leave capability parts out, so follow-ups stay in
 server-side history.
 
-The follow-up wraps what the tool returned in `<tool_result tool_name="..." tool_call_id="...">`
-tags, like the `<pyai:tool_result>` tags Pydantic AI puts around tool files it sends on the user
+The follow-up wraps what the tool returned in a
+`<pyai:data kind="background_tools.tool_result" tool_name="..." tool_call_id="...">` frame, like the `<pyai:tool_result>` tags Pydantic AI puts around tool files it sends on the user
 channel, with a note in the application's voice that the tool wrote it, not the user or the
 application. This tells the
 model the text is the tool's output rather than something the user said, and which pending call it
