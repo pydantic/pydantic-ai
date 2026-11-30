@@ -640,12 +640,16 @@ def recording_unit_side_effects() -> Generator[UnitSideEffects]:
     refused as in a unit that doesn't carry side effects rather than silently dropped.
     """
     recording = _UnitRecording(UnitSideEffects())
-    token = _UNIT_RECORDING.set(recording)
+    # Restored with `set` rather than `reset`: a Temporal workflow torn down while the body is suspended, such as
+    # a cancelled tool-call child workflow, closes the body's coroutine (`GeneratorExit`) in a different `Context`,
+    # where `ContextVar.reset` raises `ValueError: ... created in a different Context`.
+    previous = _UNIT_RECORDING.get()
+    _UNIT_RECORDING.set(recording)
     try:
         yield recording.effects
     finally:
         recording.open = False
-        _UNIT_RECORDING.reset(token)
+        _UNIT_RECORDING.set(previous)
 
 
 def recorded_unit_side_effects() -> UnitSideEffects | None:

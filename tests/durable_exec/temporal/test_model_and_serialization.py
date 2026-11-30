@@ -167,7 +167,7 @@ try:
         retry_requests_as_application_errors,
     )
     from pydantic_ai.durable_exec.temporal._replay_safe_tracer_provider import ReplaySafeSDKTracerProvider
-    from pydantic_ai.durable_exec.temporal._run_context import TemporalRunContext
+    from pydantic_ai.durable_exec.temporal._run_context import TemporalRunContext, deserialize_run_context
     from pydantic_ai.durable_exec.temporal._toolset import with_non_retryable_errors
     from pydantic_ai.durable_exec.temporal._transports import (
         _CompactMessagesParams,  # pyright: ignore[reportPrivateUsage]
@@ -1303,7 +1303,7 @@ async def test_temporal_run_context_rejects_emit_event():
         deps=None, model=TestModel(), usage=RunUsage(), run_id='run-123', tool_call_id='call-1', tool_name='sync'
     )
     serialized = TemporalRunContext.serialize_run_context(ctx)
-    reconstructed = TemporalRunContext.deserialize_run_context(serialized, deps=None)
+    reconstructed = deserialize_run_context(TemporalRunContext, serialized, deps=None, agent=None)
 
     with pytest.raises(
         UserError, match='Emitting events inside a Temporal activity is only supported from a tool call or a capability'
@@ -1319,7 +1319,8 @@ async def test_temporal_run_context_rejects_emit_event():
 async def test_temporal_run_context_rejects_emit_capability_event():
     """A capability's own tool runs in an activity too, so its `CapabilityEvent` is only carried by a recording result."""
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run-123')
-    reconstructed = TemporalRunContext.deserialize_run_context(TemporalRunContext.serialize_run_context(ctx), deps=None)
+    serialized = TemporalRunContext.serialize_run_context(ctx)
+    reconstructed = deserialize_run_context(TemporalRunContext, serialized, deps=None, agent=None)
 
     with pytest.raises(UserError, match='Emitting events inside a Temporal activity is only supported'):
         await reconstructed.emit(TemporalCapabilityProgressEvent())

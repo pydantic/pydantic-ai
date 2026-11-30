@@ -600,6 +600,7 @@ async def test_worker_context_keeps_availability_validation_and_queue_guards() -
         assert ctx.is_tool_available('inspect_context')
         assert ctx.validation_context == {'worker_run_id': ctx.run_id}
         enqueue_id = ctx.enqueue('carried to the parent')
+        assert enqueue_id is not None
         with pytest.raises(UserError, match='not supported inside a durable task'):
             ctx.dequeue(enqueue_id)
         with pytest.raises(UserError, match='not supported inside a durable task'):

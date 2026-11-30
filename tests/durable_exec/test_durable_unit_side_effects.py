@@ -131,7 +131,12 @@ def _sync_agent(journal: dict[tuple[str, int], object], *, crash_on_second_reque
             raise RuntimeError('worker crashed')
         yield 'summarized'
 
-    agent = Agent(FunctionModel(stream_function=stream_model), name='sync', capabilities=[JournalDurability(journal)])
+    agent = Agent(
+        FunctionModel(stream_function=stream_model),
+        name='sync',
+        deps_type=type(None),
+        capabilities=[JournalDurability(journal)],
+    )
 
     @agent.tool
     async def sync_files(ctx: RunContext[None], count: int) -> str:
@@ -229,7 +234,7 @@ async def test_unit_body_running_in_process_delivers_events_live_on_the_first_ru
     tool_runs: list[str] = []
 
     def build() -> Agent[None, str]:
-        agent = Agent(TestModel(), name='live', capabilities=[JournalDurability(journal)])
+        agent = Agent(TestModel(), name='live', deps_type=type(None), capabilities=[JournalDurability(journal)])
 
         @agent.tool
         async def report(ctx: RunContext[None]) -> str:
@@ -362,7 +367,7 @@ async def test_temporal_payload_converter_round_trips_side_effects():
     assert decoded.side_effects is not None
     [pending] = decoded.side_effects.enqueued
     assert pending.enqueue_id == effects.enqueued[0].enqueue_id
-    assert pending._tool_call == ('call-1', 0)  # pyright: ignore[reportPrivateUsage]
+    assert pending._tool_call == ('call-1', 0)
     assert decoded.side_effects.emitted == [
         SyncProgress(done=1, total=1, tool_call_id='call-1', tool_name='sync_files')
     ]
@@ -371,7 +376,7 @@ async def test_temporal_payload_converter_round_trips_side_effects():
 async def test_sub_agent_inside_a_carried_unit_keeps_its_own_events():
     """Only the unit's own context records: a sub-agent run inside the tool emits into its own stream, as before."""
     journal: dict[tuple[str, int], object] = {}
-    sub_agent = Agent(TestModel(), name='sub')
+    sub_agent = Agent(TestModel(), name='sub', deps_type=type(None))
 
     @sub_agent.tool
     async def report(ctx: RunContext[None]) -> str:
@@ -402,7 +407,7 @@ async def test_sub_agent_inside_a_carried_unit_keeps_its_own_events():
 async def test_misattributed_event_is_refused_inside_the_unit():
     """`emit` checks the event against its emitter inside the unit, so a misuse fails the call, not a replay."""
     journal: dict[tuple[str, int], object] = {}
-    agent = Agent(TestModel(), name='misuse', capabilities=[JournalDurability(journal)])
+    agent = Agent(TestModel(), name='misuse', deps_type=type(None), capabilities=[JournalDurability(journal)])
 
     @agent.tool
     async def announce(ctx: RunContext[None]) -> str:
@@ -437,7 +442,7 @@ async def test_late_enqueue_after_the_unit_returned_raises_instead_of_being_drop
     journal: dict[tuple[str, int], object] = {}
     unit_returned = asyncio.Event()
     late_tasks: list[asyncio.Future[None]] = []
-    agent = Agent(TestModel(), name='late', capabilities=[JournalDurability(journal)])
+    agent = Agent(TestModel(), name='late', deps_type=type(None), capabilities=[JournalDurability(journal)])
 
     async def enqueue_later(ctx: RunContext[None]) -> None:
         await unit_returned.wait()
@@ -493,7 +498,9 @@ async def test_parallel_tool_calls_queue_carried_messages_in_call_order_on_first
         return ModelResponse(parts=[TextPart('done')])
 
     def build() -> Agent[None, str]:
-        agent = Agent(FunctionModel(model), name='parallel', capabilities=[JournalDurability(journal)])
+        agent = Agent(
+            FunctionModel(model), name='parallel', deps_type=type(None), capabilities=[JournalDurability(journal)]
+        )
 
         @agent.tool
         async def first(ctx: RunContext[None]) -> str:

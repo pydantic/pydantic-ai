@@ -4758,8 +4758,9 @@ async def _enqueue_and_emit_tool(ctx: RunContext[None]) -> str:
 _enqueue_and_emit_agent = Agent(
     TestModel(custom_output_text='summarized'),
     name='temporal_tool_enqueue_and_emit',
+    deps_type=type(None),
     tools=[_enqueue_and_emit_tool],
-    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+    capabilities=[TemporalDurability[None](activity_config=BASE_ACTIVITY_CONFIG)],
 )
 
 
