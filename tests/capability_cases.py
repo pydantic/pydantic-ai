@@ -575,7 +575,9 @@ CASES: dict[str, CapabilityCase] = {
             # A window of its own, so it runs on a model whose window isn't known without warning.
             lambda: (CompactionThreshold(fraction=0.5, context_window=1000), CompactionThreshold(tokens=1000)),
             _check_compaction_threshold,
-        )
+        ),
+        # A window of its own: the suites that build every case run it on models whose window isn't known.
+        build=lambda _: CompactionThreshold(tokens=1000),
     ),
     'UseThreadExecutor': CapabilityCase(
         Combines(

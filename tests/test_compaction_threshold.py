@@ -37,7 +37,7 @@ from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import ModelAPIError, ModelContextWindowExceededError, UserError
 from pydantic_ai.models import ModelRequestContext
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, FunctionDef, FunctionModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import RequestUsage
 
@@ -259,7 +259,7 @@ async def test_measures_each_fallback_candidate_against_its_own_window():
 class CompactingModel(FunctionModel):
     """A `FunctionModel` that compacts on demand like a provider's `compact_messages`, reporting the usage it read."""
 
-    def __init__(self, respond: Any) -> None:
+    def __init__(self, respond: FunctionDef) -> None:
         super().__init__(
             respond,
             model_name='native',
