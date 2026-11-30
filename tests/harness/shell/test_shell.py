@@ -1149,6 +1149,21 @@ class TestRunCommand:
         await ts.run_command(_ctx(shell_dir), 'PATH=/nonexistent; cd nested')
         assert await ts.run_command(_ctx(shell_dir), 'echo "$PWD"') == f'[stdout]\n{shell_dir / "subdir" / "nested"}\n'
 
+    async def test_persist_cwd_ignores_functions_the_command_defines(self, shell_dir: Path) -> None:
+        """A command's own `test`, `printf` or `pwd` function doesn't change how its directory is saved."""
+        ts = ShellToolset(
+            allowed_commands=[],
+            denied_commands=[],
+            denied_operators=[],
+            default_timeout=10.0,
+            max_output_chars=50_000,
+            persist_cwd=True,
+            allow_interactive=False,
+        )
+        command = 'test() { echo t; return 1; }; printf() { echo p; }; pwd() { echo /; }; cd subdir'
+        assert await ts.run_command(_ctx(shell_dir), command) == '(no output)'
+        assert await ts.run_command(_ctx(shell_dir), 'echo "$PWD"') == f'[stdout]\n{shell_dir / "subdir"}\n'
+
     async def test_persist_cwd_not_updated_when_an_exit_trap_fails_the_command(self, shell_dir: Path) -> None:
         """The directory is saved on the command's final status, after any `EXIT` trap it set has run."""
         ts = ShellToolset(

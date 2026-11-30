@@ -90,10 +90,11 @@ _PERSIST_CWD_SAVE = '\n'.join(
         '__harness_ec=$?',
         # Still in the subshell: stage the final directory, recreating the state folder if the command removed it.
         # A staged file whose write failed is removed; the `||` also keeps a `set -e` command from failing here.
-        '__harness_cwd=$(pwd 2>/dev/null; printf x); __harness_cwd=${__harness_cwd%?x}',
-        'case $__harness_cwd in /*) test -d "$__harness_cwd" &&',
-        '{ { test -d "${__harness_state%/*}" || command -p mkdir -p -- "${__harness_state%/*}"; } &&',
-        'printf %s "$__harness_cwd" > "$__harness_staged"; } 2>/dev/null ||',
+        # `command` skips any `pwd`, `test` or `printf` function the command defined.
+        '__harness_cwd=$(command pwd 2>/dev/null; command printf x); __harness_cwd=${__harness_cwd%?x}',
+        'case $__harness_cwd in /*) command test -d "$__harness_cwd" &&',
+        '{ { command test -d "${__harness_state%/*}" || command -p mkdir -p -- "${__harness_state%/*}"; } &&',
+        'command printf %s "$__harness_cwd" > "$__harness_staged"; } 2>/dev/null ||',
         'command -p rm -f -- "$__harness_staged" 2>/dev/null ;; esac',
         'exit $__harness_ec',
         '); } 2>/dev/null',
