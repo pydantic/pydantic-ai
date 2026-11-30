@@ -8,11 +8,29 @@ from functools import partial
 import pytest
 from pydantic_monty import AsyncMonty
 
-from pydantic_ai_harness._monty_exec import MontyExecutor
+from pydantic_ai_harness._monty_exec import DispatchFn, MontyExecutor
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 
 class _Diverged(Exception):
     """Stands in for an engine's replay-divergence error, such as DBOS's `DBOSUnexpectedStepError`."""
+
+
+def _diverging_dispatch() -> DispatchFn:
+    """`lookup` raises `_Diverged`; `ran` returns once `lookup` has run.
+
+    A snippet that never awaits `lookup` awaits `ran`, so the feed can't end and cancel `lookup` before it starts.
+    """
+    lookup_ran = asyncio.Event()
+
+    async def dispatch(name: str, kwargs: dict[str, object]) -> object:
+        if name == 'ran':
+            await lookup_ran.wait()
+            return None
+        lookup_ran.set()
+        raise _Diverged
+
+    return dispatch
 
 
 @pytest.mark.parametrize(
@@ -21,19 +39,16 @@ class _Diverged(Exception):
         ("try:\n    await lookup()\nexcept Exception:\n    'caught'", False),
         ("import asyncio\ntry:\n    await asyncio.gather(lookup())\nexcept Exception:\n    'caught'", False),
         ("try:\n    lookup()\nexcept Exception:\n    'caught'", True),
-        ("future = lookup()\n'ignored'", False),
+        ("future = lookup()\nawait ran()\n'ignored'", False),
     ],
     ids=['awaited', 'gathered', 'sequential', 'never-awaited'],
 )
 async def test_reraise_error_ends_the_feed(code: str, sequential: bool) -> None:
-    async def dispatch(name: str, kwargs: dict[str, object]) -> object:
-        raise _Diverged
-
     async with AsyncMonty() as pool:
         async with pool.checkout() as session:
             executor = MontyExecutor(
-                dispatch=dispatch,
-                valid_names={'lookup'},
+                dispatch=_diverging_dispatch(),
+                valid_names={'lookup', 'ran'},
                 sequential_names={'lookup'} if sequential else set[str](),
                 reraise=(_Diverged,),
             )
@@ -55,7 +70,7 @@ async def test_reraise_error_does_not_replace_cancellation() -> None:
         async with pool.checkout() as session:
             executor = MontyExecutor(dispatch=dispatch, valid_names={'lookup', 'wait'}, reraise=(_Diverged,))
             task = asyncio.ensure_future(executor.run(partial(session.feed_start, 'future = lookup()\nawait wait()')))
-            await asyncio.wait_for(waiting.wait(), timeout=10)  # hang guard, not a timing assertion
+            await asyncio.wait_for(waiting.wait(), timeout=READINESS_WAIT_TIMEOUT)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -63,12 +78,11 @@ async def test_reraise_error_does_not_replace_cancellation() -> None:
 
 async def test_reraise_error_replaces_an_ordinary_failure() -> None:
     """A diverged replay outranks the snippet's own error, which would otherwise become a model retry."""
-
-    async def dispatch(name: str, kwargs: dict[str, object]) -> object:
-        raise _Diverged
-
+    code = "future = lookup()\nawait ran()\nraise ValueError('snippet bug')"
     async with AsyncMonty() as pool:
         async with pool.checkout() as session:
-            executor = MontyExecutor(dispatch=dispatch, valid_names={'lookup'}, reraise=(_Diverged,))
+            executor = MontyExecutor(
+                dispatch=_diverging_dispatch(), valid_names={'lookup', 'ran'}, reraise=(_Diverged,)
+            )
             with pytest.raises(_Diverged):
-                await executor.run(partial(session.feed_start, "future = lookup()\nraise ValueError('snippet bug')"))
+                await executor.run(partial(session.feed_start, code))
