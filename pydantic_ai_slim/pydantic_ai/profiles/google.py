@@ -312,12 +312,21 @@ def _google_cloud_supports_penalties(model_name: str) -> bool:
     return not ('image' in model_name and model_name.startswith('gemini-3'))
 
 
-_GEMINI_IMAGE_MEDIA_TYPES = KNOWN_IMAGE_MEDIA_TYPES | {'image/heic', 'image/heif', 'image/avif', 'image/bmp'}
-"""Images Gemini reads, as checked live on the Gemini API and Vertex AI (2026-11-04).
+_GEMINI_IMAGE_MEDIA_TYPES = KNOWN_IMAGE_MEDIA_TYPES | {
+    'image/heic',
+    'image/heif',
+    'image/avif',
+    'image/bmp',
+    'image/tiff',
+}
+"""Images Gemini reads, as `tests/models/test_file_format_support.py` recorded on the Gemini API and Vertex AI.
 
-HEIF is documented at https://ai.google.dev/gemini-api/docs/image-understanding. TIFF is left out because the Gemini
-API rejects it; `_with_google_cloud_media_types` adds it back for Vertex AI, which reads it.
+HEIF is documented at https://ai.google.dev/gemini-api/docs/image-understanding.
 """
+
+_GEMINI_2_5_IMAGE_MEDIA_TYPES = _GEMINI_IMAGE_MEDIA_TYPES - {'image/tiff'}
+"""Gemini 2.5 on the Gemini API rejected TIFF (checked live 2026-11-04); `_with_google_cloud_media_types` adds it back for
+Vertex AI, which read it. Gemini 2.5 is deprecated, so the probe can't record it again."""
 
 _OFFICE_DOCUMENT_MEDIA_TYPES = frozenset(
     {
@@ -426,7 +435,7 @@ def google_model_profile(model_name: str) -> ModelProfile | None:
 
 
 def _with_google_cloud_media_types(profile: ModelProfile) -> ModelProfile:
-    """`profile` with the image media types Vertex AI reads beyond the Gemini API: TIFF (checked live, 2026-11-04)."""
+    """`profile` with the image media types Vertex AI reads beyond the Gemini API: TIFF, for Gemini 2.5."""
     if (image_media_types := profile.get('supported_image_media_types')) is None:
         return profile
     return merge_profile(profile, ModelProfile(supported_image_media_types=image_media_types | {'image/tiff'}))
@@ -440,7 +449,9 @@ def google_cloud_model_profile(model_name: str) -> ModelProfile | None:
 
 def _set_gemini_file_input(profile: ModelProfile, *, is_gemma: bool, is_gemini_2_5: bool) -> None:
     if not is_gemma:
-        profile['supported_image_media_types'] = _GEMINI_IMAGE_MEDIA_TYPES
+        profile['supported_image_media_types'] = (
+            _GEMINI_2_5_IMAGE_MEDIA_TYPES if is_gemini_2_5 else _GEMINI_IMAGE_MEDIA_TYPES
+        )
     if is_gemini_2_5:
         # Gemini 2.5 answers Word and Excel files with a 500 on the Gemini API and Vertex AI alike, where
         # Gemini 3 reads them (checked live 2026-11-04).
