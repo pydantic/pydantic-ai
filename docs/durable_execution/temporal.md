@@ -725,6 +725,41 @@ By default, cancelling a run while its model request activity streams stops it a
 
 To keep what was streamed, set `cancellation_type=ActivityCancellationType.WAIT_CANCELLATION_COMPLETED` in `model_activity_config`. A run then cancelled by its [`CancellationToken`][pydantic_ai.CancellationToken], by cancelling the workflow, or by `asyncio.wait_for()` waits for the activity, which returns what the stream produced when the cancellation reaches it. The message history keeps it as the run's last [`ModelResponse`][pydantic_ai.messages.ModelResponse], with `state='interrupted'`, as a cancelled run does outside durable execution: read it from `RunCancelled.all_messages()`, or from [`RunCancelled.from_cancellation()`][pydantic_ai.exceptions.RunCancelled.from_cancellation] after a workflow cancel or `wait_for()`.
 
+```python {title="temporal_keep_partial.py" test="skip"}
+from datetime import timedelta
+
+from temporalio.workflow import ActivityCancellationType, ActivityConfig
+
+from pydantic_ai import Agent, CancellationToken, ModelResponse, RunCancelled
+from pydantic_ai.durable_exec.temporal import TemporalDurability
+
+agent = Agent(
+    '{{ openai:medium }}',
+    name='support',
+    capabilities=[
+        TemporalDurability(
+            model_activity_config=ActivityConfig(
+                cancellation_type=ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+                heartbeat_timeout=timedelta(seconds=10),  # (1)!
+            )
+        )
+    ],
+)
+
+
+async def run_until_cancelled(prompt: str, token: CancellationToken) -> ModelResponse | None:  # (2)!
+    try:
+        await agent.run(prompt, cancellation_token=token)
+    except RunCancelled as exc:
+        last = exc.all_messages()[-1]
+        assert isinstance(last, ModelResponse)
+        return last  # state='interrupted', with what was streamed before the cancellation
+    return None
+```
+
+1. A cancellation reaches the activity with its next heartbeat, so a shorter `heartbeat_timeout` stops the run sooner. See the cost below.
+2. Call this from workflow code, with a token fired from a signal handler as shown above. After a workflow cancel or `wait_for()`, read the partial from `RunCancelled.from_cancellation()` instead.
+
 The wait has a cost. A cancellation reaches the activity with its next heartbeat, which Temporal throttles to one per 80% of the activity's `heartbeat_timeout`, so the run can take that long to stop: about 24 seconds with the default `heartbeat_timeout` of 30 seconds. A shorter `heartbeat_timeout` makes cancelling faster.
 
 The cancellation type applies to every cancellation of the activity, deadlines included: a [`request_timeout`](../timeouts.md#model-request-deadlines) and a run's [`timeout=`](#run-timeouts) wait for the activity too, so they can take as long to raise [`ModelRequestTimeout`][pydantic_ai.exceptions.ModelRequestTimeout] or [`RunTimedOut`][pydantic_ai.exceptions.RunTimedOut], and a fallback to another model, such as with the [`ModelFallback`](../capabilities/model-fallback.md#durable-execution) capability, starts only after that wait. A run's `timeout=` keeps the partial too: [`RunTimedOut.all_messages()`][pydantic_ai.exceptions.RunCancelled.all_messages] ends with it, as `RunCancelled.all_messages()` does. A `request_timeout` raises `ModelRequestTimeout`, an error that carries no run state, so the partial isn't handed back with it. Either way, an activity that streamed output before a cancellation reached it returns that output, so Temporal's history records it as completed rather than cancelled. An activity stopped by a worker shutting down, rather than by a cancellation, still fails and is retried.
