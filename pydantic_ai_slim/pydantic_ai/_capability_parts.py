@@ -42,6 +42,7 @@ from .messages import (
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
+    ModelResponse,
     ModelSettingsDeltaPart,
     ModelSource,
     OperatorText,
@@ -51,6 +52,8 @@ from .messages import (
     StructuredContent,
     SystemPromptPart,
     TextContent,
+    TextPart,
+    ThinkingPart,
     ToolAvailabilityDeltaPart,
     ToolResultSource,
     ToolReturnPart,
@@ -569,13 +572,20 @@ def lowered_text_in_system_voice(authored: Sequence[ModelMessage], rendered: Seq
     `<system>` blocks, where every system message is still a `SystemPromptPart`. Text the application wrote at
     `'operator'` is taken out of each first: the application may quote anything in its own words. What's left is the
     framework's own text, which must not hold any text below `'operator'` of at least `LOWERED_TEXT_MIN_LENGTH`
-    characters.
+    characters: a request part's below `'operator'`, or the model's own text or thinking in a response.
     """
     operator: list[str] = []
     lowered: list[str] = []
     for part in _request_parts(authored):
         texts = [text.strip() for text in _authored_texts(part) if text.strip()]
         (operator if effective_authority(part) == 'operator' else lowered).extend(texts)
+    lowered.extend(
+        part.content.strip()
+        for message in authored
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+        if isinstance(part, TextPart | ThinkingPart)
+    )
     lowered = [text for text in lowered if len(text) >= LOWERED_TEXT_MIN_LENGTH]
     residues = [
         _without(part.content, operator) for part in _request_parts(rendered) if isinstance(part, SystemPromptPart)
