@@ -1296,10 +1296,13 @@ class RunContext(Generic[RunContextAgentDepsT]):
         self._queue_pending(pending, stacklevel=3)
         return pending.enqueue_id
 
-    def _queue_pending(self, pending: PendingMessage, *, stacklevel: int = 2) -> None:
+    def _queue_pending(
+        self, pending: PendingMessage, *, stacklevel: int = 2, call_order: tuple[int, int] | None = None
+    ) -> None:
         """Queue a built message as the caller of this context, held to its capability's authority.
 
-        Private framework plumbing, shared by `enqueue` and the container queueing what a durable unit enqueued.
+        Private framework plumbing, shared by `enqueue` and the container queueing what a durable unit enqueued,
+        which passes the `call_order` of the tool call the unit ran (see `PendingMessageQueue.append_in_call_order`).
         """
         capability_id = self._calling_capability_id()
         owner = self._capability if self._capability is not None else self.capabilities.get(capability_id or '')
@@ -1318,8 +1321,12 @@ class RunContext(Generic[RunContextAgentDepsT]):
             # Stamped before it's queued: once queued, a run on another thread may deliver it at once, and it must
             # never reach the model with more authority than the capability has.
             pending.messages = stamp_capability_parts(pending.messages, capability_id, ceiling)
-        assert self.pending_messages is not None
-        self.pending_messages.append(pending)
+        queue = self.pending_messages
+        assert queue is not None
+        if call_order is not None and isinstance(queue, PendingMessageQueue):
+            queue.append_in_call_order(pending, call_order)
+        else:
+            queue.append(pending)
         if hand_built is not None:
             warnings.warn(
                 f'Capability {capability_id!r} enqueued {hand_built}. Define a `CapabilityPart` subclass for what it '

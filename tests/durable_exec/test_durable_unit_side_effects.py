@@ -19,7 +19,7 @@ import pytest
 from pydantic_ai import Agent, AgentRunResultEvent, AgentStreamEvent, RunContext
 from pydantic_ai._enqueue import EnqueueGuard, recording_unit_side_effects
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
-from pydantic_ai.durable_exec import DurabilityEngineSpec
+from pydantic_ai.durable_exec import DurabilityEngineSpec, DurableRunContext
 from pydantic_ai.durable_exec._base import BaseDurabilityCapability
 from pydantic_ai.durable_exec._codec import JSON_CODEC
 from pydantic_ai.durable_exec._operation import DurableOperationId, OperationConfigRole
@@ -39,6 +39,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     TextPart,
+    ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -429,3 +430,98 @@ def test_guard_still_raises_where_no_result_carries_the_message():
     # Changing a queued message stays refused inside a carrying unit too: it may not be the unit's own.
     with recording_unit_side_effects(), pytest.raises(UserError, match=r'`ctx\.dequeue\(\)` is not supported'):
         ctx.dequeue('some-id')
+
+
+async def test_late_enqueue_after_the_unit_returned_raises_instead_of_being_dropped():
+    """A task the tool body starts without awaiting it can't add to a result that's already recorded."""
+    journal: dict[tuple[str, int], object] = {}
+    unit_returned = asyncio.Event()
+    late_tasks: list[asyncio.Future[None]] = []
+    agent = Agent(TestModel(), name='late', capabilities=[JournalDurability(journal)])
+
+    async def enqueue_later(ctx: RunContext[None]) -> None:
+        await unit_returned.wait()
+        ctx.enqueue('too late')
+
+    @agent.tool
+    async def start_background(ctx: RunContext[None]) -> str:
+        late_tasks.append(asyncio.ensure_future(enqueue_later(ctx)))
+        return 'started'
+
+    result = await agent.run('Start')
+    unit_returned.set()
+
+    with pytest.raises(UserError, match=r'`ctx\.enqueue\(\)` is not supported inside a durable unit'):
+        await late_tasks[0]
+    assert 'too late' not in str(result.all_messages())
+
+
+async def test_late_emit_on_a_rebuilt_context_raises_instead_of_being_dropped():
+    """A rebuilt context, like a Temporal activity's, refuses an event emitted after its unit's result was recorded."""
+    serialized = DurableRunContext.serialize_run_context(
+        RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), tool_call_id='call-1', tool_name='sync')
+    )
+    ctx = DurableRunContext.restore(serialized, deps=None, agent=None, engine_spec=JournalDurability.engine_spec)
+    unit_returned = asyncio.Event()
+
+    async def emit_later() -> None:
+        await unit_returned.wait()
+        await ctx.emit(SyncProgress(done=1, total=1))
+
+    with recording_unit_side_effects() as effects:
+        late = asyncio.ensure_future(emit_later())
+    unit_returned.set()
+
+    with pytest.raises(UserError, match='Emitting events inside a durable unit that runs outside the run'):
+        await late
+    assert not effects
+
+
+async def test_parallel_tool_calls_queue_carried_messages_in_call_order_on_first_run_and_replay():
+    """Units of parallel tool calls complete in an order a replay doesn't reproduce; their messages queue in call order."""
+    journal: dict[tuple[str, int], object] = {}
+    second_done = asyncio.Event()
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('first', {}, tool_call_id='call-first'),
+                    ToolCallPart('second', {}, tool_call_id='call-second'),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    def build() -> Agent[None, str]:
+        agent = Agent(FunctionModel(model), name='parallel', capabilities=[JournalDurability(journal)])
+
+        @agent.tool
+        async def first(ctx: RunContext[None]) -> str:
+            # Completes after `second` on the first run; a replay returns both recorded results at once.
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await second_done.wait()
+            ctx.enqueue('from first', priority='when_idle')
+            return 'first'
+
+        @agent.tool
+        async def second(ctx: RunContext[None]) -> str:
+            ctx.enqueue('from second', priority='when_idle')
+            second_done.set()
+            return 'second'
+
+        return agent
+
+    def queued(messages: list[ModelMessage]) -> list[object]:
+        return [
+            part.content
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, UserPromptPart) and part.content in ('from first', 'from second')
+        ]
+
+    first_run = await build().run('Go')
+    replayed = await build().run('Go')
+
+    assert queued(first_run.all_messages()) == ['from first', 'from second']
+    assert queued(replayed.all_messages()) == queued(first_run.all_messages())

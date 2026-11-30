@@ -441,6 +441,8 @@ class PendingMessageQueue(list[PendingMessage]):
         self._spliced_request: tuple[ModelRequest, ModelRequest] | None = None
         self._last_delivered_for_call: dict[str, ModelRequestPart] = {}
         self._last_delivered_before_prompt: ModelRequestPart | None = None
+        # The `(run step, call position)` of content a durable unit carried for a tool call, by `enqueue_id`.
+        self._call_order: dict[str, tuple[int, int]] = {}
 
     def __reduce_ex__(
         self, protocol: SupportsIndex
@@ -452,6 +454,25 @@ class PendingMessageQueue(list[PendingMessage]):
             if self._closed:
                 raise UserError('`enqueue` is not available because the agent run has ended.')
             super().append(pending)
+
+    def append_in_call_order(self, pending: PendingMessage, call_order: tuple[int, int]) -> None:
+        """Queue content a durable unit carried for a tool call, in call order among the step's other carried content.
+
+        Parallel tool calls' units complete in an order a replay doesn't reproduce, so the content goes before
+        content already queued for a later call of the same step, which `call_order` (the run step and the call's
+        position in its model response) identifies. Other queued content keeps its place.
+        """
+        with self._lock:
+            if self._closed:
+                raise UserError('`enqueue` is not available because the agent run has ended.')
+            index = len(self)
+            while index > 0:
+                earlier = self._call_order.get(self[index - 1].enqueue_id)
+                if earlier is None or earlier[0] != call_order[0] or earlier[1] <= call_order[1]:
+                    break
+                index -= 1
+            super().insert(index, pending)
+            self._call_order[pending.enqueue_id] = call_order
 
     def pop_priority(self, priority: PendingMessagePriority) -> list[PendingMessage]:
         with self._lock:
@@ -600,23 +621,37 @@ Left out of the payload when there are none, so such results journal as they did
 and payloads recorded before it existed load as having none.
 """
 
-_UNIT_SIDE_EFFECTS: ContextVar[UnitSideEffects | None] = ContextVar('pydantic_ai.unit_side_effects', default=None)
+
+@dataclass
+class _UnitRecording:
+    effects: UnitSideEffects
+    open: bool = True
+
+
+_UNIT_RECORDING: ContextVar[_UnitRecording | None] = ContextVar('pydantic_ai.unit_recording', default=None)
 
 
 @contextmanager
 def recording_unit_side_effects() -> Generator[UnitSideEffects]:
-    """Record what the durable unit body running inside this scope enqueues and emits, for its recorded result."""
-    effects = UnitSideEffects()
-    token = _UNIT_SIDE_EFFECTS.set(effects)
+    """Record what the durable unit body running inside this scope enqueues and emits, for its recorded result.
+
+    The recording closes when the body returns. A task the body started without awaiting it keeps a copy of
+    this scope, but what it enqueues or emits later can't reach a result that's already recorded, so it's
+    refused as in a unit that doesn't carry side effects rather than silently dropped.
+    """
+    recording = _UnitRecording(UnitSideEffects())
+    token = _UNIT_RECORDING.set(recording)
     try:
-        yield effects
+        yield recording.effects
     finally:
-        _UNIT_SIDE_EFFECTS.reset(token)
+        recording.open = False
+        _UNIT_RECORDING.reset(token)
 
 
 def recorded_unit_side_effects() -> UnitSideEffects | None:
     """The side effects the durable unit running now records in its result, or `None` outside such a unit."""
-    return _UNIT_SIDE_EFFECTS.get()
+    recording = _UNIT_RECORDING.get()
+    return recording.effects if recording is not None and recording.open else None
 
 
 _UNIT_BODIES_RUN_HERE: ContextVar[set[str] | None] = ContextVar('pydantic_ai.unit_bodies_run_here', default=None)
@@ -643,7 +678,7 @@ def delivers_unit_events_live() -> bool:
     When it does, the body's execution is marked as run here, so the container doesn't emit its recorded events
     again. Otherwise the events are only recorded, and the container emits them when it gets the result.
     """
-    effects = _UNIT_SIDE_EFFECTS.get()
+    effects = recorded_unit_side_effects()
     run_here = _UNIT_BODIES_RUN_HERE.get()
     if effects is None or run_here is None:
         return False

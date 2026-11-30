@@ -40,11 +40,12 @@ from pydantic_ai.exceptions import (
     ToolFailed,
     UserError,
 )
-from pydantic_ai.messages import (  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.messages import (
     InstructionPart,
+    ModelResponse,
     ToolReturn,
     ToolReturnContent,
-    _RecordsContentFiles,
+    _RecordsContentFiles,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.tools import (
     AgentDepsT,
@@ -552,7 +553,8 @@ async def apply_unit_side_effects(ctx: RunContext[Any], effects: UnitSideEffects
     the order the unit made them, before the unit's result is returned or raised: a tool that enqueues and
     then raises `ModelRetry` still delivers its message, as it would outside durable execution. A message
     goes through `ctx` as the unit's own call would have, so it's held to the calling capability's
-    authority.
+    authority. Parallel tool calls' units complete in an order a replay doesn't reproduce, so a tool call's
+    messages are queued in the order of the calls in the model response, not the order the units complete.
 
     `run_here` holds the executions of unit bodies that ran in this process during the call (see
     `unit_bodies_run_here`). Such a body delivered its events live, so they aren't emitted again. Otherwise an
@@ -561,8 +563,9 @@ async def apply_unit_side_effects(ctx: RunContext[Any], effects: UnitSideEffects
     """
     if effects is None:
         return
+    call_order = _tool_call_order(ctx)
     for pending in effects.enqueued:
-        ctx._queue_pending(pending)  # pyright: ignore[reportPrivateUsage]
+        ctx._queue_pending(pending, call_order=call_order)  # pyright: ignore[reportPrivateUsage]
     if effects.execution_id in run_here:
         return
     for event in effects.emitted:
@@ -570,6 +573,18 @@ async def apply_unit_side_effects(ctx: RunContext[Any], effects: UnitSideEffects
             await ctx._publish_event(event)  # pyright: ignore[reportPrivateUsage]
         else:
             await ctx.emit(event)
+
+
+def _tool_call_order(ctx: RunContext[Any]) -> tuple[int, int] | None:
+    """The run step and the position in its model response of the tool call `ctx` is for, or `None` outside one."""
+    if (tool_call_id := ctx.tool_call_id) is None:
+        return None
+    for message in reversed(ctx.messages):
+        if isinstance(message, ModelResponse):
+            call_ids = [call.tool_call_id for call in message.tool_calls]
+            if tool_call_id in call_ids:
+                return ctx.run_step, call_ids.index(tool_call_id)
+    return None
 
 
 def unwrap_tool_call_result(result: CallToolResult) -> Any:
