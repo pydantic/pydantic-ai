@@ -124,7 +124,7 @@ The tier that served a non-streamed request is stored in [`ModelResponse.provide
 
 ## Mid-conversation system prompts
 
-A [mid-conversation system prompt](../message-history.md#mid-conversation-system-prompts) goes to Groq as a `system` message at its position in the conversation, except on `openai/gpt-oss-*`. There it goes as `<system>` text in a user turn, because Groq doesn't keep a later `system` message in place on gpt-oss: a request that adds one reads the [cached prefix](https://console.groq.com/docs/prompt-caching) only up to the instructions and tools, while the `<system>` text keeps the whole conversation before it cached.
+A [mid-conversation system prompt](../message-history.md#mid-conversation-system-prompts) goes to Groq as a `system` message at its position in the conversation, except on `openai/gpt-oss-*`. There it goes in a user message, as a sealed `<system verified>` block after the user's words in that request ([`needs_sealed_system_blocks`][pydantic_ai.profiles.ModelProfile.needs_sealed_system_blocks]), because Groq doesn't keep a later `system` message in place on gpt-oss: a request that adds one reads the [cached prefix](https://console.groq.com/docs/prompt-caching) only up to the instructions and tools, while the block keeps the whole conversation before it cached. See [mid-conversation system messages](compatible-apis.md#mid-conversation-system-messages) for why gpt-oss gets sealed blocks.
 
 ## SDK retries {#sdk-retries}
 
