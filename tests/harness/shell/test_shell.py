@@ -427,22 +427,13 @@ class TestCwdCapture:
     """The persistent-cwd mechanism saves the final directory out-of-band to a private file inside the
     workspace, so command output can never spoof the tracked directory."""
 
-    @pytest.mark.parametrize(
-        'junk',
-        [
-            'echo .',
-            'echo /does/not/exist',
-        ],
-        ids=['relative', 'missing'],
-    )
-    async def test_pwd_printing_junk_keeps_cwd(
-        self, persist_toolset: ShellToolset[None], shell_dir: Path, junk: str
+    async def test_command_removing_its_own_directory_keeps_cwd(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path
     ) -> None:
-        # The wrapper runs `pwd` in the same shell as the model's command, so a shell function
-        # named `pwd` decides what it reports; anything but an existing absolute directory is dropped.
+        # The command ends in a directory it removed, so the wrapper drops it and keeps the saved one.
         ctx = _ctx(shell_dir)
         await persist_toolset.run_command(ctx, 'cd subdir')
-        result = await persist_toolset.run_command(ctx, f'pwd() {{ {junk}; }}')
+        result = await persist_toolset.run_command(ctx, 'mkdir gone && cd gone && rmdir "$PWD"')
         assert '[exit code' not in result
         assert await persist_toolset.run_command(ctx, 'echo "$PWD"') == f'[stdout]\n{shell_dir / "subdir"}\n'
 
