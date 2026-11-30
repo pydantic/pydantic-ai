@@ -28,6 +28,7 @@ from pydantic_ai.messages import AgentStreamEvent, ModelRequest, ModelRequestAtt
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCalls, FunctionModel
+from pydantic_ai.realtime import RealtimeModelSettings
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage
 
@@ -71,7 +72,13 @@ async def test_prepare_model_request_runs_per_attempt_and_before_model_request_o
     model."""
     before: list[int] = []
     prepared: list[tuple[int, str]] = []
-    wrapped: list[tuple[object, object, object]] = []
+    wrapped: list[
+        tuple[
+            ModelSettings | RealtimeModelSettings | None,
+            ModelSettings | RealtimeModelSettings | None,
+            ModelSettings | None,
+        ]
+    ] = []
 
     async def record_before(ctx: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
         before.append(request_context.attempt)
