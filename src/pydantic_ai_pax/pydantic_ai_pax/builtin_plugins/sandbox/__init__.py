@@ -14,6 +14,9 @@ A sandbox stays until `/sandbox delete`, which keeps the history: a copy of the 
 the sandbox with a desktop. In a running sandbox it adds one where the provider can; where it cannot, it says how
 to start a sandbox with one. The status row's `watch live ↗` opens the provider's own link to watch the desktop,
 where it has one (`SupportsDesktopUrl`).
+
+`/sandbox bubblewrap` is the lighter option on Linux: it keeps every conversation where it is and runs the
+agent's commands and file tools in a bubblewrap wrapper around this folder (`bubblewrap.py`).
 """
 
 import asyncio
@@ -23,10 +26,12 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from time import monotonic
+from typing import Self
 
 import anyio
 import anyio.lowlevel
 from anyio import to_thread
+from pydantic import BaseModel, ConfigDict, Field
 from rich.console import RenderableType
 
 from pydantic_ai import AgentStreamEvent, RunContext
@@ -43,6 +48,13 @@ from pydantic_ai.workspaces import (
     WorkspaceCommand,
     WorkspaceRef,
     WrapperWorkspace,
+)
+from pydantic_ai.workspaces.workspace import workspace_layers
+from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
+from pydantic_ai_pax.builtin_plugins.sandbox.bubblewrap import (
+    BUBBLEWRAP_FEATURE,
+    bubblewrap_missing,
+    wrap_in_bubblewrap,
 )
 from pydantic_ai_pax.builtin_plugins.sandbox.computer_use import (
     COMPUTER_USE,
@@ -66,7 +78,6 @@ from pydantic_ai_pax.gh_cli import gh_token, gh_user
 from pydantic_ai_pax.models.profiles import KEY_NAME
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
-    NoSettings,
     Plugin,
     PluginHost,
     SessionEnd,
@@ -74,13 +85,27 @@ from pydantic_ai_pax.plugins import (
 )
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.runtime.imported_history import imported_context
-from pydantic_ai_pax.runtime.session import ConversationWorkspace, ShellLineWorkspace
+from pydantic_ai_pax.runtime.session import ConversationWorkspace, LocalWrapper, ShellLineWorkspace
 from pydantic_ai_pax.ui.menus.dialogs import RUNNERS, TerminalDialogs
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import StatusLink, StatusSegment
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
-__all__ = ('SandboxPlugin',)
+__all__ = ('SandboxPlugin', 'SandboxSettings')
+
+
+class SandboxSettings(BaseModel):
+    """The `sandbox` plugin's settings; `/sandbox bubblewrap on|off` sets `bubblewrap`."""
+
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    bubblewrap: bool = Field(
+        default=False,
+        description=(
+            "Run the agent's commands and file tools in a bubblewrap wrapper around the folder Pax works in, "
+            'on Linux. Best effort, not a security boundary.'
+        ),
+    )
 
 
 def history_sandbox(messages: Sequence[ModelMessage]) -> WorkspaceRef | None:
@@ -163,9 +188,12 @@ class _ConversationSandbox(ConversationWorkspace[None]):
     def get_instructions(self) -> Callable[[RunContext[None]], str]:
         return self._instructions
 
+    def local_wrapper(self) -> LocalWrapper[None] | None:
+        return wrap_in_bubblewrap if self.plugin.settings.bubblewrap else None
+
     def _instructions(self, ctx: RunContext[None]) -> str:
         if (ref := _owned(ctx.workspace.ref)) is None:
-            return ''
+            return BUBBLEWRAP_INSTRUCTIONS if BubblewrapWorkspace in workspace_layers(ctx.workspace) else ''
         provider = self.plugin.sandbox(ref, ctx.messages).provider
         desktop = ''
         if computer_use_on(ctx.messages):
@@ -297,10 +325,25 @@ class _EnvWorkspace(WrapperWorkspace):
         return await super().run(command, shell=shell, env={**self._env, **(env or {})}, timeout=timeout, cwd=cwd)
 
 
-class SandboxPlugin(Plugin):
-    """`/sandbox PROVIDER` moves a new conversation into a sandbox; `/sandbox` says where it runs."""
+BUBBLEWRAP_INSTRUCTIONS = (
+    "Your shell and file tools run in a bubblewrap wrapper on the user's machine. They can write only inside the "
+    'working directory and see the rest of the machine read-only. Each command gets its own empty /tmp and /run, '
+    'so keep files that later commands need in the working directory. The network works as usual.'
+)
 
-    def __init__(self, host: PluginHost[None], settings: NoSettings) -> None:
+
+class SandboxPlugin(Plugin[SandboxSettings]):
+    """`/sandbox PROVIDER` moves a new conversation into a sandbox; `/sandbox` says where it runs.
+
+    `/sandbox bubblewrap` wraps this folder's commands in bubblewrap instead, keeping every conversation in place.
+    """
+
+    @classmethod
+    def from_host(cls, host: PluginHost[None]) -> Self:
+        # Tagged, so a build without bubblewrap uses the default instead of failing to load `sandbox`.
+        return cls(host, host.settings(SandboxSettings, requires={'bubblewrap': [BUBBLEWRAP_FEATURE]}))
+
+    def __init__(self, host: PluginHost[None], settings: SandboxSettings) -> None:
         super().__init__(host, settings)
         self._sandboxes: dict[WorkspaceRef, _Sandbox] = {}
         """Each sandbox this session made or opened."""
@@ -328,7 +371,7 @@ class SandboxPlugin(Plugin):
                 name='sandbox',
                 description=(
                     f'Run a new conversation in a sandbox ({", ".join(PROVIDERS)}; local ones run a VM on this '
-                    'machine), or show where it runs'
+                    "machine), wrap this folder's commands in bubblewrap on Linux, or show where it runs"
                 ),
                 handler=self.command,
                 complete=self.complete,
@@ -347,7 +390,7 @@ class SandboxPlugin(Plugin):
     def _segment(self) -> str:
         sandbox = self.current()
         if sandbox is None:
-            return 'computer-use' if self._armed() else ''
+            return 'computer-use' if self._armed() else 'bubblewrap' if self.settings.bubblewrap else ''
         computer_use = self._on() and not self._watch_segment()
         return f'{sandbox.provider.name} sandbox{" (computer-use)" if computer_use else ""}'
 
@@ -429,7 +472,9 @@ class SandboxPlugin(Plugin):
     def complete(self, args: list[str]) -> Iterable[str]:
         words = [name.split() for name in PROVIDERS]
         if len(args) <= 1:
-            return (*dict.fromkeys(first for first, *_ in words), 'delete')
+            return (*dict.fromkeys(first for first, *_ in words), 'bubblewrap', 'delete')
+        if args[0] == 'bubblewrap':
+            return ('on', 'off') if len(args) == 2 else ()
         # The second word of a provider such as `local smol`.
         return [second for first, *rest in words for second in rest if first == args[0]] if len(args) == 2 else ()
 
@@ -439,12 +484,16 @@ class SandboxPlugin(Plugin):
                 return self._where()
             case ['delete']:
                 return await self._delete()
+            case ['bubblewrap'] | ['bubblewrap', 'on']:
+                return await self._bubblewrap(on=True)
+            case ['bubblewrap', 'off']:
+                return await self._bubblewrap(on=False)
             case ['local']:
                 return _local_choice(desktop=self._armed())
             case [*words] if (name := ' '.join(words)) in PROVIDERS:
                 return await self._start(PROVIDERS[name])
             case _:
-                raise ValueError(f'Usage: /sandbox [{" | ".join(PROVIDERS)} | delete]')
+                raise ValueError(f'Usage: /sandbox [{" | ".join(PROVIDERS)} | bubblewrap [on | off] | delete]')
 
     async def computer_use_command(self, args: list[str]) -> str:
         match args:
@@ -462,13 +511,35 @@ class SandboxPlugin(Plugin):
         sandbox = self.current()
         if sandbox is None:
             offer = ' or '.join(f'/sandbox {name}' for name in PROVIDERS)
-            return f'This conversation runs on this machine. {offer} moves a new conversation into a sandbox.'
+            where = f'This conversation runs on this machine. {offer} moves a new conversation into a sandbox.'
+            if self.settings.bubblewrap:
+                return f'{where} Its commands run in a bubblewrap wrapper around this folder; {BUBBLEWRAP_OFF}'
+            return where
         if sandbox.deleted:
             return f'This conversation ran in {sandbox.provider.title} sandbox {sandbox.ref.id}, now deleted. Run /new.'
         computer_use = ' with computer use on' if self._on() else ''
         return (
             f'This conversation runs in {sandbox.provider.title} sandbox {sandbox.ref.id}{computer_use}, '
             f'in {sandbox.provider.working_dir}. /sandbox delete deletes it.'
+        )
+
+    async def _bubblewrap(self, *, on: bool) -> str:
+        """Save `bubblewrap`, which reloads the plugin; the next turn of every conversation here follows it."""
+        if on == self.settings.bubblewrap:
+            return f'Bubblewrap is already {"on" if on else "off"}.'
+        if on and (missing := await to_thread.run_sync(bubblewrap_missing)) is not None:
+            raise ValueError(missing)
+        plugins = self.host.plugins
+        if plugins is None:
+            raise ValueError('/sandbox bubblewrap needs a Pax session.')
+        await plugins.save_settings(self.host.name, self.settings.model_copy(update={'bubblewrap': on}))
+        if not on:
+            return "Bubblewrap is off: from the next turn, the agent's commands run on this machine as you."
+        return (
+            "Bubblewrap is on: from the next turn, the agent's commands and file tools run in a bubblewrap wrapper "
+            'around the folder of each conversation on this machine. They can write only inside that folder and '
+            "share this machine's network. It is best effort, not a security boundary: they still run as you, "
+            'and can read your files. ! lines are yours and run without it. ' + BUBBLEWRAP_OFF
         )
 
     async def _computer_use(self, *, on: bool) -> str:
@@ -588,6 +659,8 @@ class SandboxPlugin(Plugin):
             with anyio.CancelScope(shield=True):
                 await sandbox.close()
 
+
+BUBBLEWRAP_OFF = '/sandbox bubblewrap off turns it off.'
 
 _SET_BY_CLAI = frozenset({'GH_TOKEN', *SANDBOX_ENV})
 """What `request_env` refuses: `GH_TOKEN` is Pax's GitHub login (a proxy's stand-in, or unset so the saved token is used)."""
