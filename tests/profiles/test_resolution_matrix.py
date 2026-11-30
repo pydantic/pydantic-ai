@@ -4957,6 +4957,8 @@ def test_crusoe_qwen():
     profile = CrusoeProvider.model_profile('Qwen/Qwen3.8-27B')
     assert profile is not None
     assert profile.get('openai_chat_supports_multiple_system_messages') is False
+    # It rejects any non-leading system message too, so mid-conversation system prompts must stay in the user turn.
+    assert not profile.get('supports_inline_system_prompts', False)
     assert _normalize(profile) == snapshot(
         {
             'json_schema_transformer': InlineDefsJsonSchemaTransformer,
