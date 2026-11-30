@@ -216,6 +216,33 @@ class TestRepairToolArguments:
             for span in spans
         ] == [{'gen_ai.tool.name': 'echo', 'gen_ai.tool.call.id': 'call-1', 'repair_tool_arguments.outcome': 'failed'}]
 
+    @pytest.mark.parametrize('include_content', [True, False])
+    async def test_an_escaping_repair_error_keeps_its_message_out_without_content(
+        self, capfire: CaptureLogfire, monkeypatch: pytest.MonkeyPatch, include_content: bool
+    ) -> None:
+        """An error the repair doesn't expect fails the span; its message, which can quote arguments, needs content."""
+
+        def fail(json_str: str, *, skip_json_loads: bool, ensure_ascii: bool) -> str:
+            raise TypeError(f'cannot repair {json_str}')
+
+        monkeypatch.setattr(json_repair, 'repair_json', fail)
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('echo', '{"value": "secret",}', tool_call_id='call-1')])
+
+        agent = Agent(model_for(respond), capabilities=[RepairToolArguments()])
+        agent.instrument = InstrumentationSettings(include_content=include_content)
+
+        @agent.tool_plain
+        def echo(value: str) -> str:
+            return value  # pragma: no cover
+
+        with pytest.raises(TypeError, match='cannot repair'):
+            await agent.run('Echo')
+        [span] = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'repair_tool_arguments']
+        assert span['attributes']['error.type'] == 'TypeError'
+        assert ('secret' in str(span)) is include_content
+
     @pytest.mark.parametrize(
         ('stream', 'item_id'),
         [(False, 'fc_1'), (False, None), (True, None)],
