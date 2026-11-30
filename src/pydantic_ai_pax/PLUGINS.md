@@ -526,7 +526,9 @@ they add up to:
 A cancelled run's open questions get no answered event, so they end with the run.
 
 Reports need a terminal console but not a local desktop, so SSH sessions send
-them. Headless runs and redirected output get none. They are sent without
+them. Headless runs, redirected output, a terminal with `TERM=dumb` (or
+`unknown`), and a legacy Windows console without VT processing get none, since
+the last two would print the sequence as text. They are sent without
 querying support first, since terminals ignore an OSC they do not know. tmux and
 screen drop OSC sequences they do not know, so a session inside them does not
 update the outer terminal.

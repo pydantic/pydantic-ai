@@ -93,9 +93,10 @@ class TerminalStatusPlugin(Plugin):
             self._write(self.at_rest)
 
     def _write(self, report: str) -> None:
-        # Redirected output gets no escape sequences; a session the terminal does not show prints nowhere.
+        # Redirected output, and terminals that would print an escape sequence as text, get none.
+        # A session the terminal does not show prints nowhere.
         console = self.host.console
-        if console.is_terminal:
+        if console.is_terminal and not console.is_dumb_terminal and not console.legacy_windows:
             console.file.write(report)
             console.file.flush()
 

@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "Pax 0.x: adds the built-in `terminal_status` plugin, enabled by default, which writes OSC 7501 status reports to a terminal console; terminals that do not implement OSC 7501 ignore them, and `/plugins disable terminal_status` opts out. Since v2.77.0 this declaration list also gained the built-in `system_one` plugin (#15123), enabled by default, which contributes nothing until `run.decision_model` names a System One model. Every other declaration is unchanged.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15297"
+}

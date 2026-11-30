@@ -59,8 +59,8 @@ def reports(output: io.StringIO) -> list[dict[str, str]]:
     return found
 
 
-def loaded(output: io.StringIO, *, terminal: bool = True) -> LoadedPlugin[None]:
-    console = Console(file=output, force_terminal=terminal)
+def loaded(output: io.StringIO, *, terminal: bool = True, legacy_windows: bool = False) -> LoadedPlugin[None]:
+    console = Console(file=output, force_terminal=terminal, legacy_windows=legacy_windows)
     return load_plugin(TerminalStatusPlugin, PluginHost(name='terminal_status', console=console, settings={}))
 
 
@@ -74,9 +74,12 @@ async def test_turn_outcomes(outcome: TurnOutcome, expected: dict[str, str]) -> 
     assert 'secret' not in output.getvalue()
 
 
-async def test_redirected_output_gets_no_reports() -> None:
+@pytest.mark.parametrize('where', ['redirected', 'dumb', 'legacy_windows'])
+async def test_no_reports_where_they_would_show_as_text(where: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    if where == 'dumb':
+        monkeypatch.setenv('TERM', 'dumb')
     output = io.StringIO()
-    plugin = loaded(output, terminal=False)
+    plugin = loaded(output, terminal=where != 'redirected', legacy_windows=where == 'legacy_windows')
     await plugin.dispatch(TurnStart(text='prompt'))
     await plugin.dispatch(TurnEnd(text='prompt', outcome='completed'))
     await plugin.dispatch(SessionEnd(reason='exit'))

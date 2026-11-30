@@ -3840,8 +3840,9 @@ Protocol), which Ghostty-based terminals such as cmux show per pane:
 
 Each report carries `app=pax` and, where it has one, a generic message, not
 prompts, answers, or errors. Reports are escape sequences, so they reach the
-terminal over SSH too. Terminals that do not implement OSC 7501 ignore them, and
-headless runs and redirected output get none. tmux and screen drop OSC sequences
+terminal over SSH too. Terminals that do not implement OSC 7501 ignore them.
+Headless runs, redirected output, `TERM=dumb`, and legacy Windows consoles get
+none. tmux and screen drop OSC sequences
 they do not know, so a Pax inside them does not update the outer terminal. With
 several live sessions, only the one the terminal shows reports, and after a
 switch the pane keeps its last report until the shown session reports again.
