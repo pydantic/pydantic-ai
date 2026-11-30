@@ -1988,9 +1988,13 @@ async def test_decorated_process_history_runs_as_one_durable_operation_per_step(
     ]
     model_call = next(cache_key for name, cache_key in durability.calls if name == 'trimmed__model.request')
     sent = cast(list[ModelMessage], model_call[1])
-    assert [part.content for message in sent if isinstance(message, ModelRequest) for part in message.parts] == [
-        'latest'
-    ]
+    assert [
+        part.content
+        for message in sent
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart)
+    ] == ['latest']
     first = result.all_messages()[0]
     assert isinstance(first, ModelRequest)
     assert isinstance(first.parts[0], UserPromptPart)

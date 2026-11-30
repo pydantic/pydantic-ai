@@ -267,6 +267,27 @@ async def test_a_combination_can_process_the_history_of_children_that_dont():
     assert texts(result.all_messages()) == ['HI', 'done']
 
 
+async def test_a_combination_processing_the_history_itself_runs_its_childrens_processors_first():
+    """A combination that overrides `process_history` gets its children's processing from `super()`.
+
+    Its own processing then runs before any child's `before_model_request`, so it isn't run a second time.
+    """
+    log: list[str] = []
+    seen: list[list[ModelMessage]] = []
+    capability = WrapperCapability(Shouting([Logged('one', log), OnlyBefore('two', log)]))
+    result = await Agent(recording(seen), capabilities=[capability]).run('hi')
+
+    assert log == snapshot(
+        [
+            "one.process_history ['hi']",
+            "one.before_model_request ['HI', 'ONE']",
+            "two.before_model_request ['HI', 'ONE']",
+        ]
+    )
+    assert texts(seen[0]) == ['HI', 'ONE', 'note']
+    assert texts(result.all_messages()) == ['HI', 'ONE', 'done']
+
+
 async def test_processed_history_is_written_back_as_returned():
     """The messages a processor returns are what's sent and what the history holds, new objects and all.
 
