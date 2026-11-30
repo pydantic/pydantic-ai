@@ -846,7 +846,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 cap_ctx = _ctx_for_active_cap(capability, ctx)
                 if cap_ctx is None or not capability._handles_model_request_error(cap_ctx, request_context):
                     continue
-                said = _what_it_says(error, copy=True)
+                held = _held_to_ceiling(cap_ctx)
+                said = _what_it_says(error, copy=True) if held is not None else None
                 try:
                     recovered = await capability.on_model_request_error(
                         cap_ctx, request_context=request_context, error=error
@@ -857,10 +858,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                     # an outer one recover from — or re-wrap — the request for another attempt.
                     raise
                 except Exception as new_error:
-                    _hold_raised_from_error_hook(cap_ctx, new_error, handed=error, said=said)
+                    _hold_raised_from_error_hook(held, new_error, handed=error, said=said)
                     error = new_error
                     continue
-                if (held := _held_to_ceiling(cap_ctx)) is not None:
+                if held is not None:
                     raise _writes_model_turn(held, 'return a response from `on_model_request_error`')
                 return recovered
             raise error
@@ -1574,15 +1575,14 @@ def _check_handler_responses_unchanged(
 
 
 def _hold_raised_from_error_hook(
-    cap_ctx: RunContext[Any], raised: Exception, *, handed: Exception, said: object
+    held: tuple[str, Authority] | None, raised: Exception, *, handed: Exception, said: object
 ) -> None:
     """Hold what a capability's `on_model_request_error` raised itself, rather than handed on, to its authority.
 
+    `held` is the capability and its authority below `'operator'`, or `None` at `'operator'`, where nothing is held.
     Re-raising the error it was `handed` hands it on, unless the hook changed what it says (`said` before the hook ran).
     """
-    if raised is handed and says_the_same(_what_it_says(raised), said):
-        return
-    if (held := _held_to_ceiling(cap_ctx)) is None:
+    if held is None or (raised is handed and says_the_same(_what_it_says(raised), said)):
         return
     if isinstance(raised, SkipModelRequest):
         raise _writes_model_turn(held, 'raise `SkipModelRequest` with a response') from raised

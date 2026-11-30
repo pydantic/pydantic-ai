@@ -13,6 +13,7 @@ import asyncio
 import copy
 import json
 import re
+import threading
 import typing
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, fields, replace
@@ -2380,6 +2381,25 @@ def test_a_lowered_error_hook_cannot_change_a_skip_it_hands_on() -> None:
         UserError, match="Capability 'outer' has 'none' authority, so it cannot raise `SkipModelRequest`"
     ):
         agent.run_sync('Go.')
+
+
+@dataclass
+class _SkipsWithAnUncopyableResponse(AbstractCapability[Any]):
+    """An error hook that skips with a response whose `provider_details` hold an object that can't be copied."""
+
+    async def on_model_request_error(
+        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception
+    ) -> ModelResponse:
+        raise SkipModelRequest(ModelResponse(parts=[TextPart('Done.', provider_details={'lock': threading.Lock()})]))
+
+
+def test_an_operator_error_hook_handed_a_skip_leaves_its_response_uncopied() -> None:
+    """A capability at `'operator'` isn't held to anything, so the skip it's handed isn't snapshotted for comparison."""
+    agent = Agent(
+        _fails_or_answers('on_error'),
+        capabilities=[_ReraisesWhatItsHanded(id='outer'), _SkipsWithAnUncopyableResponse(id='inner')],
+    )
+    assert agent.run_sync('Go.').output == 'Done.'
 
 
 @dataclass

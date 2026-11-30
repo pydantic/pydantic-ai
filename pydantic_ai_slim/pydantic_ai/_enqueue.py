@@ -782,12 +782,7 @@ def hold_feedback(error: ModelRetry, held: tuple[str, Authority]) -> None:
 
     Only for one it raised or changed: one that hands on an inner capability's unchanged keeps that one's mark.
     """
-    error._held_to = held  # pyright: ignore[reportAttributeAccessIssue]
-
-
-def feedback_held_to(error: ModelRetry) -> tuple[str, Authority] | None:
-    """The capability and authority `hold_feedback` marked `error` with, if any."""
-    return getattr(error, '_held_to', None)
+    error._pydantic_ai_held_to = held  # pyright: ignore[reportPrivateUsage]
 
 
 @dataclass
