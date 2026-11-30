@@ -36,6 +36,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationInfo, field_validator
 
 from pydantic_ai import (
     Agent,
+    CompactionPart,
     Conversation,
     DeferredToolRequests,
     DeferredToolResults,
@@ -66,6 +67,8 @@ from pydantic_ai._telemetry import open_ambient_span
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
+    CompactionRequest,
+    CompactionResult,
     Hooks,
     LocalWorkspace,
     open_span,
@@ -155,6 +158,7 @@ SECRETS = {
     'decision_content': 'SENTINEL-decision-content',
     'workspace_path': 'SENTINEL-workspace-path',
     'workspace_command': 'SENTINEL-workspace-command',
+    'compact': 'SENTINEL-compact-focus',
 }
 
 
@@ -1536,6 +1540,30 @@ async def _probe_run_validation_context(settings: InstrumentationSettings) -> No
     assert result.output.answer == 'done'
 
 
+class _ReadsCompactionFocus(AbstractCapability[Any]):
+    """Compacts the history to a fixed summary, keeping the focus it was asked for."""
+
+    def __init__(self) -> None:
+        self.focuses: list[str | None] = []
+
+    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        self.focuses.append(request.focus)
+        part = CompactionPart(content='summary')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), request.messages[-1]], part=part, handler='reads-focus'
+        )
+
+
+async def _probe_run_compact(settings: InstrumentationSettings) -> None:
+    reads = _ReadsCompactionFocus()
+    agent = Agent(
+        FunctionModel(lambda _, __: ModelResponse(parts=[TextPart('done')])),
+        capabilities=[reads, Instrumentation(settings=settings)],
+    )
+    await agent.run('go', compact={'focus': SECRETS['compact']})
+    assert reads.focuses == [SECRETS['compact']]
+
+
 async def _probe_run_deps(settings: InstrumentationSettings) -> None:
     def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
@@ -1622,6 +1650,11 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
         _probe_run_model_settings,
         'Only numeric OTel-spec settings become `gen_ai.request.*` attributes (`model_settings_attributes`); text '
         'such as `extra_body` is recorded nowhere. The probe sends the sentinel in `extra_body`.',
+    ),
+    ('run', 'compact'): NotExported(
+        _probe_run_compact,
+        "A compaction's `focus` is handed to the `compact_history` hooks, and no span records it. The probe has a hook "
+        'read the sentinel from `CompactionRequest.focus`.',
     ),
     ('run', 'retries'): NotContent('Retry budgets: an int or `AgentRetries` counts.'),
     ('run', 'validation_context'): NotExported(
