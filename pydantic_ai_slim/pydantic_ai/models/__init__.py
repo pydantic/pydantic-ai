@@ -4630,7 +4630,11 @@ def _standing_system_prompt_count(request: ModelRequest) -> int:
     """
     count = 0
     for part in request.parts:
-        if not isinstance(part, SystemPromptPart) or part.scope == 'request':
+        if (
+            not isinstance(part, SystemPromptPart)
+            or isinstance(part, _FrameworkNote | _RenderedCapabilityNote)
+            or part.scope == 'request'
+        ):
             break
         count += 1
     return count
@@ -5182,12 +5186,36 @@ def _with_capability_parts_rendered(
     `_RenderedCapabilityNote`) that carry what the lookalike pass needs as typed fields, within this pass only.
     """
     expanded: list[tuple[ModelRequestPart, _LookalikeSources, ModelRequestPart]] = []
+    timestamp = request.timestamp or _utils.now_utc()
     for original, part in zip(authored.parts, request.parts):
         if isinstance(part, CapabilityPart):
             expanded.extend(_rendered_capability_part(part))
+        elif isinstance(part, CompactionPart) and part.provider_name is None and part.content:
+            expanded.extend(_rendered_compaction_summary(original, part, timestamp=timestamp))
         else:
             expanded.append((original, _lookalike_sources(original), part))
     return expanded
+
+
+def _rendered_compaction_summary(
+    original: ModelRequestPart,
+    part: CompactionPart,
+    *,
+    timestamp: datetime,
+) -> list[tuple[ModelRequestPart, _LookalikeSources, ModelRequestPart]]:
+    """A request-side summary `CompactionPart` rendered as framed data below user authority."""
+    note = _RenderedCapabilityNote(
+        content=(
+            f'The accompanying <{CONVERSATION_SUMMARY_TAG}> was written by the summarization model, '
+            'not by the user or the application.'
+        ),
+        timestamp=timestamp,
+    )
+    body = _RenderedCapabilityBody(
+        content=_conversation_summary_text(part.content),
+        timestamp=timestamp,
+    )
+    return [(note, [], note), (body, _lookalike_sources(original), body)]
 
 
 def _rendered_capability_part(
