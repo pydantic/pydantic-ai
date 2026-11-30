@@ -86,12 +86,13 @@ else:
 
 
 # after mcp imports so any import error maps to this file, not _mcp.py
-from . import _mcp, _utils, exceptions, messages, models
+from . import _mcp, _usage_attribution, _utils, exceptions, messages, models
 from ._mcp_apps import MCP_APP_METADATA_KEY, MCPAppToolResult
 from ._mcp_compat import MCP_SDK_V2 as _MCP_SDK_V2, mcp_field, mcp_optional_field, mcp_validated_field
 from ._removed_names import removed_names_getattr
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from .settings import ModelSettings
+from .usage import RunUsage
 
 
 class _MCPSDKServer(Protocol):
@@ -2167,15 +2168,23 @@ def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Mod
         # A kept-alive stdio connection task calls this without a run, so the model request runs in the run
         # that opened the session, as it does on every other connection: `ConcurrencyLimitedModel` reads it
         # to refuse the agent's own limiter, whose slot that run holds.
-        run_context = get_current_run_context()
+        live_run_context = get_current_run_context()
+        run_context = live_run_context
         if run_context is None and (current_toolset := toolset_ref()) is not None:
             run_context = current_toolset._session_run_context  # pyright: ignore[reportPrivateUsage]
+        if live_run_context is not None:
+            live_run_context.usage_limits.check_before_request(live_run_context.usage + RunUsage(requests=1))
         # The server chose these `stop_sequences`, not the user, so a sampling model that ignores them doesn't warn.
         with (
             set_current_run_context(run_context),
             suppress_unsupported_setting_warnings(['stop_sequences'] if stop_sequences is not None else []),
         ):
             model_response = await model_request(sampling_model, pai_messages, model_settings=model_settings)
+        if live_run_context is not None:
+            _usage_attribution.record_request(live_run_context.usage)
+            _usage_attribution.record_usage(live_run_context.usage, model_response.usage)
+            live_run_context.usage_limits.check_tokens(live_run_context.usage)
+            live_run_context.usage_limits.check_cost(live_run_context.usage, warn_if_cost_unavailable=False)
         return mcp_types.CreateMessageResult(
             role='assistant',
             content=_mcp.map_from_model_response(model_response),

@@ -41,7 +41,7 @@ from pydantic_ai import Agent, ConcurrencyLimiter, ToolsetTool, models
 from pydantic_ai._run_context import RunContext, get_current_run_context, set_current_run_context
 from pydantic_ai._utils import BaseExceptionGroup
 from pydantic_ai.capabilities import MCP, Capability
-from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior, UserError
+from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     InstructionDeltaPart,
     InstructionId,
@@ -70,7 +70,7 @@ from pydantic_ai.toolsets._instruction_collection import (
     flatten_instruction_contributions,
     make_contribution,
 )
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.usage import RunUsage, UsageLimits
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN
 
@@ -949,6 +949,41 @@ class TestMCPToolsetIntegration:
             ):
                 await agent.run('Hello')
         assert limiter.running_count == 0
+
+    @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
+    async def test_in_process_sampling_requests_count_in_run_usage(self):
+        server: FastMCP[None] = FastMCP('sampler')
+
+        @server.tool()
+        async def sample_text(ctx: Context) -> str:
+            message = mcp_types.SamplingMessage(role='user', content=mcp_types.TextContent(type='text', text='Say hi'))
+            await ctx.session.create_message([message], max_tokens=5, related_request_id=ctx.request_id)  # pyright: ignore[reportDeprecated]
+            return 'sampled'
+
+        toolset = MCPToolset(make_legacy_client(server), tool_error_behavior='error')
+        toolset.set_sampling_model(TestModel())
+        agent = Agent(TestModel(call_tools=['sample_text']), toolsets=[toolset])
+
+        result = await agent.run('Hello')
+
+        assert result.usage.requests == 3
+
+    @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
+    async def test_in_process_sampling_requests_enforce_usage_limits(self):
+        server: FastMCP[None] = FastMCP('sampler')
+
+        @server.tool()
+        async def sample_text(ctx: Context) -> str:
+            message = mcp_types.SamplingMessage(role='user', content=mcp_types.TextContent(type='text', text='Say hi'))
+            await ctx.session.create_message([message], max_tokens=5, related_request_id=ctx.request_id)  # pyright: ignore[reportDeprecated]
+            return 'sampled'
+
+        toolset = MCPToolset(make_legacy_client(server), tool_error_behavior='error')
+        toolset.set_sampling_model(TestModel())
+        agent = Agent(TestModel(call_tools=['sample_text']), toolsets=[toolset])
+
+        with pytest.raises((ToolError, UsageLimitExceeded)):
+            await agent.run('Hello', usage_limits=UsageLimits(request_limit=1))
 
     @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
     async def test_entered_connection_preserves_the_current_run_context(self, run_context: RunContext):

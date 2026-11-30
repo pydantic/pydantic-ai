@@ -747,6 +747,8 @@ Let's say we have an MCP server that wants to use sampling (in this case to gene
 
 Using this server with an `Agent` will automatically allow sampling:
 
+In-run sampling requests contribute to the enclosing run's usage and are subject to its usage limits.
+
 ```python {title="sampling_mcp_client.py" requires="generate_svg.py" test="skip"}
 from fastmcp.client.transports import StdioTransport
 
