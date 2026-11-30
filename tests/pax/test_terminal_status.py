@@ -36,7 +36,7 @@ from pydantic_ai_pax.plugins import (
 from pydantic_ai_pax.plugins.process_plugins import handling
 from pydantic_ai_pax.plugins.sign_in import wait_for_sign_in
 from pydantic_ai_pax.runtime.permissions import approval_handler, session_permissions
-from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from tests.pax.dialog_script import Finish, ScriptedDialogs
 from tests.pax.test_speculative_mode import streamed
 
@@ -51,6 +51,13 @@ AUTH = {'state': 'blocked', 'app': 'pax', 'kind': 'auth', 'msg': 'Finish signing
 DONE = {'state': 'done', 'app': 'pax', 'msg': 'Task finished.'}
 ERROR = {'state': 'error', 'app': 'pax', 'msg': 'Task failed.'}
 CLEAR = {'state': 'clear', 'app': 'pax'}
+
+
+class _Tty(io.StringIO):
+    """Output that reads as a terminal, as the terminal's console file does."""
+
+    def isatty(self) -> bool:
+        return True
 
 
 def reports(output: io.StringIO) -> list[dict[str, str]]:
@@ -68,14 +75,29 @@ def reports(output: io.StringIO) -> list[dict[str, str]]:
     return found
 
 
-def loaded(output: io.StringIO, *, terminal: bool = True, legacy_windows: bool = False) -> LoadedPlugin[None]:
-    console = Console(file=output, force_terminal=terminal, legacy_windows=legacy_windows)
+def loaded(output: io.StringIO, *, legacy_windows: bool = False) -> LoadedPlugin[None]:
+    console = Console(file=output, legacy_windows=legacy_windows)
     return load_plugin(TerminalStatusPlugin, PluginHost(name='terminal_status', console=console, settings={}))
+
+
+def status_shell(tmp_path: Path, console: Console) -> SessionRuntime[None, str]:
+    """A shell with only `terminal_status` loaded from the built-ins."""
+    return create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        settings=None,
+        project=ProjectSettings(),
+        console=console,
+        store=SettingsStore(tmp_path / 'settings.db'),
+        builtin_plugins=[plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'terminal_status'],
+    )
 
 
 @pytest.mark.parametrize(('outcome', 'expected'), [('completed', DONE), ('failed', ERROR), ('cancelled', IDLE)])
 async def test_turn_outcomes(outcome: TurnOutcome, expected: dict[str, str]) -> None:
-    output = io.StringIO()
+    output = _Tty()
     plugin = loaded(output)
     await plugin.dispatch(TurnStart(text='secret prompt'))
     await plugin.dispatch(TurnEnd(text='secret prompt', outcome=outcome, error=ValueError('secret error')))
@@ -83,14 +105,17 @@ async def test_turn_outcomes(outcome: TurnOutcome, expected: dict[str, str]) -> 
     assert 'secret' not in output.getvalue()
 
 
-@pytest.mark.parametrize('where', ['redirected', 'dumb', 'legacy_windows'])
+@pytest.mark.parametrize('where', ['redirected', 'forced', 'dumb', 'legacy_windows'])
 async def test_no_reports_where_they_would_show_as_text(
-    where: Literal['redirected', 'dumb', 'legacy_windows'], monkeypatch: pytest.MonkeyPatch
+    where: Literal['redirected', 'forced', 'dumb', 'legacy_windows'], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if where == 'forced':
+        # Rich reads a console as a terminal under `FORCE_COLOR`, even when its output is redirected.
+        monkeypatch.setenv('FORCE_COLOR', '1')
     if where == 'dumb':
         monkeypatch.setenv('TERM', 'dumb')
-    output = io.StringIO()
-    plugin = loaded(output, terminal=where != 'redirected', legacy_windows=where == 'legacy_windows')
+    output = io.StringIO() if where in ('redirected', 'forced') else _Tty()
+    plugin = loaded(output, legacy_windows=where == 'legacy_windows')
     await plugin.dispatch(TurnStart(text='prompt'))
     await plugin.dispatch(TurnEnd(text='prompt', outcome='completed'))
     await plugin.dispatch(SessionEnd(reason='exit'))
@@ -98,7 +123,7 @@ async def test_no_reports_where_they_would_show_as_text(
 
 
 async def test_session_start_and_end() -> None:
-    output = io.StringIO()
+    output = _Tty()
     plugin = loaded(output)
     await plugin.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings()))
     await plugin.dispatch(SessionEnd(reason='exit'))
@@ -106,18 +131,8 @@ async def test_session_start_and_end() -> None:
 
 
 async def test_session_lifecycle_through_the_shell(tmp_path: Path) -> None:
-    output = io.StringIO()
-    shell = create_shell(
-        Agent(TestModel()),
-        deps=None,
-        plugins=(),
-        usage_limits=None,
-        settings=None,
-        project=ProjectSettings(),
-        console=Console(file=output, force_terminal=True),
-        store=SettingsStore(tmp_path / 'settings.db'),
-        builtin_plugins=[plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'terminal_status'],
-    )
+    output = _Tty()
+    shell = status_shell(tmp_path, Console(file=output))
     await shell.loader.load_all()
     assert reports(output) == [IDLE]
     await shell.loader.fire(await shell.run_turn(TurnStart(text='private prompt'), headless=True))
@@ -128,18 +143,8 @@ async def test_session_lifecycle_through_the_shell(tmp_path: Path) -> None:
 
 
 async def test_sign_in_reports_blocked_while_its_screen_waits(tmp_path: Path) -> None:
-    output = io.StringIO()
-    shell = create_shell(
-        Agent(TestModel()),
-        deps=None,
-        plugins=(),
-        usage_limits=None,
-        settings=None,
-        project=ProjectSettings(),
-        console=Console(file=output, force_terminal=True),
-        store=SettingsStore(tmp_path / 'settings.db'),
-        builtin_plugins=[plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'terminal_status'],
-    )
+    output = _Tty()
+    shell = status_shell(tmp_path, Console(file=output))
     await shell.loader.load_all()
     seen: list[list[dict[str, str]]] = []
 
@@ -157,26 +162,16 @@ async def test_sign_in_reports_blocked_while_its_screen_waits(tmp_path: Path) ->
     await shell.loader.close('exit')
 
 
-class _Tty(io.StringIO):
-    def isatty(self) -> bool:
-        return True
-
-
-async def test_shown_again_reports_the_state_reached_while_hidden(tmp_path: Path) -> None:
+@pytest.mark.parametrize('forced', [False, True])
+async def test_shown_again_reports_the_state_reached_while_hidden(
+    tmp_path: Path, forced: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """`Terminal.attach` hands a session the terminal's console file, then says the session changed."""
+    if forced:
+        monkeypatch.setenv('FORCE_COLOR', '1')
     output = _Tty()
     console = Console(file=output)
-    shell = create_shell(
-        Agent(TestModel()),
-        deps=None,
-        plugins=(),
-        usage_limits=None,
-        settings=None,
-        project=ProjectSettings(),
-        console=console,
-        store=SettingsStore(tmp_path / 'settings.db'),
-        builtin_plugins=[plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'terminal_status'],
-    )
+    shell = status_shell(tmp_path, console)
     await shell.loader.load_all()
     console.file = io.StringIO()
     shell.loader.live_session.changed()
@@ -198,7 +193,7 @@ def _run_command(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse
 
 
 async def test_approval_reports_blocked_until_decided() -> None:
-    output = io.StringIO()
+    output = _Tty()
     plugin = loaded(output)
     seen: list[list[dict[str, str]]] = []
 
@@ -221,7 +216,7 @@ async def test_approval_reports_blocked_until_decided() -> None:
 
 async def test_overlapping_turns_report_working_until_the_last_ends() -> None:
     """A `/fork` fires its own turn events beside the foreground turn's."""
-    output = io.StringIO()
+    output = _Tty()
     plugin = loaded(output)
     await plugin.dispatch(TurnStart(text='fork'))
     await plugin.dispatch(TurnStart(text='foreground'))
@@ -241,7 +236,7 @@ async def _ask_twice(messages: list[ModelMessage], info: AgentInfo) -> AsyncIter
 
 
 async def test_questions_report_blocked_until_the_last_is_answered() -> None:
-    output = io.StringIO()
+    output = _Tty()
     plugin = loaded(output)
     seen: list[list[dict[str, str]]] = []
 
@@ -264,7 +259,7 @@ async def test_questions_report_blocked_until_the_last_is_answered() -> None:
 
 async def test_cancelled_run_ends_its_questions() -> None:
     """A cancelled run emits no answered event, so its questions end with the run."""
-    output = io.StringIO()
+    output = _Tty()
     plugin = loaded(output)
     asked = anyio.Event()
 

@@ -100,10 +100,11 @@ class _Status:
         """Whether reports reach a terminal that reads them.
 
         Not redirected output, nor a terminal that would print an escape sequence as text. A session the terminal
-        does not show prints to a console that is not a terminal.
+        does not show prints to a file that is not a terminal. The file decides, not `Console.is_terminal`, which
+        `FORCE_COLOR` turns on whatever the file is.
         """
         console = self.console
-        return console.is_terminal and not console.is_dumb_terminal and not console.legacy_windows
+        return console.file.isatty() and not console.is_dumb_terminal and not console.legacy_windows
 
     def write(self, report: str) -> None:
         if self.writable():
