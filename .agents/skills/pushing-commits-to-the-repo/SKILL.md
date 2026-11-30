@@ -381,6 +381,11 @@ Apply the prose-only documentation and mechanical text/data exceptions above fir
 Otherwise, run this gate before the first push and later pushes while the review budget remains.
 The gate catches semantic defects before they consume a CI and hosted-review round.
 
+A delta that states or implies a security rule gets a human's eye before it ships: list each such
+sentence in the PR description under a `Security claims` heading, and ask the author to confirm
+them. A non-interactive run has nobody to ask, so it lists them under that heading and says in its
+handback that they are unconfirmed, rather than skipping the list or stalling on a question.
+
 Dispatch `pre-push-review` at most three times per PR during one task, plus the one remediation
 review below. Count every dispatch, including repeated reviews after findings. Reserve the next
 count before dispatch and include `call N of 3` in the reviewer prompt. The final metadata review
