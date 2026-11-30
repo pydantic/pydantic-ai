@@ -169,6 +169,14 @@ class Update:
             f'on PATH. To update by hand, run:\n{command}'
         )
 
+    def in_use(self, others: list[str]) -> str:
+        """Why this cannot install while the `others` processes run from the install it would replace."""
+        action = f'moving to {COMMAND}' if self.move else f'updating to {self.label}'
+        return (
+            f'Not {action}: other {COMMAND} processes run from the install it would replace, '
+            f'and would break (PID {", ".join(others)}). Quit them, then update again.'
+        )
+
     def done(self) -> str:
         """What a successful install did."""
         if self.move:
@@ -545,10 +553,7 @@ class Updates:
         if uv is None or self.windows or not (others := await self.others(uv)):
             return None
         self.failed = True
-        return (
-            f'Not {f"moving to {COMMAND}" if update.move else f"updating to {update.label}"}: other {COMMAND} processes run from the install it would replace, '
-            f'and would break (PID {", ".join(others)}). Quit them, then update again.'
-        )
+        return update.in_use(others)
 
     async def _instead_of_installing(self, uv: str | None, update: Update) -> str | None:
         """What `command` says when it does not install `update` now; `None` to go on and install it.
