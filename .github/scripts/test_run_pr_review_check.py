@@ -17,6 +17,7 @@ import urllib.request
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
+from typing import TextIO
 from urllib.parse import quote
 
 import pytest
@@ -997,6 +998,70 @@ def test_invalid_answer_without_a_corrected_one_restarts_the_review_on_the_next_
     assert _runs_of(span, runs) == [
         _run(OPENCODE_GO, 1, failure, steps=steps, tokens=tokens),
         _run(ZAI, 2, {}, steps=1, tokens=5),
+    ]
+
+
+def test_correction_turn_stopped_at_its_time_budget_ends_the_review_incomplete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exported: list[dict[str, object]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A correction turn that reaches the time budget ends the review `INCOMPLETE`, as a first run does.
+
+    Its run served, so its span marks the turn without marking the run rejected.
+    """
+    _fake_opencode(tmp_path, monkeypatch, _correcting_go(tmp_path, _in_session('ses_review', 'Still reading.', 7), []))
+    review = run_pr_review_check.run_opencode
+
+    def stopped_turn(
+        command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], log: TextIO, seconds: float
+    ) -> Usage:
+        if '--session' in command:
+            # `test_time_budget_stops_the_review` shows `run_opencode` stopping a run at its budget this way.
+            return Usage(stopped=True)
+        return review(command, prompt, cwd=cwd, env=env, log=log, seconds=seconds)
+
+    monkeypatch.setattr(run_pr_review_check, 'run_opencode', stopped_turn)
+    monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
+    run_pr_review_check.main()
+    assert (
+        f'{INVALID}, from {OPENCODE_GO.model}; continuing its session once to correct the answer.'
+        in capsys.readouterr().out.splitlines()
+    )
+    *runs, span = exported
+    attributes = _span_attributes(span)
+    assert (attributes['pr_review_checks.outcome'], attributes['pr_review_checks.attempts']) == ('INCOMPLETE', '1')
+    assert _runs_of(span, runs) == [_run(OPENCODE_GO, 1, {'correction_turn': True}, steps=1, tokens=7)]
+    assert runs[0].get('status') is None
+    result = json.loads((tmp_path / 'runner-temp' / 'pr-review-checks-result' / 'general.json').read_text())
+    assert result['coverage'] == 'Review stopped at its time budget of 25 minutes.'
+
+
+def test_last_links_invalid_answer_fails_the_review_without_a_correction_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exported: list[dict[str, object]]
+) -> None:
+    """The caller checks the last link's answer after the chain returns, so it gets no correction turn.
+
+    An answer there that fails the schema fails the review, and the review span names `AnswerInvalid`.
+    """
+    invalid = ' '.join(shlex.quote(line) for line in _in_session('ses_review', 'Still reading.', 7))
+    launches = _fake_opencode(
+        tmp_path, monkeypatch, f'printf "%s\\n" {shlex.quote(GO_REFUSAL)}; exit 1', f'printf "%s\\n" {invalid}'
+    )
+    monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
+    with pytest.raises(AnswerInvalid):
+        run_pr_review_check.main()
+    assert [line.split()[0] for line in launches.read_text().splitlines()] == [OPENCODE_GO.model, ZAI.model]
+    *runs, span = exported
+    attributes = _span_attributes(span)
+    assert (attributes['pr_review_checks.outcome'], attributes['pr_review_checks.exception']) == (
+        'FAILED',
+        'AnswerInvalid',
+    )
+    assert _runs_of(span, runs) == [
+        _run(OPENCODE_GO, 1, GO_LIMIT, steps=0, tokens=0),
+        _run(ZAI, 2, {}, steps=1, tokens=7),
     ]
 
 

@@ -401,8 +401,8 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   tokens, its input, output and cache-read tokens, and its duration. A validated answer adds the
   outcome, the number of findings, and how many findings the review dropped as outside its files or
   changed lines. A review that
-  raised has the outcome `FAILED`, the exception's class name, such as `AnswerRejected` for a rejected answer, and an
-  error status. When the last
+  raised has the outcome `FAILED`, the exception's class name, and an error status. The class is `AnswerInvalid` for
+  an answer that failed the schema, and `AnswerRejected` for any other rejected answer. When the last
   run's process failed, the span adds the type, status and provider code of its stream's last
   `error` event, and whether the stream holds a `step_finish`. As each OpenCode run of the review
   ends, a run the chain moved past included, it exports a child
