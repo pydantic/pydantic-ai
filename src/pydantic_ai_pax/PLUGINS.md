@@ -540,9 +540,9 @@ querying support first, since terminals ignore an OSC they do not know. tmux and
 screen drop OSC sequences they do not know, so a session inside them does not
 update the outer terminal.
 
-A live session the terminal does not show writes nothing. No plugin moment fires
-when the terminal switches sessions, so after a switch the pane keeps the
-previous session's last report until the shown one reports again.
+A live session the terminal does not show writes nothing. It follows its
+session's changes, so when the terminal switches to it, it reports its current
+state at once.
 
 `/plugins disable terminal_status` persists an off override, and
 `/plugins remove terminal_status` restores the built-in default. Disabling it

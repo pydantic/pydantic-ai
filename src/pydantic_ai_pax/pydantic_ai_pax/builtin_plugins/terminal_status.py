@@ -68,14 +68,20 @@ class _Status:
     """The open questions of each run, by run ID."""
     live: LiveRuntime | None = None
     signing_in: bool = False
+    shown: bool = False
+    """Whether the console reached the terminal at the last session change."""
     at_rest: str = _IDLE
     """What to report once no turn is open: `idle`, or how the last turn ended."""
 
-    def waits_changed(self) -> None:
-        """Report when the session's sign-in wait opens or closes; its other changes are reported elsewhere."""
+    def session_changed(self) -> None:
+        """Report when a sign-in wait opens or closes, or the terminal starts showing the session.
+
+        The session's other changes are reported where they happen.
+        """
         signing_in = self.live is not None and self.live.waiting_for == SIGNING_IN
-        if signing_in != self.signing_in:
-            self.signing_in = signing_in
+        shown = self.writable()
+        if (signing_in, shown) != (self.signing_in, self.shown):
+            self.signing_in, self.shown = signing_in, shown
             self.report()
 
     def report(self) -> None:
@@ -90,13 +96,19 @@ class _Status:
         else:
             self.write(self.at_rest)
 
-    def write(self, report: str) -> None:
-        # Redirected output, and terminals that would print an escape sequence as text, get none.
-        # A session the terminal does not show prints nowhere.
+    def writable(self) -> bool:
+        """Whether reports reach a terminal that reads them.
+
+        Not redirected output, nor a terminal that would print an escape sequence as text. A session the terminal
+        does not show prints to a console that is not a terminal.
+        """
         console = self.console
-        if console.is_terminal and not console.is_dumb_terminal and not console.legacy_windows:
-            console.file.write(report)
-            console.file.flush()
+        return console.is_terminal and not console.is_dumb_terminal and not console.legacy_windows
+
+    def write(self, report: str) -> None:
+        if self.writable():
+            self.console.file.write(report)
+            self.console.file.flush()
 
 
 @dataclass
@@ -156,7 +168,8 @@ class TerminalStatusPlugin(Plugin):
         # The session being handled is this one, whose sign-ins open user waits.
         self._status.live = handled_session()
         if self._status.live is not None:
-            self._unlisten = self._status.live.listen(self._status.waits_changed)
+            self._unlisten = self._status.live.listen(self._status.session_changed)
+        self._status.shown = self._status.writable()
         self._status.report()
 
     async def on_turn_start(self, event: TurnStart) -> None:

@@ -3846,8 +3846,8 @@ terminal over SSH too. Terminals that do not implement OSC 7501 ignore them.
 Headless runs, redirected output, `TERM=dumb`, and legacy Windows consoles get
 none. tmux and screen drop OSC sequences
 they do not know, so a Pax inside them does not update the outer terminal. With
-several live sessions, only the one the terminal shows reports, and after a
-switch the pane keeps its last report until the shown session reports again.
+several live sessions, only the one the terminal shows reports, and a session
+reports its current state when the terminal switches to it.
 Use `/plugins disable terminal_status` to turn them off. See
 [the plugin guide](../PLUGINS.md#terminal-status) for details.
 

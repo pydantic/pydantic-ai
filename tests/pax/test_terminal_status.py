@@ -157,6 +157,38 @@ async def test_sign_in_reports_blocked_while_its_screen_waits(tmp_path: Path) ->
     await shell.loader.close('exit')
 
 
+class _Tty(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+async def test_shown_again_reports_the_state_reached_while_hidden(tmp_path: Path) -> None:
+    """`Terminal.attach` hands a session the terminal's console file, then says the session changed."""
+    output = _Tty()
+    console = Console(file=output)
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        settings=None,
+        project=ProjectSettings(),
+        console=console,
+        store=SettingsStore(tmp_path / 'settings.db'),
+        builtin_plugins=[plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'terminal_status'],
+    )
+    await shell.loader.load_all()
+    console.file = io.StringIO()
+    shell.loader.live_session.changed()
+    await shell.loader.fire(TurnStart(text='private prompt'))
+    await shell.loader.fire(TurnEnd(text='private prompt', outcome='completed'))
+    console.file = output
+    shell.loader.live_session.changed()
+    shell.loader.live_session.changed()
+    assert reports(output) == [IDLE, DONE]
+    await shell.loader.close('exit')
+
+
 def _run_command(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     """Run one shell command, which `/permissions auto` holds for approval, then say what it returned."""
     returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
