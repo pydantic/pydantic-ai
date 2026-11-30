@@ -496,6 +496,17 @@ class TestCwdCapture:
         assert await persist_toolset.run_command(ctx, 'rm -rf .pydantic-ai-harness && cd subdir') == '(no output)'
         assert await persist_toolset.run_command(ctx, 'echo "$PWD"') == f'[stdout]\n{shell_dir / "subdir"}\n'
 
+    async def test_command_staying_put_and_removing_the_state_folder_keeps_its_directory(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path
+    ) -> None:
+        # The same `git clean -fdx`, run from the saved directory without a `cd`: that directory is saved again.
+        ctx = _ctx(shell_dir)
+        await persist_toolset.run_command(ctx, 'cd subdir')
+        assert await persist_toolset.run_command(ctx, 'rm -rf ../.pydantic-ai-harness') == '(no output)'
+        assert await persist_toolset.run_command(ctx, 'echo "$PWD"') == f'[stdout]\n{shell_dir / "subdir"}\n'
+        state_dir = shell_dir / '.pydantic-ai-harness/shell/run-state'
+        assert [path.read_text() for path in state_dir.iterdir()] == [str(shell_dir / 'subdir')]
+
 
 class TestForRunIsolation:
     """B3: `get_toolset` builds one shared instance at agent construction, so
@@ -983,6 +994,16 @@ class TestRunCommand:
         await persist_toolset.run_command(ctx, command="cd 'trailing '")
         result = await persist_toolset.run_command(ctx, command='pwd')
         assert result == f'[stdout]\n{shell_dir / "trailing "}\n'
+
+    async def test_persist_cwd_does_not_save_a_path_with_a_newline(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path
+    ) -> None:
+        """The saved directory is read back as one line, so a path with a newline in it is not saved."""
+        (shell_dir / 'two\nlines').mkdir()
+        ctx = _ctx(shell_dir)
+        await persist_toolset.run_command(ctx, 'cd subdir')
+        assert await persist_toolset.run_command(ctx, "cd '../two\nlines'") == '(no output)'
+        assert await persist_toolset.run_command(ctx, 'pwd') == f'[stdout]\n{shell_dir / "subdir"}\n'
 
     async def test_persist_cwd_only_on_success(self, shell_dir: Path) -> None:
         ts = ShellToolset(
