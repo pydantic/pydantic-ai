@@ -2848,7 +2848,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
 
     @contextmanager
-    def override(  # noqa: C901
+    def override(
         self,
         *,
         name: str | _utils.Unset = _utils.UNSET,
@@ -2904,15 +2904,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # A bare `int` overrides both budgets; a partial `retries={'tools': ...}` / `{'output': ...}`
         # dict overrides only the named budget, so an unset budget still falls through to the run
         # kwarg, spec, or agent default.
-        override_output_retries: int | _utils.Unset
-        override_tool_retries: int | _utils.Unset
-        if _utils.is_set(retries):
-            retry_overrides = _normalize_agent_retry_overrides(retries)
-            override_output_retries = retry_overrides.get('output', _utils.UNSET)
-            override_tool_retries = retry_overrides.get('tools', _utils.UNSET)
-        else:
-            override_output_retries = _utils.UNSET
-            override_tool_retries = _utils.UNSET
+        retry_overrides: AgentRetries = _normalize_agent_retry_overrides(retries) if _utils.is_set(retries) else {}
+        override_output_retries: int | _utils.Unset = retry_overrides.get('output', _utils.UNSET)
+        override_tool_retries: int | _utils.Unset = retry_overrides.get('tools', _utils.UNSET)
 
         resolved = self._resolve_spec(spec)
 
@@ -2932,20 +2926,16 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         # Apply spec values as defaults where explicit params are not set
         if resolved is not None:
-            if not _utils.is_set(name) and resolved.name is not None:
-                name = resolved.name
-            if not _utils.is_set(model) and resolved.model is not None:
-                model = resolved.model
-            if not _utils.is_set(instructions) and resolved.instructions:
-                instructions = resolved.instructions
-            if not _utils.is_set(model_settings) and resolved.model_settings is not None:
-                model_settings = resolved.model_settings
-            if not _utils.is_set(metadata) and resolved.metadata is not None:
-                metadata = resolved.metadata
-            if not _utils.is_set(override_output_retries) and resolved.output_retries is not None:
-                override_output_retries = resolved.output_retries
-            if not _utils.is_set(override_tool_retries) and resolved.tool_retries is not None:
-                override_tool_retries = resolved.tool_retries
+            name = self._spec_default(name, resolved.name)
+            # Pyright takes `T` from this annotation. Taken from `model`'s type instead, `T` would hold every
+            # `KnownModelName` literal, which adds seconds to each type check of this module.
+            spec_model: models.Model | str | _utils.Unset = self._spec_default(model, resolved.model)
+            model = spec_model
+            instructions = self._spec_default(instructions, resolved.instructions or None)
+            model_settings = self._spec_default(model_settings, resolved.model_settings)
+            metadata = self._spec_default(metadata, resolved.metadata)
+            override_output_retries = self._spec_default(override_output_retries, resolved.output_retries)
+            override_tool_retries = self._spec_default(override_tool_retries, resolved.tool_retries)
 
         # Resolve every value that can raise before the first `ContextVar.set()` below: the sets run before
         # the `try` that resets them, so a raise between two sets would leave the earlier ones in force.
@@ -2959,104 +2949,44 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             _instructions.normalize_instructions(instructions) if _utils.is_set(instructions) else _utils.UNSET
         )
 
-        workspace_token = (
-            self._override_workspace.set(
-                _utils.Some(cast(WorkspaceBackend | Workspace | WorkspaceRef | Literal['new'], workspace))
-            )
-            if _utils.is_set(workspace)
-            else None
-        )
-
-        if _utils.is_set(name):
-            name_token = self._override_name.set(_utils.Some(name))
-        else:
-            name_token = None
-
-        if _utils.is_set(deps):
-            deps_token = self._override_deps.set(_utils.Some(deps))
-        else:
-            deps_token = None
-
-        model_token = self._override_model.set(_utils.Some(override_model)) if _utils.is_set(override_model) else None
-
-        if _utils.is_set(toolsets):
-            toolsets_token = self._override_toolsets.set(_utils.Some(toolsets))
-        else:
-            toolsets_token = None
-
-        if _utils.is_set(tools):
-            tools_token = self._override_tools.set(_utils.Some(tools))
-        else:
-            tools_token = None
-
-        if _utils.is_set(native_tools):
-            native_tools_token = self._override_native_tools.set(_utils.Some(native_tools))
-        else:
-            native_tools_token = None
-
-        instructions_token = (
-            self._override_instructions.set(_utils.Some(normalized_instructions))
-            if _utils.is_set(normalized_instructions)
-            else None
-        )
-
-        if _utils.is_set(metadata):
-            metadata_token = self._override_metadata.set(_utils.Some(metadata))
-        else:
-            metadata_token = None
-
-        if _utils.is_set(model_settings):
-            model_settings_token = self._override_model_settings.set(_utils.Some(model_settings))
-        else:
-            model_settings_token = None
-
-        if _utils.is_set(override_output_retries):
-            output_retries_token = self._override_output_retries.set(_utils.Some(override_output_retries))
-        else:
-            output_retries_token = None
-
-        if _utils.is_set(override_tool_retries):
-            tool_retries_token = self._override_tool_retries.set(_utils.Some(override_tool_retries))
-        else:
-            tool_retries_token = None
-
         # Set capability from spec, replacing the agent's existing root capability.
         # Auto-inject infrastructure capabilities since the override replaces
         # (not merges with) the agent's root capability.
-        if override_capability is not None:
-            cap_token = self._override_root_capability.set(_utils.Some((override_capability, injected)))
-        else:
-            cap_token = None
+        root_capability = (override_capability, injected) if override_capability is not None else _utils.UNSET
 
+        resets = (
+            self._set_override(self._override_workspace, workspace),
+            self._set_override(self._override_name, name),
+            self._set_override(self._override_deps, deps),
+            self._set_override(self._override_model, override_model),
+            self._set_override(self._override_toolsets, toolsets),
+            self._set_override(self._override_tools, tools),
+            self._set_override(self._override_native_tools, native_tools),
+            self._set_override(self._override_instructions, normalized_instructions),
+            self._set_override(self._override_metadata, metadata),
+            self._set_override(self._override_model_settings, model_settings),
+            self._set_override(self._override_output_retries, override_output_retries),
+            self._set_override(self._override_tool_retries, override_tool_retries),
+            self._set_override(self._override_root_capability, root_capability),
+        )
         try:
             yield
         finally:
-            if workspace_token is not None:
-                self._override_workspace.reset(workspace_token)
-            if name_token is not None:
-                self._override_name.reset(name_token)
-            if deps_token is not None:
-                self._override_deps.reset(deps_token)
-            if model_token is not None:
-                self._override_model.reset(model_token)
-            if toolsets_token is not None:
-                self._override_toolsets.reset(toolsets_token)
-            if tools_token is not None:
-                self._override_tools.reset(tools_token)
-            if native_tools_token is not None:
-                self._override_native_tools.reset(native_tools_token)
-            if instructions_token is not None:
-                self._override_instructions.reset(instructions_token)
-            if metadata_token is not None:
-                self._override_metadata.reset(metadata_token)
-            if model_settings_token is not None:
-                self._override_model_settings.reset(model_settings_token)
-            if output_retries_token is not None:
-                self._override_output_retries.reset(output_retries_token)
-            if tool_retries_token is not None:
-                self._override_tool_retries.reset(tool_retries_token)
-            if cap_token is not None:
-                self._override_root_capability.reset(cap_token)
+            for reset in resets:
+                reset()
+
+    @staticmethod
+    def _spec_default(value: T | _utils.Unset, spec_value: T | None) -> T | _utils.Unset:
+        """`value` when it is set, else the spec's value when the spec has one, else unset."""
+        return spec_value if not _utils.is_set(value) and spec_value is not None else value
+
+    @staticmethod
+    def _set_override(var: ContextVar[_utils.Option[T]], value: T | _utils.Unset) -> Callable[[], None]:
+        """Set `var` to `value` when it is set, and return what undoes that."""
+        if not _utils.is_set(value):
+            return lambda: None
+        token = var.set(_utils.Some(value))
+        return functools.partial(var.reset, token)
 
     @overload
     def instructions(
@@ -4507,21 +4437,21 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         if not ignore_overrides and (some_user_toolsets := self._override_toolsets.get()):
             toolsets.extend(some_user_toolsets.value)
-        else:
-            toolsets.extend(self._user_toolsets)
-            dynamic_toolsets = (
-                self._dynamic_toolsets[: self._constructor_dynamic_toolset_count]
-                if ignore_overrides
-                else self._dynamic_toolsets
-            )
-            toolsets.extend(dynamic_toolsets)
-            for cap_ts in cap_toolsets if cap_toolsets is not None else self._cap_toolsets:
-                if isinstance(cap_ts, AbstractToolset):
-                    toolsets.append(cap_ts)  # pyright: ignore[reportUnknownArgumentType]
-                else:  # pragma: no cover
-                    # `get_toolset()` always returns an `AbstractToolset`.
-                    toolsets.append(DynamicToolset(cap_ts))
+            return toolsets
 
+        toolsets.extend(self._user_toolsets)
+        dynamic_toolsets = (
+            self._dynamic_toolsets[: self._constructor_dynamic_toolset_count]
+            if ignore_overrides
+            else self._dynamic_toolsets
+        )
+        toolsets.extend(dynamic_toolsets)
+        for cap_ts in cap_toolsets if cap_toolsets is not None else self._cap_toolsets:
+            if isinstance(cap_ts, AbstractToolset):
+                toolsets.append(cap_ts)  # pyright: ignore[reportUnknownArgumentType]
+            else:  # pragma: no cover
+                # `get_toolset()` always returns an `AbstractToolset`.
+                toolsets.append(DynamicToolset(cap_ts))
         return toolsets
 
     @overload
@@ -5108,35 +5038,35 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         This is a no-op if the agent has already been entered.
         """
         async with self._enter_lock:
-            if self._entered_count == 0:
-                async with AsyncExitStack() as exit_stack:
-                    toolset = self._get_toolset()
-                    await exit_stack.enter_async_context(toolset)
+            if self._entered_count != 0:
+                self._entered_count += 1
+                return self
+            async with AsyncExitStack() as exit_stack:
+                toolset = self._get_toolset()
+                await exit_stack.enter_async_context(toolset)
 
-                    capability = self._effective_root_capability()
-                    capability_model = capability.get_model()
-                    override_model = self._override_model.get()
-                    if override_model is not None:
-                        static_selection = override_model.value
-                    elif callable(capability_model) and not _is_model(capability_model):
-                        # Dynamic capability models are entered by the run that selects them.
-                        static_selection = None
-                    elif capability_model is not None:
-                        static_selection = capability_model
-                    else:
-                        static_selection = self.model
-                    if static_selection is not None and not (
-                        isinstance(static_selection, str) and capability.has_resolve_model_id
-                    ):
-                        model = (
-                            static_selection if _is_model(static_selection) else models.infer_model(static_selection)
-                        )
-                        await exit_stack.enter_async_context(model)
-                        self._entered_model_ids.add(id(model))
-                        if isinstance(static_selection, str):
-                            self._entered_models_by_name[static_selection] = model
+                capability = self._effective_root_capability()
+                capability_model = capability.get_model()
+                override_model = self._override_model.get()
+                if override_model is not None:
+                    static_selection = override_model.value
+                elif callable(capability_model) and not _is_model(capability_model):
+                    # Dynamic capability models are entered by the run that selects them.
+                    static_selection = None
+                elif capability_model is not None:
+                    static_selection = capability_model
+                else:
+                    static_selection = self.model
+                if static_selection is not None and not (
+                    isinstance(static_selection, str) and capability.has_resolve_model_id
+                ):
+                    model = static_selection if _is_model(static_selection) else models.infer_model(static_selection)
+                    await exit_stack.enter_async_context(model)
+                    self._entered_model_ids.add(id(model))
+                    if isinstance(static_selection, str):
+                        self._entered_models_by_name[static_selection] = model
 
-                    self._exit_stack = exit_stack.pop_all()
+                self._exit_stack = exit_stack.pop_all()
             self._entered_count += 1
         return self
 
@@ -5849,10 +5779,8 @@ def _run_instrumentation_settings(
     instrumentations: list[InstrumentationCap] = []
     for capability in capabilities:
         for leaf in leaf_capabilities(capability):
-            while isinstance(leaf, WrapperCapability):
-                leaf = leaf.wrapped
-            if isinstance(leaf, InstrumentationCap):
-                instrumentations.append(leaf)
+            if isinstance(inner := _innermost_capability(leaf), InstrumentationCap):
+                instrumentations.append(inner)
     return instrumentations[-1].settings if instrumentations else default
 
 
@@ -5944,6 +5872,13 @@ def _inject_auto_capabilities(capabilities: list[AbstractCapability[Any]]) -> No
             capabilities.append(cap_type())
 
 
+def _innermost_capability(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+    """The capability inside every `WrapperCapability` around `capability`, or `capability` itself."""
+    while isinstance(capability, WrapperCapability):
+        capability = capability.wrapped
+    return capability
+
+
 def _reject_second_of_a_kind(capabilities: Sequence[AbstractCapability[Any]]) -> None:
     """Refuse two capabilities of a kind an agent can hold only one of (see `_one_per_agent`).
 
@@ -5957,9 +5892,8 @@ def _reject_second_of_a_kind(capabilities: Sequence[AbstractCapability[Any]]) ->
     """
     by_kind: dict[str, list[AbstractCapability[Any]]] = {}
     for root in capabilities:
-        for capability in leaf_capabilities(root):
-            while isinstance(capability, WrapperCapability):
-                capability = capability.wrapped
+        for leaf in leaf_capabilities(root):
+            capability = _innermost_capability(leaf)
             if (kind := capability._one_per_agent) is not None:  # pyright: ignore[reportPrivateUsage]
                 by_kind.setdefault(kind, []).append(capability)
             if is_deferred_group(capability):
@@ -5975,9 +5909,8 @@ def _reject_second_of_a_kind(capabilities: Sequence[AbstractCapability[Any]]) ->
 
 def _reject_one_per_agent_in_group(group: CombinedCapability[Any]) -> None:
     """Reject a durable execution engine inside a deferred group: it must wrap every toolset from the first request."""
-    for inner in leaf_capabilities(group):
-        while isinstance(inner, WrapperCapability):
-            inner = inner.wrapped
+    for leaf in leaf_capabilities(group):
+        inner = _innermost_capability(leaf)
         if (kind := inner._one_per_agent) is not None:  # pyright: ignore[reportPrivateUsage]
             raise exceptions.UserError(
                 f'`{type(inner).__name__}` is inside capability {group.id!r}, but a {kind} must be passed to '
@@ -6033,11 +5966,12 @@ def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) ->
         # repeat is a property of the pair, so reading it off the later capability alone would let
         # one order through and reject the other.
         owner = owners.get(cap.id)
-        if owner is not None:
-            _reject_class_crossing_id(cap.id, {type(owner), type(cap)})
-            if not _declares_default_id(type(cap)):
-                raise exceptions.UserError(_repeated_id_message(cap.id, [owner, cap]))
-        owners.setdefault(cap.id, cap)
+        if owner is None:
+            owners[cap.id] = cap
+            continue
+        _reject_class_crossing_id(cap.id, {type(owner), type(cap)})
+        if not _declares_default_id(type(cap)):
+            raise exceptions.UserError(_repeated_id_message(cap.id, [owner, cap]))
     return set(owners)
 
 

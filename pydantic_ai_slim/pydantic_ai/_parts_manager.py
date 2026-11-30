@@ -195,6 +195,17 @@ class ModelResponsePartsManager:
             if not isinstance(p, ToolCallPartDelta)
         ]
 
+    def get_part(self, index: int) -> ManagedPart:
+        """Return the part its `PartStartEvent` gave `index`, restored as `get_parts()` restores it.
+
+        `index` counts a tool call that has no name yet, which `get_parts()` leaves out: this returns one as its
+        `ToolCallPartDelta`.
+        """
+        part = self._materialize_and_cache_part(index)
+        if self.special_token_restorer is None:
+            return part
+        return self.special_token_restorer.restore_part_so_far(index, part)
+
     def get_part_by_vendor_id(self, vendor_id: VendorId) -> ManagedPart | None:
         """Return a part by its vendor ID.
 
