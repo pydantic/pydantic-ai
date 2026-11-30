@@ -12966,9 +12966,9 @@ async def test_dispatch_request_server_message_history_runs_a_tool_result_only_t
 
     await response.stream_response(send)
 
-    assert event_types[0] == 'RUN_STARTED'
-    assert event_types[-1] == 'RUN_FINISHED'
-    assert 'RUN_ERROR' not in event_types
+    assert event_types == snapshot(
+        ['RUN_STARTED', 'TEXT_MESSAGE_START', 'TEXT_MESSAGE_CONTENT', 'TEXT_MESSAGE_END', 'RUN_FINISHED']
+    )
     assert conversation_view(requests[-1]) == snapshot(
         ['user-prompt: where am I?', 'call loc-1', 'return loc-1: Paris']
     )
