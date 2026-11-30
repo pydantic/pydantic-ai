@@ -451,7 +451,7 @@ credential included. On such a failure, the script's job-log error names each of
 `api_error` is set, the turn ended on an API error, and the error also names `api_error_type` and the error text in
 `result`. On any other turn, `result` holds text Claude wrote, and the script never prints it. When the message sets
 none of the three, the error says no API-error fields were recorded and names whichever of `is_error` and `num_turns`
-the message sets.
+the message sets. When the execution file is missing or unreadable, the error says so instead.
 
 - `category-classify-opencode` runs on a fresh runner, so nothing the Claude run wrote reaches it.
 - Its `Prefetch PR context` step saves the output of the `gh` commands the Claude prompt names: `gh pr view`,

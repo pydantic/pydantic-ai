@@ -16,19 +16,6 @@ from typing import TypeGuard
 
 _SUBSCRIPTION_WINDOWS = {'five_hour', 'seven_day', 'seven_day_opus', 'seven_day_sonnet'}
 _MESSAGE_TYPE_FIELD = 'type'
-_RESULT_MESSAGE_TYPE = 'result'
-# The pinned Claude Code sets one of these on a result message only when its turn ended on an API error:
-# `api_error_status` holds the HTTP status, or null for an error without one, such as a lost connection.
-# `api_error` is not in the Agent SDK's public result type; the CLI's result builder and the captured
-# runner files in `fixtures/claude-execution-output/` carry it.
-_API_ERROR_SIGNALS = ('api_error_status', 'api_error')
-_DIAGNOSTIC_FIELDS = (*_API_ERROR_SIGNALS, 'terminal_reason')
-# On an API-error turn this field holds the API error text; on any other turn, text Claude wrote.
-_RESULT_TEXT_FIELD = 'result'
-# `api_error_type` is the API error body's `error.type`; Claude Code 2.1.330's result builder writes it,
-# and the SDK's public result type does not declare it.
-_API_ERROR_DETAIL_FIELDS = ('api_error_type', _RESULT_TEXT_FIELD)
-_SESSION_FIELDS = ('is_error', 'num_turns')
 
 
 def _is_container(value: object) -> TypeGuard[list[object] | dict[object, object]]:
@@ -87,28 +74,43 @@ def main() -> None:
     """
     payload = _read_execution_file(os.environ.get('EXECUTION_FILE', ''))
     if not is_usage_limit(payload):
+        result_message_type = 'result'
+        # The pinned Claude Code sets one of these on a result message only when its turn ended on an API
+        # error: `api_error_status` holds the HTTP status, or null for an error without one, such as a lost
+        # connection. `api_error` is not in the Agent SDK's public result type; the CLI's result builder and
+        # the captured runner files in `fixtures/claude-execution-output/` carry it.
+        api_error_signals = ('api_error_status', 'api_error')
+        diagnostic_fields = (*api_error_signals, 'terminal_reason')
+        # On an API-error turn this field holds the API error text; on any other turn, text Claude wrote.
+        result_text_field = 'result'
+        # `api_error_type` is the API error body's `error.type`; Claude Code 2.1.330's result builder writes it,
+        # and the SDK's public result type does not declare it.
+        api_error_detail_fields = ('api_error_type', result_text_field)
+        session_fields = ('is_error', 'num_turns')
         result: dict[object, object] = {}
         if _is_container(payload) and isinstance(payload, list):
             for message in payload:
                 if (
                     _is_container(message)
                     and isinstance(message, dict)
-                    and message.get(_MESSAGE_TYPE_FIELD) == _RESULT_MESSAGE_TYPE
+                    and message.get(_MESSAGE_TYPE_FIELD) == result_message_type
                 ):
                     result = message
-        fields: tuple[str, ...] = _DIAGNOSTIC_FIELDS
-        if any(result.get(field) is not None for field in _API_ERROR_SIGNALS):
-            fields += _API_ERROR_DETAIL_FIELDS
+        fields: tuple[str, ...] = diagnostic_fields
+        if any(result.get(field) is not None for field in api_error_signals):
+            fields += api_error_detail_fields
         parts = ['Claude Code failed without the subscription-limit signature; not falling back to OpenCode.']
         present = [field for field in fields if result.get(field) is not None]
-        if not present:
+        if payload is None:
+            parts.append('no readable execution file at `EXECUTION_FILE`')
+        elif not present:
             parts.append('session failed; no API-error fields were recorded in the execution file')
-            present = [field for field in _SESSION_FIELDS if result.get(field) is not None]
+            present = [field for field in session_fields if result.get(field) is not None]
         for field in present:
             value = result[field]
             rendered = value if isinstance(value, str) else json.dumps(value)
             # Prose stays bare; every other value is an SDK value, so it is quoted as code.
-            parts.append(f'`{field}`={rendered}' if field == _RESULT_TEXT_FIELD else f'`{field}`=`{rendered}`')
+            parts.append(f'`{field}`={rendered}' if field == result_text_field else f'`{field}`=`{rendered}`')
         # A workflow command is one line, so escape `%`, carriage returns and line feeds.
         print(
             '::error::' + ' '.join(parts).replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'), file=sys.stderr

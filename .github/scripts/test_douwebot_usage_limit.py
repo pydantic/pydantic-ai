@@ -218,3 +218,18 @@ def test_main_no_signature_annotation_fails_closed(
     assert raised.value.code == 1
     assert capsys.readouterr().err == f'{annotation}\n'
     assert not output.exists()
+
+
+def test_main_no_signature_annotation_without_execution_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    output = tmp_path / 'github-output.txt'
+    monkeypatch.setenv('EXECUTION_FILE', str(tmp_path / 'missing.json'))
+    monkeypatch.setenv('GITHUB_OUTPUT', str(output))
+
+    with pytest.raises(SystemExit) as raised:
+        main()
+
+    assert raised.value.code == 1
+    assert capsys.readouterr().err == f'{_NO_SIGNATURE} no readable execution file at `EXECUTION_FILE`\n'
+    assert not output.exists()
