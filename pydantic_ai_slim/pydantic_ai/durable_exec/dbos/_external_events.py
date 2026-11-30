@@ -10,11 +10,10 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import NotRequired
 from uuid import uuid4
 
 from dbos import DBOS, DBOSClient, WorkflowSerializationFormat
-from pydantic import JsonValue, TypeAdapter, ValidationError
+from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from typing_extensions import TypedDict
 
 from pydantic_ai.exceptions import UserError
@@ -37,14 +36,23 @@ _NO_TIMEOUT_SECONDS = timedelta(days=365 * 100).total_seconds()
 """How long a wait without a `timeout` lasts: `DBOS.recv_async` takes a finite timeout, which it records as a wake-up time."""
 
 
-class _ExternalEventMessage(TypedDict):
-    """What `resolve_external_event` and `fail_external_event` send to the workflow, in DBOS's portable JSON."""
+@with_config(ConfigDict(extra='forbid'))
+class _Resolution(TypedDict):
+    """What `resolve_external_event` sends to the workflow, in DBOS's portable JSON."""
 
-    payload: NotRequired[JsonValue]
-    error: NotRequired[str]
+    payload: JsonValue
 
 
-_message_adapter = TypeAdapter(_ExternalEventMessage)
+@with_config(ConfigDict(extra='forbid'))
+class _Failure(TypedDict):
+    """What `fail_external_event` sends to the workflow, in DBOS's portable JSON."""
+
+    error: str
+
+
+_message_adapter: TypeAdapter[_Resolution | _Failure] = TypeAdapter(_Resolution | _Failure)
+"""Accepts only those two messages: any other dict, such as the `DeferredToolResults` JSON sent with a plain
+`DBOS.send`, fails validation instead of resolving the wait with nothing."""
 
 
 @dataclass
@@ -95,7 +103,7 @@ class DBOSExternalEventWaiter(ExternalEventWaiter):
             ) from None
         if 'error' in outcome:
             raise ExternalEventError(outcome['error'])
-        return outcome.get('payload')
+        return outcome['payload']
 
 
 async def resolve_external_event(token: str, payload: object, *, client: DBOSClient | None = None) -> None:
@@ -149,7 +157,7 @@ async def fail_external_event(token: str, reason: str, *, client: DBOSClient | N
     await _send(workflow_id, event_key, {'error': reason}, client)
 
 
-async def _send(workflow_id: str, event_key: str, message: _ExternalEventMessage, client: DBOSClient | None) -> None:
+async def _send(workflow_id: str, event_key: str, message: _Resolution | _Failure, client: DBOSClient | None) -> None:
     topic = f'{_TOPIC_PREFIX}{event_key}'
     portable = WorkflowSerializationFormat.PORTABLE
     if client is None:

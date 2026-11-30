@@ -23,6 +23,6 @@ __all__ = [
     'DBOSOperationNamer',
     'DBOSParallelExecutionMode',
     'StepConfig',
-    'resolve_external_event',
     'fail_external_event',
+    'resolve_external_event',
 ]

@@ -28,7 +28,6 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 pytest.importorskip('dbos')
 
 from dbos import DBOS, DBOSClient, DBOSConfig, SetWorkflowID, WorkflowHandleAsync
-from dbos._core import WorkflowHandleAsyncTask
 from dbos._error import DBOSNonExistentWorkflowError
 
 from pydantic_ai.durable_exec.dbos import DBOSDurability, fail_external_event, resolve_external_event
@@ -198,12 +197,12 @@ async def _stop_while_waiting(dbos: DBOS, handle: WorkflowHandleAsync[str]) -> N
             step['function_name'] for step in await dbos.list_workflow_steps_async(handle.workflow_id)
         ]:
             await anyio.sleep(0.01)
-    # The handle of a workflow started in this process wraps the task running it.
-    assert isinstance(handle, WorkflowHandleAsyncTask)
-    task: asyncio.Future[str] = handle.task  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
-    task.cancel()
+    # The handle's task only shields the task running the workflow, so cancelling it wouldn't stop the workflow:
+    # cancel the running task itself, the only one in this process while the test waits.
+    [execution] = [task for task in dbos._workflow_tasks if not task.done()]  # pyright: ignore[reportPrivateUsage]
+    execution.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await task
+        await execution
     status = await DBOS.get_workflow_status_async(handle.workflow_id)
     assert status is not None and status.status == 'PENDING'
 
@@ -284,13 +283,23 @@ async def test_a_wait_that_times_out_denies_the_call(dbos: DBOS, records: Record
     assert records.deleted == []
 
 
-async def test_a_message_from_elsewhere_on_the_topic_denies_the_call(dbos: DBOS, records: Records) -> None:
+@pytest.mark.parametrize(
+    'message',
+    [
+        pytest.param('approve', id='not-a-dict'),
+        pytest.param({'approvals': {'delete-call': True}}, id='deferred-tool-results-sent-with-dbos-send'),
+        pytest.param({'payload': None, 'error': 'no'}, id='both-keys'),
+    ],
+)
+async def test_a_message_from_elsewhere_on_the_topic_denies_the_call(
+    dbos: DBOS, records: Records, message: object
+) -> None:
     workflow_id = f'approvals-{uuid.uuid4()}'
     with SetWorkflowID(workflow_id):
         handle = await DBOS.start_workflow_async(approvals_workflow, 'clean up')
     token = await _next_token(records)
     event_key = token.rpartition(':')[2]
-    await DBOS.send_async(workflow_id, 'approve', f'{_TOPIC_PREFIX}{event_key}')
+    await DBOS.send_async(workflow_id, message, f'{_TOPIC_PREFIX}{event_key}')
     assert await handle.get_result() == (
         'denied: No decision on this tool call arrived: The message sent to resolve the wait was not sent by '
         '`resolve_external_event` or `fail_external_event`.'
