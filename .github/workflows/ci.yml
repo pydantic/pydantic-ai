@@ -1026,7 +1026,9 @@ jobs:
           baselines=()
           for python in 3.11 3.12 3.13 3.14 3.15; do
             all_extras_shards=2
-            if [[ "$python" == 3.11 ]]; then all_extras_shards=4; fi
+            # 3.11 runs four shards, but `fetch` merges every shard it finds once these are in, so three
+            # also accepts the three-shard `main` runs from before the split.
+            if [[ "$python" == 3.11 ]]; then all_extras_shards=3; fi
             baselines+=(--prefix "test-durations-$python-all-extras-"
               --shards "$all_extras_shards" --output "test-durations/$python-all-extras.json")
             # No 3.15 lowest-versions shards exist to fetch: like `test-durable-exec`'s `lowest` leg, they
@@ -1231,7 +1233,7 @@ jobs:
       # install shape, keeps pace with the rest of the matrix. `shard_durations.py select` assigns
       # whole test modules to shards by the `test-durations-baseline` durations and `--ignore`s the
       # other shards' modules, so a shard's workers never collect them (`pytest-split` would have
-      # every worker collect the whole suite, then deselect most of it). The 3.11 cells use three
+      # every worker collect the whole suite, then deselect most of it). The 3.11 cells use four
       # shards; every test module runs in exactly one shard per version.
       # Everything under `tests/durable_exec` and every test marked `temporal` runs in
       # `test-durable-exec` instead: those tests pin xdist groups around real local servers, so
