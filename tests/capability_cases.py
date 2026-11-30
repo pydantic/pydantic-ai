@@ -42,6 +42,7 @@ from pydantic_ai.capabilities import (
     Instrumentation,
     LocalWorkspace,
     ModelFallback,
+    NativeCompaction,
     NativeTool,
     PrefixTools,
     PrepareOutputTools,
@@ -145,6 +146,8 @@ class Combines:
     # `Any`: each check takes its own capability type, which no single parameter type admits.
     check: Callable[[Any], None]
     """Asserts what survived. Reads derived state too, not just the declared fields."""
+    companions: Callable[[AbstractCapability[None]], Sequence[AbstractCapability[None]]] = lambda _: ()
+    """What the agent needs beside one of these to run, such as the `WorkLog` a `ResetCompaction` names."""
 
 
 @dataclass
@@ -190,6 +193,9 @@ class DurableSteps:
     """Temporal activity names, without the `agent__<agent name>__` prefix: `toolset__<toolset id>__call_tool` for a
     function tool, which runs in its activity, `capability__<id>__<operation>` for a `durable_operation` that
     workflow code calls, and `mcp_server__<toolset id>__<operation>` for an MCP server."""
+    requests: tuple[str, ...] = ()
+    """The requests the calls make once each, as the D1 suites count them in `REQUESTS`: a case's stand-in that
+    stops making its request then fails `DURABLE_DBOS`, instead of passing with nothing to repeat."""
 
 
 @dataclass(frozen=True)
@@ -427,6 +433,10 @@ def _check_tool_search(merged: ToolSearch) -> None:
     assert merged.max_results == 20, 'a scalar takes the later value'
 
 
+def _check_native_compaction(merged: NativeCompaction) -> None:
+    assert merged.focus_as_system_prompt is True, 'a scalar takes the later value'
+
+
 def _check_thread_executor(merged: UseThreadExecutor) -> None:
     assert merged.executor is _SECOND_EXECUTOR, 'the executor that would have shadowed the other'
 
@@ -548,6 +558,13 @@ CASES: dict[str, CapabilityCase] = {
             'one tool-discovery configuration per agent',
             lambda: (ToolSearch(max_results=5), ToolSearch(max_results=20)),
             _check_tool_search,
+        )
+    ),
+    'NativeCompaction': CapabilityCase(
+        Combines(
+            'an agent compacts natively one way',
+            lambda: (NativeCompaction(), NativeCompaction(focus_as_system_prompt=True)),
+            _check_native_compaction,
         )
     ),
     'UseThreadExecutor': CapabilityCase(
@@ -1245,6 +1262,14 @@ Temporal runs a function tool in an activity named after its toolset's `id`, so 
 refused, and what replays is the workflow code around it: hooks, instructions and workflow-side tools.
 """
 
+DEFAULT_ID_MATCHES_COMBINE = Contract('default_id_matches_combine', applies=lambda _name, _case: True)
+"""A capability's class declares a default `id`, as `_declares_default_id` reads it, exactly when its `combine`
+policy says two of it are one: `Combines` and `Narrows` declare one, so two meet and `combine` resolves them;
+`Anonymous`, `Collides` and `Rejected` declare none. A new policy fails it until it is classified. It reads the
+class, not an instance, so it applies to every case, the unbuildable and the private ones included. An exemption
+can still only name a public case, as `test_every_exemption_names_a_case_the_contract_applies_to` checks them
+against `PUBLIC`."""
+
 CONTRACTS = (
     RENAMED,
     UNSET_ID,
@@ -1255,5 +1280,6 @@ CONTRACTS = (
     DECLARES_CALLS,
     DURABLE_DBOS,
     DURABLE_TEMPORAL,
+    DEFAULT_ID_MATCHES_COMBINE,
 )
 """Every contract, so a meta-test can check each one's exemptions."""

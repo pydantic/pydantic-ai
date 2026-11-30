@@ -36,6 +36,7 @@ from pydantic_ai_harness.capability_creation import CapabilityStore
 from pydantic_ai_harness.conversation_search import SnapshotHistorySource
 from pydantic_ai_harness.memory import InMemoryMemoryStore
 from pydantic_ai_harness.planning import SqlitePlanStore
+from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLogEntry
 
 from ..append_only import ToolCall
 from ..capability_cases import (
@@ -167,6 +168,21 @@ def counting_requests(monkeypatch: pytest.MonkeyPatch, directory: Path) -> Calla
         SnapshotHistorySource, 'list_runs', _counted('history.list_runs', SnapshotHistorySource.list_runs)
     )
 
+    original_log_read = InMemoryWorkLogStore.read
+
+    # Each read is its own request: a read of an unknown entry reads the log again to name the valid range.
+    log_reads = 0
+
+    async def counted_log_read(
+        self: InMemoryWorkLogStore, log_id: str, start: int = 1, stop: int | None = None
+    ) -> list[WorkLogEntry]:
+        nonlocal log_reads
+        log_reads += 1
+        REQUESTS[f'work_log.read.{log_reads}'] += 1
+        return await original_log_read(self, log_id, start, stop)
+
+    monkeypatch.setattr(InMemoryWorkLogStore, 'read', counted_log_read)
+
     def snapshot() -> Counter[str]:
         counts = Counter(REQUESTS)
         if aws_count.exists():
@@ -211,7 +227,8 @@ class ScenarioRecorder(AbstractCapability[None]):
         seen = _EVENTS.setdefault(self.agent_name, [])
         if isinstance(event, ScenarioNote | ScenarioCapabilityNote):
             seen.append(f'event:{event.text}')
-        elif isinstance(event, CustomEvent | CapabilityEvent):
+        # Only a scenario that emits an event it shouldn't gets here, and that fails its test.
+        elif isinstance(event, CustomEvent | CapabilityEvent):  # pragma: no cover
             seen.append(f'unexpected event: {event!r}')
         elif isinstance(event, EnqueuedMessagesEvent):
             seen.extend(f'enqueued:{content}' for content in _prompts(event.messages))
