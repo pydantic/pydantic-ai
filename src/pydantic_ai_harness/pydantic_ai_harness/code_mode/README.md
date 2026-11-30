@@ -774,8 +774,9 @@ failing. To end the workflow instead, catch them and raise
 Keep workflow-side code deterministic:
 
 - `mount` reads and writes, `os_access` callbacks, and host-clock calls run again on replay, and
-  changed results can cause a `NondeterminismError`. Put external reads, writes, clock access, and
-  other side effects in tools so Temporal records them as activities.
+  changed results can cause a `NondeterminismError`, or go undetected when only an activity's
+  arguments change. Put external reads, writes, clock access, and other side effects in tools so
+  Temporal records them as activities.
 - Clock, environment, and randomness calls reach an `os_access` handler on the workflow's thread, so
   it can answer `datetime.now()` with `workflow.now()` to stay replay-safe. File calls reach it on
   another thread, where `temporalio.workflow` APIs don't work.
