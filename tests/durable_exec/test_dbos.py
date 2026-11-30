@@ -70,6 +70,7 @@ from pydantic_ai.capabilities import (
     Capability,
     CompactionRequest,
     CompactionResult,
+    CompactionThreshold,
     DynamicCapability,
     Hooks,
     ModelFallback,
@@ -8282,6 +8283,66 @@ async def test_dbos_compact_history_runs_the_compaction_as_a_step(dbos: DBOS) ->
     assert after_run == [None]
     steps = await dbos.list_workflow_steps_async(wfid)
     assert [step['function_name'] for step in steps] == snapshot(['durability_compact_history__model.compact_messages'])
+
+
+async def test_dbos_compaction_threshold_decides_the_same_on_recovery(dbos: DBOS) -> None:
+    """`CompactionThreshold` decides in the workflow, from recorded usage, and has no step of its own.
+
+    The history's last response reported 900 tokens of a 1000-token window, past the default 85%, so the run compacts
+    before its request. Recovering from the request step decides the same from the same history: the recorded
+    compaction step is replayed rather than called again, and the steps are the same.
+    """
+    compactions: list[int] = []
+
+    class CompactingModel(FunctionModel):
+        async def compact_messages(
+            self, request_context: ModelRequestContext, *, instructions: str | None = None
+        ) -> ModelResponse:
+            compactions.append(len(request_context.messages))
+            return ModelResponse(
+                parts=[CompactionPart(content='a summary')], usage=RequestUsage(input_tokens=900, output_tokens=20)
+            )
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('answered')], usage=RequestUsage(input_tokens=40, output_tokens=5))
+
+    model = CompactingModel(
+        answer,
+        profile=ModelProfile(
+            context_window=1000, supports_compaction_on_demand=True, compaction_instructions='replaces_prompt'
+        ),
+    )
+    agent = Agent(
+        model,
+        name='durability_compaction_threshold',
+        capabilities=[CompactionThreshold(), NativeCompaction(), DBOSDurability()],
+    )
+
+    @DBOS.workflow()
+    async def run_durably() -> list[tuple[str, str]]:
+        result = await agent.run(
+            'And now?',
+            message_history=[
+                ModelRequest(parts=[UserPromptPart('Hello DBOS')]),
+                ModelResponse(parts=[TextPart('Hello!')], usage=RequestUsage(input_tokens=880, output_tokens=20)),
+            ],
+        )
+        return [(record.reason, record.handler) for record in result.compactions]
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        assert await run_durably() == [('threshold', 'native')]
+    steps = await dbos.list_workflow_steps_async(wfid)
+    assert [step['function_name'] for step in steps] == snapshot(
+        ['durability_compaction_threshold__model.compact_messages', 'durability_compaction_threshold__model.request']
+    )
+
+    request_step = max(step['function_id'] for step in steps)
+    handle = await DBOS.fork_workflow_async(wfid, request_step)
+    assert await handle.get_result() == [('threshold', 'native')]
+    assert compactions == [2]
+    forked = await dbos.list_workflow_steps_async(handle.workflow_id)
+    assert [step['function_name'] for step in forked] == [step['function_name'] for step in steps]
 
 
 compact_history_recovery_calls: list[str] = []

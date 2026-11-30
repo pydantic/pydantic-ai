@@ -21,7 +21,13 @@ from pydantic_ai import (
     TextPart,
     UserPromptPart,
 )
-from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, NativeCompaction
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionRequest,
+    CompactionResult,
+    CompactionThreshold,
+    NativeCompaction,
+)
 from pydantic_ai.exceptions import ModelContextWindowExceededError
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -200,6 +206,87 @@ async def test_native_compaction_part_crosses_an_activity_and_replays(client: Cl
     assert part == CompactionPart(id='cmp_1', provider_name='function', provider_details=_ENCRYPTED)
 
     await Replayer(workflows=[NativeCompactionWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(recorded)
+
+
+class _ThresholdModel(FunctionModel):
+    """A model with a 1000-token window that compacts on demand."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            self._respond,
+            model_name='threshold',
+            profile=ModelProfile(
+                context_window=1000, supports_compaction_on_demand=True, compaction_instructions='replaces_prompt'
+            ),
+        )
+
+    def _respond(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')], usage=RequestUsage(input_tokens=40, output_tokens=2))
+
+    async def compact_messages(
+        self, request_context: ModelRequestContext, *, instructions: str | None = None
+    ) -> ModelResponse:
+        return ModelResponse(
+            parts=[CompactionPart(content='a summary')],
+            usage=RequestUsage(input_tokens=900, output_tokens=20),
+            model_name=self.model_name,
+        )
+
+
+_threshold_agent = Agent(
+    _ThresholdModel(),
+    name='temporal_compaction_threshold',
+    capabilities=[CompactionThreshold(), NativeCompaction(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class CompactionThresholdWorkflow:
+    @workflow.run
+    async def run(self, input_tokens: int) -> list[str]:
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('Hello')]),
+            ModelResponse(parts=[TextPart('Hi')], usage=RequestUsage(input_tokens=input_tokens, output_tokens=20)),
+        ]
+        result = await _threshold_agent.run('And now?', message_history=history)
+        return [record.reason for record in result.compactions]
+
+
+@pytest.mark.parametrize(
+    ('input_tokens', 'reasons', 'activities'),
+    [
+        (880, ['threshold'], ['model_compact_messages', 'model_request']),
+        (100, [], ['model_request']),
+    ],
+)
+async def test_compaction_threshold_decides_in_the_workflow_and_replays(
+    client: Client, input_tokens: int, reasons: list[str], activities: list[str]
+):
+    """`CompactionThreshold` decides in workflow code, from the history's recorded usage, with no activity of its own.
+
+    Past 85% of the window the compaction is an activity before the request, and under it there's none; a replay
+    makes the same decision, so it schedules the same activities.
+    """
+    async with Worker(
+        client, task_queue=TASK_QUEUE, workflows=[CompactionThresholdWorkflow], plugins=[AgentPlugin(_threshold_agent)]
+    ):
+        handle = await client.start_workflow(
+            CompactionThresholdWorkflow.run,
+            args=[input_tokens],
+            id=f'{CompactionThresholdWorkflow.__name__}-{input_tokens}',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=30),
+        )
+        assert await handle.result() == reasons
+        recorded = await handle.fetch_history()
+
+    assert [
+        event.activity_task_scheduled_event_attributes.activity_type.name
+        for event in recorded.events
+        if event.HasField('activity_task_scheduled_event_attributes')
+    ] == [f'agent__temporal_compaction_threshold__{activity}' for activity in activities]
+
+    await Replayer(workflows=[CompactionThresholdWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(recorded)
 
 
 def _answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

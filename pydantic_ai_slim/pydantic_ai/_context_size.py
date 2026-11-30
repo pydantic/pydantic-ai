@@ -17,19 +17,31 @@ from typing import TYPE_CHECKING
 from . import _utils
 from .messages import (
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
+    ModelMessage,
     ModelResponse,
 )
 
 if TYPE_CHECKING:
     from .models import StreamedResponse
 
-__all__ = ('context_input_tokens', 'context_tokens', 'mark_context_input_tokens', 'marked_context_input_tokens')
+__all__ = (
+    'compaction_kept_messages',
+    'context_input_tokens',
+    'context_tokens',
+    'mark_compaction_kept_messages',
+    'mark_context_input_tokens',
+    'marked_context_input_tokens',
+)
 
 # Unlike the continuation replace marker in `models/_continuation.py`, this one persists into history, where
 # context-size estimates read it back.
 _CONTEXT_INPUT_TOKENS_KEY = 'context_input_tokens'
 # The key v2.56.0 stamped Google long decodes with, still read from the histories it saved.
 _INITIAL_INPUT_TOKENS_KEY = 'initial_input_tokens'
+# Internal, not public API: on the message holding a compaction's part, how many messages after it the compaction kept
+# as they were. A response among them measured the history before the compaction, so context-size estimates don't
+# read it as the compacted history's size. Core sets it only when they include a response with usage.
+_COMPACTION_KEPT_MESSAGES_KEY = 'compaction_kept_messages'
 
 
 def mark_context_input_tokens(response: ModelResponse | StreamedResponse, input_tokens: int) -> None:
@@ -48,6 +60,21 @@ def marked_context_input_tokens(response: ModelResponse | StreamedResponse) -> i
         if isinstance(input_tokens := namespace.get(key), int):
             return input_tokens
     return None
+
+
+def mark_compaction_kept_messages(holder: ModelMessage, kept: int) -> None:
+    """Record on the message holding a compaction's part how many messages after it the compaction kept as they were."""
+    metadata = holder.metadata or {}
+    metadata.setdefault(_PYDANTIC_AI_METADATA_KEY, {})[_COMPACTION_KEPT_MESSAGES_KEY] = kept
+    holder.metadata = metadata
+
+
+def compaction_kept_messages(holder: ModelMessage) -> int:
+    """How many messages after `holder` its compaction kept, as `mark_compaction_kept_messages` recorded, or 0."""
+    namespace = (holder.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
+    if _utils.is_str_dict(namespace) and isinstance(kept := namespace.get(_COMPACTION_KEPT_MESSAGES_KEY), int):
+        return kept
+    return 0
 
 
 def context_input_tokens(response: ModelResponse) -> int:

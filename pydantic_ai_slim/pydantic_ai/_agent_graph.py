@@ -107,8 +107,10 @@ from ._capability_parts import has_capability_parts
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._compaction_view import CompactionView
 from ._context_size import (
+    compaction_kept_messages,
     context_input_tokens,
     context_tokens,
+    mark_compaction_kept_messages,
     mark_context_input_tokens,
 )
 from ._conversation_marks import stored_boundary
@@ -1193,6 +1195,17 @@ def _part_position(messages: Sequence[_messages.ModelMessage], part: _messages.C
     raise AssertionError('The compacted history was checked to contain its `CompactionPart`.')  # pragma: no cover
 
 
+def _mark_kept_messages(committed: Sequence[_messages.ModelMessage], holder: int) -> None:
+    """Record on the message holding a compaction's part how many messages after it the compaction kept, if needed.
+
+    A response it kept measured the history before it, so a size estimate doesn't read that as the size of the
+    compacted history, and a size trigger doesn't fire again straight away. Without such a response, nothing's recorded.
+    """
+    kept = committed[holder + 1 :]
+    if any(isinstance(message, _messages.ModelResponse) and message.usage.input_tokens for message in kept):
+        mark_compaction_kept_messages(committed[holder], len(kept))
+
+
 def _drop_added_request(
     record: _messages.CompactionRecord, added: _messages.ModelRequest, removed_at: int | None
 ) -> None:
@@ -1212,6 +1225,15 @@ def _drop_added_request(
     # It's after the part, in the kept tail, unless a handler wrote it out ahead of the messages it kept.
     record.kept_from -= removed_at < record.kept_from
     record.part_message_index -= removed_at < record.part_message_index
+
+
+def _drop_added_kept_message(
+    history: Sequence[_messages.ModelMessage], record: _messages.CompactionRecord, removed_at: int
+) -> None:
+    """Count the request a `compact_history` run removed out of the messages its compaction kept, if it was one."""
+    holder = history[record.part_message_index]
+    if removed_at > record.part_message_index and (kept := compaction_kept_messages(holder)):
+        mark_compaction_kept_messages(holder, kept - 1)
 
 
 def _compaction_timestamp(holder: _messages.ModelMessage, step_request: _messages.ModelRequest) -> datetime:
@@ -4972,6 +4994,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # Where the part is in what's committed: the end event reports it before the commit, which writes this history
         # at the start of the run's, so the position holds after it too.
         position = _part_position(committed, result.part)
+        _mark_kept_messages(committed, position.message_index)
         compaction.record = record = _messages.CompactionRecord(
             part=result.part,
             handler=result.handler,
@@ -5600,6 +5623,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # The run ends right after its compaction step, so there's at most the one compaction it kept.
             for record in ctx.state.compactions:
                 _drop_added_request(record, added, removed_at)
+                if removed_at is not None:
+                    _drop_added_kept_message(history, record, removed_at)
         _drop_unanswered_request_scoped_prompts(ctx.state)
         self._result = SetFinalResult(result.FinalResult(cast(NodeRunEndT, None)))
         return self._result

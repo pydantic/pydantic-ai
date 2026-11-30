@@ -39,6 +39,8 @@ the workflow does next -- each of which the trace shows running on the workflow 
 - `_run_context.py`: the run context and its event emission.
 - `capabilities/combined.py`: hook dispatch across the run's capabilities.
 - `capabilities/retry_on_model_errors.py`: the wait before each retry, which must be the same on replay.
+- `capabilities/compaction_threshold.py` and `_token_estimate.py`: whether to compact before a request, which
+  decides whether a compaction activity is scheduled (`test_compaction_threshold_decides_in_the_workflow_and_replays`).
 - `durable_exec/*.py` (the top level) and `durable_exec/temporal/` (recursively): every module, so a
   new one is checked without being listed. Their activity-side calls are accepted in `_ACCEPTED`.
 
@@ -355,10 +357,12 @@ def test_workflow_side_code_makes_no_new_nondeterministic_calls():
     modules: list[str] = [
         f'{CORE}/_agent_graph.py',
         f'{CORE}/_output.py',
+        f'{CORE}/_token_estimate.py',
         f'{CORE}/_run_context.py',
         f'{CORE}/_tool_execution.py',
         f'{CORE}/agent/__init__.py',
         f'{CORE}/capabilities/combined.py',
+        f'{CORE}/capabilities/compaction_threshold.py',
         f'{CORE}/capabilities/retry_on_model_errors.py',
         f'{CORE}/run.py',
         f'{CORE}/tool_manager.py',
