@@ -568,7 +568,10 @@ class TestDurableJob:
                 await anyio.sleep(0.05)  # pragma: lax no cover
         assert (shell_dir / 'side-effects.txt').read_text().splitlines() == ['one']
 
-    async def test_retry_of_a_launch_without_a_handle_is_not_launched_again(self, shell_dir: Path) -> None:
+    async def test_retry_of_a_launch_without_a_handle_is_not_launched_again(
+        self, shell_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr('pydantic_ai_harness.shell._jobs._CLAIM_READS', 1)
         toolset = _shell_toolset(shell_dir)
         ctx = _ctx(shell_dir)
         ctx.run_id = 'durable-run'
@@ -580,9 +583,8 @@ class TestDurableJob:
                 await anyio.sleep(0.01)  # pragma: lax no cover
         # A claimed job directory without a handle is a launch still in flight, or one that ended before recording it.
         (Path(job.directory) / 'handle').unlink()
-        with pytest.raises(
-            ModelRetry, match=r'^Background command launch is pending; retry with the same tool call ID\.$'
-        ):
+        # Not a `ModelRetry`: the model can't make the same call again, and a new call would launch it again.
+        with pytest.raises(RuntimeError, match='is claimed by an earlier launch of this tool call that recorded no'):
             await toolset.start_command(ctx, command)
         assert (shell_dir / 'side-effects.txt').read_text().splitlines() == ['one']
 
