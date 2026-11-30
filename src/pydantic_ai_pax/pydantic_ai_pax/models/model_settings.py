@@ -150,6 +150,11 @@ class ModelSettingsForm(BaseModel):
         default=None, description='GLM chain-of-thought effort (GLM-5.2 and newer).'
     )
 
+    context_window: int | None = Field(
+        default=None,
+        gt=0,
+        description='Tokens the model reads per request, for the status row and compaction. Unset: the detected one.',
+    )
     custom_params: dict[str, JsonValue] | None = Field(
         default=None, description='Custom request body parameters. Dotted keys nest; custom values win.'
     )

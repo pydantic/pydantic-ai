@@ -577,11 +577,18 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           version=$(yq --front-matter=extract '.engine.version' .github/workflows/shared/engine-zai.md)
+          # The step of `shared/engine-zai.md` that installs the runtime before the engine, from this
+          # checkout's lock rather than the default branch's.
+          python3 -P -m pip install --quiet --user --disable-pip-version-check \
+            --require-hashes --no-deps --only-binary :all: -r .github/workflows/shared/engine-zai-requirements.txt
+          # `install-sandbox-tools.sh` exposes this binary inside the agent sandbox.
+          "$HOME/.local/bin/rg" --version
           # Copied from the "Preinstall Pydantic AI coder agent" step of the engine definition revision
           # `shared/engine-zai.md` imports, with the Logfire install that the workflows' OTLP endpoint
-          # turns on. Update it when that import changes.
-          python3 -P -m pip install --quiet --user --disable-pip-version-check \
-            "pydantic-ai-harness[coder]==$version" "pydantic-clai2==$version" \
+          # turns on. Update it when that import changes. `--no-index` fails it when the lock above
+          # leaves out a package it would install.
+          python3 -P -m pip install --quiet --user --disable-pip-version-check --no-index \
+            "pydantic-ai-harness[coder]==$version" "pydantic-ai-pax==$version" \
             "pydantic-ai-slim[anthropic,openai,mcp,spec]>=2.59.0" "cryptography>=48.0.1" "logfire>=4.39.0"
           bash .github/scripts/stage-gh-aw-agent.sh
           # The engine then imports the agent module `PAI_AGENT` names, with the environment
@@ -724,13 +731,13 @@ jobs:
         run: >-
           uv run --no-sync pytest
           tests/test_examples.py
-          tests/harness/test_docs_installation.py
           tests/test_docs_parity.py
           tests/test_docs_navigation.py
+          tests/harness/test_docs_installation.py
           tests/harness/test_docs_parity.py
-          tests/pax/test_docs_parity.py
           tests/harness/test_doc_snippets.py
           tests/harness/test_workspace_quickstarts.py
+          tests/pax/test_docs_parity.py
           -n logical --dist=loadgroup
 
   content-checks:
@@ -777,12 +784,12 @@ jobs:
             command: "--package pydantic-ai-slim"
           - name: pydantic-evals
             command: "--package pydantic-evals"
-          # Install Pax alongside the harness to exercise the gh-aw launcher, which runs it by its
-          # published name, the `pydantic-clai2` shim over `pydantic-ai-pax`.
+          # Install Pax alongside the harness to exercise the gh-aw launcher, which runs
+          # `pydantic_ai_pax` in-process.
           - name: pydantic-ai-harness
             command: "--no-sync"
             sync_command: >-
-              --inexact --package pydantic-ai-harness --package pydantic-clai2
+              --inexact --package pydantic-ai-harness --package pydantic-ai-pax
               --extra code-mode --extra coder --extra logfire --extra render
             # Its own suite: the rest of `tests/` is covered by the other cells.
             paths: tests/harness
@@ -2178,8 +2185,8 @@ jobs:
     services:
       redis:
         # Public Docker Hub pulls from GitHub-hosted runners are exempt from its pull rate limit.
-        # Pinned by digest here and in the cluster step below: the cluster container exits on start
-        # on 8.12.0 (#14283).
+        # Pinned by digest here and in the cluster step below; `live-service-images-daily.yml` runs this
+        # job on the floating `redis:8` tag.
         image: redis:8.10.3@sha256:1f88291b4c57bdf249f02eb085a8669889b2d2954e91d4de5118a5da6b78dd53
         ports:
           - 6379:6379
@@ -2207,11 +2214,12 @@ jobs:
       # whose keys span slots with `CROSSSLOT`, which the standalone service above never does. A
       # step rather than a service because a service cannot pass `redis-server` its arguments or
       # assign the slots once it is up.
+      # Redis 8.12 exits on an unauthenticated cluster bus unless its protected mode is off; the bus port, 16380, is not published.
       - name: Start a single-node Redis Cluster
         timeout-minutes: 2
         run: |
           docker run -d --name redis-cluster -p 6380:6380 redis:8.10.3@sha256:1f88291b4c57bdf249f02eb085a8669889b2d2954e91d4de5118a5da6b78dd53 \
-            redis-server --port 6380 --cluster-enabled yes --cluster-announce-ip 127.0.0.1
+            redis-server --port 6380 --cluster-enabled yes --cluster-announce-ip 127.0.0.1 --cluster-bus-port-protected-mode no
           until docker exec redis-cluster redis-cli -p 6380 ping; do sleep 1; done
           docker exec redis-cluster redis-cli -p 6380 cluster addslotsrange 0 16383
           until docker exec redis-cluster redis-cli -p 6380 cluster info | grep -q cluster_state:ok; do sleep 1; done

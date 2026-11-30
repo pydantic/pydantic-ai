@@ -42,9 +42,10 @@ jobs:
             .github/scripts/publish_pr_review_checks.py
             .github/scripts/pr_gates.py
             .github/scripts/check_api_compatibility.py
+            .github/scripts/requirements.txt
           sparse-checkout-cone-mode: false
       - name: Install pinned script dependencies
-        run: python3 -m pip install --quiet 'pydantic==2.13.4'
+        run: python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt
       - name: Check the author and the `trusted:ci-run` labeler
         id: trust
         run: python3 .github/scripts/publish_pr_review_checks.py trusted
@@ -912,7 +913,8 @@ jobs:
         run: |
           set -euo pipefail
           gh api -H 'Accept: application/vnd.github.raw+json' "repos/${GITHUB_REPOSITORY}/contents/.github/scripts/publish_douwebot_review.py?ref=${TRUSTED_REF}" > "$RUNNER_TEMP/publish_douwebot_review.py"
-          python3 -m pip install --quiet 'pydantic==2.13.4'
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/${GITHUB_REPOSITORY}/contents/.github/scripts/requirements.txt?ref=${TRUSTED_REF}" > "$RUNNER_TEMP/requirements.txt"
+          python3 -m pip install --quiet --require-hashes --no-deps -r "$RUNNER_TEMP/requirements.txt"
           python3 "$RUNNER_TEMP/publish_douwebot_review.py"
 
       - name: Remove douwebot label
