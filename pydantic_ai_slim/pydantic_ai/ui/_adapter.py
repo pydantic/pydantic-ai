@@ -2001,6 +2001,15 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         if not found:
             return conversation_not_found_response()
 
+        # Only a client-held history loads the client's messages on their own. The server-held paths load
+        # them against the stored history, where AG-UI fills in a tool result's call from it, so reading
+        # `messages` there would fail a valid request.
+        if adapter._client_holds_history:
+            try:
+                adapter.messages
+            except ValidationError as e:
+                return validation_error_response(e)
+
         return adapter.streaming_response(
             adapter.run_stream(
                 message_history=message_history,

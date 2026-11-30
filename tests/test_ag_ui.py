@@ -9017,6 +9017,35 @@ async def test_dispatch_request_returns_422_for_malformed_body() -> None:
     assert {'threadId', 'runId', 'content'} <= {error['loc'][-1] for error in errors}
 
 
+@pytest.mark.parametrize(('field', 'value'), [('identifier', {'x': 1}), ('vendor_metadata', 'x')])
+async def test_dispatch_request_returns_422_for_malformed_uploaded_file(field: str, value: object) -> None:
+    """A client's uploaded file field that fails validation when its messages load is answered with 422.
+
+    The file fails to load before `allow_uploaded_files` would drop it, so the closed gate doesn't change the answer.
+    """
+    agent = Agent(model=TestModel())
+    activity = ActivityMessage(
+        id='activity_1',
+        activity_type='pydantic_ai_uploaded_file',
+        content={'file_id': 'file-1', 'provider_name': 'openai', field: value},
+    )
+    body = create_input(activity, UserMessage(id='msg_1', content='hi')).model_dump_json(by_alias=True).encode()
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': body}
+
+    starlette_request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+
+    response = await AGUIAdapter.dispatch_request(starlette_request, agent=agent, preserve_file_data=True)
+
+    assert response.status_code == 422
+    assert response.media_type == 'application/json'
+    assert [error['loc'] for error in json.loads(bytes(response.body))] == [[field]]
+
+
 async def test_dispatch_request_returns_422_for_non_utf8_body() -> None:
     """A body that isn't decodable at all is answered with 422, not an unhandled error.
 
@@ -12901,6 +12930,48 @@ async def test_dispatch_request_forwards_manage_message_history():
     await response.stream_response(send)
 
     assert conversation_view(requests[-1]) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: and now?'])
+
+
+async def test_dispatch_request_server_message_history_runs_a_tool_result_only_turn():
+    """With the history on the server, `dispatch_request` runs a turn that sends only a frontend tool's result.
+
+    The result only loads against the call the stored history is waiting on, so the request is not rejected for
+    the client's messages failing to load on their own.
+    """
+    agent, requests, _ = server_history_agent()
+    location = Tool(name='get_location', description='Where the user is', parameters={'type': 'object'})
+    stored = await _server_history_turn(
+        agent, create_input(UserMessage(id='u1', content='where am I?'), tools=[location]), None
+    )
+    run_input = create_input(ToolMessage(id='t1', content='Paris', tool_call_id='loc-1'), tools=[location])
+    body = run_input.model_dump_json(by_alias=True).encode()
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': body}
+
+    request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+    response = await AGUIAdapter.dispatch_request(
+        request, agent=agent, message_history=stored, manage_message_history='server'
+    )
+    assert isinstance(response, StreamingResponse)
+
+    event_types: list[str] = []
+
+    async def send(data: MutableMapping[str, Any]) -> None:
+        if chunk := data.get('body'):
+            event_types.append(json.loads(chunk.decode('utf-8').removeprefix('data: '))['type'])
+
+    await response.stream_response(send)
+
+    assert event_types[0] == 'RUN_STARTED'
+    assert event_types[-1] == 'RUN_FINISHED'
+    assert 'RUN_ERROR' not in event_types
+    assert conversation_view(requests[-1]) == snapshot(
+        ['user-prompt: where am I?', 'call loc-1', 'return loc-1: Paris']
+    )
 
 
 async def test_rejected_response_is_named_by_a_custom_event_and_the_retry_gets_a_new_message():
