@@ -1,4 +1,4 @@
-"""C4's run-level transformations: a `ModelFallback` switch, compaction and history processors.
+"""C4's run-level transformations: a `FallbackModel` switch, compaction and history processors.
 
 `test_history_transformations.py` merges `RUN_LEVEL_TRANSFORMS` into its registry, so each one runs every case and
 probe through the same three checks as the cheap transforms there. Each one turns the case's native history into the

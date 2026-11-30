@@ -14,7 +14,7 @@ A guard keeps the registry complete: every function in Pydantic AI and Pydantic 
 transformation that breaks a check for a case is a known finding, a strict `xfail` linked to its issue in the
 transform's `exempt`, so the fix fails the suite until its entry is removed.
 
-The run-level transformations (a `ModelFallback` switch, compaction, history processors) live in
+The run-level transformations (a `FallbackModel` switch, compaction, history processors) live in
 `c4_transforms_runlevel.py`, which merges them into `TRANSFORMS`. Two of them rerun the case; the others transform its
 native history with the real strategy.
 """
@@ -665,11 +665,12 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         'PENDING: runs only when a pinned continuation fails after a suspended response, which the '
         '`model_fallback_switch` transform (a plain 503 on a tool turn) never produces'
     ),
-    'pydantic_ai_harness.compaction._summarizing_compaction.without_legacy_summaries': (
-        'PENDING: `summarizing` never reaches it: it runs only when an earlier summary is in the history'
-    ),
-    'pydantic_ai_harness.compaction._summary.without_summaries': (
-        'PENDING: `summarizing` never reaches it: it runs only when an earlier summary is in the history'
+    **dict.fromkeys(
+        [
+            'pydantic_ai_harness.compaction._summarizing_compaction.without_legacy_summaries',
+            'pydantic_ai_harness.compaction._summary.without_summaries',
+        ],
+        'PENDING: `summarizing` never reaches it: it runs only when an earlier summary is in the history',
     ),
     'pydantic_ai_harness.compaction._summarizing_compaction.SummarizingCompaction._kept_user_messages': (
         'PENDING: `summarizing` never reaches it: it runs only with `keep_user_messages=True`'
