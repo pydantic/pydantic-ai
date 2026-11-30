@@ -38,6 +38,7 @@ from pydantic_ai.capabilities import (
     LocalWorkspace,
     ModelFallback,
     ModelInstructions,
+    NativeCompaction,
     NativeTool,
     PrefixTools,
     RaiseContentFilterError,
@@ -87,7 +88,7 @@ from .capability_models import (
     noop_greet as _noop_greet,
     registered_capability_context as _registered_capability_context,
 )
-from .conftest import IsStr, iter_message_parts, remove_schema_descriptions, try_import
+from .conftest import iter_message_parts, remove_schema_descriptions, try_import
 
 _SEARCH_TOOLS_NAME = ToolSearch.function_tool_name
 
@@ -120,6 +121,7 @@ def test_capability_types() -> None:
             'MCP': MCP,
             'ModelFallback': ModelFallback,
             'ModelInstructions': ModelInstructions,
+            'NativeCompaction': NativeCompaction,
             'PrefixTools': PrefixTools,
             'ReinjectSystemPrompt': ReinjectSystemPrompt,
             'RetryOnModelErrors': RetryOnModelErrors,
@@ -162,7 +164,7 @@ async def test_instrumentation_removes_binary_content_from_nested_lists(
     spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
     tool_span = next(span for span in spans if span['name'] == 'execute_tool image_list')
     assert tool_span['attributes']['gen_ai.tool.call.result'] == snapshot(
-        [{'media_type': 'image/png', 'vendor_metadata': None, 'kind': 'binary', 'identifier': IsStr()}]
+        [{'type': 'blob', 'mime_type': 'image/png', 'modality': 'image'}]
     )
 
 
@@ -1413,6 +1415,7 @@ def test_model_json_schema_with_capabilities():
                             ],
                             'title': 'Thinking',
                         },
+                        'thinking_summary': {'title': 'Thinking Summary', 'type': 'boolean'},
                         'citations': {'title': 'Citations', 'type': 'boolean'},
                         'cache': {
                             'anyOf': [
@@ -2010,6 +2013,13 @@ def test_model_json_schema_with_capabilities():
                     'title': 'spec_ModelInstructions',
                     'type': 'object',
                 },
+                'spec_NativeCompaction': {
+                    'additionalProperties': False,
+                    'properties': {'NativeCompaction': {'$ref': '#/$defs/spec_params_NativeCompaction'}},
+                    'required': ['NativeCompaction'],
+                    'title': 'spec_NativeCompaction',
+                    'type': 'object',
+                },
                 'spec_ImageGeneration': {
                     'additionalProperties': False,
                     'properties': {'ImageGeneration': {'$ref': '#/$defs/spec_params_ImageGeneration'}},
@@ -2233,6 +2243,7 @@ def test_model_json_schema_with_capabilities():
                             ],
                             'title': 'Effort',
                         },
+                        'summary': {'anyOf': [{'type': 'boolean'}, {'type': 'null'}], 'title': 'Summary'},
                     },
                     'title': 'spec_params_Thinking',
                     'type': 'object',
@@ -2268,11 +2279,13 @@ def test_model_json_schema_with_capabilities():
                                         'ModelContextWindowExceededError',
                                         'ModelAuthenticationError',
                                         'ModelNotFoundError',
+                                        'ModelSchemaTooComplexError',
                                         'ModelRequestTimeout',
                                         'ModelEmptyResponseError',
                                         'ModelInvalidResponseError',
                                         'ContentFilterError',
                                         'OutputTokenLimitExceeded',
+                                        'UnsupportedSettingWarning',
                                     ],
                                     'type': 'string',
                                 },
@@ -2292,11 +2305,13 @@ def test_model_json_schema_with_capabilities():
                                             'ModelContextWindowExceededError',
                                             'ModelAuthenticationError',
                                             'ModelNotFoundError',
+                                            'ModelSchemaTooComplexError',
                                             'ModelRequestTimeout',
                                             'ModelEmptyResponseError',
                                             'ModelInvalidResponseError',
                                             'ContentFilterError',
                                             'OutputTokenLimitExceeded',
+                                            'UnsupportedSettingWarning',
                                         ],
                                         'type': 'string',
                                     },
@@ -2325,6 +2340,17 @@ def test_model_json_schema_with_capabilities():
                     },
                     'required': ['instructions'],
                     'title': 'spec_params_ModelInstructions',
+                    'type': 'object',
+                },
+                'spec_params_NativeCompaction': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
+                        'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
+                        'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
+                        'focus_as_system_prompt': {'title': 'Focus As System Prompt', 'type': 'boolean'},
+                    },
+                    'title': 'spec_params_NativeCompaction',
                     'type': 'object',
                 },
                 'spec_params_ImageGeneration': {
@@ -2525,6 +2551,7 @@ def test_model_json_schema_with_capabilities():
                                         'ModelContextWindowExceededError',
                                         'ModelAuthenticationError',
                                         'ModelNotFoundError',
+                                        'ModelSchemaTooComplexError',
                                         'ModelRequestTimeout',
                                         'ModelEmptyResponseError',
                                         'ModelInvalidResponseError',
@@ -2549,6 +2576,7 @@ def test_model_json_schema_with_capabilities():
                                             'ModelContextWindowExceededError',
                                             'ModelAuthenticationError',
                                             'ModelNotFoundError',
+                                            'ModelSchemaTooComplexError',
                                             'ModelRequestTimeout',
                                             'ModelEmptyResponseError',
                                             'ModelInvalidResponseError',
@@ -2601,6 +2629,8 @@ def test_model_json_schema_with_capabilities():
                                 {'$ref': '#/$defs/spec_ModelFallback'},
                                 {'$ref': '#/$defs/short_spec_ModelInstructions'},
                                 {'$ref': '#/$defs/spec_ModelInstructions'},
+                                {'const': 'NativeCompaction', 'type': 'string'},
+                                {'$ref': '#/$defs/spec_NativeCompaction'},
                                 {'$ref': '#/$defs/spec_PrefixTools'},
                                 {'const': 'ReinjectSystemPrompt', 'type': 'string'},
                                 {'$ref': '#/$defs/spec_ReinjectSystemPrompt'},
@@ -2884,6 +2914,8 @@ def test_model_json_schema_with_capabilities():
                             {'$ref': '#/$defs/spec_ModelFallback'},
                             {'$ref': '#/$defs/short_spec_ModelInstructions'},
                             {'$ref': '#/$defs/spec_ModelInstructions'},
+                            {'const': 'NativeCompaction', 'type': 'string'},
+                            {'$ref': '#/$defs/spec_NativeCompaction'},
                             {'$ref': '#/$defs/spec_PrefixTools'},
                             {'const': 'ReinjectSystemPrompt', 'type': 'string'},
                             {'$ref': '#/$defs/spec_ReinjectSystemPrompt'},
@@ -3412,7 +3444,7 @@ def test_from_file_without_model(tmp_path: Path):
 
 class TestRunWithSpecAdditional:
     async def test_run_with_spec_and_run_instructions_merged(self):
-        """When run() passes both instructions and spec instructions, they merge."""
+        """When run() passes both instructions and spec instructions, they merge, the run's first."""
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             instructions = next(
@@ -3427,8 +3459,7 @@ class TestRunWithSpecAdditional:
             spec={'instructions': 'spec instructions'},
             instructions='run instructions',
         )
-        assert 'run instructions' in result.output
-        assert 'spec instructions' in result.output
+        assert result.output == 'instructions: run instructions\n\nspec instructions'
 
     async def test_run_with_spec_metadata_only(self):
         """Spec metadata is used when run() doesn't pass metadata."""
@@ -3489,7 +3520,7 @@ class TestRunWithSpecAdditional:
 
 class TestOverrideWithSpecAdditional:
     async def test_override_with_spec_name(self):
-        """Override with spec providing agent name."""
+        """Override with spec providing agent name; an explicit `name=` wins over the spec's."""
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             return make_text_response('ok')
@@ -3502,16 +3533,26 @@ class TestOverrideWithSpecAdditional:
         assert result.output == 'ok'
         assert agent.name == 'original'
 
+        with agent.override(spec={'name': 'spec-name'}, name='explicit-name'):
+            assert agent.name == 'explicit-name'
+
     async def test_override_with_spec_model(self):
-        """Override with spec providing model."""
+        """Override with spec providing model; an explicit `model=` wins over the spec's."""
         agent = Agent('test', name='test-agent')
 
         with agent.override(spec={'model': 'test'}):
             result = await agent.run('hello')
         assert result.output == 'success (no tool calls)'
 
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return make_text_response('from explicit model')
+
+        with agent.override(spec={'model': 'test'}, model=FunctionModel(model_fn)):
+            result = await agent.run('hello')
+        assert result.output == 'from explicit model'
+
     async def test_override_with_spec_model_settings(self):
-        """Override with spec providing model_settings."""
+        """Override with spec providing model_settings; an explicit `model_settings=` wins over the spec's."""
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             max_tokens = info.model_settings.get('max_tokens') if info.model_settings else None
@@ -3523,8 +3564,12 @@ class TestOverrideWithSpecAdditional:
             result = await agent.run('hello')
         assert 'max_tokens=42' in result.output
 
+        with agent.override(spec={'model_settings': {'max_tokens': 42}}, model_settings={'max_tokens': 7}):
+            result = await agent.run('hello')
+        assert 'max_tokens=7' in result.output
+
     async def test_override_with_spec_metadata(self):
-        """Override with spec providing metadata."""
+        """Override with spec providing metadata; an explicit `metadata=` wins over the spec's."""
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             return make_text_response('ok')
@@ -3534,6 +3579,10 @@ class TestOverrideWithSpecAdditional:
         with agent.override(spec={'metadata': {'env': 'test'}}):
             result = await agent.run('hello')
         assert result.metadata == {'env': 'test'}
+
+        with agent.override(spec={'metadata': {'env': 'test'}}, metadata={'env': 'explicit'}):
+            result = await agent.run('hello')
+        assert result.metadata == {'env': 'explicit'}
 
 
 # --- Capability construction tests ---
