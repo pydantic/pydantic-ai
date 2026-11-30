@@ -46,6 +46,14 @@ def command_name() -> str:
     return _COMMANDS[tool_distribution()]
 
 
+def agent_name() -> str:
+    """The name integrations such as herdr show for the running agent: `pax`, also under the `clai2` command.
+
+    A distribution of Pax that ships under its own name replaces this function, as it replaces `command_name`.
+    """
+    return 'pax'
+
+
 def tool_extras() -> tuple[str, ...]:
     """The extras this `uv tool` environment installed Pax with, such as `groq` from `pydantic-ai-pax[groq]`.
 
