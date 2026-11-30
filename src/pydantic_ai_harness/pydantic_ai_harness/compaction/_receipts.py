@@ -14,6 +14,7 @@ much, and the run handle. Never the summary, the user's words, a tool's output o
 
 from __future__ import annotations
 
+import re
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
@@ -68,6 +69,15 @@ def discover_transcript_handle(ctx: RunContext[AgentDepsT]) -> str | None:
 # ---------------------------------------------------------------------------
 
 
+_HANDLE_PATTERN = re.compile(r'[A-Za-z0-9._:/-]{1,200}')
+"""The handles a receipt states: identifier-shaped, like a `StepPersistence` run id.
+
+The receipt speaks in the application's voice, and a handle can come from outside the application's own wording,
+such as a `run_id` an app takes from a client's thread id or a capability with less authority. Anything else is left
+out of the receipt's text, so it can't say something in that voice; the receipt's span event still records it.
+"""
+
+
 def format_receipt(
     *,
     dropped_messages: int,
@@ -80,7 +90,8 @@ def format_receipt(
 
     No timestamp is included -- the output is a pure function of the arguments. *has_summary*
     tells the truth about what survived: a summarizing strategy leaves a summary the model can
-    read (secondhand), while a drop-only strategy leaves nothing, so the caveat differs.
+    read (secondhand), while a drop-only strategy leaves nothing, so the caveat differs. A *handle* that isn't
+    identifier-shaped is left out (see `_HANDLE_PATTERN`).
     """
     if has_summary:
         core = (
@@ -92,7 +103,7 @@ def format_receipt(
             f'was dropped by {by}. That context is no longer in the window; '
             're-verify critical facts against primary sources.'
         )
-    transcript = f' Persisted run handle: {handle}.' if handle else ''
+    transcript = f' Persisted run handle: {handle}.' if handle and _HANDLE_PATTERN.fullmatch(handle) else ''
     return f'{_RECEIPT_MARKER} ({dropped_messages} messages, ~{dropped_tokens} tokens) {core}{transcript}]'
 
 
