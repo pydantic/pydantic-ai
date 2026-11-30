@@ -4112,7 +4112,12 @@ async def test_run_stream_closes_call_skipped_after_final_result_with_input_erro
         [
             {'type': 'start'},
             {'type': 'start-step'},
-            {'type': 'tool-input-start', 'toolCallId': 'output_call', 'toolName': 'final_result'},
+            {
+                'type': 'tool-input-start',
+                'toolCallId': 'output_call',
+                'toolName': 'final_result',
+                'providerMetadata': {'pydantic_ai': {'tool_kind': 'output'}},
+            },
             {'type': 'tool-input-delta', 'toolCallId': 'output_call', 'inputTextDelta': '{"response": "done"}'},
             {'type': 'tool-input-start', 'toolCallId': 'skipped_call', 'toolName': 'my_tool'},
             {'type': 'tool-input-delta', 'toolCallId': 'skipped_call', 'inputTextDelta': '{"query": "hi"}'},
@@ -4121,6 +4126,7 @@ async def test_run_stream_closes_call_skipped_after_final_result_with_input_erro
                 'toolCallId': 'output_call',
                 'toolName': 'final_result',
                 'input': {'response': 'done'},
+                'providerMetadata': {'pydantic_ai': {'tool_kind': 'output'}},
             },
             {'type': 'tool-output-available', 'toolCallId': 'output_call', 'output': 'Final result processed.'},
             {
@@ -4167,6 +4173,7 @@ async def test_run_stream_call_skipped_after_final_result_v5():
                 'toolCallId': 'output_call',
                 'toolName': 'final_result',
                 'input': {'response': 'done'},
+                'providerMetadata': {'pydantic_ai': {'tool_kind': 'output'}},
             },
             {'type': 'tool-output-available', 'toolCallId': 'output_call', 'output': 'Final result processed.'},
             {
@@ -4213,14 +4220,19 @@ async def test_run_stream_closes_output_call_skipped_after_final_result_with_inp
 
     assert [e for e in events if not isinstance(e, str) and e.get('toolCallId') == 'skipped_output'] == snapshot(
         [
-            {'type': 'tool-input-start', 'toolCallId': 'skipped_output', 'toolName': 'final_result'},
+            {
+                'type': 'tool-input-start',
+                'toolCallId': 'skipped_output',
+                'toolName': 'final_result',
+                'providerMetadata': {'pydantic_ai': {'tool_kind': 'output'}},
+            },
             {'type': 'tool-input-delta', 'toolCallId': 'skipped_output', 'inputTextDelta': '{"response": "again"}'},
             {
                 'type': 'tool-input-error',
                 'toolCallId': 'skipped_output',
                 'toolName': 'final_result',
                 'input': {'response': 'again'},
-                'providerMetadata': {'pydantic_ai': {'outcome': 'success'}},
+                'providerMetadata': {'pydantic_ai': {'tool_kind': 'output', 'outcome': 'success'}},
                 'errorText': 'Output tool not used - a final result was already processed.',
             },
         ]
@@ -4248,6 +4260,7 @@ async def test_run_stream_output_call_skipped_after_final_result_v5():
                 'toolCallId': 'skipped_output',
                 'toolName': 'final_result',
                 'input': {'response': 'again'},
+                'providerMetadata': {'pydantic_ai': {'tool_kind': 'output'}},
             },
             {
                 'type': 'tool-output-available',
