@@ -69,6 +69,7 @@ def test_xai_provider_forwards_metadata(captured_client_kwargs: list[dict[str, o
 
     assert provider.client is not None  # triggers lazy client creation
     assert captured_client_kwargs == [{'api_key': 'api-key', 'metadata': (('x-grok-conv-id', 'test-conv-id'),)}]
+    assert provider.metadata == (('x-grok-conv-id', 'test-conv-id'),)
 
 
 def test_xai_provider_omits_unset_client_kwargs(captured_client_kwargs: list[dict[str, object]]) -> None:
@@ -76,6 +77,7 @@ def test_xai_provider_omits_unset_client_kwargs(captured_client_kwargs: list[dic
 
     assert provider.client is not None  # triggers lazy client creation
     assert captured_client_kwargs == [{'api_key': 'api-key'}]
+    assert provider.metadata == ()
 
 
 def test_xai_model_profile():

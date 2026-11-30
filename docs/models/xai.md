@@ -106,23 +106,31 @@ A client you pass as `xai_client` is yours to close, for example with `async wit
 
 ## Cache sticky routing {#cache-sticky-routing}
 
-You can attach gRPC `metadata` to every request the provider's client makes. The canonical use is xAI prompt-cache sticky routing, which pins a conversation to a cache node via an `x-grok-conv-id` so repeated prefixes are served from cache instead of reprocessed:
+xAI caches prompts automatically, but a cached prefix lives on one server. Requests that carry the same routing key, sent as `x-grok-conv-id` gRPC metadata, go to the same server, so a conversation can read the instructions and tools that another conversation already cached there. See xAI's docs on [maximizing cache hits](https://docs.x.ai/developers/advanced-api-usage/prompt-caching/maximizing-cache-hits).
+
+[`XaiModel`][pydantic_ai.models.xai.XaiModel] sends a key by default. It's derived from the model name, the static instructions and the tool definitions, so every conversation of an agent shares a key and agents with different instructions or tools don't. [Dynamic instructions](../agent.md#instructions) are left out, so they don't change it. A request without instructions or tools gets no key.
+
+To use your own key, for example one per tenant so tenants don't share a cache server, or to send none, set [`xai_prompt_cache_key`][pydantic_ai.models.xai.XaiModelSettings.xai_prompt_cache_key]:
 
 ```python
 from pydantic_ai import Agent
-from pydantic_ai.models.xai import XaiModel
-from pydantic_ai.providers.xai import XaiProvider
+from pydantic_ai.models.xai import XaiModel, XaiModelSettings
 
-provider = XaiProvider(
-    api_key='your-api-key',
-    metadata=(('x-grok-conv-id', 'my-conversation-id'),),
+model = XaiModel('{{ xai:medium.name }}')
+agent = Agent(model, instructions='You are a support agent for Acme.')
+tenant_agent = Agent(
+    model,
+    instructions='You are a support agent for Acme.',
+    model_settings=XaiModelSettings(xai_prompt_cache_key='support-agent:tenant-123'),
 )
-model = XaiModel('{{ xai:medium.name }}', provider=provider)
-agent = Agent(model)
-...
+keyless_agent = Agent(model, model_settings=XaiModelSettings(xai_prompt_cache_key=False))
 ```
 
-`metadata` is a sequence of `(key, value)` string tuples forwarded verbatim to the underlying `xai_sdk.AsyncClient`, so the xAI SDK's own documentation on [maximizing cache hits](https://docs.x.ai/developers/advanced-api-usage/prompt-caching/maximizing-cache-hits) applies. Because it is client-scoped, it applies to *every* request made through the provider — a provider configured with a fixed `x-grok-conv-id` must not be shared between unrelated conversations, or those conversations will collide on the same cache node. Use a separate provider per conversation when the metadata is conversation-specific. Like `api_host` and `timeout`, it is omitted when left unset and ignored when a custom `xai_sdk.AsyncClient` is passed.
+A key you set wins. `XaiModel` also derives none when the provider's client sends `x-grok-conv-id` itself: when it was given in `XaiProvider(metadata=...)`, or when you passed your own `xai_client`, whose metadata `XaiModel` can't see. With your own client, set `xai_prompt_cache_key` to send a key.
+
+The xAI SDK only sets gRPC metadata for a whole client, so `XaiModel` adds the key through an SDK internal that's checked against the `xai-sdk` versions Pydantic AI supports. On another version, the request goes out without the key, with a warning if you set `xai_prompt_cache_key`.
+
+`XaiProvider(metadata=...)` attaches gRPC metadata to every request the provider's client makes. It's a sequence of `(key, value)` string tuples forwarded verbatim to the underlying `xai_sdk.AsyncClient`. Like `api_host` and `timeout`, it is omitted when left unset and ignored when a custom `xai_sdk.AsyncClient` is passed.
 
 ## SDK retries {#sdk-retries}
 

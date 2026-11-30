@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import re
+import warnings
 from collections import defaultdict
 from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
@@ -90,11 +92,14 @@ from ._tool_choice import resolve_tool_choice, support_tool_forcing, tool_forcin
 
 try:
     import grpc
+    import xai_sdk
     import xai_sdk.chat as chat_types
     from xai_sdk import AsyncClient
     from xai_sdk.chat import assistant, file, image, required_tool, system, tool, tool_result, user
     from xai_sdk.proto import chat_pb2, sample_pb2, usage_pb2
     from xai_sdk.tools import code_execution, collections_search, get_tool_call_type, mcp, web_search, x_search
+
+    from ..providers.xai import XaiProvider
 except ImportError as _import_error:
     raise ImportError(
         'Please install `xai-sdk` to use the xAI model, '
@@ -359,6 +364,26 @@ class XaiModelSettings(ModelSettings, total=False):
     Forwarded to `chat.create(agent_count=...)`. Documented values are `4` and `16`; more
     agents increase token usage and latency. Only affects multi-agent models; other models
     ignore it. The multi-agent API is in beta, so the accepted values may change.
+    """
+
+    xai_prompt_cache_key: str | Literal[False]
+    """The key xAI routes the request to a prompt-cache server by, sent as `x-grok-conv-id` gRPC metadata.
+
+    Requests with the same key go to the same server, so a new conversation can read the prefix (instructions and
+    tools) that earlier conversations cached there. See
+    [xAI's prompt-caching docs](https://docs.x.ai/developers/advanced-api-usage/prompt-caching/maximizing-cache-hits).
+
+    When unset, `XaiModel` derives a key from the model name, the static (not
+    [`dynamic`][pydantic_ai.messages.InstructionPart.dynamic]) instructions and the tool definitions, so every
+    conversation of an agent shares one key and unrelated agents don't. It derives none for a request without
+    instructions or tools, or when the [`XaiProvider`][pydantic_ai.providers.xai.XaiProvider] was given an
+    `x-grok-conv-id` in its `metadata` or was built from a pre-configured `xai_client`, whose metadata it can't see.
+
+    Set a string to use your own key, for example to keep tenants apart, or `False` to send none.
+
+    The xAI SDK has no per-request metadata, so the key relies on an SDK internal that's checked against the
+    `xai-sdk` versions Pydantic AI supports. If it's missing, the request goes out without the key, with a warning
+    when the key was set here.
     """
 
 
@@ -1004,8 +1029,7 @@ class XaiModel(Model[AsyncClient]):
         use_encrypted_content = model_settings.get('xai_include_encrypted_content') or False
         include = self._map_include_options(model_settings, model_request_parameters)
 
-        # Create and return chat instance
-        return self._provider.client.chat.create(
+        chat = self._provider.client.chat.create(
             model=self._model_name,
             messages=xai_messages,
             tools=tools_param,
@@ -1015,6 +1039,34 @@ class XaiModel(Model[AsyncClient]):
             include=include,
             **xai_settings,
         )
+        self._route_to_prompt_cache(chat, model_settings, model_request_parameters)
+        return chat
+
+    def _route_to_prompt_cache(
+        self, chat: Any, model_settings: XaiModelSettings, model_request_parameters: ModelRequestParameters
+    ) -> None:
+        """Make `chat` send the `xai_prompt_cache_key` the user set, or else the one derived for the request."""
+        key = model_settings.get('xai_prompt_cache_key')
+        if key is None:
+            if (derived_key := self._derived_prompt_cache_key(model_request_parameters)) is not None:
+                _send_prompt_cache_key(chat, derived_key, explicit=False)
+        elif key is not False:
+            _send_prompt_cache_key(chat, key, explicit=True)
+
+    def _derived_prompt_cache_key(self, model_request_parameters: ModelRequestParameters) -> str | None:
+        """The prompt-cache routing key for a request whose `xai_prompt_cache_key` isn't set, or `None` to send none.
+
+        The key identifies the request's static prefix, so every conversation of an agent shares it and unrelated
+        agents don't. It comes from the request parameters, not the mapped messages, so a request that continues from
+        a stored response, and doesn't resend the instructions, keeps the same key.
+        """
+        provider = self._provider
+        # Leave the key to an `x-grok-conv-id` the provider's client sends; one built elsewhere might send it too.
+        if not isinstance(provider, XaiProvider) or provider.metadata is None:
+            return None
+        if any(key.lower() == _CACHE_KEY_METADATA for key, _ in provider.metadata):
+            return None
+        return _prefix_cache_key(self._model_name, model_request_parameters)
 
     @staticmethod
     def _map_include_options(
@@ -1503,6 +1555,81 @@ class XaiStreamedResponse(StreamedResponse):
     def timestamp(self) -> datetime:
         """Get the timestamp of the response."""
         return self._timestamp
+
+
+def _prefix_cache_key(model_name: str, model_request_parameters: ModelRequestParameters) -> str | None:
+    """A key naming the static prefix of a request: the model, the static instructions and the tool definitions.
+
+    Every tool the agent has counts, revealed or not, so the key doesn't change as tools are revealed. `None` when
+    there are no instructions or tools, so requests with nothing in common don't share a key.
+    """
+    instructions = [part.content for part in model_request_parameters.instruction_parts or () if not part.dynamic]
+    tools = [
+        [tool_def.name, tool_def.description, tool_def.parameters_json_schema]
+        for tool_def in model_request_parameters.tool_defs.values()
+    ]
+    native_tools = [native_tool.kind for native_tool in model_request_parameters.native_tools]
+    if not instructions and not tools and not native_tools:
+        return None
+    prefix = json.dumps([model_name, instructions, tools, native_tools], sort_keys=True, default=str)
+    return f'pai-{hashlib.sha256(prefix.encode()).hexdigest()[:16]}'
+
+
+_CACHE_KEY_METADATA = 'x-grok-conv-id'
+"""The gRPC metadata key xAI routes a request to a prompt-cache server by, the same as `prompt_cache_key` over HTTP."""
+
+_STUB_SDK_VERSIONS = ((1, 21), (2, 0))
+"""The `xai-sdk` versions, from inclusive to exclusive, whose `Chat` sends its requests through `Chat._stub`."""
+
+_STUB_CALLS = ('GetCompletion', 'GetCompletionChunk')
+"""The stub calls `Chat.sample()` and `Chat.stream()` make."""
+
+
+def _stub_sdk_supported() -> bool:
+    """Whether the installed `xai-sdk` is one whose `Chat._stub` Pydantic AI was checked against."""
+    low, high = _STUB_SDK_VERSIONS
+    version = re.match(r'(\d+)\.(\d+)', xai_sdk.__version__)
+    return version is not None and low <= (int(version[1]), int(version[2])) < high
+
+
+def _send_prompt_cache_key(chat: Any, key: str, *, explicit: bool) -> None:
+    """Make `chat` send `key` as `x-grok-conv-id` metadata with its request.
+
+    The xAI SDK sets gRPC metadata per client only, so this wraps the SDK's private `Chat._stub`, the one place Pydantic
+    AI relies on it. It does so only for the `xai-sdk` versions it was checked against and when the stub has the calls
+    `Chat.sample()` and `Chat.stream()` make; otherwise the request goes out without the key, with a warning when the
+    user set it.
+    """
+    stub = getattr(chat, '_stub', None)
+    if _stub_sdk_supported() and all(callable(getattr(stub, call, None)) for call in _STUB_CALLS):
+        chat._stub = _CacheKeyStub(stub, ((_CACHE_KEY_METADATA, key),))
+    elif explicit:
+        warnings.warn(
+            f'`xai_prompt_cache_key` was not sent: Pydantic AI sends it through an `xai-sdk` internal that this client'
+            f" or `xai-sdk` {xai_sdk.__version__} lacks. Set `x-grok-conv-id` in the client's `metadata` instead.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+
+class _CacheKeyStub:
+    """An `xai_sdk` chat stub that adds metadata to the calls `Chat.sample()` and `Chat.stream()` make."""
+
+    def __init__(self, stub: Any, metadata: tuple[tuple[str, str], ...]) -> None:
+        self._stub = stub
+        self._metadata = metadata
+
+    def _with_metadata(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        return {**kwargs, 'metadata': (*(kwargs.get('metadata') or ()), *self._metadata)}
+
+    def GetCompletion(self, request: Any, **kwargs: Any) -> Any:
+        return self._stub.GetCompletion(request, **self._with_metadata(kwargs))
+
+    def GetCompletionChunk(self, request: Any, **kwargs: Any) -> Any:
+        return self._stub.GetCompletionChunk(request, **self._with_metadata(kwargs))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stub, name)
 
 
 def _map_json_schema(o: OutputObjectDefinition) -> chat_pb2.ResponseFormat:

@@ -94,6 +94,15 @@ class XaiProvider(Provider[AsyncClient]):
         """
         return self._api_host
 
+    @property
+    def metadata(self) -> tuple[tuple[str, str], ...] | None:
+        """The gRPC `metadata` this provider was configured with, or `None` when it was built from a pre-configured `xai_client`.
+
+        The gRPC `AsyncClient` doesn't expose its metadata. [`XaiModel`][pydantic_ai.models.xai.XaiModel] reads this
+        to tell whether an `x-grok-conv-id` is already set before it derives a prompt-cache routing key.
+        """
+        return self._metadata
+
     @staticmethod
     def model_profile(model_name: str) -> ModelProfile | None:
         return grok_model_profile(model_name)
@@ -135,11 +144,10 @@ class XaiProvider(Provider[AsyncClient]):
                 not supported and has no effect.
             metadata: gRPC metadata to attach to every request the xAI SDK client makes, forwarded to
                 [`xai_sdk.AsyncClient`][xai_sdk.AsyncClient]. This is client-scoped, not per-request, so it applies
-                to every request made through the provider. The canonical use is xAI prompt-cache sticky routing via
-                `metadata=(('x-grok-conv-id', '<conversation-id>'),)`; see the
-                [xAI prompt-caching docs](https://docs.x.ai/developers/advanced-api-usage/prompt-caching/maximizing-cache-hits).
-                Because it is client-scoped, a provider configured with conversation-specific metadata (e.g. a fixed
-                `x-grok-conv-id`) must not be shared between unrelated conversations. Ignored when `xai_client` is
+                to every request made through the provider. To route requests to xAI's prompt cache, use the
+                [`xai_prompt_cache_key`][pydantic_ai.models.xai.XaiModelSettings.xai_prompt_cache_key] setting
+                instead, which [`XaiModel`][pydantic_ai.models.xai.XaiModel] sends per request; an `x-grok-conv-id`
+                set here takes precedence over the key `XaiModel` derives by default. Ignored when `xai_client` is
                 passed.
             xai_client: An existing `xai_sdk.AsyncClient` to use. This takes precedence over `api_key`, `api_host`,
                 `timeout`, and `metadata`.
@@ -153,6 +161,9 @@ class XaiProvider(Provider[AsyncClient]):
         # `_api_key`, left `None` when a pre-configured `xai_client` was passed: the client takes
         # precedence and the ignored `api_host` argument must not make the realtime model fail.
         self._api_host: str | None = None
+        # Retained so `XaiModel` can leave the prompt-cache routing key to an `x-grok-conv-id` set here. `None` when a
+        # pre-configured `xai_client` was passed, since its metadata isn't exposed.
+        self._metadata: tuple[tuple[str, str], ...] | None = None
         if xai_client is not None:
             self._client = xai_client
         else:
@@ -164,6 +175,7 @@ class XaiProvider(Provider[AsyncClient]):
                 )
             self._api_key = api_key
             self._api_host = api_host
+            self._metadata = metadata or ()
             client_kwargs: dict[str, str | float | tuple[tuple[str, str], ...]] = {'api_key': api_key}
             if api_host is not None:
                 client_kwargs['api_host'] = api_host
