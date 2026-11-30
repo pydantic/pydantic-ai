@@ -197,6 +197,16 @@ class TestMinimal:
         cli.run()
         assert seen == [(MINIMAL_PLUGINS, ['scanner'])]
 
+    async def test_adding_a_plugin_loads_it_during_a_limited_launch(self, tmp_path: Path) -> None:
+        store = SettingsStore(tmp_path / 'config.db')
+        text = await _start(
+            store,
+            keys='/plugins add scanner tests.pax.own_plugin_fixture:Scanner\r/plugins list\r',
+            only_plugins=frozenset({'ask_user'}),
+        )
+        assert 'scanner: tests.pax.own_plugin_fixture:Scanner (enabled, loaded)' in text
+        assert [saved.id for saved in store.plugins()] == ['scanner']
+
     async def test_enabling_a_held_off_built_in_saves_nothing(self, tmp_path: Path) -> None:
         store = SettingsStore(tmp_path / 'config.db')
         text = await _start(store, keys='/plugins enable ask_user\r/plugins list\r', only_plugins=frozenset())
