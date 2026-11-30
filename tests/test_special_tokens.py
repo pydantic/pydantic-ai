@@ -943,7 +943,7 @@ async def test_a_new_part_flushes_only_the_text_parts_fed_since_the_last_one(par
 
 
 async def test_text_held_in_two_parts_is_sent_in_part_order():
-    """Whichever part was fed last.
+    """Held text goes out in part order, whichever part was fed last.
 
     No `FunctionModel` streams more than one text part, so the restorer gets the events directly.
     """

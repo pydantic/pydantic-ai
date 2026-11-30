@@ -8035,6 +8035,15 @@ async def test_part_ends_after_a_tool_call_that_never_got_a_name(special_tokens:
     )
 
 
+PART_END_RESTORE_CALLS: dict[tuple[int, bool], int] = {
+    (50, False): 0,
+    (50, True): 50,
+    (100, False): 0,
+    (100, True): 100,
+}
+"""`restore_part_so_far` calls by `(tool_calls, special_tokens)`: one per part end with the restorer, none without."""
+
+
 @pytest.mark.parametrize('special_tokens', [False, True])
 @pytest.mark.parametrize('tool_calls', [50, 100])
 async def test_part_ends_read_only_the_part_that_ended(tool_calls: int, special_tokens: bool):
@@ -8062,4 +8071,4 @@ async def test_part_ends_read_only_the_part_that_ended(tool_calls: int, special_
                 pass
 
     assert get_parts.call_count == 0
-    assert restore_part_so_far.call_count == (tool_calls if special_tokens else 0)
+    assert restore_part_so_far.call_count == PART_END_RESTORE_CALLS[(tool_calls, special_tokens)]
