@@ -1190,6 +1190,7 @@ CASES: dict[str, CapabilityCase] = {
         build=_workspace(lambda: SmartSearch(model=TestModel())),
         calls=Calls((('smart_search', {'query': 'parse the config'}),), build=_smart_search),
         durable_steps=DurableSteps(
+            requests=('smart_search.judge',),
             dbos=(*_workspace_steps(6), 'capability__smart_search.judge'),
             temporal=('capability__workspace__call', 'toolset__smart_search__call_tool'),
         ),
