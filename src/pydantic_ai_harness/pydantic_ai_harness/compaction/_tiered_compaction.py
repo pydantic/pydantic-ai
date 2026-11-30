@@ -8,11 +8,11 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
+from pydantic_ai_harness.compaction._nested import ComposingCompaction, error_type_name, matches
 from pydantic_ai_harness.compaction._pinning import reinject_pinned
 from pydantic_ai_harness.compaction._receipts import (
     drain_receipts,
@@ -27,7 +27,6 @@ from pydantic_ai_harness.compaction._shared import (
     context_for_request,
     estimate_context_tokens,
     estimate_token_count,
-    has_durable_operations,
     record_compaction_reclaim,
     record_failed_compaction,
     record_span_attributes,
@@ -43,7 +42,7 @@ _escalating: ContextVar[bool] = ContextVar('pydantic_ai_harness.compaction.escal
 
 
 @dataclass
-class TieredCompaction(AbstractCapability[AgentDepsT]):
+class TieredCompaction(ComposingCompaction[AgentDepsT]):
     """Escalation orchestrator over a sequence of compaction strategies.
 
     Runs each tier in order, re-measuring the token count after each, and stops as soon as
@@ -58,12 +57,12 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
     moves on to the next tier; other exceptions propagate. A direct `compact` call lets
     every exception propagate.
 
-    Under durable execution, when a tier has durable operations of its own (the summary call of
-    `SummarizingCompaction`), the tiers run as this capability's `compact` operation, because a
-    tier is not registered on the agent and its own operations do not bind. Under Temporal that
-    is an activity, whose context omits `tracer` and `capabilities`, so a tier that reads them
-    (`RelevanceCompaction`, or `receipts=True` on a summarizing or sliding-window tier) fails
-    there. Tiers without durable operations run in workflow code, as before.
+    Under durable execution, a tier with durable operations of its own (`SummarizingCompaction`,
+    `RelevanceCompaction`) runs as this capability's `compact_strategy` operation, because a tier
+    is not registered on the agent and its own operations do not bind; that needs an explicit `id`.
+    Under Temporal that is an activity, whose context omits `tracer` and `capabilities`, so
+    `RelevanceCompaction` or `receipts=True` on a summarizing tier fails there. Every other tier
+    runs in workflow code.
 
     Example:
         ```python
@@ -136,9 +135,6 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
     model; `FallbackCompaction.fallback_on` uses the same selection.
     """
 
-    # Override the inherited default ID because durable-operation recovery needs a stable identity.
-    id: str | None = field(default='tiered_compaction', kw_only=True)
-
     def __post_init__(self) -> None:
         if not self.tiers:
             raise ValueError('tiers must not be empty.')
@@ -166,6 +162,16 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
             self,
             tiers=[tier.with_focus(focus) if isinstance(tier, SupportsFocus) else tier for tier in self.tiers],
         )
+
+    def _nested_strategies(self) -> Sequence[CompactionStrategy[AgentDepsT]]:
+        return self.tiers
+
+    def _handled_errors(self) -> tuple[type[Exception], ...]:
+        return self.skip_on
+
+    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Under durable execution, require an `id` to record a tier with durable operations under."""
+        self._check_durable_id(ctx)
 
     def _target(self, model: AbstractModel | str) -> int | None:
         """Absolute token target, resolved against *model* when expressed as a fraction.
@@ -196,10 +202,7 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
         # understates the reclaim and escalates a tier early -- the cheap direction.
         baseline = estimate_context_tokens(messages, self.tokenizer, model_request_parameters=model_request_parameters)
         nested = _escalating.get()
-        if any(has_durable_operations(tier) for tier in self.tiers):
-            messages, estimate = await self._run_tiers_durably(ctx, messages, target, baseline, bool(skip_on))
-        else:
-            messages, estimate = await self._run_tiers(messages, ctx, target, baseline, skip_on)
+        messages, estimate = await self._run_tiers(messages, ctx, target, baseline, skip_on)
         if estimate > target and not nested:
             # Every tier ran and the history is still over target: what the tiers keep (a `keep_tokens`
             # floor, the first user message, the current turn) costs more than the target allows.
@@ -218,19 +221,6 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
             )
         return messages
 
-    @durable_operation('compact')
-    async def _run_tiers_durably(
-        self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage], target: int, baseline: int, skip: bool
-    ) -> tuple[list[ModelMessage], int]:
-        """The tiers' result and its estimate, as a durable operation of this capability.
-
-        A tier is not registered on the agent, so a durable operation of its own (the summary call
-        of `SummarizingCompaction`) does not bind; this one does, and the tiers run inline within
-        it, so a replay reuses the recorded history instead of calling a model again. *skip*
-        selects `skip_on`, which is not serializable, as the exceptions to skip a tier on.
-        """
-        return await self._run_tiers(messages, ctx, target, baseline, self.skip_on if skip else ())
-
     async def _run_tiers(
         self,
         messages: list[ModelMessage],
@@ -245,10 +235,10 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
         estimate = baseline
         token = _escalating.set(True)
         try:
-            for tier in self.tiers:
+            for index in range(len(self.tiers)):
                 if estimate <= target:
                     break
-                compacted = await self._run_tier(tier, messages, ctx, skip_on)
+                compacted = await self._run_tier(index, messages, ctx, skip_on)
                 if compacted is None:
                     continue
                 # Before the next stop decision, so escalation measures the history it would return.
@@ -267,22 +257,32 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
 
     async def _run_tier(
         self,
-        tier: CompactionStrategy[AgentDepsT],
+        index: int,
         messages: list[ModelMessage],
         ctx: RunContext[AgentDepsT],
         skip_on: tuple[type[Exception], ...],
     ) -> list[ModelMessage] | None:
-        """*tier*'s result, or `None` when it raised *skip_on*, recorded and with its receipts discarded."""
+        """The tier at *index*'s result, or `None` when it raised *skip_on*, recorded and with its receipts discarded."""
         token = open_receipt_scope()
         try:
-            compacted = await tier.compact(messages, ctx)
+            compacted = await self._compact_nested(index, messages, ctx, handle_errors=bool(skip_on))
             receipts = drain_receipts()
-        except skip_on as error:
-            strategy = type(tier).__name__
+        except Exception as error:
+            if not matches(error, skip_on):
+                raise
+            strategy = type(self.tiers[index]).__name__
+            error_type = error_type_name(error)
             record_failed_compaction(
-                ctx, strategy=strategy, skipped='tier_failed', error=error, messages=messages, tokenizer=self.tokenizer
+                ctx,
+                strategy=strategy,
+                skipped='tier_failed',
+                error_type=error_type,
+                messages=messages,
+                tokenizer=self.tokenizer,
             )
-            _logger.warning('`TieredCompaction` skipped its `%s` tier, which raised %s', strategy, type(error).__name__)
+            _logger.warning(
+                '`TieredCompaction` skipped its `%s` tier, which raised %s', strategy, error_type.rpartition('.')[2]
+            )
             return None
         finally:
             reset_receipt_scope(token)

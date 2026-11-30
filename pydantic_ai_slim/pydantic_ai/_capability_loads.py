@@ -108,7 +108,7 @@ def deferred_capability_ids(ctx: RunContext[AgentDepsT]) -> set[str] | None:
     Inside a durable unit the registry doesn't cross the boundary, so the ids serialized with the context
     at dispatch answer instead, as they do for `RunContext.is_tool_available`.
     """
-    from pydantic_ai.durable_exec import DurableRunContext  # noqa: PLC0415
+    from pydantic_ai.durable_exec import DurableRunContext
 
     if isinstance(ctx, DurableRunContext):
         return ctx._deferred_capability_ids  # pyright: ignore[reportPrivateUsage]

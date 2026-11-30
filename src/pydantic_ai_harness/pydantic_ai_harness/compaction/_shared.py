@@ -768,17 +768,17 @@ def record_failed_compaction(
     *,
     strategy: str,
     skipped: str,
-    error: Exception,
+    error_type: str,
     messages: list[ModelMessage],
     tokenizer: Callable[[str], int] | None = None,
 ) -> None:
-    """Emit a `compact_messages` span recording a compaction attempt that raised *error* and was skipped."""
+    """Emit a `compact_messages` span recording a compaction attempt that raised *error_type* and was skipped."""
     with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
         span.set_attributes(
             {
                 'compaction.strategy': strategy,
                 'compaction.skipped': skipped,
-                'error.type': f'{type(error).__module__}.{type(error).__qualname__}',
+                'error.type': error_type,
                 'compaction.messages_before': len(messages),
                 'compaction.tokens_before': estimate_token_count(messages, tokenizer),
             }

@@ -1,9 +1,9 @@
-"""Regression tests for #14743: a summarizer nested in a composing strategy is a durable operation.
+"""Regression tests for #14743: a summarizer nested in a composing strategy is recorded as a durable operation.
 
-A strategy nested as a `TieredCompaction` tier or in a `FallbackCompaction` chain is not registered
-on the agent, so its own durable operations don't bind; the composing capability runs it inside its
-`compact` operation instead. A direct summarizer keeps its own `summarize` operation, and a
-composition without durable operations adds no step.
+A strategy nested as a `TieredCompaction` tier or in a `FallbackCompaction` chain is not registered on the
+agent, so its own durable operations don't bind; the outermost composite runs it as its `compact_strategy`
+operation instead, which needs the composite's `id`. A direct summarizer keeps its own `summarize`
+operation, and an anonymous composition without durable operations adds no step.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ except ImportError:  # pragma: lax no cover
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.compaction import (
@@ -101,17 +102,22 @@ def _workflow(name: str, agent: Agent[None, str]) -> Callable[[], Coroutine[Any,
 
 _tiered = _workflow(
     'nested_tiered',
-    _agent('nested_tiered', TieredCompaction(tiers=[ClearToolResults(), _summarizer('tier')], target_tokens=1)),
+    _agent(
+        'nested_tiered',
+        TieredCompaction(tiers=[ClearToolResults(), _summarizer('tier')], target_tokens=1, id='tiers'),
+    ),
 )
 _fallback = _workflow(
     'nested_fallback',
-    _agent('nested_fallback', FallbackCompaction([_summarizer('chain')], max_tokens=1)),
+    _agent('nested_fallback', FallbackCompaction([_summarizer('chain')], max_tokens=1, id='chain')),
 )
 _tiered_fallback = _workflow(
     'nested_tiered_fallback',
     _agent(
         'nested_tiered_fallback',
-        TieredCompaction(tiers=[FallbackCompaction([_summarizer('inner')])], target_tokens=1),
+        TieredCompaction(
+            tiers=[ClearToolResults(), FallbackCompaction([_summarizer('inner')])], target_tokens=1, id='tiers'
+        ),
     ),
 )
 _two_tiers = _workflow(
@@ -121,15 +127,8 @@ _two_tiers = _workflow(
         TieredCompaction(
             tiers=[_summarizer('cheap', keep_messages=3), _summarizer('strong')],
             target_tokens=1,
+            id='tiers',
         ),
-    ),
-)
-_direct = _workflow(
-    'nested_tier_beside_direct',
-    _agent(
-        'nested_tier_beside_direct',
-        TieredCompaction(tiers=[_summarizer('tier')], target_tokens=1),
-        _summarizer('direct', max_messages=1000),
     ),
 )
 _direct = _workflow('direct_summary', _agent('direct_summary', _summarizer('direct')))
@@ -137,41 +136,45 @@ _cheap_tiers_only = _workflow(
     'cheap_tiers_only',
     _agent('cheap_tiers_only', TieredCompaction(tiers=[ClearToolResults()], target_tokens=1)),
 )
+_anonymous = _workflow(
+    'anonymous_nested_summarizer',
+    _agent('anonymous_nested_summarizer', TieredCompaction(tiers=[_summarizer('tier')], target_tokens=1)),
+)
 
 
-async def _run_twice(dbos: DBOS, workflow: Callable[[], Coroutine[Any, Any, list[str]]]) -> tuple[list[str], set[str]]:
+async def _run_twice(dbos: DBOS, workflow: Callable[[], Coroutine[Any, Any, list[str]]]) -> tuple[list[str], list[str]]:
     _summary_calls.clear()
     workflow_id = str(uuid.uuid4())
     with SetWorkflowID(workflow_id):
         first = await workflow()
     with SetWorkflowID(workflow_id):
         assert await workflow() == first
-    steps = {step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)}
-    return first, {step.split('__capability__')[1] for step in steps if '__capability__' in step}
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    return first, [step for step in steps if '__capability__' in step]
 
 
-async def test_tiered_runs_a_nested_summarizer_as_its_compact_step(dbos: DBOS) -> None:
+async def test_tiered_records_a_nested_summarizer_as_its_compact_strategy_step(dbos: DBOS) -> None:
     summaries, operations = await _run_twice(dbos, _tiered)
 
     assert summaries == ['tier summary']
     assert _summary_calls == ['tier']
-    assert operations == {'tiered_compaction.compact'}
+    assert operations == ['nested_tiered__capability__tiers.compact_strategy']
 
 
-async def test_fallback_runs_a_nested_summarizer_as_its_compact_step(dbos: DBOS) -> None:
+async def test_fallback_records_a_nested_summarizer_as_its_compact_strategy_step(dbos: DBOS) -> None:
     summaries, operations = await _run_twice(dbos, _fallback)
 
     assert summaries == ['chain summary']
     assert _summary_calls == ['chain']
-    assert operations == {'fallback_compaction.compact'}
+    assert operations == ['nested_fallback__capability__chain.compact_strategy']
 
 
-async def test_fallback_nested_in_tiered_runs_inside_the_tiered_step(dbos: DBOS) -> None:
+async def test_fallback_nested_in_tiered_records_under_the_outer_id(dbos: DBOS) -> None:
     summaries, operations = await _run_twice(dbos, _tiered_fallback)
 
     assert summaries == ['inner summary']
     assert _summary_calls == ['inner']
-    assert operations == {'tiered_compaction.compact'}
+    assert operations == ['nested_tiered_fallback__capability__tiers.compact_strategy']
 
 
 async def test_two_summarizer_tiers_keep_escalating(dbos: DBOS) -> None:
@@ -180,7 +183,7 @@ async def test_two_summarizer_tiers_keep_escalating(dbos: DBOS) -> None:
 
     assert summaries == ['strong summary']
     assert _summary_calls == ['cheap', 'strong']
-    assert operations == {'tiered_compaction.compact'}
+    assert operations == ['nested_two_tiers__capability__tiers.compact_strategy'] * 2
 
 
 async def test_direct_summarizer_keeps_its_summarize_step(dbos: DBOS) -> None:
@@ -188,11 +191,18 @@ async def test_direct_summarizer_keeps_its_summarize_step(dbos: DBOS) -> None:
 
     assert summaries == ['direct summary']
     assert _summary_calls == ['direct']
-    assert operations == {'summarizing_compaction.summarize'}
+    assert operations == ['direct_summary__capability__summarizing_compaction.summarize']
 
 
-async def test_tiers_without_durable_operations_add_no_step(dbos: DBOS) -> None:
+async def test_anonymous_tiers_without_durable_operations_add_no_step(dbos: DBOS) -> None:
     summaries, operations = await _run_twice(dbos, _cheap_tiers_only)
 
     assert summaries == []
-    assert operations == set()
+    assert operations == []
+
+
+async def test_anonymous_composite_holding_a_summarizer_asks_for_an_id(dbos: DBOS) -> None:
+    with SetWorkflowID(str(uuid.uuid4())):
+        with pytest.raises(UserError, match=r'`TieredCompaction` holds a strategy with durable operations'):
+            await _anonymous()
+    assert _summary_calls == []
