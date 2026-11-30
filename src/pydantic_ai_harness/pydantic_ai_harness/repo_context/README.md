@@ -1,6 +1,6 @@
 # Repo Context
 
-Discover and load a repo's accumulated coding-assistant context engineering (CE).
+Load the instruction files (`AGENTS.md`/`CLAUDE.md`) a repo keeps for coding assistants, and find its skills, sub-agents, and hooks under `.claude`/`.agents`/`.codex`/`.grok`. Use `RepoContext` when an agent works in a repository already set up for tools like Claude Code or Codex.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/repo_context/)
 
@@ -28,17 +28,9 @@ flowchart TB
     classDef capability stroke:#E520E9,stroke-width:2px
 ```
 
-## The problem
+## Usage
 
-A repo accumulates CE for whatever coding assistant worked in it: instruction
-files (`CLAUDE.md`/`AGENTS.md`) scattered across the tree, and assets under
-`.claude`/`.agents`/`.codex`/`.grok` (skills, sub-agents, hooks). An agent that
-loads only the top-level instruction file misses the ancestor context and has no
-idea the rest of the setup exists, so it cannot honor all of it.
-
-## The solution
-
-`RepoContext` bundles three strategies, each independently toggleable. Construct it with `RepoContext(...)` in an `Agent`'s `capabilities`, with a workspace attached to the run:
+An agent that loads only the top-level instruction file misses the ancestor context and doesn't know the rest of the setup exists. `RepoContext` bundles three strategies, each independently toggleable. Add it to an `Agent`'s `capabilities`, with a workspace attached to the run:
 
 ```python
 from pydantic_ai import Agent
@@ -102,7 +94,7 @@ directories are skipped.
 ### 2. Asset inventory (off by default)
 
 Set `expose_inventory_tool=True` to expose `inventory_agent_context()`, which reports where the repo's
-coding-assistant assets live -- the `.claude`/`.agents`/`.codex`/`.grok` roots and, within each,
+coding-assistant assets live: the `.claude`/`.agents`/`.codex`/`.grok` roots and, within each,
 the `skills/` (SKILL.md), `agents/` (`.md`), and `settings.json` (hooks) it
 contains. It returns a structured `AgentContextInventory`; it locates assets and
 does not parse them.
@@ -143,33 +135,20 @@ agent = Agent(
 result = agent.run_sync('List the source directory.')
 ```
 
-`nested_inject='contents'` (default) enqueues the file body; `'pointer'`
-enqueues a one-line note pointing at the file. A
-[9-model benchmark](https://github.com/pydantic/pydantic-ai/issues/11683#issuecomment-6510271135)
-found the rule in a nested file followed in 99% of runs with `'contents'`, 95%
-with `'pointer'`, and 39% with nested traversal off. Pass
-`nested_traversal=False` to turn it off. `nested_max_chars` (32,000 by default)
-caps the characters of file bodies `'contents'` inlines per conversation,
-counting every inlined note still in the history the model sees, so earlier
-runs count and a compaction frees room: a file that would go past it is
-surfaced as a pointer instead, and `None` removes the cap. The note reaches
-message history before the next model request. A directory counts as surfaced while its note
-is still in the conversation: a later run of the same conversation doesn't
-repeat it, and once compaction summarizes the note away, the next traversal
-surfaces it again. The exception is a file edited since a note inlined it: a
-run's first traversal of the directory reads the file again and surfaces the
-new text as a first traversal would: a `ContextFilePart`, or a pointer under
-`nested_inject='pointer'` or when `nested_max_chars` leaves no room for it. A
-pointer isn't sent again, since following it
-reads the file as it is now, and a deleted file's note stays in history until
-compaction summarizes it away. The working directory's files are not surfaced again when
-the walk-up already loaded them. A note is a `ContextFilePathPart` (pointer) or
-a `ContextFilePart` (contents), [capability parts](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) whose `directory`
-field names the surfaced directory, which is how `RepoContext` recognizes it.
-Same-directory instruction symlinks are named after their targets, and load
-only when the target is itself an instruction file, as in the walk-up. Where the
-backend resolves symlinks, external instruction symlinks are skipped, even when
-`autoload_symlink_roots` authorizes their targets for autoload.
+`nested_inject='contents'` (the default) enqueues the file body; `'pointer'` enqueues a one-line note pointing at the file. Pass `nested_traversal=False` to turn nested traversal off.
+
+`nested_max_chars` (32,000 by default) caps the characters of file bodies `'contents'` inlines per conversation. It counts every inlined note still in the history the model sees, so earlier runs count and a compaction frees room. A file that would go past the cap is surfaced as a pointer instead; `None` removes the cap.
+
+The note reaches message history before the next model request. A directory counts as surfaced while its note is still in the conversation:
+
+- A later run of the same conversation doesn't repeat it. Once compaction summarizes the note away, the next traversal surfaces it again.
+- A file edited since a note inlined it is read again on a run's first traversal of the directory, and its new text is surfaced as a first traversal would: a `ContextFilePart`, or a pointer under `nested_inject='pointer'` or when `nested_max_chars` leaves no room for it. A pointer isn't sent again, since following it reads the file as it is now.
+- A deleted file's note stays in history until compaction summarizes it away.
+- The working directory's files are not surfaced again when the walk-up already loaded them.
+
+A note is a `ContextFilePathPart` (pointer) or a `ContextFilePart` (contents), [capability parts](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) whose `directory` field names the surfaced directory, which is how `RepoContext` recognizes it.
+
+Same-directory instruction symlinks are named after their targets, and load only when the target is itself an instruction file, as in the walk-up. Where the backend resolves symlinks, external instruction symlinks are skipped, even when `autoload_symlink_roots` authorizes their targets for autoload.
 
 `nested_exclude` skips directories whose instruction files are written for
 someone else: by default `node_modules`, `.venv`, `venv` and `site-packages`,
@@ -321,9 +300,9 @@ cache-relevant paths separate:
 
 ```python {test="skip"}
 RepoContext(
-    walk_up=None,                   # None | 'repo_root' | 'all' -- how far above the working directory to look
+    walk_up=None,                   # None | 'repo_root' | 'all': how far above the working directory to look
     root_markers=('.git',),         # what marks the repository root for walk_up='repo_root'
-    home_dir=None,                  # str | Path | None -- walk up to this workspace dir, inclusive
+    home_dir=None,                  # str | Path | None: walk up to this workspace dir, inclusive
     filenames=('AGENTS.md', 'CLAUDE.md'),  # one per directory: the first that exists
     autoload_instructions=True,     # Strategy 1
     autoload_symlink_roots=(),      # authorized external target roots for Strategy 1 only
@@ -332,7 +311,7 @@ RepoContext(
     nested_traversal=True,          # Strategy 3
     nested_inject='contents',       # 'contents' | 'pointer'
     nested_exclude=('node_modules', '.venv', 'venv', 'site-packages'),  # fnmatch patterns Strategy 3 skips
-    nested_max_chars=32_000,        # int | None -- cap on inlined nested contents per conversation
+    nested_max_chars=32_000,        # int | None: cap on inlined nested contents per conversation
     traversal_tool_names=frozenset({'list_directory', 'read_file'}),  # deprecated fallback
     traversal_path_arg='path',                                       # deprecated fallback
     asset_roots=('.claude', '.agents', '.codex', '.grok'),
@@ -343,7 +322,7 @@ RepoContext(
 
 ## Scope
 
-`RepoContext` locates and loads CE; it does not parse skill/sub-agent frontmatter
+`RepoContext` locates and loads instruction files and assets; it does not parse skill/sub-agent frontmatter
 or hook bodies, and it does not modify assets. Strategy 1 reads its
 files once per run, so mid-run edits to those files are not reloaded.
 
