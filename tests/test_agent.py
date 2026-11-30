@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import re
 import sys
@@ -22,6 +23,7 @@ from pydantic_ai import (
     AbstractToolset,
     Agent,
     AgentRetries,
+    AgentRun,
     AgentRunResultEvent,
     AgentSpec,
     AudioUrl,
@@ -102,7 +104,7 @@ from pydantic_ai.native_tools import (
 from pydantic_ai.output import OutputContext, OutputObjectDefinition, StructuredDict, ToolOutput
 from pydantic_ai.providers import Provider
 from pydantic_ai.realtime import RealtimeModelSettings
-from pydantic_ai.result import RunUsage
+from pydantic_ai.result import RunUsage, StreamedRunResult
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolDenied
 from pydantic_ai.workspaces import WorkspaceUnavailableError
@@ -6650,6 +6652,7 @@ def test_run_without_model():
 
 
 async def test_agent_name():
+    """Not a VCR test: the name comes from the calling frames, before any request is sent."""
     my_agent = Agent('test')
 
     assert my_agent.name is None
@@ -6658,6 +6661,130 @@ async def test_agent_name():
     assert my_agent.name is None
 
     await my_agent.run('Hello')
+    assert my_agent.name == 'my_agent'
+
+    my_iter_agent = Agent('test')
+
+    async with my_iter_agent.iter('Hello', infer_name=False) as agent_run:
+        async for _ in agent_run:
+            pass
+    assert my_iter_agent.name is None
+
+    async with my_iter_agent.iter('Hello') as agent_run:
+        async for _ in agent_run:
+            pass
+    assert my_iter_agent.name == 'my_iter_agent'
+
+    my_wrapper = WrapperAgent(Agent('test'))
+
+    async with my_wrapper.iter('Hello', infer_name=False) as agent_run:
+        async for _ in agent_run:
+            pass
+    assert my_wrapper.name is None
+
+    async with my_wrapper.iter('Hello') as agent_run:
+        async for _ in agent_run:
+            pass
+    assert my_wrapper.name == 'my_wrapper'
+
+    class MyDriverAgent(Agent[None, str]):
+        async def drive(self, user_prompt: str) -> None:
+            async with self.iter(user_prompt) as agent_run:
+                async for _ in agent_run:
+                    pass
+
+    class MyIterAgent(Agent[None, str]):
+        @asynccontextmanager
+        async def iter(self, user_prompt: str) -> AsyncGenerator[AgentRun[None, str]]:  # pyright: ignore[reportIncompatibleMethodOverride]
+            async with super().iter(user_prompt) as agent_run:
+                yield agent_run
+
+    my_driver_agent = MyDriverAgent('test', deps_type=type(None))
+    await my_driver_agent.drive('Hello')
+    assert my_driver_agent.name == 'my_driver_agent'
+
+    my_iter_override_agent = MyIterAgent('test', deps_type=type(None))
+    async with my_iter_override_agent.iter('Hello') as agent_run:
+        async for _ in agent_run:
+            pass
+    assert my_iter_override_agent.name == 'my_iter_override_agent'
+
+    agents = [Agent('test')]
+    await agents[0].run('Hello')
+    assert agents[0].name is None
+
+
+async def test_agent_name_through_subclass_methods():
+    """An agent's own method that calls an entry point names the agent after its caller's variable, not `self`.
+
+    Not a VCR test: the name comes from the calling frames, before any request is sent.
+    """
+
+    class MyAgent(Agent[None, str]):
+        async def run(self, user_prompt: str) -> AgentRunResult[str]:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return await super().run(user_prompt)
+
+        @asynccontextmanager
+        async def run_stream(self, user_prompt: str) -> AsyncGenerator[StreamedRunResult[None, str]]:  # pyright: ignore[reportIncompatibleMethodOverride]
+            async with super().run_stream(user_prompt) as result:
+                yield result
+
+    class MySubAgent(MyAgent):
+        async def run(self, user_prompt: str) -> AgentRunResult[str]:
+            return await super().run(user_prompt)
+
+    class MyHelperAgent(Agent[None, str]):
+        async def ask(self, user_prompt: str) -> str:
+            result = await self.run(user_prompt)
+            return result.output
+
+    class MyWrapper(WrapperAgent[None, str]):
+        async def run(self, user_prompt: str) -> AgentRunResult[str]:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return await super().run(user_prompt)
+
+    @dataclass
+    class Holder:
+        agent: MyAgent
+
+    my_agent = MyAgent('test', deps_type=type(None))
+    await my_agent.run('Hello')
+    assert my_agent.name == 'my_agent'
+
+    my_stream_agent = MyAgent('test', deps_type=type(None))
+    async with my_stream_agent.run_stream('Hello') as result:
+        await result.get_output()
+    assert my_stream_agent.name == 'my_stream_agent'
+
+    my_sub_agent = MySubAgent('test', deps_type=type(None))
+    await my_sub_agent.run('Hello')
+    assert my_sub_agent.name == 'my_sub_agent'
+
+    my_helper_agent = MyHelperAgent('test', deps_type=type(None))
+    await my_helper_agent.ask('Hello')
+    assert my_helper_agent.name == 'my_helper_agent'
+
+    my_wrapper = MyWrapper(Agent('test'))
+    await my_wrapper.run('Hello')
+    assert my_wrapper.name == 'my_wrapper'
+
+    # The caller binds the agent to no variable, as with a plain `Agent`.
+    holder = Holder(MyAgent('test', deps_type=type(None)))
+    await holder.agent.run('Hello')
+    assert holder.agent.name is None
+
+
+def test_agent_name_through_subclass_sync_method():
+    """A sync override, like a `run_sync` that calls `super().run_sync()`, names the agent after its caller's variable.
+
+    Not a VCR test: the name comes from the calling frames, before any request is sent.
+    """
+
+    class MyAgent(Agent[None, str]):
+        def run_sync(self, user_prompt: str) -> AgentRunResult[str]:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return super().run_sync(user_prompt)
+
+    my_agent = MyAgent('test', deps_type=type(None))
+    my_agent.run_sync('Hello')
     assert my_agent.name == 'my_agent'
 
 
@@ -6678,6 +6805,24 @@ async def test_agent_name_already_set():
     assert my_agent.name == 'fig_tree'
 
     await my_agent.run('Hello')
+    assert my_agent.name == 'fig_tree'
+
+
+def test_infer_name_keeps_name_already_set():
+    """`_infer_name` keeps a name another thread's run set after this run's entry point found the agent unnamed.
+
+    Naming the agent at construction stands in for the other thread. Not a public-API test: the race needs
+    another thread to name the agent between the entry point's `name` check and `_infer_name`, and no public
+    hook runs there.
+    """
+    my_agent = Agent('test', name='fig_tree')
+
+    # Makes this test the caller frame, which holds the agent as `my_agent`, so an `_infer_name`
+    # that overwrote the set name would rename the agent.
+    def entry_point() -> None:
+        my_agent._infer_name(inspect.currentframe())  # pyright: ignore[reportPrivateUsage]
+
+    entry_point()
     assert my_agent.name == 'fig_tree'
 
 
