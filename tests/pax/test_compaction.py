@@ -1123,16 +1123,20 @@ async def test_unloading_cancels_the_background_summary() -> None:
     assert session.conversation_id not in chain.background_conversations and model.written == 0
 
 
-async def test_feature_settings_are_tagged_for_older_builds(tmp_path: Path) -> None:
-    store = SettingsStore(tmp_path / 'settings.db')
+def compaction_loader(store: SettingsStore) -> PluginLoader[None]:
     compaction = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'compaction')
-    plugins = PluginLoader[None](
+    return PluginLoader[None](
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
         session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
         builtin=(compaction,),
     )
+
+
+async def test_feature_settings_are_tagged_for_older_builds(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'settings.db')
+    plugins = compaction_loader(store)
     try:
         await plugins.load_all()
         loaded = plugins.entries()[0].loaded
@@ -1238,17 +1242,13 @@ async def test_search_history_survives_resume_and_stays_out_of_forks(tmp_path: P
 
 
 def tools_and_instructions(requests: list[tuple[list[str], str | None]]) -> FunctionModel:
-    """A model recording each request's tool names and instructions."""
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        requests.append(([tool.name for tool in info.function_tools], info.instructions))
-        return ModelResponse(parts=[TextPart('ok')])
+    """A streaming model recording each request's tool names and instructions; Pax's turns stream."""
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         requests.append(([tool.name for tool in info.function_tools], info.instructions))
         yield 'ok'
 
-    return FunctionModel(respond, stream_function=stream)
+    return FunctionModel(stream_function=stream)
 
 
 @pytest.mark.moves_cache_prefix(reason='turning `search_history` on between turns adds its tool')
@@ -1275,17 +1275,6 @@ def test_search_history_needs_a_store_it_can_read_snapshots_from() -> None:
     transcript = Transcript()
     transcript.step_store = StepsOnly()  # pyright: ignore[reportAttributeAccessIssue]
     assert len(make_plugin(transcript, search_history=True).capabilities) == 3
-
-
-def compaction_loader(store: SettingsStore) -> PluginLoader[None]:
-    compaction = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'compaction')
-    return PluginLoader[None](
-        store=store,
-        console=Console(file=io.StringIO()),
-        commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
-        builtin=(compaction,),
-    )
 
 
 @pytest.mark.parametrize('supported', [True, False], ids=['this-build', 'build-without-search-history'])
