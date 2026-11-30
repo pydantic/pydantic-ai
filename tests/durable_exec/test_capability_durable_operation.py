@@ -7,7 +7,7 @@ import re
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Generator, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, cast
 
@@ -1603,6 +1603,133 @@ async def test_operation_run_inside_another_capabilitys_unit_emits_as_its_own_ca
 
     # Once from `before_run`, outside any unit, and once from the other capability's tool unit.
     assert observed == ['emitting_operation', 'emitting_operation']
+
+
+@dataclass
+class Echo(AbstractCapability[Any]):
+    """A capability whose durable operation returns its own configuration."""
+
+    label: str
+    id: str | None = field(default='echo', kw_only=True)
+
+    @durable_operation('describe')
+    async def describe(self, ctx: RunContext[Any]) -> str:
+        return self.label
+
+
+@dataclass
+class RegisteredEcho(Echo):
+    seen: list[str] = field(default_factory=list[str])
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        self.seen.append(await self.describe(ctx))
+        return request_context
+
+
+@dataclass
+class EchoWithRunCopy(Echo):
+    async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+        return replace(self, label=f'{self.label} for run')
+
+
+@dataclass
+class HoldsEcho(AbstractCapability[Any]):
+    """Holds an `Echo` in a field, as `CompactOnRequest` holds its strategy, so the run doesn't register it."""
+
+    echo: Echo
+    seen: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
+    id: str | None = field(default='holds_echo', kw_only=True)
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        self.seen.append(('hook', await self.echo.describe(ctx)))
+        self.seen.append(('own operation', await self.describe_echo(ctx)))
+        return request_context
+
+    @durable_operation('describe_echo')
+    async def describe_echo(self, ctx: RunContext[Any]) -> str:
+        return await self.echo.describe(ctx)
+
+
+def _capability_units(agent: AbstractAgent[Any, Any]) -> list[str]:
+    durability = RecordingDurability.from_agent(agent)
+    assert durability is not None
+    return [name for name, _ in durability.calls if '__capability__' in name]
+
+
+async def test_an_operation_on_a_same_id_capability_in_a_field_runs_on_that_capability() -> None:
+    """The run's dispatcher runs the capability registered under the `id`, so another one with that `id` runs inline.
+
+    Dispatching it would run the registered capability's configuration instead of the caller's, from a
+    hook and from inside the holder's own unit alike, and record a unit that isn't the caller's.
+    """
+    registered = RegisteredEcho('registered')
+    holder = HoldsEcho(Echo('nested'))
+    agent = Agent(TestModel(), name='same_id', capabilities=[registered, holder, RecordingDurability()])
+
+    await agent.run('test')
+
+    assert registered.seen == ['registered']
+    assert holder.seen == [('hook', 'nested'), ('own operation', 'nested')]
+    assert _capability_units(agent) == snapshot(
+        ['same_id__capability__echo.describe', 'same_id__capability__holds_echo.describe_echo']
+    )
+
+
+def _load_group(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'group'})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+@pytest.mark.parametrize(
+    'placement',
+    ['wrapped', 'deferred_group', 'run_capabilities'],
+)
+async def test_a_same_id_capability_in_a_field_runs_inline_wherever_the_registered_one_is(placement: str) -> None:
+    """The registered capability still dispatches when the run reaches it through a wrapper, a group or `run()`."""
+    registered = RegisteredEcho('registered')
+    holder = HoldsEcho(Echo('nested'))
+    model: Model = TestModel()
+    run_capabilities: list[AbstractCapability[Any]] = []
+    if placement == 'wrapped':
+        capabilities: list[AbstractCapability[Any]] = [
+            WrapperCapability(wrapped=CombinedCapability([registered])),
+            holder,
+        ]
+    elif placement == 'deferred_group':
+        model = FunctionModel(_load_group)
+        capabilities = [
+            CombinedCapability([registered], id='group', description='Group.', defer_loading=True),
+            holder,
+        ]
+    else:
+        capabilities = [registered]
+        run_capabilities = [holder]
+    agent = Agent(model, name='same_id', capabilities=[*capabilities, RecordingDurability()])
+
+    await agent.run('test', capabilities=run_capabilities)
+
+    assert registered.seen == ['registered']
+    assert set(holder.seen) == {('hook', 'nested'), ('own operation', 'nested')}
+    assert _capability_units(agent).count('same_id__capability__echo.describe') == 1
+
+
+async def test_an_operation_on_the_agents_capability_dispatches_to_its_run_copy() -> None:
+    """A capability the agent was built with is the one the run registered, even after `for_run` copied it."""
+    echo = EchoWithRunCopy('registered')
+    caller = HoldsEcho(echo)
+    agent = Agent(TestModel(), name='run_copy', capabilities=[echo, caller, RecordingDurability()])
+
+    await agent.run('test')
+
+    assert caller.seen == [('hook', 'registered for run'), ('own operation', 'registered for run')]
+    assert _capability_units(agent) == snapshot(
+        ['run_copy__capability__echo.describe', 'run_copy__capability__holds_echo.describe_echo']
+    )
 
 
 @requires_temporal

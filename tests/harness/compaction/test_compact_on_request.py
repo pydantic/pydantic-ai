@@ -21,11 +21,14 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai_harness.compaction import (
     CompactOnRequest,
     SlidingWindowCompaction,
+    SummarizingCompaction,
     TieredCompaction,
     estimate_token_count,
 )
 from tests.conftest import try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+
+from .._recording_durability import RecordingDurability
 
 with try_import() as logfire_import_successful:
     from logfire.testing import CaptureLogfire
@@ -211,6 +214,35 @@ class TestCompactOnRequest:
         assert strategy.calls == []
         # A dropped request does not use up `max_per_run`.
         assert _returns(result.all_messages())[-1] == SCHEDULED
+
+    async def test_durable_strategy_summarizes_with_its_own_model_beside_a_same_id_summarizer(self) -> None:
+        """Both summarizers default to one `id`; the strategy still runs as itself, inline in the `compact` unit."""
+        summarized_by: list[str] = []
+
+        def summarizer(label: str) -> FunctionModel:
+            def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                summarized_by.append(label)
+                return ModelResponse(parts=[TextPart(f'summary by {label}')])
+
+            return FunctionModel(summarize)
+
+        script = Script([ModelResponse(parts=[_compact()]), ModelResponse(parts=[TextPart('done')])])
+        strategy = SummarizingCompaction(
+            summarizer('strategy'), max_messages=1, keep_messages=2, preserve_first_user_message=False
+        )
+        agent = Agent(
+            script.model(),
+            name='same_id_summarizers',
+            capabilities=[
+                SummarizingCompaction(summarizer('direct'), max_messages=10_000),
+                CompactOnRequest(strategy),
+                RecordingDurability(),
+            ],
+        )
+
+        await agent.run('continue', message_history=_history())
+
+        assert summarized_by == ['strategy']
 
     def test_rejects_non_positive_guards(self) -> None:
         with pytest.raises(ValueError, match='min_tokens must be positive'):

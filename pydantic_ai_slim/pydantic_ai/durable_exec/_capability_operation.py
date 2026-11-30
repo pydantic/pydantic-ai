@@ -316,9 +316,11 @@ async def _call_durable_operation(
 
     # The run installs one dispatcher per bound operation on every context it builds. A
     # context without them was never prepared by a run (or was rebuilt worker-side, past
-    # the boundary already), so the call belongs inline.
+    # the boundary already), so the call belongs inline. The dispatcher runs the capability the run
+    # registered under this `id`, so another instance sharing the `id`, such as one held in a
+    # registered capability's field, runs inline as itself, like a nested capability with its own `id`.
     dispatcher = durable_operation_dispatch(ctx, capability.id, marker.name)
-    if dispatcher is None:
+    if dispatcher is None or not _is_registered_capability(ctx, capability):
         result = await target.__get__(capability, type(capability))(*args, **kwargs)
     else:
         result = await dispatcher(
@@ -332,6 +334,15 @@ async def _call_durable_operation(
         result.projection.apply(request_context, result.model)
         return request_context
     return result
+
+
+def _is_registered_capability(ctx: RunContext[Any], capability: AbstractCapability[Any]) -> bool:
+    """Whether `capability` is the run's capability under its `id`, or the agent's capability that one was built from."""
+    run_capabilities = ctx._run_capabilities_by_id or {}  # pyright: ignore[reportPrivateUsage]
+    if capability.id is not None and run_capabilities.get(capability.id) is capability:
+        return True
+    agent = ctx.agent
+    return agent is not None and any(leaf is capability for leaf in leaf_capabilities(agent.root_capability))
 
 
 def base_hook_durable_operation(
