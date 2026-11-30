@@ -1214,10 +1214,10 @@ class TestCodeMode:
         assert '(50 items total)' in message  # long list cut to its first few
         assert '(10000 items total)' in message  # mapping items are cut before rendering
 
-    async def test_temporal_disables_elapsed_time_limits_but_keeps_memory_limit(
+    async def test_durable_execution_disables_elapsed_time_limits_but_keeps_memory_limit(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Temporal replays `run_code`, so its elapsed timer cannot decide workflow control flow."""
+        """Durable engines replay `run_code`, so its elapsed timer cannot decide workflow control flow."""
 
         in_orchestrator_code(monkeypatch)
         options: tuple[CodeModeResourceLimits | None, ...] = (

@@ -193,7 +193,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     `{'timezone': 'Europe/Paris'}` alone keeps the clock on `os_access` but makes `astimezone()`,
     `%Z`, and `time.tzname` report that zone. See `pydantic_monty.OSPolicy` for every key.
 
-    Inside a Temporal workflow, a `'system'` clock or `random_start` is read again on replay; keep
+    Under durable execution, a `'system'` clock or `random_start` is read again on replay; keep
     the defaults (or fixed values) there.
     """
 
@@ -264,9 +264,10 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     """Where sandboxed code runs: an `http://`, `https://`, `ws://`, or `wss://` URL of the server root, with no path, query, or fragment, which connects without a key, or a sync or async function that returns a `pydantic_monty.AsyncMontyRemote`, called for each run, or for each turn when turns run as activities. Unset, code runs locally.
 
     A remote pool's `request_timeout` adds a per-turn transport deadline to `max_duration_seconds`.
-    In Temporal workflow code, only the transport deadline applies. Tools, `os_access`, and print
-    output stay in your process, and so do mounts unless turns run as activities, where the activity
-    worker reads them. Under Azure Durable Task, every turn runs as an activity.
+    Under durable execution, only the transport deadline applies in workflow or orchestrator code; a
+    turn that runs as an activity keeps `max_duration_seconds`. Tools, `os_access`, and print output
+    stay in your process, and so do mounts unless turns run as activities, where the activity worker
+    reads them. Under Azure Durable Task, every turn runs as an activity.
     """
 
     monty_sandbox_url: str | None = field(default=None, repr=False)
@@ -478,12 +479,15 @@ class CodeMode(AbstractCapability[AgentDepsT]):
                     external_modules=self.external_modules,
                 )
         except Exception as error:
-            # Temporal records an activity's failure, cause included, in workflow history, and a pool
+            # The engines record an activity's failure, cause included, in workflow history, and a pool
             # or connection error's text can carry the pool's URL or credentials, so only the type's
             # name is kept, and the retry policy matches it. A `UserError` stays one, which Temporal
             # does not retry; the `monty_sandbox` factory can raise one, so its text is dropped too.
             name = type(error).__name__
-            raise (UserError if isinstance(error, UserError) else redacted_error_type(name))(name) from None
+            redacted = (UserError if isinstance(error, UserError) else redacted_error_type(name))(name)
+        # Raised outside the `except` block, so it has no `__context__` at all: the Durable Task SDK records
+        # `__cause__ or __context__` and ignores the `__suppress_context__` that `raise ... from None` sets.
+        raise redacted
 
     @property
     def has_wrap_run_event_stream(self) -> bool:
