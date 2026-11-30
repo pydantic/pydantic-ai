@@ -448,7 +448,12 @@ When the Claude subscription rejects a five-hour or seven-day window, `category-
 classification with OpenCode and its [Coding Plan fallback](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan).
 `category-classify` detects that rejection with douwebot's step, `Detect Claude subscription limit`, which runs
 `.github/scripts/douwebot_usage_limit.py`. Every other Claude failure fails `category-classify`, a revoked or expired
-credential included.
+credential included. On such a failure, the script's job-log error names each of `api_error_status`, `api_error` and
+`terminal_reason` that the execution file's last `result` message sets to a non-null value. When `api_error_status` or
+`api_error` is set, the turn ended on an API error, and the error also names `api_error_type` and the error text in
+`result`. On any other turn, `result` holds text Claude wrote, and the script never prints it. When the message sets
+none of the three, the error says no API-error fields were recorded and names whichever of `is_error` and `num_turns`
+the message sets. When the execution file is missing or unreadable, the error says so instead.
 
 - `category-classify-opencode` runs on a fresh runner, so nothing the Claude run wrote reaches it.
 - Its `Prefetch PR context` step saves the output of the `gh` commands the Claude prompt names: `gh pr view`,
