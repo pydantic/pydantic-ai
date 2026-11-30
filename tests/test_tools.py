@@ -6201,7 +6201,9 @@ def test_an_opted_in_enum_from_a_bytecode_only_module_warns_to_install_its_sourc
     monkeypatch.setattr(sys, 'path', [str(installed), *sys.path])
     monkeypatch.delitem(sys.modules, 'bytecode_only_urgency', raising=False)
     Urgency = importlib.import_module('bytecode_only_urgency').Urgency
-    monkeypatch.delitem(sys.modules, 'bytecode_only_urgency')
+    # The module stays registered, so only the missing `.py` file makes the source unreadable.
+    with pytest.raises(OSError):
+        inspect.getsource(Urgency)
 
     with pytest.warns(EnumDocstringsUnavailableWarning) as warned:
         schema = TypeAdapter(Urgency).json_schema(schema_generator=GenerateToolJsonSchema)
