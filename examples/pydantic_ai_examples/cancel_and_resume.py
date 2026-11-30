@@ -88,7 +88,7 @@ async def _run_interactive_turn(
 
 
 async def main() -> None:
-    agent = Agent('openai:gpt-5-mini', capabilities=[Caching()])
+    agent = Agent('openai:gpt-6.1-terra', capabilities=[Caching()])
     session: PromptSession[str] = PromptSession()
     history: list[ModelMessage] = []
 
