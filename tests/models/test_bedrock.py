@@ -240,7 +240,7 @@ def _bedrock_credential_error(error_kind: str) -> BotoCoreError:
             return SSOTokenLoadError(error_msg='could not load token')
         case 'unauthorized-sso-token':
             return UnauthorizedSSOTokenError()
-        case _:
+        case _:  # pragma: no cover
             raise AssertionError(f'Unknown Bedrock credential error kind: {error_kind}')
 
 
@@ -963,8 +963,8 @@ async def test_bedrock_local_credential_errors_keep_raising_run_stream(allow_mod
     agent = Agent(FallbackModel(model, TestModel(custom_output_text='from fallback')))
 
     with pytest.raises(type(error)) as exc_info:
-        async with agent.run_stream('hi') as result:
-            await result.get_output()
+        # The refresh failure fires before the stream starts, i.e. on context-manager entry.
+        await agent.run_stream('hi').__aenter__()
 
     assert exc_info.value is error
 
