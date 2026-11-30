@@ -2975,7 +2975,10 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             and not _first_request_has_standing_prompt(messages)
         ):
             announcement = lookalike_note_announcement(
-                system_role=False, sealed=self._seals_system_blocks, marker=self._sealed_system_block_marker
+                system_role=False,
+                sealed=self._seals_system_blocks,
+                marker=self._sealed_system_block_marker,
+                genuine_retry_feedback=self.profile.get('announces_retry_feedback_as_genuine', False),
             )
             parts = [_FrameworkInstructionPart(content=announcement), *(parts or [])]
         return parts
@@ -3031,7 +3034,10 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         )
         announcement = _FrameworkNote(
             content=lookalike_note_announcement(
-                system_role=False, sealed=self._seals_system_blocks, marker=self._sealed_system_block_marker
+                system_role=False,
+                sealed=self._seals_system_blocks,
+                marker=self._sealed_system_block_marker,
+                genuine_retry_feedback=self.profile.get('announces_retry_feedback_as_genuine', False),
             ),
             timestamp=first_request.timestamp or _utils.now_utc(),
         )
