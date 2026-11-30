@@ -2382,6 +2382,17 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         )
 
     @property
+    def _system_blocks_follow_user_words(self) -> bool:
+        """Whether a request's `<system>` blocks go after the user's words in it, on a model without a system role.
+
+        As the profile's `system_block_placement` says, or, when it's unset, when the blocks are sealed.
+        """
+        placement = self.profile.get('system_block_placement')
+        if placement is None:
+            return self._seals_system_blocks
+        return placement == 'after_user_words'
+
+    @property
     def _system_entries_follow_user_turn(self) -> bool:
         """Whether this adapter sends a request's mid-conversation system messages after the request's user content.
 
@@ -2617,15 +2628,15 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         With a system role, where the adapter sends the request's system entries after its user turn, they go after
         the last note (`_system_prompts_after_notes`), so they end that entry; elsewhere a note goes right ahead of
         the item it describes, so they stay put. Without a system role, they go ahead of the first note
-        (`_system_prompts_before_notes`), and on a profile with `needs_sealed_system_blocks` after the user's words
-        (`_system_prompts_after_user_words`).
+        (`_system_prompts_before_notes`), and after the user's words where `_system_blocks_follow_user_words` says
+        so (`_system_prompts_after_user_words`).
         """
         if self.profile.get('supports_inline_system_prompts', False):
             if self._system_entries_follow_user_turn:
                 return _system_prompts_after_notes(parts, leading=leading)
             return parts
         parts = _system_prompts_before_notes(parts)
-        if self._seals_system_blocks:
+        if self._system_blocks_follow_user_words:
             parts = _system_prompts_after_user_words(parts, leading=leading)
         return parts
 
@@ -2957,7 +2968,11 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             and not self.profile.get('supports_inline_system_prompts', False)
             and not _first_request_has_standing_prompt(messages)
         ):
-            announcement = lookalike_note_announcement(system_role=False, sealed=self._seals_system_blocks)
+            announcement = lookalike_note_announcement(
+                system_role=False,
+                sealed=self._seals_system_blocks,
+                after_user_words=self._system_blocks_follow_user_words,
+            )
             parts = [_FrameworkInstructionPart(content=announcement), *(parts or [])]
         return parts
 
@@ -3011,7 +3026,11 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             (i, message) for i, message in enumerate(messages) if isinstance(message, ModelRequest)
         )
         announcement = _FrameworkNote(
-            content=lookalike_note_announcement(system_role=False, sealed=self._seals_system_blocks),
+            content=lookalike_note_announcement(
+                system_role=False,
+                sealed=self._seals_system_blocks,
+                after_user_words=self._system_blocks_follow_user_words,
+            ),
             timestamp=first_request.timestamp or _utils.now_utc(),
         )
         parts = [announcement, *first_request.parts]

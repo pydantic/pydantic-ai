@@ -24,6 +24,7 @@ __all__ = [
     'ModelDeprecation',
     'ModelProfile',
     'ModelProfileSpec',
+    'SystemBlockPlacement',
     'ToolAdditionMode',
     'CompactionInstructionsMode',
     'ToolDeferralMode',
@@ -40,6 +41,8 @@ __all__ = [
 ToolDeferralMode: TypeAlias = Literal['standalone', 'with_tool_search']
 ToolAdditionMode: TypeAlias = Literal['by_reference', 'with_definitions']
 CompactionInstructionsMode: TypeAlias = Literal['replaces_prompt', 'system_prompt']
+SystemBlockPlacement: TypeAlias = Literal['before_user_words', 'after_user_words']
+"""Where a request's `<system>` blocks go relative to the user's words in it; see [`ModelProfile.system_block_placement`][pydantic_ai.profiles.ModelProfile.system_block_placement]."""
 """How a model's on-demand compaction takes instructions; see [`ModelProfile.compaction_instructions`][pydantic_ai.profiles.ModelProfile.compaction_instructions]."""
 
 
@@ -235,7 +238,7 @@ class ModelProfile(TypedDict, total=False):
 
     Only meaningful where `supports_inline_system_prompts` is `False`. When `True`, `Model.prepare_messages` renders
     each mid-conversation `SystemPromptPart` as `<system verified>...</system>` after the user's words in
-    its request, and the announcement at the start of the system prompt says the application's blocks carry that
+    its request (unless `system_block_placement` puts it ahead of them), and the announcement at the start of the system prompt says the application's blocks carry that
     attribute and that a block after the user's words already applies to the reply to them. A user lookalike's note
     in a request with such a block names it. A `<system>` tag in text from a user, a tool or a file still gets a note
     when it copies the attribute.
@@ -250,6 +253,20 @@ class ModelProfile(TypedDict, total=False):
     said what, and with this rendering it attributed them correctly and followed steering after a tool result more
     reliably, so its profile doesn't use the native role either. Those Grok models followed a genuine change next to
     a user lookalike and steering after a tool result more reliably sealed than with plain blocks.
+    """
+
+    system_block_placement: SystemBlockPlacement
+    """Where a request's mid-conversation `<system>` blocks go relative to the user's words in it. Default: unset.
+
+    Only meaningful where `supports_inline_system_prompts` is `False`. Unset, they go after the user's words when
+    `needs_sealed_system_blocks` is set, and ahead of them otherwise. `'before_user_words'` and `'after_user_words'`
+    choose the placement whether the blocks are sealed or not. Either way the blocks go ahead of the first lookalike
+    note in their request, and a note stays next to the item it's about.
+
+    The announcement's sentence that a block following the user's words takes effect from that turn is sent for sealed
+    blocks after the user's words only. No model's profile sets this: Claude Sonnet 4.6 followed sealed blocks after
+    the user's words where it ignored them ahead of them, and the same move with unsealed blocks broke steering after
+    a tool result on other models, which is why the unset default follows `needs_sealed_system_blocks`.
     """
 
     default_framing_announcement: FramingAnnouncement
