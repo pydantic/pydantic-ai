@@ -1351,7 +1351,7 @@ class GraphAgentState:
     last_max_tokens: int | None = None
     """Last-resolved `max_tokens` from model settings, used only in error messages."""
     last_model_request_parameters: models.ModelRequestParameters | None = None
-    """Last-resolved model request parameters, used for OTel span attributes."""
+    """Last-resolved model request parameters, used for OTel span attributes and error messages."""
     default_output_modes: dict[str, StructuredOutputMode] = dataclasses.field(
         default_factory=dict[str, StructuredOutputMode]
     )
@@ -1424,6 +1424,15 @@ class GraphAgentState:
         if self.output_retries_used > max_output_retries:
             self.check_incomplete_tool_call()
             message = f'Exceeded maximum output retries ({max_output_retries})'
+            if (
+                self.message_history
+                and isinstance(response := self.message_history[-1], _messages.ModelResponse)
+                and (text := response.text) is not None
+            ):
+                params = self.last_model_request_parameters
+                forced = params is not None and not (params.allow_text_output or params.allow_image_output)
+                if hint := _output.text_tool_calls_hint(text, forced_tool_choice=forced):
+                    message = f'{message}. {hint}'
             raise exceptions.UnexpectedModelBehavior(message) from error
         if isinstance(feedback, _messages.RetryFeedbackPart):  # pragma: no branch
             self.stamp_output_retry(max_output_retries, feedback, attempt=self.output_retries_used)
