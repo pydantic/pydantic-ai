@@ -273,8 +273,8 @@ estimated tokens (the same [text estimate](compaction.md#triggers) as compaction
 `tokenizer` callable for accuracy. `Truncate.max_chars` is always characters, whatever the
 threshold unit. The cap includes the truncation marker and applies separately to each reduced
 text value. If the budget cannot fit both retained content and a complete marker, truncation
-keeps the selected slice without a marker. A non-positive cap returns an empty string. Set `strip_ansi=True` to strip ANSI escape sequences
-from text returns before measuring and reducing.
+keeps the selected slice without a marker. A non-positive cap returns an empty string. Set
+`strip_ansi=True` to strip ANSI escape sequences from text returns before measuring and reducing.
 
 ## Querying a spill
 
