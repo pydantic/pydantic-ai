@@ -159,6 +159,15 @@ class AzureProvider(_OpenAISDKProvider):
                 # past it) and followed on Azure OpenAI's Chat Completions and Responses APIs (checked live with
                 # `gpt-6-luna` and `gpt-6.1-sol` through the v1 API, 2026-11-24). gpt-oss on Azure is not checked.
                 base = merge_profile(base, ModelProfile(supports_inline_system_prompts=True))
+            # Azure OpenAI serves the Responses API's `/responses/compact` endpoint for OpenAI models, like OpenAI.
+            # https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/responses
+            base = merge_profile(
+                base,
+                ModelProfile(
+                    supports_compaction_on_demand=True,
+                    compaction_instructions='system_prompt',
+                ),
+            )
 
         # Azure Chat Completions API doesn't support document input, and Responses WebSockets aren't verified on Azure.
         base = merge_profile(

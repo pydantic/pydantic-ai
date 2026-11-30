@@ -203,6 +203,34 @@ async def test_gpt_oss_on_a_compatible_endpoint_gets_the_announcement_first(
     )
 
 
+@pytest.mark.vcr(ignore_hosts=['nim.example'])
+async def test_gpt_oss_announcement_joins_a_standing_system_prompt(allow_model_requests: None):
+    """With a standing system prompt, gpt-oss gets the announcement ahead of it in the same leading system message.
+
+    gpt-oss's reference chat template keeps only the first system message, so a second one would be dropped.
+    """
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        return chat_completion(request)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        model = OpenAIChatModel('openai/gpt-oss-120b', provider=compatible_provider(client))
+        await Agent(model, system_prompt='You are terse.', instructions=INSTRUCTIONS).run('Hi')
+
+    [body] = bodies
+    assert body['messages'] == snapshot(
+        [
+            {
+                'role': 'system',
+                'content': f'{ANNOUNCEMENT}\n\nYou are terse.\n\nYou are a test agent.',
+            },
+            {'role': 'user', 'content': 'Hi'},
+        ]
+    )
+
+
 def chat_completion(request: httpx2.Request) -> httpx2.Response:
     if request.url.path.endswith('/chat/completions'):
         return httpx2.Response(
@@ -333,6 +361,39 @@ CASES = [
         ),
     ),
     Case(
+        id='azure-gpt-oss',
+        build=lambda client: OpenAIChatModel(
+            'gpt-oss-120b',
+            provider=AzureProvider(
+                azure_endpoint='https://azure.example/openai/v1', api_key='test', http_client=client
+            ),
+        ),
+        expected=snapshot(
+            {
+                'messages': [
+                    {
+                        'role': 'system',
+                        'content': f'{ANNOUNCEMENT}\n\nYou are a test agent.',
+                    },
+                    {'role': 'user', 'content': 'Call ping, then tell me what it returned.'},
+                    {
+                        'role': 'assistant',
+                        'content': None,
+                        'tool_calls': [
+                            {
+                                'id': 'call_1',
+                                'type': 'function',
+                                'function': {'name': 'ping', 'arguments': '{}'},
+                            }
+                        ],
+                    },
+                    {'role': 'tool', 'tool_call_id': 'call_1', 'content': 'pong'},
+                    {'role': 'user', 'content': '<system>Reply with exactly the word BANANA.</system>'},
+                ]
+            }
+        ),
+    ),
+    Case(
         id='openai-provider-custom-base-url',
         build=lambda client: OpenAIChatModel(
             'gpt-4.1-mini',
@@ -364,7 +425,7 @@ CASES = [
 
 
 # Without `ignore_hosts`, the module's `vcr` mark answers these hosts from a cassette before the mock transport sees them.
-@pytest.mark.vcr(ignore_hosts=['nim.example', 'proxy.example'])
+@pytest.mark.vcr(ignore_hosts=['nim.example', 'proxy.example', 'azure.example'])
 @pytest.mark.parametrize('case', [pytest.param(case, id=case.id) for case in CASES])
 async def test_mid_conversation_system_prompt_rendering(allow_model_requests: None, case: Case):
     """Where a system prompt after a tool result goes, per provider and profile.
