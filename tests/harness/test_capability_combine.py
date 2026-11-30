@@ -16,9 +16,11 @@ same pull request, so a rename fails this file alongside the change that made it
 
 from __future__ import annotations
 
+import copy
 import importlib
 from collections import Counter
 from collections.abc import Callable
+from dataclasses import replace
 from importlib.util import find_spec
 from typing import Any
 
@@ -41,6 +43,8 @@ from pydantic_ai_harness import (
     SummarizingCompaction,
     SystemReminders,
 )
+from pydantic_ai_harness.file_system import DEFAULT_TOOL_NAMES, FileSystem
+from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import AgentOverride
 from pydantic_ai_harness.system_reminders import LLMReminder
 
@@ -296,3 +300,66 @@ async def test_coder_and_researcher_compose() -> None:
     sub_agents = next(leaf for leaf in leaves if isinstance(leaf, SubAgents))
     assert [entry.agent.name for entry in sub_agents.agents] == ['researcher']
     assert sub_agents.include_self
+
+
+# Two of it sharing an id combine when the `Agent` is built: every restriction either states applies.
+
+
+def _combined_leaves(*capabilities: AbstractCapability[None]) -> list[AbstractCapability[None]]:
+    """The leaves of an agent built with `capabilities`, which combines those sharing an id."""
+    return leaf_capabilities(Agent(TestModel(), deps_type=type(None), capabilities=list(capabilities)).root_capability)
+
+
+def _combined_shell(*capabilities: AbstractCapability[None]) -> Shell[None]:
+    [merged] = [leaf for leaf in _combined_leaves(*capabilities) if isinstance(leaf, Shell)]
+    return merged
+
+
+def _coders_leaf(
+    capability_type: type[Shell[None]] | type[FileSystem[None]], coder: Coder[None]
+) -> AbstractCapability[None]:
+    """`Coder`'s own leaf of `capability_type`, every field of which counts as stated."""
+    [leaf] = [leaf for leaf in leaf_capabilities(coder) if isinstance(leaf, capability_type)]
+    return leaf
+
+
+def test_both_declare_a_default_id() -> None:
+    assert (Shell().id, FileSystem().id) == ('shell', 'file_system')
+
+
+def test_defaults_keep_their_plain_types() -> None:
+    shell, file_system = Shell(), FileSystem()
+    assert (shell.denied_commands, shell.tools, file_system.tools) == (
+        ['rm', 'rmdir', 'mkfs', 'dd', 'format', 'shutdown', 'reboot', 'halt', 'poweroff', 'init'],
+        ('run_command', 'start_command', 'check_command', 'stop_command'),
+        DEFAULT_TOOL_NAMES,
+    )
+
+
+def test_a_field_is_stated_when_the_constructor_is_passed_it_even_at_its_default() -> None:
+    """`Shell(default_timeout=30.0)` is the class default, and still narrows `Coder`'s 270 seconds."""
+    assert _combined_shell(_coders_leaf(Shell, Coder()), Shell(default_timeout=30.0)).default_timeout == 30.0
+    assert _combined_shell(_coders_leaf(Shell, Coder()), Shell()).default_timeout == 270.0
+    assert _combined_shell(_coders_leaf(Shell, Coder()), Shell(None, ['pytest'])).allowed_commands == ['pytest']
+
+
+def test_every_construction_path_keeps_what_was_stated() -> None:
+    """`copy` and `deepcopy` keep the record; `from_spec` records the spec's arguments; `replace()` states all."""
+    assert _combined_shell(_coders_leaf(Shell, Coder()), copy.copy(Shell())).default_timeout == 270.0
+    assert _combined_shell(_coders_leaf(Shell, Coder()), copy.copy(Shell(default_timeout=10.0))).default_timeout == 10.0
+    assert (
+        _combined_shell(_coders_leaf(Shell, Coder()), copy.deepcopy(Shell(default_timeout=10.0))).default_timeout
+        == 10.0
+    )
+    from_spec = Shell.from_spec(allowed_commands=['pytest'])
+    assert isinstance(from_spec, Shell)
+    merged = _combined_shell(_coders_leaf(Shell, Coder()), from_spec)
+    assert (merged.allowed_commands, merged.default_timeout) == (['pytest'], 270.0)
+    assert _combined_shell(_coders_leaf(Shell, Coder()), replace(Shell(tools=['shell']))).default_timeout == 30.0
+
+
+def test_a_field_assigned_after_construction_is_stated() -> None:
+    """An assigned limit narrows `Coder`'s, which only a field recorded as stated does."""
+    shell = Shell()
+    shell.default_timeout = 10.0
+    assert _combined_shell(_coders_leaf(Shell, Coder()), shell).default_timeout == 10.0

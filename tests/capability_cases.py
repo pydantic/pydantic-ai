@@ -864,11 +864,11 @@ case still to be backfilled, which `test_pending_calls_backfill` counts.
 
 DEFAULT_ID_MATCHES_COMBINE = Contract('default_id_matches_combine', applies=lambda _name, _case: True)
 """A capability's class declares a default `id`, as `_declares_default_id` reads it, exactly when its `combine`
-policy says two of it are one: `Combines` and `Narrows` declare one, so two meet and `combine` resolves them;
-`Anonymous`, `Collides` and `Rejected` declare none. A new policy fails it until it is classified. It reads the
-class, not an instance, so it applies to every case, the unbuildable and the private ones included. An exemption
-can still only name a public case, as `test_every_exemption_names_a_case_the_contract_applies_to` checks them
-against `PUBLIC`."""
+policy says two of it are one: `Combines`, `Conjoins` and `Narrows` declare one, so two meet and `combine`
+resolves them; `Anonymous`, `Collides` and `Rejected` declare none. A new policy fails it until it is classified.
+It reads the class, not an instance, so it applies to every case, the unbuildable and the private ones included.
+An exemption can still only name a public case, as `test_every_exemption_names_a_case_the_contract_applies_to`
+checks them against `PUBLIC`."""
 
 CONTRACTS = (
     RENAMED,
