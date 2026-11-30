@@ -1026,7 +1026,7 @@ jobs:
           baselines=()
           for python in 3.11 3.12 3.13 3.14 3.15; do
             all_extras_shards=2
-            if [[ "$python" == 3.11 ]]; then all_extras_shards=3; fi
+            if [[ "$python" == 3.11 ]]; then all_extras_shards=4; fi
             baselines+=(--prefix "test-durations-$python-all-extras-"
               --shards "$all_extras_shards" --output "test-durations/$python-all-extras.json")
             # No 3.15 lowest-versions shards exist to fetch: like `test-durable-exec`'s `lowest` leg, they
@@ -1059,12 +1059,14 @@ jobs:
   # `all-extras` is the slowest install shape by a wide margin -- it alone pulls in every
   # optional dependency -- so it gets its own job, split into shards, instead of sharing the
   # `test` job's timeout budget with the three much lighter install shapes.
+  # 3.11's legacy coverage tracer makes it the slowest version, and in merge groups its shards were
+  # the last jobs to finish, so it gets four shards to the other versions' two.
   # A `pydantic-ai-harness`-only change runs just `tests/harness` and `tests/pax` here, keeping
-  # three shards on 3.11 for its legacy coverage tracer and one shard on every other version.
+  # three shards on 3.11 and one shard on every other version.
   test-all-extras:
     name: >-
       test on ${{ matrix.python-version }} (all-extras, shard ${{ matrix.shard }}/${{
-        matrix.python-version == '3.11' && 3 || needs.classify.outputs.harness_only == 'true' && 1 || 2
+        matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || needs.classify.outputs.harness_only == 'true' && 1 || 2
       }})
     needs: [classify, test-durations-baseline]
     if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
@@ -1079,18 +1081,18 @@ jobs:
         # so a pull request skips only 3.12 (see the `test` job's matrix).
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
         include: >-
-          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 2}, {"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}]') }}
+          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 2}, {"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}, {"python-version": "3.11", "shard": 4}]') }}
         exclude:
           - pull_request: "true"
             python-version: "3.12"
     env:
       CI: true
       # Collect 3.14 for fast coverage and 3.11 for branches and extras unavailable on 3.14.
-      # The 3.11 legacy tracer needs a third shard to stay within the job timeout.
+      # The 3.11 legacy tracer needs more shards than the other versions; see the comment above the job.
       COLLECT_COVERAGE: ${{ matrix.python-version == '3.14' || matrix.python-version == '3.11' }}
       # Computed from `classify`'s output, so passed to the shell through the environment.
       SHARD: ${{ matrix.shard }}
-      SPLITS: ${{ matrix.python-version == '3.11' && 3 || needs.classify.outputs.harness_only == 'true' && 1 || 2 }}
+      SPLITS: ${{ matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || needs.classify.outputs.harness_only == 'true' && 1 || 2 }}
       TEST_PATHS: ${{ needs.classify.outputs.harness_only == 'true' && 'tests/harness tests/pax' || '' }}
       DURATIONS_PREFIX: test-durations-${{ matrix.python-version }}-all-extras-
       DURATIONS_BASELINE: test-durations-baseline/${{ matrix.python-version }}-all-extras.json
