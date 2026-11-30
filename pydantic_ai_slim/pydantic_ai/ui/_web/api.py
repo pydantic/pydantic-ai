@@ -135,6 +135,7 @@ def create_api_app(
             `7` to match the bundled v7 UI, which enables tool-approval streaming (7 emits the same
             wire as 6, since v7's data-stream protocol equals v6's).
         usage_limits: Optional limits on model request count or token usage, applied to each agent run.
+            Defaults to `UsageLimits()`, which allows 50 model requests per run.
 
     Returns:
         A Starlette application with the API endpoints.

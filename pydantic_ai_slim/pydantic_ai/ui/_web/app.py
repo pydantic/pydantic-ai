@@ -210,6 +210,7 @@ def create_web_app(
             hostname it controls at you (DNS rebinding). Pass `['*']` to answer to any host, only
             if something in front of the app already authenticates requests.
         usage_limits: Optional limits on model request count or token usage, applied to each agent run.
+            Defaults to `UsageLimits()`, which allows 50 model requests per run.
 
     Returns:
         A configured Starlette application ready to be served

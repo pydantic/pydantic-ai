@@ -545,13 +545,18 @@ async def test_post_chat_endpoint():
         assert response.status_code == 200
 
 
-def _parse_sse_chunk_types(body: str) -> list[str]:
-    """Extract the ordered `type` of each `data:` chunk from a Vercel AI SSE stream body."""
-    types: list[str] = []
+def _parse_sse_chunks(body: str) -> list[dict[str, Any]]:
+    """Extract the ordered `data:` chunks from a Vercel AI SSE stream body."""
+    chunks: list[dict[str, Any]] = []
     for line in body.splitlines():
         if line.startswith('data: ') and (payload := line.removeprefix('data: ')) != '[DONE]':
-            types.append(json.loads(payload)['type'])
-    return types
+            chunks.append(json.loads(payload))
+    return chunks
+
+
+def _parse_sse_chunk_types(body: str) -> list[str]:
+    """Extract the ordered `type` of each `data:` chunk from a Vercel AI SSE stream body."""
+    return [chunk['type'] for chunk in _parse_sse_chunks(body)]
 
 
 @pytest.mark.parametrize('sdk_version', [None, 5, 6, 7])
@@ -647,11 +652,7 @@ def test_agent_to_web_usage_limits(usage_limits: UsageLimits | None, exceeded: b
         )
         assert response.status_code == 200
 
-    chunks = [
-        json.loads(payload)
-        for line in response.text.splitlines()
-        if line.startswith('data: ') and (payload := line.removeprefix('data: ')) != '[DONE]'
-    ]
+    chunks = _parse_sse_chunks(response.text)
     errors = [chunk['errorText'] for chunk in chunks if chunk['type'] == 'error']
     if exceeded:
         assert errors == snapshot(
