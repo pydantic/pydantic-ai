@@ -14,7 +14,7 @@ Ask a person before the agent writes files or runs commands, by permission mode,
 ```mermaid
 flowchart TB
     accTitle: Permissions: allow, ask about, or deny each tool call
-    accDescr: Permissions checks each tool call against the rules, then the permission mode. An allowed call runs. A call that asks is held with ApprovalRequired and goes to the approver through approval_ask; an approved call runs. A call denied by a rule or by the approver does not run, and the model gets a tool result saying so.
+    accDescr: Permissions checks each tool call against the rules, then the permission mode. An allowed call runs. A file write or command that asks is held with ApprovalRequired and goes to the approver through approval_ask; an approved call runs. Other held calls are left for the next handler. A call denied by a rule or by the approver does not run, and the model gets a tool result saying so.
     call["tool call"]
     perms["Permissions<br/>rules, then mode"]:::capability
     held["held with<br/>ApprovalRequired"]
@@ -23,7 +23,7 @@ flowchart TB
     denied["denied by a rule<br/>or by the approver"]:::blocked
     call --> perms
     perms -->|"allow"| run
-    perms -->|"ask"| held --> person
+    perms -->|"ask (file write<br/>or command)"| held --> person
     person -->|"approved"| run
     person -.-x denied
     perms -.-x denied

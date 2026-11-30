@@ -81,8 +81,8 @@ alice = Agent('{{ anthropic:large }}', capabilities=[Peers(connection, inbox=inb
 
 For sessions across processes or machines, implement [PeerConnection][pydantic_ai_harness.peers.PeerConnection] in the host. The host owns peer identity, routing, authentication, and any user-visible notifications; the model supplies only the recipient, text, and optional `reply_to` ID.
 
-- `peers()` returns the other peers as `PeerInfo` objects.
-- `send()` builds a `PeerMessage` whose `sender` is a `PeerSender` taken from the host's own authenticated identity, never from the model's tool arguments. It delivers the message and returns a `PeerDelivery` with status `delivered`, `queued`, or `refused`, and raises `LookupError` for a peer that disappeared.
+- [`peers()`][pydantic_ai_harness.peers.PeerConnection.peers] returns the other peers as [`PeerInfo`][pydantic_ai_harness.peers.PeerInfo] objects.
+- [`send()`][pydantic_ai_harness.peers.PeerConnection.send] builds a [`PeerMessage`][pydantic_ai_harness.peers.PeerMessage] whose `sender` is a [`PeerSender`][pydantic_ai_harness.peers.PeerSender] taken from the host's own authenticated identity, never from the model's tool arguments. It delivers the message and returns a [`PeerDelivery`][pydantic_ai_harness.peers.PeerDelivery] with status `delivered`, `queued`, or `refused`, and raises `LookupError` for a peer that disappeared.
 - `send()` also receives a `key` that identifies the sending tool call. A retried send with the same key must not deliver a second message. `InMemoryPeerNetwork` derives the message ID from the key, so `LocalPeerInbox` drops a repeat that is still pending or is among its last `max_pending` acknowledged messages.
 
 `LocalPeerInbox(path=...)` saves pending messages to an atomically replaced JSON file at a host-chosen per-recipient path. Use a private directory for that path. An inbox without `path` keeps messages only in memory. Use `LocalPeerInbox(accepting=False)` to refuse new messages, or change its `accepting` flag later; pending messages are retained. A file-backed inbox does not provide a network or coordinate simultaneous writers across processes. Pass the same inbox to the recipient's transport endpoint and `Peers(connection, inbox=...)`; without an inbox bound to [Peers][pydantic_ai_harness.peers.Peers], the capability provides sending tools but does not read a recipient inbox.
@@ -112,7 +112,7 @@ A peer message cannot grant approval, but it can steer a running agent into any 
 
 A host that delivers peer messages itself must send each one as its own message part. Merged into a user prompt, peer text loses its provenance and reads as the user's own words.
 
-To find peer messages in history, match them by type or call [read_peer_message(part)][pydantic_ai_harness.peers.read_peer_message], which returns the `PeerMessage` a part carries rather than its displayed text. It also reads a message an earlier version delivered as a `UserPromptPart` marked by its metadata.
+To find peer messages in history, match them by type or call [read_peer_message(part)][pydantic_ai_harness.peers.read_peer_message], which returns the [`PeerMessage`][pydantic_ai_harness.peers.PeerMessage] a part carries rather than its displayed text. It also reads a message an earlier version delivered as a `UserPromptPart` marked by its metadata.
 
 ## Limits and scope
 
