@@ -53,6 +53,9 @@ in is compacted as it is.
 _DIGEST_CHARS = 32
 """Hex characters kept of a part's SHA-256 digest: 128 bits, so two different parts don't share one."""
 
+_UNDIGESTED = {'timestamp'}
+"""Part fields a digest leaves out: see `_digest`."""
+
 _REQUEST_PART = TypeAdapter[ModelRequestPart](ModelRequestPart)
 _RESPONSE_PART = TypeAdapter[ModelResponsePart](ModelResponsePart)
 
@@ -103,11 +106,15 @@ def _entries(messages: Sequence[ModelMessage]) -> list[_Entry]:
 
 
 def _digest(entry: _Entry) -> str:
-    """A digest of the part's content and of whether a request or a response holds it, the same for a loaded copy."""
+    """A digest of the part's content and of whether a request or a response holds it, the same for a loaded copy.
+
+    A part's `timestamp` is left out: it says when the part was made, which a retried durable run makes again, so a
+    history built again on a retry, with the same content, gets the same digests and the summary the same record.
+    """
     if isinstance(entry.message, ModelRequest):
-        data = b'request:' + _REQUEST_PART.dump_json(entry.part)  # pyright: ignore[reportArgumentType]
+        data = b'request:' + _REQUEST_PART.dump_json(entry.part, exclude=_UNDIGESTED)  # pyright: ignore[reportArgumentType]
     else:
-        data = b'response:' + _RESPONSE_PART.dump_json(entry.part)  # pyright: ignore[reportArgumentType]
+        data = b'response:' + _RESPONSE_PART.dump_json(entry.part, exclude=_UNDIGESTED)  # pyright: ignore[reportArgumentType]
     return hashlib.sha256(data).hexdigest()[:_DIGEST_CHARS]
 
 
@@ -116,30 +123,37 @@ def record_compaction(
 ) -> list[ModelMessage]:
     """*left*, with *summary* recording the full history its compaction stood for and *left*, for `effective_history`."""
     entries = _entries(given)
-    digests = [_digest(entry) for entry in entries]
-    base, tail, size, positions = _full_history(entries, digests)
+    base, tail, size, positions = _full_history(entries, [_digest(entry) for entry in entries])
     given_messages = {id(message) for message in given}
-    layout: list[dict[str, object]] = []
-    for entry in _entries(left):
-        position = positions.get(id(entry.part))
-        if entry.part is summary:
-            layout.append({'kind': 'summary'})
-        elif position is None:
-            layout.append({'kind': 'added', 'digest': _digest(entry)})
-        else:
-            kind = 'given' if id(entry.message) in given_messages else 'copy'
-            layout.append({'kind': kind, 'index': position, 'digest': _digest(entry)})
-    record: dict[str, object] = {'given': tail, 'size': size, 'left': layout}
+    record: dict[str, object] = {
+        'given': tail,
+        'size': size,
+        'left': [_left_item(entry, summary, positions, given_messages) for entry in _entries(left)],
+    }
     if base is not None:
         record['base'] = base
     recorded = replace(summary, metadata={**(summary.metadata or {}), REPLAY_METADATA_KEY: record})
     _written[id(recorded)] = recorded
-    return [
-        replace(message, parts=[recorded if part is summary else part for part in message.parts])
-        if any(part is summary for part in message.parts)
-        else message
-        for message in left
-    ]
+    return [_with_part(message, summary, recorded) for message in left]
+
+
+def _left_item(
+    entry: _Entry, summary: CompactionPart, positions: dict[int, int], given_messages: set[int]
+) -> dict[str, object]:
+    """How the record names *entry*, a part of the history the compaction left: see `REPLAY_METADATA_KEY`."""
+    if entry.part is summary:
+        return {'kind': 'summary'}
+    if (position := positions.get(id(entry.part))) is None:
+        return {'kind': 'added', 'digest': _digest(entry)}
+    kind = 'given' if id(entry.message) in given_messages else 'copy'
+    return {'kind': kind, 'index': position, 'digest': _digest(entry)}
+
+
+def _with_part(message: ModelMessage, old: CompactionPart, new: CompactionPart) -> ModelMessage:
+    """*message*, with *new* in place of *old* if it holds it."""
+    if not any(part is old for part in message.parts):
+        return message
+    return replace(message, parts=[new if part is old else part for part in message.parts])
 
 
 def _full_history(entries: list[_Entry], digests: list[str]) -> tuple[str | None, list[str], int, dict[int, int]]:
@@ -149,26 +163,14 @@ def _full_history(entries: list[_Entry], digests: list[str]) -> tuple[str | None
     records, followed by the rest. The parts that compaction added, and the summary itself, have no position: a
     store doesn't keep them as part of the full history. Any other history stands for itself.
     """
-    identity = {id(entry.part): index for index, entry in enumerate(entries)}
     found = next(
         ((index, record) for index, entry in enumerate(entries) if (record := _record(entry.part)) is not None), None
     )
-    if found is None:
-        return None, digests, len(digests), identity
+    if found is None or not _starts_with_left(*found, digests):
+        return None, digests, len(digests), {id(entry.part): index for index, entry in enumerate(entries)}
     summary, record = found
     count = len(record.left)
-    expected = [digests[summary] if item.kind == 'summary' else item.digest for item in record.left]
-    # Merging the requests of the history it left can reorder the parts within one, so they're compared as a whole.
-    if count > len(entries) or summary >= count or Counter(expected) != Counter(digests[:count]):
-        return None, digests, len(digests), identity
-    available: dict[str, list[int]] = {}
-    for item in record.left:
-        if item.kind in ('given', 'copy'):
-            available.setdefault(item.digest, []).append(item.index)
-    positions: dict[int, int] = {}
-    for entry, digest in zip(entries[:count], digests[:count]):
-        if indices := available.get(digest):
-            positions[id(entry.part)] = indices.pop(0)
+    positions = _left_positions(record, entries[:count], digests[:count])
     for index, entry in enumerate(entries[count:]):
         positions[id(entry.part)] = record.size + index
     rest = digests[count:]
@@ -177,6 +179,29 @@ def _full_history(entries: list[_Entry], digests: list[str]) -> tuple[str | None
         # Written in this process, so maybe never stored: its full history goes in this one instead.
         return record.base, [*record.given, *rest], record.size + len(rest), positions
     return digests[summary], rest, record.size + len(rest), positions
+
+
+def _starts_with_left(summary: int, record: _Record, digests: list[str]) -> bool:
+    """Whether the history with *digests* starts with what *record*'s compaction left, its summary at *summary*."""
+    count = len(record.left)
+    if count > len(digests) or summary >= count:
+        return False
+    expected = [digests[summary] if item.kind == 'summary' else item.digest for item in record.left]
+    # Merging the requests of the history it left can reorder the parts within one, so they're compared as a whole.
+    return Counter(expected) == Counter(digests[:count])
+
+
+def _left_positions(record: _Record, entries: list[_Entry], digests: list[str]) -> dict[int, int]:
+    """The position in *record*'s full history of each of *entries*, the history it left, that has one."""
+    available: dict[str, list[int]] = {}
+    for item in record.left:
+        if item.kind in ('given', 'copy'):
+            available.setdefault(item.digest, []).append(item.index)
+    positions: dict[int, int] = {}
+    for entry, digest in zip(entries, digests):
+        if indices := available.get(digest):
+            positions[id(entry.part)] = indices.pop(0)
+    return positions
 
 
 def _record(part: ModelRequestPart | ModelResponsePart) -> _Record | None:
