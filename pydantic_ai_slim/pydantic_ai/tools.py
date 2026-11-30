@@ -506,7 +506,7 @@ class Tool(Generic[ToolAgentDepsT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
-            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world) describing
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
                 what the tool does to the world. These are hints, not guarantees, and are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Defaults to None (no timeout).
@@ -754,7 +754,7 @@ class KindedToolDecorator(Protocol[_DecoratorDepsT, _KindArgsT_co, _KindContentT
 
 @dataclass(repr=False, kw_only=True)
 class ToolAnnotations:
-    """Hints describing how a tool behaves, mirroring the [MCP `ToolAnnotations`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool) vocabulary.
+    """Hints describing how a tool behaves, mirroring the [MCP `ToolAnnotations`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool) vocabulary, plus `long_running`.
 
     These are **hints, not guarantees**: they describe the tool author's intent so that policy
     capabilities (permission safelists, mutation tracking, staleness/checkpointing) can reason about
@@ -785,6 +785,14 @@ class ToolAnnotations:
     """If `True`, the tool may interact with an "open world" of external entities; if `False`, its domain of interaction is closed (MCP `openWorldHint`).
 
     For example, a web search tool's world is open, whereas a memory tool's is not.
+    """
+
+    long_running: bool | None = None
+    """If `True`, the tool typically takes seconds or more to complete; if `False`, it returns quickly.
+
+    This is a fact about the tool, not a setting: it doesn't change how the tool is run. Consumers such as
+    realtime sessions, durable execution engines, and UIs may use it. MCP has no equivalent hint, so it's never
+    set on tools loaded from an MCP server.
     """
 
     __repr__ = _utils.dataclasses_no_defaults_repr
@@ -858,7 +866,7 @@ class ToolDefinition:
     """
 
     annotations: ToolAnnotations | None = None
-    """Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] describing what this tool does to the world (read-only, destructive, idempotent, open-world).
+    """Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] describing what this tool does to the world (read-only, destructive, idempotent, open-world, long-running).
 
     These are hints, not guarantees, and are never sent to the model. They let policy capabilities reason
     about tool behavior instead of pattern-matching tool names. Populated from a tool's MCP `ToolAnnotations`

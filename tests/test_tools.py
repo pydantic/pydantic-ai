@@ -5741,7 +5741,9 @@ def test_tool_annotations_via_decorators():
     def ctx_tool(ctx: RunContext[int], x: int) -> int:
         return x  # pragma: no cover
 
-    @agent.tool_plain(annotations=ToolAnnotations(destructive=True, idempotent=False, open_world=True))
+    @agent.tool_plain(
+        annotations=ToolAnnotations(destructive=True, idempotent=False, open_world=True, long_running=True)
+    )
     def plain_tool(x: int) -> int:
         return x  # pragma: no cover
 
@@ -5751,8 +5753,8 @@ def test_tool_annotations_via_decorators():
 
     toolset = agent._function_toolset
     assert toolset.tools['ctx_tool'].tool_def.annotations == ToolAnnotations(read_only=True)
-    assert toolset.tools['plain_tool'].tool_def.annotations == ToolAnnotations(
-        destructive=True, idempotent=False, open_world=True
+    assert toolset.tools['plain_tool'].tool_def.annotations == snapshot(
+        ToolAnnotations(destructive=True, idempotent=False, open_world=True, long_running=True)
     )
 
 
@@ -5767,22 +5769,26 @@ def test_tool_annotations_via_function_toolset_decorators():
     def ctx_tool(ctx: RunContext[None], x: int) -> int:
         return x  # pragma: no cover
 
-    @toolset.tool_plain(annotations=ToolAnnotations(destructive=True))
+    @toolset.tool_plain(annotations=ToolAnnotations(destructive=True, long_running=False))
     def plain_tool(x: int) -> int:
         return x  # pragma: no cover
 
     assert toolset.tools['ctx_tool'].tool_def.annotations == ToolAnnotations(read_only=True)
-    assert toolset.tools['plain_tool'].tool_def.annotations == ToolAnnotations(destructive=True)
+    assert toolset.tools['plain_tool'].tool_def.annotations == snapshot(
+        ToolAnnotations(destructive=True, long_running=False)
+    )
 
 
 def test_tool_annotations_serialization_round_trip():
     """`ToolDefinition` round-trips through JSON both with and without annotations (additive, back-compat)."""
     ta = TypeAdapter(ToolDefinition)
 
-    annotated = ToolDefinition(name='t', annotations=ToolAnnotations(read_only=True, open_world=False))
+    annotated = ToolDefinition(
+        name='t', annotations=ToolAnnotations(read_only=True, open_world=False, long_running=True)
+    )
     dumped = ta.dump_python(annotated)
     assert dumped['annotations'] == snapshot(
-        {'read_only': True, 'destructive': None, 'idempotent': None, 'open_world': False}
+        {'read_only': True, 'destructive': None, 'idempotent': None, 'open_world': False, 'long_running': True}
     )
     assert ta.validate_python(dumped) == annotated
 
@@ -5805,7 +5811,7 @@ def test_tool_annotations_do_not_leak_to_wire():
     model = openai.OpenAIChatModel('gpt-4o', provider=OpenAIProvider(api_key='x'))
 
     base = ToolDefinition(name='t', description='d', parameters_json_schema={'type': 'object', 'properties': {}})
-    annotated = replace(base, annotations=ToolAnnotations(read_only=True, destructive=True))
+    annotated = replace(base, annotations=ToolAnnotations(read_only=True, destructive=True, long_running=True))
 
     assert model._map_tool_definition(annotated, {}) == model._map_tool_definition(base, {})
 
