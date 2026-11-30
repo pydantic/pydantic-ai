@@ -9408,9 +9408,9 @@ def _content_flag_agent(worker_content: bool) -> Agent[object, str]:
     agent = Agent(
         TestModel(call_tools=['read_flag']),
         name=f'durability_content_flag_{worker_content}',
-        instrument=InstrumentationSettings(include_content=worker_content),
         capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
     )
+    agent.instrument = InstrumentationSettings(include_content=worker_content)
 
     @agent.tool
     async def read_flag(ctx: RunContext[object]) -> str:
