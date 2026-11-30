@@ -57,8 +57,9 @@ retries by default.
 [`ModelServerError`][pydantic_ai.exceptions.ModelServerError],
 [`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError] (including a transport timeout or an HTTP
 408) and [`ModelEmptyResponseError`][pydantic_ai.exceptions.ModelEmptyResponseError], which in `retry_on` also stands
-for an empty response the provider ended with `finish_reason='error'`. Extend it to retry another error too, as in `retry_on=(*TRANSIENT_MODEL_ERRORS, MyError)`, or check an error
-against it with `isinstance(error, TRANSIENT_MODEL_ERRORS)`.
+for an empty response the provider ended with `finish_reason='error'`. Extend it to retry another error too, as in
+`retry_on=(*TRANSIENT_MODEL_ERRORS, MyError)`, or check an error against it with
+`isinstance(error, TRANSIENT_MODEL_ERRORS)`.
 """
 # `TRANSIENT_MODEL_ERRORS` by name, for the spec schema.
 _DEFAULT_SPEC_RETRY_ON: tuple[SpecModelError, ...] = (
