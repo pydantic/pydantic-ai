@@ -140,7 +140,7 @@ If the judge raises, or doesn't answer within `timeout` (default `5.0`) seconds,
 
 Pass `agent=` instead of `model=` to use your own judge agent, with its own instructions, settings or fallback models. It runs with the judge's instructions added and its own output type, so it can't have output validators.
 
-The judge's usage is added to the run's usage and counts toward the run's [`UsageLimits`](../agent.md#usage-limits). A judge request that would exceed them raises `UsageLimitExceeded` and ends the run, instead of falling back to the heuristic.
+The judge's usage is added to the run's usage and counts toward the run's [`UsageLimits`](../agent.md#usage-limits). A judge request that would exceed them, or leave no room for the run's pending request, raises `UsageLimitExceeded` and ends the run, instead of falling back to the heuristic.
 
 ### Your own detector
 

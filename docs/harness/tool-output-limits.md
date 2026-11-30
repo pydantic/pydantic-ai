@@ -69,7 +69,7 @@ agent = Agent('{{ anthropic:large }}', capabilities=[LocalWorkspace('.'), ToolOu
 ```
 
 The capability registers `read_tool_result` and `grep_tool_result` for reading spills back. With
-`FileSystem` on the agent, its tools take their place
+`FileSystem` on the agent, its tools take their place for spills in the run's workspace
 ([Reading spills with `FileSystem`](#reading-spills-with-filesystem)).
 
 These returns are never reduced:
