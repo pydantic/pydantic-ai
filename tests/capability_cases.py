@@ -434,7 +434,9 @@ def _check_native_compaction(merged: NativeCompaction) -> None:
 
 
 def _check_compaction_threshold(merged: CompactionThreshold) -> None:
-    assert (merged.fraction, merged.tokens) == (None, 1000), 'the later threshold replaces the earlier one whole'
+    assert (merged.fraction, merged.tokens, merged.context_window) == (None, 1000, None), (
+        'the later threshold replaces the earlier one whole'
+    )
 
 
 def _check_thread_executor(merged: UseThreadExecutor) -> None:
@@ -570,7 +572,8 @@ CASES: dict[str, CapabilityCase] = {
     'CompactionThreshold': CapabilityCase(
         Combines(
             'an agent compacts past one threshold, and a `fraction` and `tokens` from two would conflict',
-            lambda: (CompactionThreshold(fraction=0.5), CompactionThreshold(tokens=1000)),
+            # A window of its own, so it runs on a model whose window isn't known without warning.
+            lambda: (CompactionThreshold(fraction=0.5, context_window=1000), CompactionThreshold(tokens=1000)),
             _check_compaction_threshold,
         )
     ),

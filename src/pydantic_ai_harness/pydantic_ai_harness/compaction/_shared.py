@@ -25,9 +25,9 @@ from pydantic_ai._token_estimate import (
     collect_message_text,
     count_segments,
     estimate_context_tokens as estimate_context_tokens,
-    estimate_message_tokens,
+    estimate_message_tokens as estimate_message_tokens,
     estimate_text_tokens as estimate_text_tokens,
-    estimate_token_count,
+    estimate_token_count as estimate_token_count,
     has_context_usage_anchor as has_context_usage_anchor,
     has_reported_usage,
 )
