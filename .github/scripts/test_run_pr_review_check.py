@@ -29,9 +29,10 @@ import douwebot_opencode_run
 import run_pr_review_check
 from douwebot_opencode_run import (
     CHAIN_LINKS,
+    MISTRAL,
     OPENCODE_GO,
+    OPENCODE_ZEN_FREE,
     ZAI,
-    ZAI_BACKUP,
     AnswerRejected,
     Provider,
     run_with_fallback,
@@ -281,7 +282,6 @@ def _fake_opencode(
     monkeypatch.setenv('RUNNER_TEMP', str(runner_temp))
     monkeypatch.setenv('OPENCODE_API_KEY', 'go-key')
     monkeypatch.setenv('ZAI_API_KEY', 'zai-key')
-    monkeypatch.delenv('ZAI_BACKUP_API_KEY', raising=False)
     monkeypatch.setenv('GITHUB_RUN_NUMBER', '3188')
     monkeypatch.delenv('LOGFIRE_TOKEN', raising=False)
     return launches
@@ -325,7 +325,7 @@ def test_coding_plan_failure_names_its_error_type(
         _review(tmp_path)
     assert len(launches.read_text().splitlines()) == 2
     assert capsys.readouterr().out.splitlines()[-1] == (
-        'OpenCode run on zai-coding-plan/glm-5.4 on the primary Coding Plan failed with error type unknown.'
+        'OpenCode run on zai-coding-plan/glm-5.4 on the Coding Plan failed with error type unknown.'
     )
 
 
@@ -478,6 +478,15 @@ ANSWER = [
     json.dumps({'type': 'text', 'part': {'messageID': 'msg_final', 'text': _result('a.py')}}),
     json.dumps({'type': 'step_finish', 'part': {'messageID': 'msg_final', 'reason': 'stop', 'tokens': {'input': 5}}}),
 ]
+# A `PR_REVIEW_MODEL_CHAIN` whose Coding Plan link has a next link, which `_fake_opencode` runs with the Coding Plan's
+# script and without its key.
+GO_GLM_ZEN = json.dumps(
+    [
+        {'model': OPENCODE_GO.model, 'secret': 'OPENCODE_API_KEY'},
+        {'model': ZAI.model, 'secret': 'ZAI_API_KEY'},
+        {'model': OPENCODE_ZEN_FREE.model, 'secret': None},
+    ]
+)
 
 
 @pytest.mark.parametrize(
@@ -557,7 +566,7 @@ def test_review_span_reports_every_outcome_and_the_plan_of_its_last_run(
         **{f'pr_review_checks.{key}': value for key, value in failure.items()},
         'pr_review_checks.provider': 'zai-coding-plan',
         'pr_review_checks.model': 'zai-coding-plan/glm-5.4',
-        'pr_review_checks.plan': 'the primary Coding Plan',
+        'pr_review_checks.plan': 'the Coding Plan',
         'pr_review_checks.attempts': '2',
     }
     steps, tokens = usage
@@ -583,18 +592,22 @@ def test_review_span_marks_a_review_the_chain_restarted(
     restart: dict[str, object],
     usage: tuple[int, int],
 ) -> None:
-    """A review the first account rate-limited after steps is marked restarted; a handover before a step is not.
+    """A review the Coding Plan rate-limited after steps is marked restarted; a handover before a step is not.
 
-    Both reach the backup account as the third attempt, and the first account's run keeps its Z.AI code.
+    Both reach the next link as the third attempt, and the Coding Plan's run keeps its Z.AI code.
     """
     rate_limited = f'printf "%s\\n" {steps} {shlex.quote(RATE_LIMITED)}; exit 1'
     answer = f'printf "%s\\n" {" ".join(shlex.quote(line) for line in ANSWER)}'
     zai = f'if [ "$ZHIPU_API_KEY" = zai-key ]; then {rate_limited}; else {answer}; fi'
     launches = _fake_opencode(tmp_path, monkeypatch, f'printf "%s\\n" {shlex.quote(GO_REFUSAL)}; exit 1', zai)
-    monkeypatch.setenv('ZAI_BACKUP_API_KEY', 'zai-backup-key')
+    monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', GO_GLM_ZEN)
     monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
     run_pr_review_check.main()
-    assert [line.split()[-1] for line in launches.read_text().splitlines()] == ['go-key', 'zai-key', 'zai-backup-key']
+    assert launches.read_text().splitlines() == [
+        'opencode-go/deepseek-v4.1-flash go-key ',
+        'zai-coding-plan/glm-5.4  zai-key',
+        'opencode/hy4-flash-free  ',
+    ]
     *runs, span = exported
     assert _span_attributes(span) == {
         **REVIEW_ATTRIBUTES,
@@ -606,18 +619,18 @@ def test_review_span_marks_a_review_the_chain_restarted(
         'pr_review_checks.input_tokens': '5',
         'pr_review_checks.output_tokens': '0',
         'pr_review_checks.cache_read_tokens': '0',
-        'pr_review_checks.provider': 'zai-coding-plan',
-        'pr_review_checks.model': 'zai-coding-plan/glm-5.4',
-        'pr_review_checks.plan': 'the backup Coding Plan',
+        'pr_review_checks.provider': 'opencode',
+        'pr_review_checks.model': 'opencode/hy4-flash-free',
+        'pr_review_checks.plan': 'the OpenCode Zen free tier',
         'pr_review_checks.attempts': '3',
         **restart,
     }
-    # The first account's run keeps its steps and tokens, though the review's own come from the run that served.
+    # The Coding Plan's run keeps its steps and tokens, though the review's own come from the run that served.
     run_steps, run_tokens = usage
     assert _runs_of(span, runs) == [
         _run(OPENCODE_GO, 1, GO_LIMIT, steps=0, tokens=0),
         _run(ZAI, 2, {**RATE_LIMIT, 'step_finish': bool(restart)}, steps=run_steps, tokens=run_tokens),
-        _run(ZAI_BACKUP, 3, {}, steps=1, tokens=5),
+        _run(OPENCODE_ZEN_FREE, 3, {}, steps=1, tokens=5),
     ]
 
 
@@ -626,12 +639,15 @@ def _provider_error(kind: str) -> str:
     return json.dumps({'type': 'error', 'error': {'type': kind, 'message': 'Rate limit reached', 'status': 200}})
 
 
-@pytest.mark.parametrize('kind', ['provider.transport', 'provider.internal', 'provider.invalid-output'])
 @pytest.mark.parametrize(
-    ('steps', 'restart'),
+    ('kind', 'steps', 'restart'),
     [
-        pytest.param(shlex.quote(_step(10)), {'pr_review_checks.restarted': True}, id='after-a-step'),
-        pytest.param('', {}, id='before-a-step'),
+        pytest.param(kind, shlex.quote(_step(10)), {'pr_review_checks.restarted': True}, id=f'{kind}-after-a-step')
+        for kind in ['provider.transport', 'provider.internal', 'provider.invalid-output', 'provider.quota']
+    ]
+    + [
+        pytest.param(kind, '', {}, id=f'{kind}-before-a-step')
+        for kind in ['provider.transport', 'provider.internal', 'provider.invalid-output']
     ],
 )
 def test_go_provider_failure_restarts_the_review_on_the_next_link(
@@ -643,9 +659,10 @@ def test_go_provider_failure_restarts_the_review_on_the_next_link(
     steps: str,
     restart: dict[str, object],
 ) -> None:
-    """A transport, internal or invalid-output failure on Go reruns the review.
+    """A transport, internal, invalid-output or quota failure on Go reruns the review.
 
-    The next link reviews from scratch, whether or not Go's run took a step.
+    The next link reviews from scratch, whether or not Go's run took a step. A quota before a step is Go's own refusal,
+    which hands the run on instead.
     """
     answer = f'printf "%s\\n" {" ".join(shlex.quote(line) for line in ANSWER)}'
     launches = _fake_opencode(
@@ -656,7 +673,7 @@ def test_go_provider_failure_restarts_the_review_on_the_next_link(
     assert [line.split()[0] for line in launches.read_text().splitlines()] == [OPENCODE_GO.model, ZAI.model]
     assert (
         f'opencode-go/deepseek-v4.1-flash failed the run with {kind}; '
-        'restarting the run on zai-coding-plan/glm-5.4 on the primary Coding Plan.'
+        'restarting the run on zai-coding-plan/glm-5.4 on the Coding Plan.'
     ) in capsys.readouterr().out.splitlines()
     *runs, span = exported
     attributes = _span_attributes(span)
@@ -670,6 +687,29 @@ def test_go_provider_failure_restarts_the_review_on_the_next_link(
 
 
 @pytest.mark.parametrize(
+    'kind', ['provider.transport', 'provider.internal', 'provider.invalid-output', 'provider.quota']
+)
+@pytest.mark.usefixtures('exported')
+def test_mistral_provider_failure_restarts_the_review_on_the_next_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], kind: str
+) -> None:
+    """A Mistral link hands a review on after a transport, internal, invalid-output or quota failure, as Go does."""
+    failure = f'printf "%s\\n" {shlex.quote(_step(10))} {shlex.quote(_provider_error(kind))}; exit 1'
+    answer = f'printf "%s\\n" {" ".join(shlex.quote(line) for line in ANSWER)}'
+    mistral_then_zai = f'case "$4" in mistral/*) {failure} ;; *) {answer} ;; esac'
+    launches = _fake_opencode(tmp_path, monkeypatch, 'exit 1', mistral_then_zai)
+    monkeypatch.setenv('MISTRAL_API_KEY', 'mistral-key')
+    chain = [{'model': MISTRAL.model, 'secret': 'MISTRAL_API_KEY'}, {'model': ZAI.model, 'secret': 'ZAI_API_KEY'}]
+    monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', json.dumps(chain))
+    run_pr_review_check.main()
+    assert [line.split()[0] for line in launches.read_text().splitlines()] == [MISTRAL.model, ZAI.model]
+    assert (
+        f'{MISTRAL.model} failed the run with {kind}; restarting the run on {ZAI.model} on {ZAI.plan}.'
+        in capsys.readouterr().out.splitlines()
+    )
+
+
+@pytest.mark.parametrize(
     ('go', 'zai', 'models'),
     [
         pytest.param(
@@ -678,12 +718,15 @@ def test_go_provider_failure_restarts_the_review_on_the_next_link(
             [OPENCODE_GO.model],
             id='go-content-filter',
         ),
-        pytest.param(
-            f'printf "%s\\n" {shlex.quote(GO_REFUSAL)}; exit 1',
-            f'if [ "$ZHIPU_API_KEY" = zai-key ]; then printf "%s\\n" {shlex.quote(_step(10))} '
-            f'{shlex.quote(_provider_error("provider.transport"))}; exit 1; else exit 1; fi',
-            [OPENCODE_GO.model, ZAI.model],
-            id='coding-plan-transport',
+        *(
+            pytest.param(
+                f'printf "%s\\n" {shlex.quote(GO_REFUSAL)}; exit 1',
+                f'if [ "$ZHIPU_API_KEY" = zai-key ]; then printf "%s\\n" {shlex.quote(_step(10))} '
+                f'{shlex.quote(_provider_error(kind))}; exit 1; else exit 1; fi',
+                [OPENCODE_GO.model, ZAI.model],
+                id=f'coding-plan-{kind.removeprefix("provider.")}',
+            )
+            for kind in ['provider.transport', 'provider.quota']
         ),
     ],
 )
@@ -691,9 +734,13 @@ def test_go_provider_failure_restarts_the_review_on_the_next_link(
 def test_other_provider_failures_still_fail_the_review(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, go: str, zai: str, models: list[str]
 ) -> None:
-    """Only Go's transport, internal and invalid-output failures restart a review; a Coding Plan account's do not."""
+    """Only Go and Mistral links restart a review after a transport, internal, invalid-output or quota failure.
+
+    Go's content filter, and a Coding Plan link's transport failure or quota spent after a step, fail the review even
+    with a link after it.
+    """
     launches = _fake_opencode(tmp_path, monkeypatch, go, zai)
-    monkeypatch.setenv('ZAI_BACKUP_API_KEY', 'zai-backup-key')
+    monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', GO_GLM_ZEN)
     with pytest.raises(subprocess.CalledProcessError):
         run_pr_review_check.main()
     assert [line.split()[0] for line in launches.read_text().splitlines()] == models
@@ -716,7 +763,7 @@ def test_rejected_answer_restarts_the_review_on_the_next_link(
     assert [line.split()[0] for line in launches.read_text().splitlines()] == [OPENCODE_GO.model, ZAI.model]
     assert (
         'The review answer was rejected: OpenCode review did not stop normally, from opencode-go/deepseek-v4.1-flash; '
-        'restarting the run on zai-coding-plan/glm-5.4 on the primary Coding Plan.'
+        'restarting the run on zai-coding-plan/glm-5.4 on the Coding Plan.'
     ) in capsys.readouterr().out.splitlines()
     *runs, span = exported
     attributes = _span_attributes(span)
@@ -878,7 +925,7 @@ def test_only_a_repository_variable_picks_the_reviews_secrets() -> None:
     [env] = [step['env'] for step in steps if step.get('name') == 'Review with OpenCode']
     assert env['PR_REVIEW_MODEL_CHAIN'] == '${{ vars.PR_REVIEW_MODEL_CHAIN }}'
     linked = {secret for _, secret in CHAIN_LINKS if secret}
-    assert linked == {'OPENCODE_API_KEY', 'ZAI_API_KEY', 'ZAI_BACKUP_API_KEY'}
+    assert linked == {'OPENCODE_API_KEY', 'ZAI_API_KEY', 'MISTRAL_API_KEY'}
     assert {name: env[name] for name in linked} == {name: f'${{{{ secrets.{name} }}}}' for name in linked}
 
 
