@@ -57,7 +57,12 @@ from pydantic_ai._instrumentation import (
     set_error_status,
 )
 from pydantic_ai._model_request_attempts import AttemptStart, carried_attempts, failed_attempt
-from pydantic_ai._parts_manager import stamp_and_type_call_part, ui_visibility_stamps
+from pydantic_ai._parts_manager import (
+    output_tool_part_kinds,
+    stamp_and_type_call_part,
+    tool_part_kinds,
+    ui_visibility_stamps,
+)
 from pydantic_ai._tool_execution import last_response_index, process_tool_calls
 from pydantic_ai._utils import (
     ScopedTask,
@@ -264,9 +269,9 @@ def set_agent_graph_sleep(sleep_func: AgentGraphSleepFunc) -> Generator[None]:
     """Set a custom async sleep function for agent graph delays.
 
     By default, the agent graph uses `anyio.sleep` when it needs to wait during
-    a run. Durable execution frameworks (Temporal, Prefect, DBOS, Restate, etc.)
-    should use this context manager to register their own durable sleep so that
-    delays survive workflow replays and don't waste activity time.
+    a run. A durability capability registers its engine's durable sleep here for
+    its runs, from `BaseDurabilityCapability.durable_sleep`, so that delays survive
+    workflow replays and don't waste activity time.
 
     Example:
     ```python
@@ -2453,8 +2458,13 @@ def _keep_default_output_mode(
             # models other than Claude, and Gemini before 3 rejects them alongside a native tool added mid-run.
             return params
         return kept
-    with suppress_unsupported_setting_warnings():
-        _, prepared = model.prepare_request(model_settings, params)
+    try:
+        with suppress_unsupported_setting_warnings():
+            _, prepared = model.prepare_request(model_settings, params)
+    except exceptions.ModelFeatureUnsupportedError:
+        # The model can't serve the mode it resolves to. The request raises this again when it's attempted, where an
+        # `on_model_request_error` hook like `ModelFallback`'s can move it to another model.
+        return params
     # `FallbackModel` leaves it to whichever model ends up answering.
     if (mode := prepared.output_mode) in ('tool', 'native', 'prompted'):
         state.default_output_modes[model_id] = mode
@@ -2797,11 +2807,12 @@ async def model_request(  # noqa: C901
                 if (delay := model.continuation_delay(response)) and (requested or not return_pending):
                     try:
                         await _agent_graph_sleep(delay)
-                    except BaseException:
+                    except BaseException as error:
                         # A `CancelledError` (or any error) raised while parked in the inter-poll
                         # sleep sits outside the request's cancel guard below, so cancel the job
-                        # here too before propagating.
-                        await cancel_suspended_job(model, response)
+                        # here too before propagating, unless the sleep suspended a durable run that
+                        # continues the job later.
+                        await cancel_abandoned_job(model, response, error)
                         raise
                 messages = [*base_messages, response]
             else:
@@ -5239,6 +5250,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # next request step, matching `FallbackModel`, rather than sticking to whichever
             # candidate happened to serve this one.
             request_context.model_id = model_id
+            request_context._model_id_resolved_to = model if model_id is not None else None  # pyright: ignore[reportPrivateUsage]
 
         request_context.attempt += 1
 
@@ -7262,7 +7274,9 @@ def _build_agent_graph(
 def _apply_tool_defs_to_call_parts(
     response: _messages.ModelResponse, model_request_parameters: models.ModelRequestParameters
 ) -> _messages.ModelResponse:
-    """Stamp each `ToolCallPart` with its tool's `ui_visibility`, and promote a base one to its typed subclass.
+    """Stamp each `ToolCallPart` with its tool's `ui_visibility` and kind, and promote a base one to its typed subclass.
+
+    A function tool's kind is its `ToolDefinition.tool_kind`; an output tool's is `'output'`.
 
     Lives here rather than in each model adapter so adapter authors emit base
     `ToolCallPart`s freely and the framework owns the typed-identity translation. Streaming
@@ -7271,9 +7285,7 @@ def _apply_tool_defs_to_call_parts(
     the same typed end state — `isinstance(part, ToolSearchCallPart)` is true from the
     moment the call is emitted by the model.
     """
-    tool_kind_by_name: dict[str, _messages.ToolPartKind] = {
-        td.name: td.tool_kind for td in model_request_parameters.function_tools if td.tool_kind
-    }
+    tool_kind_by_name = tool_part_kinds(model_request_parameters)
     return _stamp_and_type_call_parts(response, tool_kind_by_name, ui_visibility_stamps(model_request_parameters))
 
 
@@ -7282,10 +7294,13 @@ def _stamp_ui_visibility(
 ) -> _messages.ModelResponse:
     """Stamp each `ToolCallPart` of a response a capability supplied instead of `Model.request()` with its tool's `ui_visibility`.
 
-    Only the stamp is written: those calls keep the typing they came with, as execution types each call from its tool
-    (`ToolManager._with_tool_kind_and_visibility`).
+    Function tool calls keep the typing they came with, as execution types each call from its tool
+    (`ToolManager._with_tool_kind_and_visibility`). An output tool call gets the `'output'` kind here: it has no typed
+    subclass and its definition declares no kind, so execution can't give it one, and its return copies it from the call.
     """
-    return _stamp_and_type_call_parts(response, {}, ui_visibility_stamps(model_request_parameters))
+    return _stamp_and_type_call_parts(
+        response, output_tool_part_kinds(model_request_parameters), ui_visibility_stamps(model_request_parameters)
+    )
 
 
 def _stamp_and_type_call_parts(
