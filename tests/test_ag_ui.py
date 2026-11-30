@@ -4480,6 +4480,8 @@ async def test_reasoning_events_empty_content_with_metadata() -> None:
     assert [e.model_dump(exclude_none=True) for e in events] == snapshot(
         [
             {'type': 'REASONING_START', 'message_id': IsStr()},
+            {'type': 'REASONING_MESSAGE_START', 'message_id': (message_id := IsStr()), 'role': 'reasoning'},
+            {'type': 'REASONING_MESSAGE_END', 'message_id': message_id},
             {
                 'type': 'REASONING_ENCRYPTED_VALUE',
                 'subtype': 'message',

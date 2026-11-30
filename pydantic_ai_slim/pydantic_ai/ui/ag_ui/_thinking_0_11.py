@@ -77,6 +77,9 @@ async def handle_thinking_end(
     if self._reasoning_text:
         yield ReasoningMessageEndEvent(message_id=message_id)
         self._reasoning_text = False
+    elif encrypted:
+        yield ReasoningMessageStartEvent(message_id=message_id, role=REASONING_MESSAGE_ROLE)  # pyright: ignore[reportArgumentType]
+        yield ReasoningMessageEndEvent(message_id=message_id)
 
     if encrypted:
         yield ReasoningEncryptedValueEvent(
