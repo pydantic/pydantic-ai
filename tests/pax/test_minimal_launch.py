@@ -207,6 +207,15 @@ class TestMinimal:
         assert 'scanner: tests.pax.own_plugin_fixture:Scanner (enabled, loaded)' in text
         assert [saved.id for saved in store.plugins()] == ['scanner']
 
+    async def test_removing_a_held_off_built_in_s_saved_row_keeps_it_off(self, tmp_path: Path) -> None:
+        """`/plugins remove` restores the built-in's defaults, but a limited launch still holds it off."""
+        store = SettingsStore(tmp_path / 'config.db')
+        store.save_plugin(ASK_USER)
+        text = await _start(store, keys='/plugins remove ask_user\r/plugins list\r', only_plugins=frozenset())
+        _, _, after = text.partition('restored its defaults')
+        assert 'ask_user: pydantic_ai_pax.builtin_plugins.ask_user_menu (built-in) (disabled)' in after
+        assert store.plugins() == []
+
     async def test_enabling_a_held_off_built_in_saves_nothing(self, tmp_path: Path) -> None:
         store = SettingsStore(tmp_path / 'config.db')
         text = await _start(store, keys='/plugins enable ask_user\r/plugins list\r', only_plugins=frozenset())

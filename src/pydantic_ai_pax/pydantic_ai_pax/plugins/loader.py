@@ -922,7 +922,8 @@ class SessionPlugins(Generic[DepsT]):
                 return f'Disabled {name}. Delete {entry.path} to remove the plugin itself.'
         self._process.store.delete_plugin(name)
         shipped = self._project.get(name) or self._process.builtin.get(name)
-        if shipped is not None and shipped.enabled and self._entry(name).included_in is None:
+        # Read the restored entry, not `shipped`: a `--minimal` launch shows it disabled until `/plugins enable`.
+        if shipped is not None and (restored := self._entry(name)).declaration.enabled and restored.included_in is None:
             await self.load(name)
         else:
             await self._load_released(entry)
