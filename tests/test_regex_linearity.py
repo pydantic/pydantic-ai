@@ -57,7 +57,7 @@ PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
 
 RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
     '_framing.py::_lookalike_pattern': (
-        'an alternation of the escaped system-voice and data frame tags, and of any `add_system_voice_tag` added',
+        'an alternation of the escaped system-voice and data frame tags, and of any `add_system_voice_tag` or `add_capability_frame_tag` added',
     ),
     '_framing.py::_tag_openers': (
         "an alternation of the escaped built-in tags, and of the user's `register_tag` tags",

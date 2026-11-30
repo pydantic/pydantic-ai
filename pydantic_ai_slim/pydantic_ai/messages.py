@@ -74,6 +74,7 @@ from ._framing import (
     VALIDATION_ERRORS_TAG,
     FrameworkTag,
     FramingTag,
+    add_capability_frame_tag,
     check_capability_frame,
     frame,
     frame_tags,
@@ -5355,6 +5356,8 @@ class CapabilityPart:
             CAPABILITY_PART_TYPES[part_kind] = cls
         cls._registered_kind = part_kind
         cls._class_rendering = rendering
+        # A data part is framed in its tag, and a downgraded instruction part in its kind's name: copies get a note.
+        add_capability_frame_tag(rendering.tag or part_kind.rpartition('.')[2])
         injected: dict[str, Any] = {'kind': str, 'rendering': CapabilityPartRendering}
         if (content_type := _narrowed_content_type(cls)) is not None:
             # `DataCapabilityPart[str]` narrows `content` for type checkers; this narrows it for validation too.
