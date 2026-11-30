@@ -513,8 +513,9 @@ class _ToolReturnWithRawContent(_RecordsContentFiles):
     # Emitted only for a `ToolReturn` whose `content` holds an item that isn't `UserContent`. Loading
     # `ToolReturn.content` validates each item as `UserContent`, which would turn a dict shaped like a file
     # part into that part; this keeps such items as the tool returned them, so the run sees the same
-    # `content` as a plain run and rejects it the same way. Workers predating this variant cannot decode
-    # it, but the run fails on such content either way; every other result keeps its existing shape.
+    # `content` as a plain run: rejected, unless a tool-execution hook repairs it. Workers predating this
+    # variant can't decode it, so they can't replay or resume a run that recorded it; every other result
+    # keeps its existing shape.
     _content_field: ClassVar[str] = 'result'
 
     result: _ToolReturnWithRawContentResult
