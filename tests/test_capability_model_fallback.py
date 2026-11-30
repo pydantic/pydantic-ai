@@ -2939,6 +2939,9 @@ async def test_a_plain_agent_sends_an_empty_error_response_the_retry_prompt():
     result = await Agent(_ends_with_error('primary', calls)).run('x')
     assert result.output == 'primary answered'
     assert calls == ['primary', 'primary']
+    retry_request = result.all_messages()[2]
+    assert isinstance(retry_request, ModelRequest)
+    assert [type(part) for part in retry_request.parts] == [_messages.RetryFeedbackPart]
 
 
 async def test_an_empty_error_response_falls_back_when_the_output_type_allows_none():
