@@ -18,6 +18,15 @@ Report the changes from that list whose APIs the repository uses, then continue 
 3. Read [Breaking Changes](https://pydantic.dev/docs/ai/project/changelog/#breaking-changes) for the releases in the same range: a few changes, such as the v2.60.0 message-history change, are explained there in more depth.
 4. Read [Deprecations](https://pydantic.dev/docs/ai/project/changelog/#deprecations). Deprecated APIs keep working until V3 and warn with `PydanticAIDeprecationWarning`, which names the replacement; report each one the repository uses.
 
+## Sweep for every changed name
+
+Reading notes and then looking for the code they mention misses what you don't read, and some changes break code silently: an `isinstance` check that stops matching, a `getattr(..., None)` on a removed field, an exact-type check on an error that is now a subclass. Code written against an API from before the installed version can already be broken this way, so this sweep covers **every release up to the target, including releases older than the installed version**.
+
+1. From the upgrade guide, list every name that a note says was removed, renamed, deprecated, or now behaves differently: classes, functions, attributes and fields, settings, parameters, module paths, message parts and events, error types, and literal values such as a `part_kind`. Take them from Catching up across V2 minor releases, Breaking Changes, Deprecations and, for a V1 repository, Changes not covered by deprecation warnings.
+2. Search the whole in-scope tree for each name, tests included: a test that inspects the framework passes silently once what it checks for stops happening. Use one search per name, or one pattern for many, rather than reading files and hoping to notice them.
+3. Read every hit and confirm what it relies on. Report each confirmed hit under the release that made the change, whether that release is newer or older than the installed one, and say "already broken at the installed version" when it is.
+4. In the report's run notes, give the number of names swept and the number of hits read, so the user can see the sweep was complete.
+
 ## Map each note to the code
 
 For each note, search the repository for the APIs, settings, message parts, or provider it names (in its code, and in its docs, notebooks and docstring examples, which you report as docs), and confirm at the call site that the code relies on the old behavior:
