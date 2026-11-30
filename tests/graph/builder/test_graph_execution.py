@@ -7,8 +7,9 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
 import anyio
+import anyio.lowlevel
 import pytest
-from anyio import Event, create_task_group, fail_after
+from anyio import CancelScope, Event, create_task_group, fail_after
 
 from pydantic_graph import GraphBuilder, StepContext
 from pydantic_graph.graph_builder import EndMarker, GraphTask, _GraphIterator  # pyright: ignore[reportPrivateUsage]
@@ -48,8 +49,13 @@ def test_run_sync_replaces_closed_event_loop(closed_event_loop: asyncio.Abstract
     assert not asyncio.all_tasks(replacement_loop)
 
 
-async def test_map_to_end_node_cancels_pending():
-    """Mapping directly to the end node ends the run with the first item to arrive, and cancels the items still running."""
+@pytest.mark.parametrize('cancel_outer', [False, True], ids=['run-cancel', 'outer-cancel'])
+async def test_map_to_end_node_cancels_pending(cancel_outer: bool):
+    """Mapping directly to the end node ends the run with the first item to arrive, and cancels the items still running.
+
+    Cancelling them does not cancel the caller's code inside `graph.iter()`, while a cancellation from an enclosing scope
+    still propagates past the run.
+    """
     g = GraphBuilder(state_type=ExecutionState, output_type=int)
 
     pending = [2, 3, 4, 5]
@@ -86,15 +92,82 @@ async def test_map_to_end_node_cancels_pending():
     )
 
     graph = g.build()
-    async with graph.iter(state=ExecutionState()) as run:
-        async for _ in run:
-            pass
-        # An item the end left running would wait for this forever, so leaving one running fails the asserts below
-        # instead of hanging the run's exit.
-        release.set()
+    resumed_after_end = False
+    with CancelScope() as outer:
+        async with graph.iter(state=ExecutionState()) as run:
+            async for _ in run:
+                pass
+            # An item the end left running would wait for this forever, so leaving one running fails the asserts below
+            # instead of hanging the run's exit.
+            release.set()
+            assert run.output == 1
+            if cancel_outer:
+                outer.cancel()
+            # Only the enclosing scope's cancellation may interrupt the caller here. The flag is asserted after the exit,
+            # so the test fails whether the end's cancellation escapes the run or the exit absorbs it.
+            await anyio.lowlevel.checkpoint()
+            resumed_after_end = True
 
-    assert run.output == 1
+    assert resumed_after_end is not cancel_outer
+    assert outer.cancelled_caught == cancel_outer
     assert sorted(cancelled) == pending
+
+
+async def test_end_sent_for_a_join_output_cancels_a_task_started_after_it():
+    """Sending an `EndMarker` in place of a join's output ends the run and cancels the task an earlier join started.
+
+    Both joins finalize in the same pass, so that task is only scheduled, not yet running, when the end arrives: it has
+    to cancel itself once it starts. The caller's code inside `graph.iter()` keeps running after the end.
+    """
+    g = GraphBuilder(output_type=str)
+    release = Event()
+    cancelled: list[list[int]] = []
+
+    @g.step
+    async def items(ctx: StepContext[None, None, None]) -> list[int]:
+        return [1]
+
+    # Each join's parent fork is its own map, so neither join's last item can finalize the other: both finalize
+    # together once the run is idle. The farthest parent fork, the default, is the start node for both, which would
+    # finalize the first join without yielding its output.
+    left = g.join(reduce_list_append, initial_factory=list[int], node_id='left', preferred_parent_fork='closest')
+    right = g.join(reduce_list_append, initial_factory=list[int], node_id='right', preferred_parent_fork='closest')
+
+    @g.step
+    async def tail(ctx: StepContext[None, None, list[int]]) -> str:
+        try:
+            await release.wait()
+        except anyio.get_cancelled_exc_class():
+            cancelled.append(ctx.inputs)
+            raise
+        return 'tail'  # pragma: no cover
+
+    g.add(
+        g.edge_from(g.start_node).to(items),
+        g.edge_from(items).map().to(left),
+        g.edge_from(items).map().to(right),
+        g.edge_from(left, right).to(tail),
+        g.edge_from(tail).to(g.end_node),
+    )
+
+    join_outputs = 0
+    resumed_after_end = False
+    with fail_after(READINESS_WAIT_TIMEOUT):
+        async with g.build().iter() as run:
+            async for batch in run:
+                if isinstance(batch, EndMarker) or not any(task.node_id == tail.id for task in batch):
+                    continue
+                join_outputs += 1
+                if join_outputs == 2:
+                    run.override_next(EndMarker('ended'))
+            # A `tail` the end left running would finish once released, failing the asserts below.
+            release.set()
+            await anyio.lowlevel.checkpoint()
+            resumed_after_end = True
+
+    assert run.output == 'ended'
+    assert resumed_after_end
+    assert cancelled == [[1]]
 
 
 async def test_map_non_iterable_raises_error():

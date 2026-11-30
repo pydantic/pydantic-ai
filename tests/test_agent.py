@@ -16081,6 +16081,13 @@ TOOL_RETRY_BUDGET_CASES = [
         expected_budget=2,
     ),
     ToolRetryBudgetCase(
+        id='override-dict-beats-override-spec',
+        init={'retries': {'tools': 1}},
+        override={'retries': {'tools': 2}, 'spec': {'retries': {'tools': 5}}},
+        run={},
+        expected_budget=2,
+    ),
+    ToolRetryBudgetCase(
         id='override-beats-run-arg',
         init={'retries': {'tools': 1}},
         override={'retries': {'tools': 1}},
