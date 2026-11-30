@@ -112,7 +112,7 @@ With `injection_errors='ignore'` (the default), a store failure skips automatic 
 
 ## Changing your instructions between runs
 
-`Memory` adds its own instructions after the agent's. On some models, that weakens an instruction you change between runs of a conversation, such as a new language or a tightened policy: the model keeps following the earlier version. Give that instruction a `name` and `on_change='append'`, so the change is sent after the latest message instead of rewriting the instructions at the start of the request:
+`Memory`'s guidance is fixed text, sent after the agent's own `instructions` and before its instruction functions. On some models, a rule you change between runs of a conversation, such as a new language or a tightened policy, is weakened when it sits in `instructions` ahead of that guidance: the model keeps following the earlier version. Put such a rule in its own instruction function instead, so its current version comes after `Memory`'s guidance:
 
 ```python
 from pydantic_ai import Agent
@@ -124,12 +124,10 @@ settings = {'language': 'English'}
 agent = Agent('{{ anthropic:large }}', capabilities=[Memory(InMemoryMemoryStore())], defer_model_check=True)
 
 
-@agent.instructions(name='language', on_change='append')
+@agent.instructions(name='language')
 def language() -> str:
     return f'Reply only in {settings["language"]}.'
 ```
-
-See [appending instruction changes](../agent.md#appending-instruction-changes) for how appended changes are sent.
 
 ## Persistence and concurrency
 
