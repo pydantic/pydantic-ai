@@ -80,6 +80,9 @@ protected."""
 _LENGTH_LIMIT = 4096
 """Longer words aren't globbed, which could take quadratic time: they count as protected."""
 
+_WILDCARD_LIMIT = 64
+"""A word with more wildcards isn't globbed, since each one multiplies the states compared: it counts as protected."""
+
 _BRACE_LIMIT = 64
 """How many words a word's brace expansion is followed to; a word expanding to more counts as protected."""
 
@@ -107,9 +110,9 @@ def matches(location: str, globs: Sequence[str], *, posix: bool, pattern: bool =
     """
     if len(location) > _LENGTH_LIMIT:
         return True
-    location = (location if posix else location.replace('\\', '/')).lower()
+    location = (location if posix else _windows_path(location)).lower()
     shell = _shell_pattern(location, posix=posix) if pattern else []
-    if shell is None:
+    if shell is None or sum(part.char is None for part in shell) > _WILDCARD_LIMIT:
         return True
     wildcards = shell if any(part.char is None for part in shell) else []
     # A trailing `/` names a folder, as in `.gitignore`; locations never end in one, so it is dropped.
@@ -120,6 +123,12 @@ def matches(location: str, globs: Sequence[str], *, posix: bool, pattern: bool =
         for glob in folded
         for form in (glob, f'{glob}/*', f'*/{glob}', f'*/{glob}/*')
     )
+
+
+def _windows_path(location: str) -> str:
+    """`location` with `/` for separators, and each name without the trailing dots and spaces Windows drops."""
+    names = location.replace('\\', '/').split('/')
+    return '/'.join(name if name in ('.', '..') else name.rstrip('. ') for name in names)
 
 
 def _matches_glob(location: str, wildcards: list[_Char], glob: str) -> bool:

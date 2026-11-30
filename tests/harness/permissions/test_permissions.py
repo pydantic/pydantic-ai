@@ -1111,7 +1111,7 @@ def prefect_key() -> Callable[[RunContext[None]], str | None] | None:
 
     `prefect` is heavy and only one check needs it, so it is imported here, before the test's event loop runs.
     """
-    if importlib.util.find_spec('prefect') is None:  # pragma: no cover
+    if importlib.util.find_spec('prefect') is None:  # pragma: lax no cover
         return None
     from pydantic_ai.durable_exec.prefect._cache_policies import PrefectAgentInputs
 
@@ -1665,6 +1665,20 @@ class TestProtectedCommandWords:
             'Set-Content *.txt x',
         ]
         assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:3]
+
+    async def test_a_windows_name_with_trailing_dots_or_spaces(self) -> None:
+        """Windows drops a name's trailing dots and spaces, so `.pax.` is `.pax` and `config.` is `config`."""
+        commands = [
+            'Set-Content -Force .pax.\\settings.json x',
+            'Set-Content -Force .git\\config. x',
+            'Set-Content notes.\\x y',
+        ]
+        held = await _held(*map(_command, commands), workspace=_WindowsRepo(), paths=[*PROTECTED, '.git/config'])
+        assert held == commands[:2]
+
+    async def test_a_word_with_many_wildcards_counts_as_protected_quickly(self) -> None:
+        commands = ['cat a' + '*' * 65 + 'a > out', 'cat a' + '*' * 64 + 'a > out']
+        assert await _held(*map(_command, commands)) == commands[:1]
 
     async def test_a_powershell_parameter_value_after_a_colon(self) -> None:
         commands = ['Set-Content -Path:.pax\\settings.json -Value:x', 'Set-Content -Path:notes.txt -Value:x']
