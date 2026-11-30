@@ -1225,18 +1225,37 @@ def open_model_request_span(
                 return prepared_request_context
 
             # Populating attributes inside the try keeps the capture token scoped even when
+            def record_failed_request() -> None:
+                """Record the request when the response never arrives, so a refusal is readable."""
+                if prepared_request_context is None or not span.is_recording():
+                    return
+                settings.handle_failed_request(
+                    list(prepared_request_context.messages),
+                    span,
+                    prepared_request_context.model_request_parameters,
+                    message_json_cache=message_json_cache,
+                )
+
             # `Model.prepare_request` raises (e.g. unsupported native output).
             if defer_request_attributes:
                 capture_token = _model_request_span_captures.set(
                     (*_model_request_span_captures.get(), (request_context, set_request_attributes))
                 )
                 try:
-                    yield finish, request_context
+                    try:
+                        yield finish, request_context
+                    except Exception:
+                        record_failed_request()
+                        raise
                 finally:
                     _model_request_span_captures.reset(capture_token)
             else:
                 prepared_request_context = set_request_attributes(request_context)
-                yield finish, prepared_request_context
+                try:
+                    yield finish, prepared_request_context
+                except Exception:
+                    record_failed_request()
+                    raise
     finally:
         include_content_ctx.set(previous_include_content)
         # A request a durable engine served from its journal was already recorded when it ran.
