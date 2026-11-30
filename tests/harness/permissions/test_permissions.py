@@ -1420,9 +1420,10 @@ class TestProtectedPathMatching:
         paths = [*PROTECTED, 'c:\\users\\ME\\pax\\*']
         assert await _held(*map(_command, commands), workspace=_WindowsRepo(), paths=paths) == commands
 
-    async def test_a_very_long_path_counts_as_protected(self) -> None:
-        command = 'echo x > /' + 'x' * 5000
-        path = '/' + 'x' * 5000
+    async def test_a_very_long_path_counts_as_protected(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr('pydantic_ai_harness.permissions._protected._LENGTH_LIMIT', 32)
+        command = 'echo x > /' + 'x' * 40
+        path = '/' + 'x' * 40
         assert await _held(_command(command), ('write_file', {'path': path, 'content': 'x'})) == [command, path]
 
     async def test_a_pattern_is_compared_with_a_bracket_glob(self) -> None:
@@ -1635,8 +1636,9 @@ class TestProtectedCommandWords:
         ]
         assert await _held(*map(_command, commands)) == []
 
-    async def test_a_very_long_option_word_counts_as_protected_quickly(self) -> None:
-        commands = ['echo -' + 'a' * 60_000, 'cp -abcdefghijklmnopq payload out/']
+    async def test_a_very_long_option_word_counts_as_protected_quickly(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr('pydantic_ai_harness.permissions._protected._LENGTH_LIMIT', 32)
+        commands = ['echo -' + 'a' * 40, 'cp -abcdefghijklmnopq payload out/']
         assert await _held(*map(_command, commands)) == commands
 
     async def test_a_windows_wildcard_that_could_name_a_protected_path(self) -> None:
@@ -1709,15 +1711,21 @@ class TestProtectedCommandWords:
         commands = ['cp x .PAX/settings.json', 'cp x /repo/.Git/Hooks/pre-commit']
         assert await _held(*map(_command, commands)) == commands
 
-    async def test_a_very_long_command_counts_as_protected(self, tmp_path: Path) -> None:
+    async def test_a_very_long_command_counts_as_protected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Too long to split in reasonable time, though none of its short words is a protected path."""
-        person = await _protected_run(tmp_path, ('run_command', {'command': 'echo' + ' x' * 40_000}))
+        _lower_command_limit(monkeypatch)
+        person = await _protected_run(tmp_path, ('run_command', {'command': 'echo' + ' x' * 40}))
         assert [asked.person_only for asked in person.asked] == [True]
 
-    async def test_a_very_long_command_without_protection_is_not_held(self, tmp_path: Path) -> None:
+    async def test_a_very_long_command_without_protection_is_not_held(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _lower_command_limit(monkeypatch)
         person = _Denier()
         agent = Agent[None, str](
-            _calls(('run_command', {'command': 'echo' + ' x' * 40_000})),
+            _calls(('run_command', {'command': 'echo' + ' x' * 40})),
             deps_type=type(None),
             capabilities=[
                 LocalWorkspace(tmp_path),
@@ -1728,6 +1736,12 @@ class TestProtectedCommandWords:
         )
         await agent.run('go')
         assert person.asked == []
+
+
+def _lower_command_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make a command longer than 64 characters count as too long, where `Permissions` and the rules check it."""
+    for module in ('_capability', '_rules'):
+        monkeypatch.setattr(f'pydantic_ai_harness.permissions.{module}.COMMAND_LIMIT', 64)
 
 
 class _WindowsRepo:
