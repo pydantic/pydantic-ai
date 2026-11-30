@@ -558,7 +558,7 @@ GEMINI_IMAGES = [
                 {
                     'image': True,
                     'document': True,
-                    'document_media_types': ALL_DOCUMENTS,
+                    'document_media_types': DOCUMENTS_BUT_OFFICE,
                     'audio': False,
                     'video': False,
                     'audio_media_types': ['audio/mpeg', 'audio/wav'],
@@ -574,7 +574,7 @@ GEMINI_IMAGES = [
                 {
                     'image': True,
                     'document': True,
-                    'document_media_types': ALL_DOCUMENTS,
+                    'document_media_types': DOCUMENTS_BUT_OFFICE,
                     'audio': True,
                     'video': False,
                     'audio_media_types': ['audio/mpeg', 'audio/wav'],

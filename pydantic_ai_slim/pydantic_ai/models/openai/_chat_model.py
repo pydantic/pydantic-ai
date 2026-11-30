@@ -413,6 +413,18 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             # The OpenAI profile allows image output for models that generate images through the Responses API's image
             # generation tool, which OpenAI's Chat Completions doesn't offer.
             _profile = merge_profile(_profile, ModelProfile(supports_image_output=False))
+        if (provider := self.provider) is not None and provider.name == 'openai':
+            # OpenAI's Chat Completions takes PDF as its only `file` type, answering Word, Excel and PowerPoint with a 400,
+            # where the Responses API reads them (`tests/models/test_file_format_support.py`). Text documents are
+            # inlined into the prompt, so they stay.
+            document_media_types = _profile.get('supported_document_media_types', KNOWN_DOCUMENT_MEDIA_TYPES)
+            _profile = merge_profile(
+                _profile,
+                ModelProfile(
+                    supported_document_media_types=document_media_types
+                    & (TEXT_DOCUMENT_MEDIA_TYPES | {'application/pdf'})
+                ),
+            )
         return cast(OpenAIModelProfile, _profile)
 
     def prepare_request(
