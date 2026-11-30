@@ -435,21 +435,10 @@ _FILE_AND_CONTAINER_IDS_UNSUPPORTED_CLIENTS = (AsyncAnthropicBedrock, AsyncAnthr
 _STATELESS_NATIVE_TOOL_KINDS = frozenset(
     {WebSearchTool.kind, 'web_search_tool_result', WebFetchTool.kind, ToolSearchTool.kind, AdvisorTool.kind}
 )
-# Wire types of the assistant-turn blocks that call a server-side tool, and of the blocks that carry
-# such a call's result. `AnthropicModel._leading_late_native_tool_results` uses both to tell a result
-# for a call made in an earlier response (its id names no call block in the same content) from one
-# answered in the same turn; see https://github.com/pydantic/pydantic-ai/issues/13239.
+# Wire types of the assistant-turn blocks that call a server-side tool. A result block in the same turn names its call by
+# `tool_use_id`; `AnthropicModel._leading_late_native_tool_results` uses them to tell a result for a call made in an
+# earlier response from one answered in the same turn.
 _NATIVE_TOOL_CALL_BLOCK_TYPES = frozenset({'server_tool_use', 'mcp_tool_use'})
-_NATIVE_TOOL_RESULT_BLOCK_TYPES = frozenset(
-    {
-        'tool_search_tool_result',
-        'web_search_tool_result',
-        'code_execution_tool_result',
-        'web_fetch_tool_result',
-        'advisor_tool_result',
-        'mcp_tool_result',
-    }
-)
 # The advisor tool is documented for the direct Anthropic API and Claude Platform on AWS only. Claude Platform on AWS
 # is `AsyncAnthropicAWS`, an `AsyncAnthropic` subclass, so it keeps the tool. The Bedrock Messages API
 # (`AsyncAnthropicBedrockMantle`, which isn't an `AsyncAnthropicBedrock` subclass) is listed explicitly: verified
@@ -3592,27 +3581,20 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     def _leading_late_native_tool_results(
         assistant_content_params: list[_AssistantContentBlockParam],
     ) -> int:
-        """How many leading result blocks answer native calls made in an earlier response.
+        """How many leading blocks are results for native calls made in an earlier response.
 
-        A result block is late when its `tool_use_id` names no `server_tool_use` or
-        `mcp_tool_use` block in the same content. The count stops at the first block that
-        isn't such a result, so only a leading run is split off.
+        Every native tool result block names its call by `tool_use_id`, which no other assistant block has. A result is
+        late when that id names no `server_tool_use` or `mcp_tool_use` block in the same content. The count stops at the
+        first block that isn't a late result, so only a leading run is split off.
         """
-        call_ids = {
-            cast('dict[str, Any]', block).get('id')
-            for block in assistant_content_params
-            if cast('dict[str, Any]', block).get('type') in _NATIVE_TOOL_CALL_BLOCK_TYPES
-        }
+        blocks = [cast('dict[str, Any]', block) for block in assistant_content_params]
+        call_ids = {block['id'] for block in blocks if block['type'] in _NATIVE_TOOL_CALL_BLOCK_TYPES}
         count = 0
-        for block in assistant_content_params:
-            block_dict = cast('dict[str, Any]', block)
-            if (
-                block_dict.get('type') in _NATIVE_TOOL_RESULT_BLOCK_TYPES
-                and block_dict.get('tool_use_id') not in call_ids
-            ):
-                count += 1
-            else:
+        for block in blocks:
+            tool_use_id = block.get('tool_use_id')
+            if tool_use_id is None or tool_use_id in call_ids:
                 break
+            count += 1
         return count
 
     def _register_thread_computer_calls(
