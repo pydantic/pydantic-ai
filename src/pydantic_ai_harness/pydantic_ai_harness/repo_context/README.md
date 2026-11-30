@@ -156,7 +156,13 @@ surfaced as a pointer instead, and `None` removes the cap. The note reaches
 message history before the next model request. A directory counts as surfaced while its note
 is still in the conversation: a later run of the same conversation doesn't
 repeat it, and once compaction summarizes the note away, the next traversal
-surfaces it again. The working directory's files are not surfaced again when
+surfaces it again. The exception is a file edited since a note inlined it: a
+run's first traversal of the directory reads the file again and surfaces the
+new text as a first traversal would: a `ContextFilePart`, or a pointer under
+`nested_inject='pointer'` or when `nested_max_chars` leaves no room for it. A
+pointer isn't sent again, since following it
+reads the file as it is now, and a deleted file's note stays in history until
+compaction summarizes it away. The working directory's files are not surfaced again when
 the walk-up already loaded them. A note is a `ContextFilePathPart` (pointer) or
 a `ContextFilePart` (contents), [capability parts](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) whose `directory`
 field names the surfaced directory, which is how `RepoContext` recognizes it.
@@ -346,6 +352,8 @@ files once per run, so mid-run edits to those files are not reloaded.
 `RepoContext()` now loads one instruction file per directory, `AGENTS.md` first and `CLAUDE.md` as the fallback, and surfaces nested instruction files by default, inlining up to 32,000 characters of their contents per conversation before surfacing the rest as pointers (`nested_max_chars=None` removes the cap). To get close to the old behavior, pass `RepoContext(filenames=('CLAUDE.md', 'AGENTS.md'), nested_traversal=False)`. It only approximates it: no setting loads both files from one directory any more, so a directory holding both loads only `CLAUDE.md`. Durable runs started before the upgrade record fewer workspace calls than a new run makes, so let them finish or version the deployment first.
 
 Nested traversal no longer surfaces instruction files under `node_modules`, `.venv`, `venv` or `site-packages` below the working directory, nor anything beneath them; pass `nested_exclude=()` to surface them again. It also skips the workspace calls it used to make for those directories, so a durable run that read a file under one of them before the upgrade records more workspace calls than its replay makes: let such runs finish or version the deployment first.
+
+Nested traversal now sends a nested instruction file again when it changed since a note in the conversation inlined it. To compare them, a run's first traversal of such a directory makes the workspace calls a first surface makes, so a durable run that traversed one before the upgrade records fewer workspace calls than its replay makes: let such runs finish or version the deployment first.
 
 ## Further reading
 
