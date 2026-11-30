@@ -77,7 +77,8 @@ directory; to run them in a subdirectory, set it on the workspace:
 
 Output is labelled with `[stdout]` / `[stderr]` markers and an `[exit code: N]`
 line on non-zero exit. When it exceeds `max_output_chars` the **tail** is kept
-(the head is dropped), so errors, stack traces, and the `[stderr]` section, which all land at the end, survive truncation. Background command status and
+(the head is dropped), so errors, stack traces, and the `[stderr]` section,
+which all land at the end, survive truncation. Background command status and
 exit metadata follow the captured output so they remain in the retained tail.
 
 ## Command controls
@@ -89,7 +90,8 @@ exit metadata follow the captured output so they remain in the retained tail.
 | `denied_operators` | Shell operators (e.g. `>`, `>>`, `|`) that are rejected when present. |
 | `allow_interactive` | If `False` (default), commands that expect a TTY (`vi`, `sudo`, `ssh`, ...) are blocked. |
 
-`allowed_commands` and `denied_commands` are mutually exclusive: set one, not both. `denied_commands` defaults to a list of destructive commands (`rm`,
+`allowed_commands` and `denied_commands` are mutually exclusive: set one, not
+both. `denied_commands` defaults to a list of destructive commands (`rm`,
 `rmdir`, `mkfs`, `dd`, `format`, `shutdown`, `reboot`, `halt`, `poweroff`,
 `init`). The executable name is extracted with `shlex`, so arguments don't
 bypass the check.
@@ -203,10 +205,11 @@ Shell(env=app_env, denied_env_patterns=LLM_API_KEY_ENV_PATTERNS)
 
 `LLM_API_KEY_ENV_PATTERNS` covers common provider prefixes (`ANTHROPIC_*`,
 `OPENAI_*`, `OPENROUTER_*`, `GOOGLE_*`, `GEMINI_*`, `GATEWAY_*`) plus
-`PYDANTIC_AI_GATEWAY_API_KEY`. It targets LLM credentials only; it does not cover other host secrets (a `LOGFIRE_TOKEN`, a GitHub token, cloud
-credentials), and its prefixes are coarse, so `GOOGLE_*` also strips
-non-credential vars like `GOOGLE_APPLICATION_CREDENTIALS`. Treat it as a
-starting point and add your own patterns.
+`PYDANTIC_AI_GATEWAY_API_KEY`. It targets LLM credentials only; it does not
+cover other host secrets (a `LOGFIRE_TOKEN`, a GitHub token, cloud credentials),
+and its prefixes are coarse, so `GOOGLE_*` also strips non-credential vars like
+`GOOGLE_APPLICATION_CREDENTIALS`. Treat it as a starting point and add your own
+patterns.
 
 `secret_env` is for credentials the application injects for commands to use, such as a per-job
 token. Each value reaches commands like `env`, unfiltered by `denied_env_patterns`, and is
@@ -280,12 +283,22 @@ from pydantic_ai_harness import Shell
 Shell(tools=['shell'])
 ```
 
-`shell(command, mode='foreground', timeout=None)` starts the command under a small supervisor that writes its combined output to a log and its exit status to a JSON file (`{"pid": ..., "exit_code": ...}`, `exit_code` null while it runs). The tool returns the PID and both paths, so the model reads progress with its file tools and stops the command with the `kill` command the result names.
+`shell(command, mode='foreground', timeout=None)` starts the command under a
+small supervisor that writes its combined output to a log and its exit status to
+a JSON file (`{"pid": ..., "exit_code": ...}`, `exit_code` null while it runs).
+The tool returns the PID and both paths, so the model reads progress with its
+file tools and stops the command with the `kill` command the result names.
 
-- **Foreground** waits up to `timeout` seconds (default `default_timeout`, at most 270) for the command to exit, then returns the tail of the log followed by the handles, even if the command is still running.
+- **Foreground** waits up to `timeout` seconds (default `default_timeout`, at
+  most 270) for the command to exit, then returns the tail of the log followed
+  by the handles, even if the command is still running.
 - **Background** returns the handles at once.
 
-The handles come last so that `max_output_chars`, which keeps the tail of an over-long result, can't drop them. The 270-second cap keeps a tool call shorter than typical provider request timeouts, so a long build or test run doesn't stall the conversation: the model gets the handles back, does other work, and polls the status file.
+The handles come last so that `max_output_chars`, which keeps the tail of an
+over-long result, can't drop them. The 270-second cap keeps a tool call shorter
+than typical provider request timeouts, so a long build or test run doesn't
+stall the conversation: the model gets the handles back, does other work, and
+polls the status file.
 
 The command outlives the agent run and the event loop, so a server the model
 starts keeps serving for as long as the workspace does. Nothing wakes the agent
@@ -309,14 +322,16 @@ show output as it arrives without parsing the tool result:
 | `CommandOutputEvent` | stream | `text`: a chunk of the combined log, decoded incrementally |
 | `CommandFinishedEvent` | stream | `pid`, `output_path`, `status_path`, `exit_code`, `truncated`, `line_count` |
 
-Output events are emitted only while a foreground call waits, and cover the start of the log; a
-background call emits only the started and finished events. `CommandFinishedEvent` means the tool
-stopped waiting, not that the command exited: `exit_code` is `None` until the command has exited,
-`truncated` says the log held more than the events showed, and `line_count` is `None` for very large
-or cleared logs. A cancelled call may emit no finished event. Events carry command text and output,
-so treat them as untrusted when rendering. They add no telemetry spans; core already traces the tool
-call. `total_lines` is the deprecated name of `line_count`; it still reads, with a warning, and a
-payload saved under it still loads.
+Output events are emitted only while a foreground call waits, and cover the
+start of the log; a background call emits only the started and finished events.
+`CommandFinishedEvent` means the tool stopped waiting, not that the command
+exited: `exit_code` is `None` until the command has exited, `truncated` says the
+log held more than the events showed, and `line_count` is `None` for very large
+or cleared logs. A cancelled call may emit no finished event. Events carry
+command text and output, so treat them as untrusted when rendering. They add no
+telemetry spans; core already traces the tool call. `total_lines` is the
+deprecated name of `line_count`; it still reads, with a warning, and a payload
+saved under it still loads.
 
 ## Working directory
 

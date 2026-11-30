@@ -172,8 +172,8 @@ model that it changes nothing.
 
 `directory` must hold only code the operator wrote or this capability authored, not a cloned
 repository or a user's upload. A run therefore also refuses to start unless
-[`authority_of`](https://pydantic.dev/docs/ai/core-concepts/workspace-custom/#workspace-authority) gives `directory`
-`'operator'` authority:
+[`authority_of`](https://pydantic.dev/docs/ai/core-concepts/workspace-custom/#workspace-authority)
+gives `directory` `'operator'` authority:
 
 - A workspace with `authority='user'` or `authority='none'` is refused, unless `path_authority`
   gives `directory` `'operator'`.

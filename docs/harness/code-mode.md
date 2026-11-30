@@ -246,7 +246,7 @@ CodeMode(
 
 Pass `resource_limits='unlimited'` only when another execution boundary supplies equivalent limits: it removes the time, sleep, and memory caps, but Monty's default suspension budget stays. `max_duration_secs` is the deprecated name of `max_duration_seconds` and still works, with a warning.
 
-In durable workflow code, such as a Temporal or DBOS workflow, `CodeMode` disables `max_duration_seconds`, even an explicit override, because measuring elapsed time could make replay diverge from the recorded workflow. Turns that run as Temporal activities keep it (see [Remote turns as activities](#remote-turns-as-activities)). The sleep, memory, and suspension caps still apply. Put time-bounded work behind a durable step or activity.
+In durable workflow code, such as a Temporal or DBOS workflow, `CodeMode` disables `max_duration_seconds`, even an explicit override, because measuring elapsed time could make replay diverge from the recorded workflow. Turns that run as Temporal activities keep it (see [Remote turns as activities](#remote-turns-as-activities)). The sleep, memory, and suspension caps still apply, but nothing stops a loop that neither allocates nor calls a tool, apart from a remote pool's `request_timeout`. Put time-bounded work behind a durable step or activity.
 
 ## Submitting the final output
 
@@ -593,14 +593,14 @@ Setup errors other than `UserError`, such as `RuntimeError` and `MontyRefusedErr
 Keep workflow-side code deterministic:
 
 - `mount` reads and writes, `os_access` callbacks, and host-clock calls run again on replay, and changed results can cause a `NondeterminismError`. Put external reads, writes, clock access, and other side effects in tools so Temporal records them as activities.
-- An `os_access` handler can answer `datetime.now()` with `workflow.now()` to stay replay-safe.
+- Clock, environment, and randomness calls reach an `os_access` handler on the workflow's thread, so it can answer `datetime.now()` with `workflow.now()` to stay replay-safe. File calls reach it on another thread, where `temporalio.workflow` APIs don't work.
 - Temporal fails a workflow task that doesn't yield within 2 seconds, so move heavy computation into a tool, or run turns as activities on a remote worker.
 
 ### Remote turns as activities
 
 With a remote `monty_sandbox`, Code Mode runs each turn as its own activity. A turn is the part of a snippet between two waits on the host, such as a nested tool call or a sleep. The server stores the session after each turn, so sandbox computation no longer counts against the workflow task's 2-second limit, and replay reads each turn's result from history.
 
-This needs a Monty server that stores sessions, such as Logfire Agent Sandboxes. On a server that stores none, snippets run in workflow code as described above.
+This needs a Monty server that stores sessions, such as Logfire Agent Sandboxes. On a server that stores none, snippets run in workflow code as described above. If a storing server can't store a session's state, the turn raises `UserError` and the workflow fails without retrying.
 
 The turn activity is named after the capability's `id`, `'code_mode'` by default. To keep two different `CodeMode` capabilities on one agent, give each its own `id` and wrap them in `PrefixTools`, since both add a `run_code` tool.
 
@@ -613,9 +613,9 @@ The turn activity is named after the capability's `id`, `'code_mode'` by default
 - The `CodeMode` comes from a `DynamicCapability`, since Temporal binds activities only for capabilities on the agent when it's built.
 - The workflow started before this version of Code Mode.
 
-Each turn uses the `activity_config` you pass to `TemporalDurability`. Its retry policy retries a turn that failed to reach the server from the same stored state, so writes the turn made to a `'read-write'` mount happen again. Errors in the snippet itself reach the model as model retries, as outside Temporal. Keep `start_to_close_timeout` above `max_duration_seconds`: Temporal's timeout retries a turn while the first attempt keeps running, whereas `max_duration_seconds` stops the turn and tells the model.
+Each turn uses the `activity_config` you pass to `TemporalDurability`. Its retry policy retries a turn that failed to reach the server from the same stored state, so writes the turn made to a `'read-write'` mount happen again. When retries run out, the workflow fails with Temporal's `ActivityError`; `non_retryable_error_types` still match, since the recorded failure keeps the error's type name. Errors in the snippet itself reach the model as model retries, as outside Temporal. Keep `start_to_close_timeout` above `max_duration_seconds`: Temporal's timeout retries a turn while the first attempt keeps running, whereas `max_duration_seconds` stops the turn and tells the model.
 
-Each turn takes and returns at most 1 MiB. Longer output is cut, tool results that would exceed it fail the snippet with a `ValueError`, and nested call arguments over 512 KiB, or of a type Monty can't hand the host, raise `TypeError` in the snippet.
+Each turn takes and returns at most 1 MiB. Longer output is cut, tool results that would exceed it fail the snippet with a `ValueError` and reset the session, and nested call arguments over 512 KiB, or of a type Monty can't hand the host, raise `TypeError` in the snippet.
 
 ## Observability
 

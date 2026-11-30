@@ -840,10 +840,10 @@ as the next run finds its workspace there (kept whatever its size). Those set a 
 far the chain can shrink the history, and a `target_tokens` below it can't be reached. A
 `SummarizingCompaction` tier with `keep_tokens` whose only candidates are messages it keeps anyway
 makes no model call and leaves the history unchanged. When the last tier leaves the history above
-the target, the outermost `TieredCompaction` logs a warning on each attempt and sets `compaction.target_unreached`
-on its [span](#tracing) when the history changes. If no tier changes the history, no span is
-emitted; the warning still reports the estimate and target. Pass `preserve_first_user_message=False`
-to a tier that may drop or summarize the first user message.
+the target, the outermost `TieredCompaction` logs a warning on each attempt and sets
+`compaction.target_unreached` on its [span](#tracing) when the history changes. If no tier changes
+the history, no span is emitted; the warning still reports the estimate and target. Pass
+`preserve_first_user_message=False` to a tier that may drop or summarize the first user message.
 
 On its own trigger, `TieredCompaction` skips a tier that raises one of its `skip_on` exceptions (by default `ModelAPIError`, `FallbackExceptionGroup` and `UnexpectedModelBehavior`, such as a summarizer whose provider is down or that exhausted its retries, the same selection as `FallbackCompaction`'s `fallback_on`) and moves on to the next tier. The skipped tier's receipts are discarded, a warning is logged, and a `compact_messages` span records the tier as `compaction.strategy`, with `compaction.skipped='tier_failed'` and `error.type`. Other exceptions, such as programming errors and `UsageLimitExceeded`, propagate, as does every exception on a direct `compact()` call, so a `FallbackCompaction` around it still falls back. Pass `skip_on=()` to propagate every tier failure.
 
@@ -1187,7 +1187,8 @@ capabilities it doesn't register.
 
 Set `preserve_loaded_capabilities=False` on the strategy to let them unload. It then leaves a note
 in the same place naming the unloaded capabilities, so the model can reload what it needs instead of
-hitting a refused tool call. The note is marked as harness content, so a later summary treats it as data, not the user's words.
+hitting a refused tool call. The note is marked as harness content, so a later summary treats it as
+data, not the user's words.
 
 `ClearToolResults`, `DeduplicateFileReads` and `ClampOversizedMessages` keep every message and its
 load records, so loads survive them. Provider-native compaction (`OpenAICompaction`,
@@ -1208,8 +1209,9 @@ still drops discoveries, so the model searches again.
 
 ## Keeping user messages (`keep_user_messages`)
 
-User turns carry the most signal per token. `SummarizingCompaction(keep_user_messages=True)` keeps the newest user turns from the summarized
-prefix next to the summary, superseding `preserve_first_user_message`, which keeps only the first.
+User turns carry the most signal per token. `SummarizingCompaction(keep_user_messages=True)` keeps
+the newest user turns from the summarized prefix next to the summary, superseding
+`preserve_first_user_message`, which keeps only the first.
 
 ```python
 from pydantic_ai_harness import SummarizingCompaction
@@ -1240,8 +1242,8 @@ intent. The unsummarized recent suffix is kept as is, harness content included.
 
 Kept user turns and any receipt become adjacent `ModelRequest`s after the summary. Providers that
 require one request per turn, such as Bedrock Converse and Gemini, never see that: after the
-`before_model_request` hooks, Pydantic AI merges adjacent requests into one turn before dispatch, so `keep_user_messages` needs no provider-specific
-handling.
+`before_model_request` hooks, Pydantic AI merges adjacent requests into one turn before dispatch, so
+`keep_user_messages` needs no provider-specific handling.
 
 ## Anchored incremental summarization and the cross-model bridge
 
@@ -1256,8 +1258,9 @@ still-true details, remove stale ones, merge in new facts, under a fixed structu
 
 `bridge_prefix=True` prepends a one-line note to the summary **only** when the summarizer's model
 family differs from the history's (from its `model_name` and the summarizer config), marking a
-cross-model handoff so the resuming model builds on the summary rather than assuming it did the work itself. It never fires in the common same-model case, and defaults to `False` because the note
-is prompt content.
+cross-model handoff so the resuming model builds on the summary rather than assuming it did the work
+itself. It never fires in the common same-model case, and defaults to `False` because the note is
+prompt content.
 
 The family is a coarse approximation: drop any `provider:` prefix, then take the token before the
 first `-` or `/`. That separates `gpt` from `claude` on ordinary ids (`openai:gpt-5.6-luna` ->

@@ -370,3 +370,7 @@ The [Logfire](https://pydantic.dev/logfire) trace is the best way to see what a 
 ::: pydantic_ai_harness.dynamic_workflow.WorkflowCall
 
 ::: pydantic_ai_harness.dynamic_workflow.WorkflowCallScheduler
+
+::: pydantic_ai_harness.dynamic_workflow.WorkflowResourceLimits
+
+::: pydantic_ai_harness.dynamic_workflow.DynamicWorkflowToolset

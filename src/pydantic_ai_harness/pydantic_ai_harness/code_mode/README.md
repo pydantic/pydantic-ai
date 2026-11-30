@@ -80,7 +80,9 @@ tokyo_c = round((tokyo['temp_f'] - 32) * 5 / 9, 1)
 
 Asked for the most-discussed Hacker News story across three feeds, with its thread, submitter profile, and follow-up coverage, the [harness Quick start](../../README.md#quick-start) agent with an MCP server and web search uses two `run_code` calls: one fetches the feeds in parallel and dedupes, filters, and ranks them in Python; the other batches `hn_get_thread`, `hn_get_user`, and `duckduckgo_search`.
 
-See [the full Logfire trace](https://logfire-us.pydantic.dev/public-trace/84bcf123-2106-49da-9f6f-5c26395339bb?spanId=7650806a0785b946) ([Logfire setup](https://ai.pydantic.dev/logfire/)).
+See [the full Logfire
+trace](https://logfire-us.pydantic.dev/public-trace/84bcf123-2106-49da-9f6f-5c26395339bb?spanId=7650806a0785b946)
+([Logfire setup](https://ai.pydantic.dev/logfire/)).
 
 ## Code Mode or IPython Code Mode
 
@@ -146,20 +148,36 @@ instrumentation and other capabilities still treat it as code.
 
 ### Tool Search
 
-Tools or whole toolsets marked `defer_loading=True` ([Tool Search](https://ai.pydantic.dev/tools-advanced/#tool-search)) stay out of `run_code` until discovered. Once the model discovers a tool, or loads the deferred capability that owns it, `CodeMode` folds it into `run_code` if the `tools` selector matches it. Under `tools='all'`, a discovered `requires_approval=True` or external tool stays native.
+Tools or whole toolsets marked `defer_loading=True` ([Tool
+Search](https://ai.pydantic.dev/tools-advanced/#tool-search)) stay out of `run_code` until
+discovered. Once the model discovers a tool, or loads the deferred capability that owns it,
+`CodeMode` folds it into `run_code` if the `tools` selector matches it. Under `tools='all'`, a
+discovered `requires_approval=True` or external tool stays native.
 
-With the default `dynamic_catalog=True`, the signatures of sandboxed tools live in the instructions, not in `run_code`'s description. Each discovery appends to them ([`on_change='append'`](https://ai.pydantic.dev/agent/#appending-instruction-changes)) and sends the model a short note naming the new functions, so earlier messages stay as sent and the prompt cache survives. A deferred tool that `run_code` will take over isn't declared to the model until found, and is then callable only from `run_code`.
+With the default `dynamic_catalog=True`, the signatures of sandboxed tools live in the instructions,
+not in `run_code`'s description. Each discovery appends to them
+([`on_change='append'`](https://ai.pydantic.dev/agent/#appending-instruction-changes)) and sends the
+model a short note naming the new functions, so earlier messages stay as sent and the prompt cache
+survives. A deferred tool that `run_code` will take over isn't declared to the model until found,
+and is then callable only from `run_code`.
 
-The catalog puts tool definitions, including MCP-supplied names, descriptions, and schemas, into the instructions. The model already receives tool definitions with the same authority, so this grants nothing new; connect only MCP servers you trust.
+The catalog puts tool definitions, including MCP-supplied names, descriptions, and schemas, into the
+instructions. The model already receives tool definitions with the same authority, so this grants
+nothing new; connect only MCP servers you trust.
 
 Two setups still move the cached prefix on discovery, as with `dynamic_catalog=False`:
 
 - A callable `tools` selector that answers differently for a tool before and after it's revealed.
-- The `'bm25'` and `'regex'` strategies, which have no local `search_tools`: only the provider's native search finds deferred tools, so a tool that `run_code` will take over is declared natively first.
+- The `'bm25'` and `'regex'` strategies, which have no local `search_tools`: only the provider's
+  native search finds deferred tools, so a tool that `run_code` will take over is declared natively
+  first.
 
-If the `tools` selector sandboxes some deferred tools and keeps others native, the local `search_tools` finds both by keyword matching (or your `strategy` callable) instead of the provider's native tool search.
+If the `tools` selector sandboxes some deferred tools and keeps others native, the local
+`search_tools` finds both by keyword matching (or your `strategy` callable) instead of the
+provider's native tool search.
 
-Another toolset with id `code_mode` that contributes instructions clashes with the catalog and makes the run raise a `UserError`; rename it.
+Another toolset with id `code_mode` that contributes instructions clashes with the catalog and makes
+the run raise a `UserError`; rename it.
 
 `dynamic_catalog=False`, the default in earlier releases, keeps the catalog in `run_code`'s description:
 
@@ -169,9 +187,12 @@ from pydantic_ai_harness import CodeMode
 CodeMode(dynamic_catalog=False)
 ```
 
-Each discovery then grows that description and invalidates the prompt cache from that point on; turns without a discovery stay cache-warm. Deferred tools are declared to the provider's native tool search where there is one.
+Each discovery then grows that description and invalidates the prompt cache from that point on;
+turns without a discovery stay cache-warm. Deferred tools are declared to the provider's native tool
+search where there is one.
 
-To keep a Tool Search corpus fully native (not callable from `run_code`), exclude the tools a native tool manages:
+To keep a Tool Search corpus fully native (not callable from `run_code`), exclude the tools a native
+tool manages:
 
 ```python
 from pydantic_ai_harness import CodeMode
@@ -280,9 +301,10 @@ warning.
 
 In durable workflow code, such as a Temporal or DBOS workflow, `CodeMode` disables
 `max_duration_seconds`, even an explicit override, because measuring elapsed time could make replay
-diverge from the recorded workflow. Turns that run as Temporal activities keep it (see
-[Remote turns as activities](#remote-turns-as-activities)). The sleep, memory, and suspension caps
-still apply. Put time-bounded work behind a durable step or activity.
+diverge from the recorded workflow. Turns that run as Temporal activities keep it (see [Remote turns
+as activities](#remote-turns-as-activities)). The sleep, memory, and suspension caps still apply,
+but nothing stops a loop that neither allocates nor calls a tool, apart from a remote pool's
+`request_timeout`. Put time-bounded work behind a durable step or activity.
 
 ## Submitting the final output
 
@@ -753,7 +775,9 @@ Keep workflow-side code deterministic:
 - `mount` reads and writes, `os_access` callbacks, and host-clock calls run again on replay, and
   changed results can cause a `NondeterminismError`. Put external reads, writes, clock access, and
   other side effects in tools so Temporal records them as activities.
-- An `os_access` handler can answer `datetime.now()` with `workflow.now()` to stay replay-safe.
+- Clock, environment, and randomness calls reach an `os_access` handler on the workflow's thread, so
+  it can answer `datetime.now()` with `workflow.now()` to stay replay-safe. File calls reach it on
+  another thread, where `temporalio.workflow` APIs don't work.
 - Temporal fails a workflow task that doesn't yield within 2 seconds, so move heavy computation into
   a tool, or run turns as activities on a remote worker.
 
@@ -765,7 +789,8 @@ session after each turn, so sandbox computation no longer counts against the wor
 2-second limit, and replay reads each turn's result from history.
 
 This needs a Monty server that stores sessions, such as Logfire Agent Sandboxes. On a server that
-stores none, snippets run in workflow code as described above.
+stores none, snippets run in workflow code as described above. If a storing server can't store a
+session's state, the turn raises `UserError` and the workflow fails without retrying.
 
 The turn activity is named after the capability's `id`, `'code_mode'` by default. To keep two
 different `CodeMode` capabilities on one agent, give each its own `id` and wrap them in
@@ -784,14 +809,16 @@ different `CodeMode` capabilities on one agent, give each its own `id` and wrap 
 
 Each turn uses the `activity_config` you pass to `TemporalDurability`. Its retry policy retries a
 turn that failed to reach the server from the same stored state, so writes the turn made to a
-`'read-write'` mount happen again. Errors in the snippet itself reach the model as model retries, as
-outside Temporal. Keep `start_to_close_timeout` above `max_duration_seconds`: Temporal's timeout
-retries a turn while the first attempt keeps running, whereas `max_duration_seconds` stops the turn
-and tells the model.
+`'read-write'` mount happen again. When retries run out, the workflow fails with Temporal's
+`ActivityError`; `non_retryable_error_types` still match, since the recorded failure keeps the
+error's type name. Errors in the snippet itself reach the model as model retries, as outside
+Temporal. Keep `start_to_close_timeout` above `max_duration_seconds`: Temporal's timeout retries a
+turn while the first attempt keeps running, whereas `max_duration_seconds` stops the turn and tells
+the model.
 
 Each turn takes and returns at most 1 MiB. Longer output is cut, tool results that would exceed it
-fail the snippet with a `ValueError`, and nested call arguments over 512 KiB, or of a type Monty
-can't hand the host, raise `TypeError` in the snippet.
+fail the snippet with a `ValueError` and reset the session, and nested call arguments over 512 KiB,
+or of a type Monty can't hand the host, raise `TypeError` in the snippet.
 
 ## Observability
 

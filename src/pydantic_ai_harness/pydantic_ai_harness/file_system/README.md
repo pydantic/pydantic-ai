@@ -263,15 +263,17 @@ lands, without parsing tool arguments:
   announced with the file headers alone and `truncated` set, and a
   `create_directory` has no diff.
 
-`FileEditedEvent` subclasses `FileWrittenEvent`, so a listener for writes receives edits too and can
-read the `diff` when it has one. A serialized edit has the kind `file_system.file_edited`. Long
-diffs are cut, with a `truncated` flag, so one large write can't flood a persisted or forwarded
-event stream; a very large change is not diffed at all, and its `diff` holds only the two file
-headers. A final line without a newline is marked the way `git diff` marks it, so a change to the
-final newline alone is visible. A `FilesSearchedEvent` counts the matches the model received;
-`truncated` says the search stopped at `max_search_results` or `max_find_results`. `search` is the
-deprecated name of `search_kind`: it still reads, with a warning, and a payload saved under it still
-loads.
+`FileEditedEvent` subclasses `FileWrittenEvent`, so a listener for writes
+receives edits too and can read the `diff` when it has one. A serialized edit
+has the kind `file_system.file_edited`. Long diffs are cut, with a `truncated`
+flag, so one large write can't flood a persisted or forwarded event stream; a
+very large change is not diffed at all, and its `diff` holds only the two file
+headers. A final line without a newline is marked the way `git diff` marks it,
+so a change to the final newline alone is visible. A `FilesSearchedEvent` counts
+the matches the model received; `truncated` says the search stopped at
+`max_search_results` or `max_find_results`. `search` is the deprecated name of
+`search_kind`: it still reads, with a warning, and a payload saved under it
+still loads.
 
 `path` is the normalized location relative to `root_dir`, never an absolute
 path, so it is safe to echo to the model or a UI. `root_dir` is the emitting
@@ -311,12 +313,13 @@ already records each operation and its result, and the events above carry the
 diff a trace would not.
 
 Tool errors the model can correct are returned as
-[`ModelRetry`](https://ai.pydantic.dev/agents/#reflection-and-self-correction), so the agent gets
-the error message back and can adjust rather than aborting the run. These include a missing file, a
-denied path, a stale edit, a directory that collides with an existing file, an invalid glob pattern,
-a path name rejected by Windows or that the filesystem cannot encode, an over-long path name, a
-symlink loop, and a FIFO or other special file. Failures the model can do nothing about, such as a full disk or a
-workspace that is gone, still abort.
+[`ModelRetry`](https://ai.pydantic.dev/agents/#reflection-and-self-correction),
+so the agent gets the error message back and can adjust rather than aborting the
+run. These include a missing file, a denied path, a stale edit, a directory that
+collides with an existing file, an invalid glob pattern, a path name rejected by
+Windows or that the filesystem cannot encode, an over-long path name, a symlink
+loop, and a FIFO or other special file. Failures the model can do nothing about,
+such as a full disk or a workspace that is gone, still abort.
 
 When an OS error supplies a filename, `FileSystem` reports it relative to
 `root_dir`; paths outside `root_dir` become `<outside-workspace>`. `file_info`
@@ -353,15 +356,18 @@ applies the same rule to absolute symlink targets.
 - **Bounded walks.** `search_files` and `find_files` stop after 10,000
   directories or 100,000 entries and end their result with a
   `[... walk cut short ...]` line.
-- **Binary files.** `read_file` does not decode binary bytes into the model context. An image, PDF
-  or video up to 5 MB, recognized by its leading bytes rather than its extension, is returned as
-  `BinaryContent`. If the model can't take that kind of file, it gets a note naming the file
-  instead, or a description from
-  [`FileUnderstanding`](https://pydantic.dev/docs/ai/capabilities/file-understanding/) when that is
-  on the agent. Office documents, audio, and Matroska video are described rather than sent, since some models reject
-those formats, and so is any other binary file: by size, media type and its first 64 bytes in hex. With
-  `max_image_side` set (`Coder` sets 1024), a larger image is downscaled to fit first, which needs
-  Pillow (the `coder` extra installs it); the hash is still that of the file.
+- **Binary files.** `read_file` does not decode binary bytes into the model
+  context. An image, PDF or video up to 5 MB, recognized by its leading bytes
+  rather than its extension, is returned as `BinaryContent`. If the model can't
+  take that kind of file, it gets a note naming the file instead, or a
+  description from
+  [`FileUnderstanding`](https://pydantic.dev/docs/ai/capabilities/file-understanding/)
+  when that is on the agent. Office documents, audio, and Matroska video are
+  described rather than sent, since some models reject those formats. Other
+  binary files are described by size, media type, and their first 64 bytes in
+  hex. With `max_image_side` set (`Coder` sets 1024), a larger image is
+  downscaled to fit first, which needs Pillow (the `coder` extra installs it);
+  the hash is still that of the file.
 - **Optimistic concurrency.** `write_file`/`edit_file` accept an
   `expected_hash` so an agent operating on a stale read is told to re-read
   rather than overwriting newer content.
@@ -430,11 +436,13 @@ The three rules apply at two different granularities:
 - **Direct access** (`read_file`, `write_file`, `edit_file`, `file_info`,
   `create_directory`) gates the operation's target path. You must name a path
   that the patterns permit.
-- **Walkers** (`list_directory`, `search_files`, `find_files`, `list_files`, `grep`) gate their root
-  by denied patterns, but **not** by `allowed_patterns`: a directory root like `.` never matches a file pattern such as `src/*.py`, so requiring it to
-  would make every listing fail. Instead, the root is walked and each
-  **entry** is filtered with read-level access against `allowed_patterns` and
-  `denied_patterns`. A directory listing never shows a path the agent couldn't otherwise read.
+- **Walkers** (`list_directory`, `search_files`, `find_files`, `list_files`,
+  `grep`) gate their root by denied patterns, but **not** by `allowed_patterns`:
+  a directory root like `.` never matches a file pattern such as `src/*.py`, so
+  requiring it to would make every listing fail. Instead, the root is walked and
+  each **entry** is filtered with read-level access against `allowed_patterns`
+  and `denied_patterns`. A directory listing never shows a path the agent
+  couldn't otherwise read.
 
 So with `allowed_patterns=['*.py']`, `list_directory('.')` succeeds and shows
 only the `.py` entries; `read_file('notes.md')` is rejected.
