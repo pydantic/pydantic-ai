@@ -32,7 +32,7 @@ Each edit makes every earlier check result stale. When the run would end after a
 ```mermaid
 flowchart TB
     accTitle: Require Verification: send an unverified run back
-    accDescr: The agent edits code and tries to finish. RequireVerification checks for a passing check since the last edit. With one, the run ends. Without one, an instruction sends the agent back to run its checks before it tries to finish again. Once max_attempts redirects are used, the run ends unverified and emits a CompletionUnverifiedEvent.
+    accDescr: The agent edits code and tries to finish. RequireVerification checks for a passing check since the last edit. With one, the run ends. Without one, an instruction sends the agent back to run its checks before it tries to finish again. Once max_attempts redirects are used, or the agent answers a redirect without calling a tool, the run ends unverified and emits a CompletionUnverifiedEvent.
     edit["agent edits code"]
     finish["agent tries to finish"]
     rv{"RequireVerification()<br/>passing check<br/>since last edit?"}:::capability
@@ -44,6 +44,7 @@ flowchart TB
     rv -->|"yes"| done
     rv -->|"no, attempts left"| redirect --> check --> finish
     rv -.-x|"no, max_attempts used"| unverified
+    redirect -.-x|"answered with<br/>no tool call"| unverified
     classDef capability stroke:#E520E9,stroke-width:2px
     classDef external stroke:#0E9C86,stroke-width:2px
     classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
@@ -70,10 +71,10 @@ RequireVerification(
 ## Recognizing commands
 
 - A command is read from the argument a tool's metadata names with `code_arg_name`, on tools whose metadata sets `code_arg_language='shell'`, as `Shell`'s `run_command` and `shell` tools do.
-- A command counts as a check when its last statement starts with a `verification_commands` match, alone or in an `&&` chain. `cd pkg; pytest` counts, and `pytest; echo done` does not.
+- A command counts as a check when its last statement starts with a `verification_commands` match, after any leading `NAME=value` assignments, alone or in an `&&` chain. `cd pkg; pytest` and `CI=1 pytest` count, and `pytest; echo done` does not.
 - A probe such as `pytest --version` is not a check. Neither is a command whose exit status can hide a failed check, such as one with a pipe, `||`, or a background `&`.
 - A command counts as an edit when an `edit_commands` pattern matches anywhere in it outside quoted strings. The default `>` pattern skips `->`, `>&`, and redirections to `/dev/null`. An edit command is not also a check, so `ruff check --fix` makes earlier checks stale and leaves the run with none.
-- A check passed when `Shell`'s tools report a zero exit status and no timeout or file-size limit notice. ACP's `run_command` results are read too. A custom shell tool must report a failure the way one of these tools does, or its failures count as passes.
+- A check passed when `run_command` reports no `[exit code: N]`, timeout, or file-size limit notice, or when the `shell` tool reports an `exit_code` of `0`. ACP's `run_command` results are read too. A custom shell tool must end a failed command's result with `[exit code: N]`, `[exited with code N]` or `[terminated by signal S]`, or its failures count as passes.
 - A command run in the background (`start_command` or the `shell` tool's background mode), or still running when its tool returns, never counts as a check and clears the earlier result of the same command. Run checks in the foreground.
 - Results are kept per command text, not per working directory. With `Shell(persist_cwd=True)`, a later run of the same command in another directory replaces the earlier result. Use a command that names its directory, such as `cd pkg && pytest`, when the directory matters.
 - Results are read before [Tool Output Limits](tool-output-limits.md) truncates, spills, or summarizes them, wherever it is listed.

@@ -468,7 +468,9 @@ replay.
 - `ModelRetry` and tool errors never reach this hook (they are raised, not returned), so the
   model always gets the full error it needs to recover.
 - Every spill gets its own handle, including several oversized returns in one step and retries
-  of the same call, so a spill never overwrites an earlier one.
+  of the same call, so a spill never overwrites an earlier one. A `tool_call_id` reused later in
+  the run spills under that run step's directory; every other handle keeps the documented shape,
+  so code that builds or globs it, such as a cleanup job, still matches.
 
 ## Relationship to other capabilities
 
