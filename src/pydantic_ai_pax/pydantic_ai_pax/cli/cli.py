@@ -2,9 +2,11 @@
 
 import argparse
 import asyncio
+import gc
 import os
 import re
 import sys
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -14,16 +16,19 @@ from pydantic_ai_pax.ui.rendering.splash import Splash
 from pydantic_ai_pax.ui.stderr_relay import relay_stderr
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator, Sequence
 
     from pydantic_ai_pax.cli.self_update import Relaunch, WebHandoff
     from pydantic_ai_pax.config import Settings, UpdateChannel
     from pydantic_ai_pax.config.project_settings import ProjectSettings
     from pydantic_ai_pax.config.settings_store import SettingsStore
+    from pydantic_ai_pax.runtime.imported_sessions import ImportSource
     from pydantic_ai_pax.runtime.worktrees import Worktree
 
 _RELAUNCH_WORKTREE = 'CLAI_RELAUNCH_WORKTREE'
 """Carries a removable checkout's launch `HEAD` across `/update`; an environment variable, so older builds ignore it."""
+_RELAUNCH_WORKSPACE = 'CLAI_RELAUNCH_WORKSPACE'
+"""Carries across `/update` the directory a terminal session moved to, so the new build's session starts there."""
 _RELAUNCH_WEB = 'CLAI_RELAUNCH_WEB'
 """Carries the web UI's port and token across `/update`, so its open pages reconnect.
 
@@ -66,7 +71,7 @@ def _unique_prefixes(identifiers: set[str]) -> dict[str, str]:
 
 def run(*, splash: Splash | None = None) -> None:
     """Parse explicit overrides without replacing persisted preferences."""
-    parser = argparse.ArgumentParser(description='CLAI 2.0: streaming Pydantic AI terminal')
+    parser = argparse.ArgumentParser(description='Pax: streaming Pydantic AI terminal')
     _add_resume_flags(parser)
     parser.add_argument(
         '--session-id',
@@ -99,12 +104,20 @@ def run(*, splash: Splash | None = None) -> None:
     )
     parser.add_argument('-m', '--model', help='Provider-qualified model name')
     parser.add_argument(
+        '-x',
+        '--plugin',
+        action='append',
+        default=[],
+        metavar='NAME',
+        help='Load this plugin for this launch only, even if it is disabled; repeat for more; nothing is saved',
+    )
+    parser.add_argument(
         '-p', '--prompt', metavar='TEXT', help='Run one prompt without interaction and print only the answer'
     )
     parser.add_argument(
         '--web',
         action='store_true',
-        help='Drive CLAI from a local web UI instead of the terminal prompt; prints the address and opens it',
+        help='Drive Pax from a local web UI instead of the terminal prompt; prints the address and opens it',
     )
     parser.add_argument(
         '--port',
@@ -124,13 +137,25 @@ def run(*, splash: Splash | None = None) -> None:
     parser.add_argument(
         '--update',
         action='store_true',
-        help='Install the newest CLAI from the updates.channel setting with uv, then exit',
+        help='Install the newest Pax from the updates.channel setting with uv, then exit',
     )
+    parser.add_argument(
+        '--login',
+        nargs='?',
+        const='',
+        metavar='NAME[@PROFILE]',
+        help='Sign in to NAME, or pick a sign-in, then exit; also after acp, which ACP clients run to sign in',
+    )
+    parser.add_argument('--version', action='store_true', help='Print the installed Pax version and exit')
     parser.add_argument('--request-limit', type=int)
     parser.add_argument('--database', type=Path, help='Settings database location')
-    parser.add_argument('command', nargs='?', choices=('config', 'plugins', 'sessions', 'update'))
+    parser.add_argument('command', nargs='?', choices=('acp', 'config', 'plugins', 'sessions', 'update'))
     parser.add_argument('arguments', nargs=argparse.REMAINDER)
     args = _parse_args(parser)
+    if args.version:
+        # Like argparse's own `version` action, this wins over every other argument.
+        print(_version())
+        return
     _resume_source(args)
     _validate_args(args, parser)
     if args.command == 'sessions':
@@ -143,23 +168,27 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
     """Run the parsed command, or start the session it asks for."""
     _resolve_paths(args)
     try:
-        from pydantic_ai.usage import UsageLimits
-        from pydantic_ai_pax.app import DEFAULT_PLUGINS, STOCK_PLUGINS, chat, create_stock_agent as create_agent
-        from pydantic_ai_pax.cli.agent_import import import_agent
-        from pydantic_ai_pax.cli.self_update import Relaunch, hold_environment
-        from pydantic_ai_pax.config.project_settings import load_project_settings
-        from pydantic_ai_pax.config.settings_store import SettingsStore
-        from pydantic_ai_pax.runtime.worktrees import offer_worktree_cleanup
+        with _frozen_imports(enabled=splash is not None):
+            from pydantic_ai.usage import UsageLimits
+            from pydantic_ai_pax.app import DEFAULT_PLUGINS, STOCK_PLUGINS, chat, create_stock_agent as create_agent
+            from pydantic_ai_pax.cli.agent_import import import_agent
+            from pydantic_ai_pax.cli.self_update import Relaunch, hold_environment
+            from pydantic_ai_pax.config.project_settings import load_project_settings
+            from pydantic_ai_pax.config.settings_store import SettingsStore
+            from pydantic_ai_pax.runtime.worktrees import offer_worktree_cleanup
     finally:
         if splash is not None:
             splash.stop()
     _held = hold_environment()  # Open until exit, so `/update` elsewhere does not replace the code this one runs.
     relaunched = os.environ.pop(_RELAUNCH_WORKTREE, None)  # Popped so tools and later launches never see it.
     served = _web_handoff(os.environ.pop(_RELAUNCH_WEB, None))  # Likewise, and the model never reads the token.
+    moved_to = os.environ.pop(_RELAUNCH_WORKSPACE, None)
     worktree = launched = None
     try:
         store = SettingsStore(args.database)
         store.path = store.path.resolve()
+        if _ran_without_a_session(args, store):
+            return
         if args.command:
             print(_run_command(args, store))
             return
@@ -169,8 +198,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
             )
             raise SystemExit(asyncio.run(_update(settings.update_channel)))
         agent = import_agent(args.agent) if args.agent is not None else None
-        if args.worktree is not None:
-            worktree = _enter_worktree(name=args.worktree, headless=args.prompt is not None or args.web, store=store)
+        worktree = _enter_launch_directory(args, store=store, moved_to=moved_to)
         project = load_project_settings(Path.cwd(), store=store)
         _continue_session(args, store)
         model = args.model or os.getenv('CLAI_MODEL')
@@ -198,6 +226,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                         agent=agent,
                         session_id=args.session_id,
                         fork_session=args.fork_session,
+                        launch_plugins=args.plugin,
                     )
                 )
             )
@@ -219,6 +248,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                     port=args.port,
                     token=None if args.token_file is None else read_token(args.token_file),
                     restart=served,
+                    launch_plugins=args.plugin,
                 )
             )
             return
@@ -243,6 +273,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                     worktree=worktree,
                     web=served,
                     settings_for=settings_for,
+                    launch_plugins=args.plugin,
                 )
             )
             offer_worktree_cleanup(worktree=launched, read_remove_commands=store.worktree_remove_commands, store=store)
@@ -256,13 +287,73 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
             raise SystemExit(130) from None
 
 
+@contextmanager
+def _frozen_imports(*, enabled: bool) -> 'Generator[None]':
+    """Import with the garbage collector off, then freeze what was imported out of later collections.
+
+    Startup's imports create about 300,000 objects that live until exit; with the collector on, it walks them
+    again and again as they arrive. Freezing without collecting first keeps the few that are garbage, about
+    2 MB, for the life of the process: a collection here would cost the 70 ms this saves. Freezing takes
+    every object in the process, so only a launch from `main`, the one passing a splash, is `enabled`.
+    """
+    if not enabled or not gc.isenabled():
+        yield
+        return
+    gc.disable()
+    try:
+        yield
+    finally:
+        gc.freeze()
+        gc.enable()
+
+
 def _resolve_paths(args: argparse.Namespace) -> None:
-    """Resolve `--database` and `--token-file` against the directory CLAI was launched in."""
+    """Resolve `--database` and `--token-file` against the directory Pax was launched in."""
     if args.database is not None:
         # Before `--worktree` changes directory, so a restart after `/update` reopens the same database.
         args.database = args.database.resolve()
     if args.token_file is not None:
         args.token_file = args.token_file.resolve()  # Also before `--worktree` changes directory.
+
+
+def _ran_without_a_session(args: argparse.Namespace, store: 'SettingsStore') -> bool:
+    """Run `--login` or `acp`, which open no terminal session; whether the launch was one of them."""
+    if args.login is not None:
+        from pydantic_ai_pax.cli.login import sign_in
+
+        raise SystemExit(asyncio.run(sign_in(args.login, store=store)))
+    if args.command == 'acp':
+        _serve_acp(args, store)
+        return True
+    return False
+
+
+def _serve_acp(args: argparse.Namespace, store: 'SettingsStore') -> None:
+    """`pax acp`: serve the stock agent over ACP on stdio, on the model `-m`, `CLAI_MODEL`, or your settings name it.
+
+    Like `open_stock_agent`, it reads no `.clai/settings.json`: each ACP session opens a folder of its own.
+    """
+    from pydantic_ai.usage import UsageLimits
+    from pydantic_ai_pax.cli.acp import serve_acp
+    from pydantic_ai_pax.cli.install import command_name
+    from pydantic_ai_pax.config.project_settings import ProjectSettings
+    from pydantic_ai_pax.models.chains import chain_name
+
+    model = args.model or os.getenv('CLAI_MODEL')
+    settings = _settings_for(store, model=model, request_limit=args.request_limit)(ProjectSettings())
+    if settings.model is None:
+        raise ValueError('Choose a model with -m PROVIDER:NAME')
+    if chain_name(settings.model) is not None:
+        # `open_stock_agent` resolves models without your settings database, where chains are saved.
+        raise ValueError(f'{command_name()} acp cannot run {settings.model}; choose a model with -m PROVIDER:NAME')
+    asyncio.run(
+        serve_acp(
+            workspace=Path.cwd(),
+            model=settings.model,
+            store=store,
+            usage_limits=UsageLimits(request_limit=settings.request_limit),
+        )
+    )
 
 
 def _run_command(args: argparse.Namespace, store: 'SettingsStore') -> str:
@@ -282,12 +373,29 @@ def _relaunch(args: argparse.Namespace, relaunch: 'Relaunch', *, launched: 'Work
         executable=relaunch.executable,
         session_id=relaunch.session_id,
         new_session_id=relaunch.new_session_id,
+        launch_plugins=relaunch.launch_plugins,
     )
-    _remember_worktree(launched)
+    _remember_worktree(_hand_over_workspace(relaunch.workspace, launched))
     if relaunch.web is not None:
         os.environ[_RELAUNCH_WEB] = f'{relaunch.web.port} {relaunch.web.token}'
     sys.stdout.flush()
     os.execv(relaunch.executable, argv)
+
+
+def _hand_over_workspace(workspace: str | None, launched: 'Worktree | None') -> 'Worktree | None':
+    """Have the new build start in `workspace`, where the session moved, and return the checkout to hand over.
+
+    The new build changes directory only once it has imported `--agent` and read `.env` where Pax started. A
+    checkout the session left is kept, and not handed over, so exit cleanup looks at the directory the session
+    works in.
+    """
+    if workspace is None or workspace == str(Path.cwd().resolve()):
+        return launched
+    os.environ[_RELAUNCH_WORKSPACE] = workspace
+    if launched is not None and Path(workspace).is_relative_to(launched.path):
+        return launched
+    _report_kept_worktree(launched)
+    return None
 
 
 def _report_kept_worktree(worktree: 'Worktree | None') -> None:
@@ -297,8 +405,18 @@ def _report_kept_worktree(worktree: 'Worktree | None') -> None:
 
 
 def _interrupt_fails(args: argparse.Namespace) -> bool:
-    """Whether Ctrl-C ends this launch with status 130: with `--prompt`, `--web`, or `--update`, not in the shell."""
-    return args.prompt is not None or args.web or args.update
+    """Whether Ctrl+C ends this launch with status 130: with `acp`, `--login`, `--prompt`, `--web`, or `--update`."""
+    return args.command == 'acp' or args.login is not None or args.prompt is not None or args.web or args.update
+
+
+def _version() -> str:
+    """`pax --version`: the command, its installed version, and the commit for a `main` install."""
+    from pydantic_ai_pax.cli.install import command_name
+    from pydantic_ai_pax.cli.self_update import installed
+
+    # `pydantic-clai2` pins `pydantic-ai-pax` exactly, so the version is Pax's under either name.
+    running = installed()
+    return f'{command_name()} {running.version}' + (f' ({running.label})' if running.commit else '')
 
 
 def _parse_args(parser: argparse.ArgumentParser) -> argparse.Namespace:
@@ -308,11 +426,17 @@ def _parse_args(parser: argparse.ArgumentParser) -> argparse.Namespace:
         # `pax update` is `pax --update`; options after it parse as they would before it.
         parser.parse_args(args.arguments, namespace=args)
         args.update = True
+    if args.command == 'acp' and args.arguments:
+        # Likewise for `pax acp -m MODEL`, which takes no command after it.
+        rest = parser.parse_args(args.arguments, namespace=args)
+        if rest.command is not None:
+            parser.error('`acp` does not accept arguments')
+        args.command = 'acp'
     return args
 
 
 async def _update(channel: 'UpdateChannel') -> int:
-    """`pax --update`: install the newest CLAI on `channel` as `/update now` does, print how it went, and exit.
+    """`pax --update`: install the newest Pax on `channel` as `/update now` does, print how it went, and exit.
 
     No shell runs, so nothing restarts: the next `pax` is the new build. Exits 1 when uv failed or is missing,
     or other `pax` processes run from the install.
@@ -335,7 +459,7 @@ async def _update(channel: 'UpdateChannel') -> int:
     try:
         print(await updates.command([]))
     except (httpx.HTTPError, ValueError) as exc:  # Offline, rate-limited, or an unexpected release listing.
-        print(f'Could not check for a newer CLAI: {exc}', file=sys.stderr)
+        print(f'Could not check for a newer Pax: {exc}', file=sys.stderr)
         return 1
     return 1 if updates.failed else 0
 
@@ -348,7 +472,7 @@ def _settings_for(
     agent: bool = False,
     agent_model: bool = False,
 ) -> 'Callable[[ProjectSettings], Settings]':
-    """The settings CLAI starts with beside a project file: saved ones, then the project's, then the launch flags.
+    """The settings Pax starts with beside a project file: saved ones, then the project's, then the launch flags.
 
     With `agent`, launched with `--agent`: code mode off. With `agent_model`, no model: the agent's own one is used.
     """
@@ -391,8 +515,53 @@ def _enter_worktree(*, name: str, headless: bool, store: 'SettingsStore') -> 'Wo
     return worktree
 
 
+def _enter_launch_directory(
+    args: argparse.Namespace, *, store: 'SettingsStore', moved_to: str | None
+) -> 'Worktree | None':
+    """Change into the `--worktree` checkout, returning it, or the directory the session works in.
+
+    That is `moved_to`, where the session worked before `/update` restarted Pax, or the directory the
+    Claude Code or Codex session `--resume-claude`, `--resume-codex`, or `--resume` names ran in.
+    """
+    if args.worktree is not None:
+        return _enter_worktree(name=args.worktree, headless=args.prompt is not None or args.web, store=store)
+    if moved_to is not None:
+        os.chdir(moved_to)
+    elif args.resume_from is not None and args.resume:
+        _enter_imported_project(args.resume_from, args.resume)
+    elif args.resume and not args.web:
+        # `run_web` moves the session it resumes into that session's directory itself.
+        _enter_copy_project(args.resume, store=store)
+    return None
+
+
+def _enter_imported_project(source: 'ImportSource', native_id: str) -> None:
+    """Change into the directory the Claude Code or Codex session `native_id` was saved in, to start there."""
+    from pydantic_ai_pax.runtime.imported_sessions import find_import
+    from pydantic_ai_pax.runtime.session_workspace import workspace_directory
+
+    os.chdir(workspace_directory(find_import(source, native_id).summary.workspace))
+
+
+def _enter_copy_project(conversation_id: str, *, store: 'SettingsStore') -> None:
+    """Change into the directory of Pax's copy of a Claude Code or Codex session, while it exists, as `/resume` does.
+
+    Pax's own sessions, and an ID no session has, which resuming it reports, start where Pax was launched.
+    """
+    from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
+    from pydantic_ai_pax.runtime.imported_sessions import source_of
+
+    conversations = SqliteSessionStore(database=store.path.with_name('sessions.db'))
+    try:
+        summary = asyncio.run(conversations.get(conversation_id=conversation_id)).summary
+    except LookupError:
+        return
+    if source_of(summary) is not None and Path(summary.workspace).is_dir():
+        os.chdir(summary.workspace)
+
+
 def _launched_worktree(*, relaunched: str | None) -> 'Worktree | None':
-    """The linked checkout CLAI starts inside, restoring the first launch's snapshot after `/update`."""
+    """The linked checkout Pax starts inside, restoring the first launch's snapshot after `/update`."""
     from pydantic_ai_pax.runtime.worktrees import current_worktree
 
     worktree = current_worktree()
@@ -422,12 +591,18 @@ def _remember_worktree(worktree: 'Worktree | None') -> None:
 
 
 def relaunch_argv(
-    args: argparse.Namespace, *, executable: str, session_id: str | None, new_session_id: str | None = None
+    args: argparse.Namespace,
+    *,
+    executable: str,
+    session_id: str | None,
+    new_session_id: str | None = None,
+    launch_plugins: 'Sequence[str]' = (),
 ) -> list[str]:
     """The launch options to restart with after `/update`, resuming `session_id` instead of any `--resume`.
 
     An unsaved conversation started with `--session-id` restarts under `new_session_id`. The token
-    `--token-file` names stays in its file.
+    `--token-file` names stays in its file. `launch_plugins` are the `-x` plugins the launch still loads,
+    read from the process rather than `args.plugin`, so one disabled or removed meanwhile stays off.
     """
     argv = [executable]
     if args.web:
@@ -442,6 +617,8 @@ def relaunch_argv(
         argv += ['--model', args.model]
     if args.request_limit is not None:
         argv += ['--request-limit', str(args.request_limit)]
+    for name in launch_plugins:
+        argv += ['--plugin', name]
     if args.database is not None:
         argv += ['--database', str(args.database)]
     if session_id is not None:
@@ -489,9 +666,9 @@ async def _latest_session(store: 'SettingsStore') -> str | None:
     """The ID of the newest unarchived conversation saved in this directory, for `--continue`; `None` when there is none."""
     from anyio import to_thread
 
-    from pydantic_ai_harness.step_persistence.conversations import SqliteConversationStore
+    from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 
-    conversations = SqliteConversationStore(database=store.path.with_name('sessions.db'))
+    conversations = SqliteSessionStore(database=store.path.with_name('sessions.db'))
     workspace = str(await to_thread.run_sync(lambda: Path.cwd().resolve()))  # As `Session.workspace` saves it.
     offset = 0
     # The listing spans every directory, newest first, so page through it until one was saved here.
@@ -547,7 +724,49 @@ def _validate_session_listing(args: argparse.Namespace, parser: argparse.Argumen
         parser.error('`sessions` does not accept arguments or chat/settings options')
 
 
+def _validate_acp_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """`pax acp` takes the model, request limit, and settings database; the client opens and runs every session."""
+    if args.command == 'acp' and (
+        args.prompt is not None
+        or args.web
+        or args.update
+        or args.resume is not None
+        or args.continue_session
+        or args.session_id is not None
+        or args.fork_session
+        or args.worktree is not None
+        or args.agent is not None
+        or args.plugin
+    ):
+        parser.error(
+            '`acp` cannot be combined with --prompt, --web, --update, --resume, --continue, --session-id, '
+            '--fork-session, --worktree, --agent, or --plugin'
+        )
+
+
+def _validate_login_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """`--login` alone, or after `acp`, whose `-m` and `--request-limit` it ignores, as a client may append it."""
+    if args.login is not None and (
+        args.command not in (None, 'acp')
+        or args.prompt is not None
+        or args.web
+        or args.update
+        or args.resume is not None
+        or args.continue_session
+        or args.session_id is not None
+        or args.fork_session
+        or args.worktree is not None
+        or args.agent is not None
+        or args.plugin
+    ):
+        parser.error(
+            '--login can only be combined with acp, --model, --request-limit, and --database: it signs in and exits'
+        )
+
+
 def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    _validate_login_args(args, parser)
+    _validate_acp_args(args, parser)
     _validate_session_listing(args, parser)
     if args.command and (
         args.resume is not None
@@ -556,11 +775,15 @@ def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
         or args.agent is not None
         or args.session_id is not None
         or args.fork_session
+        or args.plugin
     ):
         parser.error(
-            '--resume, --continue, --session-id, --fork-session, --worktree, and --agent cannot be combined with'
-            ' config, plugins, or sessions'
+            '--resume, --continue, --session-id, --fork-session, --worktree, --agent, and --plugin cannot be combined'
+            ' with config, plugins, or sessions'
         )
+    if args.agent is not None and args.plugin:
+        # `--agent` loads no plugins; giving its agent some needs a check that their tools don't clash with its own.
+        parser.error('--plugin cannot be combined with --agent')
     if args.update and (
         args.command
         or args.prompt is not None
@@ -572,10 +795,11 @@ def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
         or args.worktree is not None
         or args.model is not None
         or args.request_limit is not None
+        or args.plugin
     ):
         parser.error(
             '--update cannot be combined with config, plugins, sessions, --prompt, --web, --resume, --continue, '
-            '--session-id, --agent, --worktree, --model, or --request-limit'
+            '--session-id, --agent, --worktree, --model, --request-limit, or --plugin'
         )
     # `--continue` resumes the session it finds at startup, so it is checked as a `--resume` would be.
     resume = '' if args.continue_session else args.resume
