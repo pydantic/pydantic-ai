@@ -57,10 +57,15 @@ source, never in a prompt, and never echoed into telemetry (see **Telemetry safe
 
 Store the run's `Conversation` in the user's database; a `ConversationStore` does it for them. This
 is the piece most often got wrong by re-sending a prompt instead of resuming, which repeats the tool
-calls. **A conversation ID is a key, not a credential**: check that the caller may access a
-conversation before loading it, and serialize concurrent updates to one conversation, with a version
-column or a per-conversation lock, so two instances do not continue the same stored version. See
-[Input and History](./INPUT-AND-HISTORY.md) and **A failed run's work isn't lost** in `SKILL.md`.
+calls. **A conversation ID is a key, not a credential**, and the store enforces that for you rather
+than you doing it by hand: pass the caller's `scope=` to `load`, `save` and `delete`, and a
+conversation saved under another scope is treated as one the store doesn't have, so a guessed ID
+can't reach another owner's. Concurrent writers go through `revision`: `save` raises
+`ConversationConflict` when someone else saved in between, so load it again and rerun the turn only
+if repeating its tool calls is safe. Reach for a version column or a per-conversation lock only if
+you store a `Conversation` without a `ConversationStore`. See
+[Input and History](./INPUT-AND-HISTORY.md#work-with-message-history) and **A failed run's work
+isn't lost** in `SKILL.md`.
 
 ## Human approval that resumes later
 
@@ -93,8 +98,10 @@ evals, which is also where to start for [online evaluation](https://pydantic.dev
 
 ## Serve it to a frontend
 
-`AGUIAdapter` or `VercelAIAdapter`, streaming from any ASGI app. The skill content is in
-[Input and History](./INPUT-AND-HISTORY.md#correlate-runs-with-run_id-and-conversation_id).
+`AGUIAdapter` or `VercelAIAdapter`, streaming from any ASGI app. Pass `conversation_store=` and
+`conversation_scope=<the authenticated user or tenant>` and the adapter does the loading, saving and
+scoping above for you, answering 404 for a conversation that scope can't reach. The skill content is
+in [Input and History](./INPUT-AND-HISTORY.md#correlate-runs-with-run_id-and-conversation_id).
 
 **The adapter endpoint is not an authentication boundary.** Run it inside the application's own authenticated route, because messages submitted by a client are untrusted. Mounting `dispatch_request` on a bare route hands anyone who finds it an agent run.
 
