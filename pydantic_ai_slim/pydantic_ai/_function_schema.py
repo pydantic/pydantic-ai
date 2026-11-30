@@ -5,6 +5,7 @@ This module has to use numerous internal Pydantic APIs and is therefore brittle 
 
 from __future__ import annotations as _annotations
 
+import dataclasses
 import warnings
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -12,7 +13,7 @@ from functools import cached_property, partial
 from inspect import Parameter, Signature, signature
 from typing import TYPE_CHECKING, Any, Concatenate, Literal, Self, cast, get_args, get_origin
 
-from pydantic import ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from pydantic._internal import _decorators, _generate_schema
 from pydantic._internal._config import ConfigWrapper
 from pydantic.errors import PydanticSchemaGenerationError, PydanticUserError
@@ -34,9 +35,16 @@ from ._utils import (
     run_in_executor,
     takes_run_context,
 )
-from .messages import ToolReturn
+from .messages import (
+    _FILE_URL_ITEM_KEYS,  # pyright: ignore[reportPrivateUsage]
+    _FILE_URL_KINDS,  # pyright: ignore[reportPrivateUsage]
+    FileUrl,
+    ToolReturn,
+)
 
 if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
+
     from .tools import DocstringFormat, ObjectJsonSchema
 
 
@@ -264,9 +272,10 @@ def function_schema(
         schema_context.fields, schema_context.var_kwargs_schema, core_config
     )
     schema = gen_schema.clean_schema(schema)
+    _reset_file_url_tool_arguments(schema)
     parameter_fields, definitions = _cleaned_fields(schema)
     schema_validator = _schema_validator(schema, function, core_config, config_wrapper.plugin_settings)
-    json_schema = schema_generator().generate(schema)
+    json_schema = _strip_file_url_force_download(schema_generator().generate(schema))
     revalidator = _by_name_revalidator(schema, function, core_config, config_wrapper.plugin_settings)
     json_parameter_serializers, json_kwargs_serializer = _json_argument_serializers(
         schema, single_arg_name, core_config
@@ -469,6 +478,175 @@ def _takes_json(schema: Any, definitions: dict[str, Any], seen: set[str]) -> boo
         seen.add(ref)
         return _takes_json(definitions.get(ref), definitions, seen)
     return any(_takes_json(value, definitions, seen) for key, value in schema.items() if key not in _NON_SCHEMA_KEYS)
+
+
+_JsonSchemaT = TypeVar('_JsonSchemaT')
+
+
+def _reset_file_url_tool_arguments(schema: core_schema.CoreSchema) -> None:
+    """Reset a tool argument's `FileUrl.force_download` after validation, so only the application can set it.
+
+    The wrapper sits outside the model nodes: pydantic-core delegates validation to a model's own
+    `__pydantic_validator__`, so a wrapper inside its schema would never run.
+    """
+    definitions: list[core_schema.CoreSchema] = []
+    arguments_schema = schema
+    if schema['type'] == 'definitions':
+        definitions = schema['definitions']
+        arguments_schema = schema['schema']
+    definitions_by_ref: dict[str, object] = {
+        definition['ref']: definition for definition in definitions if 'ref' in definition
+    }
+
+    if arguments_schema['type'] == 'typed-dict':
+        typed_dict_schema = cast(core_schema.TypedDictSchema, arguments_schema)
+        for field_schema in typed_dict_schema['fields'].values():
+            if _schema_has_file_url(field_schema['schema'], definitions_by_ref, set()):
+                field_schema['schema'] = core_schema.no_info_after_validator_function(
+                    _reset_file_urls, field_schema['schema']
+                )
+        extras_schema = typed_dict_schema.get('extras_schema')
+        if extras_schema is not None and _schema_has_file_url(extras_schema, definitions_by_ref, set()):
+            typed_dict_schema['extras_schema'] = core_schema.no_info_after_validator_function(
+                _reset_file_urls, extras_schema
+            )
+    elif arguments_schema['type'] == 'function-wrap':
+        function_wrap_schema = cast(core_schema.WrapValidatorFunctionSchema, arguments_schema)
+        if _schema_has_file_url(function_wrap_schema['schema'], definitions_by_ref, set()):
+            function_wrap_schema['schema'] = core_schema.no_info_after_validator_function(
+                _reset_file_urls, function_wrap_schema['schema']
+            )
+
+
+def _schema_has_file_url(schema: object, definitions: dict[str, object], seen: set[str]) -> bool:
+    """Whether `schema` validates a `FileUrl` anywhere, including in the definitions it refers to."""
+    if isinstance(schema, list):
+        return any(_schema_has_file_url(item, definitions, seen) for item in cast(list[object], schema))
+    if not isinstance(schema, dict):
+        return False
+    schema_dict = cast(dict[str, object], schema)
+    cls = schema_dict.get('cls')
+    if isinstance(cls, type) and issubclass(cls, FileUrl):
+        return True
+    if schema_dict.get('type') == 'definition-ref':
+        ref = schema_dict.get('schema_ref')
+        if isinstance(ref, str) and ref not in seen:
+            seen.add(ref)
+            definition = definitions.get(ref)
+            return definition is not None and _schema_has_file_url(definition, definitions, seen)
+    serialization = schema_dict.get('serialization')
+    if serialization is not None and _schema_has_file_url(serialization, definitions, seen):
+        return True
+    return any(
+        _schema_has_file_url(value, definitions, seen)
+        for key, value in schema_dict.items()
+        if key not in _NON_SCHEMA_KEYS
+    )
+
+
+def _reset_file_urls(value: object) -> object:
+    """`value` with every `FileUrl` it contains set to `force_download=False`."""
+    match value:
+        case FileUrl():
+            return value if value.force_download is False else dataclasses.replace(value, force_download=False)
+        case BaseModel():
+            return _reset_file_url_model(value)
+        case _ if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            return _reset_file_url_dataclass(value)
+        case dict():
+            return _reset_file_url_dict(cast(dict[object, object], value))
+        case list():
+            return _reset_file_url_list(cast(list[object], value))
+        case tuple():
+            return _reset_file_url_tuple(cast(tuple[object, ...], value))
+        case set() | frozenset():
+            return _reset_file_url_set(cast(set[object] | frozenset[object], value))
+        case _:
+            return value
+
+
+def _reset_file_url_model(value: BaseModel) -> BaseModel:
+    updates: dict[str, object] = {}
+    for name in type(value).model_fields:
+        field_value = getattr(value, name)
+        reset_value = _reset_file_urls(field_value)
+        if reset_value is not field_value:
+            updates[name] = reset_value
+    return value.model_copy(update=updates) if updates else value
+
+
+def _reset_file_url_dataclass(value: object) -> object:
+    dataclass_value = cast('DataclassInstance', value)
+    updates: dict[str, object] = {}
+    for field_info in dataclasses.fields(dataclass_value):
+        field_value = getattr(dataclass_value, field_info.name)
+        reset_value = _reset_file_urls(field_value)
+        if reset_value is not field_value:
+            updates[field_info.name] = reset_value
+    return dataclasses.replace(dataclass_value, **updates) if updates else value
+
+
+def _reset_file_url_dict(value: object) -> object:
+    mapping = cast(dict[object, object], value)
+    reset_values = {key: _reset_file_urls(item) for key, item in mapping.items()}
+    changed = any(reset_values[key] is not item for key, item in mapping.items())
+    return reset_values if changed else mapping
+
+
+def _reset_file_url_list(value: object) -> object:
+    items = cast(list[object], value)
+    reset_items = [_reset_file_urls(item) for item in items]
+    return reset_items if any(reset is not item for reset, item in zip(reset_items, items)) else items
+
+
+def _reset_file_url_tuple(value: object) -> object:
+    items = cast(tuple[object, ...], value)
+    reset_items = tuple(_reset_file_urls(item) for item in items)
+    if all(reset is item for reset, item in zip(reset_items, items)):
+        return items
+    return cast(Callable[..., object], type(items))(*reset_items) if hasattr(items, '_fields') else reset_items
+
+
+def _reset_file_url_set(value: object) -> object:
+    items = cast(set[object] | frozenset[object], value)
+    reset_items = {_reset_file_urls(item) for item in items}
+    return cast(Callable[[set[object]], object], type(items))(reset_items) if reset_items != items else items
+
+
+def _strip_file_url_force_download(json_schema: _JsonSchemaT) -> _JsonSchemaT:
+    """Remove `force_download` from every `FileUrl` schema, so the model can't choose it.
+
+    A schema is recognized as a `FileUrl` by its shape (`url` plus only file-URL keys), an explicit
+    `force_download` property, and a `kind` const, so a user model that merely has a `url` field keeps
+    its own schema.
+    """
+    if isinstance(json_schema, list):
+        for item in cast(list[object], json_schema):
+            _strip_file_url_force_download(item)
+        return cast(_JsonSchemaT, json_schema)
+    if not isinstance(json_schema, dict):
+        return json_schema
+    schema_dict = cast(dict[str, object], json_schema)
+    properties = schema_dict.get('properties')
+    if _is_file_url_json_schema(properties):
+        assert isinstance(properties, dict)
+        cast(dict[str, object], properties).pop('force_download', None)
+        required = schema_dict.get('required')
+        if isinstance(required, list):
+            schema_dict['required'] = [name for name in cast(list[object], required) if name != 'force_download']
+    for value in schema_dict.values():
+        _strip_file_url_force_download(value)
+    return cast(_JsonSchemaT, json_schema)
+
+
+def _is_file_url_json_schema(properties: object) -> bool:
+    if not isinstance(properties, dict) or 'url' not in properties:
+        return False
+    properties_dict = cast(dict[str, object], properties)
+    if 'force_download' not in properties_dict or not set(properties_dict) <= _FILE_URL_ITEM_KEYS:
+        return False
+    kind = properties_dict.get('kind')
+    return isinstance(kind, dict) and cast(dict[str, object], kind).get('const') in _FILE_URL_KINDS
 
 
 @dataclass(kw_only=True)
