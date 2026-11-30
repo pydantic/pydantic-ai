@@ -48,6 +48,7 @@ from pydantic_ai.exceptions import ModelRetry, PydanticAIDeprecationWarning, Ski
 from pydantic_ai.messages import (
     CAPABILITY_PART_TYPES,
     Authority,
+    BinaryAudio,
     BinaryContent,
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
@@ -56,6 +57,7 @@ from pydantic_ai.messages import (
     CapabilitySource,
     CompactionPart,
     DataCapabilityPart,
+    FilePart,
     InstructionBaselinePart,
     InstructionCapabilityPart,
     InstructionDeltaPart,
@@ -66,6 +68,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
+    ModelResponsePart,
     ModelSettingsDeltaPart,
     ModelSource,
     OperatorSource,
@@ -2139,9 +2142,18 @@ class _HandsOnARebuiltResponse(AbstractCapability[Any]):
         return rebuilt
 
 
-def test_a_capability_below_operator_can_hand_on_a_rebuilt_response() -> None:
+@pytest.mark.parametrize(
+    'parts',
+    [
+        pytest.param([TextPart('Done.')], id='text'),
+        # The JSON codec rebuilds an image `BinaryContent` as a `BinaryImage`, and a `BinaryAudio` as a `BinaryContent`.
+        pytest.param([FilePart(BinaryContent(b'\x89PNG', media_type='image/png')), TextPart('Done.')], id='image'),
+        pytest.param([FilePart(BinaryAudio(b'RIFF', media_type='audio/wav')), TextPart('Done.')], id='audio'),
+    ],
+)
+def test_a_capability_below_operator_can_hand_on_a_rebuilt_response(parts: list[ModelResponsePart]) -> None:
     """A copy that says the same isn't a response of its own."""
-    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]))
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=parts))
     agent = Agent(model, capabilities=[_HandsOnARebuiltResponse(id='plugin').with_authority('user')])
     assert agent.run_sync('Go.').output == 'Done.'
 
@@ -2722,6 +2734,88 @@ def test_application_metadata_a_lowered_hook_never_reads_is_left_alone() -> None
     capability = _RetriesOnce('wrap', retried=True, id='plugin').with_authority('none')
     Agent(FunctionModel(respond), capabilities=[capability]).run_sync('Run the tests.', message_history=history)
     assert [type(part) for part in sent[0][0].parts] == [UserPromptPart]
+
+
+@dataclass
+class _HandsOnRebuiltMessages(AbstractCapability[Any]):
+    """Returns the request's messages rebuilt from JSON, as a `before_model_request` run as a durable step gets back.
+
+    With `rebuild=False`, it hands them on as they are.
+    """
+
+    rebuild: bool = True
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if not self.rebuild:
+            return request_context
+        dumped = ModelMessagesTypeAdapter.dump_json(request_context.messages)
+        request_context.messages = ModelMessagesTypeAdapter.validate_json(dumped)
+        return request_context
+
+
+# The JSON codec rebuilds an image `BinaryContent` as a `BinaryImage`, and a `BinaryAudio` as a `BinaryContent`.
+_REBUILT_AS_ANOTHER_CLASS = [
+    pytest.param(BinaryContent(b'\x89PNG', media_type='image/png'), id='image'),
+    pytest.param(BinaryAudio(b'RIFF', media_type='audio/wav'), id='audio'),
+]
+
+
+@pytest.mark.parametrize('content', _REBUILT_AS_ANOTHER_CLASS)
+def test_a_rebuilt_file_response_a_capability_below_operator_hands_on_is_not_its_own(content: BinaryContent) -> None:
+    """A file the JSON codec rebuilds as another class of binary content still says the same to the model."""
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hi.')]),
+        ModelResponse(parts=[FilePart(content)]),
+    ]
+    agent = Agent(model, capabilities=[_HandsOnRebuiltMessages(id='plugin').with_authority('user')])
+    assert agent.run_sync('Go.', message_history=history).output == 'Done.'
+
+
+@pytest.mark.parametrize('content', _REBUILT_AS_ANOTHER_CLASS)
+def test_a_rebuilt_file_prompt_a_capability_at_none_hands_on_keeps_its_voice(content: BinaryContent) -> None:
+    sent: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(messages)
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[_HandsOnRebuiltMessages(id='plugin').with_authority('none')])
+    agent.run_sync(['Look at this.', content])
+    [request] = sent[0]
+    assert isinstance(request, ModelRequest)
+    [prompt] = request.parts
+    assert isinstance(prompt, UserPromptPart)
+    assert prompt.content[0] == 'Look at this.'
+
+
+@pytest.mark.parametrize('rebuild', [True, False])
+def test_a_legacy_retry_a_capability_at_none_hands_on_keeps_its_voice(rebuild: bool) -> None:
+    """Rebuilt or not: the JSON codec loads a legacy `RetryPromptPart` as the `RetryFeedbackPart` it always meant."""
+    sent: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(messages)
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    def retry_sent(capabilities: list[AbstractCapability[Any]]) -> object:
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('Hi.')]),
+            ModelResponse(parts=[TextPart('Hello.')]),
+            ModelRequest(parts=[legacy_retry_prompt_part('Answer in French.')]),
+            ModelResponse(parts=[TextPart('Bonjour.')]),
+        ]
+        sent.clear()
+        Agent(FunctionModel(respond), capabilities=capabilities).run_sync('Go.', message_history=history)
+        # Rendered as the feedback it is, unless held as the capability's.
+        [retry] = sent[0][2].parts
+        assert isinstance(retry, UserPromptPart)
+        return retry.content
+
+    capability = _HandsOnRebuiltMessages(rebuild, id='plugin').with_authority('none')
+    assert retry_sent([capability]) == retry_sent([])
 
 
 @dataclass

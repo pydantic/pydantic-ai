@@ -20,6 +20,7 @@ from ._uuid import uuid7
 from .exceptions import ModelRetry, UserError
 from .messages import (
     Authority,
+    BinaryContent,
     CapabilityLoadDeltaPart,
     CapabilityPart,
     CapabilitySource,
@@ -815,8 +816,17 @@ def snapshot_messages(messages: Sequence[ModelMessage]) -> MessagesSnapshot:
         for part in message.parts:
             # A plain tool return is tool output whoever edits it, and can hold any object. A typed one is copied: the
             # framework acts on it, so `within_ceiling` refuses an edited one.
-            _snapshot_item(snapshot, part, part if type(part) is ToolReturnPart else copy_said(part))
+            _snapshot_item(snapshot, part, part if type(part) is ToolReturnPart else copy_said(_meant(part)))
     return snapshot
+
+
+def _meant(part: ModelRequestPart) -> ModelRequestPart:
+    """The part a legacy `RetryPromptPart` always meant, which a durable engine's codec loads it as; others as they are.
+
+    Copying the deprecated part itself would warn.
+    """
+    # TODO(v3): remove along with `RetryPromptPart`.
+    return _translate_legacy_retry_part(part) if isinstance(part, RetryPromptPart) else part  # pyright: ignore[reportDeprecated]
 
 
 T = TypeVar('T')
@@ -852,6 +862,9 @@ def says_the_same(a: object, b: object) -> bool:
     A durable hook's return comes back through its engine rebuilt, with application metadata that needn't equal the
     original, such as a tuple that comes back a list, so a hook that changed nothing still compares the same.
     """
+    if isinstance(a, BinaryContent) and isinstance(b, BinaryContent):
+        # The codec narrows binary content to the class its media type implies, which tells the model nothing new.
+        return all(says_the_same(getattr(a, f.name), getattr(b, f.name)) for f in fields(BinaryContent) if f.compare)
     if is_dataclass(a) and not isinstance(a, type):
         return type(a) is type(b) and all(
             says_the_same(getattr(a, f.name), getattr(b, f.name))
@@ -872,7 +885,7 @@ def says_the_same(a: object, b: object) -> bool:
 def _snapshot_item(snapshot: MessagesSnapshot, item: ModelResponse | ModelRequestPart, said: object) -> None:
     snapshot.received.append(item)
     snapshot.said[id(item)] = said
-    snapshot.copies.setdefault(_fingerprint(item), []).append(said)
+    snapshot.copies.setdefault(_fingerprint(said), []).append(said)
 
 
 def _fingerprint(item: object) -> tuple[type, object]:
@@ -933,12 +946,12 @@ class _Added:
 
     def __call__(self, item: ModelMessage | ModelRequestPart) -> bool:
         said = self._snapshot.said.get(id(item), _NOT_RECEIVED)
-        if said is _NOT_RECEIVED:
-            if isinstance(item, ModelRequest):
-                return True
-            return not any(says_the_same(item, old) for old in self._snapshot.copies.get(_fingerprint(item), ()))
         if isinstance(item, ModelRequest):
-            return _request_shape(item) != said
+            return said is _NOT_RECEIVED or _request_shape(item) != said
+        if not isinstance(item, ModelResponse):
+            item = _meant(item)
+        if said is _NOT_RECEIVED:
+            return not any(says_the_same(item, old) for old in self._snapshot.copies.get(_fingerprint(item), ()))
         return not says_the_same(item, said)
 
 
