@@ -193,7 +193,8 @@ class DurableEngineSuite:
     - `supported`: the run returns the answer and makes each counted request once. Recovery from the whole record
       returns the same, records the same units, observes the same, and makes no counted request again. With
       `can_fork_mid_run`, recovery from the middle of the record returns and observes the same, and keeps the units
-      before the cut. When `expected_units` names the units, the run records exactly those.
+      before the cut. When `expected_units` names the units, the run records exactly those, and when
+      `expected_requests` names the requests, it makes exactly those.
     - `limited`: the same, and the cell's `check` asserts the limit.
     - `refused`: the engine raises a [`UserError`][pydantic_ai.exceptions.UserError] matching `match`, before the
       refused operation records anything: at build or run start, or mid-run. A refused operation that runs in a unit
@@ -248,7 +249,10 @@ class DurableEngineSuite:
         return None
 
     def expected_requests(self, name: str) -> Mapping[str, int] | None:
-        """The requests a run of the case `name` makes, by kind as `count_requests` counts them, to pin them.
+        """The requests a run of the case `name` makes, by kind, to pin them.
+
+        They're counted as `count_requests` counts them, together with the suite's own count of the model requests a
+        capability's own run makes (`model.unprompted_request`).
 
         `None`, the default, only checks that the run makes none twice. Pinning them fails a stand-in that stops making
         its request, which would otherwise leave recovery nothing to repeat.
