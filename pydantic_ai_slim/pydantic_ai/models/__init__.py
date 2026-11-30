@@ -2979,6 +2979,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 sealed=self._seals_system_blocks,
                 marker=self._sealed_system_block_marker,
                 genuine_retry_feedback=self.profile.get('announces_retry_feedback_as_genuine', False),
+                omits_quoted_content=self.profile.get('announcement_omits_quoted_content', False),
             )
             parts = [_FrameworkInstructionPart(content=announcement), *(parts or [])]
         return parts
@@ -3038,6 +3039,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 sealed=self._seals_system_blocks,
                 marker=self._sealed_system_block_marker,
                 genuine_retry_feedback=self.profile.get('announces_retry_feedback_as_genuine', False),
+                omits_quoted_content=self.profile.get('announcement_omits_quoted_content', False),
             ),
             timestamp=first_request.timestamp or _utils.now_utc(),
         )
