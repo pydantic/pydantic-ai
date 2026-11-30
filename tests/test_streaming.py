@@ -8000,7 +8000,8 @@ async def test_completed_streamed_response_replays_canonical_system():
     )
 
 
-async def test_part_ends_after_a_tool_call_that_never_got_a_name():
+@pytest.mark.parametrize('special_tokens', [False, True])
+async def test_part_ends_after_a_tool_call_that_never_got_a_name(special_tokens: bool):
     """A tool call that never gets a name, as an OpenAI-compatible gateway can stream, isn't a part yet.
 
     Its index still counts, so each later part's end carries the part its start announced.
@@ -8012,7 +8013,9 @@ async def test_part_ends_after_a_tool_call_that_never_got_a_name():
         yield 'Hello there'
         yield {3: DeltaToolCall(name='noop', json_args='{}', tool_call_id='call_3')}
 
-    model = FunctionModel(stream_function=stream_function)
+    model = FunctionModel(
+        stream_function=stream_function, profile={'may_tokenize_special_tokens_in_content': special_tokens}
+    )
     async with model_request_stream(model, [ModelRequest.user_text_prompt('Hi')]) as stream:
         events = [
             (event.event_kind, event.index, event.part)
