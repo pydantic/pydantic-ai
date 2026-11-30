@@ -3145,7 +3145,8 @@ def test_output_type_union_new_type_member_over_alias_or_uncheckable_type(
     running the function. Either way, error recovery or a hook replacing the output with another member returns that
     member.
 
-    The `uncheckable-picked` expectation is the current behavior, not a contract.
+    The `uncheckable-*` cases cover the `NewType` guard that turns the wrapped type's `TypeError` into no match. On the
+    picked path, returning the validated argument is the current behavior, not a contract.
     """
 
     def return_text(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -3181,6 +3182,14 @@ def union_point_or_none_to_str(point: UnionPoint | None) -> str:
 
 def union_optional_ints_to_str(ints: Optional[list[int]]) -> str:  # noqa: UP045
     return f'optional ints {ints}'
+
+
+def union_optional_color_to_str(color: Optional[Literal['red', 'green']]) -> str:  # noqa: UP045
+    return f'optional color {color}'
+
+
+def union_optional_user_id_to_str(user_id: Optional[UnionUserId]) -> str:  # noqa: UP045
+    return f'optional user {user_id}'
 
 
 def union_generic_point_alias_to_str(point: UnionGenericPointAlias[int]) -> str:
@@ -3241,6 +3250,10 @@ def union_point_alias_to_str(point: UnionPointAlias) -> str:
             union_optional_ints_to_str, {'ints': [1, 2]}, [1, 2], 'optional ints [1, 2]', id='optional-list-arg'
         ),
         pytest.param(
+            union_optional_color_to_str, {'color': 'red'}, 'red', 'optional color red', id='optional-literal-arg'
+        ),
+        pytest.param(union_optional_user_id_to_str, {'user_id': 5}, 5, 'optional user 5', id='optional-new-type-arg'),
+        pytest.param(
             union_generic_point_alias_to_str,
             {'point': {'x': 1}},
             {'x': 1},
@@ -3297,6 +3310,49 @@ def test_output_type_union_function_member_optional_or_alias_arg(
         capabilities=[Hooks(before_output_process=replace_output_with_argument)] if replaced_by_hook else [],
     )
     assert agent.run_sync('Hello').output == expected
+
+
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'output_function,data,expected',
+    [
+        pytest.param(
+            union_point_or_none_to_str,
+            {'point': {'x': 1, 'y': 2}},
+            "point or none {'x': 1, 'y': 2}",
+            id='typed-dict-or-none-arg',
+        ),
+        pytest.param(union_ints_alias_to_str, {'ids': [1, 2]}, 'ints alias [1, 2]', id='generic-list-alias-arg'),
+    ],
+)
+async def test_output_type_union_function_member_optional_or_alias_arg_streamed(
+    output_type_factory: Callable[[Any], Any],
+    output_function: Callable[..., str],
+    data: dict[str, Any],
+    expected: str,
+):
+    """When streaming, a union output function whose argument is optional or a type alias runs on every partial
+    output and on the final one, instead of the partial argument passing through or `TypeError` being raised.
+    """
+    text = json.dumps({'result': {'kind': output_function.__name__, 'data': data}})
+
+    async def stream_member(_: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        for start in range(0, len(text), 8):
+            yield text[start : start + 8]
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_member), output_type=output_type_factory([output_function, Banana])
+    )
+    async with agent.run_stream('Hello') as result:
+        outputs = [output async for output in result.stream_output(debounce_by=None)]
+    assert outputs[-1] == expected
+    assert all(isinstance(output, str) for output in outputs)
 
 
 def test_output_type_union_text_fallback_invalid_data_retries():
