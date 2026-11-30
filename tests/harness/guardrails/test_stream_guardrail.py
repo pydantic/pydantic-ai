@@ -758,6 +758,22 @@ class TestStreamGuardrail:
             ]
         )
 
+    async def test_a_failed_response_end_keeps_only_the_error_type(self):
+        """A parts-manager error names the part it couldn't apply a delta to, which the guard may never release."""
+        origin = ModelResponseOrigin(run_id='run', run_step=1)
+        error = "UnexpectedModelBehavior: Cannot apply a text delta to existing_part=ToolCallPart(args='SSN 123')"
+
+        async def events() -> AsyncIterator[AgentStreamEvent]:
+            yield ModelResponseStartEvent(origin=origin, model_name='a', provider_name=None)
+            yield ModelResponseEndEvent(origin=origin, status='failed', response=ModelResponse(parts=[]), error=error)
+
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+        guardrail = StreamGuardrail(guard=_redact_ssn)
+        released = [event async for event in guardrail.wrap_run_event_stream(ctx, stream=events())]
+        end = released[-1]
+        assert isinstance(end, ModelResponseEndEvent)
+        assert end.error == 'UnexpectedModelBehavior'
+
     async def test_a_redacted_response_end_drops_what_can_quote_the_original_parts(self):
         """A copy with a part replaced keeps neither the digest of the parts as sent nor the provider details.
 

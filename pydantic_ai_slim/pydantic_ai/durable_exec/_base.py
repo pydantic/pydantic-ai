@@ -33,7 +33,7 @@ from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import FunctionToolset, ToolsetTool
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
-from pydantic_ai._model_request_attempts import describe_error, ended_response, replaced_response_id
+from pydantic_ai._model_request_attempts import response_end_event, response_start_event
 from pydantic_ai._run_context import set_current_run_context
 from pydantic_ai._utils import aclose_if_supported, get_union_args, is_str_dict
 from pydantic_ai.agent import Agent, EventStreamHandler
@@ -63,7 +63,6 @@ from pydantic_ai.messages import (
     ModelResponseEndEvent,
     ModelResponseEndStatus,
     ModelResponseOrigin,
-    ModelResponseStartEvent,
     ModelResponseStreamEvent,
 )
 from pydantic_ai.models import (
@@ -285,12 +284,7 @@ async def _response_boundary_events(
         )
 
     def end(status: ModelResponseEndStatus, error: Exception | None = None) -> ModelResponseEndEvent:
-        return ModelResponseEndEvent(
-            origin=origin,
-            status=status,
-            response=ended_response(stream.get(), status, run_context),
-            error=None if error is None else describe_error(error),
-        )
+        return response_end_event(origin, status, stream.get(), run_context, error=error)
 
     started = False
     events = aiter(stream)
@@ -305,13 +299,7 @@ async def _response_boundary_events(
             raise
         if not started:
             started = True
-            response = stream.get()
-            yield ModelResponseStartEvent(
-                origin=origin,
-                model_name=response.model_name,
-                provider_name=response.provider_name,
-                replaces=replaced_response_id(origin),
-            )
+            yield response_start_event(origin, stream.get())
         yield replace(event, origin=origin)
     if started:
         yield end('interrupted' if stream.get().state == 'interrupted' else 'complete')

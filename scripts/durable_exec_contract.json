@@ -452,7 +452,7 @@
     }
   },
   "pydantic_ai_slim/pydantic_ai/_model_request_attempts.py": {
-    "describe_error": {
+    "response_end_event": {
       "engines": [
         "durable_exec"
       ],
@@ -463,18 +463,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>"
       ]
     },
-    "ended_response": {
-      "engines": [
-        "durable_exec"
-      ],
-      "kinds": [
-        "import"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>"
-      ]
-    },
-    "replaced_response_id": {
+    "response_start_event": {
       "engines": [
         "durable_exec"
       ],
@@ -4800,27 +4789,14 @@
         "src/pydantic_ai_harness/pydantic_ai_harness/render/_transports.py::<module>"
       ]
     },
-    "ModelResponse.model_name": {
-      "engines": [
-        "durable_exec"
-      ],
-      "kinds": [
-        "attribute_read"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_response_boundary_events"
-      ]
-    },
     "ModelResponse.provider_name": {
       "engines": [
-        "durable_exec",
         "temporal"
       ],
       "kinds": [
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_response_boundary_events",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model.py::TemporalModel.accepts_server_state"
       ]
     },
@@ -4850,17 +4826,6 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::<module>"
       ]
     },
-    "ModelResponseEndEvent.error": {
-      "engines": [
-        "durable_exec"
-      ],
-      "kinds": [
-        "attribute_read"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_response_boundary_events.end"
-      ]
-    },
     "ModelResponseEndEvent.event_kind": {
       "engines": [
         "temporal"
@@ -4880,8 +4845,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_response_boundary_events",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_response_boundary_events.end"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_response_boundary_events"
       ]
     },
     "ModelResponseEndEvent.response": {
@@ -4892,8 +4856,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_response_boundary_events",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_response_boundary_events.end"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_response_boundary_events"
       ]
     },
     "ModelResponseEndEvent.status": {
@@ -4904,8 +4867,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_response_boundary_events",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_response_boundary_events.end"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_response_boundary_events"
       ]
     },
     "ModelResponseEndStatus": {
@@ -5021,7 +4983,6 @@
         "import"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_utils.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::<module>"
       ]
@@ -5035,50 +4996,6 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent._call_event_stream_handler_activity"
-      ]
-    },
-    "ModelResponseStartEvent.model_name": {
-      "engines": [
-        "durable_exec"
-      ],
-      "kinds": [
-        "attribute_read"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_response_boundary_events"
-      ]
-    },
-    "ModelResponseStartEvent.origin": {
-      "engines": [
-        "durable_exec"
-      ],
-      "kinds": [
-        "attribute_read"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_response_boundary_events"
-      ]
-    },
-    "ModelResponseStartEvent.provider_name": {
-      "engines": [
-        "durable_exec"
-      ],
-      "kinds": [
-        "attribute_read"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_response_boundary_events"
-      ]
-    },
-    "ModelResponseStartEvent.replaces": {
-      "engines": [
-        "durable_exec"
-      ],
-      "kinds": [
-        "attribute_read"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_response_boundary_events"
       ]
     },
     "ModelResponseStreamEvent": {

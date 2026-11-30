@@ -108,7 +108,7 @@ class _Hold:
     The response a `ModelResponseEndEvent` carries is released as screened too: each screened part as the guard
     left it, and without a part the guard never saw complete. When that changes its parts, it loses its
     `history_digest`, which covers the parts as the model sent them, and its `provider_details`, which can quote
-    them.
+    them. A `'failed'` end's `error` keeps only the exception's type, as its message can quote a part too.
     """
 
     screen: _Screen
@@ -189,7 +189,13 @@ class _Hold:
 
     def _as_screened(self, event: AgentStreamEvent) -> AgentStreamEvent:
         """`event`, with the response a `ModelResponseEndEvent` carries made of the parts as screened."""
-        if not isinstance(event, ModelResponseEndEvent) or event.response is None:
+        if not isinstance(event, ModelResponseEndEvent):
+            return event
+        if event.error is not None:
+            # The message can quote a part the guard never released, like the one a parts-manager error names, so
+            # only the exception's type is kept. The run still raises the exception itself.
+            event = replace(event, error=event.error.partition(':')[0])
+        if event.response is None:
             return event
         parts = [
             self.screened[index] if _is_part(part) else part

@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from . import _utils, exceptions, messages as _messages, models
 from ._context_size import context_input_tokens
 from ._genai_prices import best_effort_price
-from ._model_request_attempts import describe_error, ended_response, replaced_response_id
+from ._model_request_attempts import response_end_event, response_start_event
 from ._output import (
     BaseObjectOutputProcessor,
     BaseOutputProcessor,
@@ -593,24 +593,12 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         return replace(event, origin=self._current_origin())
 
     def _response_start_event(self) -> _messages.ModelResponseStartEvent:
-        origin = self._current_origin()
-        response = self._raw_stream_response.get()
-        return _messages.ModelResponseStartEvent(
-            origin=origin,
-            model_name=response.model_name,
-            provider_name=response.provider_name,
-            replaces=replaced_response_id(origin),
-        )
+        return response_start_event(self._current_origin(), self._raw_stream_response.get())
 
     def _response_end_event(
         self, status: _messages.ModelResponseEndStatus, *, error: Exception | None = None
     ) -> _messages.ModelResponseEndEvent:
-        return _messages.ModelResponseEndEvent(
-            origin=self._current_origin(),
-            status=status,
-            response=ended_response(self.response, status, self._run_ctx),
-            error=None if error is None else describe_error(error),
-        )
+        return response_end_event(self._current_origin(), status, self.response, self._run_ctx, error=error)
 
     async def _model_events(self) -> AsyncIterator[_ModelOrRejectionEvent]:
         """The model stream's events, followed by its replacement's if the stream was abandoned, stamped with their origin.

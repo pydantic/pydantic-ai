@@ -45,6 +45,7 @@ from pydantic_ai import (
     ModelResponseOrigin,
     ModelResponsePart,
     ModelResponseStartEvent,
+    ModelRetry,
     ModelSettingsDeltaEvent,
     ModelSettingsDeltaPart,
     NativeToolCallPart,
@@ -13204,3 +13205,93 @@ async def test_a_response_that_does_not_complete_closes_its_tool_call(status: Li
         ),
     }
     assert actual == expected[status]
+
+
+async def _call_tool_then_answer(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+    """Call a frontend tool on the first request, and answer once asked again."""
+    if len(messages) > 1:
+        yield 'Paris is in France.'
+    else:
+        yield {0: DeltaToolCall(name='show_map', json_args='{"city": "Paris"}', tool_call_id='call-1')}
+
+
+@dataclass
+class _RejectToolCalls(AbstractCapability[Any]):
+    """Asks the model again, from `after_model_request`, when a response calls a tool."""
+
+    async def after_model_request(
+        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if response.tool_calls:
+            raise ModelRetry('Answer without the map.')
+        return response
+
+
+async def test_rejected_response_answers_its_tool_calls():
+    """A response rejected after it streamed whole still answers its tool calls, as the run never executes them.
+
+    Otherwise a client like CopilotKit would run the frontend tool call once the run ends.
+    https://github.com/pydantic/pydantic-ai/issues/13260
+    """
+    agent = Agent(FunctionModel(stream_function=_call_tool_then_answer), capabilities=[_RejectToolCalls()])
+    events = await run_and_collect_events(agent, create_input(UserMessage(id='msg-1', content='Where is Paris?')))
+
+    assert [event for event in events if event['type'] not in ('RUN_STARTED', 'RUN_FINISHED')] == snapshot(
+        [
+            {
+                'type': 'TEXT_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': (call_message_id := IsSameStr()),
+                'role': 'assistant',
+            },
+            {
+                'type': 'TEXT_MESSAGE_END',
+                'timestamp': IsInt(),
+                'messageId': call_message_id,
+            },
+            {
+                'type': 'TOOL_CALL_START',
+                'timestamp': IsInt(),
+                'toolCallId': 'call-1',
+                'toolCallName': 'show_map',
+                'parentMessageId': call_message_id,
+            },
+            {
+                'type': 'TOOL_CALL_ARGS',
+                'timestamp': IsInt(),
+                'toolCallId': 'call-1',
+                'delta': '{"city": "Paris"}',
+            },
+            {'type': 'TOOL_CALL_END', 'timestamp': IsInt(), 'toolCallId': 'call-1'},
+            {
+                'type': 'TOOL_CALL_RESULT',
+                'messageId': IsStr(),
+                'toolCallId': 'call-1',
+                'content': 'The response was rejected, so the tool call was not executed.',
+                'role': 'tool',
+            },
+            {
+                'type': 'CUSTOM',
+                'timestamp': IsInt(),
+                'name': 'pydantic_ai_model_response_rejected',
+                'value': {'run_step': 1, 'attempt': 1, 'outcome': 'retried', 'cause': 'model_retry'},
+            },
+            {
+                'type': 'TEXT_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': (answer_id := IsSameStr()),
+                'role': 'assistant',
+            },
+            {
+                'type': 'TEXT_MESSAGE_CONTENT',
+                'timestamp': IsInt(),
+                'messageId': answer_id,
+                'delta': 'Paris is in France.',
+            },
+            {
+                'type': 'TEXT_MESSAGE_END',
+                'timestamp': IsInt(),
+                'messageId': answer_id,
+            },
+        ]
+    )

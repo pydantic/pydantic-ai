@@ -15821,3 +15821,73 @@ async def test_a_response_that_does_not_complete_closes_its_tool_call(status: Li
         ),
     }
     assert actual == expected[status]
+
+
+async def _call_tool_then_answer(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+    """Call a frontend tool on the first request, and answer once asked again."""
+    if len(messages) > 1:
+        yield 'Paris is in France.'
+    else:
+        yield {0: DeltaToolCall(name='show_map', json_args='{"city": "Paris"}', tool_call_id='call-1')}
+
+
+@dataclass
+class _RejectToolCalls(AbstractCapability[Any]):
+    """Asks the model again, from `after_model_request`, when a response calls a tool."""
+
+    async def after_model_request(
+        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if response.tool_calls:
+            raise ModelRetry('Answer without the map.')
+        return response
+
+
+async def test_rejected_response_answers_its_tool_calls():
+    """A response rejected after it streamed whole still answers its tool calls, as the run never executes them.
+
+    Otherwise a frontend would run the tool call once the run ends. https://github.com/pydantic/pydantic-ai/issues/13260
+    """
+    agent = Agent(FunctionModel(stream_function=_call_tool_then_answer), capabilities=[_RejectToolCalls()])
+    request = SubmitMessage(id='foo', messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='go')])])
+    adapter = VercelAIAdapter(agent, request)
+    events: list[dict[str, Any]] = [
+        json.loads(event.removeprefix('data: '))
+        async for event in adapter.encode_stream(adapter.run_stream())
+        if '[DONE]' not in event
+    ]
+
+    assert events == snapshot(
+        [
+            {'type': 'start'},
+            {'type': 'start-step'},
+            {'type': 'tool-input-start', 'toolCallId': 'call-1', 'toolName': 'show_map'},
+            {'type': 'tool-input-delta', 'toolCallId': 'call-1', 'inputTextDelta': '{"city": "Paris"}'},
+            {
+                'type': 'tool-input-available',
+                'toolCallId': 'call-1',
+                'toolName': 'show_map',
+                'input': {'city': 'Paris'},
+            },
+            {
+                'type': 'tool-output-error',
+                'toolCallId': 'call-1',
+                'errorText': 'The response was rejected, so the tool call was not executed.',
+            },
+            {
+                'type': 'data-model-response-rejected',
+                'data': {'run_step': 1, 'attempt': 1, 'outcome': 'retried', 'cause': 'model_retry'},
+            },
+            {'type': 'finish-step'},
+            {'type': 'start-step'},
+            {'type': 'text-start', 'id': (answer_id := IsSameStr())},
+            {'type': 'text-delta', 'delta': 'Paris is in France.', 'id': answer_id},
+            {'type': 'text-end', 'id': answer_id},
+            {
+                'type': 'message-metadata',
+                'messageMetadata': {'pydantic_ai': {'timestamp': IsStr()}},
+            },
+            {'type': 'finish-step'},
+            {'type': 'finish'},
+        ]
+    )

@@ -27,7 +27,14 @@ from ._instrumentation import (
     span_include_content,
 )
 from .exceptions import FallbackExceptionGroup, ModelAPIError
-from .messages import ModelRequestAttempt, ModelResponse, ModelResponseEndStatus, ModelResponseOrigin
+from .messages import (
+    ModelRequestAttempt,
+    ModelResponse,
+    ModelResponseEndEvent,
+    ModelResponseEndStatus,
+    ModelResponseOrigin,
+    ModelResponseStartEvent,
+)
 
 if TYPE_CHECKING:
     from ._run_context import RunContext
@@ -38,10 +45,10 @@ __all__ = (
     'carried_attempts',
     'carry_attempts',
     'describe_error',
-    'ended_response',
     'failed_attempt',
     'record_attempt_span',
-    'replaced_response_id',
+    'response_end_event',
+    'response_start_event',
 )
 
 ATTEMPT_ATTRIBUTE = 'pydantic_ai.model_request.attempt'
@@ -125,25 +132,43 @@ def failed_attempt(
     )
 
 
-def replaced_response_id(origin: ModelResponseOrigin) -> str | None:
-    """The `response_id` of the attempt at the request step that `origin`'s response replaces, if it's not the first."""
-    if origin.attempt == 1:
-        return None
-    return replace(origin, attempt=origin.attempt - 1).response_id
+def response_start_event(origin: ModelResponseOrigin, response: ModelResponse) -> ModelResponseStartEvent:
+    """The `ModelResponseStartEvent` of the response `origin` names, `response` being it as streamed so far.
+
+    The agent stream and the durable model streams both build their starts here, so the two can't drift apart.
+    """
+    return ModelResponseStartEvent(
+        origin=origin,
+        model_name=response.model_name,
+        provider_name=response.provider_name,
+        # The attempt at the request step that this response replaces, if it's not the first.
+        replaces=None if origin.attempt == 1 else replace(origin, attempt=origin.attempt - 1).response_id,
+    )
 
 
-def ended_response(
-    response: ModelResponse, status: ModelResponseEndStatus, run_context: RunContext[Any]
-) -> ModelResponse:
-    """`response` as a `ModelResponseEndEvent` with `status` carries it, stamped with the run it belongs to.
+def response_end_event(
+    origin: ModelResponseOrigin,
+    status: ModelResponseEndStatus,
+    response: ModelResponse,
+    run_context: RunContext[Any],
+    *,
+    error: Exception | None = None,
+) -> ModelResponseEndEvent:
+    """The `ModelResponseEndEvent` with `status` of the response `origin` names, stamped with the run it belongs to.
 
     A stream that stopped before it finished leaves its response `'incomplete'`, which is recorded as `'interrupted'`,
-    as the run records a partial response it stopped.
+    as the run records a partial response it stopped. The agent stream and the durable model streams both build their
+    ends here, so the two can't drift apart.
     """
     state = response.state
     if status in ('failed', 'interrupted') and state == 'incomplete':
         state = 'interrupted'
-    return replace(response, state=state, run_id=run_context.run_id, conversation_id=run_context.conversation_id)
+    return ModelResponseEndEvent(
+        origin=origin,
+        status=status,
+        response=replace(response, state=state, run_id=run_context.run_id, conversation_id=run_context.conversation_id),
+        error=None if error is None else describe_error(error),
+    )
 
 
 def record_attempt_span(

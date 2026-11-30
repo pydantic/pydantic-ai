@@ -81,6 +81,9 @@ if TYPE_CHECKING:
 SSE_CONTENT_TYPE = 'text/event-stream'
 """Content type header value for Server-Sent Events (SSE)."""
 
+_REJECTED_TOOL_RETURN_CONTENT = 'The response was rejected, so the tool call was not executed.'
+"""The content of the synthetic result that answers a tool call of a rejected response."""
+
 
 class _PendingToolCall(NamedTuple):
     """A tool call that's been dispatched but not yet completed."""
@@ -512,6 +515,13 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
                 yield e
         if event.status == 'superseded':
             return
+        async for e in self._answer_response_tool_calls(cancelled=event.status == 'interrupted'):
+            yield e
+
+    async def _answer_response_tool_calls(
+        self, *, cancelled: bool, content: str | None = None
+    ) -> AsyncGenerator[EventT, None]:
+        """Answer the tool calls of a response the run won't execute them from, with a synthetic result each."""
         tool_calls, self._response_tool_calls = self._response_tool_calls, {}
         for tool_call_id, tool_name in tool_calls.items():
             kind: Literal['function', 'output'] = 'function'
@@ -522,7 +532,7 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
             async for e in self._turn_to('request'):
                 yield e
             async for e in self._interrupted_tool_result(
-                tool_call_id, kind, tool_name, cancelled=event.status == 'interrupted'
+                tool_call_id, kind, tool_name, cancelled=cancelled, content=content
             ):
                 yield e
 
@@ -588,16 +598,24 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         return part
 
     async def _interrupted_tool_result(
-        self, tool_call_id: str, kind: Literal['function', 'output'], tool_name: str, *, cancelled: bool
+        self,
+        tool_call_id: str,
+        kind: Literal['function', 'output'],
+        tool_name: str,
+        *,
+        cancelled: bool,
+        content: str | None = None,
     ) -> AsyncIterator[EventT]:
-        """Handle the synthetic result that closes a pending tool call the stream's error interrupted."""
+        """Handle the synthetic result that closes a pending tool call the run won't execute, with `content` if given."""
         # A cancelled run's pending calls were interrupted, not failed: `'interrupted'` keeps
         # the closeout honest on reload (a `'failed'` closeout would tell the model the tool
         # errored) and matches how cancellation records tool calls in message history.
+        if content is None:
+            content = INTERRUPTED_TOOL_RETURN_CONTENT if cancelled else 'Tool execution was interrupted by an error.'
         error_part = ToolReturnPart(
             tool_call_id=tool_call_id,
             tool_name=tool_name,
-            content=INTERRUPTED_TOOL_RETURN_CONTENT if cancelled else 'Tool execution was interrupted by an error.',
+            content=content,
             outcome='interrupted' if cancelled else 'failed',
         )
         client_part = client_tool_return(
@@ -649,13 +667,17 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
             raise
 
     async def _end_rejected_response(self) -> AsyncIterator[EventT]:
-        """End the part a rejected response left open, as one cut short mid-part does, and forget its final result.
+        """End the part a rejected response left open, answer its tool calls, and forget its final result.
 
         The end goes through `handle_event`, as the ends the model streams do, so what a protocol adds to those applies.
+        The run won't execute the tool calls of a rejected response, so each gets a `'failed'` result, or a client
+        that runs its frontend tools would run them. A response cut short answered its calls at its end already.
         """
         if (end := self._pop_open_part_end()) is not None:
             async for e in self.handle_event(end):
                 yield e
+        async for e in self._answer_response_tool_calls(cancelled=False, content=_REJECTED_TOOL_RETURN_CONTENT):
+            yield e
         self._final_result_event = None
 
     def _pop_open_part_end(self) -> PartEndEvent | None:
