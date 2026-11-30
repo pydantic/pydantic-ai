@@ -123,6 +123,7 @@ class PydanticAIDocs(AbstractCapability[AgentDepsT]):
             local_docs_path=self._resolved_local_path(),
             cache=self._cache if self.cache else None,
             remote_ref=self.remote_ref,
+            id=self.id,
         )
 
     @classmethod

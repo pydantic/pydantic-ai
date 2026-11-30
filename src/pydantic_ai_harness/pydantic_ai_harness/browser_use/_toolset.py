@@ -602,8 +602,9 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
         session_scope: Literal['call', 'agent'],
         cdp_url: str | None,
         browser_use_telemetry: bool = False,
+        id: str | None = None,
     ) -> None:
-        super().__init__()
+        super().__init__(id=id)
         self._browser_agent = browser_agent
         self._llm = llm
         self._browser_use_telemetry = browser_use_telemetry

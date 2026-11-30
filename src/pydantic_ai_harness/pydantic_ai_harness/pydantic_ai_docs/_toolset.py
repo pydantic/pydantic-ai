@@ -89,6 +89,7 @@ class PydanticAIDocsToolset(FunctionToolset[AgentDepsT]):
         local_docs_path: Path | None,
         cache: dict[PydanticAIDocsTopic, str] | None,
         remote_ref: str | None = None,
+        id: str | None = None,
     ) -> None:
         """Build the toolset.
 
@@ -97,8 +98,10 @@ class PydanticAIDocsToolset(FunctionToolset[AgentDepsT]):
             cache: Dict to memoize pages in, or `None` to disable caching.
             remote_ref: Git ref of `pydantic/pydantic-ai` to fetch from. `None` uses the
                 installed `pydantic_ai` release's tag, or `main` for a build without one.
+            id: An optional unique ID for the toolset, which durable execution
+                needs to identify it.
         """
-        super().__init__()
+        super().__init__(id=id)
         self._local_docs_path = local_docs_path
         self._remote_ref = remote_ref
         # Shared with the run-scoped capability; `None` disables caching entirely.

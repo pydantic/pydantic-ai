@@ -434,3 +434,25 @@ class TestThroughAgent:
             )
 
         assert returned == ['# First workspace', '# Second workspace']
+
+
+@pytest.mark.parametrize(
+    ('docs', 'toolset_id'), [(PydanticAIDocs(), 'pydantic_ai_docs'), (PydanticAIDocs(id='docs'), 'docs')]
+)
+def test_temporal_names_the_toolset_activities_after_the_capability_id(
+    docs: PydanticAIDocs[None], toolset_id: str
+) -> None:
+    """Temporal refused the agent while the docs toolset had no `id`; the capability's `id` now names its activities."""
+    pytest.importorskip('temporalio')
+    from temporalio.activity import _Definition as ActivityDefinition  # pyright: ignore[reportPrivateUsage]
+
+    from pydantic_ai.durable_exec.temporal import TemporalDurability
+
+    agent = Agent(TestModel(), name='docs_agent', capabilities=[docs, TemporalDurability()])
+    durability = TemporalDurability.from_agent(agent)
+    assert durability is not None
+    names = {
+        ActivityDefinition.must_from_callable(activity).name  # pyright: ignore[reportUnknownMemberType]
+        for activity in durability.temporal_activities
+    }
+    assert f'agent__docs_agent__toolset__{toolset_id}__call_tool' in names
