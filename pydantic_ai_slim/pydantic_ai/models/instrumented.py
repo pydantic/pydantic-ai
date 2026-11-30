@@ -434,6 +434,41 @@ class InstrumentationSettings:
             }
         return {}
 
+    def handle_failed_request(
+        self,
+        input_messages: list[ModelMessage],
+        span: Span,
+        parameters: ModelRequestParameters | None = None,
+        *,
+        message_json_cache: MessageJsonCache | None = None,
+    ) -> None:
+        """Record the request side of a `chat` span whose response never arrived.
+
+        A refused or failed request is the one most worth reading, so the input messages and
+        system instructions are recorded even though there is no output message to pair them with.
+        """
+        instructions = get_instructions(input_messages, parameters)
+        system_instructions_attributes = self.system_instructions_attributes(instructions)
+        attributes: dict[str, AttributeValue] = {
+            'gen_ai.input.messages': self._input_messages_json(input_messages, message_json_cache).decode(),
+            **system_instructions_attributes,
+            'logfire.json_schema': to_json(
+                {
+                    'type': 'object',
+                    'properties': {
+                        'gen_ai.input.messages': {'type': 'array'},
+                        **({'gen_ai.system_instructions': {'type': 'array'}} if system_instructions_attributes else {}),
+                        **(
+                            {'model_request_parameters': {'type': 'object'}}
+                            if self.include_model_request_parameters
+                            else {}
+                        ),
+                    },
+                }
+            ).decode(),
+        }
+        span.set_attributes(attributes)
+
     def aggregated_usage_attributes(self, usage: UsageBase) -> dict[str, int]:
         """Cumulative-usage OpenTelemetry attributes for a run/session span.
 
