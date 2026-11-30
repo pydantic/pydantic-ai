@@ -88,8 +88,8 @@ class Recovery:
 
     - `replay`: recovery replays the record, so a recovered run repeats no completed call, and observes the same.
     - `restart`: recovery restarts the run and makes every model and tool call again. The suite treats each cell it
-      would otherwise check for recovery equality as `limited`: each counted call is made exactly once more, and the
-      output is the same. `reason` and `issue` say why, and the docs show those cells as limited.
+      would otherwise check for recovery equality as `limited`: each counted call is made exactly once more, the
+      output is the same, and it observes the same. `reason` and `issue` say why, and the docs show those cells as limited.
     """
 
     mode: RecoveryMode = 'replay'

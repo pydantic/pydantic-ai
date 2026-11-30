@@ -249,6 +249,29 @@ async def test_a_restarted_recovery_makes_each_request_once_more() -> None:
     ]
 
 
+async def test_a_restarted_recovery_must_observe_the_same() -> None:
+    """A restarted recovery runs the agent again, so it must observe each event and enqueued message once again.
+
+    It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+    suite = _suite(recovery=Recovery('restart', 'reruns the entry task', issue=1))
+    run = EngineRun('', ANSWER, ['tool'], ['event:a'])
+    engine = _Engine(
+        [
+            (EngineRun('', ANSWER, ['tool']), ['event:a']),
+            (EngineRun('', ANSWER, ['tool']), []),
+            (EngineRun('', ANSWER, ['tool']), ['event:a', 'event:a']),
+        ]
+    )
+    assert await suite._recovery_breaks(engine, run, 'observer', True, _counts({}, {})) == []  # pyright: ignore[reportPrivateUsage]
+    assert await suite._recovery_breaks(engine, run, 'observer', True, _counts({}, {})) == [  # pyright: ignore[reportPrivateUsage]
+        "recovery lost ['event:a']"
+    ]
+    assert await suite._recovery_breaks(engine, run, 'observer', True, _counts({}, {})) == [  # pyright: ignore[reportPrivateUsage]
+        "recovery added ['event:a']"
+    ]
+
+
 async def test_a_refusal_mid_run_must_leave_its_record_unaffected() -> None:
     """Recovering a run refused mid-run records the same units, raises the same refusal and makes no request again.
 
