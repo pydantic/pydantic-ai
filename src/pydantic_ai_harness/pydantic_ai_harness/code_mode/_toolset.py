@@ -20,7 +20,6 @@ from typing_extensions import TypedDict, TypeIs
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition, WrapperToolset
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec import DurabilityEngineSpec
-from pydantic_ai.durable_exec._base import BaseDurabilityCapability
 from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, ToolRetryError, UsageLimitExceeded, UserError
 from pydantic_ai.function_signature import FunctionSignature
@@ -76,6 +75,7 @@ from pydantic_ai_harness._monty_exec import (
     TurnComplete,
     TurnFeed,
     WorkerFailure,
+    active_durability,
     check_monty_sandbox,
     durable_engine_spec,
     in_temporal_workflow,
@@ -83,7 +83,6 @@ from pydantic_ai_harness._monty_exec import (
     module_functions,
     resolve_limits,
     unbounded_replay_engine,
-    uses_portal,
     worker_failure,
 )
 from pydantic_ai_harness._monty_turns import MontyFailure, MontyTurn, TurnRequest, model_safe_result
@@ -194,18 +193,9 @@ def as_os_handler(os_access: CodeModeOS | None) -> AbstractOS | OsHandler | None
     return handler
 
 
-def _active_durability(ctx: RunContext[object]) -> list[BaseDurabilityCapability[object]]:
-    """The run's durability capabilities whose durable container is executing this code."""
-    return [
-        capability
-        for capability in ctx.capabilities.values()
-        if isinstance(capability, BaseDurabilityCapability) and capability.in_durable_context
-    ]
-
-
 def in_durable_execution(ctx: RunContext[object]) -> bool:
     """Whether a durable executor is active, where streamed execution tiers must stay disabled."""
-    return bool(_active_durability(ctx))
+    return bool(active_durability(ctx))
 
 
 def _replay_safe_limits(configured: ResourceLimits, *, replayed: bool) -> ResourceLimits:
@@ -221,7 +211,7 @@ def _nondeterminism_error_types(ctx: RunContext[object]) -> tuple[type[BaseExcep
     """The errors the run's durable engine fails a diverged replay with, which must not reach the sandbox."""
     return tuple(
         error_type
-        for capability in _active_durability(ctx)
+        for capability in active_durability(ctx)
         for error_type in capability.engine_spec.nondeterminism_error_types
     )
 
@@ -1698,7 +1688,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         capture = execution.capture
 
         spec = durable_engine_spec(ctx)
-        use_portal = uses_portal(spec)
+        # Monty is called through a portal in workflow code whose loop Monty's thread can't wake.
+        use_portal = spec is not None and not spec.thread_wakeable_loop
         configured = _resolve_resource_limits(self.resource_limits)
         limits = _replay_safe_limits(configured, replayed=spec is not None and spec.replays_orchestrator_code)
         reraise = _nondeterminism_error_types(ctx)

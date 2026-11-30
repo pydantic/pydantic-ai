@@ -16,12 +16,13 @@ from dataclasses import dataclass, replace
 
 import pytest
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.code_mode import CodeMode, CodeModeResourceLimits
+from pydantic_ai_harness.code_mode._toolset import in_durable_execution
 
 from .._recording_durability import RecordingDurability
 from .stored_sessions import SERVER, stored_session_pool
@@ -64,6 +65,19 @@ _ENGINES = [
     _Engine('Render Workflows', replays=False, wakeable=True, bounded=False),
 ]
 _ALLOWED = [pytest.param(engine, id=engine.name) for engine in _ENGINES if engine is not _AZURE]
+
+
+class _ReplayDiverged(Exception):
+    """What the wrapped fake engine fails a diverged replay with, as DBOS raises `DBOSUnexpectedStepError`."""
+
+
+class _DivergingDurability(RecordingDurability):
+    engine_spec = replace(
+        RecordingDurability.engine_spec,
+        engine_name='DBOS',
+        replays_orchestrator_code=True,
+        nondeterminism_error_types=(_ReplayDiverged,),
+    )
 
 
 def _portal_threads() -> list[str]:
@@ -170,6 +184,45 @@ class TestCodeModeEngineSpec:
 
         assert _run_code_part(result.all_messages()).outcome != 'retried'
         assert any(name.endswith('monty_turn') for name, _ in durability.calls) is not engine.wakeable
+
+    async def test_a_wrapped_engine_counts_as_durable_for_every_check(self) -> None:
+        """A durability capability wrapped by `prefix_tools()` is still the run's engine for every check.
+
+        Code Mode sees it as durable execution, which turns off speculation and the REPL store, drops the
+        elapsed-time limit because the engine replays, and fails the run with its nondeterminism error.
+        """
+        durable: list[bool] = []
+        code = f'await record()\n{_BUSY}'
+        agent = _agent(
+            code,
+            CodeMode[None](resource_limits={'max_duration_seconds': 1e-6}),
+            [_DivergingDurability().prefix_tools('p')],
+        )
+
+        @agent.tool
+        def record(ctx: RunContext[None]) -> str:
+            """Record whether Code Mode sees durable execution."""
+            durable.append(in_durable_execution(ctx))
+            return 'recorded'
+
+        part = _run_code_part((await agent.run('go')).all_messages())
+
+        assert durable == [True]
+        assert part.outcome != 'retried'
+        assert part.content == 4_999_950_000
+
+    async def test_a_wrapped_engine_fails_the_run_on_a_diverged_replay(self) -> None:
+        """The snippet can't catch the engine's nondeterminism error and carry on from a diverged replay."""
+        code = 'try:\n    await diverge()\nexcept Exception:\n    pass'
+        agent = _agent(code, CodeMode[None](), [_DivergingDurability().prefix_tools('p')])
+
+        @agent.tool_plain
+        def diverge() -> str:
+            """Fail as a diverged replay does."""
+            raise _ReplayDiverged('step mismatch')
+
+        with pytest.raises(_ReplayDiverged, match='step mismatch'):
+            await agent.run('go')
 
     @pytest.mark.parametrize('passed_for_run', [pytest.param(False, id='on-agent'), pytest.param(True, id='for-run')])
     @pytest.mark.parametrize('wrapped', [pytest.param(False, id='bare'), pytest.param(True, id='wrapped')])

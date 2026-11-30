@@ -109,20 +109,27 @@ def in_durable_task_orchestration() -> bool:
     return bridge is not None and bridge.current_loop() is not None
 
 
-def _durability_spec(ctx: RunContext[object]) -> DurabilityEngineSpec | None:
-    """The spec of the run's durability capability whose durable container is running, or `None`.
+def active_durability(ctx: RunContext[object]) -> list[BaseDurabilityCapability[object]]:
+    """The run's durability capabilities whose durable container is executing this code.
 
-    Read from `ctx.capabilities`, so a capability passed with `agent.run(capabilities=[...])` counts
-    as one attached to the agent does. A wrapper around a single capability, such as
-    `prefix_tools()`, is listed there instead of what it wraps, so it is unwrapped as
-    `BaseDurabilityCapability.from_agent` does: the wrapped engine still binds its durable operations.
+    Every check of the run's engine reads this, so they agree. Read from `ctx.capabilities`, so a
+    capability passed with `agent.run(capabilities=[...])` counts as one attached to the agent does.
+    A wrapper around a single capability, such as `prefix_tools()`, is listed there instead of what it
+    wraps, so it is unwrapped as `BaseDurabilityCapability.from_agent` does: the wrapped engine still
+    runs the workflow and binds its durable operations.
     """
+    active: list[BaseDurabilityCapability[object]] = []
     for capability in ctx.capabilities.values():
         while isinstance(capability, WrapperCapability):
             capability = capability.wrapped
         if isinstance(capability, BaseDurabilityCapability) and capability.in_durable_context:
-            return capability.engine_spec
-    return None
+            active.append(capability)
+    return active
+
+
+def _durability_spec(ctx: RunContext[object]) -> DurabilityEngineSpec | None:
+    """The spec of the run's durability capability whose durable container is running, or `None`."""
+    return next((capability.engine_spec for capability in active_durability(ctx)), None)
 
 
 def durable_engine_spec(ctx: RunContext[object]) -> DurabilityEngineSpec | None:
@@ -141,11 +148,6 @@ def durable_engine_spec(ctx: RunContext[object]) -> DurabilityEngineSpec | None:
 
         return TEMPORAL_ENGINE_SPEC
     return None
-
-
-def uses_portal(spec: DurabilityEngineSpec | None) -> bool:
-    """Whether Monty must be called through a portal: in workflow code whose loop Monty's thread can't wake."""
-    return spec is not None and not spec.thread_wakeable_loop
 
 
 def unbounded_replay_engine(ctx: RunContext[object]) -> DurabilityEngineSpec | None:
