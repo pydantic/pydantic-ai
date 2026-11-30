@@ -495,7 +495,7 @@ class RenderRunContextCodec(Generic[AgentDepsT]):
         This keeps work performed by a child inside that child task. If the ID
         is unknown, `ctx.model` remains guarded.
         """
-        if self._model_resolver is None:  # pragma: no cover - the bound capability supplies its resolver
+        if self._model_resolver is None:
             return None
         model_id = context.get('_model_id')
         if model_id is not None and not isinstance(model_id, str):
