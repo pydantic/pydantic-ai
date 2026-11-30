@@ -149,10 +149,13 @@ def uses_portal(spec: DurabilityEngineSpec | None) -> bool:
 
 
 def unbounded_replay_engine(ctx: RunContext[object]) -> DurabilityEngineSpec | None:
-    """The engine running this code, when it replays the code but doesn't stop it when it blocks; else `None`.
+    """The engine running this code, when a snippet there could block its workflow code forever; else `None`.
 
-    Sandboxed code there can't have an elapsed-time limit, since every replay must take the recorded
-    path, and nothing else stops a snippet that computes forever, so it must not run there.
+    That engine replays the code, so a snippet there can't have an elapsed-time limit: every replay must
+    take the recorded path. Its loop can't be woken from Monty's thread, so the workflow thread blocks on
+    the portal for as long as the snippet runs, and the engine doesn't stop code that blocks. A snippet
+    that computes forever would hang the workflow, so it must not run there in workflow code. On a loop
+    Monty's thread can wake, the workflow awaits a snippet without blocking, as it awaits any tool.
     """
     spec = _durability_spec(ctx)
     if spec is None and in_durable_task_orchestration():
@@ -160,7 +163,12 @@ def unbounded_replay_engine(ctx: RunContext[object]) -> DurabilityEngineSpec | N
         from pydantic_ai_harness.azure_durable_task import AzureDurableTaskDurability
 
         spec = AzureDurableTaskDurability.engine_spec
-    if spec is None or not spec.replays_orchestrator_code or spec.bounds_blocking_orchestrator_code:
+    if (
+        spec is None
+        or not spec.replays_orchestrator_code
+        or spec.thread_wakeable_loop
+        or spec.bounds_blocking_orchestrator_code
+    ):
         return None
     return spec
 

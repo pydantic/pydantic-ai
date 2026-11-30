@@ -212,8 +212,7 @@ def _replay_safe_limits(configured: ResourceLimits, *, replayed: bool) -> Resour
     """`configured` without the elapsed-time limit when `run_code` executes in code a durable engine replays.
 
     An elapsed timer may make the original run and replay take different branches, so they call tools in
-    another order. Inside a Temporal workflow `replayed` also covers the deprecated `TemporalAgent`, which
-    has no durability capability.
+    another order. `DurabilityEngineSpec.replays_orchestrator_code` says which engines replay.
     """
     return configured | {'max_feed_duration_secs': None} if replayed else configured
 
@@ -1556,11 +1555,14 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         *,
         type_check_stubs: str | None,
         limits: ResourceLimits,
-        replays: bool,
         use_portal: bool,
     ) -> tuple[Callable[[], Awaitable[Snapshot]], BlockingPortal | None]:
-        """How to start feeding `code`, and the portal to call Monty through: in turns, or on the live session."""
-        if replays and run_state.stores_sessions and (run_turn := self._durable_turn(ctx)) is not None:
+        """How to start feeding `code`, and the portal to call Monty through: in turns, or on the live session.
+
+        Turns leave workflow code only where Monty needs the portal, since only there does the workflow
+        thread block for as long as the snippet runs.
+        """
+        if use_portal and run_state.stores_sessions and (run_turn := self._durable_turn(ctx)) is not None:
             # The configured limits: Monty's elapsed-time check is replay-safe in an activity, and it is
             # what stops a turn, since neither engine's timeout stops a running activity.
             feed = TurnFeed(run_turn, run_state, capture, _resolve_resource_limits(self.resource_limits))
@@ -1698,10 +1700,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         spec = durable_engine_spec(ctx)
         use_portal = uses_portal(spec)
         configured = _resolve_resource_limits(self.resource_limits)
-        # `run_code` executes in workflow code, which the engine may replay. An elapsed timer may make
-        # the original run and replay take different branches, which the engine cannot record.
-        replays = spec is not None and spec.replays_orchestrator_code
-        limits = configured | {'max_feed_duration_secs': None} if replays else configured
+        limits = _replay_safe_limits(configured, replayed=spec is not None and spec.replays_orchestrator_code)
         reraise = _nondeterminism_error_types(ctx)
         if repl is not None and await repl.restore(run_state, limits=limits, use_portal=use_portal):
             # The type checker would reject the names the restored state defines.
@@ -1730,7 +1729,6 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 capture,
                 type_check_stubs=type_check_stubs if type_check else None,
                 limits=limits,
-                replays=replays,
                 use_portal=use_portal,
             )
             return await self._feed(executor(portal=portal), start, run_state, execution, fresh_repl=fresh_repl)

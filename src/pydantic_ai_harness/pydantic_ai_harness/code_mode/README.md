@@ -284,9 +284,10 @@ Nested calls also count toward the run's
 would exceed the limit ends the run with `UsageLimitExceeded`, as a top-level call does, even if the
 snippet catches it.
 
-When snippets run in durable workflow code, such as a Temporal or DBOS workflow, `CodeMode` disables
-`max_duration_seconds`, even an explicit override: `run_code` is replayed there, and measuring
-elapsed time could make replay diverge from the recorded workflow. Turns that run as activities keep
+When snippets run in workflow code the engine replays, as under Temporal, Azure Durable Task, DBOS,
+AWS Lambda, Absurd, and pgtask, `CodeMode` disables `max_duration_seconds`, even an explicit
+override: measuring elapsed time could make replay diverge from the recorded workflow. Prefect and
+Render Workflows don't replay a flow's code, so the limit applies there. Turns that run as activities keep
 it (see [Remote turns as activities](#remote-turns-as-activities)), and under [Azure Durable
 Task](#azure-durable-task-durability) every turn does. The memory and suspension caps still apply,
 but nothing stops a loop that neither allocates nor calls a tool, apart from a remote pool's
@@ -670,7 +671,7 @@ agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[CodeMode(monty_sandbo
 ```
 
 The pool's `request_timeout` (default 10 seconds) adds a per-turn transport deadline, on top of
-`max_duration_seconds` outside durable workflow code. In durable workflow code, Code Mode disables the execution
+`max_duration_seconds` outside replayed workflow code. In replayed workflow code, Code Mode disables the execution
 timer for deterministic replay, and the transport deadline still applies. When turns run as
 activities (see [Remote turns as activities](#remote-turns-as-activities)), the timer applies again
 and the factory is called once per turn, so return a new pool from each call.

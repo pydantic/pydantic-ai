@@ -1,32 +1,69 @@
 """How `CodeMode` runs Monty in workflow code, read from the durable engine's `DurabilityEngineSpec`.
 
-`thread_wakeable_loop=False` sends every Monty call through a blocking portal, and
-`replays_orchestrator_code=True` turns off the elapsed-time limit. A fake engine flips each flag; each
-built-in engine's values are pinned in that engine's own test module.
+Each fake engine below copies the orchestrator-code fields of one built-in engine, whose own test module
+pins the real values:
+
+- `replays_orchestrator_code=True` turns off the elapsed-time limit.
+- `thread_wakeable_loop=False` sends every Monty call through a blocking portal.
+- An engine that replays code on a loop Monty's thread can't wake, and doesn't stop code that blocks
+  (`bounds_blocking_orchestrator_code=False`), refuses snippets in workflow code: only Azure Durable Task.
 """
 
 from __future__ import annotations
 
 import threading
+from dataclasses import dataclass, replace
 
 import pytest
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.code_mode import CodeMode, CodeModeResourceLimits
 
-from .._recording_durability import (
-    RecordingDurability,
-    ReplayingDurability,
-    UnboundedReplayingDurability,
-    UnwakeableLoopDurability,
-)
+from .._recording_durability import RecordingDurability
 from .stored_sessions import SERVER, stored_session_pool
 
 _BUSY = 'total = 0\nfor item in range(100_000):\n    total += item\ntotal'
 """A snippet that runs far longer than a 1 µs elapsed-time limit."""
+
+
+@dataclass(frozen=True)
+class _Engine:
+    name: str
+    replays: bool
+    wakeable: bool
+    bounded: bool
+
+    def durability(self) -> RecordingDurability:
+        spec = replace(
+            RecordingDurability.engine_spec,
+            engine_name=self.name,
+            replays_orchestrator_code=self.replays,
+            thread_wakeable_loop=self.wakeable,
+            bounds_blocking_orchestrator_code=self.bounded,
+        )
+
+        class Durability(RecordingDurability):
+            engine_spec = spec
+
+        return Durability()
+
+
+_AZURE = _Engine('Azure Durable Task', replays=True, wakeable=False, bounded=False)
+_ENGINES = [
+    _Engine('Temporal', replays=True, wakeable=False, bounded=True),
+    _AZURE,
+    _Engine('DBOS', replays=True, wakeable=True, bounded=False),
+    _Engine('AWS Lambda', replays=True, wakeable=True, bounded=False),
+    _Engine('Absurd', replays=True, wakeable=True, bounded=False),
+    _Engine('pgtask', replays=True, wakeable=True, bounded=False),
+    _Engine('Prefect', replays=False, wakeable=True, bounded=False),
+    _Engine('Render Workflows', replays=False, wakeable=True, bounded=False),
+]
+_ALLOWED = [pytest.param(engine, id=engine.name) for engine in _ENGINES if engine is not _AZURE]
 
 
 def _portal_threads() -> list[str]:
@@ -37,14 +74,13 @@ def _portal_threads() -> list[str]:
     return [thread.name for thread in threading.enumerate() if 'portal' in thread.name]
 
 
-async def _run_code(
+def _agent(
     code: str,
-    durability: RecordingDurability,
-    *,
-    resource_limits: CodeModeResourceLimits | None = None,
+    code_mode: CodeMode[None],
+    capabilities: list[AbstractCapability[object]],
     portals: list[list[str]] | None = None,
-) -> ToolReturnPart:
-    """Run `code` once through `run_code` in `durability`'s workflow code, and return what the model got back.
+) -> Agent[None, str]:
+    """An agent that runs `code` once through `run_code`.
 
     The snippet can call `probe()`, which appends the portal threads open while the snippet waits on it to `portals`.
     """
@@ -54,12 +90,8 @@ async def _run_code(
             return ModelResponse(parts=[ToolCallPart('run_code', {'code': code})])
         return ModelResponse(parts=[TextPart('done')])
 
-    code_mode = CodeMode[None](resource_limits=resource_limits)
     agent = Agent(
-        FunctionModel(model),
-        name='engine_spec',
-        deps_type=type(None),
-        capabilities=[code_mode, durability],
+        FunctionModel(model), name='engine_spec', deps_type=type(None), capabilities=[code_mode, *capabilities]
     )
 
     @agent.tool_plain
@@ -69,82 +101,81 @@ async def _run_code(
         portals.append(_portal_threads())
         return 'probed'
 
-    result = await agent.run('go')
-    request = result.all_messages()[2]
+    return agent
+
+
+def _run_code_part(messages: list[ModelMessage]) -> ToolReturnPart:
+    request = messages[2]
     assert isinstance(request, ModelRequest)
     [part] = request.parts
     assert isinstance(part, ToolReturnPart)
     return part
 
 
-async def _through_portal(durability: RecordingDurability) -> bool:
-    """Whether the snippet's Monty calls went through a portal, which is open while a nested tool runs."""
-    portals: list[list[str]] = []
-    part = await _run_code('await probe()', durability, portals=portals)
-    assert part.outcome != 'retried'
-    assert len(portals) == 1
-    return bool(portals[0])
+async def _run_code(
+    code: str,
+    engine: _Engine,
+    *,
+    resource_limits: CodeModeResourceLimits | None = None,
+    portals: list[list[str]] | None = None,
+) -> ToolReturnPart:
+    """Run `code` once through `run_code` in `engine`'s workflow code, and return what the model got back."""
+    agent = _agent(code, CodeMode[None](resource_limits=resource_limits), [engine.durability()], portals)
+    return _run_code_part((await agent.run('go')).all_messages())
 
 
 class TestCodeModeEngineSpec:
-    @pytest.mark.parametrize(
-        ('durability_type', 'through_portal'),
-        [
-            pytest.param(RecordingDurability, False, id='wakeable'),
-            pytest.param(UnwakeableLoopDurability, True, id='unwakeable'),
-        ],
-    )
-    async def test_an_unwakeable_loop_calls_monty_through_the_portal(
-        self, durability_type: type[RecordingDurability], through_portal: bool
-    ) -> None:
-        assert await _through_portal(durability_type()) is through_portal
+    @pytest.mark.parametrize('engine', [pytest.param(engine, id=engine.name) for engine in _ENGINES])
+    async def test_refuses_snippets_only_where_they_could_block_workflow_code_forever(self, engine: _Engine) -> None:
+        """Only an engine that replays code on a loop Monty's thread can't wake, and doesn't stop code that blocks, refuses.
 
-    @pytest.mark.parametrize(
-        ('durability_type', 'time_limited'),
-        [
-            pytest.param(RecordingDurability, True, id='not-replayed'),
-            pytest.param(ReplayingDurability, False, id='replayed'),
-        ],
-    )
-    async def test_replayed_workflow_code_has_no_elapsed_time_limit(
-        self, durability_type: type[RecordingDurability], time_limited: bool
-    ) -> None:
+        A local sandbox can't run turns as durable operations, so the snippet would run in workflow code.
+        """
+        if engine is _AZURE:
+            with pytest.raises(UserError, match="`CodeMode` can't run snippets in this Azure Durable Task journal"):
+                await _run_code('1 + 1', engine)
+        else:
+            part = await _run_code('1 + 1', engine)
+            assert part.outcome != 'retried'
+            assert part.content == 2
+
+    @pytest.mark.parametrize('engine', _ALLOWED)
+    async def test_replayed_workflow_code_has_no_elapsed_time_limit(self, engine: _Engine) -> None:
         """A limit that fires on one execution but not its replay would make them diverge."""
-        part = await _run_code(_BUSY, durability_type(), resource_limits={'max_duration_seconds': 1e-6})
+        part = await _run_code(_BUSY, engine, resource_limits={'max_duration_seconds': 1e-6})
 
-        assert (part.outcome == 'retried') is time_limited
+        assert (part.outcome == 'retried') is not engine.replays
+
+    @pytest.mark.parametrize('engine', _ALLOWED)
+    async def test_an_unwakeable_loop_calls_monty_through_the_portal(self, engine: _Engine) -> None:
+        """The portal is open while a nested tool runs only when Monty's calls go through it."""
+        portals: list[list[str]] = []
+        part = await _run_code('await probe()', engine, portals=portals)
+
+        assert part.outcome != 'retried'
+        assert len(portals) == 1
+        assert bool(portals[0]) is not engine.wakeable
 
     @pytest.mark.parametrize('passed_for_run', [pytest.param(False, id='on-agent'), pytest.param(True, id='for-run')])
     @pytest.mark.parametrize('wrapped', [pytest.param(False, id='bare'), pytest.param(True, id='wrapped')])
-    async def test_an_engine_passed_for_the_run_runs_turns_as_activities(
+    async def test_a_durability_capability_runs_turns_as_activities_wherever_it_is_attached(
         self, passed_for_run: bool, wrapped: bool
     ) -> None:
         """A durability capability decides how snippets run on the agent or for the run, bare or wrapped.
 
-        In an engine that replays code it doesn't stop when it blocks, each turn must run as a durable
-        operation, where `max_duration_seconds` applies, instead of in workflow code with no limit.
+        Where a snippet could block workflow code forever, each turn must run as a durable operation,
+        where `max_duration_seconds` applies, instead of in workflow code with no limit.
         """
-        durability = UnboundedReplayingDurability()
+        durability = _AZURE.durability()
         # `ctx.capabilities` lists a wrapper such as `prefix_tools()`; the engine inside still binds operations.
         engine: AbstractCapability[object] = durability.prefix_tools('p') if wrapped else durability
-
-        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            if len(messages) == 1:
-                return ModelResponse(parts=[ToolCallPart('run_code', {'code': 'await probe()'})])
-            return ModelResponse(parts=[TextPart('done')])
-
-        code_mode = CodeMode[None](monty_sandbox=stored_session_pool)
-        agent = Agent(
-            FunctionModel(model),
-            name='engine_spec',
-            deps_type=type(None),
-            capabilities=[code_mode] if passed_for_run else [code_mode, engine],
+        portals: list[list[str]] = []
+        agent = _agent(
+            'await probe()',
+            CodeMode[None](monty_sandbox=stored_session_pool),
+            [] if passed_for_run else [engine],
+            portals,
         )
-
-        @agent.tool_plain
-        def probe() -> str:
-            """Answer the snippet."""
-            return 'probed'
 
         SERVER.reset()
         try:
@@ -152,11 +183,7 @@ class TestCodeModeEngineSpec:
         finally:
             SERVER.reset()
 
-        request = result.all_messages()[2]
-        assert isinstance(request, ModelRequest)
-        [part] = request.parts
-        assert isinstance(part, ToolReturnPart)
-        assert part.outcome != 'retried'
-        # Each turn ran as a durable operation, and no Monty call ran through a portal in workflow code.
+        assert _run_code_part(result.all_messages()).outcome != 'retried'
+        # Each turn ran as a durable operation, so no Monty call went through a portal in workflow code.
         assert any(name.endswith('monty_turn') for name, _ in durability.calls)
-        assert _portal_threads() == []
+        assert portals == [[]]
