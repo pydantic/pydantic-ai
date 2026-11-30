@@ -39,6 +39,8 @@ from pydantic_ai import (
     CodeExecutionTool,
     DocumentUrl,
     ExternalToolset,
+    FunctionToolCallEvent,
+    FunctionToolResultEvent,
     FunctionToolset,
     ImageGenerationTool,
     ImageGenerator,
@@ -102,7 +104,12 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrdering
 from pydantic_ai.capabilities.combined import CombinedCapability
-from pydantic_ai.durable_exec._operation import ToolsetCallToolId
+from pydantic_ai.durable_exec._operation import (
+    EventStreamHandlerParams,
+    ToolsetCallToolId,
+    event_stream_handler_params,
+    handled_events,
+)
 from pydantic_ai.exceptions import (
     ContentFilterError,
     FallbackExceptionGroup,
@@ -208,6 +215,7 @@ try:
     )
     from pydantic_ai.durable_exec.temporal._run_context import TemporalRunContext
     from pydantic_ai.durable_exec.temporal._toolset import CallToolParams
+    from pydantic_ai.durable_exec.temporal._transports import _EventStreamHandlerTransport
 
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporal not installed', allow_module_level=True)
@@ -9841,3 +9849,25 @@ async def test_durability_file_understanding_text_downloads_have_the_per_file_li
 
     assert output == 'ok'
     assert len(in_flight) == 12
+
+
+def test_event_transport_keeps_single_event_wire_and_writes_bursts_as_lists() -> None:
+    """Older histories carry single-event payloads, so the transport must still load them; no cassette sees the wire."""
+    agent = Agent(TestModel(), name='event-wire-compat', capabilities=[TemporalDurability()])
+    durability = TemporalDurability.from_agent(agent)
+    assert durability is not None
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), agent=agent)
+    transport = _EventStreamHandlerTransport(durability)
+    call = FunctionToolCallEvent(ToolCallPart('tool', {}, '0'))
+    result = FunctionToolResultEvent(ToolReturnPart('tool', 0, '0'))
+
+    wire, deps = transport.dump(EventStreamHandlerParams(call, run_context=ctx))
+    assert wire.event == call
+    loaded = transport.load((wire, deps), runtime=object())
+    assert type(loaded) is EventStreamHandlerParams
+    assert loaded.event == call
+
+    burst: list[AgentStreamEvent] = [call, result]
+    wire, deps = transport.dump(event_stream_handler_params(burst, ctx))
+    assert wire.event == burst
+    assert handled_events(transport.load((wire, deps), runtime=object())) == burst

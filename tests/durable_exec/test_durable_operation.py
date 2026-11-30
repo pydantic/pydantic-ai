@@ -65,8 +65,6 @@ from pydantic_ai.durable_exec._operation import (
     ToolsetGetToolsId,
     ToolsetValidateToolArgumentsId,
     TypedResultCodec,
-    event_stream_handler_params,
-    handled_events,
 )
 from pydantic_ai.durable_exec._operation_backend import (
     BoundDurableOperation,
@@ -1678,33 +1676,6 @@ async def test_temporal_backend_labels_validation_activity(
     await bound(params)
 
     assert dispatched == [(registration, params, 'validate tool args: tools:guarded')]
-
-
-def test_temporal_event_transport_keeps_single_event_wire_and_writes_bursts_as_lists() -> None:
-    """Older histories carry single-event payloads, so the transport must still load them; no cassette sees the wire."""
-    pytest.importorskip('temporalio')
-    from pydantic_ai.durable_exec.temporal import TemporalDurability
-    from pydantic_ai.durable_exec.temporal._transports import (
-        _EventStreamHandlerTransport,
-    )
-
-    agent = Agent(TestModel(), name='event-wire-compat', capabilities=[TemporalDurability()])
-    durability = TemporalDurability.from_agent(agent)
-    assert durability is not None
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), agent=agent)
-    transport = _EventStreamHandlerTransport(durability)
-
-    single = _tool_events(1)[:1]
-    wire, deps = transport.dump(EventStreamHandlerParams(single[0], run_context=ctx))
-    assert wire.event == single[0]
-    loaded = transport.load((wire, deps), runtime=object())
-    assert type(loaded) is EventStreamHandlerParams
-    assert loaded.event == single[0]
-
-    burst = _tool_events(1)
-    wire, deps = transport.dump(event_stream_handler_params(burst, ctx))
-    assert wire.event == burst
-    assert handled_events(transport.load((wire, deps), runtime=object())) == burst
 
 
 def _exhaustive_identity(operation_id: DurableOperationId) -> str:
