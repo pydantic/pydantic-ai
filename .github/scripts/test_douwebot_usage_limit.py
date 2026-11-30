@@ -96,6 +96,14 @@ def test_main_fails_closed_without_github_output(tmp_path: Path, monkeypatch: py
 
 _NO_SIGNATURE = '::error::Claude Code failed without the subscription-limit signature; not falling back to OpenCode.'
 
+# The pinned runner's five-hour capture without its rate-limit event: a real API-error result message
+# that no longer carries the subscription-limit signature.
+_CAPTURED_API_ERROR_MESSAGES: list[dict[str, object]] = [
+    message
+    for message in json.loads((_PINNED_EXECUTION_FILES / 'five_hour.json').read_text(encoding='utf-8'))
+    if message['type'] != 'rate_limit_event'
+]
+
 
 _ERROR_DURING_EXECUTION_RESULT: dict[str, object] = {
     'type': 'result',
@@ -125,10 +133,11 @@ _CLAUDE_AUTHORED_RESULT: dict[str, object] = {
 }
 
 
-# Hand-written from the result builder of the pinned Claude Code (2.1.330). It writes the fields of
-# the captured 2.1.310 files in `fixtures/claude-execution-output/` plus `api_error_type`: `api_error`
-# is an error category, `terminal_reason` a short name, and an API-error turn's `result` the API
-# error text.
+# Hand-written from the headless result builder of `@anthropic-ai/claude-code` 2.1.330, the CLI the
+# pinned action installs. It writes the fields of the captured 2.1.310 files in
+# `fixtures/claude-execution-output/` plus `api_error_type`, the API error body's `error.type`, and
+# leaves `api_error_status` null for an API error without an HTTP status. `api_error` is an error
+# category, `terminal_reason` a short name, and an API-error turn's `result` the API error text.
 @pytest.mark.parametrize(
     ('messages', 'annotation'),
     [
@@ -145,9 +154,16 @@ _CLAUDE_AUTHORED_RESULT: dict[str, object] = {
         ),
         pytest.param(
             [_API_ERROR_RESULT],
-            f'{_NO_SIGNATURE} `api_error_status`=`401` `terminal_reason`=`api_error` `api_error_type`=`authentication_error`'
+            f'{_NO_SIGNATURE} `api_error_status`=`401` `terminal_reason`=`api_error`'
+            ' `api_error_type`=`authentication_error`'
             ' `result`=Failed to authenticate. API Error: 401%0A100%25 of requests rejected: invalid x-api-key',
             id='api-error-status',
+        ),
+        pytest.param(
+            _CAPTURED_API_ERROR_MESSAGES,
+            f'{_NO_SIGNATURE} `api_error_status`=`429` `api_error`=`usage_limit_reached` `terminal_reason`=`api_error`'
+            " `result`=You've hit your session limit · resets 3:47pm (UTC)",
+            id='captured-api-error',
         ),
         pytest.param(
             [

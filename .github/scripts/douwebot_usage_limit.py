@@ -79,9 +79,8 @@ def main() -> None:
     Any other execution file fails the step with one error annotation that names the
     diagnostic fields of the file's last result message.
     """
-    execution_file = os.environ.get('EXECUTION_FILE', '')
-    if not is_usage_limit_file(execution_file):
-        payload = _read_execution_file(execution_file)
+    payload = _read_execution_file(os.environ.get('EXECUTION_FILE', ''))
+    if not is_usage_limit(payload):
         result: dict[object, object] = {}
         if _is_container(payload) and isinstance(payload, list):
             for message in payload:
