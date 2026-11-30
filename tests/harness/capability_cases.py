@@ -1362,6 +1362,7 @@ CASES: dict[str, CapabilityCase] = {
             durable_steps=DurableSteps(
                 dbos=(*_workspace_steps(6), 'capability__smart_search.judge'),
                 temporal=('capability__workspace__call', 'toolset__smart_search__call_tool'),
+                requests=('smart_search.judge',),
             ),
         ),
     ),
