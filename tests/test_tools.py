@@ -1,4 +1,4 @@
-import importlib
+import importlib.util
 import inspect
 import json
 import linecache
@@ -6198,9 +6198,12 @@ def test_an_opted_in_enum_from_a_bytecode_only_module_warns_to_install_its_sourc
     installed = tmp_path / 'installed'
     installed.mkdir()
     py_compile.compile(str(source), cfile=str(installed / 'bytecode_only_urgency.pyc'), doraise=True)
-    monkeypatch.setattr(sys, 'path', [str(installed), *sys.path])
-    monkeypatch.delitem(sys.modules, 'bytecode_only_urgency', raising=False)
-    Urgency = importlib.import_module('bytecode_only_urgency').Urgency
+    spec = importlib.util.spec_from_file_location('bytecode_only_urgency', installed / 'bytecode_only_urgency.pyc')
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, 'bytecode_only_urgency', module)
+    spec.loader.exec_module(module)
+    Urgency = module.Urgency
     # The module stays registered, so only the missing `.py` file makes the source unreadable.
     with pytest.raises(OSError):
         inspect.getsource(Urgency)
