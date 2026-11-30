@@ -70,8 +70,9 @@ from .._capability_parts import (
 from .._file_input import (
     KNOWN_DOCUMENT_MEDIA_TYPES,
     FileInputKind,
+    InlinesTextFile,
     SendableFile,
-    inferred_media_type,
+    text_file_content,
     unsupported_file_input,
     unsupported_file_note,
 )
@@ -5182,12 +5183,10 @@ class _RenderedCapabilityBody(UserPromptPart):
 
 
 _LookalikeSources: TypeAlias = list[tuple[LookalikeSource, list[str]]]
-_InlinesTextFile: TypeAlias = Callable[[BinaryContent | DocumentUrl], bool]
-"""`Model._inlines_text_file`: whether the adapter inlines a text file into the prompt."""
 
 
 def _with_capability_parts_rendered(
-    authored: ModelRequest, request: ModelRequest, *, inlines_text_file: _InlinesTextFile
+    authored: ModelRequest, request: ModelRequest, *, inlines_text_file: InlinesTextFile
 ) -> list[tuple[ModelRequestPart, _LookalikeSources, ModelRequestPart]]:
     """Each of `request`'s parts with its authored form and its lookalikes, and every capability part rendered in place.
 
@@ -5197,17 +5196,17 @@ def _with_capability_parts_rendered(
     expanded: list[tuple[ModelRequestPart, _LookalikeSources, ModelRequestPart]] = []
     for original, part in zip(authored.parts, request.parts):
         if isinstance(part, CapabilityPart):
-            expanded.extend(_rendered_capability_part(part))
+            expanded.extend(_rendered_capability_part(part, inlines_text_file=inlines_text_file))
         else:
             expanded.append((original, _lookalike_sources(original, inlines_text_file=inlines_text_file), part))
     return expanded
 
 
 def _rendered_capability_part(
-    part: CapabilityPart,
+    part: CapabilityPart, *, inlines_text_file: InlinesTextFile
 ) -> list[tuple[ModelRequestPart, _LookalikeSources, ModelRequestPart]]:
     """The parts `part` renders as, each with its lookalikes, the way `_with_capability_parts_rendered` lists them."""
-    rendering = render_capability_part(part)
+    rendering = render_capability_part(part, inlines_text_file=inlines_text_file)
     if rendering.body is None:
         return [(new, [], new) for new in rendering.parts]
     request_scoped = is_downgraded_request_scoped(part)
@@ -5228,7 +5227,7 @@ def _rendered_capability_part(
 
 
 def _lookalike_sources(
-    part: ModelRequestPart, *, inlines_text_file: _InlinesTextFile
+    part: ModelRequestPart, *, inlines_text_file: InlinesTextFile
 ) -> list[tuple[LookalikeSource, list[str]]]:
     """Who wrote the text in `part` that resembles a framework frame, with the system-voice tags and data frames it opens.
 
@@ -5236,7 +5235,7 @@ def _lookalike_sources(
     result is checked whole, its text files included. Retry feedback is checked for the text it quotes, and a
     compaction summary for the summarizer's text, not for the frame core puts around either. Text files are read as
     UTF-8; other files have no text to check. A text file the adapter inlines (`inlines_text_file`) is checked as the
-    frame it inlines it in (`_text_file_content`).
+    frame it inlines it in (`text_file_content`).
     """
     # TODO(v3): remove `RetryPromptPart`
     if isinstance(part, RetryPromptPart):  # pyright: ignore[reportDeprecated]
@@ -5250,13 +5249,13 @@ def _lookalike_sources(
 
 
 def _tool_result_lookalike_tags(
-    part: ToolReturnPart, *, inlines_text_file: _InlinesTextFile
+    part: ToolReturnPart, *, inlines_text_file: InlinesTextFile
 ) -> tuple[list[str], list[str]]:
     """The system-voice tags and data frames lookalikes open in tool result `part`: in its own text, and in its text files."""
     in_text: list[str] = []
     in_files: list[str] = []
     for item in part.content_items(mode='str', wrap_if_error=False):
-        file_text = _text_file_content(item, inlines_text_file=inlines_text_file)
+        file_text = text_file_content(item, inlines_text_file=inlines_text_file)
         found, text = (in_text, _text_of(item)) if file_text is None else (in_files, file_text)
         if text is not None:
             found.extend(tag for tag in lookalike_tags(text) if tag not in found)
@@ -5264,7 +5263,7 @@ def _tool_result_lookalike_tags(
 
 
 def _lookalike_texts(
-    part: ModelRequestPart, *, inlines_text_file: _InlinesTextFile
+    part: ModelRequestPart, *, inlines_text_file: InlinesTextFile
 ) -> Iterator[tuple[LookalikeSource, str | None]]:
     """The texts in `part` to check for lookalike frames, each with its author, in the order their notes go."""
     if isinstance(part, UserPromptPart):
@@ -5272,10 +5271,10 @@ def _lookalike_texts(
         for item in items:
             yield 'user', _text_of(item)
         for item in items:
-            yield 'file', _text_file_content(item, inlines_text_file=inlines_text_file)
+            yield 'file', text_file_content(item, inlines_text_file=inlines_text_file)
     elif isinstance(part, ToolReturnPart):
         for item in part.content_items(mode='str', wrap_if_error=False):
-            text = _text_file_content(item, inlines_text_file=inlines_text_file)
+            text = text_file_content(item, inlines_text_file=inlines_text_file)
             yield 'tool', _text_of(item) if text is None else text
     elif isinstance(part, RetryFeedbackPart):
         yield 'retry', _retry_feedback_text(part)
@@ -5288,25 +5287,6 @@ def _text_of(item: object) -> str | None:
         return item
     if isinstance(item, TextContent):
         return item.content
-    return None
-
-
-def _text_file_content(item: object, *, inlines_text_file: _InlinesTextFile) -> str | None:
-    """The text of text file `item` to check for lookalikes, or `None` when it isn't one.
-
-    A file the adapter inlines (`inlines_text_file`) is checked as `_utils.format_inlined_text_file` frames it, with the
-    identifier and media type the adapter writes there. A text document given by URL is then a frame with no text in
-    it: its identifier and media type are known here, and its text only once the adapter downloads it.
-    """
-    if isinstance(item, BinaryContent) and _utils.is_text_like_media_type(item.media_type):
-        text = item.data.decode(errors='replace')
-        if not inlines_text_file(item):
-            return text
-        return _utils.format_inlined_text_file(text, media_type=item.media_type, identifier=item.identifier)
-    if isinstance(item, DocumentUrl):
-        media_type = inferred_media_type(item)
-        if media_type is not None and _utils.is_text_like_media_type(media_type) and inlines_text_file(item):
-            return _utils.format_inlined_text_file('', media_type=media_type, identifier=item.identifier)
     return None
 
 

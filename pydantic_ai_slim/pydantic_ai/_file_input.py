@@ -2,9 +2,10 @@
 
 from __future__ import annotations as _annotations
 
-from typing import TYPE_CHECKING, Literal, get_args
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Literal, TypeAlias, get_args
 
-from ._utils import is_text_like_media_type
+from ._utils import format_inlined_text_file, is_text_like_media_type
 from .messages import (
     AudioMediaType,
     AudioUrl,
@@ -125,3 +126,26 @@ def inferred_media_type(item: SendableFile) -> str | None:
             # A URL whose extension says nothing about its media type, and none was given.
             return None
     return item.media_type
+
+
+InlinesTextFile: TypeAlias = Callable[[BinaryContent | DocumentUrl], bool]
+"""Whether a model's adapter inlines a text file into the prompt with its frame: `Model._inlines_text_file`."""
+
+
+def text_file_content(item: object, *, inlines_text_file: InlinesTextFile) -> str | None:
+    """The text of text file `item` to check for lookalikes, or `None` when it isn't one.
+
+    A file the adapter inlines (`inlines_text_file`) is checked as `format_inlined_text_file` frames it, with the
+    identifier and media type the adapter writes there. A text document given by URL is then a frame with no text in
+    it: its identifier and media type are known before the adapter downloads it, and its text only after.
+    """
+    if isinstance(item, BinaryContent) and is_text_like_media_type(item.media_type):
+        text = item.data.decode(errors='replace')
+        if not inlines_text_file(item):
+            return text
+        return format_inlined_text_file(text, media_type=item.media_type, identifier=item.identifier)
+    if isinstance(item, DocumentUrl):
+        media_type = inferred_media_type(item)
+        if media_type is not None and is_text_like_media_type(media_type) and inlines_text_file(item):
+            return format_inlined_text_file('', media_type=media_type, identifier=item.identifier)
+    return None
