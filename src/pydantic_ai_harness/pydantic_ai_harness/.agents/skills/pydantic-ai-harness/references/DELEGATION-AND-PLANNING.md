@@ -185,8 +185,8 @@ Gotchas:
   call, and resume with `deferred_tool_results=delegated_results(result.output, answers)`: the child continues from
   its history. Approving the delegate call itself approves none of the child's calls: it reruns the task. The child's history waits
   server-side in `deferred_state_store` (in memory per instance when unset; pass a shared store to resume in
-  another process). A resume runs whatever sub-agent and tools are registered under those names at resume
-  time, even if a later deployment replaced them. Durable
+  another process). A resume runs the sub-agent and tools registered under the same delegate and tool
+  names at resume time, even if a later deployment replaced their implementation. Durable
   execution and `task_control` refuse it.
 - `SubAgent(keep_partial_output=True)` appends the child's last text response, framed as
   `<partial_output>`, to the steering message when its timeout or own usage budget stops it. The text
