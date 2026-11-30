@@ -19,10 +19,10 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
 )
 
-ProgramState = Literal['idle', 'working', 'blocked', 'done', 'error', 'clear']
+_ProgramState = Literal['idle', 'working', 'blocked', 'done', 'error', 'clear']
 
 
-def status_report(state: ProgramState, *, kind: Literal['question'] | None = None, message: str | None = None) -> str:
+def _status_report(state: _ProgramState, *, kind: Literal['question'] | None = None, message: str | None = None) -> str:
     """An OSC 7501 report for the terminal's root record, as `app=pax`."""
     pairs = [f'state={state}', 'app=pax']
     if kind is not None:
@@ -32,14 +32,14 @@ def status_report(state: ProgramState, *, kind: Literal['question'] | None = Non
     return f'\x1b]7501;{":".join(pairs)}\x1b\\'
 
 
-BLOCKED = status_report('blocked', kind='question', message='Your input is needed.')
-WORKING = status_report('working')
-IDLE = status_report('idle')
-AT_REST: dict[TurnOutcome, str] = {
-    'completed': status_report('done', message='Task finished.'),
-    'failed': status_report('error', message='Task failed.'),
+_BLOCKED = _status_report('blocked', kind='question', message='Your input is needed.')
+_WORKING = _status_report('working')
+_IDLE = _status_report('idle')
+_AT_REST: dict[TurnOutcome, str] = {
+    'completed': _status_report('done', message='Task finished.'),
+    'failed': _status_report('error', message='Task failed.'),
     # A program the user interrupts reports `idle`.
-    'cancelled': IDLE,
+    'cancelled': _IDLE,
 }
 
 
@@ -80,15 +80,15 @@ class TerminalStatusPlugin(Plugin):
         self.turns = 0
         self.questions: dict[str | None, set[str]] = {}
         """The open questions of each run, by run ID."""
-        self.at_rest = IDLE
+        self.at_rest = _IDLE
         """What to report once no turn is open: `idle`, or how the last turn ended."""
 
     def report(self) -> None:
         """Report the session's current state."""
         if any(self.questions.values()):
-            self._write(BLOCKED)
+            self._write(_BLOCKED)
         elif self.turns:
-            self._write(WORKING)
+            self._write(_WORKING)
         else:
             self._write(self.at_rest)
 
@@ -113,8 +113,8 @@ class TerminalStatusPlugin(Plugin):
     async def on_turn_end(self, event: TurnEnd) -> None:
         self.turns = max(self.turns - 1, 0)
         if not self.turns:
-            self.at_rest = AT_REST[event.outcome]
+            self.at_rest = _AT_REST[event.outcome]
         self.report()
 
     async def on_session_end(self, event: SessionEnd) -> None:
-        self._write(status_report('clear'))
+        self._write(_status_report('clear'))
