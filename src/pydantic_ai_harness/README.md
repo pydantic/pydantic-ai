@@ -111,6 +111,7 @@ agent = Agent(
 ## Built from capabilities
 
 `Coder` is a regular combined capability: [`FileSystem`](pydantic_ai_harness/file_system/) with five of its tools and content hashes off, [`Shell`](pydantic_ai_harness/shell/) with its persistent `shell` tool and no allowlist, [`RepoContext`](pydantic_ai_harness/repo_context/), [`SubAgents`](pydantic_ai_harness/sub_agents/) delegating to the agent itself, [`ClearToolResults`](pydantic_ai_harness/compaction/), and a bounded [`ToolOutputLimits`](pydantic_ai_harness/tool_output_limits/), plus its default instructions and JSON argument repair. Use it whole, or build the same agent from those capabilities to change any setting; the [Coder page](pydantic_ai_harness/coder/) lists the exact configuration, tool signatures, delegation, and the persistent shell lifecycle.
+
 Compose your own when `Coder`'s own settings cannot give you the agent you want. A code reader that greps and reads but never writes or runs anything nearly works with `Coder`: a read-only workspace (`LocalWorkspace('.', read_only=True)`) refuses every write and every command, and narrows the file tools to the read-only set. What no `Coder` setting does is take the shell away. It always adds [`Shell`](pydantic_ai_harness/shell/)'s `shell` tool, so the model is offered a shell, calls it, and gets the workspace's read-only refusal back as a failed tool result, instead of never having had the tool. Composing the same agent from capabilities leaves the tool out of the toolset:
 
 ```python
@@ -160,7 +161,6 @@ agent = Agent(
 That keeps a trusted agent from accidentally writing outside its working directory: the file tools and commands can write only there, the rest of the host is mounted read-only, `/tmp` is private, and there is no network unless you pass `network=True`.
 
 It is not a security boundary, and not a sandbox for untrusted code or an untrusted agent, which is how [`BubblewrappedWorkspace`](pydantic_ai_harness/bubblewrap_sandbox/) puts it itself. Commands share the host kernel and can read every file the host user can, SSH keys and cloud credentials included, and show them to the model; they can signal the user's other processes, and background jobs outlive the run. An agent you do not trust belongs on a machine that is not yours: [E2B](pydantic_ai_harness/e2b_sandbox/), [Modal](pydantic_ai_harness/modal_sandbox/) and [Smol](pydantic_ai_harness/smol_sandbox/) run commands in an isolated cloud sandbox, and the [workspace list](#workspaces) has the rest.
-
 
 ## Workspaces
 
