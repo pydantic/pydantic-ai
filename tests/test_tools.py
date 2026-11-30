@@ -6183,7 +6183,10 @@ def test_an_opted_in_enum_whose_source_cannot_be_read_warns_once(monkeypatch: py
 def test_an_opted_in_enum_from_a_bytecode_only_module_warns_to_install_its_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """A module installed as `.pyc` alone already defines the enum with a `class`; the remedy is its `.py` source."""
+    """A module installed as `.pyc` alone already defines the enum with a `class`; the remedy is its `.py` source.
+
+    Not a VCR test: the warning is raised while the enum's JSON schema is generated, before any model request.
+    """
     source = tmp_path / 'bytecode_only_urgency.py'
     source.write_text(
         'from enum import Enum\n'
