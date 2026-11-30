@@ -71,7 +71,7 @@ RequireVerification(
 ## Recognizing commands
 
 - A command is read from the argument a tool's metadata names with `code_arg_name`, on tools whose metadata sets `code_arg_language='shell'`, as `Shell`'s `run_command` and `shell` tools do.
-- A command counts as a check when its last statement starts with a `verification_commands` match, after any leading `NAME=value` assignments, alone or in an `&&` chain. `cd pkg; pytest` and `CI=1 pytest` count, and `pytest; echo done` does not.
+- A command counts as a check when one of the `&&`-joined steps of its last statement starts with a `verification_commands` match, after any leading `NAME=value` assignments. `cd pkg; pytest`, `make build && pytest` and `CI=1 pytest` count, and `pytest; echo done` does not.
 - A probe such as `pytest --version` is not a check. Neither is a command whose exit status can hide a failed check, such as one with a pipe, `||`, or a background `&`.
 - A command counts as an edit when an `edit_commands` pattern matches anywhere in it outside quoted strings. The default `>` pattern skips `->`, `>&`, and redirections to `/dev/null`. An edit command is not also a check, so `ruff check --fix` makes earlier checks stale and leaves the run with none.
 - A check passed when `run_command` reports no `[exit code: N]`, timeout, or file-size limit notice, or when the `shell` tool reports an `exit_code` of `0`. ACP's `run_command` results are read too. A custom shell tool must end a failed command's result with `[exit code: N]`, `[exited with code N]` or `[terminated by signal S]`, or its failures count as passes.

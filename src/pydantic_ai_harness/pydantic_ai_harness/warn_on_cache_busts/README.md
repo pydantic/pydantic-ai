@@ -7,28 +7,28 @@ within a run or across the runs that continue it.
 
 Prompt caching pays off only while the cacheable prefix (tools, then system
 instructions, then message history) stays byte-stable across a run's consecutive
-requests. When something moves that prefix, such as reordered tools or a timestamp injected
-into instructions, the provider re-charges tokens it could have served from cache. `WarnOnCacheBusts` makes that collapse visible.
+requests. When something moves that prefix, such as reordered tools or a timestamp
+injected into instructions, the provider re-charges tokens it could have served from
+cache. `WarnOnCacheBusts` makes that collapse visible.
 
-The monitor works from the cache usage the provider reports, not from inspecting
-the request. On each response it reads
-`usage.cache_read_tokens` and tracks the cacheable prefix the conversation has
-established (`cache_read_tokens + cache_write_tokens`; it grows with the prefix and
-re-baselines after a collapse), keyed by the response's
+The monitor works from the cache usage the provider reports, not from inspecting the
+request. On each response it reads `usage.cache_read_tokens` and tracks the cacheable
+prefix the conversation has established (`cache_read_tokens + cache_write_tokens`; it
+grows with the prefix and re-baselines after a collapse), keyed by the response's
 `(provider_name, provider_url, model_name)`. Because message history is append-only,
 a stable prefix means each request for that model reads back at least what the
-previous one cached, so any real shortfall is the observable signature of a
-collapse, including a partial one, where a change deep in the history moves only
-the tail of the prefix.
+previous one cached, so any real shortfall is the observable signature of a collapse,
+including a partial one, where a change deep in the history moves only the tail of
+the prefix.
 
 When a request falls short of the established prefix by more than `min_missed_ratio`
-of it (5%) and by at least `min_missed_tokens` (2,000), the monitor classifies the collapse against the
-provider's cache retention window (see below) and emits a `CacheBustWarning` unless
-the window explains it. The mark then re-baselines to what the collapsing request
-established, so an intentional bust is judged once rather than against a stale
-high-water mark, and the monitor stays quiet about the collapse until a healthy
-read-back re-stabilizes the cache. A prefix that moves on every request, so the
-provider keeps writing a cache nothing reads back, therefore warns once, not on
+of it (5%) and by at least `min_missed_tokens` (2,000), the monitor classifies the
+collapse against the provider's cache retention window (see below) and emits a
+`CacheBustWarning` unless the window explains it. The mark then re-baselines to what
+the collapsing request established, so an intentional bust is judged once rather than
+against a stale high-water mark, and the monitor stays quiet about the collapse until
+a healthy read-back re-stabilizes the cache. A prefix that moves on every request, so
+the provider keeps writing a cache nothing reads back, therefore warns once, not on
 every request.
 
 Providers report cache reads and writes in `RequestUsage.cache_read_tokens` and
@@ -111,13 +111,12 @@ health attributes treat these responses the same way.
 Marks are kept per conversation (`RunContext.conversation_id`), not per run. A run
 that continues an earlier one via `message_history` (including history that was
 serialized and loaded back, which carries the conversation id with it) is judged
-against the prefix the earlier run established, so the first request of the next
-turn is checked against what the previous turn cached. That is where a moved prefix
-most often hides: history rewritten between turns, or a tool or instruction that
-differs from one turn to the next. A run that starts a new conversation (no history,
-or `conversation_id='new'`) starts from a clean mark. The warning says whether the
-mark it compared against came from this run or from an earlier run of the
-conversation.
+against the prefix the earlier run established, so the first request of the next turn
+is checked against what the previous turn cached. That is where a moved prefix most
+often hides: history rewritten between turns, or a tool or instruction that differs
+from one turn to the next. A run that starts a new conversation (no history, or
+`conversation_id='new'`) starts from a clean mark. The warning says whether the mark
+it compared against came from this run or from an earlier run of the conversation.
 
 A continuation that comes back after the retention window has elapsed is classified
 `ttl_expired` and doesn't warn. A conversation's marks are forgotten once it has
