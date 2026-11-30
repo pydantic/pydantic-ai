@@ -16,7 +16,7 @@ from pydantic_ai.messages import CapabilityInstructionSource, InstructionDeltaPa
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.repo_context import ContextFilePart, RepoContext
 from pydantic_ai_pax.plugins import ConversationChanged, DepsT, Plugin, PluginHost, TurnEnd, TurnStart
-from pydantic_ai_pax.runtime.session import WorkspacelessCapability, supports_local_workspace
+from pydantic_ai_pax.runtime.session import supports_local_workspace
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
 
 _PATHS = TypeAdapter(list[str])
@@ -60,7 +60,7 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         if not supports_local_workspace():
             return ()
-        return (WorkspacelessCapability(self._for_run),)
+        return (self._for_run,)
 
     def get_status_segments(self) -> Sequence[StatusSegment]:
         return (lambda: 'AGENTS.md updated' if self._reloaded_in is not None else '',)

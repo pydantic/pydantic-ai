@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
@@ -182,7 +183,7 @@ def _unrecorded(messages: list[ModelMessage]) -> list[ModelMessage]:
             else part
             for part in message.parts
         ]
-        out.append(replace(message, parts=parts))  # pyright: ignore[reportArgumentType]
+        out.append(replace(message, parts=parts))
     return out
 
 
@@ -220,12 +221,12 @@ def _with_record(change: Any) -> Any:
             else part
             for part in message.parts
         ]
-        return [*messages[:index], replace(message, parts=parts), *messages[index + 1 :]]  # pyright: ignore[reportArgumentType]
+        return [*messages[:index], replace(message, parts=parts), *messages[index + 1 :]]
 
     return changed
 
 
-_UNREADABLE_RECORDS = {
+_UNREADABLE_RECORDS: dict[str, Callable[[Any], Any]] = {
     'not-a-dict': lambda record: 'record',
     'given-not-a-list': lambda record: {**record, 'given': 'digests'},
     'given-not-digests': lambda record: {**record, 'given': [1, *record['given'][1:]]},
