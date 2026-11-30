@@ -132,6 +132,8 @@ _ENV = {
     # No transcript under `~/.claude/projects/` unless `claude_agent_keep_transcripts` asks for one: a session is sent
     # its history, so nothing reads it back (verified: with this, Claude Code writes none).
     'CLAUDE_CODE_SKIP_PROMPT_HISTORY': '1',
+    # No telemetry. `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` turns it off too; this is its documented opt-out.
+    'DISABLE_TELEMETRY': '1',
     'DISABLE_AUTO_COMPACT': '1',
     'DISABLE_COMPACT': '1',
     # Pydantic AI retries a failed request itself, as `max_retries` says (verified: with this, a 529 is sent once).
@@ -676,6 +678,8 @@ class ClaudeCodeSessions:
     """Replaces the Claude Code process, for tests."""
     user_mcp_servers: dict[str, str] | None = None
     """The user's own MCP servers and claude.ai connectors, by their names in Claude Code's tool names, once found."""
+    _discovery: anyio.Lock = field(default_factory=anyio.Lock, repr=False)
+    """Held while the user's servers are found, so concurrent first requests share one discovery."""
     fork_points: dict[_ForkKey, _ForkPoint] = field(default_factory=dict[_ForkKey, _ForkPoint])
     """Where this provider's sessions ended an answer, oldest first, by the conversation, the session's config and the
     digest of the history up to it.
@@ -764,26 +768,30 @@ class ClaudeCodeSessions:
 
     async def _find_user_mcp_servers(self) -> dict[str, str]:
         """The user's own MCP servers, found once from a Claude Code process that's asked for nothing else."""
-        if self.user_mcp_servers is None:
-            options = ClaudeAgentOptions(
-                tools=[],
-                strict_mcp_config=False,
-                setting_sources=[],
-                skills=[],
-                cli_path=self.options.cli_path,
-                cwd=self.options.cwd,
-                client_app=f'pydantic-ai/{__version__}',
-                env=_ENV,
-            )
-            transport = self.transport_factory(options) if self.transport_factory is not None else None
-            client = ClaudeSDKClient(options=options, transport=transport)
-            await client.connect()
-            try:
-                servers = await _settled_mcp_servers(client)
-            finally:
-                await client.disconnect()
-            self.user_mcp_servers = {tool_name_server(name): name for name in servers}
+        async with self._discovery:
+            if self.user_mcp_servers is None:
+                self.user_mcp_servers = await self._discover_user_mcp_servers()
         return self.user_mcp_servers
+
+    async def _discover_user_mcp_servers(self) -> dict[str, str]:
+        options = ClaudeAgentOptions(
+            tools=[],
+            strict_mcp_config=False,
+            setting_sources=[],
+            skills=[],
+            cli_path=self.options.cli_path,
+            cwd=self.options.cwd,
+            client_app=f'pydantic-ai/{__version__}',
+            env=_ENV,
+        )
+        transport = self.transport_factory(options) if self.transport_factory is not None else None
+        client = ClaudeSDKClient(options=options, transport=transport)
+        await client.connect()
+        try:
+            servers = await _settled_mcp_servers(client)
+        finally:
+            await client.disconnect()
+        return {tool_name_server(name): name for name in servers}
 
     async def _inherited_servers(self, session: _Session, inherit: bool | list[str]) -> list[str]:
         """Set which of the user's own MCP servers the session offers. Returns the tools to disallow for the rest."""
@@ -829,9 +837,9 @@ class ClaudeCodeSessions:
             raise
         try:
             await session.client.connect()
-            if request.inherited_servers:
+            if session.offered_servers:
                 # Claude Code loads the user's servers and connectors in the background: without them, its first
-                # request would offer the model none of their tools.
+                # request would offer the model none of their tools. With none to offer, there's nothing to wait for.
                 await _settled_mcp_servers(session.client, expected=session.offered_servers)
             session.messages = aiter(session.client.receive_messages())
             await session.replay(messages)
