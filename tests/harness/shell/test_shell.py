@@ -1162,6 +1162,14 @@ class TestRunCommand:
             await persist_toolset.run_command(_ctx(shell_dir), 'echo "$PWD"') == f'[stdout]\n{shell_dir / "subdir"}\n'
         )
 
+    async def test_persist_cwd_save_runs_no_program_the_command_names(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path
+    ) -> None:
+        """The command can call the wrapper's save step, but can't make it run a program, which would skip `denied_commands`."""
+        ran = shell_dir / 'ran'
+        await persist_toolset.run_command(_ctx(shell_dir), f'__harness_save sh "touch {ran}"')
+        assert not ran.exists()
+
     async def test_persist_cwd_command_signals_its_own_shell(
         self, persist_toolset: ShellToolset[None], shell_dir: Path
     ) -> None:
