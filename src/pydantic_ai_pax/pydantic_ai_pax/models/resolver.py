@@ -150,11 +150,11 @@ class ModelResolver:
     async def _accounts(self, ref: ModelRef) -> 'list[Account]':
         """The accounts `@*`, or a pooled name without a profile, runs on; none for a name on one account."""
         if ref.profile == ALL:
-            if not (members := await self._pool(ref.provider)):
+            if not (members := await self._pool(ref)):
                 raise UserError(f'No {ref.provider} account is signed in. Add one with /accounts.')
             return members
         if ref.profile is None and ref.provider and self.pool_accounts():
-            members = await self._pool(ref.provider)
+            members = await self._pool(ref)
             return members if len(members) > 1 else []
         return []
 
@@ -220,12 +220,24 @@ class ModelResolver:
         value = await to_thread.run_sync(lambda: store.model_settings(name).get(setting), abandon_on_cancel=True)
         return value if isinstance(value, str) else None
 
-    async def _pool(self, provider: str) -> 'list[Account]':
-        """The provider's signed-in accounts, in `/accounts` order; none without a settings store."""
+    async def _pool(self, ref: ModelRef) -> 'list[Account]':
+        """The provider's signed-in accounts that can run `ref`, in `/accounts` order; none without a settings store.
+
+        A plugin keeps its own tokens, so `/accounts` still lists a plugin account once they are gone. Building
+        the model on it is what tells: the plugin raises `UserError` asking to sign in, and the pool skips it.
+        """
         from pydantic_ai_pax.models.accounts import pool
 
         store = self.store
-        return await to_thread.run_sync(lambda: pool(store, provider), abandon_on_cancel=True) if store else []
+        members = await to_thread.run_sync(lambda: pool(store, ref.provider), abandon_on_cancel=True) if store else []
+        return [item for item in members if item.plugin_login is None or await self._builds(item.pinned(ref.name))]
+
+    async def _builds(self, name: str) -> bool:
+        try:
+            await self._one_account(name)
+        except UserError:
+            return False
+        return True
 
     async def accounts(self, args: list[str]) -> str:
         """`/accounts`: list, add, rename, reorder, and sign out of accounts."""
