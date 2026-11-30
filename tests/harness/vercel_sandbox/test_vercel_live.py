@@ -80,7 +80,7 @@ async def _stop(client: SandboxClient, name: str) -> None:
 
 
 async def test_commands_get_their_streams_exit_code_and_a_usable_environment(client: SandboxClient) -> None:
-    """Validates the fake-encoded assumptions that `run_process` reports stdout and stderr apart with the real
+    """Validates the fake-encoded assumptions that `run_command` reports stdout and stderr apart with the real
     exit code, and that the image has what `Coder` needs: `/bin/sh`, git, Python 3, and ripgrep. A per-call
     `env` adds to the image's environment rather than replacing it, and the docs' claim that the
     sandbox's environment holds no Vercel credentials."""
@@ -110,7 +110,7 @@ async def test_large_output_is_exact(client: SandboxClient) -> None:
 
 
 async def test_output_over_the_limit_raises_with_its_preview(client: SandboxClient) -> None:
-    """Validates the fake-encoded assumption that an error the `stdout` object raises while `run_process` writes
+    """Validates the fake-encoded assumption that an error the `stdout` object raises while `run_command` writes
     to it leaves the call unwrapped, so the backend's output limit surfaces as `WorkspaceOutputLimitError`."""
     async with _owned(client) as backend:
         with pytest.raises(WorkspaceOutputLimitError) as exc_info:
@@ -120,7 +120,7 @@ async def test_output_over_the_limit_raises_with_its_preview(client: SandboxClie
 
 async def test_timeout_raises_with_the_partial_output_and_kills_the_command(client: SandboxClient) -> None:
     """Validates the fake-encoded assumptions that output printed before a client-side deadline reaches the
-    `WorkspaceTimeoutError`, and that `Process.kill()` ends the command the wrapper `exec`s."""
+    `WorkspaceTimeoutError`, and that `Command.kill()` ends the command the wrapper `exec`s."""
     marker = f'/tmp/{_unique("after-deadline")}'
     async with _owned(client) as backend:
         with pytest.raises(WorkspaceTimeoutError) as exc_info:
@@ -131,7 +131,7 @@ async def test_timeout_raises_with_the_partial_output_and_kills_the_command(clie
 
 
 async def test_a_new_sandbox_gets_its_working_dir(client: SandboxClient) -> None:
-    """Validates the fake-encoded assumption that `mkdir -p` through `run_process` makes `working_dir` on a
+    """Validates the fake-encoded assumption that `mkdir -p` through `run_command` makes `working_dir` on a
     new sandbox, so the first command can start there."""
     directory = f'/vercel/sandbox/{_unique("project")}/nested'
     async with _owned(client, working_dir=directory) as backend:
@@ -170,7 +170,7 @@ async def test_a_session_stopped_during_a_command_is_unavailable(client: Sandbox
         async def stop_once_started() -> None:
             sandbox = await client.get_sandbox(name=name)
             with anyio.fail_after(60):
-                while (await sandbox.run_process('test', ['-e', marker])).returncode != 0:
+                while (await sandbox.run_command('test', ['-e', marker])).returncode != 0:
                     await anyio.sleep(0.5)
             await sandbox.stop()
 

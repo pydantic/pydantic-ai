@@ -3,8 +3,9 @@
 The exception classes and `SandboxStatus` are the real ones from the installed SDK, so the backend's
 `isinstance`, status-code and status checks run against what production raises and reports.
 
-Commands run on the host under `host_root`, in a session of their own, as `Sandbox.run_process` runs them:
-each output chunk is written to the `stdout` and `stderr` objects as it arrives, `on_start` gets a handle
+Commands run on the host under `host_root`, in a session of their own, as `Sandbox.run_command` runs them:
+each output chunk is written as `bytes` to the binary `stdout` and `stderr` objects as it arrives (a text
+stream is refused, as the SDK refuses it), `on_start` gets a handle
 whose `kill()` sends the process group SIGKILL, and the call returns once the command exits, even while a
 background child holds its output open. Cancelling the call does not stop the command. Destroying or
 stopping a sandbox kills its commands, and a command running then fails with `SandboxStreamError`.
@@ -16,6 +17,7 @@ fails, as the SDK's handles do.
 from __future__ import annotations
 
 import asyncio
+import io
 import os
 import signal
 import subprocess
@@ -23,7 +25,7 @@ from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, BinaryIO
 
 import anyio
 import httpx2
@@ -48,7 +50,7 @@ def _raise_sink_error(readers: list[asyncio.Task[None]]) -> None:
 
 
 @dataclass
-class FakeProcess:
+class FakeCommand:
     """What `on_start` gets: the started command, killable by its process group."""
 
     process: asyncio.subprocess.Process
@@ -61,8 +63,8 @@ class FakeProcess:
 @dataclass
 class FakeCompleted:
     returncode: int
-    stdout: str | None = None
-    stderr: str | None = None
+    stdout: bytes | None = None
+    stderr: bytes | None = None
 
 
 @dataclass
@@ -76,18 +78,21 @@ class FakeSandbox:
     pending_polls: int = 0
     processes: list[asyncio.subprocess.Process] = field(default_factory=list[asyncio.subprocess.Process])
 
-    async def run_process(
+    async def run_command(
         self,
         command: str,
         args: Sequence[str] = (),
         *,
         env: dict[str, str] | None = None,
-        stdout: TextIO | None = None,
-        stderr: TextIO | None = None,
+        stdout: BinaryIO | None = None,
+        stderr: BinaryIO | None = None,
         capture_output: bool = False,
         on_start: Any = None,
         kill_after: float | None = None,
     ) -> FakeCompleted:
+        for sink in (stdout, stderr):
+            if isinstance(sink, io.TextIOBase):
+                raise TypeError('stdout and stderr must be binary streams')
         owner = self.owner
         owner.check_call()
         owner.kill_afters.append(kill_after)
@@ -105,16 +110,16 @@ class FakeSandbox:
         )
         self.processes.append(process)
         if on_start is not None:
-            on_start(FakeProcess(process))
+            on_start(FakeCommand(process))
         assert process.stdout is not None and process.stderr is not None
-        captured: dict[str, list[str]] = {'stdout': [], 'stderr': []}
+        captured: dict[str, list[bytes]] = {'stdout': [], 'stderr': []}
 
-        async def read(pipe: asyncio.StreamReader, name: str, sink: TextIO | None) -> None:
+        async def read(pipe: asyncio.StreamReader, name: str, sink: BinaryIO | None) -> None:
             while data := await pipe.read(65536):
-                text = data.decode(errors='replace')
-                captured[name].append(text)
+                captured[name].append(data)
                 if sink is not None:
-                    sink.write(text)
+                    sink.write(data)
+                    sink.flush()
 
         readers = [
             asyncio.create_task(read(process.stdout, 'stdout', stdout)),
@@ -135,7 +140,7 @@ class FakeSandbox:
         assert process.returncode is not None
         if not capture_output:
             return FakeCompleted(process.returncode)
-        return FakeCompleted(process.returncode, ''.join(captured['stdout']), ''.join(captured['stderr']))
+        return FakeCompleted(process.returncode, b''.join(captured['stdout']), b''.join(captured['stderr']))
 
     async def destroy(self) -> None:
         self.owner.check_call()
@@ -231,9 +236,9 @@ class FakeVercel:
         self.call_error: Exception | None = None
         # Raised by the next `get_sandbox` lookups, in order.
         self.get_errors: list[Exception] = []
-        # The `kill_after` each `run_process` was given.
+        # The `kill_after` each `run_command` was given.
         self.kill_afters: list[float | None] = []
-        # Raised by every `run_process` while set.
+        # Raised by every `run_command` while set.
         self.run_error: Exception | None = None
         self.close_error: Exception | None = None
 

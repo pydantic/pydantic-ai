@@ -1,7 +1,8 @@
 """A [Vercel Sandbox](https://vercel.com/docs/vercel-sandbox) behind Pydantic AI's `WorkspaceBackend` protocol.
 
-SDK behavior read from the source of `vercel-sandbox` 0.10.0 on 2026-11-02. Re-check these against
-<https://github.com/vercel/sandbox> before changing acquisition, command, or error handling:
+SDK behavior read from the source of `vercel-sandbox` 0.10.0 on 2026-11-02, and re-checked against 1.2.0 on
+2026-11-30. Re-check these against <https://github.com/vercel/sandbox> before changing acquisition, command, or
+error handling:
 
 - A sandbox is identified by its `name`, unique in its Vercel project. `SandboxClient.get_or_create_sandbox`
   returns the sandbox of that name, or creates it and waits until it runs, so a create retried under the same
@@ -9,10 +10,12 @@ SDK behavior read from the source of `vercel-sandbox` 0.10.0 on 2026-11-02. Re-c
 - A persistent sandbox (Vercel's default) is snapshotted when its session ends, by `stop()` or its
   `execution_time_limit`, and the SDK resumes it on the next call. A sandbox created with `persistent=False`
   cannot be resumed once its session ends.
-- `Sandbox.run_process(command, args)` runs an argv, not a shell line, writes each output chunk to the
-  `stdout` and `stderr` objects as it arrives, and hands `on_start` a `Process` whose `kill()` sends SIGKILL.
-  It resumes a stopped sandbox and replays the call only if the process never started.
-- The SDK decodes output as UTF-8 with `errors='replace'`.
+- `Sandbox.run_command(command, args)` runs an argv, not a shell line, writes each output chunk as `bytes` to
+  the binary `stdout` and `stderr` objects as it arrives (it refuses text streams), and hands `on_start` a
+  `Command` whose `kill()` sends SIGKILL. It resumes a stopped sandbox and replays the call only if the process
+  never started. An exception raised by a stream's `write` propagates out of `run_command`.
+- Output is `bytes`, both streamed and in `CompletedCommand`; the backend decodes it as UTF-8 with
+  `errors='replace'`.
 - `SandboxClient.create()` does no I/O; it reads `VERCEL_OIDC_TOKEN`, or `VERCEL_TOKEN` with `VERCEL_TEAM_ID`
   and `VERCEL_PROJECT_ID`, on its first request, raising `SandboxCredentialsError` when neither is set.
   The API answers refused credentials with a 401 or 403 `SandboxApiError` and a missing sandbox with a 404.
@@ -39,6 +42,7 @@ from typing import TYPE_CHECKING
 
 import anyio
 import anyio.lowlevel
+from typing_extensions import Buffer
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.workspaces import (
@@ -61,7 +65,7 @@ from pydantic_ai_harness._workspace_provider import (
 )
 
 if TYPE_CHECKING:
-    from vercel.sandbox import Process, Sandbox, SandboxClient
+    from vercel.sandbox import Command, Sandbox, SandboxClient
 
     from pydantic_ai.workspaces import WorkspaceCommand
 
@@ -198,7 +202,7 @@ async def _mapped_errors(
     *,
     client: SandboxClient | None = None,
     name: str | None = None,
-    started: Sequence[Process] = (),
+    started: Sequence[Command] = (),
 ) -> AsyncGenerator[None]:
     """Raise the protocol's typed failure for a Vercel SDK error, and let the backend's own failures through.
 
@@ -253,7 +257,7 @@ async def destroy_sandbox(client: SandboxClient | None, name: str) -> None:
             await _close_quietly(owned)
 
 
-class _Output(io.StringIO):
+class _Output(io.BytesIO):
     """One of a command's output streams, bounded with its sibling by `_MAX_OUTPUT_BYTES` across both."""
 
     def __init__(self, sizes: list[int]) -> None:
@@ -261,12 +265,16 @@ class _Output(io.StringIO):
         # Shared with the sibling stream: the byte count of both.
         self._sizes = sizes
 
-    def write(self, s: str, /) -> int:
-        written = super().write(s)
-        self._sizes[0] += len(s.encode(errors='replace'))
+    def write(self, buffer: Buffer, /) -> int:
+        written = super().write(buffer)
+        self._sizes[0] += written
         if self._sizes[0] > _MAX_OUTPUT_BYTES:
             raise _OutputOverflow
         return written
+
+    def text(self) -> str:
+        # Decoded whole, so a character split across two chunks comes out intact.
+        return self.getvalue().decode(errors='replace')
 
 
 def _preview(text: str) -> str:
@@ -451,11 +459,11 @@ class VercelSandboxBackend(WorkspaceBackend, SupportsCommands):
         with anyio.CancelScope(shield=True):
             async with _mapped_errors(f'Could not create working_dir {directory!r}', client=client, name=sandbox.name):
                 with anyio.fail_after(_REQUEST_TIMEOUT):
-                    result = await sandbox.run_process('mkdir', ['-p', '--', directory], capture_output=True)
+                    result = await sandbox.run_command('mkdir', ['-p', '--', directory], capture_output=True)
             if result.returncode != 0:
                 raise WorkspaceError(
                     f'Could not create working_dir {directory!r} in Vercel sandbox {sandbox.name}: '
-                    f'{(result.stderr or "").strip()}'
+                    f'{(result.stderr or b"").decode(errors="replace").strip()}'
                 )
             self._working_dir_pending = False
 
@@ -537,21 +545,21 @@ class VercelSandboxBackend(WorkspaceBackend, SupportsCommands):
             client, sandbox = await self._acquire()
             sizes = [0]
             stdout, stderr = _Output(sizes), _Output(sizes)
-            started: list[Process] = []
+            started: list[Command] = []
 
             async def kill() -> None:
                 if started:
                     await started[0].kill()
 
             def output() -> tuple[str, str]:
-                return stdout.getvalue(), stderr.getvalue()
+                return stdout.text(), stderr.text()
 
             async with command_deadline(timeout, stop=kill, output=output):
                 async with _mapped_errors(
                     'Could not run the command', client=client, name=sandbox.name, started=started
                 ):
                     try:
-                        completed = await sandbox.run_process(
+                        completed = await sandbox.run_command(
                             '/bin/sh',
                             ['-c', _WRAPPER, 'sh', self._working_dir or '', self._missing_cwd_marker, *argv],
                             env={**self._env, **(env or {})},
@@ -567,8 +575,8 @@ class VercelSandboxBackend(WorkspaceBackend, SupportsCommands):
                         raise WorkspaceOutputLimitError(
                             _OUTPUT_LIMIT_MESSAGE,
                             limit=_MAX_OUTPUT_BYTES,
-                            stdout=_preview(stdout.getvalue()),
-                            stderr=_preview(stderr.getvalue()),
+                            stdout=_preview(stdout.text()),
+                            stderr=_preview(stderr.text()),
                         ) from None
             out, err = output()
             if completed.returncode == 125 and not out and err == self._missing_cwd_marker:
