@@ -268,7 +268,7 @@ limits = SpendLimits(budgets=[Budget(usd=Decimal('100'), window='day')], store=s
 
 `RedisClient` is a protocol of the two coroutines the store uses, so any compatible client works and the harness adds no dependency.
 
-Amounts are integer billionths of a dollar, so counters don't drift with rounding error over many requests, and a key holds up to about $9.22 billion. One script applies every window of a response, so no client sees it half-applied. A write that errors has an unknown outcome, since the connection can drop after the write landed, and nothing retries it.
+Amounts are integer billionths of a dollar, so counters don't drift with rounding error over many requests, and a key holds up to about $9.22 billion. One script applies every window of a response, so no client sees it half-applied, unless a counter overflows, which keeps the windows already applied. A write that errors has an unknown outcome, since the connection can drop after the write landed, and nothing retries it.
 
 Keys are `{prefix}:budget-key`. The braces are a Redis Cluster hash tag, which puts all of a store's keys in one slot so one script can update several. An empty `prefix`, or one containing a brace, is refused. `BudgetStatus.key` omits the prefix.
 
