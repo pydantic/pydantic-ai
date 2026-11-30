@@ -99,6 +99,10 @@ class BuiltInEngineSuite(HarnessDurableEngineSuite):
             return None
         return case.durable_steps.dbos if self.durable_steps == 'dbos' else case.durable_steps.temporal
 
+    def expected_requests(self, name: str) -> Mapping[str, int] | None:
+        case = CASES.get(name)
+        return None if case is None or case.calls is None else Counter(case.durable_steps.requests)
+
     def model_request_unit(self, name: str) -> str | None:
         case = CASES.get(name)
         requested, streamed = self.model_request_units

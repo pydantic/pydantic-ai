@@ -52,6 +52,7 @@ from .shell import Shell
 from .step_persistence import InMemoryStepStore, StepPersistence
 from .tool_bridge import ToolBridge
 from .tool_budgets import ToolBudgets
+from .work_log import InMemoryWorkLogStore, WorkLog
 
 __all__ = ('CALLS', 'HarnessDurableEngineSuite')
 
@@ -285,6 +286,14 @@ CALLS: Mapping[str, Calls] = {
     'ToolBudgets': Calls(_ECHO, build=_with_echo(ToolBudgets)),
     # It declares durable operations and no default id, so a durable agent needs one given.
     'ToolGuardrail': Calls(_ECHO, build=_with_echo(lambda: ToolGuardrail(id='tool_guardrail'))),
+    'WorkLog': Calls(
+        (
+            ('search_work_log', {'query': 'tabs'}),
+            # An unknown entry asks the model to retry, which the operation records as data.
+            ('read_work_log', {'seq': 1}),
+        ),
+        build=lambda _: [WorkLog[None](InMemoryWorkLogStore())],
+    ),
 }
 """The calls that run each Pydantic AI Harness capability's tools offline, keyed by capability class name."""
 
@@ -303,12 +312,30 @@ _COUNTED_METHODS: tuple[tuple[str, type, str], ...] = (
 """The store methods `HarnessDurableEngineSuite` counts, each under its key: the requests a recovered run must not
 make again."""
 
+_SEQUENCED_METHODS: tuple[tuple[str, type, str], ...] = (
+    # A read of an unknown entry reads the log again to name the valid range, so each read is its own request.
+    ('work_log.read', InMemoryWorkLogStore, 'read'),
+)
+"""The store methods `HarnessDurableEngineSuite` counts under a key per call, `<key>.1`, `<key>.2` and so on: a run
+that makes them in turn makes each once."""
+
 
 def _counting(key: str, method: Callable[P, T]) -> Callable[P, T]:
     """`method`, counting each call in the suite's own counts under `key`, when its request starts."""
 
     def counting(*args: P.args, **kwargs: P.kwargs) -> T:
         _SUITE_COUNTS[key] += 1
+        return method(*args, **kwargs)
+
+    return counting
+
+
+def _counting_each(key: str, method: Callable[P, T]) -> Callable[P, T]:
+    """`method`, counting each call in the suite's own counts under a key of its own: `<key>.<n>` for the `n`th."""
+
+    def counting(*args: P.args, **kwargs: P.kwargs) -> T:
+        made = sum(1 for counted in _SUITE_COUNTS if counted.startswith(f'{key}.'))
+        _SUITE_COUNTS[f'{key}.{made + 1}'] += 1
         return method(*args, **kwargs)
 
     return counting
@@ -333,3 +360,5 @@ class HarnessDurableEngineSuite(DurableEngineSuite):
         """
         for key, owner, method in _COUNTED_METHODS:
             monkeypatch.setattr(owner, method, _counting(key, getattr(owner, method)))
+        for key, owner, method in _SEQUENCED_METHODS:
+            monkeypatch.setattr(owner, method, _counting_each(key, getattr(owner, method)))
