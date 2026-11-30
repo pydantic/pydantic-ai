@@ -437,6 +437,25 @@ def test_two_with_one_id_and_different_instructions_raise() -> None:
         Agent(TestModel(), capabilities=[ModelInstructions({'*': 'One.'}), ModelInstructions({'*': 'Two.'})])
 
 
+def test_two_with_one_id_and_different_functions_raise() -> None:
+    """Two different functions under one id would shadow each other, so they disagree too."""
+
+    def first(ctx: RunContext[None]) -> str:
+        return 'One.'  # pragma: no cover
+
+    def second(ctx: RunContext[None]) -> str:
+        return 'Two.'  # pragma: no cover
+
+    with pytest.raises(
+        UserError, match="used by multiple `ModelInstructions` capabilities that disagree on 'instructions'"
+    ):
+        Agent(
+            TestModel(),
+            deps_type=type(None),
+            capabilities=[ModelInstructions[None](first), ModelInstructions[None](second)],
+        )
+
+
 def test_two_with_one_id_and_reordered_patterns_raise() -> None:
     """The first matching pattern wins, so the same patterns in another order are different instructions."""
     with pytest.raises(
