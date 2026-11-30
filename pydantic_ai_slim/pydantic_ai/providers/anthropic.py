@@ -369,12 +369,14 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
         definitions = schema.get('definitions')
         outside = {key: value for key, value in schema.items() if key != 'definitions'}
         defs = outside.get('$defs', {})
+        as_written: JsonSchema | None = None
         if (
             strict is True
             and is_str_dict(definitions)
             and is_str_dict(defs)
             and any(self._refs_into_definitions(outside, definitions))
         ):
+            as_written = schema
             defs = dict(defs)
             targets: dict[str, str] = {}
             for name, definition in definitions.items():
@@ -393,6 +395,8 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
             prefer_inlined_defs=prefer_inlined_defs,
             simplify_nullable_unions=simplify_nullable_unions,
         )
+        self._definitions_as_written = as_written
+        """The schema as given, when its `definitions` were moved under `$defs`, for `walk()` to fall back to."""
 
     def walk(self) -> JsonSchema:
         schema = super().walk()
@@ -405,12 +409,22 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
         # https://github.com/pydantic/pydantic-ai/issues/3541
         self.is_strict_compatible = self.strict is True  # not compatible when strict is False/None
 
-        if self.strict is True:
-            from anthropic import transform_schema
-
-            return transform_schema(schema)
-        else:
+        if self.strict is not True:
             return schema
+
+        from anthropic import transform_schema
+
+        if (as_written := self._definitions_as_written) is None:
+            return transform_schema(schema)
+        try:
+            return transform_schema(schema)
+        except (ValueError, TypeError):
+            # `transform_schema()` rejects a moved entry it can't type, such as `{}`, which main never sent under
+            # `$defs`. Main left `definitions` for it to fold into the description, and Anthropic accepts the dangling
+            # `$ref`s that leaves in a tool sent without `strict`, so transform the schema as written, as main did.
+            self.schema, self.defs = as_written, deepcopy(as_written.get('$defs', {}))
+            self._definitions_as_written = None
+            return transform_schema(super().walk())
 
     @staticmethod
     def _refs_into_definitions(

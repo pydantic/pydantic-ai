@@ -515,6 +515,43 @@ def test_strict_true_unreferenced_draft07_definitions():
     )
 
 
+def test_strict_true_referenced_untyped_draft07_definition():
+    """With strict=True, a referenced `definitions` entry `transform_schema()` can't type is transformed as on main.
+
+    Under `$defs`, `transform_schema()` rejects `{}`. Main left `definitions` for it to fold into the description, and
+    Anthropic accepts the dangling `$ref` that leaves in a tool the model gets without `strict`, so that output stays.
+    """
+    schema: dict[str, Any] = {
+        'type': 'object',
+        'properties': {'value': {'$ref': '#/definitions/Anything'}},
+        'required': ['value'],
+        'definitions': {'Anything': {}},
+    }
+
+    assert AnthropicJsonSchemaTransformer(schema, strict=True).walk() == snapshot(
+        {
+            'type': 'object',
+            'properties': {'value': {'$ref': '#/definitions/Anything'}},
+            'additionalProperties': False,
+            'required': ['value'],
+            'description': "{definitions: {'Anything': {}}}",
+        }
+    )
+
+
+def test_strict_true_draft07_definitions_fallback_raises_main_error():
+    """When the schema as written fails `transform_schema()` too, the fallback raises the error main raises."""
+    schema: dict[str, Any] = {
+        'type': 'object',
+        'properties': {'value': {'$ref': '#/definitions/Anything'}, 'extra': {}},
+        'required': ['value', 'extra'],
+        'definitions': {'Anything': {}},
+    }
+
+    with pytest.raises(ValueError, match="Schema must have a 'type', 'anyOf', 'oneOf', or 'allOf' field"):
+        AnthropicJsonSchemaTransformer(schema, strict=True).walk()
+
+
 @pytest.mark.parametrize('strict', [False, None])
 def test_draft07_definitions_kept_without_strict(strict: bool | None):
     """Without strict=True, a root draft-07 `definitions` is left as written."""
