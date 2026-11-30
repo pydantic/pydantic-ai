@@ -649,7 +649,16 @@ GEMINI_IMAGES = [
         ),
         pytest.param(
             _groq,
-            ({'image': True, 'document': False, 'document_media_types': ALL_DOCUMENTS, 'audio': False, 'video': False}),
+            (
+                {
+                    'image': True,
+                    'document': False,
+                    'document_media_types': ALL_DOCUMENTS,
+                    'audio': False,
+                    'video': False,
+                    'image_media_types': COMMON_IMAGES,
+                }
+            ),
             marks=pytest.mark.skipif(not groq_available(), reason='groq not installed'),
             id='groq',
         ),

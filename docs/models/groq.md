@@ -95,6 +95,10 @@ Other Groq models raise a [`UserError`][pydantic_ai.exceptions.UserError] for `N
 
 Groq can't combine `json_schema` with function tools, so `NativeOutput` on an agent with function tools raises a [`UserError`][pydantic_ai.exceptions.UserError] before the request is sent. Use the default [`ToolOutput`][pydantic_ai.output.ToolOutput] instead.
 
+## Image input {#image-input}
+
+Groq reads JPEG, PNG, GIF and WebP images on the models that take images, and answers other types, such as HEIC, AVIF, BMP and TIFF, with an error. An image of another type that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance).
+
 ## Service tier
 
 Groq supports controlling the [service tier](https://console.groq.com/docs/service-tiers) to trade off throughput and reliability.
