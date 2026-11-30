@@ -12,6 +12,7 @@ import textwrap
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -266,20 +267,55 @@ def test_modules_with_two_classes_for_one_name_raise(write_module: ModuleWriter)
         get_capability_registry(namespace=CapabilityNamespace(modules=[first, second]))
 
 
-def test_higher_tiers_override_lower_ones_and_built_ins(write_module: ModuleWriter):
-    module = _capability_module(write_module, 'ns_tiers', 'Thinking')
+def _install_entry_points(tmp_path: Path, dist: str, group: str, entries: str) -> None:
+    """Install a distribution whose metadata registers `entries` in the entry point `group`."""
+    dist_info = tmp_path / f'{dist}-0.0.0.dist-info'
+    dist_info.mkdir()
+    (dist_info / 'METADATA').write_text(f'Metadata-Version: 2.1\nName: {dist}\nVersion: 0.0.0\n')
+    (dist_info / 'entry_points.txt').write_text(f'[{group}]\n{entries}\n')
+    importlib.invalidate_caches()
 
-    by_name = get_capability_registry(namespace=CapabilityNamespace(names={'Thinking': f'{module}:Thinking'}))
-    assert by_name['Thinking'].__module__ == module
+
+def test_higher_tiers_override_lower_ones_and_built_ins(write_module: ModuleWriter, tmp_path: Path):
+    from_modules = _capability_module(write_module, 'ns_tier_modules', 'Thinking')
+    from_entry_points = _capability_module(write_module, 'ns_tier_entry_points', 'Thinking')
+    from_names = _capability_module(write_module, 'ns_tier_names', 'Thinking')
+    _install_entry_points(tmp_path, 'ns_tiers', 'pydantic_ai_tests.tiers', f'Thinking = {from_entry_points}:Thinking')
 
     @dataclass
-    class Thinking(AbstractCapability):  # shadows the built-in on purpose
-        pass
+    class TypedThinking(AbstractCapability):
+        @classmethod
+        def get_serialization_name(cls) -> str:
+            return 'Thinking'
 
-    by_type = get_capability_registry(
-        namespace=CapabilityNamespace(types=[Thinking], names={'Thinking': f'{module}:Thinking'})
-    )
-    assert by_type['Thinking'] is Thinking
+    # One name at every tier, removed from the top one at a time: each step shows the next tier winning.
+    tiers: dict[str, Any] = {
+        'types': [TypedThinking],
+        'names': {'Thinking': f'{from_names}:Thinking'},
+        'entry_points': 'pydantic_ai_tests.tiers',
+        'modules': [from_modules],
+    }
+    winners = [TypedThinking, from_names, from_entry_points, from_modules, Thinking]
+    for winner in winners:
+        resolved = get_capability_registry(namespace=CapabilityNamespace(**tiers))['Thinking']
+        if isinstance(winner, str):
+            assert resolved.__module__ == winner
+        else:
+            assert resolved is winner
+        if tiers:
+            del tiers[next(iter(tiers))]
+
+
+def test_identical_targets_under_one_name_are_one_capability(write_module: ModuleWriter, tmp_path: Path):
+    module = _capability_module(write_module, 'ns_shared')
+    for dist in ('ns_shared_first', 'ns_shared_second'):
+        _install_entry_points(tmp_path, dist, 'pydantic_ai_tests.shared', f'Greeting = {module}:Greeting')
+    reexporting = write_module('ns_shared_reexport', f"from {module} import Greeting\n\n__all__ = ['Greeting']\n")
+
+    by_entry_points = get_capability_registry(namespace=CapabilityNamespace(entry_points='pydantic_ai_tests.shared'))
+    assert by_entry_points['Greeting'].__module__ == module
+    by_modules = get_capability_registry(namespace=CapabilityNamespace(modules=[module, reexporting]))
+    assert by_modules['Greeting'].__module__ == module
 
 
 def test_custom_capability_types_and_namespace_types_share_a_tier():

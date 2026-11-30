@@ -340,7 +340,7 @@ class _CapabilityRegistry(Mapping[str, 'type[AbstractCapability[Any]]']):
 
     def __contains__(self, name: object) -> bool:
         # `Mapping.__contains__` would look the name up, importing its target.
-        return name in self._entries and not isinstance(self._entries[name], _Clash)
+        return isinstance(name, str) and name in self._entries and not isinstance(self._entries[name], _Clash)
 
     def __iter__(self) -> Iterator[str]:
         return (name for name, entry in self._entries.items() if not isinstance(entry, _Clash))
@@ -454,7 +454,8 @@ def get_capability_registry(
                 # `module:attr` without any `[extras]` suffix, which `EntryPoint.load()` ignores too.
                 [
                     # An entry point can name a bare module, which then fails as "not a capability".
-                    (ep.name, ep.module if ep.attr is None else f'{ep.module}:{ep.attr}')
+                    # typeshed types `attr` as `str`, but it is `None` for a bare module.
+                    (ep.name, f'{ep.module}:{ep.attr}' if ep.attr else ep.module)
                     for ep in importlib.metadata.entry_points(group=namespace.entry_points)
                 ],
                 f'the `{namespace.entry_points}` entry points',
