@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "`CallToolResult` gains a `tool_return_with_raw_content` variant, emitted only for a `ToolReturn` whose `content` holds an item that isn't `UserContent`. A worker on an earlier release can't decode that variant, but a run with such content fails the same way on every release (#14920), so no run that succeeds today is affected. Every other tool result keeps its existing recorded shape, so existing histories and caches load unchanged.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/14921"
+}
