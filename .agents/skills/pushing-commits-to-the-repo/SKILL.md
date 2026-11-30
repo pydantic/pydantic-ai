@@ -724,13 +724,16 @@ maintainers run them, not something this repo can show you.
     the run once. If the re-run also ends with no verdict, stop and hand the PR back with both runs.
   - `Review analysis did not produce an accepted result.` or `Review publication withheld:`: the run
     failed or was withheld, and posts no review. Stop and hand the PR back with the run.
-  - `This review attempt failed:`: pydanty retries the run on its own, and the retry posts its own
-    status comment. Keep waiting.
+  - `This review attempt failed:`: pydanty retried the run on its own and kept `pydanty:is-working`
+    set until the retry ended. Read the verdict from the newest status comment, the retry's, and act
+    on that.
   - Any other verdict: pydanty requests changes in a review, except on a PR pydanty opened.
 
   `pydanty:review-branch` can also defer without reviewing: it adds `pydanty:rb-pending` on red or
   conflicted CI and retries on its own, so fix CI rather than re-applying. If the run has neither
-  ended nor deferred at 2 hours 30 minutes, stop and hand the PR back saying the run has not reported.
+  ended nor deferred at 2 hours 30 minutes, check for a newer pydanty status comment. A retry's
+  comment restarts the 2 hours 30 minutes. Otherwise stop and hand the PR back saying the run has
+  not reported.
 - **A pydanty remediation commit is a new HEAD.** Fast-forward before acting on the verdict, or you
   will read a head behind the PR. Then treat it as the loop preamble requires of any head change:
   capture the new SHA and restart the loop against it. Classify the remediation delta under the pre-push gate above.
