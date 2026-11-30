@@ -2508,7 +2508,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
 
     @contextmanager
-    def override(  # noqa: C901
+    def override(
         self,
         *,
         name: str | _utils.Unset = _utils.UNSET,
@@ -2564,15 +2564,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # A bare `int` overrides both budgets; a partial `retries={'tools': ...}` / `{'output': ...}`
         # dict overrides only the named budget, so an unset budget still falls through to the run
         # kwarg, spec, or agent default.
-        override_output_retries: int | _utils.Unset
-        override_tool_retries: int | _utils.Unset
-        if _utils.is_set(retries):
-            retry_overrides = _normalize_agent_retry_overrides(retries)
-            override_output_retries = retry_overrides.get('output', _utils.UNSET)
-            override_tool_retries = retry_overrides.get('tools', _utils.UNSET)
-        else:
-            override_output_retries = _utils.UNSET
-            override_tool_retries = _utils.UNSET
+        retry_overrides: AgentRetries = _normalize_agent_retry_overrides(retries) if _utils.is_set(retries) else {}
+        override_output_retries: int | _utils.Unset = retry_overrides.get('output', _utils.UNSET)
+        override_tool_retries: int | _utils.Unset = retry_overrides.get('tools', _utils.UNSET)
 
         resolved = self._resolve_spec(spec)
 
@@ -2592,20 +2586,13 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         # Apply spec values as defaults where explicit params are not set
         if resolved is not None:
-            if not _utils.is_set(name) and resolved.name is not None:
-                name = resolved.name
-            if not _utils.is_set(model) and resolved.model is not None:
-                model = resolved.model
-            if not _utils.is_set(instructions) and resolved.instructions:
-                instructions = resolved.instructions
-            if not _utils.is_set(model_settings) and resolved.model_settings is not None:
-                model_settings = resolved.model_settings
-            if not _utils.is_set(metadata) and resolved.metadata is not None:
-                metadata = resolved.metadata
-            if not _utils.is_set(override_output_retries) and resolved.output_retries is not None:
-                override_output_retries = resolved.output_retries
-            if not _utils.is_set(override_tool_retries) and resolved.tool_retries is not None:
-                override_tool_retries = resolved.tool_retries
+            name = self._spec_default(name, resolved.name)
+            model = self._spec_default(model, resolved.model)
+            instructions = self._spec_default(instructions, resolved.instructions or None)
+            model_settings = self._spec_default(model_settings, resolved.model_settings)
+            metadata = self._spec_default(metadata, resolved.metadata)
+            override_output_retries = self._spec_default(override_output_retries, resolved.output_retries)
+            override_tool_retries = self._spec_default(override_tool_retries, resolved.tool_retries)
 
         # Resolve every value that can raise before the first `ContextVar.set()` below: the sets run before
         # the `try` that resets them, so a raise between two sets would leave the earlier ones in force.
@@ -2619,104 +2606,44 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             _instructions.normalize_instructions(instructions) if _utils.is_set(instructions) else _utils.UNSET
         )
 
-        workspace_token = (
-            self._override_workspace.set(
-                _utils.Some(cast(WorkspaceBackend | Workspace | WorkspaceRef | Literal['new'], workspace))
-            )
-            if _utils.is_set(workspace)
-            else None
-        )
-
-        if _utils.is_set(name):
-            name_token = self._override_name.set(_utils.Some(name))
-        else:
-            name_token = None
-
-        if _utils.is_set(deps):
-            deps_token = self._override_deps.set(_utils.Some(deps))
-        else:
-            deps_token = None
-
-        model_token = self._override_model.set(_utils.Some(override_model)) if _utils.is_set(override_model) else None
-
-        if _utils.is_set(toolsets):
-            toolsets_token = self._override_toolsets.set(_utils.Some(toolsets))
-        else:
-            toolsets_token = None
-
-        if _utils.is_set(tools):
-            tools_token = self._override_tools.set(_utils.Some(tools))
-        else:
-            tools_token = None
-
-        if _utils.is_set(native_tools):
-            native_tools_token = self._override_native_tools.set(_utils.Some(native_tools))
-        else:
-            native_tools_token = None
-
-        instructions_token = (
-            self._override_instructions.set(_utils.Some(normalized_instructions))
-            if _utils.is_set(normalized_instructions)
-            else None
-        )
-
-        if _utils.is_set(metadata):
-            metadata_token = self._override_metadata.set(_utils.Some(metadata))
-        else:
-            metadata_token = None
-
-        if _utils.is_set(model_settings):
-            model_settings_token = self._override_model_settings.set(_utils.Some(model_settings))
-        else:
-            model_settings_token = None
-
-        if _utils.is_set(override_output_retries):
-            output_retries_token = self._override_output_retries.set(_utils.Some(override_output_retries))
-        else:
-            output_retries_token = None
-
-        if _utils.is_set(override_tool_retries):
-            tool_retries_token = self._override_tool_retries.set(_utils.Some(override_tool_retries))
-        else:
-            tool_retries_token = None
-
         # Set capability from spec, replacing the agent's existing root capability.
         # Auto-inject infrastructure capabilities since the override replaces
         # (not merges with) the agent's root capability.
-        if override_capability is not None:
-            cap_token = self._override_root_capability.set(_utils.Some((override_capability, injected)))
-        else:
-            cap_token = None
+        root_capability = (override_capability, injected) if override_capability is not None else _utils.UNSET
 
+        resets = (
+            self._set_override(self._override_workspace, workspace),
+            self._set_override(self._override_name, name),
+            self._set_override(self._override_deps, deps),
+            self._set_override(self._override_model, override_model),
+            self._set_override(self._override_toolsets, toolsets),
+            self._set_override(self._override_tools, tools),
+            self._set_override(self._override_native_tools, native_tools),
+            self._set_override(self._override_instructions, normalized_instructions),
+            self._set_override(self._override_metadata, metadata),
+            self._set_override(self._override_model_settings, model_settings),
+            self._set_override(self._override_output_retries, override_output_retries),
+            self._set_override(self._override_tool_retries, override_tool_retries),
+            self._set_override(self._override_root_capability, root_capability),
+        )
         try:
             yield
         finally:
-            if workspace_token is not None:
-                self._override_workspace.reset(workspace_token)
-            if name_token is not None:
-                self._override_name.reset(name_token)
-            if deps_token is not None:
-                self._override_deps.reset(deps_token)
-            if model_token is not None:
-                self._override_model.reset(model_token)
-            if toolsets_token is not None:
-                self._override_toolsets.reset(toolsets_token)
-            if tools_token is not None:
-                self._override_tools.reset(tools_token)
-            if native_tools_token is not None:
-                self._override_native_tools.reset(native_tools_token)
-            if instructions_token is not None:
-                self._override_instructions.reset(instructions_token)
-            if metadata_token is not None:
-                self._override_metadata.reset(metadata_token)
-            if model_settings_token is not None:
-                self._override_model_settings.reset(model_settings_token)
-            if output_retries_token is not None:
-                self._override_output_retries.reset(output_retries_token)
-            if tool_retries_token is not None:
-                self._override_tool_retries.reset(tool_retries_token)
-            if cap_token is not None:
-                self._override_root_capability.reset(cap_token)
+            for reset in resets:
+                reset()
+
+    @staticmethod
+    def _spec_default(value: T | _utils.Unset, spec_value: T | None) -> T | _utils.Unset:
+        """`value` when it is set, else the spec's value when the spec has one, else unset."""
+        return spec_value if not _utils.is_set(value) and spec_value is not None else value
+
+    @staticmethod
+    def _set_override(var: ContextVar[_utils.Option[T]], value: T | _utils.Unset) -> Callable[[], None]:
+        """Set `var` to `value` when it is set, and return what undoes that."""
+        if not _utils.is_set(value):
+            return lambda: None
+        token = var.set(_utils.Some(value))
+        return functools.partial(var.reset, token)
 
     @overload
     def instructions(
