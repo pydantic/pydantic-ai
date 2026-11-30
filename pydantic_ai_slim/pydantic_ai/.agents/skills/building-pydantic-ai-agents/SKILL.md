@@ -77,7 +77,7 @@ import random
 from pydantic_ai import Agent, RunContext
 
 agent = Agent(
-    'google:gemini-3-flash-preview',
+    'google:gemini-4-hydrogen',
     name='dice_game_agent',
     deps_type=str,
     instructions=(
@@ -118,12 +118,12 @@ class CityLocation(BaseModel):
     country: str
 
 
-agent = Agent('google:gemini-3-flash-preview', name='city_location_agent', output_type=CityLocation)
+agent = Agent('google:gemini-4-hydrogen', name='city_location_agent', output_type=CityLocation)
 result = agent.run_sync('Where were the olympics held in 2012?')
 print(result.output)
 #> city='London' country='United Kingdom'
 print(result.usage)
-#> RunUsage(cost=Decimal('0.0000525'), input_tokens=57, output_tokens=8, requests=1)
+#> RunUsage(cost=Decimal('0.0001455'), input_tokens=57, output_tokens=8, requests=1)
 ```
 
 ### Dependency Injection
@@ -214,7 +214,7 @@ async def log_request(ctx: RunContext, request_context: ModelRequestContext) -> 
 agent = Agent('openai:gpt-5.2', name='hooks_agent', capabilities=[hooks])
 ```
 
-For a custom capability hook that performs I/O under Temporal, DBOS, or Prefect, mark a fixed method with `@durable_operation(name='...')`. The required name becomes part of persisted durable-unit names, so keep it stable even if the Python method is renamed. For dynamically contributed handlers, return them from `get_durable_operations()` and invoke a typed handle with `ctx.durable_operation(self, name, handler)`. Always set a stable capability `id`; without a durability capability both forms call the original async handler directly. Arguments and results must be serializable like durable tool inputs and outputs.
+For a custom capability hook that performs I/O under Temporal, DBOS, or Prefect, mark a fixed method with `@durable_operation(name='...')`. The required name becomes part of persisted durable-unit names, so keep it stable even if the Python method is renamed. Always set a stable capability `id`; without a durability capability the method calls the original async handler directly. Arguments and results must be serializable like durable tool inputs and outputs.
 
 ### Define Agent from YAML Spec
 
@@ -476,6 +476,7 @@ Load only the most relevant reference first. Read additional references only if 
 | Call the model directly, expose A2A, use durable execution, embeddings, image generation, evals, or third-party integrations | [Orchestration and Integrations](./references/ORCHESTRATION-AND-INTEGRATIONS.md) |
 | Compare abstractions, output modes, decorators, or model-string patterns | [Architecture and Decision Guide](./references/ARCHITECTURE.md) |
 | See how open source projects structure a large Pydantic AI system, or find a library that builds on Pydantic AI | [Built with Pydantic AI](https://pydantic.dev/docs/ai/overview/built-with/): each entry says what the project runs on Pydantic AI, grouped by kind of system |
+| Use Pydantic AI Harness capabilities (compaction strategies, spend limits, step persistence, sandboxes, sub-agents, memory, skills) | The `pydantic-ai-harness` skill, which ships with the `pydantic-ai-harness` package |
 | Follow an older link into `COMMON-TASKS.md` | [Task Reference Map](./references/COMMON-TASKS.md) |
 
 ## Architecture and Decisions
@@ -511,7 +512,7 @@ These are mistakes agents commonly make with Pydantic AI. Getting these wrong pr
 - **Temporarily replacing a model in tests**: Use `with agent.override(model=TestModel()):` to substitute a model for an existing agent instead of mutating `agent.model`.
 - **`str` in output_type allows plain text to end the run**: If your union includes `str` (or no `output_type` is set), the model can return plain text instead of structured output. Omit `str` from the union to force tool-based output.
 - **Hook decorator names on `.on` don't repeat `on_`**: Use `hooks.on.run_error` and `hooks.on.model_request_error` — not `hooks.on.on_run_error`.
-- **`history_processors=` was removed in v2; use `capabilities=[ProcessHistory(p), ...]`**, or hook `before_model_request` directly via `capabilities=[Hooks(before_model_request=fn)]`. `ProcessHistory` is a thin wrapper around that hook — the hook itself is the underlying primitive. Passing `history_processors=` to `Agent` raises `TypeError`. A realtime session never calls `before_model_request`; it calls `before_realtime_connect` once before connecting, which `ProcessHistory` also implements, so its processor runs over the history the session is seeded with.
+- **`history_processors=` was removed in v2; use `capabilities=[ProcessHistory(p), ...]`**, or implement the `process_history` hook directly (on a capability, or `capabilities=[Hooks(process_history=fn)]`). `ProcessHistory` runs its processor as that hook, the underlying primitive. Passing `history_processors=` to `Agent` raises `TypeError`.
 - **Domain checks belong in an output validator, not after `run()`**: checking `result.output` against deps or a database once the run has returned loses the retry. Raise `ModelRetry` from `@agent.output_validator` so the model corrects its output in the same run. See [Validate Output Against Your Domain](./references/AGENTS-CORE.md#validate-output-against-your-domain).
 - **A failed run's work isn't lost**: an `AgentRunError` (`UsageLimitExceeded`, model errors, `RunCancelled`) carries the run's conversation as `error.conversation`, and `with capture_run_conversation() as captured:` around the run gets it as `captured.conversation` for any exception, including a tool's own. Resume with `agent.run(conversation=...)` and no prompt, which carries the usage forward, or save it to a `ConversationStore`, instead of re-running the prompt and repeating its tool calls. `capture_run_messages()` still records just the messages. See [Recover a Failed Run](./references/TESTING-AND-DEBUGGING.md#recover-a-failed-run).
 - **Enter the agent once in a long-lived service**: without `async with agent:`, a model name passed as `agent.run(..., model='provider:name')` creates a new provider and HTTP client for each run, Pydantic AI never closes the client of the agent's own model, and a run on a new event loop (a second `asyncio.run()`, or `run_sync()` from a different worker thread than the last call) replaces that client without closing it, so a thread pool leaks a client and its connections each time the thread changes: give each thread its own model, or enter the agent in each thread. Inside the block, runs reuse one provider per model name, and each `Model` instance a model selector returns more than once, and the agent closes the clients on exit. An `http_client` or SDK client you pass in is never replaced, so it fails on a new event loop with the SDK's own error. To tune timeouts or connection pool limits, pass `http_client=create_async_httpx2_client(timeout=..., limits=...)` (from `pydantic_ai.models`) to the provider (Groq, Cohere and GitHub take a legacy `httpx.AsyncClient` instead); a client you pass in is yours to close.
