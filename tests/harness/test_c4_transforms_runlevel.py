@@ -56,7 +56,7 @@ async def test_summarizing_replaces_history_with_a_summary(tmp_path: Path) -> No
     assert [part.content for part in summaries] == ['The user asked for some tool calls, and they ran.']
 
 
-async def test_the_sliding_window_keeps_the_newest_messages(tmp_path: Path) -> None:
+async def test_the_sliding_window_keeps_the_opening_prompt_and_the_newest_message(tmp_path: Path) -> None:
     """The tool call and its result make way for a receipt naming what was dropped; the first prompt stays."""
     native, output = await _transformed('sliding_window', tmp_path)
     assert native.messages[0] in output and output[-1] == native.messages[-1]
