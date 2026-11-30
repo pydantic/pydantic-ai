@@ -27,7 +27,7 @@ class Retries(AbstractCapability[Any]):
     id: str | None = 'retries'
 ```
 
-When two instances are two *identities* rather than two statements of one configuration — two accounts, two credentials — a fixed default `id` is the wrong shape, because merging them would silently drop one. Derive the `id` from whatever distinguishes them instead: two identities then carry two ids and stay two capabilities, and two under one id are a genuine mistake that is reported. [`MCP`][pydantic_ai.capabilities.MCP] derives one from its server's host and last path segment, so servers that differ only in their port or in an earlier path segment still need distinct explicit `id`s.
+When two instances are two *identities* rather than two statements of one configuration — two accounts, two credentials — a fixed default `id` is the wrong shape, because merging them would silently drop one. Derive the `id` from whatever distinguishes them instead: two identities then carry two ids and stay two capabilities, and two under one id are a genuine mistake that is reported. [`MCP`][pydantic_ai.capabilities.MCP] derives one from its server's hostname only, so two servers on one host need distinct explicit `id`s.
 
 Override [`combine`][pydantic_ai.capabilities.AbstractCapability.combine] only when composing takes more than merging fields — a budget that should take the *smaller* of two values, say.
 The default merge sees dataclass fields only, so a plain class with a fixed default `id` and instance configuration must override `combine`; otherwise repeated instances raise rather than silently dropping that configuration. A leading underscore does not change that: what matters is whether the merge can enumerate the attribute, not whether it is private.
@@ -1186,6 +1186,8 @@ All output hooks receive an `output_context` parameter with [`OutputContext`][py
 | [`wrap_output_process`][pydantic_ai.capabilities.AbstractCapability.wrap_output_process] | `(ctx, *, output_context, output: Any, handler) -> Any` | Wrap the complete processing lifecycle |
 | [`on_output_process_error`][pydantic_ai.capabilities.AbstractCapability.on_output_process_error] | `(ctx, *, output_context, output: Any, error: Exception) -> Any` | Handle core processing errors (see [error hooks](#error-hooks)) |
 
+With a [union output type](../output.md#structured-output), an output hook can change the value before it's processed, such as `before_output_process` returning a value of another member's type. A value that `on_output_validate_error` returns comes with no picked member. Either way, the member the model picked processes the value if there is one and the value still matches its type. Otherwise the first member in union order whose type the value matches processes it. An output function's type is the type of its argument. A `TypedDict` matches any `dict`, and a `NewType` matches the type it wraps. A union matches a value that any of its members matches, and a type alias matches what the type it aliases matches. An output function that takes more than one argument is never matched this way. If no member matches, the value becomes the output as is, and no output function runs.
+
 Output validate and process hooks can raise [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] to ask the model to try again with a custom message — the same pattern used in [output functions](../output.md#output-functions) and [output validators](../output.md#output-validator-functions). See [Triggering retries with `ModelRetry`](../hooks.md#triggering-retries-with-modelretry) for the full pattern.
 
 ### Tool preparation
@@ -1824,5 +1826,7 @@ class ConditionalTools(AbstractCapability[Any]):
 ```
 
 In YAML this would be `- ConditionalTools: {hidden_tools: [dangerous_tool]}`. In Python code, the full constructor is available: `ConditionalTools(condition=my_check, hidden_tools=['dangerous_tool'])`.
+
+The JSON schema that [`AgentSpec.to_file`][pydantic_ai.agent.AgentSpec.to_file] writes takes each parameter's type from its type hint. If a hint can't be resolved at runtime in the module of the class that declares the field, like a type imported there under `if TYPE_CHECKING:`, the schema of a dataclass capability leaves that parameter out, or accepts any value for it if it's required. A capability that defines its own `__init__` gets only its name in the schema instead. Override `from_spec` with the parameters a spec can set, or import the type at runtime.
 
 See [Extensibility](../extensibility.md) for packaging conventions and the broader extension ecosystem.
