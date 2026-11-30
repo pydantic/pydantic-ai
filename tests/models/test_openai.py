@@ -6425,19 +6425,29 @@ async def test_muse_tool_choice_falls_back_to_auto_on_openai_provider(allow_mode
 
     Meta's API rejects a forced `tool_choice`, and Doubleword's vLLM answers one with the tool call written as text:
     https://github.com/pydantic/pydantic-ai/issues/14996
+
+    Not a VCR test: OpenAI doesn't serve Muse ids, so there's no recording to make on this route, and the cassette
+    matchers don't compare request bodies, so a recording wouldn't catch a forced `tool_choice` coming back.
     """
-    mock_client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='ok', role='assistant')))
-    model = OpenAIChatModel(model_name, provider=OpenAIProvider(openai_client=mock_client))
-
-    params = ModelRequestParameters(function_tools=[ToolDefinition(name='x')], allow_text_output=False)
-
-    await model._completions_create(  # pyright: ignore[reportPrivateUsage]
-        messages=[],
-        stream=False,
-        model_settings={},
-        model_request_parameters=params,
+    c = completion_message(
+        ChatCompletionMessage(
+            content=None,
+            role='assistant',
+            tool_calls=[
+                ChatCompletionMessageFunctionToolCall(
+                    id='1', function=Function(arguments='{"response": 42}', name='final_result'), type='function'
+                )
+            ],
+        )
+    )
+    mock_client = MockOpenAI.create_mock(c)
+    agent = Agent(
+        OpenAIChatModel(model_name, provider=OpenAIProvider(openai_client=mock_client)), output_type=ToolOutput(int)
     )
 
+    result = await agent.run('What is the answer?')
+
+    assert result.output == 42
     assert get_mock_chat_completion_kwargs(mock_client)[0]['tool_choice'] == 'auto'
 
 
