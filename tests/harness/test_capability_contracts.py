@@ -466,6 +466,24 @@ async def test_a_nested_run_on_a_durable_case_model_is_answered_and_counted() ->
         REQUESTS.clear()
 
 
+async def test_each_nested_run_request_of_a_durable_case_is_counted_under_its_own_key() -> None:
+    """A second request is numbered, so a case pins how many its calls make, and a repeated one adds a key."""
+    REQUESTS.clear()
+
+    model = one_call_per_response((('ask', {}),))
+
+    async def ask() -> str:
+        first = await Agent(model).run('nested')
+        second = await Agent(model).run('nested again')
+        return f'{first.output} {second.output}'
+
+    try:
+        result = await Agent(model, tools=[ask]).run(PROMPT)
+        assert (result.output, REQUESTS) == ('done', {UNPROMPTED_REQUEST: 1, f'{UNPROMPTED_REQUEST}.2': 1})
+    finally:
+        REQUESTS.clear()
+
+
 def test_a_drifted_journal_breaks_the_durable_contracts() -> None:
     """A unit renamed, added or dropped breaks them, and so does a model request too many or too few."""
     expected = ('capability__memory.write_memory',)
