@@ -497,6 +497,19 @@ terminal. Submission is awaited with a two-second timeout; missing services,
 nonzero exits, and timeouts are nonfatal. Cancellation still propagates. It emits
 no notification-specific telemetry.
 
+It also writes [OSC 7501](https://control-codes.page/proposals/osc-7501/) Program
+Status reports for the terminal's root record, with `app=pax`, to the console of
+the session the terminal shows: `idle` on `session_start`, `working` on
+`turn_start` and once an `AskUserAnsweredEvent` arrives, `blocked` with
+`kind=question` on `AskUserRequestedEvent`, `done` or `error` on a completed or
+failed `turn_end` (`idle` on a cancelled one), and `clear` on `session_end`.
+`msg`, base64 as the protocol requires, holds the same generic text as the
+notification. Reports need a terminal console but not a local desktop, so SSH
+sessions send them; they are sent without querying support first, since
+terminals ignore an OSC they do not know. `/permissions` approvals are asked
+without an `ask_user` event, so they do not report `blocked`, and Pax waits on no
+sign-in during a run, so `kind=permission` and `kind=auth` are not sent.
+
 `/plugins disable notifications` persists an off override. Use
 `/plugins enable notifications` to load it again or `/plugins remove notifications`
 to restore the built-in default. Normal plugin unloading discards its handlers;

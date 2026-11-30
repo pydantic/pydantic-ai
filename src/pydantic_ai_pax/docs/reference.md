@@ -3825,6 +3825,16 @@ resets the built-in default. Missing services, nonzero exits, and a two-second
 submission timeout do not fail the turn. No notification-specific telemetry is
 emitted.
 
+The same plugin reports the session's state to the terminal with
+[OSC 7501](https://control-codes.page/proposals/osc-7501/) (the Program Status
+Protocol), which Ghostty-based terminals such as cmux show per pane: `idle` at
+start, `working` while a turn runs, `blocked` with `kind=question` while an
+`ask_user` question waits, `done` or `error` when a turn finishes (`idle` when it
+is cancelled), and `clear` on exit. Each report carries `app=pax` and, where it
+has one, the same generic message as the notification. Reports are escape
+sequences, so they reach the terminal over SSH too; terminals that do not
+implement OSC 7501 ignore them, and redirected output gets none.
+
 ### Herdr integration
 
 The built-in `herdr` plugin is enabled by default inside a [herdr](https://herdr.dev)
