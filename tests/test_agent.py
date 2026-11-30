@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, NewType, Self, TypeVar, Union
+from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, NewType, Optional, Self, TypeVar, Union
 
 import anyio
 import pytest
@@ -3126,6 +3126,103 @@ def test_output_type_union_new_type_over_uncheckable_alias_member(
         FunctionModel(return_text),
         output_type=output_type_factory([union_aliased_ids_to_str, Banana]),
         capabilities=capabilities,
+    )
+    assert agent.run_sync('Hello').output == expected
+
+
+UnionGenericPointAlias = TypeAliasType('UnionGenericPointAlias', UnionGenericPoint[T], type_params=(T,))
+
+
+def union_optional_point_to_str(point: Optional[UnionPoint]) -> str:  # noqa: UP045
+    return f'optional point {point}'
+
+
+def union_point_or_none_to_str(point: UnionPoint | None) -> str:
+    return f'point or none {point}'
+
+
+def union_optional_ints_to_str(ints: Optional[list[int]]) -> str:  # noqa: UP045
+    return f'optional ints {ints}'
+
+
+def union_generic_point_alias_to_str(point: UnionGenericPointAlias[int]) -> str:
+    return f'generic point alias {point}'
+
+
+def union_ints_alias_to_str(ids: UnionIntsAlias[int]) -> str:
+    return f'ints alias {ids}'
+
+
+@pytest.mark.parametrize(
+    'replaced_by_hook',
+    [
+        pytest.param(False, id='picked'),
+        pytest.param(True, id='replaced-by-hook'),
+    ],
+)
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'output_function,data,expected',
+    [
+        pytest.param(
+            union_optional_point_to_str,
+            {'point': {'x': 1, 'y': 2}},
+            "optional point {'x': 1, 'y': 2}",
+            id='optional-typed-dict-arg',
+        ),
+        pytest.param(
+            union_point_or_none_to_str,
+            {'point': {'x': 1, 'y': 2}},
+            "point or none {'x': 1, 'y': 2}",
+            id='typed-dict-or-none-arg',
+        ),
+        pytest.param(
+            union_point_or_none_to_str, {'point': None}, 'point or none None', id='typed-dict-or-none-arg-none'
+        ),
+        pytest.param(union_optional_ints_to_str, {'ints': [1, 2]}, 'optional ints [1, 2]', id='optional-list-arg'),
+        pytest.param(
+            union_generic_point_alias_to_str,
+            {'point': {'x': 1}},
+            "generic point alias {'x': 1}",
+            id='generic-typed-dict-alias-arg',
+        ),
+        pytest.param(union_ints_alias_to_str, {'ids': [1, 2]}, 'ints alias [1, 2]', id='generic-list-alias-arg'),
+    ],
+)
+def test_output_type_union_function_member_optional_or_generic_alias_arg(
+    output_type_factory: Callable[[Any], Any],
+    output_function: Callable[..., str],
+    data: dict[str, Any],
+    expected: str,
+    replaced_by_hook: bool,
+):
+    """A union output picking an output function whose argument is optional (`Optional[X]` or `X | None`) or a
+    subscripted generic type alias runs the function, instead of returning its validated argument or raising
+    `TypeError` because `isinstance` can't check those types.
+
+    The function also runs when the model picks another member and a hook replaces that output with the function's
+    argument, which makes the union resolve the member by value.
+    """
+    (argument,) = data.values()
+
+    def replace_output_with_argument(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any) -> Any:
+        return argument
+
+    sent_kind, sent_data = ('Banana', {'length': 1.0}) if replaced_by_hook else (output_function.__name__, data)
+
+    def return_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content=json.dumps({'result': {'kind': sent_kind, 'data': sent_data}}))])
+
+    agent = Agent(
+        FunctionModel(return_member),
+        output_type=output_type_factory([output_function, Banana]),
+        capabilities=[Hooks(before_output_process=replace_output_with_argument)] if replaced_by_hook else [],
     )
     assert agent.run_sync('Hello').output == expected
 
