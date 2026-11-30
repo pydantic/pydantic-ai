@@ -448,6 +448,12 @@ deployment:
 - Building indexes on populated collections costs time and I/O on that first
   call.
 
+`RunRecord.metadata` and `StepEvent.metadata` are nested documents, so their
+keys are BSON field names: keys containing `.` or starting with `$` need
+[MongoDB 5.0 or later](https://www.mongodb.com/docs/manual/core/dot-dollar-considerations/),
+and the BSON encoder rejects a key with a NULL byte before it reaches the
+server.
+
 Install MongoDB support:
 
 uv:
@@ -474,6 +480,8 @@ pointing the store at an existing database:
   `UPDATE`, and `DELETE` on the tables is enough, plus `SELECT` and `INSERT` on
   `{table}_media` unless you pass `media_store=None`. A role without `CREATE` on
   a database missing a table fails on the first operation, not at construction.
+- Processes starting together are serialized during schema creation, so
+  concurrent first runs do not collide in the catalog.
 - `table` must match `[a-z_][a-z0-9_]*` and be at most 40 characters (lowercase
   only, to avoid PostgreSQL identifier folding and stay within the 63-byte
   identifier limit); otherwise construction raises `ValueError`.
@@ -735,17 +743,20 @@ committed summary; a stale writer or deleted session raises `SessionConflict`.
 format. `listing(query=..., limit=..., offset=...)` returns summaries without
 loading messages, searching user and assistant text (including text in
 multimodal prompts) and metadata case-insensitively, without indexing tool
-output, reasoning, or discarded pre-compaction history.
-`ConversationSummary.checkout` can store a `GitCheckout` (repository, name,
-checkout root, branch), and `ConversationSummary.created_at` is set on first
-save so `listing(order_by='created_at')` pages stably.
+output, reasoning, or discarded pre-compaction history; unknown metadata schema
+versions are rejected. `ConversationSummary.checkout` can store a `GitCheckout`
+(repository, name, checkout root, branch), and `ConversationSummary.created_at`
+is set on first save so `listing(order_by='created_at')` pages stably
+(conversations saved before the field existed read `None` until their next save
+sets it to the previous `updated_at`).
 
 `name(source=..., title=..., ...)` cannot overwrite a newer content revision,
 newer name, or manual title, and leaves the activity timestamp alone.
 `delete(source=...)` atomically removes the conversation and its run records
 from the same SQLite database while keeping shared media; it is not secure
 erasure. A live local PID marks an unfinished conversation busy; this is not a
-distributed lease, so do not share the database between hosts.
+distributed lease, so do not share the database between hosts, and outside Linux
+PID reuse is conservatively treated as busy.
 
 `set_archived(conversation_id=..., archived=...)` sets or clears
 `ConversationSummary.archived_at` without modifying messages or activity
@@ -754,6 +765,12 @@ archived sessions. `ConversationSummary.forked_from` records a source
 conversation ID when copying a conversation and can be filtered with
 `listing(forked_from=...)`. The database is created owner-only where supported,
 is not encrypted, and has no automatic TTL or media garbage collection.
+
+`pydantic_ai_harness.step_persistence.naming` is deprecated and emits
+`HarnessDeprecationWarning` on import; Pax now has its own copy. Copy what you
+use before the module is removed in a future release. Until then, join the
+`SessionNamer` worker before closing its model clients or storage; failed or
+timed-out naming requests can still incur provider usage.
 
 ## Earlier checkpoints and notifications
 
