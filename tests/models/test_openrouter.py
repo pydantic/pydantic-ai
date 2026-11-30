@@ -176,6 +176,8 @@ async def test_openrouter_stream_with_native_options(allow_model_requests: None,
         # final usage chunk (which has native_finish_reason: null, see cassette for details)
         assert stream.provider_details['finish_reason'] == 'completed'
         assert stream.finish_reason == snapshot('stop')
+        # OpenRouter's reported `cost` takes precedence over the `genai-prices` estimate.
+        assert stream.usage.cost == snapshot(Decimal('0.00333825'))
 
 
 async def test_openrouter_stream_with_reasoning(allow_model_requests: None, openrouter_api_key: str) -> None:
@@ -1227,6 +1229,12 @@ async def test_openrouter_google_nested_schema(allow_model_requests: None, openr
 
     responses = [m for m in result.all_messages() if isinstance(m, ModelResponse)]
     assert [(r.provider_details or {}).get('is_byok') for r in responses] == [True, True]
+    # With BYOK, OpenRouter's `cost` is only its own fee (waived here), and the upstream provider bills the inference
+    # to the user's key: `usage.cost` counts both.
+    assert [(r.provider_details or {}).get('cost') for r in responses] == [None, None]
+    assert [(r.provider_details or {}).get('upstream_inference_cost') for r in responses] == snapshot(
+        [0.0003253, 0.0002265]
+    )
     assert result.usage == snapshot(
         RunUsage(
             details={'reasoning_tokens': 0, 'image_tokens': 0},
@@ -2750,6 +2758,10 @@ async def test_openrouter_web_search_tool_usage(
     assert raw_response['usage']['server_tool_use_details'] == {'web_search_requests': 1}
     assert response.provider_details['server_tool_use'] == {'web_search_requests': 1}
     assert 'annotations' not in response.provider_details
+    # OpenRouter's reported `cost` (which includes the web search fee) takes precedence over the `genai-prices`
+    # estimate, which only prices the tokens.
+    assert raw_response['usage']['cost'] == snapshot(0.0133176)
+    assert result.usage.cost == snapshot(Decimal('0.0133176'))
 
 
 _OPENROUTER_WEB_SEARCH_FULL_PARAMS_CASSETTE = (
