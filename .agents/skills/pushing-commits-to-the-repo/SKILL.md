@@ -720,10 +720,12 @@ maintainers run them, not something this repo can show you.
   `pydanty:reviewed` or change request can stay on the PR.
   - `Approve.`: a clean pass. Pydanty adds `pydanty:reviewed` and posts no review.
   - `No verdict:`, or `Not approved:` naming review checks that did not finish: the PR has not
-    passed. Pydanty posts no review and removes `pydanty:reviewed`. Re-apply the same label once. If
-    the re-run also ends with no verdict, stop and hand the PR back with both runs.
+    passed. Pydanty posts no review and removes `pydanty:reviewed`. Re-apply the label that started
+    the run once. If the re-run also ends with no verdict, stop and hand the PR back with both runs.
   - `Review analysis did not produce an accepted result.` or `Review publication withheld:`: the run
     failed or was withheld, and posts no review. Stop and hand the PR back with the run.
+  - `This review attempt failed:`: pydanty retries the run on its own, and the retry posts its own
+    status comment. Keep waiting.
   - Any other verdict: pydanty requests changes in a review, except on a PR pydanty opened.
 
   `pydanty:review-branch` can also defer without reviewing: it adds `pydanty:rb-pending` on red or
