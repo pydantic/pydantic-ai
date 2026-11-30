@@ -287,7 +287,8 @@ snippet catches it.
 When snippets run in workflow code the engine replays, as under Temporal, Azure Durable Task, DBOS,
 AWS Lambda, Absurd, and pgtask, `CodeMode` disables `max_duration_seconds`, even an explicit
 override: measuring elapsed time could make replay diverge from the recorded workflow. Prefect and
-Render Workflows don't replay a flow's code, so the limit applies there. Turns that run as activities keep
+Render Workflows don't need a rerun to take the recorded path (Prefect caches task results by input,
+and a retried Render run starts over), so the limit applies there. Turns that run as activities keep
 it (see [Remote turns as activities](#remote-turns-as-activities)), and under [Azure Durable
 Task](#azure-durable-task-durability) every turn does. The memory and suspension caps still apply,
 but nothing stops a loop that neither allocates nor calls a tool, apart from a remote pool's

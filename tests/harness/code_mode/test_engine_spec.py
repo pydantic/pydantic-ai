@@ -156,6 +156,21 @@ class TestCodeModeEngineSpec:
         assert len(portals) == 1
         assert bool(portals[0]) is not engine.wakeable
 
+    @pytest.mark.parametrize('engine', _ALLOWED)
+    async def test_turns_run_as_activities_only_where_monty_needs_the_portal(self, engine: _Engine) -> None:
+        """Only there does the workflow thread block for as long as a snippet runs, so elsewhere turns stay in workflow code."""
+        durability = engine.durability()
+        agent = _agent('await probe()', CodeMode[None](monty_sandbox=stored_session_pool), [durability], [])
+
+        SERVER.reset()
+        try:
+            result = await agent.run('go')
+        finally:
+            SERVER.reset()
+
+        assert _run_code_part(result.all_messages()).outcome != 'retried'
+        assert any(name.endswith('monty_turn') for name, _ in durability.calls) is not engine.wakeable
+
     @pytest.mark.parametrize('passed_for_run', [pytest.param(False, id='on-agent'), pytest.param(True, id='for-run')])
     @pytest.mark.parametrize('wrapped', [pytest.param(False, id='bare'), pytest.param(True, id='wrapped')])
     async def test_a_durability_capability_runs_turns_as_activities_wherever_it_is_attached(
