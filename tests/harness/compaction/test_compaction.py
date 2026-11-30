@@ -25,7 +25,7 @@ import pydantic_ai_harness.compaction as compaction
 from pydantic_ai import Agent, Tool, ToolReturn
 from pydantic_ai._context_size import mark_context_input_tokens
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability, ToolSearch
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, ToolSearch
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAPIError,
@@ -4684,6 +4684,30 @@ class TestTranscriptHandleDiscovery:
         assert 'Persisted run handle' not in await _receipt_for(_CtxWith.capabilities(sp=lowered))
         receipt = await _receipt_for(_CtxWith.capabilities(a=lowered, b=operator))
         assert 'Persisted run handle: operator-1.' in receipt
+
+    @pytest.mark.parametrize('lowered', ['no', 'directly', 'through_its_parent'])
+    async def test_agent_run_keeps_a_lowered_providers_handle_out(self, lowered: str):
+        """Through a real run, the receipt states the handle of an operator `StepPersistence` but not a lowered one."""
+        sent: list[str] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(repr(messages))
+            return ModelResponse(parts=[TextPart('ok')])
+
+        step_persistence = StepPersistence[None](store=InMemoryStepStore(), run_id='run-42')
+        provider: AbstractCapability[None] = {
+            'no': step_persistence,
+            'directly': step_persistence.with_authority('none'),
+            'through_its_parent': CombinedCapability([step_persistence]).with_authority('none'),
+        }[lowered]
+        compaction = SlidingWindowCompaction(
+            max_messages=3, keep_messages=1, receipts=True, preserve_first_user_message=False
+        )
+        agent = Agent(FunctionModel(model_fn), capabilities=[provider, compaction])
+        history: list[ModelMessage] = [_user('a'), _assistant('b'), _user('c'), _assistant('d')]
+        await agent.run('e', message_history=history)
+        assert '[History before this point' in sent[0]
+        assert ('Persisted run handle: run-42.' in sent[0]) is (lowered == 'no')
 
     def test_isinstance_protocol(self):
         assert isinstance(_FakeTranscriptStore('h'), TranscriptHandleProvider)
