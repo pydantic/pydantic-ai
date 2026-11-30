@@ -477,6 +477,7 @@ CASES: dict[str, CapabilityCase] = {
                     'capability__memory.delete_memory',
                 ),
                 temporal=('capability__memory__load_snapshot', *('toolset__memory__call_tool',) * 4),
+                requests=('memory.write',),
             ),
         ),
     ),
@@ -526,6 +527,7 @@ CASES: dict[str, CapabilityCase] = {
                     'capability__planning.read_plan',
                     'capability__planning.read_plan',
                 ),
+                requests=('plan.set_items', 'plan.add_item'),
                 # Its run fails under Temporal (`DURABLE_TEMPORAL` exempts it, #7971), so nothing is recorded there.
             ),
         ),
@@ -705,7 +707,9 @@ CASES: dict[str, CapabilityCase] = {
                 counting_model('advisor.model', lambda _: ModelResponse(parts=[TextPart('advice')])), native=False
             ),
             durable_steps=DurableSteps(
-                dbos=('capability__advisor.consult',), temporal=('toolset__advisor__call_tool',)
+                dbos=('capability__advisor.consult',),
+                temporal=('toolset__advisor__call_tool',),
+                requests=('advisor.model',),
             ),
         ),
     ),
@@ -1116,6 +1120,7 @@ CASES: dict[str, CapabilityCase] = {
                     'capability__workspace__call',
                     'toolset__capability_creation__call_tool',
                 ),
+                requests=('store.write', 'store.list_all', 'store.disable'),
             ),
         ),
     ),
@@ -1168,7 +1173,9 @@ CASES: dict[str, CapabilityCase] = {
             (('aws_cli', {'command': 's3 ls'}),),
             lambda tmp_path: LocalStack(aws_cli_path=counting_aws_cli(tmp_path), include_instructions=False),
             durable_steps=DurableSteps(
-                dbos=('capability__localstack.aws_cli',), temporal=('toolset__localstack__call_tool',)
+                dbos=('capability__localstack.aws_cli',),
+                temporal=('toolset__localstack__call_tool',),
+                requests=('aws_cli',),
             ),
         ),
     ),
@@ -1238,7 +1245,12 @@ CASES: dict[str, CapabilityCase] = {
         requires='browser_use',
         # Temporal refuses its id-less toolset (`DURABLE_TEMPORAL` exempts it). Only the browser-use CI job installs
         # `browser_use`, and it doesn't run the durable suites, so neither checks this case in CI.
-        calls=Calls((('browse_web', {'task': 'Find the price of the Pro plan.'}),), _browser_use),
+        calls=Calls(
+            (('browse_web', {'task': 'Find the price of the Pro plan.'}),),
+            _browser_use,
+            # Its browser agent's request, which `_durable_cases.UNPROMPTED_REQUEST` names.
+            durable_steps=DurableSteps(requests=('model.unprompted_request',)),
+        ),
     ),
     'SmartSearch': CapabilityCase(
         Narrows(
@@ -1287,6 +1299,7 @@ CASES: dict[str, CapabilityCase] = {
             durable_steps=DurableSteps(
                 dbos=('capability__work_log.search', 'capability__work_log.read', 'capability__work_log.append'),
                 temporal=(*('toolset__work_log__call_tool',) * 2, 'capability__work_log__append'),
+                requests=('work_log.read.1', 'work_log.read.2'),
             ),
         ),
     ),
@@ -1307,6 +1320,7 @@ CASES: dict[str, CapabilityCase] = {
             durable_steps=DurableSteps(
                 dbos=('capability__conversation_search.search',),
                 temporal=('toolset__conversation-search__call_tool',),
+                requests=('history.list_runs',),
             ),
         ),
     ),
@@ -1323,6 +1337,7 @@ CASES: dict[str, CapabilityCase] = {
             durable_steps=DurableSteps(
                 dbos=('capability__exa_agent.create_run', 'capability__exa_agent.resolve_run'),
                 temporal=('toolset__exa_agent__call_tool', 'capability__exa_agent__resolve_run'),
+                requests=('exa_agent.create', 'exa_agent.poll'),
             ),
         ),
     ),
@@ -1355,6 +1370,7 @@ CASES: dict[str, CapabilityCase] = {
                     'capability__exa_search.deep_search',
                 ),
                 temporal=('toolset__exa_search__call_tool',) * 3,
+                requests=('exa.search.None', 'exa.get_contents', 'exa.search.deep'),
             ),
         ),
     ),
@@ -1383,6 +1399,7 @@ CASES: dict[str, CapabilityCase] = {
                     'capability__you_research.finance_research',
                 ),
                 temporal=('toolset__you_research__call_tool',) * 3,
+                requests=('you.answer', 'you.research', 'you.finance_research'),
             ),
         ),
     ),
@@ -1399,6 +1416,7 @@ CASES: dict[str, CapabilityCase] = {
             durable_steps=DurableSteps(
                 dbos=('capability__you_search.web_search', 'capability__you_search.get_page'),
                 temporal=('toolset__you_search__call_tool',) * 2,
+                requests=('you.search', 'you.contents'),
             ),
         ),
     ),
@@ -1413,6 +1431,7 @@ CASES: dict[str, CapabilityCase] = {
             durable_steps=DurableSteps(
                 dbos=('capability__keenable_search.web_search', 'capability__keenable_search.get_page'),
                 temporal=('toolset__keenable_search__call_tool',) * 2,
+                requests=('keenable.search', 'keenable.fetch'),
             ),
         ),
     ),
