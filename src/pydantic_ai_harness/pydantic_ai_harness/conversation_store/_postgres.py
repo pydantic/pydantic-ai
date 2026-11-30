@@ -98,7 +98,6 @@ class PostgresConversationStore(ConversationStore):
         self._media_store: MediaStore | None = media_store
         self._media_threshold_bytes = media_threshold_bytes
         self._schema_ready = False
-        self._schema_may_roll_back = False
         self._schema_lock = anyio.Lock()
 
     async def _ensure_schema(self) -> None:
@@ -112,9 +111,9 @@ class PostgresConversationStore(ConversationStore):
             async with self._pool.acquire() as connection:
                 exists = ' AND '.join(f'to_regclass(${i}) IS NOT NULL' for i in range(1, len(tables) + 1))
                 if await connection.fetchval(f'SELECT {exists}', *tables):
-                    # Tables this store created in a caller's open transaction are gone if it rolls back,
-                    # and nothing tells the store when that transaction ended, so it keeps looking.
-                    self._schema_ready = not self._schema_may_roll_back
+                    # Tables created in a caller's open transaction are gone if it rolls back, and nothing
+                    # tells the store whether the ones it found are committed, so it looks on every call.
+                    self._schema_ready = not self._on_caller_connection
                     return
             async with self._pool.acquire() as connection, connection.transaction():
                 # `CREATE TABLE IF NOT EXISTS` is not race-free in Postgres: concurrent
@@ -166,7 +165,6 @@ class PostgresConversationStore(ConversationStore):
                 await connection.execute(
                     f'CREATE INDEX IF NOT EXISTS {self._branches}_entry ON {self._branches} (entry_id)'
                 )
-            self._schema_may_roll_back = self._on_caller_connection
             self._schema_ready = not self._on_caller_connection
 
     async def read_record(self, conversation_id: str) -> ConversationRecord | None:

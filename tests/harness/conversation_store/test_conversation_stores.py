@@ -428,22 +428,21 @@ async def test_postgres_concurrent_calls_on_a_caller_connection_take_turns() -> 
     pool.close()
 
 
-async def test_postgres_on_a_caller_connection_keeps_looking_for_tables_it_created() -> None:
-    """Nothing tells the store when the transaction it created its tables in ended, or how."""
+async def test_postgres_on_a_caller_connection_looks_for_its_tables_on_every_call() -> None:
+    """Nothing tells a store whether the transaction its tables were created in, by it or another store, committed."""
     pool = SqlitePool()
     connection = SqliteConnection(pool.db, pool.statements)
+    first = PostgresConversationStore(connection=connection, media_store=None)
+    second = PostgresConversationStore(connection=connection, media_store=None)
+    with pytest.raises(_RollBack):
+        async with connection.transaction():
+            await first.read_record('unknown')
+            await second.read_record('unknown')
+            raise _RollBack
 
-    def lookups() -> int:
-        return sum('to_regclass' in statement for statement in pool.statements)
-
-    created = PostgresConversationStore(connection=connection, media_store=None)
-    await created.read_record('unknown')
-    await created.read_record('unknown')
-    await created.read_record('unknown')
-    assert lookups() == 3
-
-    found = PostgresConversationStore(connection=connection, media_store=None)
-    await found.read_record('unknown')
-    await found.read_record('unknown')
-    assert lookups() == 4
+    assert await second.read_record('unknown') is None
+    pool.statements.clear()
+    await first.read_record('unknown')
+    await second.read_record('unknown')
+    assert sum('to_regclass' in statement for statement in pool.statements) == 2
     pool.close()

@@ -75,13 +75,13 @@ stays with your application: row-level security on the entries or messages table
 Each message's JSON is stored once, keyed by its SHA-256, however many conversations hold it. Binary and text parts
 at or above `media_threshold_bytes` (64 KiB by default) are externalized like step snapshots' (see
 [Persisting media](step-persistence.md#persisting-media)). The constructors take the same connection arguments as the matching
-[step store](step-persistence.md#backends), and the Postgres one also a `connection=`:
+[step store](step-persistence.md#backends), except that `PostgresConversationStore` also accepts a `connection=`:
 
 - `SqliteConversationStore(database= or connection=)` -- tables `conversation_records`, `conversation_entries`,
   `conversation_messages`, and `conversation_branches`. A save writes its new entries and the record in one
   transaction. Deleting a conversation also deletes the entries and messages no other conversation's history or
   branches use, including the branches it left.
-- `PostgresConversationStore(pool or connection=, table='step_persistence')` -- tables `{table}_conv_records`,
+- `PostgresConversationStore(pool, table='step_persistence')`, or with `connection=` in place of `pool` -- tables `{table}_conv_records`,
   `{table}_conv_entries`, `{table}_conv_messages`, and `{table}_conv_branches`, which don't clash with `PostgresStepStore`'s, so the two
   can share a prefix. Saves and deletes work as for SQLite. A save that continues from an entry a
   concurrent delete is removing raises `ConversationConflict`; a message the delete is removing is written again.
@@ -134,7 +134,8 @@ On a connection:
   ends, and other saves of those conversations wait for them, so keep the transaction short.
 - Tables created on first use belong to your transaction too: they are rolled back with it, and until it ends
   another store creating the same tables waits. To avoid that, create them first, with a store on a pool or a call
-  outside a transaction.
+  outside a transaction. `PostgresConversationStore` can't tell whether the tables it finds are committed, so on a
+  connection it looks for them on every call.
 - `save` advances the [`revision`][pydantic_ai.conversation.Conversation.revision] of the conversation you pass it. After a rollback the stored conversation doesn't
   have that revision, so load the conversation again before you save it again.
 
