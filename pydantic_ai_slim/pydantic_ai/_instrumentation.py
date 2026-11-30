@@ -419,44 +419,47 @@ def _replace_binary_content(
     # occurrence being mistaken for a cycle.
     active.add(identity)
     try:
-        if isinstance(value, BinaryContent):
-            return {
-                'media_type': value.media_type,
-                # Typed `dict[str, Any]`, so it can hold binary content of its own.
-                'vendor_metadata': walk(value.vendor_metadata),
-                'kind': value.kind,
-                'identifier': value.identifier,
-            }
-        if isinstance(value, ToolReturn):
-            return {
-                'return_value': walk(value.return_value),
-                'content': walk(value.content),
-                'metadata': walk(redact_mcp_app_binary(value.metadata) if redact else value.metadata),
-                # Tool names, so never binary.
-                'tools': value.tools,
-                'kind': value.kind,
-            }
-        if isinstance(value, BaseToolReturnPart):
-            return replace(  # pyright: ignore[reportUnknownVariableType]
-                value,  # pyright: ignore[reportUnknownArgumentType]
-                content=walk(value.content),
-                metadata=walk(value.metadata),
-            )
-        if isinstance(value, DeferredToolRequests):
-            # Carries the metadata a deferring tool attached, so the run's own output has to drop
-            # the same binary the tool's span already did.
-            return {
-                'calls': walk(value.calls),
-                'approvals': walk(value.approvals),
-                'metadata': walk(value.metadata),
-                # `validated_args` is left out: it's already dumped to JSON, where a validation hook's
-                # `BinaryContent` or `bytes` is base64 text that can't be told apart from other text.
-                # Kind names, so never binary; serialized only when there are questions, as the type does.
-                **({'_kinds': value._kinds} if value._kinds else {}),  # pyright: ignore[reportPrivateUsage]
-            }
-        if isinstance(value, Mapping):
-            return {key: walk(item) for key, item in value.items()}  # pyright: ignore[reportUnknownVariableType]
-        return [walk(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
+        match value:
+            case BinaryContent():
+                return {
+                    'media_type': value.media_type,
+                    # Typed `dict[str, Any]`, so it can hold binary content of its own.
+                    'vendor_metadata': walk(value.vendor_metadata),
+                    'kind': value.kind,
+                    'identifier': value.identifier,
+                }
+            case ToolReturn():
+                return {
+                    'return_value': walk(value.return_value),
+                    'content': walk(value.content),
+                    'metadata': walk(redact_mcp_app_binary(value.metadata) if redact else value.metadata),
+                    # Tool names, so never binary.
+                    'tools': value.tools,
+                    'kind': value.kind,
+                }
+            case BaseToolReturnPart():
+                return replace(  # pyright: ignore[reportUnknownVariableType]
+                    value,  # pyright: ignore[reportUnknownArgumentType]
+                    content=walk(value.content),
+                    metadata=walk(value.metadata),
+                )
+            case DeferredToolRequests():
+                # Carries the metadata a deferring tool attached, so the run's own output has to drop
+                # the same binary the tool's span already did.
+                return {
+                    'calls': walk(value.calls),
+                    'approvals': walk(value.approvals),
+                    'metadata': walk(value.metadata),
+                    # `validated_args` is left out: it's already dumped to JSON, where a validation hook's
+                    # `BinaryContent` or `bytes` is base64 text that can't be told apart from other text.
+                    # Kind names, so never binary; serialized only when there are questions, as the type does.
+                    **({'_kinds': value._kinds} if value._kinds else {}),  # pyright: ignore[reportPrivateUsage]
+                }
+            case Mapping():
+                return {key: walk(item) for key, item in value.items()}  # pyright: ignore[reportUnknownVariableType]
+            case list() | tuple():
+                # Nothing else survives the guard above.
+                return [walk(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
     finally:
         active.discard(identity)
 
