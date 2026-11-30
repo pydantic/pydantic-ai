@@ -368,7 +368,9 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   gets a failing "Awaiting maintainer" status until a `User` with write access applies
   `trusted:ci-run`. The label stays valid across pushes; the gate checks who applied it last.
 - `detect` runs `pr_review_checks.py` on the head's `git diff`, read as data, and starts one review
-  job per selected check. A check selects the files under its trigger paths, and can also select a
+  job per selected check. It diffs against the base branch's tip, which it fetches once and hands to
+  every review job. The PR files API, which lists the review context's files, compares against that
+  tip, and the event's `pull_request.base.sha` can lag a base commit the head already merged. A check selects the files under its trigger paths, and can also select a
   file whose changed lines match its diff tokens. A check's joint paths select it without making it
   the file's owner. The `general` check reviews every changed source, workflow and configuration
   file that no selected check owns by path. The `tests-and-dependencies`
