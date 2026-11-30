@@ -5971,7 +5971,7 @@ class ModelResponse:
     Set by the model when its provider's prices are another provider's, such as a Pydantic AI Gateway route that
     serves Doubleword models over the OpenAI API (`gateway/doubleword:...`): `provider_name` stays `'openai'`, which
     history replay keys on, and [`cost()`][pydantic_ai.messages.ModelResponse.cost] looks the model up under
-    `'doubleword'`.
+    `'doubleword'`. When set, it decides the prices outright, even if `genai-prices` recognises `provider_url`.
     """
 
     canonical_system: str | None = None
@@ -6191,7 +6191,8 @@ class ModelResponse:
             self.usage,
             model_name=self.model_name,
             provider_api_url=self.provider_url,
-            provider_name=self.pricing_provider or self.provider_name,
+            provider_name=self.provider_name,
+            pricing_provider=self.pricing_provider,
             genai_request_timestamp=self.timestamp,
             price_context=self.provider_details,
         )
