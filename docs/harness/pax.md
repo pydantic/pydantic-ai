@@ -173,7 +173,8 @@ These are on from the start:
 - `system_one`: with `/set run.decision_model system-one:NAME`, the `system_one` tool and `smart_search`, judged by that decision model
 - `persistence`: extra checkpoints so an interrupted session can recover
 - `mcp`: MCP servers, managed with `/mcp`
-- `notifications`: a desktop notification when a turn finishes, and OSC 7501 status reports for the terminal
+- `notifications`: a desktop notification when a turn finishes
+- `terminal_status`: OSC 7501 status reports, which terminals such as cmux show per pane
 - `observability`: traces to [Logfire](https://pydantic.dev/logfire), when you set a token
 
 Turn on more when you need them, such as `github`, `linear`, `notion`, `slack`,

@@ -1,0 +1,119 @@
+"""OSC 7501 Program Status reports, so the terminal can show whether Pax is working, waiting on the user, or done."""
+
+import base64
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Literal
+
+from pydantic_ai import AgentRunResult, RunContext
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRunHandler, on_event
+from pydantic_ai_harness.ask_user import AskUserAnsweredEvent, AskUserRequestedEvent
+from pydantic_ai_pax.plugins import (
+    NoSettings,
+    Plugin,
+    PluginHost,
+    SessionEnd,
+    SessionStart,
+    TurnEnd,
+    TurnOutcome,
+    TurnStart,
+)
+
+ProgramState = Literal['idle', 'working', 'blocked', 'done', 'error', 'clear']
+
+
+def status_report(state: ProgramState, *, kind: Literal['question'] | None = None, message: str | None = None) -> str:
+    """An OSC 7501 report for the terminal's root record, as `app=pax`."""
+    pairs = [f'state={state}', 'app=pax']
+    if kind is not None:
+        pairs.append(f'kind={kind}')
+    if message is not None:
+        pairs.append(f'msg={base64.b64encode(message.encode()).decode()}')
+    return f'\x1b]7501;{":".join(pairs)}\x1b\\'
+
+
+BLOCKED = status_report('blocked', kind='question', message='Your input is needed.')
+WORKING = status_report('working')
+IDLE = status_report('idle')
+AT_REST: dict[TurnOutcome, str] = {
+    'completed': status_report('done', message='Task finished.'),
+    'failed': status_report('error', message='Task failed.'),
+    # A program the user interrupts reports `idle`.
+    'cancelled': IDLE,
+}
+
+
+@dataclass
+class _Questions(AbstractCapability[None]):
+    """Track each run's open `ask_user` questions."""
+
+    plugin: 'TerminalStatusPlugin'
+
+    async def wrap_run(self, ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[object]:
+        try:
+            return await handler()
+        finally:
+            # A cancelled run's open questions get no answered event.
+            if self.plugin.questions.pop(ctx.run_id, None):
+                self.plugin.report()
+
+    @on_event(AskUserRequestedEvent)
+    async def _asked(self, ctx: RunContext[None], event: AskUserRequestedEvent) -> None:
+        self.plugin.questions.setdefault(ctx.run_id, set()).add(event.request.id)
+        self.plugin.report()
+
+    @on_event(AskUserAnsweredEvent)
+    async def _answered(self, ctx: RunContext[None], event: AskUserAnsweredEvent) -> None:
+        self.plugin.questions.get(ctx.run_id, set()).discard(event.request_id)
+        self.plugin.report()
+
+
+class TerminalStatusPlugin(Plugin):
+    """Report the session's state to the terminal as OSC 7501, which terminals that do not implement it ignore.
+
+    Turns can overlap, as a `/fork` runs beside the foreground, so the state is derived from every open
+    turn and question rather than from the latest event.
+    """
+
+    def __init__(self, host: PluginHost[None], settings: NoSettings) -> None:
+        super().__init__(host, settings)
+        self.turns = 0
+        self.questions: dict[str | None, set[str]] = {}
+        """The open questions of each run, by run ID."""
+        self.at_rest = IDLE
+        """What to report once no turn is open: `idle`, or how the last turn ended."""
+
+    def report(self) -> None:
+        """Report the session's current state."""
+        if any(self.questions.values()):
+            self._write(BLOCKED)
+        elif self.turns:
+            self._write(WORKING)
+        else:
+            self._write(self.at_rest)
+
+    def _write(self, report: str) -> None:
+        # Redirected output gets no escape sequences; a session the terminal does not show prints nowhere.
+        console = self.host.console
+        if console.is_terminal:
+            console.file.write(report)
+            console.file.flush()
+
+    def get_capabilities(self) -> Sequence[AgentCapability[None]]:
+        return (_Questions(self),)
+
+    async def on_session_start(self, event: SessionStart) -> None:
+        self.report()
+
+    async def on_turn_start(self, event: TurnStart) -> None:
+        self.turns += 1
+        self.report()
+
+    async def on_turn_end(self, event: TurnEnd) -> None:
+        self.turns = max(self.turns - 1, 0)
+        if not self.turns:
+            self.at_rest = AT_REST[event.outcome]
+        self.report()
+
+    async def on_session_end(self, event: SessionEnd) -> None:
+        self._write(status_report('clear'))

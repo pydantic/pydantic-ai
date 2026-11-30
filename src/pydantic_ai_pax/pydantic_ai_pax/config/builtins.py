@@ -21,6 +21,7 @@ DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
     PluginSettings(id='persistence', factory='pydantic_ai_pax.runtime.sessions'),
     PluginSettings(id='observability', factory='pydantic_ai_pax.builtin_plugins.logfire'),
     PluginSettings(id='notifications', factory='pydantic_ai_pax.builtin_plugins.notifications'),
+    PluginSettings(id='terminal_status', factory='pydantic_ai_pax.builtin_plugins.terminal_status'),
     PluginSettings(id='hooks', factory='pydantic_ai_pax.builtin_plugins.hooks'),
     PluginSettings(id='mcp', factory='pydantic_ai_pax.mcp'),
     PluginSettings(id='github', factory='pydantic_ai_pax.builtin_plugins.github', enabled=False),

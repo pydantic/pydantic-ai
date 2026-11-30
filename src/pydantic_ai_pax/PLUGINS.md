@@ -479,41 +479,43 @@ the next title. AoE renames the tmux session to match.
 All file and process work runs off the event loop, and failures are logged at debug
 level, never raised into a turn. `/plugins disable aoe` stops reporting.
 
-## Desktop notifications and terminal status
+## Desktop notifications
 
 The default-enabled `notifications` plugin (`pydantic_ai_pax.builtin_plugins.notifications`)
-sends desktop notifications and reports the session's state to the terminal. It
-observes `session_start`, `turn_start`, `turn_end`, and `session_end`, and
-contributes one capability that observes `AskUserRequestedEvent` and
-`AskUserAnsweredEvent`. That capability also wraps each run, so a cancelled
-run's open questions, which get no answered event, end with it. It registers no tools or instructions and has no plugin
-settings. Its messages contain only generic status text, never conversation
-content or errors.
-
-### Desktop notifications
-
-A notification titled `Pax` is sent for completed and failed turns, and before
-the answer picker waits. Cancelled turns do not notify.
+observes `turn_end` for completed and failed turns and `AskUserRequestedEvent`
+before the answer picker waits. Cancelled turns do not notify. It registers no
+tools or instructions and has no plugin settings. Its title is `Pax`; its
+messages contain only generic status text, never conversation content or errors.
 
 macOS uses `/usr/bin/osascript`; enable Script Editor notifications in System
 Settings > Notifications. Linux uses `/usr/bin/notify-send` when installed and a desktop
 notification service is available. OS permissions and Focus settings determine
 delivery. Windows, SSH, headless mode, and redirected output are skipped. Local
-tmux needs no passthrough for notifications because they go through the OS, not
-terminal escapes.
+tmux needs no passthrough because delivery uses the OS, not terminal escapes.
 The plugin does not detect focus and submits notifications even in the active
 terminal. Submission is awaited with a two-second timeout; missing services,
 nonzero exits, and timeouts are nonfatal. Cancellation still propagates. It emits
 no notification-specific telemetry.
 
-### Terminal status
+`/plugins disable notifications` persists an off override. Use
+`/plugins enable notifications` to load it again or `/plugins remove notifications`
+to restore the built-in default. Normal plugin unloading discards its handlers;
+there are no background workers to stop.
 
-The plugin writes [OSC 7501](https://control-codes.page/proposals/osc-7501/)
-Program Status reports to the session's console. Each one is for the terminal's
-root record and carries `app=pax`. `msg`, base64 as the protocol requires, holds
-the same generic text as the notification.
+## Terminal status
 
-Each moment above reports the state they add up to:
+The default-enabled `terminal_status` plugin (`pydantic_ai_pax.builtin_plugins.terminal_status`)
+writes [OSC 7501](https://control-codes.page/proposals/osc-7501/) Program Status
+reports to the session's console, which Ghostty-based terminals such as cmux show
+per pane. Each one is for the terminal's root record and carries `app=pax`. `msg`
+is base64, as the protocol requires, and holds only generic status text, never
+conversation content or errors. It registers no tools or instructions and has no
+plugin settings.
+
+It observes `session_start`, `turn_start`, `turn_end`, and `session_end`, and
+contributes one capability that observes `AskUserRequestedEvent` and
+`AskUserAnsweredEvent` and wraps each run. At each of them it reports the state
+they add up to:
 
 - `blocked` with `kind=question` while any `ask_user` question waits
 - `working` while any turn is open; a `/fork` runs one beside the foreground
@@ -521,29 +523,25 @@ Each moment above reports the state they add up to:
   when it failed, and `idle` when it was cancelled or before the first turn
 - `clear` on `session_end`
 
-A report that repeats the last one written is skipped, unless the session was
-hidden since, when another session may have written to the pane.
+A cancelled run's open questions get no answered event, so they end with the run.
 
 Reports need a terminal console but not a local desktop, so SSH sessions send
-them. Headless runs and redirected output get none. They are
-sent without querying support first, since terminals ignore an OSC they do not
-know. tmux and screen drop OSC sequences they do not know, so a session inside
-them does not update the outer terminal.
+them. Headless runs and redirected output get none. They are sent without
+querying support first, since terminals ignore an OSC they do not know. tmux and
+screen drop OSC sequences they do not know, so a session inside them does not
+update the outer terminal.
 
 A live session the terminal does not show writes nothing. No plugin moment fires
 when the terminal switches sessions, so after a switch the pane keeps the
-previous session's last report until the shown one changes state.
+previous session's last report until the shown one reports again.
 
 `/permissions` approvals are asked without an `ask_user` event, so they do not
-report `blocked`. Pax waits on no sign-in during a run, so `kind=permission`
+report `blocked`. Pax waits on no sign-in during a run. So `kind=permission`
 and `kind=auth` are not sent.
 
-### Turning it off
-
-`/plugins disable notifications` persists an off override. Use
-`/plugins enable notifications` to load it again or `/plugins remove notifications`
-to restore the built-in default. Normal plugin unloading discards its handlers;
-there are no background workers to stop.
+`/plugins disable terminal_status` persists an off override, and
+`/plugins remove terminal_status` restores the built-in default. Disabling it
+sends `clear`.
 
 ## Lifecycle hooks: commands from settings
 
