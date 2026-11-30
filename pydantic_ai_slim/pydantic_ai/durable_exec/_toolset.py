@@ -382,7 +382,7 @@ async def run_args_validator(tool: ToolsetTool[AgentDepsT], args: dict[str, Any]
 
 @dataclass(kw_only=True)
 class _CarriesSideEffects:
-    side_effects: RecordedSideEffects = None
+    side_effects: RecordedSideEffects = field(default=None, compare=False)
 
 
 @dataclass
@@ -735,7 +735,10 @@ def cancel_not_supported_message(unit_noun: str, container_noun: str) -> str:
 
 
 def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_noun: str) -> RunContext[AgentDepsT]:
-    """Return a copy of `ctx` whose `enqueue()`, `request_compaction()` and `cancel()` raise, for user code in a durable unit.
+    """Return a copy of `ctx` for user code in a durable unit, whose `request_compaction()` and `cancel()` raise.
+
+    Its `enqueue()` is recorded in the unit's result when the unit carries its side effects (see
+    `record_tool_call_result`), and raises otherwise.
 
     Every engine's durable units go through it: on the live context for the in-process engines
     (DBOS steps, Prefect tasks), and on the reconstructed context for Temporal activities and

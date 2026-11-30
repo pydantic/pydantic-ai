@@ -23,7 +23,11 @@ from pydantic_ai.durable_exec._codec import JSON_CODEC
 from pydantic_ai.durable_exec._operation import DurableOperationId, OperationConfigRole
 from pydantic_ai.durable_exec._operation_backend import CallableOperationBackend
 from pydantic_ai.durable_exec._operation_names import JournalOperationNamer
-from pydantic_ai.durable_exec._toolset import CallToolResult, ToolConfig
+from pydantic_ai.durable_exec._toolset import (
+    CallToolResult,
+    ToolConfig,
+    _ToolReturn,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CustomEvent,
@@ -280,6 +284,36 @@ def test_payload_without_side_effects_keeps_its_shape():
 
     assert recorded.side_effects is None
     assert JSON_CODEC.dump(CallToolResult, recorded) == payload
+
+
+async def test_temporal_payload_converter_round_trips_side_effects():
+    """Temporal serializes an activity's result without its type, and decodes it with the activity's result type."""
+    temporal_converter = pytest.importorskip('temporalio.converter')
+    from pydantic_ai.durable_exec.temporal import PydanticAIPayloadConverter
+
+    converter = temporal_converter.DataConverter(payload_converter_class=PydanticAIPayloadConverter)
+    with recording_unit_side_effects() as effects:
+        ctx = RunContext[None](
+            deps=None,
+            model=TestModel(),
+            usage=RunUsage(),
+            tool_call_id='call-1',
+            tool_name='sync_files',
+            pending_messages=EnqueueGuard('activity', 'workflow'),
+        )
+        ctx.enqueue('Sync finished.')
+        await ctx.emit(SyncProgress(done=1, total=1))
+    payloads = await converter.encode([_ToolReturn(result='synced', side_effects=effects)])
+
+    [decoded] = await converter.decode(payloads, [CallToolResult])
+
+    assert decoded.side_effects is not None
+    [pending] = decoded.side_effects.enqueued
+    assert pending.enqueue_id == effects.enqueued[0].enqueue_id
+    assert pending._tool_call == ('call-1', 0)  # pyright: ignore[reportPrivateUsage]
+    assert decoded.side_effects.emitted == [
+        SyncProgress(done=1, total=1, tool_call_id='call-1', tool_name='sync_files')
+    ]
 
 
 def test_guard_still_raises_where_no_result_carries_the_message():

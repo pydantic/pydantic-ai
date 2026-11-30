@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Awaitable, Callable
-from dataclasses import KW_ONLY, dataclass, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from functools import update_wrapper, wraps
 from typing import Any, Generic, ParamSpec, TypeVar, cast, get_type_hints
 
@@ -74,7 +74,7 @@ class CapabilityOperationResult(Generic[ResultT]):
     value: ResultT
     _: KW_ONLY
     usage_delta: RunUsage
-    side_effects: RecordedSideEffects = None
+    side_effects: RecordedSideEffects = field(default=None, compare=False)
 
 
 def capability_operation_result_type(result_type: object) -> type[CapabilityOperationResult[Any]]:

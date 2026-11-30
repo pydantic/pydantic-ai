@@ -196,9 +196,8 @@ makes the wait durable on an engine that supports it:
 - On [Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#waiting-for-approvals-and-answers), the answerer runs in a
   local activity that records its response, so a replay doesn't ask again, and the workflow waits for
   an answer sent through a resume token without holding a worker. The same rule applies: return quickly.
-  The tool runs in an activity, which can't emit events yet
-  ([#7971](https://github.com/pydantic/pydantic-ai/issues/7971)), so `AskUserRequestedEvent` isn't emitted;
-  `AskUserAnsweredEvent` is. Import the module that defines the agent under
+  The tool runs in an activity, whose result can carry events back to the workflow but not one dispatched
+  immediately, like `AskUserRequestedEvent`, so that isn't emitted; `AskUserAnsweredEvent` is. Import the module that defines the agent under
   `workflow.unsafe.imports_passed_through()`, or the answerer is the workflow sandbox's copy, with its
   own copies of the clients it uses ([details](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#waiting-for-approvals-and-answers)).
 - On DBOS, Prefect and other durable engines without support for waiting, the engine refuses

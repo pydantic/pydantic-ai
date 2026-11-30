@@ -1758,13 +1758,11 @@ class EmittingOperation(AbstractCapability[Any]):
         await ctx.emit(OperationCheckpointEvent(label='one'))
 
 
-async def test_emit_from_capability_durable_operation_is_not_replayed() -> None:
-    """An event emitted inside a `@durable_operation` isn't part of the operation's recorded result.
+async def test_emit_from_capability_durable_operation_is_replayed() -> None:
+    """An event emitted inside a `@durable_operation` is carried in the operation's recorded result.
 
-    The operation's body is what emits, so a replayed run gets the recorded return value without the
-    event. Pinned rather than fixed: the alternative -- rejecting `emit` inside a durable unit the
-    way `ctx.enqueue()` is rejected -- would stop a capability from reporting what its own operations
-    do, and unlike an enqueued message a missed event doesn't change what the model sees.
+    A replayed run gets the recorded result without running the operation's body again, and the
+    container emits the event the result carries, so observers see it on every run.
     """
     observed: list[str] = []
 
@@ -1784,7 +1782,7 @@ async def test_emit_from_capability_durable_operation_is_not_replayed() -> None:
     await agent.run('test')
 
     assert capability.calls == 1
-    assert observed == ['one']
+    assert observed == ['one', 'one']
 
 
 def test_decorated_capability_requires_explicit_stable_id() -> None:

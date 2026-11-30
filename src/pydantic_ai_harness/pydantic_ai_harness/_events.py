@@ -12,9 +12,10 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 def event_ctx(ctx: RunContext[AgentDepsT], capability: str, *, asks: bool = False) -> RunContext[AgentDepsT] | None:
     """`ctx`, or `None` where a tool's events cannot reach the run's event stream.
 
-    A durable unit's run context refuses `emit` (pydantic/pydantic-ai#7971), except Render's,
-    which carries events back to the run. A tool given `None` then works as it does outside a
-    run: it emits nothing. A tool that `asks` listeners before a change raises `UserError` there
+    Inside a durable unit it's `None`, except in a Render child task, which carries the tool's
+    events back to the run. Other engines' tool units carry events in their result too, but refuse
+    one dispatched immediately, such as `AskUserRequestedEvent`, so these tools skip their events
+    there. A tool given `None` then works as it does outside a run: it emits nothing. A tool that `asks` listeners before a change raises `UserError` there
     instead, as no listener could answer; durable engines run such tools inline.
 
     Raises `UserError` naming `capability` when the tool came from a bare toolset: core refuses

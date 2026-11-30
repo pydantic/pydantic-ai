@@ -12,7 +12,7 @@ from pydantic.dataclasses import dataclass as pydantic_dataclass
 from render.workflows import TaskContext, Workflows
 from typing_extensions import TypedDict
 
-from pydantic_ai import Agent, RunContext, Tool
+from pydantic_ai import Agent, RunContext, Tool, capture_run_messages
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -23,6 +23,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolKind,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -581,7 +582,8 @@ async def test_unregistered_model_instance_is_rejected_before_dispatch() -> None
     assert context.task_names == []
 
 
-async def test_worker_context_keeps_availability_validation_and_enqueue_guards() -> None:
+async def test_worker_context_keeps_availability_validation_and_queue_guards() -> None:
+    """A child task's tool result carries what the tool enqueues to the parent; changing a queued message still raises."""
     runtime = RenderWorkflows[None](Workflows())
     agent = Agent[None, str](
         TestModel(call_tools=['inspect_context']),
@@ -597,8 +599,9 @@ async def test_worker_context_keeps_availability_validation_and_enqueue_guards()
         assert 'visible' in ctx.active_capability_ids
         assert ctx.is_tool_available('inspect_context')
         assert ctx.validation_context == {'worker_run_id': ctx.run_id}
+        enqueue_id = ctx.enqueue('carried to the parent')
         with pytest.raises(UserError, match='not supported inside a durable task'):
-            ctx.enqueue('cannot be transferred to the parent')
+            ctx.dequeue(enqueue_id)
         with pytest.raises(UserError, match='not supported inside a durable task'):
             ctx.cancel()
         with pytest.raises(UserError, match="'messages' is not available"):
@@ -606,8 +609,13 @@ async def test_worker_context_keeps_availability_validation_and_enqueue_guards()
         return 'context checked'
 
     context = RecordingTaskContext()
-    assert 'context checked' in await run_agent_in_task(agent, runtime, context)
+    with capture_run_messages() as messages:
+        assert 'context checked' in await run_agent_in_task(agent, runtime, context)
     assert 'worker-context-contract__function_toolset__<agent>.call_tool' in context.task_names
+    assert [part.content for message in messages for part in message.parts if isinstance(part, UserPromptPart)] == [
+        'go',
+        'carried to the parent',
+    ]
 
 
 async def test_model_compaction_preserves_settings_and_rebuilds_the_worker_model() -> None:

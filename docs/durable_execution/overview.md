@@ -42,6 +42,18 @@ to integrate another engine without importing Pydantic AI internals.
 Harness workspace capabilities such as `Coder`, `Shell`, and `FileSystem` also run inside a durable agent; the
 [workspace guide](../workspace.md#durable-execution) shows how, and what works on each engine.
 
+## Enqueueing and emitting from a durable unit
+
+A tool call and a capability's [durable operation](../capabilities/custom.md#durable-capability-operations) each run in a durable unit. The unit's recorded result carries what it enqueued with [`ctx.enqueue()`][pydantic_ai.tools.RunContext.enqueue] and emitted with [`ctx.emit()`][pydantic_ai.tools.RunContext.emit]. Code in the workflow queues those messages and emits those events when the unit completes. It does this on the first run and again on every replay, so a replayed run sees the same messages and events as the run that recorded them. A message a tool enqueues still goes next to that tool's result.
+
+This has three consequences:
+
+- An event emitted inside a unit reaches the event stream when the unit completes, not while it runs, on every engine. It still arrives before the tool's result.
+- Only the attempt the engine records counts. Messages and events from an attempt that failed and was retried are dropped with it.
+- An event whose class is dispatched immediately (`dispatch='immediate'`) can't wait for the unit to complete, because its listeners have to answer before `emit` returns. Inside a unit, it isn't recorded: it's delivered live on engines whose units run in the run's own process, and refused on the others.
+
+Other durable units, such as an `event_stream_handler`'s or a model request's, don't carry messages. Calling `ctx.enqueue()` inside them raises a [`UserError`][pydantic_ai.exceptions.UserError]. So do [`ctx.dequeue()`][pydantic_ai.tools.RunContext.dequeue] and [`ctx.set_enqueue_priority()`][pydantic_ai.tools.RunContext.set_enqueue_priority] inside any durable unit.
+
 ## Running a tool outside the durable unit
 
 An engine runs each function tool call in a durable unit (an activity, step or task) so a restarted run reuses its recorded result. To run a tool in the workflow code itself instead, set [`durable=False`][pydantic_ai.tools.ToolDefinition.durable] on it, as you would `sequential` or `timeout`: on `@agent.tool`, `Tool(...)`, `@toolset.tool` or a `FunctionToolset` for all its tools. The tool then runs again on every replay, so keep it deterministic: no I/O, clock or randomness of its own. What it does through a [workspace](../workspace.md#durable-execution) call or a durable agent's run is still recorded, unit by unit. Use it for a tool that has to see live run state, or that starts work which should be recorded step by step rather than as one unit:
