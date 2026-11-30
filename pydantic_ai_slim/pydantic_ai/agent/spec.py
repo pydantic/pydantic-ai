@@ -196,9 +196,8 @@ class AgentSpec(BaseModel):
         Returns:
             A dictionary representing the JSON schema.
         """
-        registry = get_capability_registry(custom_capability_types, capability_namespace)
         capability_schema_types = _build_capability_schema_types(
-            registry.loadable() if isinstance(registry, _CapabilityRegistry) else registry
+            _capability_registry(custom_capability_types, capability_namespace).loadable()
         )
 
         # Build a schema-only model with the resolved capability union.
@@ -381,7 +380,8 @@ def _validate_capability_type(cls: object) -> type[AbstractCapability[Any]]:
 def _resolve_capability_target(name: str, target: str) -> type[AbstractCapability[Any]]:
     try:
         cls = _validate_capability_type(pkgutil.resolve_name(target))
-    except (ImportError, AttributeError, ValueError) as e:
+    except Exception as e:
+        # Importing a third-party module can raise anything, from a version check to a `SyntaxError`.
         raise ValueError(f'Capability {name!r} could not be loaded from `{target}`: {e}') from e
     if cls.get_serialization_name() != name:
         raise ValueError(
@@ -443,6 +443,13 @@ def get_capability_registry(
     namespace: CapabilityNamespace | None = None,
 ) -> Mapping[str, type[AbstractCapability[Any]]]:
     """Create a registry of capability types from the built-ins, `custom_types` and a `namespace`."""
+    return _capability_registry(custom_types, namespace)
+
+
+def _capability_registry(
+    custom_types: Sequence[type[AbstractCapability[Any]]] = (),
+    namespace: CapabilityNamespace | None = None,
+) -> _CapabilityRegistry:
     from pydantic_ai.capabilities import CAPABILITY_TYPES
 
     namespace = namespace or CapabilityNamespace()
@@ -453,39 +460,46 @@ def get_capability_registry(
         get_name=lambda cls: cls.get_serialization_name(),
         label='capability',
     )
+    modules_tier = _modules_tier(namespace.modules)
+    entry_point_tier = _entry_point_tier(namespace.entry_points) if namespace.entry_points is not None else {}
     built_ins = {name: cls for cls in CAPABILITY_TYPES.values() if (name := cls.get_serialization_name()) is not None}
 
-    entries: dict[str, _Target] = dict(built_ins)
-    entries.update(
-        _named_tier(
-            [
-                (name, cls)
-                for module_name in namespace.modules
-                for cls in _module_capability_types(module_name)
-                if (name := cls.get_serialization_name()) is not None
-            ],
-            '`modules`',
-        )
-    )
-    installed: frozenset[str] = frozenset()
-    if namespace.entry_points is not None:
-        entry_point_tier = _named_tier(
-            # `module:attr` without any `[extras]` suffix, which `EntryPoint.load()` ignores too.
-            [
-                # An entry point can name a bare module, which then fails as "not a capability".
-                # typeshed types `attr` as `str`, but it is `None` for a bare module.
-                (ep.name, f'{ep.module}:{ep.attr}' if ep.attr else ep.module)
-                for ep in importlib.metadata.entry_points(group=namespace.entry_points)
-            ],
-            f'the `{namespace.entry_points}` entry points',
-            # Installed packages fill this tier, not the caller, so a clash breaks only specs that use the name.
-            lazy=True,
-        )
-        entries.update(entry_point_tier)
-        installed = frozenset(entry_point_tier.keys() - namespace.names.keys() - types.keys())
-    entries.update(namespace.names)
-    entries.update(types)
+    # Fill from the highest tier down, so a name keeps the first tier that has it. Without a namespace,
+    # that is the order the registry always had: custom types, then the built-ins.
+    entries: dict[str, _Target] = dict(types)
+    for tier in (namespace.names, entry_point_tier, modules_tier, built_ins):
+        for name, entry in tier.items():
+            entries.setdefault(name, entry)
+    # The entry point names no higher tier the caller wrote overrides.
+    installed = frozenset(entry_point_tier.keys() - types.keys() - namespace.names.keys())
     return _CapabilityRegistry(entries, installed)
+
+
+def _modules_tier(modules: Sequence[str]) -> dict[str, _Target]:
+    return _named_tier(
+        [
+            (name, cls)
+            for module_name in modules
+            for cls in _module_capability_types(module_name)
+            if (name := cls.get_serialization_name()) is not None
+        ],
+        '`modules`',
+    )
+
+
+def _entry_point_tier(group: str) -> dict[str, _Target]:
+    return _named_tier(
+        # `module:attr` without any `[extras]` suffix, which `EntryPoint.load()` ignores too.
+        [
+            # An entry point can name a bare module, which then fails as "not a capability".
+            # typeshed types `attr` as `str`, but it is `None` for a bare module.
+            (ep.name, f'{ep.module}:{ep.attr}' if ep.attr else ep.module)
+            for ep in importlib.metadata.entry_points(group=group)
+        ],
+        f'the `{group}` entry points',
+        # Installed packages fill this tier, not the caller, so a clash breaks only specs that use the name.
+        lazy=True,
+    )
 
 
 class CapabilitySpecContext:

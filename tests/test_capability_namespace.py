@@ -135,16 +135,26 @@ def test_an_installed_entry_point_that_fails_to_load_breaks_only_specs_that_use_
 ):
     good = _capability_module(write_module, 'ns_ep_good')
     broken = write_module('ns_ep_broken', 'import ns_missing_optional_extra\n')
+    raising = write_module('ns_ep_raising', "raise RuntimeError('needs a newer pydantic-ai')\n")
     _install_entry_points(
-        tmp_path, 'ns_mixed', 'pydantic_ai_tests.mixed', f'Greeting = {good}:Greeting\nBroken = {broken}:Broken'
+        tmp_path,
+        'ns_mixed',
+        'pydantic_ai_tests.mixed',
+        f'Greeting = {good}:Greeting\nBroken = {broken}:Broken\nRaising = {raising}:Raising',
     )
     mixed = CapabilityNamespace(entry_points='pydantic_ai_tests.mixed')
 
     schema = str(AgentSpec.model_json_schema_with_capabilities(capability_namespace=mixed))
     assert 'Greeting' in schema
     assert 'Broken' not in schema
+    assert 'Raising' not in schema
     with pytest.raises(ValueError, match="Capability 'Broken' could not be loaded from `ns_ep_broken:Broken`"):
         Agent.from_spec(_spec('Broken'), capability_namespace=mixed)
+    # Whatever a module raises on import names the target it came from.
+    with pytest.raises(
+        ValueError, match="Capability 'Raising' could not be loaded from `ns_ep_raising:Raising`: needs a newer"
+    ):
+        Agent.from_spec(_spec('Raising'), capability_namespace=mixed)
 
     # A target the caller wrote still fails schema generation.
     with pytest.raises(ValueError, match="Capability 'Broken' could not be loaded"):
@@ -325,6 +335,25 @@ def test_identical_targets_under_one_name_are_one_capability(write_module: Modul
     assert by_entry_points['Greeting'].__module__ == module
     by_modules = get_capability_registry(namespace=CapabilityNamespace(modules=[module, reexporting]))
     assert by_modules['Greeting'].__module__ == module
+
+
+def test_custom_types_come_before_the_built_ins_as_without_a_namespace():
+    from pydantic_ai.capabilities import CAPABILITY_TYPES
+
+    @dataclass
+    class TypedThinking(AbstractCapability):
+        @classmethod
+        def get_serialization_name(cls) -> str:
+            return 'Thinking'
+
+    built_ins = [name for cls in CAPABILITY_TYPES.values() if (name := cls.get_serialization_name()) is not None]
+
+    # The order the JSON schema's capability union and the "Valid choices" list follow.
+    assert list(get_capability_registry([Greeting, TypedThinking])) == [
+        'Greeting',
+        'Thinking',
+        *(name for name in built_ins if name != 'Thinking'),
+    ]
 
 
 def test_custom_capability_types_and_namespace_types_share_a_tier():
