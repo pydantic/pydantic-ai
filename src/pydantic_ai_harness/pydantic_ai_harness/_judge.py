@@ -12,13 +12,14 @@ import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import replace
-from typing import Any, Literal, TypeAlias
+from typing import Any, Literal, TypeAlias, TypeGuard
 
 from opentelemetry.trace import Span
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai._framing import neutralize_tags
 from pydantic_ai.messages import (
+    DataCapabilityPart,
     ModelMessage,
     ModelRequestPart,
     ModelResponsePart,
@@ -51,6 +52,11 @@ SerializableToolSelector: TypeAlias = Literal['all'] | Sequence[str] | dict[str,
 _BLOCK_TAG_OPENER = re.compile(r'<(?=\s*(?:\\*/\s*)?(?:tool_call|conversation)(?=[\s/>"\\]|$))', re.IGNORECASE)
 
 _CONFIDENCE_ADAPTER = TypeAdapter(dict[str, float])
+
+_PARENT_MESSAGE_KIND = 'subagents.parent_message'
+"""The kind of the part a sub-agent's task and the delegating agent's messages reach it as.
+
+Matched by kind rather than by `ParentMessagePart`, so the judges don't import the sub-agents package."""
 
 
 def reported_confidence(provider_details: Mapping[str, object] | None) -> float | None:
@@ -130,28 +136,38 @@ def render_part(part: ModelRequestPart | ModelResponsePart) -> str | None:
 
     User prompts are left to the caller, which decides where their lines go.
     """
-    if isinstance(part, ToolReturnPart):
-        if part.outcome == 'retried':
+    match part:
+        case ToolReturnPart(outcome='retried'):
             return f'retry ({part.tool_name}): {part.model_response_str(wrap_if_error=False)}'
-        return f'tool {part.tool_name} returned: {part.model_response_str()}'
-    if isinstance(part, NativeToolReturnPart):
-        return f'native tool {part.tool_name} returned: {part.model_response_str()}'
-    if isinstance(part, RetryFeedbackPart):
-        return f'retry (output): {part.model_response()}'
-    # TODO(v3): remove RetryPromptPart
-    if isinstance(part, RetryPromptPart):  # pyright: ignore[reportDeprecated]
-        # A hand-built history passed as `message_history` can still hold one; the model
-        # translates it only when the request goes out.
-        return f'retry ({part.tool_name or "output"}): {part.model_response()}'
-    if isinstance(part, TextPart):
-        return f'assistant: {part.content}' if part.content else None
-    if isinstance(part, ToolCallPart):
-        return f'assistant called tool {part.tool_name} with {part.args_as_json_str()}'
-    if isinstance(part, NativeToolCallPart):
-        return f'assistant called native tool {part.tool_name} with {part.args_as_json_str()}'
-    if isinstance(part, SpeechPart) and part.transcript:
-        return f'{part.speaker}: {part.transcript}'
-    return None
+        case ToolReturnPart():
+            return f'tool {part.tool_name} returned: {part.model_response_str()}'
+        case NativeToolReturnPart():
+            return f'native tool {part.tool_name} returned: {part.model_response_str()}'
+        case RetryFeedbackPart():
+            return f'retry (output): {part.model_response()}'
+        # TODO(v3): remove RetryPromptPart
+        case RetryPromptPart():  # pyright: ignore[reportDeprecated]
+            # A hand-built history passed as `message_history` can still hold one; the model
+            # translates it only when the request goes out.
+            return f'retry ({part.tool_name or "output"}): {part.model_response()}'
+        case TextPart():
+            return f'assistant: {part.content}' if part.content else None
+        case ToolCallPart():
+            return f'assistant called tool {part.tool_name} with {part.args_as_json_str()}'
+        case NativeToolCallPart():
+            return f'assistant called native tool {part.tool_name} with {part.args_as_json_str()}'
+        case SpeechPart() if part.transcript:
+            return f'{part.speaker}: {part.transcript}'
+        case _ if is_parent_message(part):
+            # Labeled as the delegating agent's, so the judge never reads a sub-agent's task as its user's words.
+            return f'delegating agent: {part.content}' if part.content else None
+        case _:
+            return None
+
+
+def is_parent_message(part: ModelRequestPart | ModelResponsePart) -> TypeGuard[DataCapabilityPart[str]]:
+    """Whether `part` is what the agent that delegated a sub-agent's task wrote for it: the task or a message."""
+    return isinstance(part, DataCapabilityPart) and part.kind == _PARENT_MESSAGE_KIND
 
 
 def claim_request(ctx: RunContext[Any]) -> None:
