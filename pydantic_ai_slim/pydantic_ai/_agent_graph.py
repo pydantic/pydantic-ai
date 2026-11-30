@@ -4449,8 +4449,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 # Later steps (e.g. a tool-call loop) may prepend/truncate/rebuild messages ahead of the
                 # resumed request, shifting it. Translate the pinned index by the net count change; drop
                 # it (falling back to object/value matching, then run_id) if processing removed the
-                # resumed request itself. The object reference is left untouched — it still points at the
-                # step-1 request, so identity/value matching keeps working across steps.
+                # resumed request itself. The object reference is left untouched — it points at the request
+                # as the resuming step left it, so identity/value matching keeps working across steps.
                 shifted = ctx.deps.resumed_request_index - (
                     persistent_messages_before_processing - persistent_messages_after_processing
                 )
@@ -4469,6 +4469,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 resumed_request=ctx.deps.resumed_request,
                 resumed_request_index=ctx.deps.resumed_request_index,
             )
+            self._track_resumed_request(ctx)
         else:
             if not (
                 messages
@@ -4514,6 +4515,22 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         self.last_request_context = original_request_context
 
         return request_context
+
+    def _track_resumed_request(self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]) -> None:
+        """On the step that resumes from history, track the resumed request as the before-chain left it.
+
+        A rebuild on this step, like system-prompt reinjection's, replaces the request with a new object, which
+        later steps could otherwise only find by its position, and a position only follows changes ahead of it.
+        """
+        # On this step the pinned position is the last message the before-chain left, and only `'asap'` content is
+        # added after it, so a non-zero index is always one past the request located by identity, value or position.
+        index = ctx.deps.new_message_index
+        if (
+            self.is_resuming_without_prompt
+            and index > 0
+            and isinstance(located := ctx.state.message_history[index - 1], _messages.ModelRequest)
+        ):
+            ctx.deps.resumed_request = located
 
     async def _record_instructions_and_settings(
         self,
@@ -7379,11 +7396,13 @@ def _first_new_message_index(
        in-place rebuild that changes the request's fields (e.g. system-prompt reinjection),
        which defeats both matches above.
 
-    Falling back to the first message carrying the current `run_id` is the last resort. Note the
-    layers cover different *single* mutations: a rebuild that also shifts the request's position
-    by adding/removing messages after it on the same step defeats all three, and detection falls
-    back to `run_id` (which includes the resumed request); this is rarer than any layer's own
-    blind spot and no built-in capability triggers it.
+    Falling back to the first message carrying the current `run_id` is the last resort. The resuming
+    step then tracks the request it located, so a rebuild on that step leaves identity matching
+    working on later steps. Note the layers cover different *single* mutations: a rebuild on the
+    same step as messages are added or removed after the request defeats all three, and the boundary
+    lands off the request. `ReinjectSystemPrompt(replace_existing=True)` rebuilds the history's first
+    request on every step, so when that is the resumed request, a history processor that adds or
+    removes a message after it triggers this: https://github.com/pydantic/pydantic-ai/issues/15205.
     """
     if resumed_request is not None:
         for index, message in enumerate(messages):
