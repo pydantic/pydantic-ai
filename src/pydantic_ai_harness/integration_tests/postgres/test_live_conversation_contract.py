@@ -13,12 +13,18 @@ role of the documented `docker run` is a superuser.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import AsyncIterator
 
+import anyio
+import asyncpg
 import pytest
 
+from pydantic_ai import Conversation
+from pydantic_ai.conversation_store import ConversationConflict
+from pydantic_ai.messages import ModelRequest, UserPromptPart
 from pydantic_ai_harness.conversation_store import PostgresConversationStore
-from tests.harness._postgres_live import count_rows, live_tables
+from tests.harness._postgres_live import as_store_pool, count_rows, live_tables, postgres_url
 from tests.harness.conversation_store._contract import Backend, ConversationStoreContract
 
 
@@ -53,3 +59,73 @@ class TestLivePostgresConversationStore(ConversationStoreContract):
                 return int(value) if isinstance(value, int) else 0
 
             yield Backend(store, count_entries, count_messages, delete_entry, delete_messages, stored_message_bytes)
+
+
+async def test_save_racing_save_raises_conversation_conflict_on_a_pool_defaulting_to_serializable() -> None:
+    """Two saves of one conversation race the revision check, so the loser raises `ConversationConflict`, not 40001."""
+    async with live_tables() as (_, prefix):
+        driver_pool = await asyncpg.create_pool(  # pyright: ignore[reportUnknownMemberType]
+            postgres_url(), min_size=1, max_size=4, server_settings={'default_transaction_isolation': 'serializable'}
+        )
+        try:
+            store = PostgresConversationStore(as_store_pool(driver_pool), table=prefix)
+            conversation = Conversation(messages=[ModelRequest(parts=[UserPromptPart('one')])])
+            await store.save(conversation)
+            conflicts: list[ConversationConflict] = []
+
+            async def save() -> None:
+                try:
+                    await store.save(dataclasses.replace(conversation))
+                except ConversationConflict as error:
+                    conflicts.append(error)
+
+            async with anyio.create_task_group() as tg:
+                for _ in range(2):
+                    tg.start_soon(save)
+
+            winner = await store.load(conversation.conversation_id)
+            assert winner is not None and winner.messages == conversation.messages
+            assert len(conflicts) == 1
+        finally:
+            await driver_pool.close()
+
+
+async def test_delete_and_update_racing_a_save_succeed_on_a_pool_defaulting_to_serializable() -> None:
+    """A delete or an unconditional update racing a save keeps the documented outcomes, not a serialization failure."""
+    async with live_tables() as (_, prefix):
+        driver_pool = await asyncpg.create_pool(  # pyright: ignore[reportUnknownMemberType]
+            postgres_url(), min_size=1, max_size=4, server_settings={'default_transaction_isolation': 'serializable'}
+        )
+        try:
+            store = PostgresConversationStore(as_store_pool(driver_pool), table=prefix)
+            saved = Conversation(messages=[ModelRequest(parts=[UserPromptPart('one')])])
+            await store.save(saved)
+            record = await store.load(saved.conversation_id)
+            assert record is not None
+
+            async def racing_save() -> None:
+                try:
+                    await store.save(dataclasses.replace(record))
+                except ConversationConflict:
+                    pass  # The other writer won the race; the documented conflict outcome, not a serialization failure.
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(store.delete, saved.conversation_id)
+                tg.start_soon(racing_save)
+
+            loaded = await store.load(saved.conversation_id)
+            assert loaded is None or loaded == record
+
+            if loaded is None:
+                await store.save(dataclasses.replace(record))
+
+            async def update() -> None:
+                await store.update(record.conversation_id, metadata={'days': 3})
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(racing_save)
+                tg.start_soon(update)
+
+            assert await store.load(saved.conversation_id) is not None
+        finally:
+            await driver_pool.close()

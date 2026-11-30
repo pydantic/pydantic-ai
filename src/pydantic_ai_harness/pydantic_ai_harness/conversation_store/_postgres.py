@@ -34,6 +34,10 @@ from pydantic_ai_harness.step_persistence._store import (
 
 _FOREIGN_KEY_VIOLATION = '23503'
 
+# Pinned as the first statement of each store-opened transaction, so a pool defaulting to a stricter
+# isolation level keeps the documented concurrent-write outcomes.
+_READ_COMMITTED = 'SET TRANSACTION ISOLATION LEVEL READ COMMITTED'
+
 
 class PostgresConversationStore(ConversationStore):
     """A [`ConversationStore`][pydantic_ai.conversation_store.ConversationStore] in PostgreSQL.
@@ -183,6 +187,7 @@ class PostgresConversationStore(ConversationStore):
         )
         try:
             async with self._pool.acquire() as connection, connection.transaction():
+                await connection.execute(_READ_COMMITTED)
                 await self._write_record(connection, record, new_entries, messages, expected_revision)
         except Exception as error:
             # A concurrent delete released an entry this save points at: its parent, or a fork's head.
@@ -294,7 +299,8 @@ class PostgresConversationStore(ConversationStore):
             f' AND {column} IS NOT DISTINCT FROM ${i}' for i, column in enumerate(checks, start=len(columns) + 3)
         )
         await self._ensure_schema()
-        async with self._pool.acquire() as connection:
+        async with self._pool.acquire() as connection, connection.transaction():
+            await connection.execute(_READ_COMMITTED)
             row = await connection.fetchrow(
                 f'UPDATE {self._records} SET {sets} WHERE conversation_id = $1 AND revision = $2{conditions} '
                 'RETURNING record, title, metadata',
@@ -310,6 +316,7 @@ class PostgresConversationStore(ConversationStore):
     async def delete_record(self, conversation_id: str, *, expected_revision: str) -> None:
         await self._ensure_schema()
         async with self._pool.acquire() as connection, connection.transaction():
+            await connection.execute(_READ_COMMITTED)
             row = await connection.fetchrow(
                 f'SELECT head_id FROM {self._records} WHERE conversation_id = $1 AND revision = $2',
                 conversation_id,
