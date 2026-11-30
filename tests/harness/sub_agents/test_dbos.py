@@ -18,7 +18,7 @@ from pydantic_ai.toolsets import DynamicToolset
 from pydantic_ai_harness import DenyUnanswered
 from pydantic_ai_harness.ask_user import AskUser
 from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE
-from pydantic_ai_harness.permissions import PermissionMode, PermissionRule, Permissions
+from pydantic_ai_harness.permissions import DEFAULT_ASK_COMMANDS, PermissionMode, PermissionRule, Permissions
 from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgent, SubAgents, SubAgentToolset, TaskControl
 from tests.conftest import try_import
 from tests.harness._deferred_tools import QUESTION, call_then_echo
@@ -370,19 +370,27 @@ async def test_a_durable_delegate_to_self_runs_under_its_own_managed_layer(
     assert await workflow() == 'from the delegate'
 
 
-@pytest.mark.parametrize('max_mode', ['full', _full_mode], ids=['string', 'function'])
+@pytest.mark.parametrize(
+    ('max_mode', 'ask_commands'),
+    [('full', None), (_full_mode, None), ('full', ['curl'])],
+    ids=['string', 'function', 'own_ask_commands'],
+)
 async def test_a_durable_delegate_with_the_same_managed_layer_runs(
-    dbos: DBOS, max_mode: PermissionMode | Callable[[RunContext[object]], PermissionMode]
+    dbos: DBOS,
+    max_mode: PermissionMode | Callable[[RunContext[object]], PermissionMode],
+    ask_commands: list[str] | None,
 ) -> None:
     """A delegate whose own `Permissions` has the run's limits reads them in its child workflows.
 
-    A `max_mode` function is refused: the delegate's child workflow would call it with the delegate's context.
+    A `max_mode` function is refused: the delegate's child workflow would call it with the delegate's context. Under a
+    `'full'` `max_mode`, the parent's own `ask_commands`, for the person's mode, don't make the layers differ.
     """
+    key = f'{callable(max_mode)}_{ask_commands is not None}'
     rules = [PermissionRule[object]('deny', command='rm')]
     grandchild = Agent(FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('grandchild done')])))
     child_agent = Agent(
         FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('child done')])),
-        name=f'holding_child_{callable(max_mode)}',
+        name=f'holding_child_{key}',
         capabilities=[
             Permissions[object](max_mode=max_mode, managed_rules=rules),
             SubAgents[object](agents=[SubAgent(grandchild, name='grandchild')]),
@@ -391,15 +399,17 @@ async def test_a_durable_delegate_with_the_same_managed_layer_runs(
     )
     parent = Agent(
         call_then_echo('delegate_task', {'agent_name': 'child', 'task': 'go'}, 'd1', 'parent done'),
-        name=f'holding_parent_{callable(max_mode)}',
+        name=f'holding_parent_{key}',
         capabilities=[
-            Permissions[object](max_mode=max_mode, managed_rules=rules),
+            Permissions[object](
+                max_mode=max_mode, managed_rules=rules, ask_commands=ask_commands or DEFAULT_ASK_COMMANDS
+            ),
             SubAgents[object](agents=[SubAgent(child_agent, name='child')]),
             DBOSDurability[object](),
         ],
     )
 
-    @DBOS.workflow(name=f'holding_parent_{callable(max_mode)}_workflow')
+    @DBOS.workflow(name=f'holding_parent_{key}_workflow')
     async def workflow() -> str:
         return (await parent.run('delegate')).output
 

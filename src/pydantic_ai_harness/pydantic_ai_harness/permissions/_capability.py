@@ -852,8 +852,12 @@ def _permissions(capabilities: Iterable[AbstractCapability[AgentDepsT]]) -> Iter
 
 
 def _layer_key(permissions: Permissions[Any]) -> tuple[object, ...]:
-    """What makes up the managed layer of `permissions`, before its `max_mode` is read."""
-    return (permissions.max_mode, list(permissions.managed_rules), list(permissions.ask_commands))
+    """What makes up the managed layer of `permissions`, before its `max_mode` is read.
+
+    `ask_commands` count only under a `max_mode` other than `'full'`, the only one that never asks about a command.
+    """
+    ask_commands = None if permissions.max_mode == 'full' else list(permissions.ask_commands)
+    return (permissions.max_mode, list(permissions.managed_rules), ask_commands)
 
 
 def _run_capabilities(ctx: RunContext[AgentDepsT]) -> Iterable[AbstractCapability[AgentDepsT]]:

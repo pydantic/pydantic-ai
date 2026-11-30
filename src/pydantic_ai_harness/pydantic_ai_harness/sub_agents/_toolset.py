@@ -2019,7 +2019,8 @@ def _check_durable_delegate(ctx: RunContext[Any], agent_name: str, agent: Abstra
         raise UserError(
             f'Sub-agent {agent_name!r} is bound to a durable execution engine and has its own `SubAgents` or `SubAgentToolset`, '
             'or a `DynamicCapability` or `DynamicToolset` that could build one, '
-            'but no `Permissions` with the same `max_mode` and `managed_rules`: '
+            'but no `Permissions` with the same `max_mode` and `managed_rules` '
+            "(and `ask_commands`, unless `max_mode` is `'full'`): "
             'a delegation it makes through a child workflow would run without the `max_mode` and `managed_rules` '
             "of this run's `Permissions`, so it is refused (https://github.com/pydantic/pydantic-ai/issues/14944)."
         )
