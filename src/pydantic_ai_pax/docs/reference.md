@@ -3834,7 +3834,9 @@ Protocol), which Ghostty-based terminals such as cmux show per pane:
 
 - `idle` at start
 - `working` while a turn (or a `/fork`) runs
-- `blocked` with `kind=question` while an `ask_user` question waits
+- `blocked` while Pax waits on you: `kind=permission` for a `/permissions`
+  approval, `kind=question` for an `ask_user` question, and `kind=auth` while a
+  sign-in waits for the browser
 - `done` or `error` when the last running turn finishes, or `idle` when it is cancelled
 - `clear` on exit
 

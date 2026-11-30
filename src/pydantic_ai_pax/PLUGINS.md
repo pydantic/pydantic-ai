@@ -513,17 +513,24 @@ conversation content or errors. It registers no tools or instructions and has no
 plugin settings.
 
 It observes `session_start`, `turn_start`, `turn_end`, and `session_end`, and
-contributes one capability that observes `AskUserRequestedEvent` and
-`AskUserAnsweredEvent` and wraps each run. At each of them it reports the state
-they add up to:
+contributes one capability that wraps each run and observes
+`AskUserRequestedEvent`, `AskUserAnsweredEvent`, and core's
+`DeferredToolRequestsEvent` and `DeferredToolResultsEvent`. It also follows its
+session's user waits, where `wait_for_sign_in` (`pydantic_ai_pax.plugins.sign_in`)
+reports `SIGNING_IN` while its waiting screen is open. At each change it reports
+the state they add up to, the first that applies:
 
+- `blocked` with `kind=permission` while `/permissions` holds a tool call for
+  the user to approve
 - `blocked` with `kind=question` while any `ask_user` question waits
+- `blocked` with `kind=auth` while a sign-in waits for the browser
 - `working` while any turn is open; a `/fork` runs one beside the foreground
 - otherwise how the last turn to end finished: `done` when it completed, `error`
   when it failed, and `idle` when it was cancelled or before the first turn
 - `clear` on `session_end`
 
-A cancelled run's open questions get no answered event, so they end with the run.
+A cancelled run's open questions and approvals get no answer event, so they end
+with the run.
 
 Reports need a terminal console but not a local desktop, so SSH sessions send
 them. Headless runs, redirected output, a terminal with `TERM=dumb` (or
@@ -536,10 +543,6 @@ update the outer terminal.
 A live session the terminal does not show writes nothing. No plugin moment fires
 when the terminal switches sessions, so after a switch the pane keeps the
 previous session's last report until the shown one reports again.
-
-`/permissions` approvals are asked without an `ask_user` event, so they do not
-report `blocked`. Pax waits on no sign-in during a run. So `kind=permission`
-and `kind=auth` are not sent.
 
 `/plugins disable terminal_status` persists an off override, and
 `/plugins remove terminal_status` restores the built-in default. Disabling it

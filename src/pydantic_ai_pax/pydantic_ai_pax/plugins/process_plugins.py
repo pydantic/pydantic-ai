@@ -162,6 +162,7 @@ class LiveRuntime:
         self._forks = forks
         self._changed = changed
         self._watchers = 0
+        self._listeners: list[Callable[[], None]] = []
         self._user_waits = UserWaits(changed=self.changed)
 
     @property
@@ -282,8 +283,15 @@ class LiveRuntime:
         return unwatch
 
     def changed(self) -> None:
-        """Tell the listeners of the process's live sessions that this one's state may have changed."""
+        """Tell this session's listeners, then those of the process's live sessions, that its state may have changed."""
+        for listener in list(self._listeners):
+            listener()
         self._changed()
+
+    def listen(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Call `listener` whenever `changed` is called, until the returned function is called, once."""
+        self._listeners.append(listener)
+        return lambda: self._listeners.remove(listener)
 
     def send_input(self, text: str, /, *, images: Sequence[BinaryContent] = ()) -> None:
         """Enter `text` at the session's prompt, with `images` attached."""
@@ -300,6 +308,11 @@ class LiveRuntime:
 
 _CURRENT: ContextVar[LiveRuntime | None] = ContextVar('pax_live_session', default=None)
 """The session whose moment, command, or run is being handled, for `LiveSessions.current`."""
+
+
+def handled_session() -> LiveRuntime | None:
+    """The session whose moment, command, or run is being handled now; `None` outside one."""
+    return _CURRENT.get()
 
 
 @contextmanager
