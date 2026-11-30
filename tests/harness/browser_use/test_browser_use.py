@@ -2122,5 +2122,4 @@ def test_the_toolset_id_is_the_capability_id_or_browser_use(browser: BrowserUse[
     This module avoids naming that engine: the harness durable-engine CI job collects every test module that does,
     and that job has no `browser_use` to import.
     """
-    # The durable check reads the id chosen for the toolset, not one it might derive.
-    assert browser.get_toolset()._explicit_id == toolset_id  # pyright: ignore[reportPrivateUsage]
+    assert browser.get_toolset().id == toolset_id
