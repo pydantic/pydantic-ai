@@ -262,7 +262,9 @@ at connect time:
   ElevenLabs' defaults for the settings Pydantic AI has no counterpart for, such as the 20-second response
   timeout (`response_timeout_secs`). A tool that is updated keeps the ones set on the ElevenLabs side: its
   response timeout, pre-tool speech (`pre_tool_speech`), tool call sound, execution mode, interruption and
-  error handling, and dynamic variable assignments.
+  error handling, and dynamic variable assignments. A [`long_running=True`](tools.md#long-running-tools) tool is
+  synced with pre-tool speech set to `force`, so the agent says something before calling it, unless its pre-tool
+  speech is set to anything but the default (`auto`) on the ElevenLabs side, which then wins.
 - `'off'`: trust the agent's own tool definitions, e.g. for client tools set up on the ElevenLabs side
   with settings Pydantic AI doesn't sync. A call to a tool the session does not define reaches the tool
   manager like any other call and is answered with the standard unknown-tool error, which lands in the
