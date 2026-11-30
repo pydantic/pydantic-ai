@@ -375,6 +375,75 @@ def test_strict_none_simple_schema():
 
 
 # =============================================================================
+# Transformer Tests - draft-07 `definitions`
+# =============================================================================
+
+
+def _tree_schema(definitions_key: Literal['$defs', 'definitions']) -> dict[str, Any]:
+    """A schema with a recursive subschema and a `const`, both kept under `definitions_key`.
+
+    zod v4, through the MCP TypeScript SDK, keeps recursive subschemas under draft-07 `definitions`.
+    """
+    ref = f'#/{definitions_key}/'
+    return {
+        'type': 'object',
+        'properties': {'root': {'$ref': f'{ref}Node'}, 'kind': {'$ref': f'{ref}Kind'}},
+        'required': ['root', 'kind'],
+        definitions_key: {
+            'Node': {
+                'type': 'object',
+                'title': 'Node',
+                'properties': {
+                    'name': {'type': 'string'},
+                    'children': {'type': 'array', 'items': {'$ref': f'{ref}Node'}},
+                },
+                'required': ['name', 'children'],
+            },
+            'Kind': {'type': 'string', 'const': 'tree'},
+        },
+    }
+
+
+def test_strict_true_draft07_definitions():
+    """With strict=True, a root draft-07 `definitions` is transformed like `$defs`, so every `$ref` still resolves.
+
+    Anthropic's `transform_schema()` keeps `$defs`, but moves `definitions`, like any keyword it doesn't support,
+    into the description. A unit test: the loss happens in `walk()`, before any request is built.
+    """
+    transformed = AnthropicJsonSchemaTransformer(_tree_schema('definitions'), strict=True).walk()
+
+    assert transformed == AnthropicJsonSchemaTransformer(_tree_schema('$defs'), strict=True).walk()
+    assert transformed == snapshot(
+        {
+            '$defs': {
+                'Node': {
+                    'type': 'object',
+                    'properties': {
+                        'name': {'type': 'string'},
+                        'children': {'type': 'array', 'items': {'$ref': '#/$defs/Node'}},
+                    },
+                    'additionalProperties': False,
+                    'required': ['name', 'children'],
+                },
+                'Kind': Is(_enum_schema('string', 'tree')),
+            },
+            'type': 'object',
+            'properties': {'root': {'$ref': '#/$defs/Node'}, 'kind': {'$ref': '#/$defs/Kind'}},
+            'additionalProperties': False,
+            'required': ['root', 'kind'],
+        }
+    )
+
+
+@pytest.mark.parametrize('strict', [False, None])
+def test_draft07_definitions_kept_without_strict(strict: bool | None):
+    """Without strict=True, a root draft-07 `definitions` is left as written."""
+    transformed = AnthropicJsonSchemaTransformer(_tree_schema('definitions'), strict=strict).walk()
+
+    assert transformed == _tree_schema('definitions')
+
+
+# =============================================================================
 # Transformer Tests - dict field warnings
 # =============================================================================
 
