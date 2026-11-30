@@ -254,6 +254,8 @@ class HookHistoryWatch:
 
         return replace(
             _ModelRequestContextResult.from_context(context),
+            # A plain list: the recording one can't be unpickled, as engines like DBOS journal results.
+            messages=list(context.messages),
             message_sources=message_sources,
             part_sources=part_sources,
             appended_messages=list(self._appended),

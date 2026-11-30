@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import gc
 import inspect
+import pickle
 import re
 import uuid
 import warnings
@@ -2145,9 +2146,9 @@ class _JournalBackend(_RecordingBackend):
         if '__capability__' not in name:
             return await body()
         if durability.replaying:
-            return durability.journal.pop(0)
+            return durability.replayed(durability.journal.pop(0))
         result = await body()
-        durability.journal.append(result)
+        durability.journal.append(durability.journaled(result))
         return result
 
 
@@ -2162,11 +2163,27 @@ class JournalReplayingDurability(RecordingDurability):
     def get_durable_operation_backend(self) -> CallableOperationBackend[ToolConfig]:
         return _JournalBackend(self)
 
+    def journaled(self, result: object) -> Any:
+        """What the journal keeps of a result: the JSON-able payload the codec dumped."""
+        return result
+
+    def replayed(self, entry: Any) -> object:
+        return entry
+
 
 class IdentityCodecJournalDurability(JournalReplayingDurability):
-    """Journals the objects themselves, as engines whose SDK serializes results (DBOS, Temporal, Prefect) do."""
+    """Passes results through the codec as objects and pickles them into the journal, as DBOS does.
+
+    The first run gets the operation's own result back, and a replay a copy unpickled from the journal.
+    """
 
     engine_spec = replace(JournalReplayingDurability.engine_spec, codec=IDENTITY_CODEC)
+
+    def journaled(self, result: object) -> Any:
+        return pickle.dumps(result)
+
+    def replayed(self, entry: Any) -> object:
+        return pickle.loads(entry)
 
 
 def _change_last_request_in_place(request_context: ModelRequestContext) -> None:
@@ -2381,11 +2398,13 @@ async def test_durable_model_request_hook_result_recorded_before_history_changes
     old_fields = ['messages', 'model_settings', 'model_request_parameters', 'model_id', 'streaming', 'attempt']
     if durability_type is IdentityCodecJournalDurability:
         bound.journal = [
-            replace(
-                result,
-                value=ModelRequestContextProjection(**{name: getattr(result.value, name) for name in old_fields}),
+            pickle.dumps(
+                replace(
+                    result,
+                    value=ModelRequestContextProjection(**{name: getattr(result.value, name) for name in old_fields}),
+                )
             )
-            for result in bound.journal
+            for result in map(pickle.loads, bound.journal)
         ]
     else:
         bound.journal = [
