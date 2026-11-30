@@ -2556,6 +2556,54 @@ async def test_durability_does_not_retry_a_fallback_model_whose_errors_the_retry
     assert _fallback_group_attempts == 1
 
 
+unsupported_setting_fallback_group_agent = Agent(
+    FallbackModel(
+        _IgnoresStopSequences(_fallback_target_fn, model_name='primary'),
+        _IgnoresStopSequences(_fallback_target_fn, model_name='backup'),
+        fallback_on=(UnsupportedSettingWarning,),
+    ),
+    name='durability_unsupported_setting_fallback_group',
+    model_settings={'stop_sequences': ['STOP']},
+    capabilities=[TemporalDurability(activity_config=_RETRYING_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class UnsupportedSettingFallbackGroupWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await unsupported_setting_fallback_group_agent.run('hello')).output
+
+
+async def test_durability_does_not_retry_a_fallback_model_whose_models_all_ignore_a_setting(client: Client):
+    """A chain whose models all raised an `UnsupportedSettingWarning` for `fallback_on` fails on its first attempt.
+
+    Each model raises it before sending anything, so another attempt would raise it again.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[UnsupportedSettingFallbackGroupWorkflow],
+        plugins=[AgentPlugin(unsupported_setting_fallback_group_agent)],
+    ):
+        wf = await client.start_workflow(
+            UnsupportedSettingFallbackGroupWorkflow.run,
+            id=UnsupportedSettingFallbackGroupWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+        with pytest.raises(WorkflowFailureError) as exc_info:
+            await wf.result()
+        history = await wf.fetch_history()
+    cause = _workflow_failure_cause(exc_info.value)
+    assert (cause.type, cause.non_retryable) == ('FallbackExceptionGroup', True)
+    attempts = [
+        event.activity_task_started_event_attributes.attempt
+        for event in history.events
+        if event.HasField('activity_task_started_event_attributes')
+    ]
+    assert attempts == [1]
+
+
 # --- `ModelSettings['first_event_timeout']` runs in the model activity, which sees the stream's events ---
 
 

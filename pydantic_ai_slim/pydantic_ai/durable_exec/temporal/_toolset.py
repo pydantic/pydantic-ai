@@ -30,6 +30,7 @@ from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     SuspendedResponseExpired,
     UnexpectedModelBehavior,
+    UnsupportedSettingWarning,
     UsageLimitExceeded,
     UserError,
 )
@@ -42,6 +43,7 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 
+from ..._unsupported_settings import raised_for_fallback
 from ._model_errors import retry_policy_type
 from ._run_context import TemporalRunContext
 
@@ -201,7 +203,8 @@ def is_non_retryable(
 ) -> bool:
     """Whether a retry can't fix `error`.
 
-    That's one of `NON_RETRYABLE_ERRORS` or `non_retryable_model_errors`, or an error whose `policy_type`, the type
+    That's one of `NON_RETRYABLE_ERRORS` or `non_retryable_model_errors`, an `UnsupportedSettingWarning` a model raised
+    for a `fallback_on` that names it, which another attempt would raise again, or an error whose `policy_type`, the type
     its `ApplicationError` would report on its own, `retry_policy` names in its `non_retryable_error_types`. A
     `FallbackExceptionGroup` from a `FallbackModel` whose models all failed counts only when every error in it does,
     so a chain that ran into rate limits or outages is still retried, and one whose errors the retry policy names on
@@ -213,6 +216,8 @@ def is_non_retryable(
             for member in error.exceptions
         )
     if isinstance(error, NON_RETRYABLE_ERRORS + non_retryable_model_errors):
+        return True
+    if isinstance(error, UnsupportedSettingWarning) and raised_for_fallback(error):
         return True
     return retry_policy is not None and policy_type(error) in (retry_policy.non_retryable_error_types or ())
 
