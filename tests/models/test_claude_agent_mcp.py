@@ -52,7 +52,8 @@ def no_status_wait(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def claude_agent(*responses: FakeResponse, **script: Any) -> tuple[ClaudeAgentModel, FakeClaudeCode]:
-    fake = FakeClaudeCode(list(responses), **{'mcp_servers': SERVERS, **script})
+    script.setdefault('mcp_servers', SERVERS)
+    fake = FakeClaudeCode(list(responses), **script)
     provider = ClaudeAgentProvider()
     provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
     return ClaudeAgentModel('claude-sonnet-5-5', provider=provider, settings={'max_retries': 0}), fake
