@@ -524,8 +524,8 @@ Each moment above reports the state they add up to:
 A report that repeats the last one written is skipped, unless the session was
 hidden since, when another session may have written to the pane.
 
-Reports need a terminal console but not a local desktop, so SSH sessions and
-headless runs on a terminal send them. Redirected output gets none. They are
+Reports need a terminal console but not a local desktop, so SSH sessions send
+them. Headless runs and redirected output get none. They are
 sent without querying support first, since terminals ignore an OSC they do not
 know. tmux and screen drop OSC sequences they do not know, so a session inside
 them does not update the outer terminal.
