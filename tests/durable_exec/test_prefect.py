@@ -40,6 +40,7 @@ from pydantic_ai import (
     CapabilityEvent,
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
+    CompactionPart,
     CustomEvent,
     ExternalToolset,
     FinalResultEvent,
@@ -52,6 +53,8 @@ from pydantic_ai import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelResponseOrigin,
+    ModelResponseRejectedEvent,
     ModelSettings,
     PartDeltaEvent,
     PartEndEvent,
@@ -73,6 +76,8 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     BatchModelRequests,
     Capability,
+    CompactionRequest,
+    CompactionResult,
     DynamicCapability,
     Hooks,
     Instrumentation,
@@ -106,6 +111,7 @@ from pydantic_ai.durable_exec._toolset import (
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
+    ModelAPIError,
     ModelFeatureUnsupportedError,
     ModelHTTPError,
     ModelRequestTimeout,
@@ -114,6 +120,7 @@ from pydantic_ai.exceptions import (
     SuspendedResponseExpired,
     ToolFailed,
     UnexpectedModelBehavior,
+    UnsupportedSettingWarning,
     UsageLimitExceeded,
     UserError,
 )
@@ -137,7 +144,7 @@ from pydantic_ai.models import (
     ModelSelectionContext,
 )
 from pydantic_ai.models._batch_model import BatchPool
-from pydantic_ai.models.function import AgentInfo, DeltaToolCalls, FunctionModel, StreamFunctionDef
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel, StreamFunctionDef
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
@@ -226,6 +233,13 @@ from ..conftest import IsDatetime, IsSameStr, IsStr, legacy_retry_prompt_part
 from ..continuation_utils import ScriptedContinuationModel, StreamSegment, scripted_response
 from ..model_lifecycle_utils import LifecycleTrackingModel
 from ..realtime_connections import InferredConnection
+from ..rejected_response_utils import (
+    ANNOUNCEMENT,
+    ANSWER,
+    RejectAnnouncements,
+    announce_then_answer,
+    reject_announcements,
+)
 from ..workspace_fakes import ref_workspace
 from ..wrapped_retry_toolsets import failing_toolset
 from .decision_spans import ShipIt, ShipItDecisionModel, decide_span_lineage
@@ -565,6 +579,50 @@ async def test_prefect_agent_rejects_model_wrappers() -> None:
         await agent.run('hello')
 
 
+@pytest.mark.parametrize('blockbuster_enabled', [False])
+@pytest.mark.parametrize('flow_retries', [0, 1], ids=['first-attempt', 'retried'])
+async def test_prefect_agent_compact_history_compacts_in_its_flow(blockbuster_enabled: bool, flow_retries: int) -> None:
+    """`PrefectAgent.compact_history()` runs through the wrapper's run flow and ends after compacting, also when retried.
+
+    Prefect retries a flow in the context it ran in, so the run claims the compaction-only flag only until it ends:
+    the retry's run is compaction-only too. Blockbuster is off as for the other tests that start a `PrefectAgent`
+    flow from async code: `@flow` inspects the decorated function's source file.
+    """
+    from prefect.settings import PREFECT_FLOWS_DEFAULT_RETRIES, temporary_settings
+
+    assert blockbuster_enabled is False
+    calls: list[str] = []
+
+    class Summarize(AbstractCapability[None]):
+        async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+            flow_run = FlowRunContext.get()
+            calls.append(f'compact in {flow_run.flow.name if flow_run is not None and flow_run.flow else None}')
+            if len(calls) <= flow_retries:
+                raise RuntimeError('compaction failed')
+            part = CompactionPart(content='a summary')
+            return CompactionResult(messages=[ModelRequest(parts=[part]), request.messages[-1]], part=part, handler='s')
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('model request')  # pragma: no cover
+        return ModelResponse(parts=[TextPart('answered')])  # pragma: no cover
+
+    agent = PrefectAgent(  # pyright: ignore[reportDeprecated]
+        Agent(
+            FunctionModel(answer),
+            name='prefect_compact_history',
+            instructions='Be brief.',
+            deps_type=type(None),
+            capabilities=[Summarize()],
+        )
+    )
+    with temporary_settings({PREFECT_FLOWS_DEFAULT_RETRIES: flow_retries}):
+        result = await agent.compact_history(
+            [ModelRequest(parts=[UserPromptPart('Hello')]), ModelResponse(parts=[TextPart('Hello!')])]
+        )
+    assert calls == ['compact in prefect_compact_history Run'] * (flow_retries + 1)
+    assert result.all_messages() == [ModelRequest(parts=[CompactionPart(content='a summary')])]
+
+
 async def test_simple_agent_run_in_flow(allow_model_requests: None) -> None:
     """Test that a simple agent can run in a Prefect flow."""
 
@@ -601,6 +659,49 @@ async def test_prefect_durability_model_error_reaches_flow_with_its_type() -> No
         return (await agent.run('Hello Prefect')).output
 
     assert await run_durable_agent() == 'ModelHTTPError 503 7.0'
+
+
+async def test_prefect_durability_retried_model_task_streams_a_later_execution() -> None:
+    """A model task that fails after it streamed runs again as a later execution of the same response."""
+    executions = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal executions
+        executions += 1
+        if executions == 1:
+            yield 'Hel'
+            raise RuntimeError('connection lost')
+        yield 'Hello'
+
+    origins: list[ModelResponseOrigin | None] = []
+
+    async def handler(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in events:
+            if isinstance(event, PartStartEvent):
+                origins.append(event.origin)
+
+    agent = Agent(
+        FunctionModel(stream_function=stream),
+        name='prefect_durability_retried_stream',
+        deps_type=type(None),
+        capabilities=[
+            PrefectDurability(
+                event_stream_handler=handler, model_task_config=TaskConfig(retries=1, retry_delay_seconds=0)
+            )
+        ],
+    )
+
+    @flow(name='test_prefect_durability_retried_model_task_streams_a_later_execution')
+    async def run_durable_agent() -> str:
+        return (await agent.run('Hello Prefect')).output
+
+    assert await run_durable_agent() == 'Hello'
+
+    first, second = origins
+    assert first is not None and second is not None
+    assert (first.execution_attempt, second.execution_attempt) == (1, 2)
+    assert first.response_id == second.response_id
+    assert second.supersedes(first)
 
 
 @pytest.mark.parametrize('where', ['tool-task', 'user-task', 'flow-code'])
@@ -1182,6 +1283,107 @@ async def test_prefect_agent_iter_in_flow_fires_event_stream_handler(
         if (attributes := span.get('attributes')) and attributes.get('logfire.msg') == 'runtime_event'
     ]
     assert exported_messages != []
+
+
+_rejection_events: list[AgentStreamEvent] = []
+
+
+async def _collect_rejection_events(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for event in stream:
+        _rejection_events.append(event)
+
+
+@pytest.mark.parametrize('source', ['output validator', 'after_model_request'])
+async def test_prefect_reports_a_rejected_streamed_response_between_the_attempts(
+    allow_model_requests: None, source: str
+) -> None:
+    """In a Prefect flow, the rejected response's events, then `ModelResponseRejectedEvent`, then the retry's events.
+
+    Each event reaches the handler in a task of its own, so the order is the order the flow dispatches them in. An
+    `after_model_request` verdict is waited for in the step's stream, so it holds the same order.
+    """
+    _rejection_events.clear()
+    durability = PrefectDurability(event_stream_handler=_collect_rejection_events)
+    agent = Agent(
+        FunctionModel(stream_function=announce_then_answer),
+        name='rejection_stream_agent',
+        capabilities=[durability, RejectAnnouncements()] if source == 'after_model_request' else [durability],
+    )
+    if source == 'output validator':
+        agent.output_validator(reject_announcements)
+
+    @flow(name='test_prefect_reports_a_rejected_streamed_response_between_the_attempts')
+    async def run_flow() -> str:
+        return (await agent.run('When does the store open?')).output
+
+    assert await run_flow() == ANSWER
+    assert [event.event_kind for event in _rejection_events] == snapshot(
+        ['part_start', 'final_result', 'part_end', 'model_response_rejected', 'part_start', 'final_result', 'part_end']
+    )
+
+
+async def _announce_then_look_up(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+    """Announce a lookup, look it up once asked again, then answer."""
+    if len(messages) == 1:
+        yield ANNOUNCEMENT
+    elif any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        yield ANSWER
+    else:
+        yield {0: DeltaToolCall(name='look_up_opening_hours', json_args='{}', tool_call_id='look_up')}
+
+
+async def test_prefect_flow_retry_after_the_rejection_dispatch_appears_replays_the_later_event_handlers(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A flow first run by a release that didn't dispatch `ModelResponseRejectedEvent` replays its later events.
+
+    The rejection's dispatch counts on its own sequence key, so it doesn't shift the shared event counter that the
+    later events' task keys carry. On the retry the rejection reaches the handler for the first time, and the tool
+    events after it replay their recorded handler runs instead of running the handler again.
+    """
+    handled: list[str] = []
+
+    async def handler(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            handled.append(event.event_kind)
+
+    agent = Agent(
+        FunctionModel(stream_function=_announce_then_look_up),
+        name='rejection_upgrade_replay_agent',
+        capabilities=[PrefectDurability[object](event_stream_handler=handler)],
+    )
+    agent.output_validator(reject_announcements)
+
+    @agent.tool_plain
+    def look_up_opening_hours() -> str:
+        return '9 am'
+
+    dispatch = PrefectDurability._dispatch_event_stream_event  # pyright: ignore[reportPrivateUsage]
+    attempts = 0
+
+    async def dispatch_as_released_before_the_event(
+        self: PrefectDurability[object], ctx: RunContext[object], event: AgentStreamEvent
+    ) -> None:
+        if attempts == 1 and isinstance(event, ModelResponseRejectedEvent):
+            return
+        await dispatch(self, ctx, event)
+
+    monkeypatch.setattr(PrefectDurability, '_dispatch_event_stream_event', dispatch_as_released_before_the_event)
+
+    @flow(retries=1, name='test_prefect_flow_retry_after_the_rejection_dispatch_appears')
+    async def upgraded_between_attempts() -> str:
+        nonlocal attempts
+        attempts += 1
+        result = await agent.run('When does the store open?')
+        if attempts == 1:
+            raise RuntimeError('retried by the upgraded release')
+        return result.output
+
+    assert await upgraded_between_attempts() == ANSWER
+    assert attempts == 2
+    assert [kind for kind in handled if not kind.startswith('part_') and kind != 'final_result'] == snapshot(
+        ['function_tool_call', 'function_tool_result', 'model_response_rejected']
+    )
 
 
 async def test_event_stream_handler_property_outside_flow() -> None:
@@ -3051,6 +3253,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         'capabilities',  # live capability objects, not hashable run state
         'root_capability',  # live capability tree (static config); run-varying loaded state is projected via loaded_capability_ids/discovered_tool_names
         'pending_messages',  # live run queue, not hashable run state
+        '_compaction_requests',  # live run state; a request made inside a task raises, so it's never a task input
         'trace_include_content',  # tracing config, fixed for the agent rather than varying per run
         'instrumentation_version',  # tracing config, fixed for the agent rather than varying per run
         'partial_output',  # only set for output validators, which run in flow code, never inside a task
@@ -4771,6 +4974,30 @@ async def test_prefect_durability_runtime_registered_model() -> None:
 
     assert await run_by_key() == 'alt-response'
     assert await run_by_instance() == 'alt-response'
+
+
+class _IgnoresStopSequences(FunctionModel):
+    unsupported_settings = frozenset({'stop_sequences'})
+
+
+async def test_prefect_durability_fallback_on_unsupported_setting_warning() -> None:
+    """A model that would ignore a setting the request relies on is moved on from inside a Prefect flow too."""
+    agent = Agent(
+        _IgnoresStopSequences(_prefect_alt_model_fn, model_name='primary'),
+        name='durability_unsupported_setting_fallback',
+        model_settings={'stop_sequences': ['STOP']},
+        capabilities=[
+            ModelFallback('alt', fallback_on=(ModelAPIError, UnsupportedSettingWarning)),
+            PrefectDurability(models={'alt': _prefect_alt_model}),
+        ],
+    )
+
+    @flow
+    async def run_agent() -> tuple[str | None, list[str]]:
+        result = await agent.run('hello')
+        return result.response.model_id, [f'{a.model_name} {a.outcome}' for a in result.response.failed_attempts or []]
+
+    assert await run_agent() == ('alt', ['primary error'])
 
 
 class _BehaviorChangingWrapper(WrapperModel):
