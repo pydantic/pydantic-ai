@@ -44,7 +44,7 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturnPart,
-    UserPromptPart,
+    UserPromptPart,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import Model
 from pydantic_ai.models.fallback import FallbackModel
@@ -85,6 +85,7 @@ from pydantic_ai_harness.compaction._shared import (
     split_legacy_memory,
     validate_token_trigger,
 )
+from pydantic_ai_harness.compaction._stored_summaries import effective_history, record_compaction
 from pydantic_ai_harness.compaction._summary import (
     WrittenSummary,
     is_summary_part,
@@ -865,7 +866,13 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         messages: list[ModelMessage],
         ctx: RunContext[AgentDepsT],
     ) -> list[ModelMessage]:
-        """Summarize older messages, replacing them with a single summary message."""
+        """Summarize older messages, replacing them with a single summary message.
+
+        A history that kept the messages an earlier summary replaced, as one loaded from a `ConversationStore`
+        does, is compacted as the history that summary left, followed by everything after it (see
+        `effective_history`), so those messages aren't read again.
+        """
+        messages = effective_history(messages) or messages
         if self.keep_tokens is not None:
             cutoff = find_token_cutoff(messages, self.keep_tokens, self.tokenizer)
         else:
@@ -929,7 +936,9 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
             result = self._insert_receipt(
                 summary_message, to_summarize, result, ctx, protected_tail=len(preserved) if self.keep_tokens else 0
             )
-        return result
+        summary_part = summary_message.parts[0]
+        assert isinstance(summary_part, CompactionPart)
+        return record_compaction(messages, result, summary_part)
 
     def _retain_user_turns(
         self, split: list[ModelMessage], to_summarize: list[ModelMessage], preserved: list[ModelMessage]
@@ -1072,27 +1081,38 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
-        """Summarize older messages when the threshold is exceeded."""
+        """Summarize older messages when the threshold is exceeded.
+
+        A history that kept the messages an earlier summary replaced, as one loaded from a `ConversationStore`
+        does, is first rebuilt as the history that summary left (see `effective_history`). The trigger measures
+        that history, and it is what the model is sent. When it isn't compacted again, only this request is
+        sent it: the run's history keeps every message, so a store isn't given copies of ones it has.
+        """
         messages: list[ModelMessage] = list(ctx.messages)
+        effective = effective_history(messages)
+        history = messages if effective is None else effective
         request_ctx = context_for_request(ctx, request_context)
         token_trigger = resolve_token_trigger(
             self.max_tokens, self.max_fraction, request_ctx.model, self.fallback_context_window, self.context_window
         )
         if not exceeds(
-            messages,
+            history,
             self.max_messages,
             token_trigger,
             self.tokenizer,
             model_request_parameters=request_context.model_request_parameters,
         ):
-            return request_context
-        compacted = await compact_with_span(
-            request_ctx,
-            strategy='SummarizingCompaction',
-            messages=messages,
-            compact=lambda: self._compact_if_smaller(messages, request_ctx),
-            tokenizer=self.tokenizer,
-        )
+            compacted = history
+        else:
+            compacted = await compact_with_span(
+                request_ctx,
+                strategy='SummarizingCompaction',
+                messages=history,
+                compact=lambda: self._compact_if_smaller(history, request_ctx),
+                tokenizer=self.tokenizer,
+            )
+        if compacted is history:
+            return request_context if effective is None else replace(request_context, messages=effective)
         ctx.messages[:] = compacted
         record_compaction_reclaim(
             ctx,

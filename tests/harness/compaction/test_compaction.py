@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import pytest
-from dirty_equals import IsStr
+from dirty_equals import IsInstance, IsStr
 from inline_snapshot import snapshot
 from opentelemetry.trace import NoOpTracer, Tracer, get_tracer
 
@@ -125,6 +125,7 @@ from pydantic_ai_harness.compaction._shared import (
     iter_tool_pairs,
     prepend_first_user_message,
 )
+from pydantic_ai_harness.compaction._stored_summaries import REPLAY_METADATA_KEY
 from pydantic_ai_harness.compaction._summarizing_compaction import (
     _DEFAULT_SUMMARY_PROMPT,  # pyright: ignore[reportPrivateUsage]
     _KEPT_USER_MESSAGE_METADATA,  # pyright: ignore[reportPrivateUsage]
@@ -262,7 +263,14 @@ def _summary_text(messages: Sequence[ModelMessage]) -> str:
 
 def _ours(summary: str) -> CompactionPart:
     """The `CompactionPart` `SummarizingCompaction` writes for *summary*, written at any time."""
-    return CompactionPart(content=summary, metadata={SUMMARY_METADATA_KEY: True, SUMMARY_TIME_METADATA_KEY: IsStr()})
+    return CompactionPart(
+        content=summary,
+        metadata={
+            SUMMARY_METADATA_KEY: True,
+            SUMMARY_TIME_METADATA_KEY: IsStr(),
+            REPLAY_METADATA_KEY: IsInstance(dict),
+        },
+    )
 
 
 def _anthropic_blocks(messages: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:

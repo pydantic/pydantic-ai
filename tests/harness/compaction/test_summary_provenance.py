@@ -3,11 +3,13 @@
 from datetime import UTC, datetime
 
 import pytest
+from dirty_equals import IsInstance
 
 from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.compaction import SummarizingCompaction, compact_now
+from pydantic_ai_harness.compaction._stored_summaries import REPLAY_METADATA_KEY
 from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY, SUMMARY_TIME_METADATA_KEY, summary_time
 
 
@@ -34,7 +36,11 @@ class TestSummarizingCompaction:
         assert summary.parts == [
             CompactionPart(
                 content='summary of both prompts',
-                metadata={SUMMARY_METADATA_KEY: True, SUMMARY_TIME_METADATA_KEY: summary.timestamp.isoformat()},
+                metadata={
+                    SUMMARY_METADATA_KEY: True,
+                    SUMMARY_TIME_METADATA_KEY: summary.timestamp.isoformat(),
+                    REPLAY_METADATA_KEY: IsInstance(dict),
+                },
             )
         ]
         assert summary.timestamp > max(first_prompt.timestamp, later_prompt.timestamp)
@@ -95,4 +101,8 @@ async def test_a_summary_recorded_without_its_time_still_replays() -> None:
 
     summary = result[0]
     assert isinstance(summary, ModelRequest)
-    assert summary.parts == [CompactionPart(content='recorded summary', metadata={SUMMARY_METADATA_KEY: True})]
+    assert summary.parts == [
+        CompactionPart(
+            content='recorded summary', metadata={SUMMARY_METADATA_KEY: True, REPLAY_METADATA_KEY: IsInstance(dict)}
+        )
+    ]
