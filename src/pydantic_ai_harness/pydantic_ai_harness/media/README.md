@@ -27,7 +27,7 @@ A conversation with images, audio, other `BinaryContent`, or large text parts (s
 
 ## Stores
 
-Every store implements the `MediaStore` protocol: `put`, `get`, `exists`, `public_url`, and `get_metadata`, all async and content-addressed (the URI is derived from the payload hash, so identical bytes deduplicate).
+Every store implements the `MediaStore` protocol (`put`, `get`, `exists`, `public_url`, and `get_metadata`), all async and content-addressed.
 
 | Store | Backed by | Use when |
 |---|---|---|
@@ -122,7 +122,7 @@ Payloads (such as tool returns) that use the same keys as the internal marker fo
 | `MediaStore` | Async content-addressed store protocol (`put` / `get` / `exists` / `public_url` / `get_metadata`) |
 | `FileMediaStore`, `SqliteMediaStore`, `S3MediaStore`, `MongoMediaStore`, `PostgresMediaStore` | Concrete stores (`MongoMediaStore` needs the `mongodb` extra) |
 | `PostgresPool`, `PostgresConnection` | The asyncpg-compatible pool and connection protocols `PostgresMediaStore` accepts |
-| `MediaContext` | Per-operation context (media type, filename, tags) threaded through store operations |
+| `MediaContext` | Per-operation context (`media_type`, `filename`, `metadata`) threaded through store operations |
 | `KeyStrategy`, `default_key_strategy` | On-store key layout |
 | `PublicUrlResolver`, `make_static_public_url` | Resolve a stored URI to a public URL |
 | `externalize_media`, `restore_media` | Walk a JSON message tree to externalize / rehydrate large binary and text payloads |
