@@ -444,7 +444,8 @@ class TestCwdCapture:
         ctx = _ctx(shell_dir)
         await persist_toolset.run_command(ctx, 'cd subdir')
         command_id = _parse_command_id(await persist_toolset.start_command(ctx, 'pwd'))
-        assert str(shell_dir / 'subdir') in await _check_until(persist_toolset, shell_dir, command_id, 'subdir')
+        saved = str(shell_dir / 'subdir')
+        assert saved in await _check_until(persist_toolset, shell_dir, command_id, saved)
 
     async def test_start_command_without_a_saved_directory(
         self, persist_toolset: ShellToolset[None], shell_dir: Path
@@ -1251,9 +1252,8 @@ class TestProcessGroupKill:
         async with anyio.create_task_group() as tg:
             tg.start_soon(run_until_cancelled)
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                while (
-                    not started.exists()
-                ):  # real-wait: the command signals readiness from a real subprocess, which sets no event
+                # real-wait: the command signals readiness from a real subprocess, which sets no event
+                while not started.exists():
                     await anyio.sleep(0.01)
             tg.cancel_scope.cancel()
         assert await persist_toolset.run_command(ctx, 'pwd') == f'[stdout]\n{shell_dir / "subdir"}\n'
