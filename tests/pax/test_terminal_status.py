@@ -12,11 +12,12 @@ import anyio
 import pytest
 from rich.console import Console
 
-from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage
+from pydantic_ai import Agent, Tool
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
+from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest
 from pydantic_ai_pax.app import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.terminal_status import TerminalStatusPlugin
 from pydantic_ai_pax.config import Settings
@@ -32,7 +33,12 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
     load_plugin,
 )
+from pydantic_ai_pax.plugins.process_plugins import handling
+from pydantic_ai_pax.plugins.sign_in import wait_for_sign_in
+from pydantic_ai_pax.runtime.permissions import approval_handler, session_permissions
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from tests.pax.dialog_script import Finish, ScriptedDialogs
+from tests.pax.test_speculative_mode import streamed
 
 _REPORT = re.compile(r'\x1b\]7501;([^\x07\x1b]*)(?:\x1b\\|\x07)')
 _PAIR = re.compile(r'[a-z]+=[A-Za-z0-9_.,+/=-]+')
@@ -40,6 +46,8 @@ _PAIR = re.compile(r'[a-z]+=[A-Za-z0-9_.,+/=-]+')
 IDLE = {'state': 'idle', 'app': 'pax'}
 WORKING = {'state': 'working', 'app': 'pax'}
 QUESTION = {'state': 'blocked', 'app': 'pax', 'kind': 'question', 'msg': 'Your input is needed.'}
+PERMISSION = {'state': 'blocked', 'app': 'pax', 'kind': 'permission', 'msg': 'Approval needed.'}
+AUTH = {'state': 'blocked', 'app': 'pax', 'kind': 'auth', 'msg': 'Finish signing in in the browser.'}
 DONE = {'state': 'done', 'app': 'pax', 'msg': 'Task finished.'}
 ERROR = {'state': 'error', 'app': 'pax', 'msg': 'Task failed.'}
 CLEAR = {'state': 'clear', 'app': 'pax'}
@@ -117,6 +125,66 @@ async def test_session_lifecycle_through_the_shell(tmp_path: Path) -> None:
     await shell.loader.command(['disable', 'terminal_status'])
     assert reports(output) == [IDLE, WORKING, DONE, CLEAR]
     await shell.loader.close('exit')
+
+
+async def test_sign_in_reports_blocked_while_its_screen_waits(tmp_path: Path) -> None:
+    output = io.StringIO()
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        settings=None,
+        project=ProjectSettings(),
+        console=Console(file=output, force_terminal=True),
+        store=SettingsStore(tmp_path / 'settings.db'),
+        builtin_plugins=[plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'terminal_status'],
+    )
+    await shell.loader.load_all()
+    seen: list[list[dict[str, str]]] = []
+
+    class Example:
+        service = 'Example'
+
+        async def sign_in(self, *, show: object) -> None:
+            seen.append(reports(output))
+
+    # A sign-in runs from a command, which the session handles.
+    with handling(shell.loader.live_session):
+        assert await wait_for_sign_in(Example(), ScriptedDialogs([Finish()]))
+    assert seen == [[IDLE, AUTH]]
+    assert reports(output) == [IDLE, AUTH, IDLE]
+    await shell.loader.close('exit')
+
+
+def _run_command(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Run one shell command, which `/permissions auto` holds for approval, then say what it returned."""
+    returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+    if returned:
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(parts=[ToolCallPart('run_command', {'command': 'rm -rf doomed'})])
+
+
+async def test_approval_reports_blocked_until_decided() -> None:
+    output = io.StringIO()
+    plugin = loaded(output)
+    seen: list[list[dict[str, str]]] = []
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        seen.append(reports(output))
+        return PermissionDecision(approved=True)
+
+    tool = Tool(
+        lambda command: f'ran {command}',
+        name='run_command',
+        metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'},
+    )
+    agent = Agent(streamed(_run_command), deps_type=type(None), tools=[tool])
+    await plugin.dispatch(TurnStart(text='private prompt'))
+    capabilities = [*session_permissions(lambda: 'auto'), approval_handler(approve), *plugin.capabilities]
+    await agent.run('private prompt', capabilities=capabilities)
+    assert seen == [[WORKING, PERMISSION]]
+    assert reports(output) == [WORKING, PERMISSION, WORKING]
 
 
 async def test_overlapping_turns_report_working_until_the_last_ends() -> None:
