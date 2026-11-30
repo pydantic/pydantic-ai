@@ -16,7 +16,7 @@ from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Generic, Literal, TypeAlias
+from typing import TYPE_CHECKING, Any, Generic, TypeAlias
 from uuid import uuid4
 
 import anyio
@@ -47,7 +47,7 @@ from pydantic_ai_harness.sub_agents._events import (
     TaskSettledEvent,
     task_mailbox,
 )
-from pydantic_ai_harness.sub_agents._parent_message import TaskAuthority
+from pydantic_ai_harness.sub_agents._parent_message import InstructionsAuthority, TaskAuthority
 from pydantic_ai_harness.sub_agents._tasks import (
     ASK_PARENT_TOOL_NAME,
     CANCELLED_ANSWER,
@@ -259,7 +259,7 @@ class DynamicAgentSpec:
     model: str | None
     """The `SubAgents.models` key the sub-agent runs on, or `None` for the delegating run's model."""
 
-    instructions_authority: Literal['none', 'operator'] = 'none'
+    instructions_authority: InstructionsAuthority = 'none'
     """The `DynamicAgents.instructions_authority` of the settings that created the sub-agent.
 
     With `'none'`, `SubAgents` delivers `instructions` itself, so a factory leaves them out of the agent's own
@@ -294,7 +294,7 @@ class DynamicAgents(Generic[AgentDepsT]):
     even without content, so the default agent has neither.
     """
 
-    instructions_authority: Literal['none', 'operator'] = 'none'
+    instructions_authority: InstructionsAuthority = 'none'
     """How much authority the instructions the model writes for a created sub-agent carry with it.
 
     `'none'`: `SubAgents` delivers them as the delegating agent's message, data in an `<agent_message>` frame, at the start of

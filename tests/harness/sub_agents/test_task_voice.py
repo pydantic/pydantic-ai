@@ -31,11 +31,13 @@ from pydantic_ai_harness.sub_agents import (
     DynamicAgents,
     DynamicAgentSpec,
     InMemoryTransport,
+    RemoteSubAgent,
     SubAgent,
     SubAgents,
     SubAgentWorker,
     TaskAssignedEvent,
     TaskCompletedEvent,
+    TaskControl,
     TaskStartedEvent,
     TaskSteeredEvent,
 )
@@ -345,6 +347,23 @@ class TestSubAgentsTaskAuthorityUser:
         await parent.run('Go.')
         sent, instructions = child.first
         # The operator's line still says where the task comes from.
+        assert instructions == AGENT_TASK_INSTRUCTIONS
+        assert sent == [('user', TASK)]
+
+    async def test_a_remote_task_is_the_users_prompt(self) -> None:
+        """`RemoteSubAgent.task_authority` reaches the worker, which runs the task as its user's prompt."""
+        transport = InMemoryTransport()
+        child = Child()
+        worker = SubAgentWorker(agents={'remote': child.agent()}, transport=transport, deps=None)
+        control = TaskControl(
+            remote_agents=[RemoteSubAgent(name='remote', description='Runs elsewhere.', task_authority='user')],
+            transport=transport,
+        )
+        parent = Agent(delegating('remote'), capabilities=[SubAgents[object](task_control=control)])
+        with anyio.fail_after(WAIT):
+            async with serving(worker):
+                await parent.run('Go.')
+        sent, instructions = child.first
         assert instructions == AGENT_TASK_INSTRUCTIONS
         assert sent == [('user', TASK)]
 
