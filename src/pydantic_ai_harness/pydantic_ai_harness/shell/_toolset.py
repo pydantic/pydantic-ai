@@ -58,13 +58,17 @@ _COMMAND_ID = re.compile(r'[0-9a-f]{32}')
 # The command runs in its own `/bin/sh` process, as it would without `persist_cwd`: it parses on its own, has its own
 # `$$`, and can't reach the wrapper's variables or functions. A call starts no other process unless the directory
 # changed, so on a local workspace the wrapper costs about one `sh` start. The command can still write any file the
-# wrapper does, so these files are kept straight for ordinary commands, not defended against the command.
+# wrapper does, so these files are kept straight for ordinary commands, but the wrapper never writes outside them.
 _PERSIST_CWD_RUN = ' '.join(
     (
         # The child's stderr arrives on fd 3, so the parent shell's own report of a child killed by a signal can be
-        # dropped. It writes `$PWD` to `$2` only when the command moved, so an ordinary call writes no file.
-        'exec 2>&3 3>&-; __harness_cmd=$1 __harness_out=$2 __harness_start=$PWD; shift 2; eval "$__harness_cmd";',
-        '__harness_ec=$?; [ "$PWD" = "$__harness_start" ] || { command printf %s "$PWD" >"$__harness_out" ||',
+        # dropped. `cd` keeps the parent's logical path, `OLDPWD` is restored for `cd -` (bash clears it), and the
+        # names the save uses are readonly, so the command can't point the write elsewhere. The leading space keeps a
+        # command starting with `-` from being read as an `eval` option. `$PWD` is written to `$2` only when the
+        # command moved, so an ordinary call writes no file.
+        'exec 2>&3 3>&-; cd -- "$4" 2>/dev/null; __harness_cmd=$1 __harness_out=$2 OLDPWD=$3 __harness_start=${PWD-};',
+        'shift 4; readonly __harness_out __harness_start; eval " $__harness_cmd";',
+        '__harness_ec=$?; [ "${PWD-}" = "$__harness_start" ] || { command printf %s "$PWD" >"$__harness_out" ||',
         '{ command -p mkdir -p -- "${__harness_out%/*}" && command printf %s "$PWD" >"$__harness_out"; }; } 2>/dev/null;',
         'exit $__harness_ec',
     )
@@ -73,9 +77,9 @@ _PERSIST_CWD_RUN = ' '.join(
 
 _PERSIST_CWD = '\n'.join(
     (
-        # Reads a saved path with the `read` builtin; only a path with a newline in it needs `cat`.
-        '__harness_read() { __harness_cwd= __harness_more=',
-        'if { IFS= read -r __harness_cwd; IFS= read -r __harness_more || [ -n "$__harness_more" ]; } <"$1" 2>/dev/null',
+        # Reads a saved path with the `read` builtin. The file has no trailing newline, so `read` succeeds only for a
+        # path with a newline in it, which needs `cat`.
+        '__harness_read() { __harness_cwd=; if IFS= read -r __harness_cwd <"$1" 2>/dev/null',
         'then __harness_cwd=$(command -p cat -- "$1" 2>/dev/null; printf x); __harness_cwd=${__harness_cwd%x}; fi; }',
         # Saves `$__harness_cwd` as the run's directory with `ln`, which never replaces a file a parallel call saved.
         '__harness_put() { { printf %s "$__harness_cwd" >"$__harness_staged" ||',
@@ -93,7 +97,7 @@ _PERSIST_CWD = '\n'.join(
         'else __harness_cwd=$__harness_wd',
         '__harness_put && $__harness_lost && { printf %s "${__harness_marker}lost"; exit 1; }',
         'fi; cd "$__harness_cwd" || exit',
-        f'exec 3>&2; {{ /bin/sh -c \'{_PERSIST_CWD_RUN}\' sh "$__harness_cmd" "$__harness_staged"; }} 2>/dev/null',
+        f'exec 3>&2; {{ /bin/sh -c \'{_PERSIST_CWD_RUN}\' sh "$__harness_cmd" "$__harness_staged" "${{OLDPWD-}}" "$PWD"; }} 2>/dev/null',
         '__harness_ec=$?; exec 3>&-',
         # Save the new directory only on a final status of `0`, after any `EXIT` trap ran, and only if it is still a
         # directory. A state entry that is a directory is left alone, so `mv` never writes into it.
@@ -508,9 +512,10 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         timeout = timeout_seconds if timeout_seconds is not None else self._default_timeout
 
         marker = f'__harness_cwd_{uuid.uuid4().hex}_'
-        script = await self._command_script(ctx, marker)
-        interrupted = True
+        interrupted = False
         try:
+            script = await self._command_script(ctx, marker)
+            interrupted = True
             result = await run_model_command(
                 ctx.workspace,
                 script,

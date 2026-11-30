@@ -1158,6 +1158,9 @@ class TestRunCommand:
             f'__harness_state={elsewhere}; __harness_staged={elsewhere}; cd subdir'
         )
         assert await persist_toolset.run_command(_ctx(shell_dir), command) == '(no output)'
+        # The name the save writes to is readonly, so pointing it elsewhere fails the command instead.
+        output = await persist_toolset.run_command(_ctx(shell_dir), f'__harness_out={elsewhere}; cd ..')
+        assert 'readonly' in output or 'read only' in output
         assert not elsewhere.exists()
         assert (
             await persist_toolset.run_command(_ctx(shell_dir), 'echo "$PWD"') == f'[stdout]\n{shell_dir / "subdir"}\n'
