@@ -337,9 +337,10 @@ are agent control flow, not activity failures. `UserError` and serialization fai
 When `model_options` allows retries and a model error includes a `retry_after` delay (such as from a
 provider's `Retry-After` header), the orchestration waits on a durable timer for that duration
 instead of using the policy's backoff. The wait is capped at `max_retry_interval` (or, if unset, the
-greater of the policy's backoff for that attempt and one minute). Once attempts are exhausted, the
-orchestration raises `TaskFailedError` with the model error's type, message, and cause. In
-orchestration history, those attempts appear as completed activities followed by a timer, and the
+greater of the policy's backoff for that attempt and one minute). Once the policy allows no more
+attempts (by count or `retry_timeout`), the orchestration raises `TaskFailedError` with the model
+error's type, message, and cause. In orchestration history, each waited attempt shows as a completed
+activity followed by a timer, and the last attempt also shows as completed rather than failed. The
 error does not include properties from a worker's `exception_properties_provider`. Set
 `model_settings={'max_retries': 0}` on the agent so the provider SDK does not also retry inside the
 activity.
