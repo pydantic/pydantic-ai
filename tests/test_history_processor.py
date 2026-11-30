@@ -20,7 +20,7 @@ from pydantic_ai import (
     UserPromptPart,
     capture_run_messages,
 )
-from pydantic_ai.capabilities import HistoryProcessor, Hooks, ProcessHistory, ReinjectSystemPrompt
+from pydantic_ai.capabilities import AbstractCapability, HistoryProcessor, Hooks, ProcessHistory, ReinjectSystemPrompt
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -2265,6 +2265,61 @@ async def test_history_processor_removes_message_after_resumed_request_excludes_
     # matching; only the messages after it are new.
     assert result.new_messages() == result.all_messages()[1:]
     assert not _user_request_present(result.new_messages())
+
+
+@pytest.mark.parametrize('removal', ['after', 'ahead', None])
+@pytest.mark.parametrize('replace_existing', [None, False, True], ids=['no_reinject', 'reinject', 'reinject_replace'])
+async def test_resumed_tool_loop_excludes_resumed_request_when_a_processor_removes_a_message(
+    replace_existing: bool | None, removal: str | None
+):
+    """
+    On the step after a tool call, a history processor removes the message after the resumed request (the
+    tool-call response), the one ahead of it, or neither. With system-prompt reinjection rebuilding the
+    resumed request, only its position locates it, and that position has to follow a removal on either side
+    of it. Without reinjection, or without a removal, the resumed request is found by identity. Regression
+    test for https://github.com/pydantic/pydantic-ai/issues/15039.
+    """
+
+    call_count = 0
+
+    def model_function(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='tool_call_1')])
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    def remove_a_message(messages: list[ModelMessage]) -> list[ModelMessage]:
+        # Once the tool result is back, the history is the greeting, the resumed request, the tool-call
+        # response and the tool result.
+        if removal is None or len(messages) < 4:
+            return messages
+        removed = messages[2] if removal == 'after' else messages[0]
+        return [m for m in messages if m is not removed]
+
+    capabilities: list[AbstractCapability[None]] = [ProcessHistory(remove_a_message)]
+    if replace_existing is not None:
+        capabilities.insert(0, ReinjectSystemPrompt(replace_existing=replace_existing))
+    agent = Agent(
+        model=FunctionModel(model_function, model_name='test'), system_prompt='Server prompt', capabilities=capabilities
+    )
+
+    @agent.tool
+    async def my_tool(_ctx: RunContext) -> str:
+        return 'tool result'
+
+    message_history: list[ModelMessage] = [
+        ModelResponse(parts=[TextPart(content='Hello!')]),
+        ModelRequest(parts=[UserPromptPart(content='Original prompt')]),
+    ]
+    result = await agent.run(message_history=message_history)
+
+    all_messages = result.all_messages()
+    assert len(all_messages) == (5 if removal is None else 4)
+    resumed_index = 0 if removal == 'ahead' else 1
+    assert _user_request_present(all_messages[resumed_index : resumed_index + 1])
+    # Only the messages after the resumed request are new.
+    assert result.new_messages() == all_messages[resumed_index + 1 :]
 
 
 async def test_history_processor_insert_and_replace_resumed_request_excludes_resumed_request(
