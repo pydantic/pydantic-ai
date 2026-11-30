@@ -1,6 +1,7 @@
 from __future__ import annotations as _annotations
 
 import asyncio
+import copy
 import json
 import warnings
 from collections.abc import AsyncIterator, Callable
@@ -23,6 +24,7 @@ from pydantic_ai import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    SystemPromptPart,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -5624,6 +5626,10 @@ def a_tool() -> str:
     return 'done'
 
 
+def copy_messages(messages: list[ModelMessage]) -> list[ModelMessage]:
+    return copy.deepcopy(messages)
+
+
 @dataclass(frozen=True)
 class RunSpanIndexCase:
     id: str
@@ -5676,9 +5682,8 @@ RUN_SPAN_INDEX_CASES = [
         ),
         expected_index=3,
     ),
-    # A failed run keeps the index it had when it started, which can be off:
-    # https://github.com/pydantic/pydantic-ai/issues/14963. The two cases below pin failed runs where
-    # that index is right, which a fix there has to keep.
+    # A failed run records the last request it sent, so the index is where the run's own messages start
+    # in that request.
     RunSpanIndexCase(
         # The resumed request is the history the run was given, so the run added nothing.
         id='resumed-without-prompt-model-fails',
@@ -5702,6 +5707,80 @@ RUN_SPAN_INDEX_CASES = [
         ),
         capabilities=(ProcessHistory(lambda messages: [*messages[:2], *messages[2:][-1:]]),),
         expected_index=2,
+        failed_run_tail=[],
+        marks=(pytest.mark.moves_cache_prefix(reason=HOOK_REWRITES_REQUEST),),
+    ),
+    RunSpanIndexCase(
+        # The earlier run's system prompt and user prompt make two entries.
+        id='system-prompt-second-run-model-fails',
+        prompts=('question 1', 'fail'),
+        system_prompt='Be brief.',
+        expected_index=3,
+        failed_run_tail=[{'role': 'user', 'parts': [{'type': 'text', 'content': 'fail'}]}],
+    ),
+    RunSpanIndexCase(
+        # The request merges this run's prompt into the one that returned the earlier run's output.
+        id='structured-output-second-run-model-fails',
+        prompts=('question 1', 'fail'),
+        output_type=int,
+        expected_index=2,
+        failed_run_tail=[
+            {
+                'role': 'user',
+                'parts': [
+                    {
+                        'type': 'tool_call_response',
+                        'id': IsStr(),
+                        'name': 'final_result',
+                        'result': 'Final result processed.',
+                    },
+                    {'type': 'text', 'content': 'fail'},
+                ],
+            }
+        ],
+    ),
+    RunSpanIndexCase(
+        # The processor drops the earlier run, so every message recorded is this run's.
+        id='history-processor-trims-earlier-runs-model-fails',
+        prompts=('question 1', 'fail'),
+        capabilities=(ProcessHistory(lambda messages: messages[-1:]),),
+        expected_index=None,
+        failed_run_tail=[{'role': 'user', 'parts': [{'type': 'text', 'content': 'fail'}]}],
+        marks=(pytest.mark.moves_cache_prefix(reason=HOOK_REWRITES_REQUEST),),
+    ),
+    RunSpanIndexCase(
+        # The resumed request is history the run was given, after a request that makes two entries.
+        id='resumed-without-prompt-system-prompt-model-fails',
+        prompts=(None,),
+        history=(
+            ModelRequest(parts=[SystemPromptPart('Be brief.'), UserPromptPart('question 1')]),
+            ModelResponse(parts=[TextPart('an answer')]),
+            ModelRequest(parts=[UserPromptPart('fail')]),
+        ),
+        system_prompt='Be brief.',
+        expected_index=4,
+        failed_run_tail=[],
+    ),
+    RunSpanIndexCase(
+        # The request holds copies of the run's parts, which still carry its `run_id`.
+        id='history-processor-copies-messages-model-fails',
+        prompts=('question 1', 'fail'),
+        capabilities=(ProcessHistory(copy_messages),),
+        expected_index=2,
+        failed_run_tail=[{'role': 'user', 'parts': [{'type': 'text', 'content': 'fail'}]}],
+        marks=(pytest.mark.moves_cache_prefix(reason=HOOK_REWRITES_REQUEST),),
+    ),
+    RunSpanIndexCase(
+        # The copied resumed request carries this run's `run_id`, but the run was given it.
+        id='resumed-without-prompt-history-processor-copies-messages-model-fails',
+        prompts=(None,),
+        history=(
+            ModelRequest(parts=[UserPromptPart('question 1')]),
+            ModelResponse(parts=[TextPart('an answer')]),
+            ModelRequest(parts=[UserPromptPart('fail')]),
+        ),
+        capabilities=(ProcessHistory(copy_messages),),
+        expected_index=3,
         failed_run_tail=[],
         marks=(pytest.mark.moves_cache_prefix(reason=HOOK_REWRITES_REQUEST),),
     ),
