@@ -305,9 +305,10 @@ adopted. Any other tab, such as `chrome://newtab/`, an extension page, or a
 a tab holding a non-web frame other than an inline `srcdoc`, `data:` or `blob:`
 one, such as the `chrome-extension://` frame a password manager injects. Give
 the agent a profile whose extensions do not inject frames. When an adopted tab
-moves to such a page or gets such a frame, the call that finds it returns a tool error and the agent stops using
-that tab, which stays open in the browser. A frame that appears during a call
-can still be captured by that call's `snapshot` or screenshot.
+moves to such a page or gets such a frame, the call that finds it returns a tool
+error and the agent stops using that tab, which stays open in the browser. A
+frame that appears during a call can still be captured by that call's `snapshot`
+or screenshot.
 
 While attached, the session refuses new service-worker registrations, and
 Playwright leaves the browser's download and emulation settings as they are.
