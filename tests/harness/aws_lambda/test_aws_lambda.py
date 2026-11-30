@@ -1767,7 +1767,8 @@ class TestReplayFidelity:
         def first() -> str:
             return 'first'
 
-        def second() -> str:  # pragma: no cover -- the replay fails before running this step
+        # The replay fails before running this step.
+        def second() -> str:  # pragma: no cover
             return 'second'
 
         toolset = FunctionToolset(id='lookups')

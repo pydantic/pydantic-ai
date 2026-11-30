@@ -1601,7 +1601,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         result: Any = None
         try:
             result = await self._run_feed(code, ctx, tool, execution)
-        except UsageLimitExceeded:
+        except (UsageLimitExceeded, *_nondeterminism_error_types(ctx)):
+            # These end the run even after the snippet's output was accepted.
             raise
         except Exception:
             if execution.output_submission is None:
