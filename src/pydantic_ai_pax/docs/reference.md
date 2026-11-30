@@ -124,6 +124,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `accounts.pool` | `true` | A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, as @* does. PROVIDER@default:MODEL runs the default account alone. |
 | `sessions.naming` | `true` | Name saved sessions in the background using a model, at extra cost. By default only sessions held with the current model are named; once saved, even as true, every session from any workspace is. |
 | `sessions.naming_model` | `null` | Naming model override; null uses the current model. |
+| `run.decision_model` | `null` | System One decision model, such as system-one:nimble, that judges smart_search and relevance compaction and answers the system_one tool; null turns them off. Its /model settings set its base_url and api_key. Applies at next start or /reload. See [A System One decision model](#a-system-one-decision-model). |
 | `updates.channel` | `stable` | Where /update looks: stable PyPI releases, or main for the newest Pax commit on main. |
 | `repo_context.walk_up_roots` | `["~"]` | User-only JSON list of inclusive stops for instruction autoload when the plugin's `walk_up` is on; the nearest one containing the workspace applies, and with none the walk stops at the repository root. |
 | `repo_context.autoload_symlink_roots` | `[]` | User-only JSON list of authorized external instruction-symlink target directories, for autoload only. |
@@ -625,6 +626,11 @@ such as `/set repo_context.walk_up_roots '["~", "/srv/My Projects"]'`. Paths are
 resolved, following symlinks, when used and need not exist when saved. Changes
 apply on the next run, not during a running turn.
 
+`repo_context` reads the instruction files again at each prompt. An edit to one
+it sends reaches the model with your next prompt, appended after the text it already had, so the
+cached part of the prompt stays the same, and the status row then shows
+`AGENTS.md updated` (see [Status line](#status-line)).
+
 Authorize a directory holding only trusted instructions, not `/` or all of home:
 repository symlinks can select any readable file beneath it. See
 [Repo Context](../../../docs/harness/repo-context.md#shared-instruction-symlinks)
@@ -1024,17 +1030,27 @@ in an interactive session, then retry your message. This replaces the generic
 connection error that can hide an expired login. Headless runs show the same
 advice on stderr and exit with code 1. Pax does not retry the turn automatically.
 
-When no usable keyring backend exists (keyring raises `NoKeyringError`,
-`InitError`, `RuntimeError`, or `PasswordSetError`, `kwallet.DBusKeyring`
-cannot open a wallet, or the backend does not retain the key, typical on a headless
-Linux box, over SSH, or on KDE / Steam Deck with KWallet disabled or unconfigured), credentials go to a
-`0600` file in `$XDG_CONFIG_HOME/pydantic-ai-pax/` (`~/.config/pydantic-ai-pax/` by
-default) instead, named for the account: Codex uses `credentials-openai-codex.json`,
-and the GitHub Copilot, vllm and openrouter connections use their own files. Like keyring entries,
-these files are per user, so `--database PATH` does not move them; `/login` says so in its
-confirmation. Reading or writing one logs a single warning per process. A locked keyring is not
-treated as missing; unlock it instead. Once a keyring becomes available, the next login or token
-refresh encrypts the credentials and deletes the plaintext file.
+When no usable keyring backend exists (keyring raises `NoKeyringError`, `InitError`,
+`RuntimeError`, or `PasswordSetError`, `kwallet.DBusKeyring` cannot open a wallet, Secret
+Service's default collection stays locked (`Failed to unlock the collection!`), or the backend
+does not retain the key, typical on a headless Linux box, over SSH or WSL, or on KDE / Steam Deck
+with KWallet disabled or unconfigured), credentials go to a `0600` file in
+`$XDG_CONFIG_HOME/pydantic-ai-pax/` (`~/.config/pydantic-ai-pax/` by default) instead, named for
+the account: Codex uses `credentials-openai-codex.json`, and the GitHub Copilot, vllm and
+openrouter connections use their own files. Like keyring entries, these files are per user, so
+`--database PATH` does not move them; `/login` says so in its confirmation. Reading or writing
+one logs a single warning per process, ending with the keyring's error when it raised one.
+
+A locked Secret Service collection counts as missing even when you dismiss its unlock prompt,
+since Pax cannot tell that from no agent to ask; any other locked keyring, such as a denied
+macOS Keychain prompt, is not, so unlock it instead. Pax asks Secret Service to unlock at most
+once per process. While it is locked, logins saved encrypted read as signed out, with a warning
+that says so, and saving one again writes the plaintext file and deletes the encrypted one. Once
+a keyring becomes available (after a locked Secret Service, in the next Pax process), the next
+login or token refresh encrypts the credentials and deletes the plaintext file. To keep Pax off
+Secret Service, set `PYTHON_KEYRING_BACKEND` to another backend (`keyring.backends.null.Keyring`
+keeps nothing, so Pax uses the plaintext files), or provide API keys through
+[environment variables](#environment-variables).
 
 The default Coder shell runs under your OS identity, without a sandbox. Commands
 can read files and access credential backends available to that identity, including
@@ -1991,6 +2007,16 @@ Every field is independently selectable and reorderable:
 Reordering preserves each field's colours and conditional visibility. Plugin
 fragments move and hide together through `plugins`, not as individual fields.
 
+After a turn that sent the model an instruction file you changed, such as an
+edited `AGENTS.md`, the built-in `repo_context` plugin adds `AGENTS.md updated`
+to the `plugins` group until your next prompt. `/system_prompt` shows the new
+text when the file went to the model as instructions. An untrusted folder's
+ancestor file goes as the repository's data instead, so the notice shows and
+`/system_prompt` does not list it. To hide the notice, hide `plugins`, which
+hides every plugin's fragment, or turn the plugin off with
+`/plugins disable repo_context`, which also stops the instruction files from
+loading.
+
 When the row is wider than the terminal, `workspace` shortens to its last folder
 (`…/jsonrc`), then fields are hidden, least important first, until it fits:
 `assistant_age`, `output`, `cost`, `queued`, `updates`, `live`, `workspace`,
@@ -2217,7 +2243,7 @@ and replace none of them.
 | --- | --- |
 | Your instructions | Shows their first line and how many lines they have. Enter opens them in an editor; saving an empty text removes them. `r` removes them, so only Pax's defaults are sent. |
 | Append to yours | Opens an empty editor; what you write is added as a new paragraph. |
-| Full system prompt | The instructions sent with the conversation's latest request, yours included, in a scrollable view. |
+| Full system prompt | The instructions sent with the conversation's latest request, yours included, then each change appended to them since, such as an edited `AGENTS.md` in a trusted folder, in a scrollable view. |
 
 The web UI shows the same menu as its Settings window's **System prompt** section, with a
 multi-line dialog for the editor.
@@ -2421,6 +2447,36 @@ the run finishes. A session with the terminal picker or the web UI's approval ca
 sub-agent, or a delegation to `self` from an agent you supply (`pax --agent`), which gets `/permissions`
 per run rather than bound to the agent. The model is told to do the work itself instead. Outside `full` the model also gets no
 [`computer`](#computer-use-computer-use) tool.
+
+### A System One decision model
+
+A [decision model](https://pydantic.dev/docs/ai/models/decision/) answers typed questions about a text with
+probabilities and writes no text, so it is never the model a conversation runs on. Name one served over the
+[System One API](https://pydantic.dev/docs/ai/models/system-one/) with `run.decision_model`, such as Nimble from a
+local Ollama:
+
+```text
+/set run.decision_model system-one:nimble
+/model settings system-one:nimble
+```
+
+Its endpoint and key are its own `/model settings`: `base_url` (`http://localhost:11434` for Ollama) and
+`api_key`, the name of a `/keys` entry. Left unset, `SYSTEM_ONE_BASE_URL` and `SYSTEM_ONE_API_KEY` apply; with
+no endpoint at all, the `system_one` plugin fails to load and says so, and compaction says relevance
+compaction is off and runs as before. From the next start or `/reload`, the model:
+
+- judges harness `SmartSearch`, whose `smart_search` tool finds code by what it does, from the built-in
+  `system_one` plugin;
+- answers the `system_one` tool, from the same plugin: a yes/no question about a text returns the probability
+  of `yes` and of `no`, and a question with `options` the probability of each option;
+- judges harness `RelevanceCompaction`, which leads the `compaction` plugin's chain (the `compaction` plugin
+  reads `run.decision_model` itself, so this holds with `system_one` off): it keeps, reduces, or drops
+  each older step by what the task still needs, reducing with the summary (or, with `strategy` `truncation`,
+  by cutting tool results), and a failed judgment falls back to the rest of the chain. `/compact` runs the
+  chain without it: it keeps a history that already fits its target, which would leave `/compact` nothing to do.
+
+The searched code, the texts the `system_one` tool is asked about, and the conversation's older steps go to that
+model's server. `/set run.decision_model null` turns all three off.
 
 ### Compacting the conversation
 
