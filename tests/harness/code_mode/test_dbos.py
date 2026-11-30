@@ -290,6 +290,25 @@ submit_agent = Agent(
 )
 
 
+def _diverge_then_submit_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
+    code = 'future = diverge()\nfinal_result(total=1)'
+    return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': code}, tool_call_id='submit')])
+
+
+diverge_then_submit_agent = Agent(
+    FunctionModel(_diverge_then_submit_model),
+    name='code_mode_dbos_diverge_then_submit_agent',
+    output_type=Total,
+    toolsets=[FunctionToolset(tools=[diverge], id='diverge')],
+    capabilities=[CodeMode(allow_final_output=True), DBOSDurability()],
+)
+
+
+@DBOS.workflow()
+def run_diverge_then_submit_agent(prompt: str) -> int:
+    return diverge_then_submit_agent.run_sync(prompt).output.total
+
+
 @DBOS.workflow()
 def run_replay_agent(prompt: str) -> str:
     return replay_agent.run_sync(prompt).output
@@ -509,3 +528,9 @@ def test_code_mode_submits_final_output_in_dbos_workflow(dbos_instance: DBOS) ->
     with SetWorkflowID(str(uuid.uuid4())):
         result = run_submit_agent('Add 40 and 2')
     assert result == {'total': 42, 'requests': 1}
+
+
+def test_divergence_in_a_call_never_awaited_fails_the_workflow_before_output(dbos_instance: DBOS) -> None:
+    """A diverged call the snippet never awaited fails the workflow instead of letting its output through."""
+    with SetWorkflowID(str(uuid.uuid4())), pytest.raises(DBOSUnexpectedStepError):
+        run_diverge_then_submit_agent('go')

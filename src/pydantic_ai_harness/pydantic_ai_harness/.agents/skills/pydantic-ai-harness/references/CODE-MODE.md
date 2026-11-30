@@ -242,7 +242,7 @@ Under any durable engine `max_duration_seconds` is disabled for code run in work
 caps still apply), because an elapsed timer could make a replay take a different path. Inside a Temporal workflow a workflow task that does
 not yield within 2 seconds fails, so move heavy computation into a tool. A replay that diverges from the recorded
 steps fails the run, even inside a snippet's `try`/`except`: with `DBOSUnexpectedStepError` under DBOS and
-`NonDeterministicExecutionError` under AWS Lambda (SDK 2.0 and later) Other engines raise no such error into `run_code`, so
+`NonDeterministicExecutionError` under AWS Lambda (SDK 2.0 and later). Other engines raise no such error into `run_code`, so
 there a snippet can still catch a diverged replay.
 
 With a remote `monty_sandbox`, each turn (the code between two waits on the
