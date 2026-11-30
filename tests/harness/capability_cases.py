@@ -1221,7 +1221,7 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             dbos=('capability__work_log.search', 'capability__work_log.read', 'capability__work_log.append'),
             temporal=(*('toolset__work_log__call_tool',) * 2, 'capability__work_log__append'),
-            requests=('work_log.read.1', 'work_log.read.2'),
+            requests=('work_log.read[1:]', 'work_log.read[1:2]'),
         ),
     ),
     'ConversationSearch': CapabilityCase(

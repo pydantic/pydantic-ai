@@ -11,7 +11,7 @@ can add cases. The stand-ins a `build` uses are internal: what they are and thei
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import ClassVar, ParamSpec, TypeVar
 
@@ -52,7 +52,7 @@ from .shell import Shell
 from .step_persistence import InMemoryStepStore, StepPersistence
 from .tool_bridge import ToolBridge
 from .tool_budgets import ToolBudgets
-from .work_log import InMemoryWorkLogStore, WorkLog
+from .work_log import InMemoryWorkLogStore, WorkLog, WorkLogEntry
 
 __all__ = ('CALLS', 'HarnessDurableEngineSuite')
 
@@ -312,13 +312,6 @@ _COUNTED_METHODS: tuple[tuple[str, type, str], ...] = (
 """The store methods `HarnessDurableEngineSuite` counts, each under its key: the requests a recovered run must not
 make again."""
 
-_SEQUENCED_METHODS: tuple[tuple[str, type, str], ...] = (
-    # A read of an unknown entry reads the log again to name the valid range, so each read is its own request.
-    ('work_log.read', InMemoryWorkLogStore, 'read'),
-)
-"""The store methods `HarnessDurableEngineSuite` counts under a key per call, `<key>.1`, `<key>.2` and so on: a run
-that makes them in turn makes each once."""
-
 
 def _counting(key: str, method: Callable[P, T]) -> Callable[P, T]:
     """`method`, counting each call in the suite's own counts under `key`, when its request starts."""
@@ -330,13 +323,20 @@ def _counting(key: str, method: Callable[P, T]) -> Callable[P, T]:
     return counting
 
 
-def _counting_each(key: str, method: Callable[P, T]) -> Callable[P, T]:
-    """`method`, counting each call in the suite's own counts under a key of its own: `<key>.<n>` for the `n`th."""
+def _counting_log_reads(
+    read: Callable[[InMemoryWorkLogStore, str, int, int | None], Awaitable[list[WorkLogEntry]]],
+) -> Callable[[InMemoryWorkLogStore, str, int, int | None], Awaitable[list[WorkLogEntry]]]:
+    """`InMemoryWorkLogStore.read`, counting each read under the range it reads: `work_log.read[<start>:<stop>]`.
 
-    def counting(*args: P.args, **kwargs: P.kwargs) -> T:
-        made = sum(1 for counted in _SUITE_COUNTS if counted.startswith(f'{key}.'))
-        _SUITE_COUNTS[f'{key}.{made + 1}'] += 1
-        return method(*args, **kwargs)
+    A read of an unknown entry reads the whole log again to name the valid range, so a run makes two different reads.
+    Keying them by range counts each once in a run, and the same again in a run that restarts.
+    """
+
+    async def counting(
+        self: InMemoryWorkLogStore, log_id: str, start: int = 1, stop: int | None = None
+    ) -> list[WorkLogEntry]:
+        _SUITE_COUNTS[f'work_log.read[{start}:{"" if stop is None else stop}]'] += 1
+        return await read(self, log_id, start, stop)
 
     return counting
 
@@ -360,5 +360,4 @@ class HarnessDurableEngineSuite(DurableEngineSuite):
         """
         for key, owner, method in _COUNTED_METHODS:
             monkeypatch.setattr(owner, method, _counting(key, getattr(owner, method)))
-        for key, owner, method in _SEQUENCED_METHODS:
-            monkeypatch.setattr(owner, method, _counting_each(key, getattr(owner, method)))
+        monkeypatch.setattr(InMemoryWorkLogStore, 'read', _counting_log_reads(InMemoryWorkLogStore.read))

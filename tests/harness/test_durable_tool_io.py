@@ -31,7 +31,7 @@ import pytest
 
 from pydantic_ai import Agent, AgentStreamEvent, RunContext, ToolDefinition
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, ValidatedToolArgs, durable_operation
-from pydantic_ai.durable_exec.conformance import EngineRun, Support
+from pydantic_ai.durable_exec.conformance import EngineRun, Recovery, Support
 from pydantic_ai.messages import CapabilityEvent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_harness.conformance import CALLS as HARNESS_CALLS, HarnessDurableEngineSuite
@@ -178,6 +178,33 @@ class TestTheSuiteCountsTheHarnessStores(HarnessDurableEngineSuite):
     @classmethod
     def engine(cls, tmp_path_factory: pytest.TempPathFactory) -> Generator[DBOSEngine, None, None]:
         _launch(tmp_path_factory.mktemp('dbos'), 'durable_engine_suite_counts')
+        try:
+            yield _RestartingDBOSEngine()
+        finally:
+            DBOS.destroy()
+            _ENGINE_AGENTS.clear()
+
+    @pytest.fixture
+    def can_fork_mid_run(self) -> bool:
+        return False
+
+
+class TestARestartReadsTheWorkLogOnceMore(HarnessDurableEngineSuite):
+    """A restarting engine passes the `WorkLog` case: its restart reads the log once more, as the first run did.
+
+    The case reads two ranges of the log, which the Harness suite counts by range, so the restart's reads count under
+    the same keys as the first run's, and a correct restart isn't taken for a repeat.
+    """
+
+    cases = {'WorkLog': HARNESS_CALLS['WorkLog']}
+    support = {}
+    recovery = Recovery('restart', 'its recovery runs the case again', issue=14514)
+    test_scenario = None  # pyright: ignore[reportAssignmentType]
+
+    @pytest.fixture(scope='class')
+    @classmethod
+    def engine(cls, tmp_path_factory: pytest.TempPathFactory) -> Generator[DBOSEngine, None, None]:
+        _launch(tmp_path_factory.mktemp('dbos'), 'durable_engine_suite_restarts')
         try:
             yield _RestartingDBOSEngine()
         finally:
