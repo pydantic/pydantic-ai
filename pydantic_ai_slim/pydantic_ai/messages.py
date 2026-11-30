@@ -5965,17 +5965,19 @@ class ModelResponse:
     """How long the model took to produce this response: from sending the request until the response was complete.
 
     For a streamed response, it's measured up to the last event the provider sent, so a consumer that is slow to
-    finish reading the stream doesn't add to it. It covers only this response's own request: the attempts that failed
+    finish reading the stream doesn't add to it. Time a consumer, like a slow `event_stream_handler`, spends on an
+    earlier event does count, as the provider's stream isn't read while it waits. It covers only this response's own
+    request: the attempts that failed
     before it have their own [`duration`][pydantic_ai.messages.ModelRequestAttempt.duration] in `failed_attempts`, so
     the total wait for the request is this plus theirs. A response continued over several requests, like Anthropic's
     `pause_turn` or OpenAI background mode, adds up their durations, without the waits between them.
 
     It's measured by the model that answers the request, where the request is sent, so it leaves out time spent before
     that, like waiting for a
-    [`ConcurrencyLimitedModel`][pydantic_ai.models.concurrency.ConcurrencyLimitedModel]'s limit, and a durable engine replaying the request keeps
-    the recorded value. `None` for a response that wasn't produced by a model request, like one a
-    [`SkipModelRequest`][pydantic_ai.exceptions.SkipModelRequest] returned. Equality and `repr()` leave it out, as
-    it differs between otherwise identical responses, so read it from the response.
+    [`ConcurrencyLimitedModel`][pydantic_ai.models.concurrency.ConcurrencyLimitedModel]'s limit, and a durable
+    engine replaying the request keeps the recorded value. `None` for a response that wasn't produced by a model
+    request, like one a [`SkipModelRequest`][pydantic_ai.exceptions.SkipModelRequest] returned. Equality and
+    `repr()` leave it out, as it differs between otherwise identical responses, so read it from the response.
     """
 
     kind: Literal['response'] = 'response'
