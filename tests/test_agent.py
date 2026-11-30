@@ -2832,63 +2832,6 @@ def union_user_id_to_str(user_id: UnionUserId) -> str:
     return f'user {user_id}'
 
 
-@pytest.mark.parametrize(
-    'replaced_by_hook',
-    [
-        pytest.param(False, id='picked'),
-        pytest.param(True, id='replaced-by-hook'),
-    ],
-)
-@pytest.mark.parametrize(
-    'output_type_factory',
-    [
-        pytest.param(NativeOutput, id='native'),
-        pytest.param(PromptedOutput, id='prompted'),
-    ],
-)
-@pytest.mark.parametrize(
-    'output_function,kind,data,argument,expected',
-    [
-        pytest.param(
-            union_point_to_str, 'UnionPoint', {'x': 1, 'y': 2}, {'x': 1, 'y': 2}, 'point 1,2', id='typed-dict-arg'
-        ),
-        pytest.param(union_user_id_to_str, 'union_user_id_to_str', {'user_id': 5}, 5, 'user 5', id='new-type-arg'),
-    ],
-)
-def test_output_type_union_function_member_runtime_uncheckable_arg(
-    output_type_factory: Callable[[Any], Any],
-    output_function: Callable[..., str],
-    kind: str,
-    data: dict[str, Any],
-    argument: Any,
-    expected: str,
-    replaced_by_hook: bool,
-):
-    """A union output picking an output function whose argument is a `TypedDict` or `NewType` runs the function,
-    instead of returning its validated argument because `isinstance` can't check those types.
-
-    The function also runs when the model picks another member and a hook replaces that output with the function's
-    argument, which makes the union resolve the member by value.
-    """
-
-    def replace_output_with_argument(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any) -> Any:
-        return argument
-
-    sent_kind, sent_data = ('Banana', {'length': 1.0}) if replaced_by_hook else (kind, data)
-
-    def return_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        text = json.dumps({'result': {'kind': sent_kind, 'data': sent_data}})
-        return ModelResponse(parts=[TextPart(content=text)])
-
-    agent = Agent(
-        FunctionModel(return_member),
-        output_type=output_type_factory([output_function, Banana]),
-        capabilities=[Hooks(before_output_process=replace_output_with_argument)] if replaced_by_hook else [],
-    )
-    result = agent.run_sync('Hello')
-    assert result.output == expected
-
-
 def union_counts_to_str(counts: dict[str, int]) -> str:
     return f'counts {len(counts)}'
 
@@ -3072,6 +3015,7 @@ UnionFinalId = NewType('UnionFinalId', Final[int])
 
 
 def union_final_id_to_str(final_id: UnionFinalId) -> str:
+    # The union never runs this function: its argument's type matches no value.
     return f'final id {final_id}'  # pragma: no cover
 
 
@@ -3226,10 +3170,15 @@ def union_point_alias_to_str(point: UnionPointAlias) -> str:
     ],
 )
 @pytest.mark.parametrize(
-    'output_function,data,argument,expected',
+    'output_function,kind,data,argument,expected',
     [
         pytest.param(
+            union_point_to_str, 'UnionPoint', {'x': 1, 'y': 2}, {'x': 1, 'y': 2}, 'point 1,2', id='typed-dict-arg'
+        ),
+        pytest.param(union_user_id_to_str, 'union_user_id_to_str', {'user_id': 5}, 5, 'user 5', id='new-type-arg'),
+        pytest.param(
             union_optional_point_to_str,
+            'union_optional_point_to_str',
             {'point': {'x': 1, 'y': 2}},
             {'x': 1, 'y': 2},
             "optional point {'x': 1, 'y': 2}",
@@ -3237,41 +3186,74 @@ def union_point_alias_to_str(point: UnionPointAlias) -> str:
         ),
         pytest.param(
             union_point_or_none_to_str,
+            'union_point_or_none_to_str',
             {'point': {'x': 1, 'y': 2}},
             {'x': 1, 'y': 2},
             "point or none {'x': 1, 'y': 2}",
             id='typed-dict-or-none-arg',
         ),
         pytest.param(
-            union_point_or_none_to_str, {'point': None}, None, 'point or none None', id='typed-dict-or-none-arg-none'
+            union_point_or_none_to_str,
+            'union_point_or_none_to_str',
+            {'point': None},
+            None,
+            'point or none None',
+            id='typed-dict-or-none-arg-none',
         ),
         pytest.param(
-            union_optional_ints_to_str, {'ints': [1, 2]}, [1, 2], 'optional ints [1, 2]', id='optional-list-arg'
+            union_optional_ints_to_str,
+            'union_optional_ints_to_str',
+            {'ints': [1, 2]},
+            [1, 2],
+            'optional ints [1, 2]',
+            id='optional-list-arg',
         ),
         pytest.param(
-            union_optional_color_to_str, {'color': 'red'}, 'red', 'optional color red', id='optional-literal-arg'
+            union_optional_color_to_str,
+            'union_optional_color_to_str',
+            {'color': 'red'},
+            'red',
+            'optional color red',
+            id='optional-literal-arg',
         ),
-        pytest.param(union_optional_user_id_to_str, {'user_id': 5}, 5, 'optional user 5', id='optional-new-type-arg'),
+        pytest.param(
+            union_optional_user_id_to_str,
+            'union_optional_user_id_to_str',
+            {'user_id': 5},
+            5,
+            'optional user 5',
+            id='optional-new-type-arg',
+        ),
         pytest.param(
             union_generic_point_alias_to_str,
+            'union_generic_point_alias_to_str',
             {'point': {'x': 1}},
             {'x': 1},
             "generic point alias {'x': 1}",
             id='generic-typed-dict-alias-arg',
         ),
         pytest.param(
-            union_ints_alias_to_str, {'ids': [1, 2]}, [1, 2], 'ints alias [1, 2]', id='generic-list-alias-arg'
+            union_ints_alias_to_str,
+            'union_ints_alias_to_str',
+            {'ids': [1, 2]},
+            [1, 2],
+            'ints alias [1, 2]',
+            id='generic-list-alias-arg',
         ),
         pytest.param(
             union_generic_box_alias_to_str,
+            'union_generic_box_alias_to_str',
             {'box': {'value': 1}},
             UnionGenericBox[int](value=1),
             'generic box alias value=1',
             id='generic-model-alias-arg',
         ),
-        pytest.param(union_maybe_to_str, {'number': 5}, 5, 'maybe 5', id='generic-optional-alias-arg'),
+        pytest.param(
+            union_maybe_to_str, 'union_maybe_to_str', {'number': 5}, 5, 'maybe 5', id='generic-optional-alias-arg'
+        ),
         pytest.param(
             union_point_alias_to_str,
+            'union_point_alias_to_str',
             {'point': {'x': 1, 'y': 2}},
             {'x': 1, 'y': 2},
             "point alias {'x': 1, 'y': 2}",
@@ -3279,17 +3261,18 @@ def union_point_alias_to_str(point: UnionPointAlias) -> str:
         ),
     ],
 )
-def test_output_type_union_function_member_optional_or_alias_arg(
+def test_output_type_union_function_member_runtime_uncheckable_arg(
     output_type_factory: Callable[[Any], Any],
     output_function: Callable[..., str],
+    kind: str,
     data: dict[str, object],
     argument: object,
     expected: str,
     replaced_by_hook: bool,
 ):
-    """A union output picking an output function whose argument is optional (`Optional[X]` or `X | None`) or a type
-    alias, generic or not, runs the function, instead of returning its validated argument or raising `TypeError`
-    because `isinstance` can't check those types.
+    """A union output picking an output function whose argument is a `TypedDict`, a `NewType`, optional
+    (`Optional[X]` or `X | None`) or a type alias, generic or not, runs the function, instead of returning its validated
+    argument or raising `TypeError` because `isinstance` can't check those types.
 
     The function also runs when the model picks another member and a hook replaces that output with the function's
     argument, which makes the union resolve the member by value.
@@ -3298,17 +3281,19 @@ def test_output_type_union_function_member_optional_or_alias_arg(
     def replace_output_with_argument(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any) -> object:
         return argument
 
-    sent_kind, sent_data = ('Banana', {'length': 1.0}) if replaced_by_hook else (output_function.__name__, data)
+    sent_kind, sent_data = ('Banana', {'length': 1.0}) if replaced_by_hook else (kind, data)
 
     def return_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        return ModelResponse(parts=[TextPart(content=json.dumps({'result': {'kind': sent_kind, 'data': sent_data}}))])
+        text = json.dumps({'result': {'kind': sent_kind, 'data': sent_data}})
+        return ModelResponse(parts=[TextPart(content=text)])
 
     agent = Agent(
         FunctionModel(return_member),
         output_type=output_type_factory([output_function, Banana]),
         capabilities=[Hooks(before_output_process=replace_output_with_argument)] if replaced_by_hook else [],
     )
-    assert agent.run_sync('Hello').output == expected
+    result = agent.run_sync('Hello')
+    assert result.output == expected
 
 
 @pytest.mark.parametrize(
@@ -3355,10 +3340,16 @@ async def test_output_type_union_function_member_optional_or_alias_arg_streamed(
 
 
 UnionIntsListAlias = TypeAliasType('UnionIntsListAlias', list[int])
+UnionFinalAlias = TypeAliasType('UnionFinalAlias', Final[int])
 
 
 def union_ints_to_str(ids: list[int]) -> str:
     return f'ints {ids}'
+
+
+def union_final_alias_to_str(final_id: UnionFinalAlias) -> str:
+    # The union never runs this function: its argument's type matches no value.
+    return f'final alias {final_id}'  # pragma: no cover
 
 
 def replace_output_with_ints(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any) -> list[int]:
@@ -3394,9 +3385,25 @@ def replace_output_with_ints(ctx: RunContext[Any], /, *, output_context: OutputC
             'ints [1, 2]',
             id='function-before-alias-replaced-by-hook',
         ),
+        pytest.param(
+            [union_point_or_none_to_str, Banana],
+            'union_point_or_none_to_str',
+            {'point': {'x': 1, 'y': 2}},
+            [Hooks(before_output_process=replace_output_with_banana)],
+            Banana(length=1),
+            id='optional-function-replaced-by-other-member',
+        ),
+        pytest.param(
+            [union_final_alias_to_str, Banana],
+            'union_final_alias_to_str',
+            {'final_id': 5},
+            [],
+            5,
+            id='uncheckable-alias',
+        ),
     ],
 )
-def test_output_type_union_alias_member(
+def test_output_type_union_alias_or_optional_member(
     output_type_factory: Callable[[Any], Any],
     members: list[object],
     kind: str,
@@ -3406,7 +3413,11 @@ def test_output_type_union_alias_member(
 ):
     """A union's type alias member matches what the type it aliases matches. Picking a generic alias member returns
     its value instead of raising `TypeError`, and a value a hook returns goes to the first member in union order that
-    matches it, an alias member included, as it would for the type the alias stands for.
+    matches it, an alias member included, as it would for the type the alias stands for. An optional argument's
+    function doesn't take a value of another member's type.
+
+    An alias over a type neither `isinstance` nor its origin can check, such as `Final[int]`, matches no value instead
+    of raising `TypeError`: picking its function returns the validated argument, as for a `NewType` over such a type.
     """
 
     def return_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
