@@ -490,7 +490,12 @@ print(result.output)
 
 When a response belongs to a conversation, Pydantic AI stores the returned ID in `ModelResponse.provider_details['conversation_id']`. Setting `openai_conversation_id='auto'` uses the most recent same-provider conversation ID from the message history and sends only the new input items after that response. OpenAI keeps the conversation itself, so it can't be rewritten from the client: changes to the messages before that response, by a [history processor](../message-history.md#processing-message-history) or [compaction](../capabilities/compaction.md) for instance, don't reach the model. Unlike [`openai_previous_response_id`](#referencing-earlier-responses), which falls back to sending the full history, there is no conversation to fall back to without duplicating its items.
 
-OpenAI adds a response to its conversation only once the response completes. If a response's stream drops or is cancelled before then, the next request first lists the conversation's items to check whether OpenAI completed that response anyway, provided the response has output items to look for. If it did, only the input after it is sent. If it didn't, or the response has no output items, the response is sent again, with the messages since the last response the conversation holds, so a tool call it made reaches the conversation together with its result.
+OpenAI adds a response to its conversation only once the response completes. If a response's stream drops, is cancelled, or ends before OpenAI reports that the response finished, the next request first lists the conversation's newest 100 items and looks for the response's output items there, to check whether OpenAI completed that response anyway. If they're found, only the input after that response is sent. If the listed items are the whole conversation and none of them is the response's, the response is sent again, with the messages since the last response the conversation holds, so a tool call it made reaches the conversation together with its result.
+
+The check can't tell when the response has no output items to look up, or when the conversation has more than 100 items and the newest 100 include none of the response's. Then:
+
+- A response whose stream dropped or was cancelled is sent again.
+- A response whose stream ended before OpenAI reported that it finished is taken as held, and only the input after it is sent.
 
 When message-level [`conversation_id`][pydantic_ai.messages.ModelResponse.conversation_id] values are available, `auto` only reuses an OpenAI conversation from the current Pydantic AI conversation; pass a concrete OpenAI conversation ID to reuse one explicitly:
 
@@ -547,7 +552,7 @@ agent = Agent(
 )
 ```
 
-As an alternative, `OpenAICompaction` supports a **stateless mode** (`stateless=True`) that calls the stateless `/responses/compact` endpoint via a `before_model_request` hook. Use this in [ZDR](https://openai.com/enterprise-privacy/) environments where OpenAI must not retain conversation data, when using [`openai_store=False`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_store], when you need explicit out-of-band control over when compaction runs, or when the per-request cost of stateful mode matters. Stateful mode sends `context_management` on every `/responses` request, not only once the conversation nears the threshold; in our measurements, that added roughly 50 ms of server processing time per request, and setting `token_threshold` didn't reduce it. Stateless mode sends no `context_management`, and instead makes a separate `/responses/compact` request before the model request whenever its trigger fires. Stateless mode requires you to specify either a [`message_count_threshold`][pydantic_ai.models.openai.OpenAICompaction] or a custom `trigger` callable:
+As an alternative, `OpenAICompaction` supports a **stateless mode** (`stateless=True`) that calls the stateless `/responses/compact` endpoint when your trigger condition is met. Use this in [ZDR](https://openai.com/enterprise-privacy/) environments where OpenAI must not retain conversation data, when using [`openai_store=False`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_store], when you need explicit out-of-band control over when compaction runs, or when the per-request cost of stateful mode matters. Stateful mode sends `context_management` on every `/responses` request, not only once the conversation nears the threshold; in our measurements, that added roughly 50 ms of server processing time per request, and setting `token_threshold` didn't reduce it. Stateless mode sends no `context_management`, and instead makes a separate `/responses/compact` request before the model request whenever its trigger fires. Stateless mode requires you to specify either a [`message_count_threshold`][pydantic_ai.models.openai.OpenAICompaction] or a custom `trigger` callable:
 
 ```python {title="openai_compaction_stateless.py" test="skip"}
 from pydantic_ai import Agent
@@ -561,10 +566,12 @@ agent = Agent(
 
 The mode is inferred from which parameters you pass: supplying `message_count_threshold` or `trigger` implies stateless mode, otherwise stateful mode is used. You can also pass `stateless=True` or `stateless=False` explicitly. Mixing parameters from different modes raises [`UserError`][pydantic_ai.exceptions.UserError].
 
+Stateless mode [requests compaction](../capabilities/compaction.md#the-compaction-hook) when the trigger is met, and serves it like [`NativeCompaction`][pydantic_ai.capabilities.NativeCompaction], on any `OpenAIResponsesModel` whatever its [`supports_compaction_on_demand`][pydantic_ai.profiles.ModelProfile.supports_compaction_on_demand] profile flag says, so it also serves compaction other capabilities request, emits the [compaction events](../capabilities/compaction.md#compaction-events), and under [`ModelFallback`](../capabilities/model-fallback.md) is redone for the model that serves the request. To compact on demand with any model that supports it, Anthropic's included, use [`NativeCompaction`](../capabilities/compaction.md#compacting-on-demand) with a trigger of your own, or `compact=` on the run method to [compact before a run's first request](../capabilities/compaction.md#requesting-compaction). On OpenAI, `NativeCompaction` leaves a request with a focus to the next capability by default, as the compaction request's `instructions` replace the agent's and lose the cached prefix.
+
 !!! tip
     Stateful compaction pairs especially well with [`openai_previous_response_id='auto'`](#referencing-earlier-responses) or [`openai_conversation_id`](#using-durable-conversations). Both rely on OpenAI's server-side conversation state, so OpenAI can use a previously compacted context as the starting point for the next turn without you having to resend it.
 
-For lower-level use cases, you can call [`compact_messages`][pydantic_ai.models.openai.OpenAIResponsesModel.compact_messages] directly on the model.
+For lower-level use cases, you can call [`compact_messages`][pydantic_ai.models.openai.OpenAIResponsesModel.compact_messages] directly on the model. Its `instructions` replace the agent's instructions for the compaction request.
 
 ### Text phases
 

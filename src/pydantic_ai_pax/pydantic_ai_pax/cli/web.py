@@ -1,7 +1,7 @@
 """`pax --web`: Pax with no terminal prompt, driven only from the web UI, logging the conversation as it goes."""
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from anyio import CancelScope, create_task_group, get_cancelled_exc_class, to_thread
@@ -43,10 +43,12 @@ async def run_web(
     port: int | None = None,
     token: str | None = None,
     restart: WebHandoff | None = None,
+    launch_plugins: Sequence[str] = (),
 ) -> None:
     """Load the stock plugins and `web`, start the web UI, and run turns the browser enters until Ctrl+C.
 
-    `console` gets the transcript as plain text. Nothing saved changes: `web` loads for this launch only.
+    `console` gets the transcript as plain text. Nothing saved changes: `web` loads for this launch only, as do
+    `launch_plugins`, in every session.
     `agent`, from `--agent`, replaces the stock agent in every session, which then loads no plugin but `web`,
     as `pax --agent` loads none.
     `resume`, `session_id`, and `fork_session` work as for `chat`, except that `resume` needs an ID.
@@ -78,6 +80,7 @@ async def run_web(
         workspace=workspace,
         agent=agent,
         store=store,
+        launch_plugins=launch_plugins,
     )
     if (notice := undecided_notice(shell.session.trust)) is not None:
         console.print(notice, markup=False)
@@ -116,6 +119,7 @@ def _web_session(
     agent: AbstractAgent[None, object] | None,
     store: SettingsStore | None = None,
     process: ClaiProcess[None] | None = None,
+    launch_plugins: Sequence[str] = (),
 ) -> SessionRuntime[None, object]:
     """A session of `pax --web` in `workspace`: over a new process with `store`, or joining `process`.
 
@@ -139,6 +143,7 @@ def _web_session(
         # Ctrl+C reaches the session Pax started with, which ends Pax; the others are interrupted from the browser.
         signals=process is None,
         settings_for=settings_for,
+        launch_plugins=launch_plugins,
     )
     # The browser reaches the session through `web`, so it loads even where every other plugin is off.
     shell.loader.kept = frozenset({WEB})
