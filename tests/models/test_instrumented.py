@@ -3536,3 +3536,44 @@ def test_response_part_renders_as_classified(part_type: type, version: Literal[5
         TextPart('It is sunny in Paris.'),
         version,
     )
+
+
+class RefusingModel(Model):
+    @property
+    def system(self) -> str:
+        return 'openai'
+
+    @property
+    def model_name(self) -> str:
+        return 'gpt-4o'
+
+    async def request(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        raise ModelAPIError('openai', 'refused by provider')
+
+
+async def test_instrumented_model_records_the_request_when_it_fails(capfire: CaptureLogfire):
+    """A refused request still records its input messages and system instructions (#15225).
+
+    The span of a request that never produced a response is the one most worth reading, so the
+    request side is recorded even though there is no output message to pair it with.
+    """
+    from pydantic_ai.exceptions import ModelAPIError
+
+    model = InstrumentedModel(RefusingModel(), InstrumentationSettings())
+
+    with pytest.raises(ModelAPIError):
+        await model.request(
+            [ModelRequest(parts=[UserPromptPart('hello')], instructions='be nice')],
+            model_settings=None,
+            model_request_parameters=ModelRequestParameters(),
+        )
+
+    [span] = capfire.exporter.exported_spans_as_dict()
+    attributes = span['attributes']
+    assert 'hello' in attributes['gen_ai.input.messages']
+    assert 'be nice' in attributes['gen_ai.system_instructions']
