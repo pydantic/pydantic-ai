@@ -6420,6 +6420,18 @@ async def test_agent_name_through_subclass_methods():
     assert holder.agent.name is None
 
 
+def test_agent_name_through_subclass_sync_method():
+    """A sync override, like a `run_sync` that calls `super().run_sync()`, names the agent after its caller's variable."""
+
+    class MyAgent(Agent[None, str]):
+        def run_sync(self, user_prompt: str) -> AgentRunResult[str]:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return super().run_sync(user_prompt)
+
+    my_agent = MyAgent('test', deps_type=type(None))
+    my_agent.run_sync('Hello')
+    assert my_agent.name == 'my_agent'
+
+
 def test_agent_name_inferred_from_realtime():
     # `realtime()` infers the agent name from the calling frame like `run`/`iter`, so an unnamed agent's
     # realtime session span is labelled with the variable name rather than a generic fallback.
