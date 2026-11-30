@@ -17,7 +17,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime as _datetime
 from types import AsyncGeneratorType, NoneType, TracebackType
 from typing import Any, Literal, cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import anyio
 import httpx2
@@ -74,6 +74,8 @@ from pydantic_ai import (
 )
 from pydantic_ai._agent_graph import GraphAgentState
 from pydantic_ai._output import TextOutputProcessor, TextOutputSchema
+from pydantic_ai._parts_manager import ModelResponsePartsManager
+from pydantic_ai._special_tokens import StreamRestorer
 from pydantic_ai._sync_stream import (
     SyncStreamBridge,
     _finalize_loop,  # pyright: ignore[reportPrivateUsage]
@@ -88,6 +90,7 @@ from pydantic_ai.capabilities import (
     HandleDeferredToolCalls,
     WrapModelRequestHandler,
 )
+from pydantic_ai.direct import model_request_stream
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry
 from pydantic_ai.models import CompletedStreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -7995,3 +7998,77 @@ async def test_completed_streamed_response_replays_canonical_system():
             ('part_end', 1, None),
         ]
     )
+
+
+@pytest.mark.parametrize('special_tokens', [False, True])
+async def test_part_ends_after_a_tool_call_that_never_got_a_name(special_tokens: bool):
+    """A tool call that never gets a name, as an OpenAI-compatible gateway can stream, isn't a part yet.
+
+    Its index still counts, so each later part's end carries the part its start announced.
+    """
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='get_location', json_args='{}', tool_call_id='call_0')}
+        yield {1: DeltaToolCall(json_args='{"city"')}
+        yield 'Hello there'
+        yield {3: DeltaToolCall(name='noop', json_args='{}', tool_call_id='call_3')}
+
+    model = FunctionModel(
+        stream_function=stream_function, profile={'may_tokenize_special_tokens_in_content': special_tokens}
+    )
+    async with model_request_stream(model, [ModelRequest.user_text_prompt('Hi')]) as stream:
+        events = [
+            (event.event_kind, event.index, event.part)
+            async for event in stream
+            if isinstance(event, PartStartEvent | PartEndEvent)
+        ]
+
+    assert events == snapshot(
+        [
+            ('part_start', 0, ToolCallPart(tool_name='get_location', args='{}', tool_call_id='call_0')),
+            ('part_end', 0, ToolCallPart(tool_name='get_location', args='{}', tool_call_id='call_0')),
+            ('part_start', 2, TextPart(content='Hello there')),
+            ('part_end', 2, TextPart(content='Hello there')),
+            ('part_start', 3, ToolCallPart(tool_name='noop', args='{}', tool_call_id='call_3')),
+            ('part_end', 3, ToolCallPart(tool_name='noop', args='{}', tool_call_id='call_3')),
+        ]
+    )
+
+
+PART_END_RESTORE_CALLS: dict[tuple[int, bool], int] = {
+    (50, False): 0,
+    (50, True): 50,
+    (100, False): 0,
+    (100, True): 100,
+}
+"""`restore_part_so_far` calls by `(tool_calls, special_tokens)`: one per part end with the restorer, none without."""
+
+
+@pytest.mark.parametrize('special_tokens', [False, True])
+@pytest.mark.parametrize('tool_calls', [50, 100])
+async def test_part_ends_read_only_the_part_that_ended(tool_calls: int, special_tokens: bool):
+    """`get_parts()` builds every part, and restores each one on a route with special tokens.
+
+    Calling it for each part end made a stream of many parts quadratic.
+    """
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        for index in range(tool_calls):
+            yield {index: DeltaToolCall(name='noop', json_args='{}', tool_call_id=f'call_{index}')}
+
+    model = FunctionModel(
+        stream_function=stream_function, profile={'may_tokenize_special_tokens_in_content': special_tokens}
+    )
+    parts_manager, restorer = ModelResponsePartsManager, StreamRestorer
+    with (
+        patch.object(parts_manager, 'get_parts', autospec=True, side_effect=parts_manager.get_parts) as get_parts,
+        patch.object(
+            restorer, 'restore_part_so_far', autospec=True, side_effect=restorer.restore_part_so_far
+        ) as restore_part_so_far,
+    ):
+        async with model_request_stream(model, [ModelRequest.user_text_prompt('Hi')]) as stream:
+            async for _ in stream:
+                pass
+
+    assert get_parts.call_count == 0
+    assert restore_part_so_far.call_count == PART_END_RESTORE_CALLS[(tool_calls, special_tokens)]

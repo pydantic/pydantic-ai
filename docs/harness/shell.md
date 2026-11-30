@@ -262,8 +262,10 @@ secret printed by accident, not against a command that transforms it (`base64`, 
 escaping) or splits it between stdout and stderr. That includes a command the model writes on
 purpose to reveal it. A short or common value, such as `1` or `true`, is masked everywhere it
 appears. A command can also put a secret where the model reads it unmasked, such as a file or a
-`shell` log it opens with a file tool, and the `shell` tool's events carry raw output. Empty values
-are not masked.
+`shell` log it opens with a file tool. The `shell` tool's output events are masked like its
+result, but the command in its start event is not. In three cases the events can leave out text
+at the end that may be the start of a secret: the command is still running at its timeout, its
+output passes the event limit, or its log is cleared. Empty values are not masked.
 
 None of these is a security boundary: with `LocalWorkspace`, a command can still read
 your process's environment and your files. Use a sandbox for untrusted commands.
