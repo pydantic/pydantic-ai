@@ -615,7 +615,7 @@ The turn activity is named after the capability's `id`, `'code_mode'` by default
 
 Each turn uses the `activity_config` you pass to `TemporalDurability`. Its retry policy retries a turn that failed to reach the server from the same stored state, so writes the turn made to a `'read-write'` mount happen again. When retries run out, the workflow fails with Temporal's `ActivityError`; `non_retryable_error_types` still match, since the recorded failure keeps the error's type name. Errors in the snippet itself reach the model as model retries, as outside Temporal. Keep `start_to_close_timeout` above `max_duration_seconds`: Temporal's timeout retries a turn while the first attempt keeps running, whereas `max_duration_seconds` stops the turn and tells the model.
 
-Each turn takes and returns at most 1 MiB. Longer output is cut, tool results that would exceed it fail the snippet with a `ValueError` and reset the session, and nested call arguments over 512 KiB, or of a type Monty can't hand the host, raise `TypeError` in the snippet.
+Each turn takes and returns at most 1 MiB. Longer output is cut, tool results that would exceed it fail the snippet with a `ValueError` and reset the session, and nested call arguments over 512 KiB, or of a type Monty can't hand the host, raise `TypeError` in the snippet. If the server no longer has a run's stored state, for example because it expired, Code Mode resets the session and tells the model the connection was lost.
 
 ## Observability
 

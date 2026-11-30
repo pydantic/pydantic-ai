@@ -363,7 +363,7 @@ Provider-specific cache settings, such as `anthropic_cache`, take precedence ove
 
 ## Upgrading
 
-Recent releases changed these `Coder` defaults. Removed arguments still emit a `HarnessDeprecationWarning` naming the fix, and are ignored. Migration notes for other capabilities are on their own pages and in the release notes.
+Recent releases changed these `Coder` defaults. Removed arguments still emit a `HarnessDeprecationWarning` naming the fix, and are ignored. Migration notes for other capabilities are in the release notes.
 
 - **Extras.** `json-repair` and Pillow moved into the `coder` extra. Without `json-repair`, importing `Coder` raises an `ImportError`; without Pillow, constructing `Coder` raises one. Install `pydantic-ai-harness[coder]`, or pass `Coder(max_image_side=None)` to skip Pillow and keep full-size images.
 - **Workspace.** `Coder` fails at run start without a workspace: add `LocalWorkspace('.')`, or `WindowsWorkspace('.')` on Windows, as in [Usage](#usage). `Coder('dir')` is ignored; use `LocalWorkspace('./dir')`.

@@ -819,7 +819,9 @@ the model.
 
 Each turn takes and returns at most 1 MiB. Longer output is cut, tool results that would exceed it
 fail the snippet with a `ValueError` and reset the session, and nested call arguments over 512 KiB,
-or of a type Monty can't hand the host, raise `TypeError` in the snippet.
+or of a type Monty can't hand the host, raise `TypeError` in the snippet. If the server no longer
+has a run's stored state, for example because it expired, Code Mode resets the session and tells the
+model the connection was lost.
 
 ## Observability
 
