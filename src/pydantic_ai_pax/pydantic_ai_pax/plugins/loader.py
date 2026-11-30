@@ -928,6 +928,8 @@ class SessionPlugins(Generic[DepsT]):
         else:
             await self._load_released(entry)
         if shipped is None:
+            # Gone for good: an `only` limit handed to the next build must not name it.
+            self._process.disallow(name)
             return f'Removed {name}.{checkout_notice}'
         origin = 'declared by the project' if name in self._project else 'built in'
         return (

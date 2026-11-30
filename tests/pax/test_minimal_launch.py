@@ -149,7 +149,21 @@ class TestMinimal:
         assert process.declared({}, console=Console(file=io.StringIO()))['scanner'].enabled
         unlimited = ProcessPlugins[None](store=store, builtin=(ASK_USER,))
         unlimited.allow('scanner')
+        unlimited.disallow('scanner')
         assert unlimited.only is None
+        process.disallow('scanner')
+        assert process.only == {'ask_user'}
+
+    def test_only_takes_old_plugin_names(self, tmp_path: Path) -> None:
+        process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'), only={'logfire'})
+        assert process.only == {'observability'}
+
+    def test_an_unknown_only_name_fails_like_an_unknown_launch_name(self, tmp_path: Path) -> None:
+        process = ProcessPlugins[None](
+            store=SettingsStore(tmp_path / 'config.db'), builtin=(ASK_USER,), only={'ask_user', 'coders'}
+        )
+        with pytest.raises(ValueError, match=r'^Unknown plugin coders; available: ask_user$'):
+            process.check_launch({}, console=Console(file=io.StringIO()))
 
     async def test_launch_loads_only_the_named_plugins_until_one_is_enabled(self, tmp_path: Path) -> None:
         store = SettingsStore(tmp_path / 'config.db')

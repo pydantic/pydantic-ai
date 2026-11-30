@@ -206,10 +206,13 @@ def _check_launch(
     load_plugins: bool,
     console: Console,
 ) -> None:
-    """Fail on `launch_plugins` a session can't load: unknown, only the project's, or with plugins off."""
-    if not names:
+    """Fail on `launch_plugins` a session can't load: unknown, only the project's, or with plugins off.
+
+    Fail too on an `only_plugins` name no declaration has, which would otherwise hold off nothing it means to keep.
+    """
+    if not names and process.plugins.only is None:
         return
-    if not load_plugins:
+    if names and not load_plugins:
         raise ValueError('`launch_plugins` needs `load_plugins=True`: a session without plugins loads none of them.')
     process.plugins.check_launch(canonical_plugin_declarations(project.plugins), console=console)
 

@@ -988,7 +988,8 @@ def test_update_keeps_what_a_minimal_launch_let_in(tmp_path: Path, monkeypatch: 
             settings=Settings(model='test', update_channel='main'),
             console=Console(file=StringIO(), width=200),
             store=store,
-            builtin_plugins=[PROBE.model_copy(update={'id': name}) for name in ('first', 'second')],
+            # `--minimal` names plugins every launch declares; stubs stand in for them.
+            builtin_plugins=[PROBE.model_copy(update={'id': name}) for name in ('first', 'second', *MINIMAL_PLUGINS)],
             only_plugins=only_plugins,
         )
 
