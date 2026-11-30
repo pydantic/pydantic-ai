@@ -6,6 +6,7 @@ import sys
 import textwrap
 from collections.abc import AsyncIterable, Awaitable, Callable
 from dataclasses import dataclass, fields
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import pytest
@@ -17,7 +18,9 @@ from pydantic_ai import (
     DeferredToolRequests,
     DeferredToolResults,
     FunctionToolset,
+    ModelRequestAttempt,
     ModelResponse,
+    ModelResponseRejectedEvent,
     RunContext,
     TextPart,
     Tool,
@@ -77,7 +80,10 @@ from pydantic_ai.messages import (
     CapabilityLoadDeltaEvent,
     CapabilityLoadDeltaPart,
     CapabilityPart,
+    CompactionEndEvent,
     CompactionPart,
+    CompactionRecord,
+    CompactionStartEvent,
     CustomEvent,
     DataCapabilityPart,
     DeferredToolRequestsEvent,
@@ -142,7 +148,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets._dynamic import DynamicToolset
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 
 from ..manifests import union_members
@@ -282,6 +288,7 @@ TEMPORAL_ACTIVITY_NAMES = {
     'agent__compat__dynamic_toolset__dynamic__call_tool',
     'agent__compat__dynamic_toolset__dynamic__validate_args',
     'agent__compat__capability__compat__operation',
+    'agent__compat__external_event_ask',
 }
 
 TEMPORAL_CHILD_WORKFLOW_NAMES = {
@@ -846,6 +853,7 @@ def test_call_tool_result_carries_every_tool_manager_control_flow_exception() ->
                     'metadata': None,
                     'timeout': None,
                     'durable': None,
+                    'ui_visibility': None,
                     'defer_loading': False,
                     'unless_native': None,
                     'with_native': None,
@@ -1046,7 +1054,8 @@ def test_every_stream_event_and_message_part_round_trips_through_the_json_codec(
     request context projection, the returned `ModelResponse`). A new union member with a field the
     codec can't serialize or rebuild breaks every durable run that produces it. The coverage asserts
     fail until a new member has an instance below, so it is round-tripped too. Not a VCR test: the
-    round trip happens between engine and worker, never on a provider request.
+    round trip happens between engine and worker, never on a provider request. Each capability part's source,
+    authority and frame through every engine's serializer is checked in `test_capability_part_serializers.py`.
     """
     request_parts: list[ModelRequestPart] = [
         SystemPromptPart('system'),
@@ -1095,10 +1104,45 @@ def test_every_stream_event_and_message_part_round_trips_through_the_json_codec(
         ToolAvailabilityDeltaEvent(part=ToolAvailabilityDeltaPart()),
         CapabilityLoadDeltaEvent(part=CapabilityLoadDeltaPart(loaded=['refunds'])),
         ModelSettingsDeltaEvent(part=ModelSettingsDeltaPart(settings={'thinking': 'high'})),
+        CompactionStartEvent(
+            reason='manual', focus='decisions', model_name='m', provider_name='p', messages_before=4, cancelled=True
+        ),
+        CompactionEndEvent(
+            record=CompactionRecord(
+                part=CompactionPart(content='summary'),
+                handler='summarize',
+                reason='threshold',
+                model_name='m',
+                provider_name='p',
+                messages_before=4,
+                messages_after=2,
+                kept_from=1,
+                part_message_index=0,
+                part_index=0,
+            ),
+            usage=RequestUsage(input_tokens=100, output_tokens=10),
+        ),
         OutputToolCallEvent(part=ToolCallPart('final_result', tool_call_id='output')),
         OutputToolResultEvent(part=ToolReturnPart('final_result', 'done', tool_call_id='output')),
         DeferredToolRequestsEvent(requests=DeferredToolRequests(calls=[ToolCallPart('tool', tool_call_id='call')])),
         DeferredToolResultsEvent(results=DeferredToolResults(calls={'call': 'result'})),
+        ModelResponseRejectedEvent(
+            response=ModelResponse(parts=[TextPart('rejected')]),
+            reason=RetryFeedbackPart(content='try again', retry=RetryInfo(cause='model_retry')),
+            run_step=1,
+            attempt=1,
+        ),
+        ModelResponseRejectedEvent(
+            response=ModelResponse(parts=[TextPart('replaced')]),
+            reason=ModelRequestAttempt(
+                model_name='model',
+                outcome='rejected',
+                timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+                duration=timedelta(seconds=1),
+            ),
+            run_step=1,
+            attempt=2,
+        ),
         RealtimeTurnCompleteEvent(),
         RealtimeInputSpeechStartEvent(),
         RealtimeInputSpeechEndEvent(),
@@ -1239,3 +1283,30 @@ async def test_run_cancelled_crosses_call_tool_result_boundary(exc_type: type[Ru
     with pytest.raises(exc_type, match='the sub-agent stopped') as exc_info:
         unwrap_recorded_tool_call_result(payload)
     assert type(exc_info.value) is exc_type
+
+
+def test_the_json_codec_leaves_out_what_a_compaction_replaced() -> None:
+    """A JSON-mode durable operation crosses its boundary through `JSON_CODEC`, which leaves out `replaced`.
+
+    DBOS and Prefect durability pass objects (`IDENTITY_CODEC`); DBOS's pickling of a run result is covered by
+    `test_a_pickled_result_leaves_out_what_a_compaction_replaced`.
+    """
+    record = CompactionRecord(
+        part=CompactionPart(content='summary'),
+        handler='summarize',
+        reason='manual',
+        model_name='m',
+        provider_name='p',
+        messages_before=1,
+        messages_after=1,
+        kept_from=1,
+        part_message_index=0,
+        part_index=0,
+        replaced=[ModelRequest(parts=[UserPromptPart('the replaced history')])],
+    )
+    event = CompactionEndEvent(record=record)
+    assert 'replaced' not in JSON_CODEC.dump(CompactionRecord, record)
+    assert 'replaced' not in JSON_CODEC.dump(AgentStreamEvent, event)['record']
+    loaded = JSON_CODEC.load(AgentStreamEvent, JSON_CODEC.dump(AgentStreamEvent, event))
+    assert isinstance(loaded, CompactionEndEvent)
+    assert loaded.record == record and loaded.record.replaced is None
