@@ -9,7 +9,6 @@ from typing import Any, Literal, assert_never, cast, get_args
 
 import httpx2
 import pydantic_core
-from pydantic import JsonValue
 
 from .. import _model_errors, _utils
 from .._file_input import TEXT_DOCUMENT_MEDIA_TYPES
@@ -62,7 +61,6 @@ from ..profiles import ModelProfileSpec
 from ..profiles.mistral import MistralModelProfile, MistralReasoningEffort
 from ..providers import Provider, infer_provider
 from ..settings import ModelSettings, ThinkingLevel
-from ..tools import ToolDefinition
 from ..usage import RequestUsage
 from . import (
     Model,
@@ -970,8 +968,6 @@ class MistralStreamedResponse(StreamedResponse):
     _timestamp: datetime = field(default_factory=_now_utc)
     _usage_received: bool | None = field(default=False, init=False)
 
-    _delta_content: str = field(default='', init=False)
-
     async def close_stream(self) -> None:
         await self._response.source.response.aclose()
 
@@ -1008,26 +1004,9 @@ class MistralStreamedResponse(StreamedResponse):
         for thought in thinking:
             yield from self._parts_manager.handle_thinking_delta(vendor_part_id='thinking', content=thought)
         if text:
-            yield from self._map_text_delta(text)
+            yield from self._parts_manager.handle_text_delta(vendor_part_id='content', content=text)
 
         yield from self._handle_tool_call_deltas(choice.delta.tool_calls or [])
-
-    def _map_text_delta(self, text: str) -> Iterator[ModelResponseStreamEvent]:
-        # Attempt to produce an output tool call from the received text
-        output_tools = {c.name: c for c in self.model_request_parameters.output_tools}
-        if output_tools:
-            self._delta_content += text
-            # TODO: Port to native "manual JSON" mode
-            maybe_tool_call_part = self._try_get_output_tool_from_text(self._delta_content, output_tools)
-            if maybe_tool_call_part:
-                yield self._parts_manager.handle_tool_call_part(
-                    vendor_part_id='output',
-                    tool_name=maybe_tool_call_part.tool_name,
-                    args=maybe_tool_call_part.args_as_dict(),
-                    tool_call_id=maybe_tool_call_part.tool_call_id,
-                )
-        else:
-            yield from self._parts_manager.handle_text_delta(vendor_part_id='content', content=text)
 
     def _handle_tool_call_deltas(self, tool_calls: list[MistralToolCall]) -> Iterator[ModelResponseStreamEvent]:
         """Accumulate streamed tool-call fragments that share a wire `index` into one call.
@@ -1063,102 +1042,6 @@ class MistralStreamedResponse(StreamedResponse):
         """Get the timestamp of the response."""
         return self._timestamp
 
-    @staticmethod
-    def _try_get_output_tool_from_text(text: str, output_tools: dict[str, ToolDefinition]) -> ToolCallPart | None:
-        output_json: JsonValue = pydantic_core.from_json(text, allow_partial='trailing-strings')
-        if not isinstance(output_json, dict) or not output_json:
-            return None
-        for output_tool in output_tools.values():
-            if MistralStreamedResponse._output_json_matches_schema(
-                text, output_json, output_tool.parameters_json_schema
-            ):
-                # The following part_id will be thrown away
-                return ToolCallPart(tool_name=output_tool.name, args=output_json)
-        return None
-
-    @staticmethod
-    def _output_json_matches_schema(text: str, output_json: dict[str, JsonValue], json_schema: dict[str, Any]) -> bool:
-        # NOTE: Additional verification to prevent JSON validation to crash
-        # Ensures required parameters in the JSON schema are respected, especially for stream-based return types.
-        # Example with BaseModel and required fields.
-        if not MistralStreamedResponse._validate_required_json_schema(output_json, json_schema):
-            return False
-
-        # Numeric tokens at the end of a partial document may be extended by the next chunk.
-        if not MistralStreamedResponse._validate_required_json_schema(
-            output_json, json_schema, allow_widened_numeric_match=False
-        ):
-            try:
-                pydantic_core.from_json(text)
-            except ValueError:
-                return False
-        elif text[-1:].isdigit():
-            # Probe whether a decimal continuation would invalidate the schema.
-            try:
-                extended_json = cast(
-                    dict[str, JsonValue],
-                    pydantic_core.from_json(f'{text}.5', allow_partial='trailing-strings'),
-                )
-            except ValueError:
-                return False
-            if not MistralStreamedResponse._validate_required_json_schema(extended_json, json_schema):
-                return False
-        return True
-
-    @staticmethod
-    def _validate_required_json_schema(
-        json_dict: dict[str, JsonValue],
-        json_schema: dict[str, Any],
-        *,
-        allow_widened_numeric_match: bool = True,
-    ) -> bool:
-        """Validate that all required parameters in the JSON schema are present in the JSON dictionary."""
-        required_params = json_schema.get('required', [])
-        properties = json_schema.get('properties', {})
-
-        for param in required_params:
-            if param not in json_dict:
-                return False
-
-            param_schema = properties.get(param, {})
-            param_value = json_dict[param]
-            if not MistralStreamedResponse._matches_param_type(
-                param_value, param_schema, allow_widened_numeric_match=allow_widened_numeric_match
-            ):
-                return False
-
-            if isinstance(param_value, dict) and 'properties' in param_schema:
-                nested_schema = param_schema
-                if not MistralStreamedResponse._validate_required_json_schema(
-                    param_value, nested_schema, allow_widened_numeric_match=allow_widened_numeric_match
-                ):
-                    return False
-
-        return True
-
-    @staticmethod
-    def _matches_param_type(
-        param_value: JsonValue, param_schema: dict[str, Any], *, allow_widened_numeric_match: bool
-    ) -> bool:
-        param_type = param_schema.get('type')
-        param_items = param_schema.get('items', {})
-        # Drafts before 2020-12 spell a tuple as an `items` list, which has no single item type to check.
-        param_items_type = None if isinstance(param_items, list) else param_items.get('type')
-
-        if param_type == 'array' and param_items_type:
-            if not isinstance(param_value, list):
-                return False
-            for item in param_value:
-                if not _matches_json_type(
-                    item, param_items_type, allow_widened_numeric_match=allow_widened_numeric_match
-                ):
-                    return False
-        elif param_type and not _matches_json_type(
-            param_value, param_type, allow_widened_numeric_match=allow_widened_numeric_match
-        ):
-            return False
-        return True
-
 
 VALID_JSON_TYPE_MAPPING: dict[str, Any] = {
     'string': str,
@@ -1178,19 +1061,6 @@ SIMPLE_JSON_TYPE_MAPPING = {
     'array': 'list',
     'null': 'None',
 }
-
-
-def _matches_json_type(value: JsonValue, json_type: str, *, allow_widened_numeric_match: bool = True) -> bool:
-    """Check whether a parsed JSON value matches a JSON Schema type."""
-    if json_type == 'number':
-        return isinstance(value, float) or (
-            allow_widened_numeric_match and isinstance(value, int) and not isinstance(value, bool)
-        )
-    if json_type == 'integer':
-        return (isinstance(value, int) and not isinstance(value, bool)) or (
-            allow_widened_numeric_match and isinstance(value, float) and value.is_integer()
-        )
-    return isinstance(value, VALID_JSON_TYPE_MAPPING[json_type])
 
 
 def _map_usage(
