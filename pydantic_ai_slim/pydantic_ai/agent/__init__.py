@@ -2607,6 +2607,18 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             if not _utils.is_set(override_tool_retries) and resolved.tool_retries is not None:
                 override_tool_retries = resolved.tool_retries
 
+        # Resolve every value that can raise before the first `ContextVar.set()` below: the sets run before
+        # the `try` that resets them, so a raise between two sets would leave the earlier ones in force.
+        override_model: models.Model | str | _utils.Unset = _utils.UNSET
+        if _utils.is_set(model):
+            model_capability = override_capability or self._effective_root_capability()
+            override_model = (
+                model if isinstance(model, str) and model_capability.has_resolve_model_id else models.infer_model(model)
+            )
+        normalized_instructions = (
+            _instructions.normalize_instructions(instructions) if _utils.is_set(instructions) else _utils.UNSET
+        )
+
         workspace_token = (
             self._override_workspace.set(
                 _utils.Some(cast(WorkspaceBackend | Workspace | WorkspaceRef | Literal['new'], workspace))
@@ -2625,14 +2637,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         else:
             deps_token = None
 
-        if _utils.is_set(model):
-            model_capability = override_capability or self._effective_root_capability()
-            override_model = (
-                model if isinstance(model, str) and model_capability.has_resolve_model_id else models.infer_model(model)
-            )
-            model_token = self._override_model.set(_utils.Some(override_model))
-        else:
-            model_token = None
+        model_token = self._override_model.set(_utils.Some(override_model)) if _utils.is_set(override_model) else None
 
         if _utils.is_set(toolsets):
             toolsets_token = self._override_toolsets.set(_utils.Some(toolsets))
@@ -2649,11 +2654,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         else:
             native_tools_token = None
 
-        if _utils.is_set(instructions):
-            normalized_instructions = _instructions.normalize_instructions(instructions)
-            instructions_token = self._override_instructions.set(_utils.Some(normalized_instructions))
-        else:
-            instructions_token = None
+        instructions_token = (
+            self._override_instructions.set(_utils.Some(normalized_instructions))
+            if _utils.is_set(normalized_instructions)
+            else None
+        )
 
         if _utils.is_set(metadata):
             metadata_token = self._override_metadata.set(_utils.Some(metadata))
