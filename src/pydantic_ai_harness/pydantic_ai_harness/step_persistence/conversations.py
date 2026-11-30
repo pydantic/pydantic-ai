@@ -102,6 +102,8 @@ class ConversationSummary:
 
 
 _CLOCK_SLACK = timedelta(seconds=2)
+_BUSY_TIMEOUT_SECONDS = 30.0
+"""How long a save waits for another connection's write, as `SqliteStepStore` waits."""
 """How much later than a save its own process may seem to start: Linux times processes in whole seconds and ticks."""
 
 
@@ -232,7 +234,8 @@ class SqliteSessionStore:
             pass
         else:
             os.close(descriptor)
-        conn = sqlite3.connect(self.database, timeout=10)
+        # As long as the step store waits, so several agents sharing one database rarely see it locked.
+        conn = sqlite3.connect(self.database, timeout=_BUSY_TIMEOUT_SECONDS)
         try:
             conn.create_function('casefold', 1, str.casefold, deterministic=True)
             conn.execute('PRAGMA journal_mode=WAL')

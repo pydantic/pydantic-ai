@@ -319,6 +319,79 @@ async def test_persistence_plugin_uses_session_store(tmp_path: Path) -> None:
     assert not load_plugin(PersistencePlugin, bare).capabilities
 
 
+async def test_a_locked_save_of_a_finished_turn_does_not_fail_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Another Pax holding `sessions.db` as a turn ends leaves the turn finished, saved once the lock is free."""
+    database = tmp_path / 'sessions.db'
+    other = sqlite3.connect(database, isolation_level=None, check_same_thread=False)
+    connect = sqlite3.connect
+
+    def connect_without_waiting(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        return connect(*args, **{**kwargs, 'timeout': 0.01})
+
+    monkeypatch.setattr(sqlite3, 'connect', connect_without_waiting)
+    caplog.set_level(logging.INFO, logger='pydantic_ai_pax.runtime.session')
+
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        # Another Pax starts a long write after this turn's first save, and holds it as the turn ends.
+        other.execute('BEGIN IMMEDIATE')
+        yield 'finished'
+
+    conversations = SqliteSessionStore(database=database)
+    session = Session(
+        Agent(FunctionModel(stream_function=model)), deps=None, conversations=conversations, workspace=tmp_path
+    )
+    try:
+        result = await session.prompt('hello')
+        assert result.output == 'finished'
+        saved = await conversations.get(conversation_id=session.summary.id)
+        assert saved.summary.outcome == 'running' and len(saved.messages) == 1
+        # Still locked: the turn stays unsaved, and closing reports it.
+        await session.save_unsaved_turn()
+    finally:
+        other.execute('COMMIT')
+        other.close()
+    await session.save_unsaved_turn()
+
+    saved = await conversations.get(conversation_id=session.summary.id)
+    assert saved.summary.outcome == 'completed' and saved.messages == session.messages
+    logged = {record.getMessage(): record.levelno for record in caplog.records}
+    assert logged.get('Could not save the finished turn yet; will retry: database is locked') == logging.INFO
+    assert logged.get('Could not save the last finished turn: database is locked') == logging.ERROR
+    # Saved now, so closing again writes nothing.
+    monkeypatch.setattr(conversations, 'save', None)
+    await session.save_unsaved_turn()
+
+
+@pytest.mark.parametrize('retrying', [False, True])
+async def test_a_save_failing_for_another_reason_still_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retrying: bool
+) -> None:
+    conversations = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    session = Session(Agent(TestModel()), deps=None, conversations=conversations, workspace=tmp_path)
+    save = conversations.save
+    saves = 0
+
+    async def failing_save(**kwargs: Any) -> ConversationSummary:
+        nonlocal saves
+        saves += 1
+        # The turn's first save works; the next ones fail, for a reason other than a lock.
+        if saves == 1:
+            return await save(**kwargs)
+        raise sqlite3.OperationalError('disk I/O error')
+
+    monkeypatch.setattr(conversations, 'save', failing_save)
+    if retrying:
+        session._unsaved_turn = True  # pyright: ignore[reportPrivateUsage]
+        saves = 1
+        with pytest.raises(sqlite3.OperationalError, match='disk I/O error'):
+            await session.save_unsaved_turn()
+    else:
+        with pytest.raises(sqlite3.OperationalError, match='disk I/O error'):
+            await session.prompt('hello')
+
+
 async def test_step_records_another_writer_locks_out_do_not_fail_the_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

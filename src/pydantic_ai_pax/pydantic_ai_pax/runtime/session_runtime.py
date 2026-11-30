@@ -985,6 +985,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """End this session's plugins and leave the process's live sessions."""
         self.process.live.leaving(self)
         try:
+            await self.session.save_unsaved_turn()
             await self.loader.close(reason)
         finally:
             self.sessions.close()

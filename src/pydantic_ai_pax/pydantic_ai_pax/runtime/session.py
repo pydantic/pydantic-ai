@@ -136,15 +136,20 @@ class SessionStepStore(SqliteStepStore):
         await _unless_locked('tool effect', super().record_tool_effect(record))
 
 
+def _is_locked(exc: sqlite3.OperationalError) -> bool:
+    """Whether SQLite raised `exc` because another connection held the database too long."""
+    # One raised by hand rather than by SQLite carries no code; it is no lock either.
+    code = getattr(exc, 'sqlite_errorcode', None)
+    return code is not None and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
 async def _unless_locked(
     kind: Literal['run', 'step event', 'step checkpoint', 'tool effect'], write: Awaitable[None]
 ) -> None:
     try:
         await write
     except sqlite3.OperationalError as exc:
-        # One raised by hand rather than by SQLite carries no code; it is no lock either.
-        code = getattr(exc, 'sqlite_errorcode', None)
-        if code is None or code & 0xFF not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        if not _is_locked(exc):
             raise
         # Below `WARNING`, so mid-turn `logging` does not fall back to printing it over the live display.
         logging.getLogger(__name__).info('Skipped saving a %s: %s', kind, exc)
@@ -748,6 +753,7 @@ class Session(Generic[DepsT, OutputT]):
         self.on_stream_event = on_stream_event
         self._messages: list[ModelMessage] = list(message_history)
         self._running = False
+        self._unsaved_turn = False
         self._record_resumed: Callable[[], None] | None = None
         self._accepting_steering = False
         self._run_context: RunContext[DepsT] | None = None
@@ -1031,6 +1037,33 @@ class Session(Generic[DepsT, OutputT]):
         self.summary = await self.conversations.save(
             summary=replace(self.summary, outcome=outcome, model=self.model, owner_pid=None), messages=self._messages
         )
+        self._unsaved_turn = False
+
+    async def _save_completed_turn(self) -> None:
+        """Save a finished turn; while another Pax holds the database too long, keep it to save later instead.
+
+        The run finished, so a locked database doesn't fail the turn: the next save, such as the next prompt's or
+        `save_unsaved_turn` when the session closes, writes the whole history, this turn included.
+        """
+        try:
+            await self._save_turn(outcome='completed')
+        except sqlite3.OperationalError as exc:
+            if not _is_locked(exc):
+                raise
+            self._unsaved_turn = True
+            # Below `WARNING`, so `logging` does not print it over the live display.
+            logging.getLogger(__name__).info('Could not save the finished turn yet; will retry: %s', exc)
+
+    async def save_unsaved_turn(self) -> None:
+        """Save the last finished turn if the database was locked when it ended; it stays unsaved if it still is."""
+        if not self._unsaved_turn:
+            return
+        try:
+            await self._save_turn(outcome='completed')
+        except sqlite3.OperationalError as exc:
+            if not _is_locked(exc):
+                raise
+            logging.getLogger(__name__).error('Could not save the last finished turn: %s', exc)
 
     async def resolved_model(self) -> Model | str | None:
         """The selected model after `resolve_model`, else the agent's own (Pax's default).
@@ -1267,6 +1300,8 @@ class Session(Generic[DepsT, OutputT]):
                     self.summary = await self.conversations.save(
                         summary=await self._with_checkout(replace(candidate, outcome='running')), messages=accepted
                     )
+                    # `accepted` holds every earlier turn, one left unsaved by a locked database included.
+                    self._unsaved_turn = False
                     self._messages = accepted
                 with (
                     capture_run_messages() as messages,
@@ -1297,7 +1332,7 @@ class Session(Generic[DepsT, OutputT]):
                         )
                         self._accepting_steering = False
                         self._messages = result.all_messages()
-                        await self._save_turn(outcome='completed')
+                        await self._save_completed_turn()
                         return result
                     except get_cancelled_exc_class() as cancelled:
                         self._accepting_steering = False
