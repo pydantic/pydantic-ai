@@ -15,12 +15,25 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeGuard, cast
 # `EventStreamHandler` holds the forward reference `'AsyncIterable[_messages.AgentStreamEvent]'`, which the
 # `AgentSpec` schema resolves against this module's globals.
 from pydantic_ai import messages as _messages  # noqa: F401  # pyright: ignore[reportUnusedImport]
+from pydantic_ai._capability_loads import (
+    deferred_capability_ids,
+    is_load_part,
+    keep_loaded_state,
+)
+from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai._framing import neutralize_tags, second_model_prompt
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
-from pydantic_ai.exceptions import ModelRetry, UserError
+from pydantic_ai.exceptions import (
+    FallbackExceptionGroup,
+    ModelAPIError,
+    ModelRetry,
+    UnexpectedModelBehavior,
+    UserError,
+)
 from pydantic_ai.messages import (
+    CapabilityPart,
     CompactionPart,
     ModelMessage,
     ModelRequest,
@@ -39,15 +52,10 @@ from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import TextOutput
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._message_text import tool_return_text, user_prompt_text, with_text
+from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_text, with_text
 from pydantic_ai_harness._provenance import harness_origin
 from pydantic_ai_harness._usage import reserved_usage_limits
 from pydantic_ai_harness._warn import HarnessDeprecationWarning
-from pydantic_ai_harness.compaction._capability_loads import (
-    deferred_capability_ids,
-    is_load_part,
-    keep_loaded_state,
-)
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
 from pydantic_ai_harness.compaction._pinning import is_pinned, reinject_pinned
 from pydantic_ai_harness.compaction._receipts import (
@@ -57,6 +65,7 @@ from pydantic_ai_harness.compaction._receipts import (
     is_receipt_message,
     is_receipt_part,
     make_receipt_part,
+    receipt_capability_id,
     record_receipt,
 )
 from pydantic_ai_harness.compaction._shared import (
@@ -71,6 +80,7 @@ from pydantic_ai_harness.compaction._shared import (
     is_harness_data,
     is_realtime_model,
     record_compaction_reclaim,
+    require_trigger,
     resolve_token_trigger,
     split_legacy_memory,
     validate_token_trigger,
@@ -270,7 +280,8 @@ def _request_part_element(
     part: ModelRequestPart, skip_previous_summary: bool, tool_return_max_chars: int | None
 ) -> str | None:
     """The transcript element for a request part, or `None` for a part the transcript leaves out."""
-    if is_load_part(part):
+    # A receipt is replaced by the new compaction's own, so the summary never absorbs one.
+    if is_load_part(part) or is_receipt_part(part):
         return None
     match part:
         case UserPromptPart() if (origin := harness_data_origin(part)) is not None:
@@ -280,6 +291,8 @@ def _request_part_element(
             return None
         case UserPromptPart():
             return _message_element('user', user_prompt_text(part))
+        case CapabilityPart():
+            return _capability_part_element(part, tool_return_max_chars)
         # A request-scoped prompt applied to its own request only, so it's no lasting context.
         case SystemPromptPart() if part.scope != 'request' and not (skip_previous_summary and is_legacy_summary(part)):
             return _message_element('system', part.content)
@@ -365,6 +378,28 @@ def _message_element(
     if max_chars is not None:
         body = _truncate_with_marker(body, max_chars)
     return f'<message role="{role}"{attributes}>\n{body}\n</message>'
+
+
+def _capability_part_element(part: CapabilityPart, max_chars: int | None) -> str | None:
+    """A capability part, recognized by its type, as the transcript shows it.
+
+    A request-scoped part applied to its own request only, whatever its voice, so it's left out. An instruction in the
+    application's voice reads as a system message. Anything else, data a capability added or an instruction its source
+    downgraded, the model saw framed rather than in the application's voice, so it's labeled with its kind, never taken
+    for the user's.
+    """
+    if part.scope == 'request':
+        return None
+    if effective_authority(part) != 'operator':
+        return _harness_data_element(part.kind, capability_part_text(part), max_chars)
+    return _message_element('system', capability_part_text(part))
+
+
+def _is_transcript_data(part: ModelRequestPart) -> bool:
+    """Whether *part* is a `<harness_data>` element in the transcript: harness data, or a downgraded instruction."""
+    return is_harness_data(part) or (
+        isinstance(part, CapabilityPart) and part.scope != 'request' and effective_authority(part) != 'operator'
+    )
 
 
 def _harness_data_element(origin: str, content: str, max_chars: int | None) -> str:
@@ -661,9 +696,11 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
 
     Core's default of 1 absorbs one failure: a whitespace-only summary, or one imitation of a tool
     call read from the transcript it summarizes. A second consecutive failure raises
-    `UnexpectedModelBehavior` that escapes the compaction and kills the run being compacted. The
-    agent is toolless, so raising this burns nothing but requests -- every retry is a real request
-    charged to the run's usage, so a finite `request_limit` still binds first.
+    `UnexpectedModelBehavior`: on this capability's own trigger the attempt is discarded and the
+    history left unchanged, `FallbackCompaction` moves on to its next strategy, and an explicit
+    `compact()` or `compact_now()` call raises it. The agent is toolless, so raising this burns nothing but
+    requests -- every retry is a real request charged to the run's usage, so a finite `request_limit`
+    still binds first.
     """
 
     max_messages: int | None = None
@@ -727,7 +764,8 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     """Optional tokenizer for accurate token counting.
 
     A callable that returns the token count for a given string.
-    When `None`, uses a ~4 characters-per-token heuristic.
+    When `None`, uses the built-in text estimate, which counts dense text such as non-ASCII
+    scripts, base64 and compact JSON higher than prose.
     """
 
     preserve_first_user_message: bool = True
@@ -787,8 +825,6 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     id: str | None = 'summarizing_compaction'
 
     def __post_init__(self) -> None:
-        if self.max_messages is None and self.max_tokens is None and self.max_fraction is None:
-            raise ValueError('At least one of max_messages, max_tokens, or max_fraction must be set.')
         if self.max_messages is not None and self.max_messages < 1:
             raise ValueError('max_messages must be positive.')
         validate_token_trigger(self.max_tokens, self.max_fraction, self.fallback_context_window, self.context_window)
@@ -1023,9 +1059,13 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
             handle=handle,
             has_summary=True,
         )
-        receipt_message = ModelRequest(parts=[make_receipt_part(text)])
+        receipt_message = ModelRequest(parts=[make_receipt_part(text, capability_id=receipt_capability_id(ctx, self))])
         anchor = deduped.index(summary_message)
         return [*deduped[: anchor + 1], receipt_message, *deduped[anchor + 1 :]]
+
+    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Reject a registration without a trigger."""
+        require_trigger('SummarizingCompaction', self.max_messages, self.max_tokens, self.max_fraction)
 
     async def before_model_request(
         self,
@@ -1064,13 +1104,19 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     async def _compact_if_smaller(
         self, messages: list[ModelMessage], ctx: RunContext[AgentDepsT]
     ) -> list[ModelMessage]:
-        """`compact`, or *messages* unchanged when the compacted history would not be smaller."""
+        """`compact`, or *messages* unchanged when the compacted history would not be smaller or the summary failed.
+
+        A failed summary ends this compaction attempt, not the run: the model misbehaving (retries exhausted, an
+        empty or truncated summary) or its API failing. The parent run's own `UsageLimitExceeded` and programming
+        errors still propagate.
+        """
         compacted = await compact_if_smaller(
             ctx,
             strategy='SummarizingCompaction',
             messages=messages,
             compact=lambda: self.compact(messages, ctx),
             tokenizer=self.tokenizer,
+            skip_on=(UnexpectedModelBehavior, ModelAPIError, FallbackExceptionGroup),
         )
         return messages if compacted is None else compacted
 
@@ -1112,7 +1158,7 @@ async def write_summary(
     )
     prompt = summarizer.summary_prompt.format(messages=formatted)
     if any(
-        is_harness_data(part) for message in messages if isinstance(message, ModelRequest) for part in message.parts
+        _is_transcript_data(part) for message in messages if isinstance(message, ModelRequest) for part in message.parts
     ):
         prompt = f'{prompt}\n\n{_HARNESS_DATA_INSTRUCTION}'
 

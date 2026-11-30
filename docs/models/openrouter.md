@@ -109,6 +109,8 @@ Claude answers a forced [`tool_choice`][pydantic_ai.settings.ModelSettings.tool_
 
 When you ask for thinking explicitly on an `anthropic/` model, an explicit `tool_choice='required'` (or a list of tool names) also raises a [`UserError`][pydantic_ai.exceptions.UserError], where the direct API would send it: OpenRouter doesn't reject that combination but silently drops the `reasoning` field from the request, so the response would come back with no thinking at all. Disable thinking or use `tool_choice='auto'` instead.
 
+`qwen/qwen3.8-flash` rejects a forced `tool_choice` with an error while it reasons, which it does unless you pass `thinking=False`. On it, whenever the request reasons, including without a thinking setting, a choice that Pydantic AI resolved on your behalf falls back to `'auto'`, and an explicit `tool_choice='required'` (or a list of tool names) raises a [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError] before the request is sent, which [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] falls back on as it would on the route's 400.
+
 If a resolved choice named a single tool, the available tool list is filtered to that tool while `tool_choice` remains `'auto'`. The model may therefore answer with text instead of calling it; when an output tool is required, Pydantic AI retries with a prompt to call a tool.
 
 ## Mid-conversation system prompts
@@ -119,6 +121,28 @@ A [mid-conversation system prompt](../message-history.md#mid-conversation-system
 - `anthropic/` models that [take the message natively](anthropic.md#mid-conversation-system-messages) on Anthropic's own API: Claude Fable 5 and 5.1, Mythos 5, Opus 4.8, and Opus 5 and 5.5. Sonnet 5.5 and Haiku 5.5 take it natively too, but get the [sealed `<system>` rendering](../message-history.md#mid-conversation-system-prompts) instead. OpenRouter keeps the message native only right before the model's turn, so Pydantic AI moves it past the user messages and tool results that follow it, as it does on the [Anthropic API](anthropic.md#mid-conversation-system-messages).
 
 Other routes get a `<system>`-tagged user message instead. This keeps prompt caching effective: on Gemini and older Claude models, a native mid-conversation `system` message doesn't stay where it was sent, which would invalidate the cached prefix after it.
+
+## File input
+
+OpenRouter rejects a request that sends a model a kind of file it doesn't take, such as an image to a text-only model. Pydantic AI ships a snapshot of [OpenRouter's model list](https://openrouter.ai/api/v1/models), refreshed weekly, and sets an `OpenRouterModel`'s [file-input flags](overview.md#inspecting-a-models-profile) from the model's `input_modalities` in it: [`supports_image_input`][pydantic_ai.profiles.ModelProfile.supports_image_input] from `image`, [`supports_audio_file_input`][pydantic_ai.profiles.ModelProfile.supports_audio_file_input] from `audio` and [`supports_video_input`][pydantic_ai.profiles.ModelProfile.supports_video_input] from `video`. A file a tool returns that the model can't take is then [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance) instead of failing the request. [`supports_document_input`][pydantic_ai.profiles.ModelProfile.supports_document_input] is left as it is: OpenRouter [accepts PDFs on any model](https://openrouter.ai/docs/guides/overview/multimodal/pdfs), and turns them into text for a model that doesn't read files.
+
+The list isn't fetched at run time, so a model OpenRouter added after your installed release keeps the default flags. A variant such as `:free` takes its base model's flags. The snapshot's flags take precedence over the upstream provider's profile, which describes the lab's own API: on OpenRouter, `google/gemma-3-27b-it` takes no video although `google_model_profile` turns video on. To set a flag yourself, pass it in `profile=`, which takes precedence over both:
+
+```python
+from pydantic_ai.models.openrouter import OpenRouterModel
+from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.providers.openrouter import OpenRouterProvider
+
+model = OpenRouterModel(
+    'acme/new-model',
+    provider=OpenRouterProvider(api_key='your-openrouter-api-key'),
+    profile=ModelProfile(supports_image_input=True),
+)
+```
+
+## Video input
+
+OpenRouter answers 404 ("No endpoints found that support input video") when video is sent to a model that doesn't read it, such as Claude, GPT or DeepSeek. Video is off unless the model reads it according to the upstream provider's profile (Gemini and Amazon Nova routes, except Gemini image models and Nova Micro) or to the [model list snapshot](#file-input). For other models, video a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance) instead of failing the request. With [`FileUnderstanding`](../capabilities/file-understanding.md) on the agent, such video, including video in the prompt, is described by its understanding model instead. To send it to another model that reads video, pass `profile=ModelProfile(supports_video_input=True)` to [`OpenRouterModel`][pydantic_ai.models.openrouter.OpenRouterModel] (see [`ModelProfile`][pydantic_ai.profiles.ModelProfile]).
 
 ## Prompt Caching
 
@@ -348,3 +372,12 @@ agent = Agent(
 Forwarding the transcript gives the advisor more context, but also sends more input tokens. See the
 [OpenRouter advisor documentation](https://openrouter.ai/docs/guides/features/server-tools/advisor)
 for details.
+
+## Errors
+
+OpenRouter reports some errors from the upstream provider as a generic `Provider returned error` rejection, with
+the provider's own error in the error's `metadata.raw`. When that error says the input exceeds the model's context
+window, Pydantic AI raises a
+[`ModelContextWindowExceededError`][pydantic_ai.exceptions.ModelContextWindowExceededError] instead, as it does
+for any other overflow. See [Handling Model API Errors](overview.md#handling-model-api-errors) for the other error
+categories.

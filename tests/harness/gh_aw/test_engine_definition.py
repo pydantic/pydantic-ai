@@ -22,6 +22,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from types import ModuleType
@@ -36,10 +37,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai import Agent, ModelMessage, NativeToolCallPart, NativeToolReturnPart, RunContext, ToolReturnPart
 from pydantic_ai.messages import (
     AgentStreamEvent,
+    FunctionToolResultEvent,
     PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
     TextPart,
+    ThinkingPart,
     ToolCallPartDelta,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaThinkingPart, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -50,23 +53,15 @@ if shutil.which('node') is None:  # pragma: no cover
     pytest.skip('the gh-aw harness script is JavaScript and needs node', allow_module_level=True)
 
 DEFINITION = Path(__file__).parents[3] / 'src' / 'pydantic_ai_harness' / 'gh-aw' / 'pydantic.md'
-CLAI2_SOURCE = Path(__file__).parents[3] / 'src' / 'pydantic_clai2'
+PAX_SOURCE = Path(__file__).parents[3] / 'src' / 'pydantic_ai_pax'
 
-requires_clai2 = pytest.mark.skipif(
-    importlib.util.find_spec('pydantic_clai2') is None,
-    reason='running the launcher requires pydantic-clai2',
+requires_pax = pytest.mark.skipif(
+    importlib.util.find_spec('pydantic_ai_pax') is None,
+    reason='running the launcher requires pydantic-ai-pax',
 )
 
-
-@pytest.fixture(scope='module', autouse=True)
-def started_node() -> None:
-    """Start `node` once before this module's tests.
-
-    The first `node` start on a fresh CI runner can take several seconds. The per-test budget
-    does not count shared fixture setup, so paying that cost here keeps it off whichever tests
-    each worker happens to run first.
-    """
-    subprocess.run(['node', '-e', ''], check=True)
+# The first `node` start on a runner is slow; `started_node` pays it outside every test's budget.
+pytestmark = pytest.mark.usefixtures('started_node')
 
 
 # Stands in for gh-aw's own helper module, which the harness script requires next to
@@ -160,6 +155,7 @@ class _Execution(BaseModel):
     model_config = ConfigDict(extra='ignore')
 
     protected_session_capture: bool = Field(alias='protected-session-capture')
+    command_name: str = Field(alias='command-name')
 
 
 class _Behaviors(BaseModel):
@@ -289,7 +285,7 @@ def behaviors() -> _Behaviors:
     return definition().engine.behaviors
 
 
-def test_install_pins_clai2_and_installs_spec_extra_for_yaml_agents() -> None:
+def test_install_pins_pax_and_installs_spec_extra_for_yaml_agents() -> None:
     requirements = [
         argument
         for step in definition().pre_agent_steps
@@ -307,11 +303,11 @@ def test_install_pins_clai2_and_installs_spec_extra_for_yaml_agents() -> None:
         for line in step.run.splitlines()
         if line.strip().startswith('python3 -P -m pip install ')
         for argument in shlex.split(line)
-        if argument.startswith(('pydantic-ai-harness[coder]==', 'pydantic-clai2=='))
+        if argument.startswith(('pydantic-ai-harness[coder]==', 'pydantic-ai-pax==', 'pydantic-clai2=='))
     ]
     assert harness_requirements == [
         'pydantic-ai-harness[coder]==${GH_AW_ENGINE_VERSION}',
-        'pydantic-clai2==${GH_AW_ENGINE_VERSION}',
+        'pydantic-ai-pax==${GH_AW_ENGINE_VERSION}',
     ]
     assert requirement == 'pydantic-ai-slim[anthropic,openai,mcp,spec]>=2.59.0'
 
@@ -329,7 +325,7 @@ def test_host_installer_adds_logfire_only_for_an_otlp_endpoint(tmp_path: Path, e
     python.write_text('#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$INSTALL_LOG"\n')
     python.chmod(0o755)
     home = tmp_path / 'home'
-    cli = home / '.local/bin/clai2'
+    cli = home / '.local/bin/pax'
     cli.parent.mkdir(parents=True)
     cli.write_text('#!/bin/sh\nexit 0\n')
     cli.chmod(0o755)
@@ -364,6 +360,11 @@ def test_threat_detection_runs_on_a_built_in_engine() -> None:
 
 def test_engine_requires_protected_session_capture() -> None:
     assert behaviors().execution.protected_session_capture is True
+
+
+def test_engine_invokes_pax() -> None:
+    # The launcher tests pass their own command name, so only this pins the one compiled workflows run.
+    assert behaviors().execution.command_name == 'pax'
 
 
 def test_harness_rejects_a_runtime_without_protected_capture(tmp_path: Path) -> None:
@@ -894,7 +895,7 @@ def test_result_metadata_is_signed_into_the_terminal_record_only_when_valid(
     invocation = launch(
         tmp_path,
         {**proxy_env('openai', 'openai/gpt-5'), 'PAI_AGENT': 'workflow_fixture:agent', 'PAI_RESULT_METADATA': target},
-        extra_python_path=CLAI2_SOURCE,
+        extra_python_path=PAX_SOURCE,
     )
     (Path(invocation.cwd) / 'workflow_fixture.py').write_text(
         'from pydantic_ai import Agent\nagent = Agent()\n' + fixture, encoding='utf-8'
@@ -920,12 +921,12 @@ def test_result_metadata_is_signed_into_the_terminal_record_only_when_valid(
 
 
 @pytest.mark.subprocess(reason='runs the generated gh-aw launcher program as a real script')
-@requires_clai2
+@requires_pax
 def test_an_imported_agent_does_not_pass_the_capture_to_its_children(tmp_path: Path) -> None:
     invocation = launch(
         tmp_path,
         {**proxy_env('openai', 'openai/gpt-5'), 'PAI_AGENT': 'custom_agent:agent'},
-        extra_python_path=CLAI2_SOURCE,
+        extra_python_path=PAX_SOURCE,
     )
     child_env_path = Path(invocation.cwd) / 'child-environment.json'
     custom_agent = Path(invocation.cwd) / 'custom_agent.py'
@@ -1086,6 +1087,27 @@ def test_pai_base_url_keeps_every_provider_on_chat_completions(tmp_path: Path, m
     assert 'GITHUB_COPILOT_INTEGRATION_ID' not in invocation.env
 
 
+@pytest.mark.parametrize(
+    ('endpoint', 'logged'),
+    [
+        ('https://canary-user:canary-token@endpoint.example/v1', 'https://endpoint.example'),
+        ('https://endpoint.example/v1?key=canary-query', 'https://endpoint.example'),
+        ('endpoint.example/v1?key=canary-query', '(unparsable)'),
+    ],
+    ids=['userinfo', 'query', 'unparsable'],
+)
+def test_the_startup_log_names_only_endpoint_origins(tmp_path: Path, endpoint: str, logged: str) -> None:
+    """Workflow run logs are public, and an endpoint's userinfo or query string can carry a credential."""
+    invocation = launch(
+        tmp_path,
+        {**proxy_env('openai', 'openai/gpt-5'), 'PAI_BASE_URL': endpoint, 'OTEL_EXPORTER_OTLP_ENDPOINT': endpoint},
+    )
+
+    assert f'provider=(PAI_BASE_URL) model=gpt-5 baseUrl={logged} otlp={logged}\n' in invocation.stdout
+    assert 'canary' not in invocation.stdout + invocation.capture
+    assert invocation.env['OPENAI_BASE_URL'] == endpoint
+
+
 async def test_the_default_agent_runs_commands_in_the_checkout_with_the_step_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event_output: _RecorderCapture
 ) -> None:
@@ -1213,6 +1235,76 @@ def test_cached_usage_marks_input_tokens_as_including_cache(
 
     parsed = parse_log(tmp_path, session_log_path.read_text(encoding='utf-8'))
     assert parsed.log_entries[-1].data['usage'] == events[-1].data['usage']
+
+
+def test_frames_larger_than_a_full_non_blocking_capture_pipe_are_written_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reasoning frame and a tool-result frame larger than the pipe reach a non-blocking capture whose reader lags.
+
+    The CI capture pipe has been non-blocking: a single frame larger than it failed the run with
+    `[Errno 11] write could not complete without blocking` and left a truncated frame (#13878). The pipe is filled
+    before the frames are written, and the reader starts once writing begins.
+    """
+    invocation = launch(tmp_path, proxy_env('openai', 'openai/gpt-5'))
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)
+    monkeypatch.setenv('GH_AW_SESSION_CAPTURE_FD', str(write_fd))
+    module = import_generated_agent(invocation, monkeypatch)
+    context = RunContext[None](
+        deps=None,
+        model=TestModel(),
+        usage=RunUsage(),
+        prompt='read the candidates',
+        run_id='large-frame-run',
+        conversation_id='large-frame-session',
+    )
+    module._recorder.observe(context, PartStartEvent(index=0, part=ThinkingPart(content='')))
+    while True:
+        try:
+            os.write(write_fd, b'\n' * 4096)
+        except BlockingIOError:
+            break
+
+    received = bytearray()
+    reader_may_start = threading.Event()
+
+    def drain() -> None:
+        reader_may_start.wait()
+        while chunk := os.read(read_fd, 65536):
+            received.extend(chunk)
+
+    reader = threading.Thread(target=drain)
+    reader.start()
+    reasoning = 'r' * 100_000
+    # `json.dumps` escapes each of these characters to six bytes.
+    tool_output = 'é' * 20_000
+    try:
+        reader_may_start.set()
+        module._recorder.observe(context, PartEndEvent(index=0, part=ThinkingPart(content=reasoning)))
+        module._recorder.observe(
+            context,
+            FunctionToolResultEvent(
+                part=ToolReturnPart(tool_name='read_file', content=tool_output, tool_call_id='read-call')
+            ),
+        )
+        module._recorder.finish(exit_code=0)
+    finally:
+        reader_may_start.set()
+        os.close(write_fd)
+        reader.join()
+        os.close(read_fd)
+
+    parsed = parse_log(tmp_path, received.decode())
+    assert [event.type for event in parsed.log_entries] == [
+        'session.init',
+        'user.message',
+        'assistant.reasoning',
+        'tool.execution_complete',
+        'session.result',
+    ]
+    assert parsed.log_entries[2].data == {'content': reasoning}
+    assert parsed.log_entries[3].data['output'] == tool_output
 
 
 async def test_a_failed_stream_emits_one_partial_message_and_failure_result(
@@ -1723,24 +1815,24 @@ async def test_interrupted_stream_has_a_failure_terminal_result(
 
 
 def code_mode_off_args(tmp_path: Path) -> tuple[str, str]:
-    """CLI arguments that point CLAI at a settings database with code mode off.
+    """CLI arguments that point Pax at a settings database with code mode off.
 
-    CLAI folds tools into `run_code` by default, and `TestModel` cannot write code that runs.
+    Pax folds tools into `run_code` by default, and `TestModel` cannot write code that runs.
     """
-    from pydantic_clai2.config.settings_store import SettingsStore
+    from pydantic_ai_pax.config.settings_store import SettingsStore
 
-    database = tmp_path / 'clai2.db'
+    database = tmp_path / 'pax.db'
     SettingsStore(database).set('run.code_mode', False)
     return '--database', str(database)
 
 
 @pytest.mark.subprocess(reason='runs the generated gh-aw launcher program as a real script')
-@requires_clai2
+@requires_pax
 def test_the_generated_recorder_uses_the_dedicated_capture_descriptor(tmp_path: Path) -> None:
     invocation = launch(
         tmp_path,
         {**proxy_env('openai', 'openai/gpt-5'), 'PAI_AGENT': 'capture_test_agent:agent'},
-        extra_python_path=CLAI2_SOURCE,
+        extra_python_path=PAX_SOURCE,
     )
     (Path(invocation.cwd) / 'capture_test_agent.py').write_text(
         "from pydantic_ai import Agent\nagent = Agent(name='simple', instructions='Answer briefly.')\n",
@@ -1766,12 +1858,12 @@ def test_the_generated_recorder_uses_the_dedicated_capture_descriptor(tmp_path: 
 
 
 @pytest.mark.subprocess(reason='verifies SIGTERM handling in the generated launcher process')
-@requires_clai2
+@requires_pax
 def test_sigterm_keeps_an_unterminated_recording_diagnostic(tmp_path: Path) -> None:
     invocation = launch(
         tmp_path,
         {**proxy_env('openai', 'openai/gpt-5'), 'PAI_AGENT': 'interrupted_agent:agent'},
-        extra_python_path=CLAI2_SOURCE,
+        extra_python_path=PAX_SOURCE,
     )
     (Path(invocation.cwd) / 'interrupted_agent.py').write_text(
         """import asyncio
@@ -1831,14 +1923,14 @@ agent = Agent(FunctionModel(stream_function=stream))
     ids=['successful-cli', 'argument-error'],
 )
 @pytest.mark.parametrize('fail_every_terminal', [False, True], ids=['status-only-recovery', 'capture-write-failure'])
-@requires_clai2
+@requires_pax
 def test_a_recorder_finish_write_failure_preserves_the_cli_result(
     tmp_path: Path, cli_fails: bool, expected_exit_code: int, expected_status: str, fail_every_terminal: bool
 ) -> None:
     invocation = launch(
         tmp_path,
         {**proxy_env('openai', 'openai/gpt-5'), 'PAI_AGENT': 'finish_test_agent:agent'},
-        extra_python_path=CLAI2_SOURCE,
+        extra_python_path=PAX_SOURCE,
     )
     (Path(invocation.cwd) / 'finish_test_agent.py').write_text(
         "from pydantic_ai import Agent\nagent = Agent(name='simple', instructions='Answer briefly.')\n",
@@ -1855,7 +1947,8 @@ class _FailTerminalWrites:
         self.stream = stream
 
     def write(self, value):
-        if 'session.result' in value and (_fail_every_terminal or '"usage"' in value):
+        line = bytes(value)
+        if b'session.result' in line and (_fail_every_terminal or b'"usage"' in line):
             raise OSError('injected terminal recorder write failure')
         return self.stream.write(value)
 
@@ -1972,7 +2065,7 @@ class TestLauncherProgram:
             env={
                 'PATH': os.environ['PATH'],
                 'HOME': str(tmp_path / 'home'),
-                'PYTHONPATH': f'{module_dir}:{CLAI2_SOURCE}',
+                'PYTHONPATH': f'{module_dir}:{PAX_SOURCE}',
                 'GH_AW_TEST_IMPORTS': str(imports),
                 'PYTHONIOENCODING': 'utf-8',
             },
@@ -1983,7 +2076,7 @@ class TestLauncherProgram:
         )
 
     @pytest.mark.subprocess(reason='runs the generated gh-aw launcher program as a real script')
-    @requires_clai2
+    @requires_pax
     def test_the_agent_module_is_imported_once_and_not_from_the_checkout(self, tmp_path: Path) -> None:
         completed = self.run(
             tmp_path,
@@ -2014,13 +2107,13 @@ class TestLauncherProgram:
             pytest.param('checkout_agent:agent', id='checkout-hosted-target'),
         ],
     )
-    @requires_clai2
+    @requires_pax
     def test_checkout_modules_do_not_shadow_installed_ones(self, tmp_path: Path, pai_agent: str | None) -> None:
         """The checkout reaches `sys.path` only for a target that lives there, and then after installed packages."""
         env = proxy_env('openai', 'openai/gpt-5')
         if pai_agent is not None:
             env['PAI_AGENT'] = pai_agent
-        invocation = launch(tmp_path, env, extra_python_path=CLAI2_SOURCE)
+        invocation = launch(tmp_path, env, extra_python_path=PAX_SOURCE)
         workspace = Path(invocation.cwd)
         for name in ('tabnanny', 'gh_aw_test_optional_dependency'):
             (workspace / f'{name}.py').write_text(CHECKOUT_MODULE, encoding='utf-8')
@@ -2095,9 +2188,9 @@ class TestLauncherProgram:
         assert 'Could not load agent' not in completed.stderr + completed.stdout
 
     @pytest.mark.subprocess(reason='runs the generated gh-aw launcher program as a real script')
-    @requires_clai2
+    @requires_pax
     def test_cli_argument_error_finishes_the_generated_recorder_without_run_events(self, tmp_path: Path) -> None:
-        invocation = launch(tmp_path, proxy_env('openai', 'openai/gpt-5'), extra_python_path=CLAI2_SOURCE)
+        invocation = launch(tmp_path, proxy_env('openai', 'openai/gpt-5'), extra_python_path=PAX_SOURCE)
         invalid_argument = '--gh-aw-invalid'
         completed = subprocess.run(
             [
@@ -2137,7 +2230,7 @@ class TestLauncherProgram:
         invocation = launch(
             tmp_path,
             {**proxy_env('openai', 'openai/gpt-5'), 'PAI_AGENT': 'broken_agent:agent'},
-            extra_python_path=CLAI2_SOURCE,
+            extra_python_path=PAX_SOURCE,
         )
 
         completed = subprocess.run(
@@ -2165,6 +2258,59 @@ class TestLauncherProgram:
         parsed = parse_log(tmp_path, completed.stderr)
         assert [event.type for event in parsed.log_entries] == ['session.result']
         assert parsed.log_entries[0].data['status'] == 'failure'
+
+    @pytest.mark.subprocess(reason='runs the generated gh-aw launcher program as a real script')
+    @pytest.mark.parametrize('step_value', [pytest.param(None, id='unset'), pytest.param('0', id='step-sets-0')])
+    @requires_pax
+    def test_pax_runs_with_python_dotenv_disabled(self, tmp_path: Path, step_value: str | None) -> None:
+        step_env: dict[str, str] = {} if step_value is None else {'PYTHON_DOTENV_DISABLED': step_value}
+        invocation = launch(
+            tmp_path,
+            {**proxy_env('openai', 'openai/gpt-5'), 'PAI_AGENT': 'environment_agent:agent', **step_env},
+            extra_python_path=PAX_SOURCE,
+        )
+        workspace = Path(invocation.cwd)
+        (workspace / '.env').write_text('GH_AW_DOTENV_PROBE=loaded\n', encoding='utf-8')
+        (workspace / 'environment_agent.py').write_text(
+            """import json
+import os
+from pathlib import Path
+
+from pydantic_ai import Agent
+
+seen = {'import': os.environ.get('PYTHON_DOTENV_DISABLED')}
+agent = Agent(name='environment')
+
+
+@agent.instructions
+def record() -> str:
+    seen['run'] = os.environ.get('PYTHON_DOTENV_DISABLED')
+    seen['probe'] = os.environ.get('GH_AW_DOTENV_PROBE')
+    Path(__file__).with_name('seen.json').write_text(json.dumps(seen), encoding='utf-8')
+    return 'Answer briefly.'
+""",
+            encoding='utf-8',
+        )
+        arguments = invocation.argv.copy()
+        arguments[arguments.index('-m') + 1] = 'test'
+
+        completed = subprocess.run(
+            [sys.executable, *arguments, *code_mode_off_args(tmp_path)],
+            cwd=workspace,
+            env=invocation.env,
+            input=invocation.stdin,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        assert completed.returncode == 0, completed.stdout
+        # The agent module imports with the step's value: the default agent copies the environment for its commands then.
+        assert json.loads((workspace / 'seen.json').read_text(encoding='utf-8')) == {
+            'import': step_value,
+            'run': '1',
+            'probe': None,
+        }
 
 
 class TestLogParser:

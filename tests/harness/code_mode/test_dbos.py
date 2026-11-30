@@ -23,8 +23,7 @@ from collections.abc import Generator
 from typing import Any
 
 import pytest
-
-from tests.conftest import detach_dbos_logging, without_admin_server
+from pydantic import BaseModel
 
 try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
@@ -48,6 +47,12 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness import CodeMode
+from tests.harness.code_mode.stored_sessions import stored_session_pool
+
+
+class Total(BaseModel):
+    total: int
+
 
 pytestmark = pytest.mark.xdist_group(name='harness-dbos')
 
@@ -64,13 +69,12 @@ def dbos_instance(tmp_path_factory: pytest.TempPathFactory) -> Generator[DBOS, A
         'system_database_url': f'sqlite:///{dbos_sqlite_file}',
         'enable_otlp': False,
     }
-    dbos = DBOS(config=without_admin_server(dbos_config))
+    dbos = DBOS(config=dbos_config)
     DBOS.launch()
     try:
         yield dbos
     finally:
         DBOS.destroy()
-        detach_dbos_logging()
 
 
 # ---------------------------------------------------------------------------
@@ -129,6 +133,22 @@ code_mode_agent = Agent(
 )
 
 
+remote_code_mode_agent = Agent(
+    FunctionModel(_code_mode_model),
+    name='remote_code_mode_dbos_agent',
+    toolsets=[FunctionToolset(tools=[add], id='math')],
+    capabilities=[
+        CodeMode(id='code', monty_sandbox=stored_session_pool),
+        DBOSDurability(),
+    ],
+)
+
+
+@DBOS.workflow()
+def run_remote_code_mode_agent(prompt: str) -> str:
+    return str(remote_code_mode_agent.run_sync(prompt).output)
+
+
 @DBOS.workflow()
 def run_code_mode_agent(prompt: str) -> dict[str, Any]:
     result = code_mode_agent.run_sync(prompt)
@@ -150,6 +170,8 @@ def run_limited_code_mode_agent(prompt: str, tool_calls_limit: int) -> None:
         _limit_errors.append(str(error))
         if len(_limit_errors) == 1:
             raise _LimitAbortCrash from error
+        # Recovery runs on a DBOS executor thread, where `run_sync` sets a new event loop that nothing else closes.
+        asyncio.get_event_loop().close()
         raise
 
 
@@ -253,6 +275,20 @@ outside_workflow_agent = Agent(
 )
 
 
+def _submit_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
+    code = 'total = await add(a=40, b=2)\nfinal_result(total=total)'
+    return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': code}, tool_call_id='submit')])
+
+
+submit_agent = Agent(
+    FunctionModel(_submit_model),
+    name='code_mode_dbos_submit_agent',
+    output_type=Total,
+    toolsets=[FunctionToolset(tools=[add], id='math')],
+    capabilities=[CodeMode(allow_final_output=True), DBOSDurability()],
+)
+
+
 @DBOS.workflow()
 def run_replay_agent(prompt: str) -> str:
     return replay_agent.run_sync(prompt).output
@@ -280,9 +316,21 @@ def run_spin_agent(prompt: str) -> str:
     return spin_agent.run_sync(prompt).output
 
 
+@DBOS.workflow()
+def run_submit_agent(prompt: str) -> dict[str, int]:
+    result = submit_agent.run_sync(prompt)
+    return {'total': result.output.total, 'requests': result.usage.requests}
+
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
+
+
+def test_remote_code_mode_with_an_id_runs_in_dbos_workflow(dbos_instance: DBOS) -> None:
+    """Turn activities are Temporal's: under DBOS a `CodeMode` with an `id` and a remote sandbox runs as before."""
+    with SetWorkflowID(str(uuid.uuid4())):
+        assert run_remote_code_mode_agent('Calculate 3 + 4') == 'done: 7'
 
 
 def test_code_mode_runs_in_dbos_workflow(dbos_instance: DBOS) -> None:
@@ -453,3 +501,10 @@ def test_snippet_still_catches_the_error_outside_a_workflow(dbos_instance: DBOS)
     """Outside a workflow `DBOSDurability` is transparent, so the snippet handles the error as before."""
     assert outside_workflow_agent.run_sync('diverge').output == 'final answer'
     assert _replay_model_calls[-1] == ['caught']
+
+
+def test_code_mode_submits_final_output_in_dbos_workflow(dbos_instance: DBOS) -> None:
+    """`run_code` runs in the workflow under DBOS, so the code can submit the run's output."""
+    with SetWorkflowID(str(uuid.uuid4())):
+        result = run_submit_agent('Add 40 and 2')
+    assert result == {'total': 42, 'requests': 1}

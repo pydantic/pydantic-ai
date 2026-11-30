@@ -8,7 +8,6 @@ adds what only DBOS has.
 
 from __future__ import annotations
 
-import logging
 import uuid
 from collections.abc import AsyncGenerator
 from typing import Any
@@ -21,7 +20,6 @@ from pydantic_ai import Agent, RunContext, Tool, ToolOutput
 from pydantic_ai.capabilities import SetToolMetadata
 from pydantic_ai.models.test import TestModel
 
-from ..conftest import without_admin_server
 from ..workspace_fakes import InMemoryProvider
 from .workspace_scenarios import SCENARIOS, Check, ScenarioFailed, cases, scenario_agents
 
@@ -46,20 +44,12 @@ async def dbos(tmp_path_factory: pytest.TempPathFactory) -> AsyncGenerator[DBOS]
         'system_database_url': f'sqlite:///{dbos_sqlite_file}',
         'enable_otlp': False,
     }
-    dbos = DBOS(config=without_admin_server(dbos_config))
+    dbos = DBOS(config=dbos_config)
     DBOS.launch()
     try:
         yield dbos
     finally:
         DBOS.destroy()
-        # DBOS leaves its log filter on every logger, and the filter's emit path imports
-        # `dbos._context`, which is fatal inside the Temporal workflow sandbox when an xdist
-        # worker later runs the Temporal suite. See the `dbos` fixture in `test_dbos.py`.
-        from dbos import _logger as dbos_logger_module
-
-        for logger in [logging.root, *(logging.getLogger(name) for name in logging.root.manager.loggerDict)]:
-            for log_filter in [f for f in logger.filters if isinstance(f, dbos_logger_module.DBOSLogTransformer)]:
-                logger.removeFilter(log_filter)
 
 
 # Function tools run inline in the workflow, so only a step may reach the environment.
@@ -197,9 +187,9 @@ async def test_dbos_child_workflow_tools_run_in_parallel_with_a_workspace(dbos: 
     handle = await DBOS.resume_workflow_async(workflow_id)
     assert await handle.get_result() == snapshot(['left', 'right', 'changed', 'Final result processed.'])
     assert provider.log == snapshot(['create:env-1', 'attach:env-1', 'attach:env-1', 'attach:env-1'])
-    # Each child workflow is named by the parent step that started it.
+    # Each child workflow is named by its run and tool call.
     steps = {
-        w.workflow_id.removeprefix(workflow_id): [
+        w.workflow_id.removeprefix(f'{workflow_id}-{workflow_id}:1-1-0-').removeprefix(workflow_id): [
             step['function_name'] for step in await dbos.list_workflow_steps_async(w.workflow_id)
         ]
         for w in workflows
@@ -216,12 +206,12 @@ async def test_dbos_child_workflow_tools_run_in_parallel_with_a_workspace(dbos: 
                 'dbos_parallel__capability__workspace.call',
                 'dbos_parallel__model.request',
             ],
-            '-5': [
+            'pyd_ai_tool_call_id__left': [
                 'dbos_parallel__capability__workspace.call',
                 'dbos_parallel__capability__workspace.call',
                 'dbos_parallel__capability__workspace.call',
             ],
-            '-3': [
+            'pyd_ai_tool_call_id__right': [
                 'dbos_parallel__capability__workspace.call',
                 'dbos_parallel__capability__workspace.call',
                 'dbos_parallel__capability__workspace.call',
