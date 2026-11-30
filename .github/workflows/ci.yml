@@ -1902,7 +1902,10 @@ jobs:
     needs: classify
     if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 15
+    # From 2026-11-28 to 30, `run tests` passed in a median 10 to 12 minutes and up to 14.6 on both
+    # legs and every event, so a 15-minute limit cut off runs that were only slow, in merge groups
+    # too. The durable-exec session, which runs last, takes most of that time.
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
