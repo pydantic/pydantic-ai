@@ -429,6 +429,17 @@ def _report_failure(attempt: Attempt, output: Path) -> None:
     print(f'OpenCode run on {attempt.provider.model} on {attempt.provider.plan} failed with {described}.')
 
 
+def _session_id(output: Path) -> str | None:
+    """The id of the session that wrote the stream's last event, when it is shaped like OpenCode's."""
+    try:
+        last = _EVENT.validate_json(output.read_bytes().rstrip(b'\n').rpartition(b'\n')[2])
+    except ValidationError:
+        # A validation error repeats its input, which can be model text, and job logs are public.
+        return None
+    session = last.get('sessionID')
+    return session if isinstance(session, str) and SESSION_ID.fullmatch(session) else None
+
+
 def _has_key(provider: Provider) -> bool:
     """Whether the workflow passed `provider`'s key, or `provider` serves without one."""
     return provider.secret_variable is None or bool(os.environ.get(provider.secret_variable))
@@ -586,10 +597,7 @@ def run_with_fallback(
                 try:
                     check(result)
                 except AnswerInvalid as rejection:
-                    # Every event names its session, and `validate` read the answer, so the last line is an event.
-                    last = _EVENT.validate_json(output.read_text(encoding='utf-8').rstrip('\n').rpartition('\n')[2])
-                    session = str(last.get('sessionID'))
-                    if correct is None or not SESSION_ID.fullmatch(session):
+                    if correct is None or (session := _session_id(output)) is None:
                         raise
                     print(f'{rejection}, from {provider.model}; continuing its session once to correct the answer.')
                     attempt.correction_turn = True
@@ -600,6 +608,11 @@ def run_with_fallback(
                     )
                     try:
                         result = correct([*command, '--session', session], env, stream, result, rejection)
+                    except subprocess.CalledProcessError:
+                        # The answer stays rejected, so a failed turn hands the run on as the rejection would have.
+                        stream.flush()
+                        _report_failure(attempt, output)
+                        raise rejection from None
                     finally:
                         stream.flush()
                         attempt.steps, attempt.tokens = _stream_usage(output)

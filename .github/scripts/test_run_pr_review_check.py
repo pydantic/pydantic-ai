@@ -792,8 +792,8 @@ def _in_session(session: str, text: str, tokens: int) -> list[str]:
     ]
 
 
-def _correcting_go(tmp_path: Path, first: list[str], corrected: list[str]) -> str:
-    """A Go script that serves `first`, then `corrected` when continued in its session.
+def _correcting_go(tmp_path: Path, first: list[str], corrected: list[str], status: int = 0) -> str:
+    """A Go script that serves `first`, then `corrected` and exits with `status` when continued in its session.
 
     It records the step budget of each run's config, and the message that continued the session.
     """
@@ -803,7 +803,7 @@ def _correcting_go(tmp_path: Path, first: list[str], corrected: list[str]) -> st
     return (
         f'grep -o \'"steps": [0-9]*\' {config} >> {shlex.quote(str(tmp_path / "budgets"))}; '
         f'case " $* " in *" --session ses_review "*) cat > {shlex.quote(str(tmp_path / "correction"))}; '
-        f'printf "%s\\n" {fixed} ;; *) printf "%s\\n" {printed} ;; esac'
+        f'printf "%s\\n" {fixed}; exit {status} ;; *) printf "%s\\n" {printed} ;; esac'
     )
 
 
@@ -857,11 +857,12 @@ def test_invalid_answer_gets_one_correction_turn_in_its_session(
 
 
 @pytest.mark.parametrize(
-    ('first', 'corrected', 'failure', 'usage', 'reason'),
+    ('first', 'corrected', 'status', 'failure', 'usage', 'reason'),
     [
         pytest.param(
             _in_session('ses_review', 'Still reading.', 7),
             _in_session('ses_review', '{"outcome": "COMPLETE"}', 9),
+            0,
             {'correction_turn': True, 'rejected': True},
             (2, 16),
             'The review answer was rejected: validation failed: missing',
@@ -870,10 +871,20 @@ def test_invalid_answer_gets_one_correction_turn_in_its_session(
         pytest.param(
             _in_session('-ses_review', 'Still reading.', 7),
             [],
+            0,
             {'rejected': True},
             (1, 7),
             INVALID,
             id='session-not-shaped-like-opencodes',
+        ),
+        pytest.param(
+            _in_session('ses_review', 'Still reading.', 7),
+            [GO_REFUSAL],
+            1,
+            {'correction_turn': True, 'rejected': True, **GO_LIMIT, 'step_finish': True},
+            (1, 7),
+            INVALID,
+            id='turn-refused',
         ),
     ],
 )
@@ -884,13 +895,17 @@ def test_invalid_answer_without_a_corrected_one_restarts_the_review_on_the_next_
     capsys: pytest.CaptureFixture[str],
     first: list[str],
     corrected: list[str],
+    status: int,
     failure: dict[str, object],
     usage: tuple[int, int],
     reason: str,
 ) -> None:
-    """An answer still invalid after its correction turn, or from a session it cannot continue, hands the review on."""
+    """An invalid answer whose correction turn fails or cannot start hands the review on, as before the turn existed.
+
+    So does one still invalid after the turn. A turn Go refused before its own step names Go's error on the run's span.
+    """
     answer = f'printf "%s\\n" {" ".join(shlex.quote(line) for line in ANSWER)}'
-    launches = _fake_opencode(tmp_path, monkeypatch, _correcting_go(tmp_path, first, corrected), answer)
+    launches = _fake_opencode(tmp_path, monkeypatch, _correcting_go(tmp_path, first, corrected, status), answer)
     monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
     run_pr_review_check.main()
     steps, tokens = usage

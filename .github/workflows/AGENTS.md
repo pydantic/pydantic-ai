@@ -511,7 +511,8 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
     run took, because OpenCode 2.2.5 counts each new message's steps from 1. It also gets only the rest of the time
     budget.
   - The answer the turn returns is validated again. A valid one serves the review on that link. A rejected one hands
-    the review on.
+    the review on. So does a turn whose OpenCode process fails, whatever its error: the job log and the run's span
+    name that error as for any failed run.
   - The turn's steps and tokens count toward its run's. Any other rejection, such as a stream that did not stop
     normally, hands the review on without a turn. The job log says the turn started.
 
