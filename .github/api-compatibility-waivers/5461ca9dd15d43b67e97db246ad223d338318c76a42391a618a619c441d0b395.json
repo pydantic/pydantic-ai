@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "`DBOSDurability.engine_spec` sets the new `DurabilityEngineSpec.replays_orchestrator_code` field to `True`. The value declares the engine's existing replay semantics: DBOS recovery re-runs the workflow function and matches each step to its recorded output by position, raising `DBOSUnexpectedStepError` on divergence. Nothing in this pull request reads the field, and every other field keeps its value (the `nondeterminism_error_types` entry in the diff comes from #13527, which is not yet in v2.77.0).",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/14975"
+}
