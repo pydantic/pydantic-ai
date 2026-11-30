@@ -457,7 +457,7 @@ def _replace_binary_content(
                 }
             case Mapping():
                 return {key: walk(item) for key, item in value.items()}  # pyright: ignore[reportUnknownVariableType]
-            case list() | tuple():
+            case _:
                 # Nothing else survives the guard above.
                 return [walk(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
     finally:
