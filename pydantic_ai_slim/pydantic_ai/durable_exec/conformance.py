@@ -205,7 +205,8 @@ class DurableEngineSuite:
       bug is fixed it no longer does, and the cell fails, saying to update it.
 
     A `restart` [`Recovery`][pydantic_ai.durable_exec.conformance.Recovery] makes the cells that check recovery
-    equality limited: a recovery makes each counted request exactly once more, and returns the same output.
+    equality limited: a recovery makes each counted request exactly once more, returns the same output, and observes
+    the same.
     """
 
     pytestmark = pytest.mark.anyio
@@ -385,7 +386,8 @@ class DurableEngineSuite:
             )
             if recovered.output != run.output:
                 breaks.append(f'recovery returned {_describe(recovered.output)}, not {run.output!r}')
-            return breaks
+            # A restart runs the agent again, so it observes each event and enqueued message again, once.
+            return breaks + _observed_breaks('recovery', run, recovered)
         breaks = _differences('recovery', run, recovered)
         if after != first:
             breaks.append(f'recovery made a request again: {dict(first)} became {dict(after)}')
