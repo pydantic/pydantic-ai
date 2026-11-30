@@ -1,7 +1,8 @@
 from __future__ import annotations as _annotations
 
 import dataclasses
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from datetime import datetime
 from functools import cache
@@ -634,10 +635,11 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
                 _utils.raise_if_cancelling()
                 return result
 
-            if cap._has_wrap_node_run:  # pyright: ignore[reportPrivateUsage]
-                result = await cap.wrap_node_run(run_context, node=node, handler=lifecycle)
-            else:
-                result = await lifecycle(node)
+            async with self._deliver_rejection_on_failure(events_handler):
+                if cap._has_wrap_node_run:  # pyright: ignore[reportPrivateUsage]
+                    result = await cap.wrap_node_run(run_context, node=node, handler=lifecycle)
+                else:
+                    result = await lifecycle(node)
             # After every capability hook, `wrap_node_run` included, so a message a hook enqueued while
             # the run was ending still gets its turn instead of being lost.
             result = drain_pending_messages_at_end(run_context, result)
@@ -742,20 +744,49 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
     ) -> None:
         """When a deferred-tool pause recorded queued content, deliver the events emitted after the last node stream.
 
-        The `EnqueuedMessagesEvent` for the recorded content is one: listeners such as a capability's `@on_event`
-        method see it through the capability chain, as they see a node's events, and so does `events_handler`, the
-        run's stream handler. Without either, the events stay buffered, as a node's events do when nothing streams
-        it. A run that ends any other way, or pauses with nothing queued, leaves the buffer as it always has.
-
-        Listeners see every event before `events_handler` sees the first: `SubAgents` acknowledges a recorded
-        report on its event, so a handler that stops partway must not leave later reports unacknowledged.
+        The `EnqueuedMessagesEvent` for the recorded content is one. A run that ends any other way, or pauses with
+        nothing queued, leaves the buffer as it always has.
         """
-        if not (
+        if (
             isinstance(result, End)
             and isinstance(result.data.output, DeferredToolRequests)
             and any(isinstance(event, _messages.EnqueuedMessagesEvent) for event in self.ctx.state.event_stream_buffer)
         ):
-            return
+            await self._deliver_buffered_events(events_handler)
+
+    @asynccontextmanager
+    async def _deliver_rejection_on_failure(
+        self, events_handler: EventStreamHandler[AgentDepsT] | None
+    ) -> AsyncGenerator[None]:
+        """When an error escapes the block after a response was rejected, deliver the rejection before it propagates.
+
+        A rejection decided after the request step's stream closed, like a `ModelRetry` that `wrap_model_request`
+        raises after its handler returned, waits in the buffer for the next request's stream. When the error ends
+        the run instead, as a retry that uses up the output retry budget does, no such stream comes. Any other
+        failure leaves the buffer as is.
+        """
+        try:
+            yield
+        except Exception:
+            if any(
+                isinstance(event, _messages.ModelResponseRejectedEvent) for event in self.ctx.state.event_stream_buffer
+            ):
+                await self._deliver_buffered_events(events_handler)
+            raise
+        finally:
+            # See _node_error: cached tracebacks must not retain this run or bound callbacks.
+            del self, events_handler
+
+    async def _deliver_buffered_events(self, events_handler: EventStreamHandler[AgentDepsT] | None) -> None:
+        """Deliver the events buffered after the run's last node stream closed.
+
+        Listeners such as a capability's `@on_event` method see them through the capability chain, as they see a
+        node's events, and so does `events_handler`, the run's stream handler. Without either, the events stay
+        buffered, as a node's events do when nothing streams it.
+
+        Listeners see every event before `events_handler` sees the first: `SubAgents` acknowledges a recorded
+        report on its event, so a handler that stops partway must not leave later reports unacknowledged.
+        """
         capability = self.ctx.deps.root_capability
         if events_handler is None and not (capability.has_wrap_run_event_stream or capability.has_on_event):
             return
@@ -1385,6 +1416,88 @@ class AgentRunResult(Generic[OutputDataT]):
     @property
     def conversation_id(self) -> str:
         """The unique identifier for the conversation this run belongs to."""
+        return self._state.conversation_id
+
+
+@dataclasses.dataclass(eq=False)
+class CompactionRunResult:
+    """The result of [`compact_history`][pydantic_ai.agent.AbstractAgent.compact_history]: the compacted history, without an output.
+
+    When no capability compacted the history, [`all_messages()`][pydantic_ai.agent.CompactionRunResult.all_messages] is
+    the history it was given and [`compactions`][pydantic_ai.agent.CompactionRunResult.compactions] is empty.
+    """
+
+    _: dataclasses.KW_ONLY
+
+    _state: _agent_graph.GraphAgentState = dataclasses.field(repr=False)
+    _new_message_index: int = dataclasses.field(repr=False, default=0)
+    """Where the messages the run added, like one a hook queued, start in the history, as for `AgentRunResult`."""
+
+    def __repr__(self) -> str:
+        return (
+            f'{type(self).__name__}(run_id={self.run_id!r}, messages={len(self.all_messages())}, '
+            f'compactions={len(self.compactions)})'
+        )
+
+    @classmethod
+    def _of(cls, run_result: AgentRunResult[Any]) -> CompactionRunResult:
+        return cls(
+            _state=run_result._state,  # pyright: ignore[reportPrivateUsage]
+            _new_message_index=run_result._new_message_index,  # pyright: ignore[reportPrivateUsage]
+        )
+
+    def all_messages(self) -> list[_messages.ModelMessage]:
+        """The compacted message history, to continue the conversation with in place of the one that was compacted."""
+        return self._state.message_history
+
+    def all_messages_json(self) -> bytes:
+        """Return all messages from [`all_messages`][pydantic_ai.agent.CompactionRunResult.all_messages] as JSON bytes."""
+        return _messages.ModelMessagesTypeAdapter.dump_json(self.all_messages())
+
+    def new_messages(self) -> list[_messages.ModelMessage]:
+        """The messages of [`all_messages()`][pydantic_ai.agent.CompactionRunResult.all_messages] that weren't in the history it was given.
+
+        They're the messages the compaction wrote in place of the ones it summarized, which hold the summary, up to
+        its record's [`kept_from`][pydantic_ai.messages.CompactionRecord.kept_from], and a message a hook queued
+        during the run with [`RunContext.enqueue`][pydantic_ai.tools.RunContext.enqueue], which ends the history.
+        Empty when nothing was compacted or queued.
+        """
+        messages = self.all_messages()
+        written = compactions[-1].kept_from if (compactions := self._state.compactions) else 0
+        # The messages the run added come after the ones the compaction kept from the history it was given.
+        return [*messages[:written], *messages[max(written, self._new_message_index) :]]
+
+    def new_messages_json(self) -> bytes:
+        """Return new messages from [`new_messages`][pydantic_ai.agent.CompactionRunResult.new_messages] as JSON bytes."""
+        return _messages.ModelMessagesTypeAdapter.dump_json(self.new_messages())
+
+    @property
+    def compactions(self) -> list[_messages.CompactionRecord]:
+        """The compaction the run kept, if any, as a list like [`AgentRunResult.compactions`][pydantic_ai.agent.AgentRunResult.compactions].
+
+        Its [`CompactionRecord`][pydantic_ai.messages.CompactionRecord] says what the compaction replaced, for
+        example to store the conversation's full log. Empty when no capability compacted the history.
+        """
+        return self._state.compactions
+
+    @property
+    def usage(self) -> _usage.RunUsage:
+        """The usage of the run: the compaction's, with no request step, plus any usage the run started with."""
+        return self._state.usage
+
+    @property
+    def metadata(self) -> dict[str, Any] | None:
+        """Metadata associated with this run, if configured."""
+        return self._state.metadata
+
+    @property
+    def run_id(self) -> str:
+        """The unique identifier for the run."""
+        return self._state.run_id
+
+    @property
+    def conversation_id(self) -> str:
+        """The unique identifier for the conversation the compacted history belongs to."""
         return self._state.conversation_id
 
 
