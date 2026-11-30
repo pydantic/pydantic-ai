@@ -1163,6 +1163,13 @@ class TestRunCommand:
             await persist_toolset.run_command(_ctx(shell_dir), 'echo "$PWD"') == f'[stdout]\n{shell_dir / "subdir"}\n'
         )
 
+    async def test_persist_cwd_command_signals_its_own_shell(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path
+    ) -> None:
+        # `$$` is the shell running the command, as without `persist_cwd`, so its own trap handles the signal.
+        command = "trap 'echo handled' TERM; kill -TERM $$; echo continued"
+        assert await persist_toolset.run_command(_ctx(shell_dir), command) == '[stdout]\nhandled\ncontinued\n'
+
     async def test_persist_cwd_saved_after_an_unterminated_heredoc(
         self, persist_toolset: ShellToolset[None], shell_dir: Path
     ) -> None:

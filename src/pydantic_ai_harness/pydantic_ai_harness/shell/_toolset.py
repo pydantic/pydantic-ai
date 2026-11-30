@@ -53,67 +53,61 @@ _COMMAND_ID = re.compile(r'[0-9a-f]{32}')
 """A background command's ID: the name of its job directory."""
 
 # The `persist_cwd` wrapper around a `run_command` command. `_command_script` sets `__harness_state` (the saved
-# directory's file), `__harness_staged` (a fresh name for the file this call's directory is captured in),
+# directory's file), `__harness_staged` (a name unique to this call, for files the wrapper writes),
 # `__harness_wd` (the working directory), `__harness_marker`, `__harness_lost` and `__harness_cmd` (the command) first.
-# The command runs through `eval` in a subshell, so it parses on its own and cannot reach the variables or functions
-# the outer shell saves the directory with. The subshell writes its final directory to fd 4, and the outer shell reads
-# it back from fd 5: both are open on a file that is removed by name before the command runs, so the command can't
-# reach it either. `$(...; printf x)` keeps a path's trailing newlines.
-_PERSIST_CWD_START = ' '.join(
+# The command runs in its own `/bin/sh` process, as it would without `persist_cwd`: it parses on its own, has its own
+# `$$`, and can't reach the wrapper's variables or functions. A call starts no other process unless the directory
+# changed, so on a local workspace the wrapper costs about one `sh` start. The command can still write any file the
+# wrapper does, so these files are kept straight for ordinary commands, not defended against the command.
+_PERSIST_CWD_RUN = ' '.join(
     (
-        # `set -C` makes every `>` here refuse a name that already exists, such as a symlink.
-        # `__harness_put` saves `$__harness_cwd` as a run's first directory, through a temp file and `ln`,
-        # which never replaces a file a parallel call saved first.
-        'set -C; __harness_put() { { command -p mkdir -p -- "${__harness_state%/*}" &&',
-        'printf %s "$__harness_cwd" > "$__harness_state.$$" &&',
-        'command -p ln -- "$__harness_state.$$" "$__harness_state"; } 2>/dev/null;',
-        '__harness_ok=$?; command -p rm -f -- "$__harness_state.$$" 2>/dev/null; return $__harness_ok; };',
-        # A saved directory that is gone, or a state entry that isn't a file holding an absolute path, is removed
-        # and reported as `removed` instead of running the command.
-        'if test -e "$__harness_state"; then',
-        '__harness_cwd=$(test -f "$__harness_state" && command -p cat -- "$__harness_state" 2>/dev/null; printf x);',
-        '__harness_cwd=${__harness_cwd%x};',
-        'case $__harness_cwd in /*) test -d "$__harness_cwd" ;; *) false ;; esac ||',
-        '{ command -p rm -f -- "$__harness_state" 2>/dev/null; printf %s "${__harness_marker}removed"; exit 1; };',
-        # No saved directory yet: save the working directory. If this toolset saved one before, the file was
-        # lost; that is reported only when saving works, so a workspace that can't save runs on.
-        'else __harness_cwd=$__harness_wd;',
-        '__harness_put && $__harness_lost && { printf %s "${__harness_marker}lost"; exit 1; };',
-        'fi; cd "$__harness_cwd" || exit;',
-        # A fresh file for this call's directory, created in a subshell so a failure can't end the shell; a
-        # workspace that can't save runs on. (`command exec` would do it in one step, but bash 3.2 then spins
-        # forever on a later `exit`.)
-        'if (: >"$__harness_staged") 2>/dev/null; then exec 4>>"$__harness_staged" 5<"$__harness_staged";',
-        'else exec 4>/dev/null 5</dev/null; fi; command -p rm -f -- "$__harness_staged" 2>/dev/null;',
-        'set +C;',
-    )
-)
-"""The one-line `persist_cwd` prefix that reads the saved directory and opens the file the command's directory is staged in."""
-
-_PERSIST_CWD_SAVE = '\n'.join(
-    (
-        # The command's subshell: an `EXIT` trap it sets runs before the outer shell reads its status. Its stderr
-        # moves to fd 3, so the shell's own report of a subshell killed by a signal can be dropped. The command runs
-        # with fd 4 closed, so neither it nor a background job it starts can write the staged directory.
-        'exec 3>&2; { ( exec 2>&3 3>&- 5<&-; eval "$__harness_cmd" 4>&-; __harness_ec=$?',
-        '__harness_cwd=$(command pwd 2>/dev/null; command printf x)',
-        'command printf %s "${__harness_cwd%?x}" >&4; exit $__harness_ec',
-        '); } 2>/dev/null',
-        # Back in the outer shell, which the command never ran in: save the directory only on a final status of `0`,
-        # and only if it is still a directory after any `EXIT` trap ran. It goes through a fresh temp file, so a
-        # state folder the command removed is made again. The last call to finish wins.
-        '__harness_ec=$?; exec 3>&- 4>&-',
-        'if [ "$__harness_ec" -eq 0 ]; then',
-        '__harness_cwd=$(command -p cat <&5 2>/dev/null; printf x); __harness_cwd=${__harness_cwd%x}',
-        'case $__harness_cwd in /*) test -d "$__harness_cwd" && { command -p mkdir -p -- "${__harness_state%/*}" &&',
-        '(set -C; printf %s "$__harness_cwd" >"$__harness_state.$$") &&',
-        'command -p mv -f -- "$__harness_state.$$" "$__harness_state"; } 2>/dev/null ;; esac',
-        'command -p rm -f -- "$__harness_state.$$" 2>/dev/null',
-        'fi',
+        # The child's stderr arrives on fd 3, so the parent shell's own report of a child killed by a signal can be
+        # dropped. It writes `$PWD` to `$2` only when the command moved, so an ordinary call writes no file.
+        'exec 2>&3 3>&-; __harness_cmd=$1 __harness_out=$2 __harness_start=$PWD; shift 2; eval "$__harness_cmd";',
+        '__harness_ec=$?; [ "$PWD" = "$__harness_start" ] || { command printf %s "$PWD" >"$__harness_out" ||',
+        '{ command -p mkdir -p -- "${__harness_out%/*}" && command printf %s "$PWD" >"$__harness_out"; }; } 2>/dev/null;',
         'exit $__harness_ec',
     )
 )
-"""The `persist_cwd` suffix that runs the command in a subshell and saves its final directory on exit `0`."""
+"""The script the command's own `sh` runs: the command, then its final directory if it moved."""
+
+_PERSIST_CWD = '\n'.join(
+    (
+        # Reads a saved path with the `read` builtin; only a path with a newline in it needs `cat`.
+        '__harness_read() { __harness_cwd= __harness_more=',
+        'if { IFS= read -r __harness_cwd; IFS= read -r __harness_more || [ -n "$__harness_more" ]; } <"$1" 2>/dev/null',
+        'then __harness_cwd=$(command -p cat -- "$1" 2>/dev/null; printf x); __harness_cwd=${__harness_cwd%x}; fi; }',
+        # Saves `$__harness_cwd` as the run's directory with `ln`, which never replaces a file a parallel call saved.
+        '__harness_put() { { printf %s "$__harness_cwd" >"$__harness_staged" ||',
+        '{ command -p mkdir -p -- "${__harness_state%/*}" && printf %s "$__harness_cwd" >"$__harness_staged"; }; } 2>/dev/null &&',
+        'command -p ln -- "$__harness_staged" "$__harness_state" 2>/dev/null; __harness_ok=$?',
+        'command -p rm -f -- "$__harness_staged" 2>/dev/null; return $__harness_ok; }',
+        # A saved directory that is gone, or a state entry that isn't a file holding an absolute path, is removed
+        # and reported as `removed` instead of running the command.
+        'if test -e "$__harness_state"; then',
+        '__harness_cwd=; test -f "$__harness_state" && __harness_read "$__harness_state"',
+        'case $__harness_cwd in /*) test -d "$__harness_cwd" ;; *) false ;; esac ||',
+        '{ command -p rm -f -- "$__harness_state" 2>/dev/null; printf %s "${__harness_marker}removed"; exit 1; }',
+        # No saved directory yet: save the working directory. If this toolset saved one before, the file was
+        # lost; that is reported only when saving works, so a workspace that can't save runs on.
+        'else __harness_cwd=$__harness_wd',
+        '__harness_put && $__harness_lost && { printf %s "${__harness_marker}lost"; exit 1; }',
+        'fi; cd "$__harness_cwd" || exit',
+        f'exec 3>&2; {{ /bin/sh -c \'{_PERSIST_CWD_RUN}\' sh "$__harness_cmd" "$__harness_staged"; }} 2>/dev/null',
+        '__harness_ec=$?; exec 3>&-',
+        # Save the new directory only on a final status of `0`, after any `EXIT` trap ran, and only if it is still a
+        # directory. A state entry that is a directory is left alone, so `mv` never writes into it.
+        'if test -f "$__harness_staged"; then',
+        'if [ "$__harness_ec" -eq 0 ]; then __harness_read "$__harness_staged"',
+        'case $__harness_cwd in /*) test -d "$__harness_cwd" && ! test -d "$__harness_state" &&',
+        'command -p mv -f -- "$__harness_staged" "$__harness_state" 2>/dev/null ;; esac; fi',
+        'test -e "$__harness_staged" && command -p rm -f -- "$__harness_staged" 2>/dev/null',
+        # The command stayed put but removed the state folder (`git clean -fdx`): save the directory again.
+        'elif ! test -e "$__harness_state" && test -d "$__harness_cwd"; then __harness_put; fi',
+        'exit $__harness_ec',
+    )
+)
+"""The `persist_cwd` script: start in the saved directory, run the command, save its final directory on exit `0`."""
 
 _POSIX_JOB_HINT = '(e.g.\n`tail` in a later shell call) and stop the process with `kill` and the\nreturned PID.'
 """How the `shell` description says to read a job's log and stop it; on a `'windows'` workspace it is replaced."""
@@ -479,11 +473,11 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
     async def _command_script(self, ctx: RunContext[AgentDepsT], marker: str) -> Callable[[str], str]:
         """Wrap a `run_command` command to start in the working directory, or with `persist_cwd` in the run's saved one.
 
-        With `persist_cwd` one workspace command reads the saved directory, runs the command there, and saves
-        its final directory when it exits `0` in a directory that still exists. The wrapper writes the file
-        itself, so command output cannot spoof it, and replaces it with `mv`, so a parallel call never reads it
-        half-written; the last successful call to finish wins. A saved directory that is gone, or a saved file that is lost,
-        prints `marker` (random per call) instead of running the command.
+        With `persist_cwd` one workspace command reads the saved directory, runs the command there in its own
+        `sh`, and saves its final directory when it moved and exits `0` in a directory that still exists. The
+        wrapper writes the file itself, so command output cannot spoof it, and replaces it with `mv`, so a parallel
+        call never reads it half-written; of parallel calls that moved, the last to finish wins. A saved directory
+        that is gone, or a saved file that is lost, prints `marker` (random per call) instead of running the command.
         """
         working_dir = shlex.quote(await ctx.workspace.working_dir())
         if not self._persist_cwd:
@@ -494,7 +488,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             f'__harness_state={state} __harness_staged={shlex.quote(await self._staged_cwd_path(ctx, marker))} '
             f'__harness_wd={working_dir} __harness_marker={marker} __harness_lost={lost}; '
         )
-        return lambda command: f'{start}__harness_cmd={shlex.quote(command)}; {_PERSIST_CWD_START}\n{_PERSIST_CWD_SAVE}'
+        return lambda command: f'{start}__harness_cmd={shlex.quote(command)}\n{_PERSIST_CWD}'
 
     @recoverable
     async def run_command(
