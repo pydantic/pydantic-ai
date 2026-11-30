@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "Harness 0.x: background compaction is removed in favor of idle compaction (ruling on the compaction design, #11395); the experimental `background_start` parameter of `FallbackCompaction` is gone. Callers drop it; the chain then compacts when its trigger fires.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15401"
+}

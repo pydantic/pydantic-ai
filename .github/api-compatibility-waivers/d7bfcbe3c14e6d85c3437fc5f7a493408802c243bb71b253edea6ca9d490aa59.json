@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "Pax 0.x: background compaction is removed in favor of idle compaction (ruling on the compaction design, #11395); `SUPPORTED_FEATURES` drops the retired `compaction-background`, so this build ignores the settings older builds saved with that tag (and gains `compaction-threshold-tokens` from #14929 relative to this release).",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15401"
+}
