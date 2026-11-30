@@ -613,6 +613,17 @@ def test_json_schema_test_data_min_properties_property_names():
     assert _JsonSchemaTestData(schema).generate() == {'r': 0, 'b': 0}
 
 
+def test_json_schema_test_data_min_properties_property_names_exhausted():
+    """`propertyNames` with fewer keys than `minProperties` stops at the last key it can generate."""
+    schema: JsonSchema = {
+        'type': 'object',
+        'minProperties': 2,
+        'propertyNames': {'enum': ['r']},
+        'additionalProperties': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(schema).generate() == {'r': 0}
+
+
 def test_json_schema_test_data_equal_inclusive_bounds():
     class TestModel(BaseModel):
         my_int_eq: Annotated[int, Ge(7), Le(7)]

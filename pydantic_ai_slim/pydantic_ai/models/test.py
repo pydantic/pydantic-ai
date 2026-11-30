@@ -706,8 +706,8 @@ class _JsonSchemaTestData:
                 while add_prop_key in data:
                     add_prop_key += '_'
                 data[add_prop_key] = self._gen_any(addition_props)
-            elif (add_prop_key := self._property_name_gen(property_names, data.keys() | properties.keys())) is not None:
-                data[add_prop_key] = self._gen_any(addition_props)
+            else:
+                self._add_generated_property(data, data.keys() | properties.keys(), addition_props, property_names)
 
         self._add_min_properties(
             data,
@@ -730,6 +730,19 @@ class _JsonSchemaTestData:
             return None
         finally:
             self.seed = seed
+
+    def _add_generated_property(
+        self,
+        data: dict[str, Any],
+        used_property_names: set[str],
+        addition_props: dict[str, Any] | bool | None,
+        property_names: dict[str, Any],
+    ) -> bool:
+        """Add an additional property under a key satisfying `propertyNames`; `False` when no key is left."""
+        if (key := self._property_name_gen(property_names, used_property_names)) is None:
+            return False
+        data[key] = self._gen_any(addition_props or {})
+        return True
 
     def _add_min_properties(
         self,
@@ -757,11 +770,10 @@ class _JsonSchemaTestData:
                 while (key := f'additionalProperty_{next(numbers)}') in data or key in properties:
                     pass
                 data[key] = self._gen_any(addition_props or {})
-            else:
-                key = self._property_name_gen(property_names, data.keys() | properties.keys())
-                if key is None:
-                    return
-                data[key] = self._gen_any(addition_props or {})
+            elif not self._add_generated_property(
+                data, data.keys() | properties.keys(), addition_props, property_names
+            ):
+                return
 
     def _str_gen(self, schema: dict[str, Any]) -> str:
         """Generate a string from a JSON Schema string."""
