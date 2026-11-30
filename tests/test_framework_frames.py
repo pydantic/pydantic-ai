@@ -46,7 +46,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.profiles import ModelProfile, merge_profile
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.profiles.anthropic import anthropic_model_profile
 from pydantic_ai.profiles.openai import openai_model_profile
 from pydantic_ai.settings import FramingAnnouncement, ModelSettings
@@ -629,19 +629,9 @@ async def test_the_framing_announcement_setting(
         # Sonnet 4.6 has no mid-conversation system role on any transport.
         pytest.param(anthropic_model_profile('claude-sonnet-4-6'), None, True, id='sonnet-4-6'),
         pytest.param(anthropic_model_profile('claude-sonnet-4-6'), 'when_needed', False, id='sonnet-4-6-when-needed'),
-        # As OpenRouter serves gpt-oss: from other hosts' chat templates, without a mid-conversation system role.
-        pytest.param(
-            merge_profile(openai_model_profile('gpt-oss-120b'), ModelProfile(supports_inline_system_prompts=False)),
-            None,
-            True,
-            id='gpt-oss',
-        ),
-        pytest.param(
-            merge_profile(openai_model_profile('gpt-oss-120b'), ModelProfile(supports_inline_system_prompts=False)),
-            'when_needed',
-            False,
-            id='gpt-oss-when-needed',
-        ),
+        # gpt-oss gets `<system>` blocks on every host, whatever role the host offers.
+        pytest.param(openai_model_profile('gpt-oss-120b'), None, True, id='gpt-oss'),
+        pytest.param(openai_model_profile('gpt-oss-120b'), 'when_needed', False, id='gpt-oss-when-needed'),
         pytest.param(anthropic_model_profile('claude-haiku-5-5'), None, False, id='haiku-5-5'),
         pytest.param(anthropic_model_profile('claude-haiku-5-5'), 'always', True, id='haiku-5-5-always'),
     ],
