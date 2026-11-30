@@ -364,6 +364,11 @@ def estimate_context_tokens(
     while schemas named by availability deltas are still estimated from the pending request
     parameters.
 
+    The anchored count is never less than that text estimate of the whole history. The anchor only
+    measured what its request sent, and a history can hold more before it: a compaction that trimmed
+    only the request kept the full history for a conversation store or the next run, so a reloaded
+    history carries messages the anchor never counted.
+
     A history rewritten *after* the anchor's request went out (a compaction strategy editing
     older messages mid-cycle) is overestimated, because the anchor still describes the
     pre-rewrite request; the next real response re-anchors it. `TieredCompaction` compensates
@@ -389,7 +394,17 @@ def estimate_context_tokens(
         if current_instructions != anchored_instructions:
             anchored += _count_segments(current_instructions, tokenizer)
             anchored -= _count_segments(anchored_instructions, tokenizer)
-        return max(anchored + _count_segments(segments, tokenizer), 0)
+        estimate = max(anchored + _count_segments(segments, tokenizer), 0)
+        return max(estimate, _estimate_text(messages, tokenizer, model_request_parameters))
+    return _estimate_text(messages, tokenizer, model_request_parameters)
+
+
+def _estimate_text(
+    messages: Sequence[ModelMessage],
+    tokenizer: Callable[[str], int] | None,
+    model_request_parameters: ModelRequestParameters | None,
+) -> int:
+    """The text estimate of the whole history, with the tool schemas its availability deltas name."""
     return _count_segments(
         [*_collect_text(messages), *_revealed_tool_schema_text(messages, model_request_parameters)], tokenizer
     )
