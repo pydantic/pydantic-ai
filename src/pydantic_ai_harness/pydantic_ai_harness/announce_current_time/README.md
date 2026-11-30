@@ -8,10 +8,10 @@ Tell the model today's date, or the current hour, in a time zone you pick. Use i
 
 ```mermaid
 flowchart TB
-    accTitle: Current Time: tell the model the date
-    accDescr: For each model request, CurrentTime reads the timestamp the run gives the request and states the date, or the hour, in the configured time zone. On the first request the line goes in the instructions. When the date or hour moves on, the new value is appended to the message history and the earlier instructions are not rewritten, so the provider can keep serving the conversation so far from its prompt cache.
+    accTitle: Announce Current Time: tell the model the date
+    accDescr: For each model request, AnnounceCurrentTime reads the timestamp the run gives the request and states the date, or the hour, in the configured time zone. On the first request the line goes in the instructions. When the date or hour moves on, the new value is appended to the message history and the earlier instructions are not rewritten, so the provider can keep serving the conversation so far from its prompt cache.
     req["model request<br/>timestamp"]
-    ct["CurrentTime(timezone=...)<br/>date or hour in that zone"]:::capability
+    ct["AnnounceCurrentTime(<br/>timezone=...)<br/>date or hour in that zone"]:::capability
     instr["instructions<br/>Today's date is ..."]
     hist["message history<br/>new value appended"]
     rewrite["rewrite earlier<br/>instructions"]:::blocked
