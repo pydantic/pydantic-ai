@@ -552,8 +552,9 @@ and, for a Go limit, names the Go workspace. When douwebot, `PR Review Checks` o
 stream or answer, the job log names the reason: a fixed message from `final_text` in
 `.github/scripts/douwebot_opencode_result.py`, the sorted validation error types, or the exception's class name. A
 `json_invalid` type adds the JSON parser's message, such as `trailing characters at line 40 column 1`, only when it is
-shaped like fixed text and a line and column. It never prints model text, because the answer can hold a private report. A Z.AI run sends Z.AI the same content a Go
-run sends Go. Start any new CI OpenCode run through `run_with_fallback`.
+shaped like fixed text and a line and column. It never prints model text, because the answer can hold a private
+report. A Z.AI run sends Z.AI the same content a Go run sends Go. Start any new CI OpenCode run through
+`run_with_fallback`.
 
 With `LOGFIRE_TOKEN` set, `run_with_fallback` makes each run export OpenCode's spans and logs to Logfire over OTLP.
 douwebot's OpenCode fallback, `Category Classify`'s OpenCode fallback and `PR Review Checks` set the token. Each

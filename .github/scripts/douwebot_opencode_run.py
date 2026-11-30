@@ -509,15 +509,15 @@ def run_with_fallback(
     When `validate` raises `AnswerInvalid` and `correct` is set, the link first continues the run's session once:
     `correct` runs the command it is given, which adds `--session`, in the same environment and stream, sends its own
     message, and returns the served result with its own added. That turn runs with what is left of `steps`, and
-    `validate` checks its result. The next link runs the run from scratch, and each link runs it at most once. The workflow's run number plus
-    `matrix_index`, the run's place in its job matrix, rotates each run of consecutive links on one model, so such links
-    take turns being tried first. `launch` runs the command in the environment it is given and writes the event stream
-    to the stream it is given, which `output` holds after each run. Each run gets a config that allows only its
-    provider, and an environment whose only provider key is that account's. A run whose process fails prints its model,
-    OpenCode error type, status and provider code, and for a `provider.go-limit` the Go usage window and its
-    retry-after. Each run appends an `Attempt` to `attempts`, so a caller can report a chain that raised. The returned
-    result and `output` come from the run that served, so a run the chain moved past shows only as its `Attempt` and its
-    span, which count that run's own steps and tokens.
+    `validate` checks its result. The next link runs the run from scratch, and each link runs it at most once. The
+    workflow's run number plus `matrix_index`, the run's place in its job matrix, rotates each run of consecutive links
+    on one model, so such links take turns being tried first. `launch` runs the command in the environment it is given
+    and writes the event stream to the stream it is given, which `output` holds after each run. Each run gets a config
+    that allows only its provider, and an environment whose only provider key is that account's. A run whose process
+    fails prints its model, OpenCode error type, status and provider code, and for a `provider.go-limit` the Go usage
+    window and its retry-after. Each run appends an `Attempt` to `attempts`, so a caller can report a chain that raised.
+    The returned result and `output` come from the run that served, so a run the chain moved past shows only as its
+    `Attempt` and its span, which count that run's own steps and tokens.
 
     With `LOGFIRE_TOKEN` set, OpenCode exports its spans and logs to Logfire over OTLP/HTTP. Their resource attributes
     name the repository, the workflow run, its attempt and job, then `attributes`, then the run's plan and its place in

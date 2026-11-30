@@ -44,7 +44,8 @@ _TSV_ESCAPES: dict[str, str] = {'\\': '\\', 't': '\t', 'n': '\n', 'r': '\r'}
 # Slack reads `<url|label>`, `<!channel>` and entities in webhook text as formatting, so model text arrives escaped.
 _SLACK_ESCAPES = str.maketrans({'&': '&amp;', '<': '&lt;', '>': '&gt;'})
 PRIVATE_REPORT_LIMIT = 3000
-# The correction turn's message: the rejection names only validation error types and a parse position, never answer text.
+# The correction turn's message. The rejection names only validation error types and a parse position, never answer
+# text.
 CORRECTION = (
     '{rejection}. Return the same review as only one JSON object that matches the schema in the first message. '
     'Write no other text.'
