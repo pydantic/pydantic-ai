@@ -101,18 +101,28 @@ from ..conftest import IsDatetime, IsInstance, IsNow, IsStr, TestEnv, legacy_ret
 from .conftest import stream_bedrock_converse_mock
 
 with try_import() as imports_successful:
+    import boto3
     from botocore.awsrequest import AWSPreparedRequest, AWSResponse, HTTPHeaders
     from botocore.client import BaseClient
+    from botocore.credentials import RefreshableCredentials
     from botocore.eventstream import ParserError as EventStreamParserError
     from botocore.exceptions import (
         BotoCoreError,
         ClientError,
+        CredentialRetrievalError,
         EndpointConnectionError,
         EventStreamError,
+        MetadataRetrievalError,
+        NoCredentialsError,
         ParamValidationError,
+        PartialCredentialsError,
         ReadTimeoutError,
+        SSOTokenLoadError,
+        TokenRetrievalError,
+        UnauthorizedSSOTokenError,
     )
     from botocore.hooks import HierarchicalEmitter
+    from botocore.session import Session as BotocoreSession
     from cassetter import Cassette
     from mypy_boto3_bedrock_runtime import BedrockRuntimeClient
     from mypy_boto3_bedrock_runtime.type_defs import MessageUnionTypeDef, SystemContentBlockTypeDef, ToolTypeDef
@@ -212,6 +222,47 @@ def _bedrock_model_with_error(error: ClientError | BotoCoreError) -> BedrockConv
         'us.amazon.nova-micro-v1:0',
         provider=_StubBedrockProvider(_StubBedrockClient(error)),
     )
+
+
+def _bedrock_credential_error(error_kind: str) -> BotoCoreError:
+    match error_kind:
+        case 'credential':
+            return CredentialRetrievalError(provider='container-role', error_msg='Read timed out')
+        case 'metadata':
+            return MetadataRetrievalError(error_msg='Read timed out')
+        case 'token':
+            return TokenRetrievalError(provider='container-role', error_msg='Read timed out')
+        case 'no-credentials':
+            return NoCredentialsError()
+        case 'partial-credentials':
+            return PartialCredentialsError(provider='env', cred_var='AWS_SECRET_ACCESS_KEY')
+        case 'sso-token-load':
+            return SSOTokenLoadError(error_msg='could not load token')
+        case 'unauthorized-sso-token':
+            return UnauthorizedSSOTokenError()
+        case _:
+            raise AssertionError(f'Unknown Bedrock credential error kind: {error_kind}')
+
+
+def _bedrock_model_with_credential_refresh_error(error: BotoCoreError) -> BedrockConverseModel:
+    """Build a real boto3 client that raises during credential refresh before sending a request."""
+
+    def refresh_credentials() -> dict[str, str]:
+        raise error
+
+    session = BotocoreSession()
+    session._credentials = RefreshableCredentials(  # pyright: ignore[reportAttributeAccessIssue]
+        access_key='test-access-key',
+        secret_key='test-secret-key',
+        token='test-token',
+        expiry_time=datetime.now(UTC) - timedelta(minutes=1),
+        refresh_using=refresh_credentials,
+        method='test',
+    )
+    client: BedrockRuntimeClient = boto3.Session(botocore_session=session).client(  # pyright: ignore[reportUnknownMemberType]
+        'bedrock-runtime', region_name='us-east-1'
+    )
+    return BedrockConverseModel('us.amazon.nova-micro-v1:0', provider=BedrockProvider(bedrock_client=client))
 
 
 async def test_bedrock_model(allow_model_requests: None, bedrock_provider: BedrockProvider):
@@ -831,6 +882,91 @@ async def test_bedrock_request_param_validation_error_not_wrapped(allow_model_re
 
     with pytest.raises(ParamValidationError):
         await model.request([ModelRequest.user_text_prompt('hi')], None, ModelRequestParameters())
+
+
+@pytest.mark.parametrize('error_kind', ['credential', 'metadata', 'token'])
+async def test_bedrock_credential_retrieval_error_mapped_to_model_api_error(
+    allow_model_requests: None, error_kind: str
+):
+    """Map a remote credential-refresh failure with the original botocore error chained.
+
+    Not a VCR test: the SDK error is raised before an HTTP request is sent.
+    """
+    error = _bedrock_credential_error(error_kind)
+    model = _bedrock_model_with_error(error)
+
+    with pytest.raises(ModelAPIError) as exc_info:
+        await model.request([ModelRequest.user_text_prompt('hi')], None, ModelRequestParameters())
+
+    assert exc_info.value.message == str(error)
+    assert exc_info.value.model_name == model.model_name
+    assert exc_info.value.__cause__ is error
+
+
+@pytest.mark.parametrize('error_kind', ['credential', 'metadata', 'token'])
+async def test_bedrock_credential_retrieval_errors_fall_back_run(allow_model_requests: None, error_kind: str):
+    """A remote credential-refresh failure in request signing uses `FallbackModel`'s default fallback.
+
+    Not a VCR test: the refresh callback raises before an HTTP request is sent.
+    """
+    model = _bedrock_model_with_credential_refresh_error(_bedrock_credential_error(error_kind))
+    agent = Agent(FallbackModel(model, TestModel(custom_output_text='from fallback')))
+
+    result = await agent.run('hi')
+
+    assert result.output == 'from fallback'
+
+
+@pytest.mark.parametrize('error_kind', ['credential', 'metadata', 'token'])
+async def test_bedrock_credential_retrieval_errors_fall_back_run_stream(allow_model_requests: None, error_kind: str):
+    """A remote credential-refresh failure before stream start uses `FallbackModel`'s default fallback.
+
+    Not a VCR test: the refresh callback raises before an HTTP request is sent.
+    """
+    model = _bedrock_model_with_credential_refresh_error(_bedrock_credential_error(error_kind))
+    agent = Agent(FallbackModel(model, TestModel(custom_output_text='from fallback')))
+
+    async with agent.run_stream('hi') as result:
+        output = await result.get_output()
+
+    assert output == 'from fallback'
+
+
+@pytest.mark.parametrize(
+    'error_kind', ['no-credentials', 'partial-credentials', 'sso-token-load', 'unauthorized-sso-token']
+)
+async def test_bedrock_local_credential_errors_keep_raising_run(allow_model_requests: None, error_kind: str):
+    """Local credential and interactive SSO errors stay raw instead of triggering fallback.
+
+    Not a VCR test: the refresh callback raises before an HTTP request is sent.
+    """
+    error = _bedrock_credential_error(error_kind)
+    model = _bedrock_model_with_credential_refresh_error(error)
+    agent = Agent(FallbackModel(model, TestModel(custom_output_text='from fallback')))
+
+    with pytest.raises(type(error)) as exc_info:
+        await agent.run('hi')
+
+    assert exc_info.value is error
+
+
+@pytest.mark.parametrize(
+    'error_kind', ['no-credentials', 'partial-credentials', 'sso-token-load', 'unauthorized-sso-token']
+)
+async def test_bedrock_local_credential_errors_keep_raising_run_stream(allow_model_requests: None, error_kind: str):
+    """Local credential and interactive SSO errors stay raw instead of triggering fallback.
+
+    Not a VCR test: the refresh callback raises before an HTTP request is sent.
+    """
+    error = _bedrock_credential_error(error_kind)
+    model = _bedrock_model_with_credential_refresh_error(error)
+    agent = Agent(FallbackModel(model, TestModel(custom_output_text='from fallback')))
+
+    with pytest.raises(type(error)) as exc_info:
+        async with agent.run_stream('hi') as result:
+            await result.get_output()
+
+    assert exc_info.value is error
 
 
 def _bedrock_arn(resource: str) -> str:

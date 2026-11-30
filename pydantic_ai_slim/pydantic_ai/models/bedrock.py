@@ -28,8 +28,11 @@ try:
         ClientError,
         ConnectionError as BotocoreConnectionError,
         ConnectTimeoutError,
+        CredentialRetrievalError,
         HTTPClientError,
+        MetadataRetrievalError,
         ReadTimeoutError,
+        TokenRetrievalError,
     )
     from botocore.model import StructureShape
     from urllib3.exceptions import HTTPError as Urllib3HTTPError, TimeoutError as Urllib3TimeoutError
@@ -231,6 +234,9 @@ def _map_api_errors(
         # botocore raises transport failures (timeouts, connection errors) as `BotoCoreError`, not `ClientError`.
         timeout = isinstance(e, (ReadTimeoutError, ConnectTimeoutError))
         raise _model_errors.connection_error(model_name, str(e), e, timeout=timeout) from e
+    except (CredentialRetrievalError, MetadataRetrievalError, TokenRetrievalError) as e:
+        # botocore retrieves these credentials from remote sources while signing the request.
+        raise ModelAPIError(model_name=model_name, message=str(e)) from e
     except Urllib3HTTPError as e:
         # botocore reads an event stream straight from the urllib3 response, so a connection that breaks off or
         # times out mid-stream raises the raw urllib3 error rather than a botocore one.
