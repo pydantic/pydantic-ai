@@ -223,7 +223,7 @@ async def test_a_scenario_observes_the_same_on_temporal_replay(scenario: Scenari
         replayer = Replayer(
             workflows=[ScenarioWorkflow],
             plugins=[PydanticAIPlugin(), AgentPlugin(agent)],
-            workflow_runner=_runner(),
+            workflow_runner=_RUNNER,
         )
         replay = await replayer.replay_workflow(history, raise_on_replay_failure=False)
         breaks = [] if replay.replay_failure is None else [f'the history does not replay: {replay.replay_failure!r}']
