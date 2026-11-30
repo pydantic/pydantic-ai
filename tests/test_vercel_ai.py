@@ -5091,6 +5091,45 @@ async def test_adapter_dispatch_request():
     )
 
 
+@pytest.mark.parametrize(('field', 'value'), [('identifier', {'x': 1}), ('vendor_metadata', 'x')])
+async def test_adapter_dispatch_request_returns_422_for_malformed_uploaded_file(field: str, value: object):
+    """A client's uploaded file field that fails validation when its messages load is answered with 422."""
+    agent = Agent(model=TestModel())
+    request = SubmitMessage(
+        id='foo',
+        messages=[
+            UIMessage(
+                id='bar',
+                role='user',
+                parts=[
+                    FileUIPart(
+                        media_type='image/png',
+                        url='file-1',
+                        provider_metadata={
+                            'pydantic_ai': {'file_id': 'file-1', 'provider_name': 'openai', field: value}
+                        },
+                    ),
+                    TextUIPart(text='hi'),
+                ],
+            ),
+        ],
+    )
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': request.model_dump_json().encode('utf-8')}
+
+    starlette_request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+
+    response = await VercelAIAdapter.dispatch_request(starlette_request, agent=agent, allow_uploaded_files=True)
+
+    assert response.status_code == 422
+    assert response.media_type == 'application/json'
+    assert [error['loc'] for error in json.loads(bytes(response.body))] == [[field]]
+
+
 async def test_adapter_dispatch_request_cancellation_token():
     token = CancellationToken()
     token.cancel()
