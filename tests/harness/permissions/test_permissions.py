@@ -2259,24 +2259,26 @@ class TestInheritedBySubAgents:
         self, held: bool
     ) -> None:
         """Any engine may run its delegations in a durable unit where a layer it only inherited can't be read."""
-        rules = [PermissionRule[None]('deny', command='rm')]
-        grandchild = Agent[None, str](FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])))
-        child = Agent[None, str](
+        rules = [PermissionRule[object]('deny', command='rm')]
+        grandchild = Agent[object, str](
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])), deps_type=object
+        )
+        child = Agent[object, str](
             FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('child done')])),
             name='recording_child',
-            deps_type=type(None),
+            deps_type=object,
             capabilities=[
-                *([Permissions[None](managed_rules=rules)] if held else []),
-                SubAgents[None](agents=[SubAgent(grandchild, name='grandchild')]),
+                *([Permissions[object](managed_rules=rules)] if held else []),
+                SubAgents[object](agents=[SubAgent(grandchild, name='grandchild')]),
                 RecordingDurability(),
             ],
         )
-        parent = Agent[None, str](
+        parent = Agent[object, str](
             call_then_echo('delegate_task', {'agent_name': 'child', 'task': 'go'}, 'd1', 'parent done'),
-            deps_type=type(None),
+            deps_type=object,
             capabilities=[
-                Permissions[None](managed_rules=rules),
-                SubAgents[None](agents=[SubAgent(child, name='child')]),
+                Permissions[object](managed_rules=rules),
+                SubAgents[object](agents=[SubAgent(child, name='child')]),
             ],
         )
         if held:
