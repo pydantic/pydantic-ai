@@ -2188,12 +2188,13 @@ class IdentityCodecJournalDurability(JournalReplayingDurability):
 
 def _change_last_request_in_place(request_context: ModelRequestContext) -> None:
     last = request_context.messages[-1]
+    assert isinstance(last, ModelRequest)
     last.parts = [*last.parts, UserPromptPart('INJECTED')]
 
 
 def _edit_a_part_in_place(request_context: ModelRequestContext) -> None:
     part = request_context.messages[-1].parts[0]
-    assert isinstance(part, UserPromptPart | ToolReturnPart)
+    assert type(part) is UserPromptPart or type(part) is ToolReturnPart
     part.content = f'{part.content} (edited)'
 
 
