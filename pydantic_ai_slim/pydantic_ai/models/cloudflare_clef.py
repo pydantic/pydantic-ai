@@ -102,9 +102,9 @@ class CloudflareClefModel(DecisionModel[httpx2.AsyncClient]):
         """The model provider."""
         return self._provider.name
 
-    def _instance_profile_defaults(self, profile: ModelProfile) -> ModelProfile:
-        # Explicit decision construction must not inherit the unknown-ID chat fallback.
-        return merge_profile(super()._instance_profile_defaults(profile), decision_model_profile(self.model_name))
+    def _provider_model_profile(self) -> ModelProfile:
+        # The provider profiles an unknown model ID as a chat model, which this endpoint is not.
+        return merge_profile(super()._provider_model_profile(), decision_model_profile(self.model_name))
 
     async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
         """Send one request to the account's Workers AI run endpoint."""

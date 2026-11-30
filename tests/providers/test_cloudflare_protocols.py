@@ -170,6 +170,19 @@ async def test_native_http_errors(json_body: bool):
         assert error.value.status_code == 429
 
 
+async def test_native_transport_status_error():
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        response = httpx2.Response(503, json={'errors': [{'message': 'unavailable'}]}, request=request)
+        raise httpx2.HTTPStatusError('Server error 503', request=request, response=response)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        provider = CloudflareProvider(api_key='token', account_id='account', http_client=client)
+        with pytest.raises(ModelHTTPError) as error:
+            await provider.discover()
+        assert error.value.status_code == 503
+        assert error.value.body == {'errors': [{'message': 'unavailable'}]}
+
+
 @pytest.mark.parametrize('timeout', [True, False])
 async def test_native_transport_errors(timeout: bool):
     def handler(_: httpx2.Request) -> httpx2.Response:
