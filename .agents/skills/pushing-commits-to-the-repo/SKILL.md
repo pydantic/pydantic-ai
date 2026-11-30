@@ -716,8 +716,8 @@ maintainers run them, not something this repo can show you.
 - **Wait for a pydanty run.** It adds `pydanty:is-working` when it starts. Poll every 15 minutes for
   up to 2 hours 30 minutes. Never push to the branch and never touch a thread while
   `pydanty:is-working` is set. The run has ended when `pydanty:is-working` clears. Read its verdict
-  from the first line of pydanty's status comment, not from labels or reviews: an earlier run's
-  `pydanty:reviewed` or change request can stay on the PR.
+  from the first line of the newest pydanty status comment, not from labels or reviews: an earlier
+  run's `pydanty:reviewed` or change request can stay on the PR.
   - `Approve.`: a clean pass. Pydanty adds `pydanty:reviewed` and posts no review.
   - `No verdict:`, or `Not approved:` naming review checks that did not finish: the PR has not
     passed. Pydanty posts no review and removes `pydanty:reviewed`. Re-apply the label that started
