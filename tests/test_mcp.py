@@ -950,6 +950,49 @@ class TestMCPToolsetIntegration:
                 await agent.run('Hello')
         assert limiter.running_count == 0
 
+    @pytest.mark.subprocess(reason='connects to `tests.mcp_log_server` over stdio')
+    async def test_kept_alive_stdio_sampling_runs_in_the_calling_run(self):
+        """Sampling on a kept-alive stdio connection runs in the run whose tool call sent it.
+
+        Here a first run opened the session and still holds it, and a second run calls the tool.
+        """
+        seen_deps: list[object] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            run_context = get_current_run_context()
+            seen_deps.append(run_context.deps if run_context is not None else None)
+            return ModelResponse(parts=[TextPart('hi')])
+
+        def call_sample_text(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('sample_text', {})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        transport = StdioTransport(command='python', args=['-m', 'tests.mcp_log_server'])
+        # Only a legacy session lets the server send a request in the middle of a tool call.
+        toolset = MCPToolset(make_legacy_client(transport), tool_error_behavior='error')
+        toolset.set_sampling_model(FunctionModel(sample))
+        opening_agent = Agent(FunctionModel(call_sample_text), deps_type=str, toolsets=[toolset])
+        calling_agent = Agent(FunctionModel(call_sample_text), deps_type=str, toolsets=[toolset])
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with opening_agent.iter('Hello', deps='opening run') as opening_run:
+                await opening_run.next(opening_run.next_node)
+                assert toolset.is_running
+                await calling_agent.run('Hello', deps='calling run')
+        await transport.close()
+        assert seen_deps == ['calling run']
+
+    def test_sampling_falls_back_to_the_opening_run_when_several_runs_call_tools(self, run_context: RunContext):
+        """stdio can't tell which of several runs' tool calls sent a sampling request, so the opening run serves it."""
+        toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']))
+        opening_run = replace(run_context, run_id='opening')
+        first_call = replace(run_context, run_id='first')
+        toolset._session_run_context = opening_run  # pyright: ignore[reportPrivateUsage]
+        toolset._calling_run_contexts = [first_call, replace(run_context, run_id='first')]  # pyright: ignore[reportPrivateUsage]
+        assert toolset._sampling_run_context() is toolset._calling_run_contexts[-1]  # pyright: ignore[reportPrivateUsage]
+        toolset._calling_run_contexts.append(replace(run_context, run_id='second'))  # pyright: ignore[reportPrivateUsage]
+        assert toolset._sampling_run_context() is opening_run  # pyright: ignore[reportPrivateUsage]
+
     @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
     async def test_entered_connection_preserves_the_current_run_context(self, run_context: RunContext):
         """Connecting a kept-alive stdio transport without the run context gives the caller's back afterwards."""

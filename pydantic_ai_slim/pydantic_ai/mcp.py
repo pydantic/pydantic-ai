@@ -9,7 +9,7 @@ import ssl
 import warnings
 import weakref
 from abc import ABC
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -946,6 +946,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     # The run a kept-alive stdio session was opened in, while that session is open. Its connection task runs
     # without it (see `_enter_client`), so the sampling handler reads it from here instead.
     _session_run_context: RunContext[object] | None = None
+    # The runs of the tool calls in flight, one entry per call. A kept-alive stdio session's sampling handler
+    # serves a request in the run that's calling a tool when there's only one such run (see `_sampling_run_context`).
+    _calling_run_contexts: list[RunContext[object]] | None = None
     _client_options: _ClientOptions | None = None
     _auth_func: MCPAuthFunc[AgentDepsT] | None = None
     _headers_func: MCPHeadersFunc[AgentDepsT] | None = None
@@ -1638,7 +1641,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         self, name: str, args: dict[str, Any], *, metadata: dict[str, Any] | None, use_task: bool
     ) -> CallToolResult:
         """Call a tool and return its successful result, raising per `tool_error_behavior` otherwise."""
-        async with self._connected():
+        async with self._connected(), self._calling_run():
             try:
                 if use_task:
                     result = await self._call_tool_as_task(name, args, metadata)
@@ -1681,6 +1684,32 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             _raise_mcp_tool_error(_tool_error_result_message(name, result), self.tool_error_behavior)
 
         return result
+
+    @asynccontextmanager
+    async def _calling_run(self) -> AsyncIterator[None]:
+        """Record the current run as calling a tool for the duration of the call."""
+        if (run_context := get_current_run_context()) is None:
+            yield
+            return
+        if self._calling_run_contexts is None:
+            self._calling_run_contexts = []
+        self._calling_run_contexts.append(run_context)
+        try:
+            yield
+        finally:
+            self._calling_run_contexts.remove(run_context)
+
+    def _sampling_run_context(self) -> RunContext[object] | None:
+        """The run a sampling request on a kept-alive stdio session is served in.
+
+        stdio doesn't link a server's sampling request to the tool call it was sent during, so this is the run
+        calling a tool when exactly one run is, and otherwise the run that opened the session.
+        """
+        calling = self._calling_run_contexts or []
+        # A run's tool calls each get their own `RunContext`, all with the run's `run_id`.
+        if calling and len({run_context.run_id for run_context in calling}) == 1:
+            return calling[-1]
+        return self._session_run_context
 
     def _tool_error_in_group(
         self, eg: _utils.BaseExceptionGroup[BaseException]
@@ -2165,11 +2194,12 @@ def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Mod
             model_settings['stop_sequences'] = stop_sequences
 
         # A kept-alive stdio connection task calls this without a run, so the model request runs in the run
-        # that opened the session, as it does on every other connection: `ConcurrencyLimitedModel` reads it
-        # to refuse the agent's own limiter, whose slot that run holds.
+        # calling a tool on the session, or the one that opened it (see `_sampling_run_context`), as it runs in
+        # the calling run on every other connection: `ConcurrencyLimitedModel` reads it to refuse the agent's
+        # own limiter, whose slot that run holds.
         run_context = get_current_run_context()
         if run_context is None and (current_toolset := toolset_ref()) is not None:
-            run_context = current_toolset._session_run_context  # pyright: ignore[reportPrivateUsage]
+            run_context = current_toolset._sampling_run_context()  # pyright: ignore[reportPrivateUsage]
         # The server chose these `stop_sequences`, not the user, so a sampling model that ignores them doesn't warn.
         with (
             set_current_run_context(run_context),
