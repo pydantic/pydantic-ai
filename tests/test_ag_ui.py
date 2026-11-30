@@ -3919,8 +3919,10 @@ def test_dump_load_roundtrip_multiple_thinking_parts() -> None:
 def test_dump_load_roundtrip_binary_content() -> None:
     """Test round-trip for binary content in user prompts (images, documents, etc.).
 
-    An image comes back as a `BinaryImage`, as `ModelMessagesTypeAdapter` loads it.
+    A plain image `BinaryContent` comes back as a `BinaryImage`, as `ModelMessagesTypeAdapter` loads it;
+    everything else comes back unchanged.
     """
+    image = BinaryContent(data=b'raw image data', media_type='image/jpeg')
     original: list[ModelMessage] = [
         ModelRequest(
             parts=[
@@ -3928,7 +3930,7 @@ def test_dump_load_roundtrip_binary_content() -> None:
                     content=[
                         'Describe this image',
                         ImageUrl(url='https://example.com/image.png', media_type='image/png'),
-                        BinaryContent(data=b'raw image data', media_type='image/jpeg'),
+                        image,
                     ]
                 ),
             ]
@@ -3940,9 +3942,11 @@ def test_dump_load_roundtrip_binary_content() -> None:
     reloaded = AGUIAdapter.load_messages(ag_ui_msgs)
     _sync_load_bookkeeping(original, reloaded)
 
-    assert reloaded == ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(original))
-    reloaded_image = message_part(reloaded, UserPromptPart).content[2]
-    assert isinstance(reloaded_image, BinaryImage)
+    reloaded_prompt = message_part(reloaded, UserPromptPart)
+    assert isinstance(reloaded_prompt.content, list)
+    assert reloaded_prompt.content[2] == BinaryImage(data=image.data, media_type=image.media_type)
+    reloaded_prompt.content[2] = image
+    assert reloaded == original
 
 
 @pytest.mark.parametrize(
