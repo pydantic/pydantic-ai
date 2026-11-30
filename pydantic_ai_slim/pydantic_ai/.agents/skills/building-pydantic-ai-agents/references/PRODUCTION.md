@@ -14,7 +14,7 @@ Who is waiting decides the shape of the whole thing. Ask before designing.
 |---|---|---|
 | A person waiting in a web app | The agent runs inside a route of their application | [Stream to the frontend](#serve-it-to-a-frontend) and store each run's `Conversation` [in their database](#keep-conversation-state) |
 | Nobody waiting: a queue, event or schedule | A job in their task queue, or a step in their pipeline | Usually returns [structured output](./AGENTS-CORE.md) for their code to store; decide [what a crash costs](#decide-what-a-crash-costs) |
-| A person waiting in a terminal | The run lives as long as the session, so nothing to host | `Agent.to_cli()`, or `Coder` from the Harness for a coding agent; to keep a conversation past the session, loop around `agent.run()` and store the `Conversation` |
+| A person waiting in a terminal | The run lives as long as the session, so nothing to host | [Pax](https://pydantic.dev/docs/ai/pax/) runs any agent in a terminal (`pax --agent mymodule:agent`, headless with `pax -p`); `Agent.to_cli()` for your own wrapper, or [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) from the Harness for building a coding agent; to keep a conversation past the session, loop around `agent.run()` and store the `Conversation` |
 
 ## Decide what a crash costs
 
@@ -28,7 +28,7 @@ Reach for more only when one of these is true:
 
 Then there are two levels, and they are not the same:
 
-- **`StepPersistence`** (Harness) continues from the last tool-call snapshot, with no engine to run. A tool call in the ledger that never finished has an unknown outcome, so check the external system before re-running it. Snapshots hold messages only, not the usage and pending deferred calls a `Conversation` carries, so they complement storing it rather than replace it.
+- **`StepPersistence`** (Harness) continues from the last tool-call snapshot, with no engine to run. A tool call in the ledger that never finished has an unknown outcome, so check the external system before re-running it. Snapshots hold messages only, not the usage and pending deferred calls a `Conversation` carries, so they complement storing it rather than replace it. See [Step Persistence](https://pydantic.dev/docs/ai/harness/step-persistence/).
 - **Durable execution** replays completed model requests and journaled tool calls after a crash, and **re-runs the one that was in flight from its start**. So a tool with side effects has to be safe to repeat, for instance by passing an idempotency key to the API it calls. This is the point to get right: a crash mid-call is *not* covered for you. Runs on an engine the user operates, via `pydantic-ai-slim` with one engine's extra such as `[dbos]` or `[temporal]`. See [Use Durable Execution](./ORCHESTRATION-AND-INTEGRATIONS.md#use-durable-execution).
 
 ## Bound cost and runaway loops
@@ -55,10 +55,12 @@ source, never in a prompt, and never echoed into telemetry (see **Telemetry safe
 
 ## Keep conversation state
 
-Store the run's `Conversation` in the user's database; a `ConversationStore` does it for them. **A conversation ID is a key, not a credential**: check that the caller may access a conversation before loading it, and serialize concurrent updates to one conversation, with a version column or a per-conversation lock, so two instances do not continue the same stored version. This
+Store the run's `Conversation` in the user's database; a `ConversationStore` does it for them. This
 is the piece most often got wrong by re-sending a prompt instead of resuming, which repeats the tool
-calls. See [Input and History](./INPUT-AND-HISTORY.md) and **A failed run's work isn't lost** in
-`SKILL.md`.
+calls. **A conversation ID is a key, not a credential**: check that the caller may access a
+conversation before loading it, and serialize concurrent updates to one conversation, with a version
+column or a per-conversation lock, so two instances do not continue the same stored version. See
+[Input and History](./INPUT-AND-HISTORY.md) and **A failed run's work isn't lost** in `SKILL.md`.
 
 ## Human approval that resumes later
 
