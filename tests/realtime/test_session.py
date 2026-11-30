@@ -9634,7 +9634,10 @@ async def test_agent_realtime_session_tool_return_is_unwrapped(
 
 
 async def test_agent_realtime_session_tool_return_attachments_follow_as_user_content() -> None:
-    """The content of the tools a tool called goes ahead of its own, as one list of user content."""
+    """The content of the tools a tool called goes ahead of its own, as one list of user content.
+
+    Its result event carries only its own content, as a run's does.
+    """
     agent: Agent[None, str] = Agent()
 
     @agent.tool_plain
@@ -9650,8 +9653,10 @@ async def test_agent_realtime_session_tool_return_attachments_follow_as_user_con
         events = [e async for e in session]
 
     result = next(e for e in events if isinstance(e, FunctionToolResultEvent))
-    assert result.content == ['nested note', 'own note']
+    assert result.content == 'own note'
     assert conn.sent == [ToolResult(tool_call_id='tc', output='done', content=['nested note', 'own note'])]
+    request = next(message for message in session.new_messages() if isinstance(message, ModelRequest))
+    assert request.parts == [result.part, UserPromptPart(content=['nested note', 'own note'], timestamp=IsDatetime())]
 
 
 async def test_agent_realtime_session_denied_tool_returns_denial_message() -> None:
