@@ -754,10 +754,9 @@ execution; without one, the run raises `UserError` before its first request. Kee
 order of the strategies, fixed while workflows are live. Outside durable execution, and for a
 composite without such a strategy, no `id` is needed.
 
-An exception that `skip_on` or `fallback_on` handles comes back from the operation as data, so the
-composite skips or falls back as it does outside durable execution, rather than seeing the engine's
-error. When every strategy of a durable `FallbackCompaction` fails, it raises an exception whose message names the
-original type, since the original couldn't cross the durable boundary. Under Temporal the operation is an
+An exception that `skip_on` or `fallback_on` handles comes back from the operation as data and is
+raised again as its original class, so the composite skips, falls back or re-raises as it does
+outside durable execution, rather than seeing the engine's error. Under Temporal the operation is an
 activity whose run context omits `tracer` and `capabilities`, so a nested `RelevanceCompaction` or
 `SummarizingCompaction(receipts=True)` fails there, and receipts recorded inside the activity add no
 `compaction.receipt` span events.

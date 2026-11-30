@@ -24,7 +24,7 @@ except ImportError:  # pragma: lax no cover
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.compaction import (
@@ -63,9 +63,11 @@ def _history() -> list[ModelMessage]:
 _summary_calls: list[str] = []
 
 
-def _summarizer(label: str, **kwargs: Any) -> SummarizingCompaction[None]:
+def _summarizer(label: str, *, fail: bool = False, **kwargs: Any) -> SummarizingCompaction[None]:
     def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         _summary_calls.append(label)
+        if fail:
+            raise ModelHTTPError(503, label, 'unavailable')
         return ModelResponse(parts=[TextPart(f'{label} summary')])
 
     settings: dict[str, Any] = {'max_messages': 1, 'keep_messages': 1, 'preserve_first_user_message': False, **kwargs}
@@ -136,6 +138,10 @@ _cheap_tiers_only = _workflow(
     'cheap_tiers_only',
     _agent('cheap_tiers_only', TieredCompaction(tiers=[ClearToolResults()], target_tokens=1)),
 )
+_exhausted = _workflow(
+    'exhausted_fallback',
+    _agent('exhausted_fallback', FallbackCompaction([_summarizer('down', fail=True)], max_tokens=1, id='chain')),
+)
 _anonymous = _workflow(
     'anonymous_nested_summarizer',
     _agent('anonymous_nested_summarizer', TieredCompaction(tiers=[_summarizer('tier')], target_tokens=1)),
@@ -201,8 +207,45 @@ async def test_anonymous_tiers_without_durable_operations_add_no_step(dbos: DBOS
     assert operations == []
 
 
+async def test_exhausted_fallback_reraises_the_original_error_class(dbos: DBOS) -> None:
+    """The failure crosses the step as data and leaves the composite as the exception the summarizer raised."""
+    _summary_calls.clear()
+    with SetWorkflowID(str(uuid.uuid4())):
+        with pytest.raises(ModelHTTPError) as raised:
+            await _exhausted()
+    assert type(raised.value) is ModelHTTPError
+    assert (raised.value.status_code, raised.value.model_name, raised.value.body) == (503, 'down', 'unavailable')
+    assert _summary_calls == ['down']
+
+
 async def test_anonymous_composite_holding_a_summarizer_asks_for_an_id(dbos: DBOS) -> None:
+    _summary_calls.clear()
     with SetWorkflowID(str(uuid.uuid4())):
         with pytest.raises(UserError, match=r'`TieredCompaction` holds a strategy with durable operations'):
             await _anonymous()
     assert _summary_calls == []
+
+
+def test_strategy_failure_restores_the_original_exception_class():
+    """A failure recorded in a durable operation is raised again as the class the strategy raised.
+
+    A unit test because the round trip through an engine's codec only reaches the plain-exception case.
+    """
+    from pydantic_ai.exceptions import FallbackExceptionGroup, ModelHTTPError
+    from pydantic_ai_harness.compaction._nested import StrategyFailure
+
+    group = FallbackExceptionGroup('all failed', [ModelHTTPError(503, 'a', 'down'), ValueError('bad')])
+    restored = StrategyFailure.record(group).restore()
+    assert isinstance(restored, FallbackExceptionGroup)
+    assert restored.message == 'all failed'
+    assert [type(error) for error in restored.exceptions] == [ModelHTTPError, ValueError]
+    assert isinstance(http := restored.exceptions[0], ModelHTTPError) and http.status_code == 503
+
+    missing = StrategyFailure(
+        error_types=['tests.nowhere:Missing', 'builtins:ValueError'],
+        args=['bad'],
+        attributes={},
+        exceptions=[],
+        message='',
+    )
+    assert repr(missing.restore()) == "ValueError('bad')"

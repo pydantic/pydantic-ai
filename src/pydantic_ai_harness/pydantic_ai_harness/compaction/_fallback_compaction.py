@@ -17,7 +17,7 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness.compaction._background import BackgroundCompaction
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
-from pydantic_ai_harness.compaction._nested import ComposingCompaction, matches
+from pydantic_ai_harness.compaction._nested import ComposingCompaction
 from pydantic_ai_harness.compaction._pinning import reinject_pinned
 from pydantic_ai_harness.compaction._shared import (
     BackgroundOutcome,
@@ -226,9 +226,7 @@ class FallbackCompaction(ComposingCompaction[AgentDepsT]):
                 if compacted is not None:
                     return compacted
                 rejected = True
-            except Exception as error:
-                if not matches(error, self.fallback_on):
-                    raise
+            except self.fallback_on as error:
                 last_error = error
         if rejected:
             return messages

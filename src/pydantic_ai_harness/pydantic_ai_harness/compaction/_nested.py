@@ -9,6 +9,8 @@ agent. Every other strategy, receipts and all, still runs in workflow code.
 
 from __future__ import annotations
 
+import importlib
+import json
 from collections.abc import Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -37,21 +39,80 @@ class StrategyFailure:
 
     Raised inside a durable unit, the exception would reach workflow code as the engine's own error type
     (an `ActivityError` under Temporal) and be retried, so the composite could no longer match it against
-    `skip_on` or `fallback_on`.
+    `skip_on` or `fallback_on`. `restore` turns it back into an instance of the original class.
     """
 
     error_types: list[str]
-    """The qualified names of the exception's class and its bases, most specific first."""
+    """The `module:qualname` of the exception's class and its bases, most specific first."""
+
+    args: list[Any]
+    """The exception's JSON-serializable `args`."""
+
+    attributes: dict[str, Any]
+    """The exception's JSON-serializable instance attributes, like `ModelHTTPError.status_code`."""
+
+    exceptions: list[StrategyFailure]
+    """The exceptions of an exception group, like `FallbackExceptionGroup`."""
 
     message: str
+    """An exception group's message."""
+
+    @classmethod
+    def record(cls, error: BaseException) -> StrategyFailure:
+        return cls(
+            error_types=[f'{base.__module__}:{base.__qualname__}' for base in type(error).__mro__[:-2]],
+            args=[arg for arg in error.args if _is_json(arg)],
+            attributes={key: value for key, value in vars(error).items() if _is_json(value)},
+            exceptions=[cls.record(inner) for inner in _group_exceptions(error)],
+            message=error.message if isinstance(error, BaseExceptionGroup) else '',
+        )
+
+    def restore(self) -> Exception:
+        """An instance of the recorded class, or of its nearest base that can be rebuilt."""
+        for name in self.error_types:
+            cls = _exception_class(name)
+            if cls is None:
+                continue
+            if issubclass(cls, BaseExceptionGroup):
+                return cls(self.message, [failure.restore() for failure in self.exceptions])
+            error = cls.__new__(cls)
+            Exception.__init__(error, *self.args)
+            vars(error).update(self.attributes)
+            return error
+        return Exception(*self.args)  # pragma: no cover
 
 
-class RecordedStrategyError(Exception):
-    """A nested strategy's exception, raised again in workflow code from its recorded `StrategyFailure`."""
+def _group_exceptions(error: BaseException) -> list[BaseException]:
+    if not isinstance(error, BaseExceptionGroup):
+        return []
+    group: BaseExceptionGroup[BaseException] = error  # pyright: ignore[reportUnknownVariableType]
+    return list(group.exceptions)
 
-    def __init__(self, failure: StrategyFailure) -> None:
-        super().__init__(f'{failure.error_types[0]}: {failure.message}')
-        self.failure = failure
+
+def _dispatches(ctx: RunContext[Any], capability_id: str | None) -> bool:
+    """Whether the run installed a durable dispatcher for *capability_id*'s `compact_strategy` operation."""
+    # Read like `durable_operation_dispatch` does, tolerating a stand-in context that has no dispatchers.
+    operations: dict[tuple[str, str], object] | None = getattr(ctx, '_durable_operations', None)
+    return operations is not None and capability_id is not None and (capability_id, 'compact_strategy') in operations
+
+
+def _is_json(value: object) -> bool:
+    try:
+        json.dumps(value)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _exception_class(name: str) -> type[Exception] | None:
+    module_name, _, qualname = name.partition(':')
+    try:
+        value: object = importlib.import_module(module_name)
+        for attribute in qualname.split('.'):
+            value = getattr(value, attribute)
+    except (ImportError, AttributeError):
+        return None
+    return value if isinstance(value, type) and issubclass(value, Exception) else None
 
 
 def _is_composite(
@@ -59,26 +120,6 @@ def _is_composite(
 ) -> TypeIs[ComposingCompaction[AgentDepsT]]:
     # The union input lets the guard keep the type parameter, which a plain `isinstance` loses to `Unknown`.
     return isinstance(strategy, ComposingCompaction)
-
-
-def _qualified_name(cls: type) -> str:
-    return f'{cls.__module__}.{cls.__qualname__}'
-
-
-def error_type_name(error: Exception) -> str:
-    """The qualified name of the exception *error* stands for, a recorded one's original included."""
-    if isinstance(error, RecordedStrategyError):
-        return error.failure.error_types[0]
-    return _qualified_name(type(error))
-
-
-def matches(error: Exception, types: tuple[type[Exception], ...]) -> bool:
-    """Whether *error* is one of *types*, or a recorded exception that was."""
-    if isinstance(error, types):
-        return True
-    return isinstance(error, RecordedStrategyError) and any(
-        _qualified_name(cls) in error.failure.error_types for cls in types
-    )
 
 
 class ComposingCompaction(AbstractCapability[AgentDepsT]):
@@ -116,8 +157,9 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
     ) -> list[ModelMessage]:
         """Compact with the nested strategy at *index*, through a durable operation when it has its own.
 
-        With *handle_errors*, an exception from `_handled_errors` raised in the operation comes back as a
-        `RecordedStrategyError`, which `matches` the same types.
+        With *handle_errors*, an exception from `_handled_errors` raised in the operation comes back as data
+        and is raised again here as its original class. Without a durable dispatcher for the operation the
+        strategy runs inline, as it would outside durable execution.
         """
         strategy = self._nested_strategies()[index]
         route = _route.get()
@@ -128,11 +170,11 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
                 return await strategy.compact(messages, ctx)
             finally:
                 _route.reset(token)
-        if not has_durable_operations(strategy):
+        if not has_durable_operations(strategy) or not _dispatches(ctx, root.id):
             return await strategy.compact(messages, ctx)
         result = await root._compact_strategy(ctx, list(path), messages, handle_errors)
         if isinstance(result, StrategyFailure):
-            raise RecordedStrategyError(result)
+            raise result.restore()
         return result
 
     @durable_operation('compact_strategy')
@@ -154,4 +196,4 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
         try:
             return await strategy.compact(messages, ctx)
         except handled as error:
-            return StrategyFailure([_qualified_name(cls) for cls in type(error).__mro__[:-2]], str(error))
+            return StrategyFailure.record(error)

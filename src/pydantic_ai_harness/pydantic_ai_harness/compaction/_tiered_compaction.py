@@ -12,7 +12,7 @@ from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, Unexpe
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
-from pydantic_ai_harness.compaction._nested import ComposingCompaction, error_type_name, matches
+from pydantic_ai_harness.compaction._nested import ComposingCompaction
 from pydantic_ai_harness.compaction._pinning import reinject_pinned
 from pydantic_ai_harness.compaction._receipts import (
     drain_receipts,
@@ -267,22 +267,12 @@ class TieredCompaction(ComposingCompaction[AgentDepsT]):
         try:
             compacted = await self._compact_nested(index, messages, ctx, handle_errors=bool(skip_on))
             receipts = drain_receipts()
-        except Exception as error:
-            if not matches(error, skip_on):
-                raise
+        except skip_on as error:
             strategy = type(self.tiers[index]).__name__
-            error_type = error_type_name(error)
             record_failed_compaction(
-                ctx,
-                strategy=strategy,
-                skipped='tier_failed',
-                error_type=error_type,
-                messages=messages,
-                tokenizer=self.tokenizer,
+                ctx, strategy=strategy, skipped='tier_failed', error=error, messages=messages, tokenizer=self.tokenizer
             )
-            _logger.warning(
-                '`TieredCompaction` skipped its `%s` tier, which raised %s', strategy, error_type.rpartition('.')[2]
-            )
+            _logger.warning('`TieredCompaction` skipped its `%s` tier, which raised %s', strategy, type(error).__name__)
             return None
         finally:
             reset_receipt_scope(token)

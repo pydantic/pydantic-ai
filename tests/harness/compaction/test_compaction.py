@@ -889,6 +889,30 @@ class TestFallbackCompaction:
         assert result == deterministic.compact.return_value
         deterministic.compact.assert_awaited_once()
 
+    async def test_exhausted_summarizer_reraises_its_own_error_on_an_agent(self):
+        """Without durable execution, the summarizer's `ModelAPIError` leaves the chain as itself."""
+
+        def fail(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            raise ModelAPIError('summarizer', 'rejected history')
+
+        agent = Agent(
+            TestModel(),
+            capabilities=[
+                FallbackCompaction(
+                    [
+                        SummarizingCompaction(
+                            model=FunctionModel(fail), keep_messages=1, preserve_first_user_message=False
+                        )
+                    ],
+                    max_tokens=1,
+                )
+            ],
+        )
+
+        with pytest.raises(ModelAPIError, match='rejected history') as raised:
+            await agent.run('next', message_history=[_user('first'), _assistant('reply')])
+        assert type(raised.value) is ModelAPIError
+
     def test_with_focus_updates_only_supported_strategies(self):
         summarizer = SummarizingCompaction(max_messages=1)
         sliding = SlidingWindowCompaction(max_messages=1)
