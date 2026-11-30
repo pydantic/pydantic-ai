@@ -2,6 +2,8 @@ from __future__ import annotations as _annotations
 
 import os
 import warnings
+from collections.abc import Iterator
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TypeAlias, overload
@@ -22,6 +24,8 @@ from pydantic_ai.providers._bedrock_model_names import split_bedrock_model_id
 from pydantic_ai.providers._model_deprecations import ANTHROPIC_MODEL_DEPRECATIONS
 
 from .._json_schema import JsonSchema, JsonSchemaTransformer
+from .._json_schema_keywords import Subschema, iter_subschemas
+from .._utils import is_str_dict
 
 try:
     from anthropic import (
@@ -343,7 +347,36 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
     - Removes unsupported constraints (minLength, pattern, etc.)
     - Moves removed constraints to description field
     - Removes title and $schema fields
+
+    It keeps only `$defs`, so with `strict=True` a root draft-07 `definitions` that a `$ref` points into is moved
+    under `$defs` first.
     """
+
+    def __init__(self, schema: JsonSchema, *, strict: bool | None = None):
+        # `transform_schema()` keeps only `$defs`: it moves draft-07 `definitions`, where zod v4 and `pydantic.v1` put
+        # subschemas, into the description, leaving the `$ref`s into them pointing at nothing. Anthropic also rejects a
+        # strict schema that has both keys. So `definitions` that a `$ref` outside them points into go under `$defs`,
+        # and an entry whose name `$defs` already uses gets a fresh `<name>_<n>`. Unreferenced `definitions` are left
+        # to `transform_schema()`, which Anthropic accepts, while an untyped entry under `$defs` would make it raise.
+        definitions = schema.get('definitions')
+        outside = {key: value for key, value in schema.items() if key != 'definitions'}
+        defs = outside.get('$defs', {})
+        if strict is True and is_str_dict(definitions) and is_str_dict(defs) and any(_refs_into_definitions(outside)):
+            defs = dict(defs)
+            targets: dict[str, str] = {}
+            for name, definition in definitions.items():
+                target, suffix = name, 1
+                while target in defs or (target != name and target in definitions):
+                    target, suffix = f'{name}_{suffix}', suffix + 1
+                defs[target] = definition
+                targets[name] = target
+            schema = deepcopy({**outside, '$defs': defs})
+            for node, ref in _refs_into_definitions(schema):
+                token, slash, rest = ref.removeprefix(_DEFINITIONS_REF_PREFIX).partition('/')
+                name = token.replace('~1', '/').replace('~0', '~')
+                target = targets.get(name, name).replace('~', '~0').replace('/', '~1')
+                node['$ref'] = f'#/$defs/{target}{slash}{rest}'
+        super().__init__(schema, strict=strict)
 
     def walk(self) -> JsonSchema:
         schema = super().walk()
@@ -386,6 +419,23 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
         if self.strict is True:
             _const_to_typed_enum(schema)
         return schema
+
+
+_DEFINITIONS_REF_PREFIX = '#/definitions/'
+
+
+def _refs_into_definitions(schema: Subschema) -> Iterator[tuple[dict[str, object], str]]:
+    """Each node under `schema` whose `$ref` points into root `definitions`, and that `$ref`.
+
+    A `$ref` in data like `examples` is skipped.
+    """
+    pending: list[Subschema] = [schema]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            if isinstance(ref := node.get('$ref'), str) and ref.startswith(_DEFINITIONS_REF_PREFIX):
+                yield node, ref
+            pending.extend(iter_subschemas(node))
 
 
 def _const_to_typed_enum(schema: JsonSchema) -> None:

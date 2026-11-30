@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 import pytest
 from pydantic import BaseModel, Field, JsonValue
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, DeferredToolRequests, ExternalToolset, RunContext, ToolDefinition
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelResponse, ThinkingPart
 from pydantic_ai.output import NativeOutput
@@ -168,6 +168,63 @@ def test_strict_tools_incompatible_schema_not_auto_enabled(allow_model_requests:
     # because the schema wasn't transformed, it keeps the pydantic constraint
     assert tools[0]['input_schema']['properties']['username']['minLength'] == 3
     assert betas is OMIT
+
+
+async def test_strict_tool_draft07_definitions(
+    allow_model_requests: None, anthropic_model: ANTHROPIC_MODEL_FIXTURE, request_capture: RequestCapture
+):
+    """A strict tool's draft-07 `definitions` go out under `$defs`, where its `$ref`s resolve.
+
+    `transform_schema()` keeps only `$defs`, and Anthropic rejects a `$ref` into `definitions` it moved into the
+    description with a 400. `pydantic.v1` and zod v4, through the MCP TypeScript SDK, write `definitions`.
+    """
+    address = {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': ['city']}
+    tool = ToolDefinition(
+        name='save_addresses',
+        description='Save the home and work addresses.',
+        parameters_json_schema={
+            'type': 'object',
+            'properties': {'home': {'$ref': '#/definitions/Address'}, 'work': {'$ref': '#/definitions/Address'}},
+            'required': ['home', 'work'],
+            'definitions': {'Address': address},
+        },
+        strict=True,
+    )
+    agent = Agent(
+        anthropic_model('claude-haiku-4-5', capture=True),
+        toolsets=[ExternalToolset([tool])],
+        output_type=[str, DeferredToolRequests],
+    )
+
+    result = await agent.run('Save my addresses: I live in Paris and work in Berlin.')
+
+    assert request_capture.body('/v1/messages')['tools'] == snapshot(
+        [
+            {
+                'name': 'save_addresses',
+                'description': 'Save the home and work addresses.',
+                'input_schema': {
+                    '$defs': {
+                        'Address': {
+                            'type': 'object',
+                            'properties': {'city': {'type': 'string'}},
+                            'additionalProperties': False,
+                            'required': ['city'],
+                        }
+                    },
+                    'type': 'object',
+                    'properties': {'home': {'$ref': '#/$defs/Address'}, 'work': {'$ref': '#/$defs/Address'}},
+                    'additionalProperties': False,
+                    'required': ['home', 'work'],
+                },
+                'strict': True,
+            }
+        ]
+    )
+    assert isinstance(result.output, DeferredToolRequests)
+    assert [(call.tool_name, call.args_as_dict()) for call in result.output.calls] == snapshot(
+        [('save_addresses', {'home': {'city': 'Paris'}, 'work': {'city': 'Berlin'}})]
+    )
 
 
 # =============================================================================

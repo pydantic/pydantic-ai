@@ -435,6 +435,79 @@ def test_strict_true_draft07_definitions():
     )
 
 
+def test_strict_true_draft07_definitions_name_collision():
+    """With strict=True, a `definitions` entry named like a `$defs` entry moves under a fresh name, and its `$ref`s follow.
+
+    Anthropic rejects a strict schema that has both `$defs` and `definitions`, so they can't stay apart. The fresh
+    name skips names `definitions` itself uses, and a JSON pointer `$ref` into an entry keeps its path.
+    """
+    schema = {
+        'type': 'object',
+        'properties': {
+            'count': {'$ref': '#/$defs/W'},
+            'point': {'$ref': '#/definitions/W'},
+            'label': {'$ref': '#/definitions/W/properties/x'},
+            'flag': {'$ref': '#/definitions/W_1'},
+        },
+        'required': ['count', 'point', 'label', 'flag'],
+        '$defs': {'W': {'type': 'integer'}},
+        'definitions': {
+            'W': {'type': 'object', 'properties': {'x': {'type': 'string'}}, 'required': ['x']},
+            'W_1': {'type': 'boolean'},
+        },
+    }
+
+    transformed = AnthropicJsonSchemaTransformer(schema, strict=True).walk()
+
+    assert transformed == snapshot(
+        {
+            '$defs': {
+                'W': {'type': 'integer'},
+                'W_2': {
+                    'type': 'object',
+                    'properties': {'x': {'type': 'string'}},
+                    'additionalProperties': False,
+                    'required': ['x'],
+                },
+                'W_1': {'type': 'boolean'},
+            },
+            'type': 'object',
+            'properties': {
+                'count': {'$ref': '#/$defs/W'},
+                'point': {'$ref': '#/$defs/W_2'},
+                'label': {'$ref': '#/$defs/W_2/properties/x'},
+                'flag': {'$ref': '#/$defs/W_1'},
+            },
+            'additionalProperties': False,
+            'required': ['count', 'point', 'label', 'flag'],
+        }
+    )
+
+
+def test_strict_true_unreferenced_draft07_definitions():
+    """With strict=True, a root `definitions` that no `$ref` outside it points into is left to `transform_schema()`.
+
+    It moves into the description, which Anthropic accepts. Under `$defs`, its untyped entry would make
+    `transform_schema()` raise.
+    """
+    schema = {
+        'type': 'object',
+        'properties': {'name': {'type': 'string'}},
+        'required': ['name'],
+        'definitions': {'Anything': {}, 'Alias': {'$ref': '#/definitions/Anything'}},
+    }
+
+    assert AnthropicJsonSchemaTransformer(schema, strict=True).walk() == snapshot(
+        {
+            'type': 'object',
+            'properties': {'name': {'type': 'string'}},
+            'additionalProperties': False,
+            'required': ['name'],
+            'description': "{definitions: {'Anything': {}, 'Alias': {'$ref': '#/definitions/Anything'}}}",
+        }
+    )
+
+
 @pytest.mark.parametrize('strict', [False, None])
 def test_draft07_definitions_kept_without_strict(strict: bool | None):
     """Without strict=True, a root draft-07 `definitions` is left as written."""
