@@ -5964,6 +5964,9 @@ class ModelResponse:
     duration: timedelta | None = field(default=None, compare=False, repr=False)
     """How long the model took to produce this response: from sending the request until the response was complete.
 
+    It includes preparing the request, like downloading a file URL that is sent inline rather than fetched by the
+    provider, so a large file can add time spent on the network rather than on the model.
+
     For a streamed response, it's measured up to the last event the provider sent, so a consumer that is slow to
     finish reading the stream doesn't add to it. Time a consumer, like a slow `event_stream_handler`, spends on an
     earlier event does count, as the provider's stream isn't read while it waits. It covers only this response's own
