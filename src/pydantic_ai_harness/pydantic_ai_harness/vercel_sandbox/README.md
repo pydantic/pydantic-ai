@@ -125,7 +125,7 @@ later = agent.run_sync('Which capability would you add next, and where would it 
 
 The ref holds the sandbox's name and no credentials, so the process that reattaches needs credentials for the same Vercel project. Pass `workspace='new'` to start a fresh sandbox even when the message history names one.
 
-`image`, `vcpus`, `persistent`, and `execution_time_limit` only shape a new sandbox; `working_dir` and `env` apply to every command, including after you reattach. A new sandbox gets `working_dir` created for it; on an attached sandbox it must already exist, or commands fail with `WorkspaceError`.
+`image`, `vcpus`, `persistent`, and `execution_time_limit` only shape a new sandbox; `working_dir`, `env`, `authority` and `path_authority` apply to every run, including after you reattach. A new sandbox gets `working_dir` created for it; on an attached sandbox it must already exist, or commands fail with `WorkspaceError`.
 
 A run leaves a backend you built open. Call `await backend.aclose()` when you are done with it: that closes the client it opened from the environment, not the sandbox, and a later operation opens a new one. A `client=` you passed is never closed.
 
@@ -215,6 +215,8 @@ A ref names a sandbox by its name in your Vercel project, and attaching or `dest
 | `execution_time_limit` | Seconds a new sandbox's session runs before Vercel stops it, ending any command still running. Default: `2700` (45 minutes), the most Vercel's Hobby plan allows; Pro and Enterprise plans allow up to `86400`. |
 | `working_dir` | Absolute directory commands start in and relative paths resolve against. Default: `None`, the sandbox's own (`/vercel/sandbox`); set a project directory, or use relative paths for portable code. Created on a new sandbox; on an attached sandbox it must already exist. |
 | `env` | Environment variables every command gets. Default: `None`. Nothing from your machine's environment reaches the sandbox. |
+| `authority` | Who wrote the sandbox's files. A capability that puts a file's text in the prompt gives it no more [authority](https://pydantic.dev/docs/ai/core-concepts/workspace-custom/#workspace-authority) than this. Default: `'operator'`, your own files. Use `'user'` for the user's files, and `'none'` for files nobody on your side wrote, such as a cloned third-party repository. |
+| `path_authority` | Levels for some directories and files, overriding `authority` under them. The longest matching path wins. Paths are in the sandbox, relative to the working directory or absolute, and `~` isn't expanded. Default: `None`. |
 
 The backend runs on the asyncio event loop only; under Trio it raises `UserError`.
 

@@ -63,6 +63,7 @@ OPT_OUT: dict[str, dict[str, str]] = {
     'Permissions': {'remembered': 'The approvals remembered during runs, not configuration.'},
     'PlaywrightBrowser': {'storage_state': 'Session credentials, which `from_spec` keeps out of specs.'},
     'StackOne': {'auth': 'A credential, which `from_spec` keeps out of specs.'},
+    'VercelSandbox': {'client': _RUNTIME_ONLY},
 }
 
 _DISAGREEMENT = 'https://github.com/pydantic/pydantic-ai/issues/13979'
