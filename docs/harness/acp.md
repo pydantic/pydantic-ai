@@ -26,19 +26,18 @@ Serve a Pydantic AI agent inside editors and terminal UIs such as [Zed](https://
 ```mermaid
 flowchart TB
     accTitle: ACP: serve an agent to Zed and other editors
-    accDescr: The editor launches the script and sends session/new with cwd and session/prompt to run_acp_stdio. The adapter runs session_config to root tools at cwd, calls agent.run, and streams text and tool calls back as session/update. When a tool call requires approval, run_acp_stdio sends session/request_permission to the editor; an approved call runs on the agent, and a rejected call is blocked.
+    accDescr: The editor sends session/new with cwd and session/prompt to run_acp_stdio, which runs session_config to root tools at cwd, calls agent.run, and streams text, diffs, and tool calls back to the editor as session/update. When the agent pauses on a pending tool call, run_acp_stdio sends session/request_permission to the editor; the editor allows the call back to run_acp_stdio to resume the run, or rejects it as a blocked tool call.
     editor["Editor<br/>Zed or ACP client"]:::external
     acp["run_acp_stdio<br/>session_config roots<br/>tools at cwd"]:::capability
     agent(["Agent<br/>agent.run()"])
-    approval["session/request_permission<br/>user approves or rejects"]:::capability
     rejected["tool call rejected"]:::blocked
     editor -->|"session/new (cwd),<br/>session/prompt"| acp
     acp -->|"session/update<br/>(text, diffs, tool calls)"| editor
-    acp <-->|"agent.run,<br/>text & tool calls"| agent
-    agent -->|"pending tool call"| approval
-    approval <-->|"prompt user"| editor
-    approval -->|"allow"| agent
-    approval -.-x|"reject"| rejected
+    acp <-->|"agent.run(),<br/>text & tool calls"| agent
+    agent -->|"pending tool call"| acp
+    acp -->|"session/request_permission"| editor
+    editor -->|"allow"| acp
+    editor -.-x|"reject"| rejected
     classDef capability stroke:#E520E9,stroke-width:2px
     classDef external stroke:#0E9C86,stroke-width:2px
     classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
