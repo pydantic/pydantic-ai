@@ -524,13 +524,14 @@ mapping built where you build it and emits exactly this `anyOf`-of-`const`s sche
 ## Behavior Annotations {#behavior-annotations}
 
 You can declare what a tool _does to the world_ using [`ToolAnnotations`][pydantic_ai.tools.ToolAnnotations],
-a small set of behavior hints mirroring the [MCP `ToolAnnotations`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool) vocabulary, plus `long_running`:
+a small set of behavior hints mirroring the [MCP `ToolAnnotations`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool) vocabulary, plus `long_running` and `model_facing`:
 
 - `read_only`: the tool does not modify its environment.
 - `destructive`: the tool may perform destructive updates (only meaningful when not `read_only`).
 - `idempotent`: calling the tool repeatedly with the same arguments has no additional effect (only meaningful when not `read_only`).
 - `open_world`: the tool interacts with an "open world" of external entities (e.g. a web search), rather than a closed domain (e.g. a memory store).
 - `long_running`: the tool typically takes seconds or more to complete. MCP has no equivalent, so tools from an MCP server never set it.
+- `model_facing`: the tool exists to give the model something it has to receive itself (tool definitions, instructions, a screenshot to look at), so it only does its job when the model calls it and sees the result directly. MCP has no equivalent, so tools from an MCP server never set it. Pydantic AI sets it on `search_tools` and `load_capability`, and [Code Mode](harness/code-mode.md) keeps such tools as direct tool calls instead of moving them into `run_code`.
 
 ```python {title="tool_annotations.py"}
 from pydantic_ai import Agent, ToolAnnotations

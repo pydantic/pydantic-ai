@@ -131,8 +131,8 @@ CodeMode(tools=lambda ctx, td: td.name != 'dangerous_tool')
 CodeMode(tools={'code_mode': True})
 ```
 
-Framework control tools, undiscovered deferred tools, `requires_approval=True` and external tools,
-native fallbacks, and other code-execution tools stay native, including `Shell`'s `run_command` and `start_command` (so the model never quotes
+Tools annotated [`model_facing=True`](https://pydantic.dev/docs/ai/tools-toolsets/tools/#behavior-annotations) (such as `search_tools`, `load_capability`, and `ComputerUse`'s `computer`, whose results the model has to see itself),
+undiscovered deferred tools, `requires_approval=True` and external tools, native fallbacks, and other code-execution tools stay native, including `Shell`'s `run_command` and `start_command` (so the model never quotes
 shell inside Python) and `CapabilityCreation`'s `author_capability` (its argument is a whole
 module); their other tools, such as `read_file`, are folded in. To fold a code-execution tool
 anyway, set `FOLD_INTO_CODE_MODE` (`'fold_into_code_mode'`, from `pydantic_ai_harness.code_mode`) to

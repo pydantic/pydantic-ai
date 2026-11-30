@@ -506,7 +506,7 @@ class Tool(Generic[ToolAgentDepsT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
-            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running, model-facing) describing
                 what the tool does to the world. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Defaults to None (no timeout).
@@ -754,7 +754,7 @@ class KindedToolDecorator(Protocol[_DecoratorDepsT, _KindArgsT_co, _KindContentT
 
 @dataclass(repr=False, kw_only=True)
 class ToolAnnotations:
-    """Hints describing how a tool behaves, mirroring the [MCP `ToolAnnotations`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool) vocabulary, plus `long_running`.
+    """Hints describing how a tool behaves, mirroring the [MCP `ToolAnnotations`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool) vocabulary, plus `long_running` and `model_facing`.
 
     They state the tool author's intent so that capabilities (permission safelists, mutation tracking,
     staleness/checkpointing) can reason about what a tool does to the world without pattern-matching tool
@@ -792,6 +792,15 @@ class ToolAnnotations:
 
     Consumers such as realtime sessions, durable execution engines, and UIs may act on it when it's set. MCP has
     no equivalent hint, so it's never set on tools loaded from an MCP server.
+    """
+
+    model_facing: bool | None = None
+    """If `True`, the tool exists to give the model something it has to receive itself (tool definitions, instructions, a screenshot to look at).
+
+    The tool then only does its job when the model calls it and sees the result directly, so consumers that run
+    tools on the model's behalf, such as code that calls tools, should leave it to the model. Pydantic AI sets it on
+    the `search_tools` and `load_capability` tools. MCP has no equivalent hint, so it's never set on tools loaded
+    from an MCP server.
     """
 
     __repr__ = _utils.dataclasses_no_defaults_repr
@@ -865,7 +874,7 @@ class ToolDefinition:
     """
 
     annotations: ToolAnnotations | None = None
-    """Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] describing what this tool does to the world (read-only, destructive, idempotent, open-world, long-running).
+    """Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] describing what this tool does to the world (read-only, destructive, idempotent, open-world, long-running, model-facing).
 
     They're never sent to the model. They let capabilities reason
     about tool behavior instead of pattern-matching tool names. Populated from a tool's MCP `ToolAnnotations`
