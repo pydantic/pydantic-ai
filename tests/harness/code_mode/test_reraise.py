@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from functools import partial
-from typing import Any
 
 import pytest
 from pydantic_monty import AsyncMonty
@@ -27,7 +26,7 @@ class _Diverged(Exception):
     ids=['awaited', 'gathered', 'sequential', 'never-awaited'],
 )
 async def test_reraise_error_ends_the_feed(code: str, sequential: bool) -> None:
-    async def dispatch(name: str, kwargs: dict[str, Any]) -> Any:
+    async def dispatch(name: str, kwargs: dict[str, object]) -> object:
         raise _Diverged
 
     async with AsyncMonty() as pool:
@@ -46,7 +45,7 @@ async def test_reraise_error_does_not_replace_cancellation() -> None:
     """A never-awaited call's error must not turn a cancelled feed into a failed one."""
     waiting = asyncio.Event()
 
-    async def dispatch(name: str, kwargs: dict[str, Any]) -> Any:
+    async def dispatch(name: str, kwargs: dict[str, object]) -> object:
         if name == 'lookup':
             raise _Diverged
         waiting.set()
@@ -65,7 +64,7 @@ async def test_reraise_error_does_not_replace_cancellation() -> None:
 async def test_reraise_error_replaces_an_ordinary_failure() -> None:
     """A diverged replay outranks the snippet's own error, which would otherwise become a model retry."""
 
-    async def dispatch(name: str, kwargs: dict[str, Any]) -> Any:
+    async def dispatch(name: str, kwargs: dict[str, object]) -> object:
         raise _Diverged
 
     async with AsyncMonty() as pool:
