@@ -10,8 +10,8 @@ from typing import Literal
 
 import anyio
 
-from pydantic_ai import RunContext
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, on_event
+from pydantic_ai import AgentRunResult, RunContext
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRunHandler, on_event
 from pydantic_ai_harness.ask_user import AskUserAnsweredEvent, AskUserRequestedEvent
 from pydantic_ai_pax.plugins import (
     NoSettings,
@@ -75,16 +75,24 @@ class _QuestionNotice(AbstractCapability[None]):
 
     plugin: 'NotificationsPlugin'
 
+    async def wrap_run(self, ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[object]:
+        try:
+            return await handler()
+        finally:
+            # A cancelled run's open questions get no answered event.
+            if self.plugin.questions.pop(ctx.run_id, None):
+                self.plugin.report()
+
     @on_event(AskUserRequestedEvent)
     async def _asked(self, ctx: RunContext[None], event: AskUserRequestedEvent) -> None:
-        self.plugin.questions.add(event.request.id)
+        self.plugin.questions.setdefault(ctx.run_id, set()).add(event.request.id)
         self.plugin.report()
         if self.plugin.local:
             await notify(QUESTION)
 
     @on_event(AskUserAnsweredEvent)
     async def _answered(self, ctx: RunContext[None], event: AskUserAnsweredEvent) -> None:
-        self.plugin.questions.discard(event.request_id)
+        self.plugin.questions.get(ctx.run_id, set()).discard(event.request_id)
         self.plugin.report()
 
 
@@ -101,7 +109,8 @@ class NotificationsPlugin(Plugin):
         # A remote process cannot address the local desktop notification service.
         self.local = host.console.is_terminal and not (os.environ.get('SSH_CONNECTION') or os.environ.get('SSH_TTY'))
         self.turns = 0
-        self.questions: set[str] = set()
+        self.questions: dict[str | None, set[str]] = {}
+        """The open questions of each run, by run ID."""
         self.at_rest = status_report('idle')
         """What to report once no turn is open: `idle`, or how the last turn ended."""
         self.written: str | None = None
@@ -109,7 +118,7 @@ class NotificationsPlugin(Plugin):
 
     def report(self) -> None:
         """Report the session's current state."""
-        if self.questions:
+        if any(self.questions.values()):
             self._write(status_report('blocked', kind='question', message=QUESTION))
         elif self.turns:
             self._write(status_report('working'))
@@ -137,7 +146,6 @@ class NotificationsPlugin(Plugin):
     async def on_turn_end(self, event: TurnEnd) -> None:
         self.turns = max(self.turns - 1, 0)
         if not self.turns:
-            self.questions.clear()
             self.at_rest = _AT_REST[event.outcome]
         self.report()
         if self.local and event.outcome != 'cancelled':

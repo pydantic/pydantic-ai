@@ -485,7 +485,8 @@ The default-enabled `notifications` plugin (`pydantic_ai_pax.builtin_plugins.not
 sends desktop notifications and reports the session's state to the terminal. It
 observes `session_start`, `turn_start`, `turn_end`, and `session_end`, and
 contributes one capability that observes `AskUserRequestedEvent` and
-`AskUserAnsweredEvent`. It registers no tools or instructions and has no plugin
+`AskUserAnsweredEvent`. That capability also wraps each run, so a cancelled
+run's open questions, which get no answered event, end with it. It registers no tools or instructions and has no plugin
 settings. Its messages contain only generic status text, never conversation
 content or errors.
 

@@ -20,9 +20,18 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
 from pydantic_ai_pax.app import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins import notifications
+from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import PluginHost, SessionEnd, TurnEnd, TurnOutcome, TurnStart, load_plugin
+from pydantic_ai_pax.plugins import (
+    PluginHost,
+    SessionEnd,
+    SessionStart,
+    TurnEnd,
+    TurnOutcome,
+    TurnStart,
+    load_plugin,
+)
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 
 _REPORT = re.compile(r'\x1b\]7501;([^\x07\x1b]*)(?:\x1b\\|\x07)')
@@ -136,8 +145,9 @@ async def test_status_report_session_lifecycle(tmp_path: Path, sent: list[str]) 
 async def test_status_report_unload_clears(sent: list[str]) -> None:
     output = io.StringIO()
     plugin = load_plugin(notifications.NotificationsPlugin, host(output=output))
+    await plugin.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings()))
     await plugin.dispatch(SessionEnd(reason='exit'))
-    assert reports(output) == [{'state': 'clear', 'app': 'pax'}]
+    assert reports(output) == [{'state': 'idle', 'app': 'pax'}, {'state': 'clear', 'app': 'pax'}]
 
 
 async def test_overlapping_turns_report_working_until_the_last_ends(sent: list[str]) -> None:
@@ -154,30 +164,60 @@ async def test_overlapping_turns_report_working_until_the_last_ends(sent: list[s
     assert reports(output) == [WORKING, error]
 
 
+async def _ask_twice(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+    """Ask two questions in one response, then finish."""
+    if len(messages) > 1:
+        yield 'done'
+        return
+    question = {'question': 'secret question', 'header': 'Secret', 'options': [{'label': 'Yes'}, {'label': 'No'}]}
+    arguments = json.dumps({'questions': [question]})
+    yield {n: DeltaToolCall(name='ask_user_question', json_args=arguments, tool_call_id=f'q{n}') for n in (1, 2)}
+
+
 async def test_questions_report_blocked_until_the_last_is_answered(sent: list[str]) -> None:
     output = io.StringIO()
     plugin = load_plugin(notifications.NotificationsPlugin, host(output=output))
+    seen: list[list[dict[str, str]]] = []
 
     async def answer(request: AskUserRequest) -> AskUserResponse:
+        seen.append(reports(output))
         return AskUserResponse(cancelled=True)
 
-    async def ask_twice(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        if len(messages) > 1:
-            yield 'done'
-            return
-        question = {'question': 'secret question', 'header': 'Secret', 'options': [{'label': 'Yes'}, {'label': 'No'}]}
-        arguments = json.dumps({'questions': [question]})
-        yield {n: DeltaToolCall(name='ask_user_question', json_args=arguments, tool_call_id=f'q{n}') for n in (1, 2)}
-
     agent = Agent(
-        FunctionModel(stream_function=ask_twice),
+        FunctionModel(stream_function=_ask_twice),
         deps_type=type(None),
         capabilities=[AskUser(answerer=answer), *plugin.capabilities],
     )
     await plugin.dispatch(TurnStart(text='private prompt'))
     await agent.run('private prompt')
+    # Both questions are open before either is answered, so answering the first must not report `working`.
+    assert seen == [[WORKING, QUESTION], [WORKING, QUESTION]]
     assert reports(output) == [WORKING, QUESTION, WORKING]
     assert 'secret' not in output.getvalue()
+
+
+async def test_cancelled_run_ends_its_questions(sent: list[str]) -> None:
+    """A cancelled run emits no answered event, so its questions end with the run."""
+    output = io.StringIO()
+    plugin = load_plugin(notifications.NotificationsPlugin, host(output=output))
+    asked = anyio.Event()
+
+    async def answer(request: AskUserRequest) -> AskUserResponse:
+        asked.set()
+        await anyio.sleep_forever()
+        raise AssertionError('unreachable')  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(stream_function=_ask_twice),
+        deps_type=type(None),
+        capabilities=[AskUser(answerer=answer), *plugin.capabilities],
+    )
+    await plugin.dispatch(TurnStart(text='foreground'))
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(agent.run, 'private prompt')
+        await asked.wait()
+        tasks.cancel_scope.cancel()
+    assert reports(output) == [WORKING, QUESTION, WORKING]
 
 
 async def test_question_notifies_before_answerer(sent: list[str]) -> None:
