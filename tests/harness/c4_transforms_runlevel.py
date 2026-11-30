@@ -3,7 +3,7 @@
 `test_history_transformations.py` merges `RUN_LEVEL_TRANSFORMS` into its registry, so each one runs every case and
 probe through the same three checks as the cheap transforms there. Each one turns the case's native history into the
 history a real run would go on with. Two rerun the case: the fallback switch with the primary model failing from its
-second request, and the history processor through a `ProcessHistory` capability. The other three apply the real
+second request, and the history processor through a `ProcessHistory` capability. The other four apply the real
 compaction strategy or provider trim to the native history, with a `RunContext` of their own. Not VCR tests: every
 model here is a `FunctionModel`, and the provider trim runs offline.
 """
@@ -36,7 +36,14 @@ from pydantic_ai.models.function import (
 )
 from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness.compaction import CompactionReceiptPart, SlidingWindowCompaction, SummarizingCompaction
+from pydantic_ai_harness.compaction import (
+    CompactionReceiptPart,
+    ResetCompaction,
+    ResetNoticePart,
+    SlidingWindowCompaction,
+    SummarizingCompaction,
+)
+from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 
 from ..append_only import OneCallPerResponse, drain_events
 from .test_capability_routes import RouteRun, _built  # pyright: ignore[reportPrivateUsage]
@@ -105,6 +112,17 @@ async def _sliding_window(native: RouteRun, directory: Path) -> list[ModelMessag
     return await SlidingWindowCompaction[None](keep_messages=1, receipts=True).compact(
         list(native.messages), _context()
     )
+
+
+async def _reset(native: RouteRun, directory: Path) -> list[ModelMessage]:
+    """`ResetCompaction` keeping only the newest message, with its notice pointing at an in-memory work log."""
+    reset = ResetCompaction[None](WorkLog[None](InMemoryWorkLogStore()), keep_messages=1)
+    return await reset.compact(list(native.messages), _context())
+
+
+def is_reset_notice(part: ModelRequestPart) -> bool:
+    """The reset's notice: the application's own note about the clearing, not cleared content."""
+    return isinstance(part, ResetNoticePart)
 
 
 # --- compaction_part -----------------------------------------------------------------------------------------------
@@ -185,6 +203,14 @@ RUN_LEVEL_TRANSFORMS: dict[Transformation, Transform] = {
             'pydantic_ai_harness.compaction._sliding_window_compaction.SlidingWindowCompaction._without_receipts',
             'pydantic_ai_harness.compaction._sliding_window_compaction.SlidingWindowCompaction._dropped_messages',
         ),
+    ),
+    'reset': Transform(
+        'reset',
+        _reset,
+        drops=_not_standing_prompt,
+        creates_part=is_reset_notice,
+        notes=is_reset_notice,
+        functions=('pydantic_ai_harness.compaction._reset_compaction.ResetCompaction.compact',),
     ),
     'compaction_part': Transform(
         'compaction_part',

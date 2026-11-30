@@ -82,6 +82,7 @@ Transformation = Literal[
     'model_fallback_switch',  # run-level: fallback at request k, history compared with the native run
     'summarizing',  # SummarizingCompaction (harness)
     'sliding_window',  # SlidingWindowCompaction (harness)
+    'reset',  # ResetCompaction (harness)
     'compaction_part',  # Anthropic's compaction block kept as a CompactionPart, and the trim around it (offline)
     'history_processor',  # a `ProcessHistory` processor that returns a rebuilt copy
     'type_adapter',  # ModelMessagesTypeAdapter dump/load (also in C1; kept here for the registry)
@@ -624,10 +625,9 @@ TRANSFORM_EXEMPT: dict[str, str] = {
     ),
     **dict.fromkeys(
         [
-            'pydantic_ai_harness.compaction._reset_compaction.ResetCompaction.compact',
             'pydantic_ai_harness.compaction._reset_compaction.without_reset_parts',
         ],
-        _PENDING,
+        'PENDING: `reset` never reaches it: it runs only when an earlier reset is in the history',
     ),
     **dict.fromkeys(
         [

@@ -14,7 +14,7 @@ from pathlib import Path
 from pydantic_ai import RunContext
 from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, SystemPromptPart
 
-from .c4_transforms_runlevel import is_receipt, rebuilt, run_with_processor
+from .c4_transforms_runlevel import is_receipt, is_reset_notice, rebuilt, run_with_processor
 from .test_capability_routes import PROBES, _native  # pyright: ignore[reportPrivateUsage]
 from .test_history_transformations import TRANSFORMS, NativeRun, Signature, Transformation, signature
 
@@ -62,6 +62,15 @@ async def test_the_sliding_window_keeps_the_newest_messages(tmp_path: Path) -> N
     assert native.messages[0] in output and output[-1] == native.messages[-1]
     assert native.messages[1] not in output and native.messages[2] not in output
     assert any(is_receipt(part) for message in output if isinstance(message, ModelRequest) for part in message.parts)
+
+
+async def test_reset_clears_down_to_a_notice(tmp_path: Path) -> None:
+    """The tool call and its result are cleared, and a notice points the model at its work log."""
+    native, output = await _transformed('reset', tmp_path)
+    assert native.messages[1] not in output and native.messages[2] not in output
+    assert any(
+        is_reset_notice(part) for message in output if isinstance(message, ModelRequest) for part in message.parts
+    )
 
 
 async def test_the_provider_trim_cuts_at_the_compaction_block(tmp_path: Path) -> None:
