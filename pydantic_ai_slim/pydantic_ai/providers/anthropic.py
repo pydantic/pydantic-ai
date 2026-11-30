@@ -2,7 +2,7 @@ from __future__ import annotations as _annotations
 
 import os
 import warnings
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import timedelta
@@ -361,7 +361,12 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
         definitions = schema.get('definitions')
         outside = {key: value for key, value in schema.items() if key != 'definitions'}
         defs = outside.get('$defs', {})
-        if strict is True and is_str_dict(definitions) and is_str_dict(defs) and any(_refs_into_definitions(outside)):
+        if (
+            strict is True
+            and is_str_dict(definitions)
+            and is_str_dict(defs)
+            and any(self._refs_into_definitions(outside, definitions))
+        ):
             defs = dict(defs)
             targets: dict[str, str] = {}
             for name, definition in definitions.items():
@@ -371,12 +376,30 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
                 defs[target] = definition
                 targets[name] = target
             schema = deepcopy({**outside, '$defs': defs})
-            for node, ref in _refs_into_definitions(schema):
-                token, slash, rest = ref.removeprefix(_DEFINITIONS_REF_PREFIX).partition('/')
-                name = token.replace('~1', '/').replace('~0', '~')
-                target = targets.get(name, name).replace('~', '~0').replace('/', '~1')
-                node['$ref'] = f'#/$defs/{target}{slash}{rest}'
+            for node, name, rest in self._refs_into_definitions(schema, definitions):
+                target = targets[name].replace('~', '~0').replace('/', '~1')
+                node['$ref'] = f'#/$defs/{target}{rest}'
         super().__init__(schema, strict=strict)
+
+    @staticmethod
+    def _refs_into_definitions(
+        schema: Subschema, definitions: Mapping[str, object]
+    ) -> Iterator[tuple[dict[str, object], str, str]]:
+        """Each node under `schema` whose `$ref` points into an entry of root `definitions`.
+
+        Yields the node, the entry's name, and the rest of the `$ref`'s JSON pointer past the entry. A `$ref` in data
+        like `examples` is skipped, and so is one to a name `definitions` doesn't have, which would otherwise bind to a
+        `$defs` entry of that name.
+        """
+        pending: list[Subschema] = [schema]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, dict):
+                if isinstance(ref := node.get('$ref'), str) and ref.startswith('#/definitions/'):
+                    token, slash, rest = ref.removeprefix('#/definitions/').partition('/')
+                    if (name := token.replace('~1', '/').replace('~0', '~')) in definitions:
+                        yield node, name, f'{slash}{rest}'
+                pending.extend(iter_subschemas(node))
 
     def walk(self) -> JsonSchema:
         schema = super().walk()
@@ -419,23 +442,6 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
         if self.strict is True:
             _const_to_typed_enum(schema)
         return schema
-
-
-_DEFINITIONS_REF_PREFIX = '#/definitions/'
-
-
-def _refs_into_definitions(schema: Subschema) -> Iterator[tuple[dict[str, object], str]]:
-    """Each node under `schema` whose `$ref` points into root `definitions`, and that `$ref`.
-
-    A `$ref` in data like `examples` is skipped.
-    """
-    pending: list[Subschema] = [schema]
-    while pending:
-        node = pending.pop()
-        if isinstance(node, dict):
-            if isinstance(ref := node.get('$ref'), str) and ref.startswith(_DEFINITIONS_REF_PREFIX):
-                yield node, ref
-            pending.extend(iter_subschemas(node))
 
 
 def _const_to_typed_enum(schema: JsonSchema) -> None:

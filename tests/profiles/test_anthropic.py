@@ -439,7 +439,8 @@ def test_strict_true_draft07_definitions_name_collision():
     """With strict=True, a `definitions` entry named like a `$defs` entry moves under a fresh name, and its `$ref`s follow.
 
     Anthropic rejects a strict schema that has both `$defs` and `definitions`, so they can't stay apart. The fresh
-    name skips names `definitions` itself uses, and a JSON pointer `$ref` into an entry keeps its path.
+    name skips names `definitions` itself uses, and a JSON pointer `$ref` into an entry keeps its path. A `$ref` to a
+    name `definitions` doesn't have is left as written, rather than bound to the `$defs` entry of that name.
     """
     schema = {
         'type': 'object',
@@ -448,9 +449,10 @@ def test_strict_true_draft07_definitions_name_collision():
             'point': {'$ref': '#/definitions/W'},
             'label': {'$ref': '#/definitions/W/properties/x'},
             'flag': {'$ref': '#/definitions/W_1'},
+            'gone': {'$ref': '#/definitions/V'},
         },
-        'required': ['count', 'point', 'label', 'flag'],
-        '$defs': {'W': {'type': 'integer'}},
+        'required': ['count', 'point', 'label', 'flag', 'gone'],
+        '$defs': {'W': {'type': 'integer'}, 'V': {'type': 'number'}},
         'definitions': {
             'W': {'type': 'object', 'properties': {'x': {'type': 'string'}}, 'required': ['x']},
             'W_1': {'type': 'boolean'},
@@ -470,6 +472,7 @@ def test_strict_true_draft07_definitions_name_collision():
                     'required': ['x'],
                 },
                 'W_1': {'type': 'boolean'},
+                'V': {'type': 'number'},
             },
             'type': 'object',
             'properties': {
@@ -477,9 +480,10 @@ def test_strict_true_draft07_definitions_name_collision():
                 'point': {'$ref': '#/$defs/W_2'},
                 'label': {'$ref': '#/$defs/W_2/properties/x'},
                 'flag': {'$ref': '#/$defs/W_1'},
+                'gone': {'$ref': '#/definitions/V'},
             },
             'additionalProperties': False,
-            'required': ['count', 'point', 'label', 'flag'],
+            'required': ['count', 'point', 'label', 'flag', 'gone'],
         }
     )
 
