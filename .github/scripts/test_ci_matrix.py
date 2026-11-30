@@ -302,6 +302,17 @@ def test_ci_runs_on_the_merge_queue_without_cancelling_it():
         assert _render(cancel_in_progress, {'github': {'event_name': event_name}}) is cancels
 
 
+def test_merge_groups_stop_a_matrix_at_its_first_failed_leg():
+    """A merge group's `cancel-after-` job acts once the whole matrix has finished, so its legs must fail fast."""
+    jobs = _mapping(_workflow()['jobs'])
+    matrix_jobs = [name for name in jobs if 'strategy' in _mapping(jobs[name])]
+    assert matrix_jobs
+    for name in matrix_jobs:
+        fail_fast = _mapping(_mapping(jobs[name])['strategy'])['fail-fast']
+        for event_name, stops in (('merge_group', True), ('pull_request', False), ('push', False)):
+            assert _render(fail_fast, {'github': {'event_name': event_name}}) is stops, (name, event_name)
+
+
 @pytest.mark.parametrize('route', ROUTES)
 @pytest.mark.parametrize('job_name', REDUCED_JOBS)
 def test_pull_requests_run_a_subset_of_the_full_matrix(job_name: str, route: str):

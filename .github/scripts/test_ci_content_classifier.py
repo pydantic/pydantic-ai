@@ -46,10 +46,6 @@ BenchmarkJob = TypedDict('BenchmarkJob', {'needs': str, 'if': str})
 ConditionalJob = TypedDict('ConditionalJob', {'if': str})
 
 
-class JobStrategy(TypedDict, total=False):
-    strategy: dict[str, object]
-
-
 class DependentJob(TypedDict, total=False):
     needs: str | list[str]
 
@@ -64,7 +60,6 @@ DEPENDENT_JOB_ADAPTER: TypeAdapter[DependentJob] = TypeAdapter(DependentJob)
 JOB_ADAPTER: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
 SERVICES_ADAPTER: TypeAdapter[dict[str, dict[str, object]]] = TypeAdapter(dict[str, dict[str, object]])
 STRING_ADAPTER: TypeAdapter[str] = TypeAdapter(str)
-STRATEGY_ADAPTER: TypeAdapter[JobStrategy] = TypeAdapter(JobStrategy)
 
 
 def _workflow(path: Path = WORKFLOW) -> Workflow:
@@ -775,10 +770,6 @@ def test_merge_group_cancels_the_run_once_a_job_check_needs_fails():
                 'run': 'gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"',
             }
         ]
-        # A companion acts once its whole job has finished, so a matrix stops at its first failed leg.
-        strategy = STRATEGY_ADAPTER.validate_python(jobs[name]).get('strategy')
-        if strategy is not None:
-            assert strategy.get('fail-fast') == "${{ github.event_name == 'merge_group' }}", name
 
 
 def test_live_service_images_daily_runs_the_ci_jobs_on_their_floating_tags():
