@@ -4590,7 +4590,7 @@ class BaseToolCallPart(Generic[ArgsT_co]):
                 return {INVALID_JSON_KEY: self.args}
             if isinstance(e, TypeError):
                 # `from_json` raises `TypeError` on a str holding a lone surrogate, which isn't valid UTF-8.
-                raise ValueError('args hold a lone surrogate, which is not valid UTF-8') from e
+                raise ValueError('`args` holds a lone surrogate, which is not valid UTF-8') from e
             raise
 
     def args_as_json_str(self) -> str:
