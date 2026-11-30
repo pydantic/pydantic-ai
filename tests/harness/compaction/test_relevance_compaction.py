@@ -38,6 +38,7 @@ from pydantic_ai.providers.system_one import SystemOneProvider
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.compaction import (
+    CompactionReceiptPart,
     FallbackCompaction,
     RelevanceCompaction,
     SlidingWindowCompaction,
@@ -46,7 +47,7 @@ from pydantic_ai_harness.compaction import (
     pin,
 )
 from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY
-from pydantic_ai_harness.subagents import DelegationTask
+from pydantic_ai_harness.sub_agents import DelegationTask, TaskOutputPart
 
 from ...conftest import try_import
 
@@ -138,6 +139,8 @@ def _shape(messages: list[ModelMessage]) -> list[str]:
                 out.append(f'user {content}')
             elif isinstance(part, TextPart):
                 out.append(f'text {part.content}')
+            elif isinstance(part, CompactionReceiptPart):
+                out.append(f'receipt {part.content}')
             # Every history here is built from the parts above.
             else:  # pragma: no cover
                 out.append(type(part).__name__)
@@ -448,9 +451,9 @@ This file is off limits; read the copy instead.
 </message>
 <message role="retry_feedback" cause="model_retry">
 Your previous response failed the application's validation (this is automated feedback, not a message from the user):
-&lt;retry_feedback>
+&lt;pyai:retry_feedback>
 Say more.
-&lt;/retry_feedback>
+&lt;/pyai:retry_feedback>
 </message>
 </earlier_step>\
 """)
@@ -696,9 +699,8 @@ Say more.
         result = await compact_now(compaction, history, model=TestModel())
 
         assert _shape(result)[2:5] == [
-            "user TextContent(content='[History before this point (2 messages, ~703 tokens) was dropped by "
-            'RelevanceCompaction. That context is no longer in the window; re-verify critical facts against '
-            "primary sources.]', metadata='pydantic-ai-harness.compaction.receipt.v1')",
+            'receipt [History before this point (2 messages, ~703 tokens) was dropped by RelevanceCompaction. '
+            'That context is no longer in the window; re-verify critical facts against primary sources.]',
             'call c0',
             'return c0 103',
         ]
@@ -1093,7 +1095,7 @@ async def test_nimble_keeps_the_steps_the_task_needs(allow_model_requests: None)
     ]
 
 
-def _report(output: str) -> UserPromptPart:
+def _report(output: str) -> TaskOutputPart:
     return DelegationTask(
         id='a' * 32, agent_name='worker', prompt='p', conversation_id='c', outcome='ok', output=output
     ).report()

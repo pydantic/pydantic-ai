@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from dataclasses import KW_ONLY, dataclass, field
 from typing import Literal
 
 from pydantic_ai import Agent
+from pydantic_ai._framing import second_model_prompt
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
@@ -31,8 +31,9 @@ from pydantic_ai.tools import (
 from .._judge import (
     JudgeAnswer,
     SerializableToolSelector,
+    ask_claimed,
     claim_offset_limits,
-    claim_request,
+    judge_span,
     reported_confidence,
     tool_call_prompt,
 )
@@ -109,7 +110,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         question='Could this destroy data, spend money, or leak secrets?',
     )
     agent = Agent(
-        'anthropic:claude-fable-5-1',
+        'anthropic:claude-fable-5-2',
         capabilities=[reviewer],
         output_type=[str, DeferredToolRequests],
     )
@@ -160,7 +161,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             name='approval_reviewer',
             deps_type=type(None),
             instructions=_REVIEWER_INSTRUCTIONS.format(question=self.question),
-            output_type=Literal['yes', 'no', 'unsure'],
+            output_type=JudgeAnswer,
         )
         # The reviewer's prompt carries the call's arguments, so it must not inherit global
         # instrumentation that could ignore the host agent's content or opt-out settings.
@@ -236,13 +237,6 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         does not receive happens here, in orchestration context. Only the prompt crosses into `_ask`.
         """
         args = call.args_as_dict()
-        attributes: dict[str, str | bool | float] = {
-            'approval_reviewer.tool': call.tool_name,
-            'approval_reviewer.tool_call_id': call.tool_call_id,
-        }
-        if ctx.trace_include_content:
-            attributes['approval_reviewer.arguments'] = json.dumps(args, default=str)
-
         prompt = tool_call_prompt(
             ctx.messages,
             call.tool_name,
@@ -250,23 +244,8 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             include_conversation=self.include_conversation,
             conversation_window=self.conversation_window,
         )
-        with ctx.tracer.start_as_current_span('review tool approval', attributes=attributes) as span:
-            answer: JudgeAnswer | None = None
-            confidence: float | None = None
-            try:
-                claim_request(ctx)
-                try:
-                    answer, confidence = await self._ask(ctx, prompt)
-                finally:
-                    ctx.usage.requests -= 1
-            except Exception as error:
-                if span.is_recording():
-                    span.set_attribute('approval_reviewer.model_result', 'error')
-                    span.set_attribute('approval_reviewer.error.type', type(error).__name__)
-            else:
-                if span.is_recording():
-                    span.set_attribute('approval_reviewer.model_result', answer)
-
+        with judge_span(ctx, 'review tool approval', 'approval_reviewer', call, args) as span:
+            answer, confidence = await ask_claimed(ctx, span, 'approval_reviewer', lambda: self._ask(ctx, prompt))
             review = ApprovalReview(
                 tool_name=call.tool_name,
                 tool_call_id=call.tool_call_id,
@@ -288,9 +267,10 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         answer is reused instead of the model being asked, and paid for, again. The run's limits
         are raised by the request `_review_call` claimed, which is already counted in `usage`.
         """
-        result = await self._reviewer.run(
-            prompt,
-            usage=ctx.usage,
-            usage_limits=claim_offset_limits(ctx.usage_limits),
-        )
+        with second_model_prompt():
+            result = await self._reviewer.run(
+                prompt,
+                usage=ctx.usage,
+                usage_limits=claim_offset_limits(ctx.usage_limits),
+            )
         return result.output, reported_confidence(result.response.provider_details)

@@ -17,12 +17,16 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from contextlib import contextmanager
+from datetime import timedelta
 from typing import Any, cast
 
 from pydantic import TypeAdapter
 from pydantic_core import to_jsonable_python
+from temporalio import activity
+from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError, ApplicationError
 
+from ..._unsupported_settings import raised_for_fallback
 from ...exceptions import (
     ModelAPIError,
     ModelConnectionError,
@@ -33,10 +37,13 @@ from ...exceptions import (
     ModelServerError,
     ModelUnavailableError,
     RetryModelRequest,
+    UnexpectedModelBehavior,
+    UnsupportedSettingWarning,
     UserError,
     _CategorizedHTTPError,  # pyright: ignore[reportPrivateUsage]
 )
 from ...messages import ModelResponse
+from .._retry_after import model_error_retry_after
 from .._utils import mark_streamed_before_failing, streamed_before_failing
 
 _DETAILS_KEY = 'pydantic_ai_model_error'
@@ -49,6 +56,9 @@ _response_adapter: TypeAdapter[ModelResponse] = TypeAdapter(ModelResponse)
 
 _RETRY_MODEL_REQUEST_KEY = 'pydantic_ai_retry_model_request'
 """Marks the `ApplicationError` detail that holds a `RetryModelRequest`'s model name."""
+
+_UNSUPPORTED_SETTING_KEY = 'pydantic_ai_unsupported_setting'
+"""Marks the `ApplicationError` detail that holds the message of an `UnsupportedSettingWarning` raised for `fallback_on`."""
 
 
 def _encode(error: ModelAPIError) -> dict[str, Any] | None:
@@ -131,33 +141,76 @@ def model_errors_as_application_errors(
 ) -> Generator[None]:
     """In a model activity, raise a model error as an `ApplicationError` the workflow can rebuild it from.
 
+    So is an `UnsupportedSettingWarning` a model raised for a `fallback_on` that names it, never retried; one a
+    warnings filter raised fails the activity as before.
+
     The `ApplicationError`'s `type` is what a retry policy's `non_retryable_error_types` matches; see
     `_retry_policy_type`. An error that is an instance of one of the `non_retryable` classes is raised as a
     non-retryable `ApplicationError`, so Temporal fails the activity without retrying it whatever the retry
-    policy says.
+    policy says. A retryable error's `retry_after`, which the provider asked for with a `Retry-After` header or
+    the like, is the `ApplicationError`'s `next_retry_delay`, up to the retry policy's `maximum_interval`, so
+    Temporal waits that long before the next attempt rather than the retry policy's backoff; see `_next_retry_delay`.
     """
     try:
         yield
     except ModelAPIError as error:
-        # Checked here, where the error's class is the same as in the workflow, so the workflow can
-        # count on rebuilding whatever it receives. Anything that can't cross fails as it always did,
-        # with only the non-retryable flag added if it has to be marked.
-        try:
-            encoded = _encode(error)
-        except Exception:
-            encoded = None
-        details: tuple[dict[str, Any], ...] = ()
-        if encoded is not None and _decode(encoded) is not None:
-            detail: dict[str, Any] = {_DETAILS_KEY: encoded}
-            if (streamed := streamed_before_failing(error)) is not None:
-                detail[_STREAMED_KEY] = _response_adapter.dump_python(streamed, mode='json')
-            details = (detail,)
+        details = _crossing_details(error)
         retryable = not isinstance(error, non_retryable)
-        if retryable and not details:
+        next_retry_delay = _next_retry_delay(error) if retryable else None
+        if retryable and not details and next_retry_delay is None:
             raise
         raise ApplicationError(
-            str(error), *details, type=_retry_policy_type(error), non_retryable=not retryable
+            str(error),
+            *details,
+            type=_retry_policy_type(error),
+            non_retryable=not retryable,
+            next_retry_delay=next_retry_delay,
         ) from error
+    except UnsupportedSettingWarning as warning:
+        # One a warnings filter turned into an error fails the activity as it always did.
+        if not raised_for_fallback(warning):
+            raise
+        # Raised instead of emitted for a `fallback_on` that names it, before anything is sent, so another attempt
+        # at the same model would raise it again.
+        raise ApplicationError(
+            str(warning),
+            {_UNSUPPORTED_SETTING_KEY: str(warning)},
+            type=UnsupportedSettingWarning.__name__,
+            non_retryable=True,
+        ) from warning
+
+
+def _crossing_details(error: ModelAPIError) -> tuple[dict[str, Any], ...]:
+    """The `ApplicationError` details the workflow rebuilds `error` from, or none if it can't cross.
+
+    Checked here, where the error's class is the same as in the workflow, so the workflow can count on rebuilding
+    whatever it receives. Anything that can't cross fails as it always did, with only the non-retryable flag or the
+    retry delay added if it has one.
+    """
+    try:
+        encoded = _encode(error)
+    except Exception:
+        return ()
+    if encoded is None or _decode(encoded) is None:
+        return ()
+    detail: dict[str, Any] = {_DETAILS_KEY: encoded}
+    if (streamed := streamed_before_failing(error)) is not None:
+        detail[_STREAMED_KEY] = _response_adapter.dump_python(streamed, mode='json')
+    return (detail,)
+
+
+def _next_retry_delay(error: ModelAPIError) -> timedelta | None:
+    """The delay before the next attempt for a provider's `retry_after`, capped at the retry policy's `maximum_interval`.
+
+    Temporal waits a `next_retry_delay` instead of the interval its retry policy computes, so the policy's
+    `maximum_interval` would no longer bound the wait. Capping at it keeps a long `Retry-After`, or one too large for
+    a `timedelta`, from parking the activity longer than the policy ever would. Outside an activity, the cap is the
+    default policy's.
+    """
+    policy = (activity.info().retry_policy if activity.in_activity() else None) or RetryPolicy()
+    maximum_interval = policy.maximum_interval or policy.initial_interval * 100
+    delay = model_error_retry_after(error, maximum=maximum_interval.total_seconds())
+    return None if delay is None else timedelta(seconds=delay)
 
 
 _ERROR_CATEGORIES = (
@@ -182,9 +235,18 @@ def _retry_policy_type(error: ModelAPIError) -> str:
     error, including a subclass of a category defined outside `pydantic_ai.exceptions` (like an adapter-specific
     error), reports its own class name, which is what Temporal would have used for the raw exception. The workflow
     still rebuilds the error as its own class.
+
+    A response the model layer couldn't use, like a
+    [`ModelEmptyResponseError`][pydantic_ai.exceptions.ModelEmptyResponseError] or
+    [`ModelInvalidResponseError`][pydantic_ai.exceptions.ModelInvalidResponseError], is also an
+    `UnexpectedModelBehavior`, and reports that name, which `with_non_retryable_errors` adds to every retry policy.
+    So Temporal doesn't retry it as often as the policy allows (by default, without limit), and the workflow rebuilds
+    it for the agent's `ModelFallback` or retry capability to handle, as they run in the workflow.
     """
     if type(error).__module__ != ModelAPIError.__module__:
         return type(error).__name__
+    if isinstance(error, UnexpectedModelBehavior):
+        return UnexpectedModelBehavior.__name__
     if isinstance(error, ModelHTTPError):
         return 'ModelHTTPError'
     if isinstance(error, _ERROR_CATEGORIES):
@@ -196,6 +258,7 @@ def _retry_policy_type(error: ModelAPIError) -> str:
 def rebuilt_model_errors() -> Generator[None]:
     """In the workflow, re-raise a model error a model activity failed with as its original type.
 
+    An `UnsupportedSettingWarning` raised as an error is re-raised as itself too, for `ModelFallback`'s `fallback_on`.
     Any other activity failure, including one from an error that wasn't a model error, is raised
     unchanged.
     """
@@ -208,11 +271,13 @@ def rebuilt_model_errors() -> Generator[None]:
         raise
 
 
-def _rebuild(application_error: ApplicationError) -> ModelAPIError | None:
+def _rebuild(application_error: ApplicationError) -> ModelAPIError | UnsupportedSettingWarning | None:
     details = application_error.details
     if not details or not isinstance(details[0], dict):
         return None
     detail = cast(dict[str, Any], details[0])
+    if isinstance(message := detail.get(_UNSUPPORTED_SETTING_KEY), str):
+        return UnsupportedSettingWarning(message)
     encoded = detail.get(_DETAILS_KEY)
     if not isinstance(encoded, dict):
         return None

@@ -11,7 +11,24 @@ Run your agent's commands and file edits in an isolated [Vercel Sandbox](https:/
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
-![The model calls Coder, Shell or FileSystem tools such as run_command and edit_file. VercelSandbox's get_workspace hook gives the run a Vercel sandbox as ctx.workspace, so each command and file operation goes over the Vercel API, authenticated with VERCEL_OIDC_TOKEN or VERCEL_TOKEN, and runs in the sandbox's Firecracker microVM; output comes back to the tool. The first use creates the sandbox, its WorkspaceRef is saved in the message history and on the result, a later run reattaches with it and resumes a stopped persistent sandbox, and destroy(ref) destroys it.](../img/harness/vercel-sandbox.svg)
+```mermaid
+flowchart TB
+    accTitle: Vercel Sandbox: your agent's commands run in a Vercel sandbox
+    accDescr: On your machine, the model calls Coder, Shell or FileSystem tools like run_command. Via ctx.workspace, VercelSandbox's get_workspace hands the run a Vercel sandbox over the Vercel API with VERCEL_OIDC_TOKEN or VERCEL_TOKEN, and commands run in its Firecracker microVM. Later runs reattach with the WorkspaceRef in the message history or result.workspace.ref, resuming a stopped persistent sandbox, and destroy(ref) destroys it.
+    subgraph machine["Your machine"]
+        model(["model"])
+        tools["Coder, Shell or<br/>FileSystem tools,<br/>such as run_command"]
+        ref["WorkspaceRef<br/>in the message history,<br/>result.workspace.ref"]
+        vercel["VercelSandbox()<br/>get_workspace hands<br/>the run a Vercel sandbox"]:::capability
+    end
+    sandbox["Vercel sandbox<br/>a Firecracker microVM,<br/>created on first use,<br/>destroyed by destroy(ref)"]:::external
+    model <-->|"tool call, result"| tools
+    tools -->|"ctx.workspace"| vercel
+    ref -.->|"a later run reattaches,<br/>resuming a stopped sandbox"| vercel
+    vercel <-->|"Vercel API,<br/>VERCEL_OIDC_TOKEN<br/>or VERCEL_TOKEN"| sandbox
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+```
 
 ## Install
 

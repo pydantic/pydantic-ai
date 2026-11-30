@@ -10,17 +10,33 @@ search, find, create, and inspect -- all scoped to a single `root_dir` in the
 run's workspace. Every path is resolved, symlinks included, and
 containment-checked before any I/O, and access is filtered through allow, deny, and read-only glob patterns.
 
-[Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/filesystem/)
+[Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/file_system/)
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
-![The model calls FileSystem tools such as read_file, write_file and edit_file. Before any I/O, each path is resolved with symlinks, checked to stay inside root_dir, and matched against the allowed, denied and read-only patterns; only then does the tool touch the workspace. Four example calls show a read that succeeds, a write to .env rejected as read-only, a read of /etc/passwd rejected as outside root_dir, and an edit announced as a FileChangeRequestEvent that a listener can cancel.](../img/harness/filesystem.svg)
+```mermaid
+flowchart TB
+    accTitle: FileSystem: file tools bounded by one directory
+    accDescr: The model calls FileSystem tools such as read_file, write_file and edit_file, which before any I/O resolve the path, check it is inside root_dir and match the patterns. They reject calls outside root_dir, denied or writing to a read-only path and pass allowed ones to the workspace root_dir/. Before a change your listener gets FileChangeRequestedEvent and can call cancel(reason).
+    model(["model"])
+    tools["FileSystem()<br/>read_file, write_file,<br/>edit_file and more"]:::capability
+    checks["resolve the path, check<br/>it is inside root_dir,<br/>match the patterns"]:::capability
+    rejected["outside root_dir,<br/>denied, or a write<br/>to a read-only path"]:::blocked
+    workspace["workspace<br/>root_dir/"]
+    listener["your listener<br/>can call cancel(reason)"]
+    model <-->|"tool call, result"| tools
+    tools -->|"before any I/O"| checks
+    checks -.-x|"rejects"| rejected
+    checks -->|"allowed"| workspace
+    checks -.->|"FileChangeRequestedEvent<br/>before a change"| listener
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
 
 ## The problem
 
 Letting an agent touch the filesystem directly is risky: path traversal
-(`../../etc/passwd`), clobbering `.git`, or leaking `.env` secrets. Hand-rolling the guards around every tool call is
-repetitive and easy to get subtly wrong.
+(`../../etc/passwd`), clobbering `.git`, or leaking `.env` secrets.
 
 `FileSystem` centralizes those guards. It exposes one bounded toolset so you
 configure the boundary once and reuse it across agents.
@@ -67,7 +83,7 @@ where it can't run commands, they walk its files instead, as `find_files` and
 
 | Tool | Purpose |
 |---|---|
-| `read_file` | Read a text file with line numbers and a content hash. An image (PNG, JPEG, GIF, WebP) or PDF up to 5 MB is returned as the file itself, so a model that takes files sees it; other binary files are described by size, media type and their first 64 bytes in hex. Supports `offset`/`limit` paging, at most `max_read_lines` lines per call; with `max_read_chars`, the whole result (header and hint included) fits the cap unless the cap is smaller than the header and hint themselves, the window ends on the last complete line that fits, and the continuation hint names the first line not shown. A file over 64 MiB is described by its size, not read. |
+| `read_file` | Read a text file with line numbers and a content hash. An image (PNG, JPEG, GIF, WebP), PDF or video (MP4, QuickTime, WebM, FLV, MPEG, WMV, 3GP) up to 5 MB is returned as the file itself, so a model that takes that kind of file sees it, and a model that doesn't gets a note in its place. With `max_image_side` set (`Coder` sets 1024), a larger image is downscaled to fit first. Other binary files are described by size, media type and their first 64 bytes in hex. Supports `offset`/`limit` paging, where `offset` is the 1-indexed line to start from, at most `max_read_lines` lines per call; with `max_read_chars`, the whole result (header and hint included) fits the cap unless the cap is smaller than the header and hint themselves, the window ends on the last complete line that fits, and the continuation hint names the first line not shown. A file over 64 MiB is described by its size, not read. |
 | `write_file` | Create or overwrite a file. Optional `expected_hash` rejects stale writes (optimistic concurrency). |
 | `edit_file` | Exact-string replacement: one `old_text`/`new_text` pair, or a `replacements` batch applied in order. Each `old_text` must match exactly once; a batch is checked in memory and written only if every replacement matches. Optional `expected_hash`. |
 | `list_directory` | List a directory's entries with type indicators and sizes. |
@@ -82,7 +98,15 @@ An explicitly unavailable run workspace fails at run start with its configured r
 
 Missing paths (including directories passed to `read_file`) return `Path not found: <path>` as a tool result, so repeated lookups do not exhaust the model's tool retry budget. Invalid arguments still request a retry.
 
-For remote workspaces, use the file tools (`grep`, `find_files`, `read_file`) rather than `cat` through a shell. Install `rg` and `git` in the sandbox image for fast searches; installing `rg` on the agent host does not install it in a remote workspace. For large or generated trees, use Shell with `rg -n 'pattern' path` and cap its output. Without `rg`, command-capable POSIX workspaces use one in-sandbox git/grep/find command for `grep`, `list_files`, and `search_files` (after an initial `rg` probe). Filesystem-only and read-only workspaces use slower, bounded file walks in Python, whose regex engine has no time limit, so they refuse a regex that repeats a repeating group, such as `(a+)+`: that shape can take exponential time. A bounded repeat of a bounded group, such as `([0-9]{1,3}[.]){3}`, is allowed. The check is a heuristic for that shape, not a time limit: other slow shapes, such as overlapping alternatives (`(a|aa)+`) or runs of quantifiers (`a*a*a*a*b`), still run. The POSIX fallback honors nested `.gitignore` in repositories and search-root `.ignore` with git available; nested `.ignore` rules are not applied by the POSIX fallback, and rg-specific regex features require `rg`. Without git, the POSIX fallback cannot apply ignore files. With git, it also searches files git tracks even though `.gitignore` lists them, which `rg` skips. The first search that falls back in a workspace logs one debug message saying so. An explicitly named file is searched even when ignored. Searches report output and result caps rather than presenting partial results as complete. A file a search cannot read (with `rg`, a directory too) is skipped, and a note at the end of the result names it and the reason.
+For remote workspaces, use the file tools (`grep`, `find_files`, `read_file`) rather than `cat` through a shell. Install `rg` and `git` in the sandbox image for fast searches; installing `rg` on the agent host does not install it in a remote workspace. For large or generated trees, use Shell with `rg -n 'pattern' path` and cap its output.
+
+Without `rg`, command-capable POSIX workspaces use one in-sandbox git/grep/find command for `grep`, `list_files`, and `search_files` (after an initial `rg` probe).
+
+Filesystem-only and read-only workspaces use slower, bounded file walks in Python. They match the regex with a linear-time engine (pydantic-core's Rust regex), so no pattern, such as `(a+)+$` or `a*a*a*a*b`, can stall the run. That engine doesn't support some of Python's syntax, such as lookarounds (`(?=`, `(?<!`), backreferences (`\1`), `\Z`, atomic groups and possessive quantifiers, and limits how large a compiled pattern can be, so such a pattern is refused there with a message asking the model to rewrite it.
+
+The POSIX fallback honors nested `.gitignore` in repositories and search-root `.ignore` with git available; nested `.ignore` rules are not applied by the POSIX fallback, and rg-specific regex features require `rg`. Without git, the POSIX fallback cannot apply ignore files. With git, it also searches files git tracks even though `.gitignore` lists them, which `rg` skips. The first search that falls back in a workspace logs one debug message saying so.
+
+An explicitly named file is searched even when ignored. Searches report output and result caps rather than presenting partial results as complete. A file a search cannot read (with `rg`, a directory too) is skipped, and a note at the end of the result names it and the reason.
 
 Recursive file walks visit each real directory once, so aliases to a directory do not duplicate its contents.
 
@@ -130,6 +154,15 @@ beyond the project directory without spelling out absolute paths. `root_dir`
 must contain the working directory. To work in a subdirectory, set it on the
 workspace instead (`LocalWorkspace('./repo')`).
 
+The instructions name the working directory through [`AnnounceWorkingDirectory`](announce-working-directory.md), which states it once however
+many capabilities bring it, and starts a sandbox that isn't running to ask for it.
+
+[`PrefixTools`](../capabilities/prefix-tools.md) renames the tools so the model can tell two
+`FileSystem`s apart (`FileSystem().prefix_tools('wiki')` offers `wiki_read_file`), but it
+doesn't scope them to a folder. Every `FileSystem` in a run works in the run's one
+workspace, under a `root_dir` that contains its working directory, so two prefixed
+`FileSystem`s reach the same files.
+
 `list_directory`, `find_files`, `search_files`, `list_files`, and `grep` return
 paths relative to the working directory, even when searching a subdirectory.
 These paths can be passed directly to read/write tools. Files outside the
@@ -156,7 +189,7 @@ with the validated arguments as `typed_args`:
 
 ```python
 from pydantic_ai.messages import ModelMessage
-from pydantic_ai_harness.filesystem import ReadFileCallPart
+from pydantic_ai_harness.file_system import ReadFileCallPart
 
 
 def paths_read(messages: list[ModelMessage]) -> list[str]:
@@ -171,8 +204,8 @@ def paths_read(messages: list[ModelMessage]) -> list[str]:
 `read_file` also has a typed return part, `ReadFileReturnPart`, for a return
 whose outcome is `'success'`, which includes a `Path not found: <path>` result and the
 description `read_file` returns for a file over 64 MiB, so neither means the file's content was read.
-Its `content` is the text with its header, or `[header, BinaryContent]` for an
-image or PDF. The kind declares no content shape, since `ToolKind` takes a class
+Its `content` is the text with its header, or `[header, BinaryContent]` for a
+file `read_file` returns as itself. The kind declares no content shape, since `ToolKind` takes a class
 and not a union, so `typed_content` is untyped. The other tools return text
 written for the model rather than a format to parse, so their returns stay plain
 `ToolReturnPart`s that carry the kind as `tool_kind`; the [events](#events)
@@ -187,16 +220,13 @@ so it is left out of every run step that has `read_file`. The instructions name 
 they stay the same either way; the spill marker and `Memory`'s per-call notices name `read_file` as it
 is called in the run:
 
-- `ToolOutputLimits`' `read_tool_result`, with the default `WorkspaceStore()`. Reads of its spill
-  files through `read_file` are not reduced again.
-- `Memory`'s `read_memory`, with a `FileStore` that has no `workspace=` of its own and a relative
+- `ToolOutputLimits`' `read_tool_result` and `grep_tool_result`, with the default
+  `WorkspaceOverflowStore()`. Reads of its spill files through `read_file` are not reduced again.
+- `Memory`'s `read_memory`, with a `FileMemoryStore` that has no `workspace=` of its own and a relative
   `directory` inside the working directory.
 - `RepoContext`'s inventory tool, when its asset roots are inside the working directory.
 
-A `FileSystem` tool can't be called under a new name yet, such as under `PrefixTools`, because
-Pydantic AI refuses its capability events ([#10927](https://github.com/pydantic/pydantic-ai/issues/10927)).
-The dedicated reader steps aside for a renamed `FileSystem` all the same, so keep `FileSystem` under
-its own names for now.
+The dedicated reader steps aside for a renamed `FileSystem` too, such as one under `PrefixTools`.
 
 The capability decides from its own configuration, not from `FileSystem`'s access rules. With
 `denied_patterns` that cover those files (`.pydantic-ai-harness/` for spills, the memory directory,
@@ -213,46 +243,45 @@ lands, without parsing tool arguments:
 
 | Event | Dispatch | Operation | Payload |
 |---|---|---|---|
-| `FileChangeRequestEvent` | immediate | `write_file`, `edit_file`, `create_directory` | `path`, `root_dir`, `operation`, `diff`, `truncated`; `cancel(reason)` |
+| `FileChangeRequestedEvent` | immediate | `write_file`, `edit_file`, `create_directory` | `path`, `root_dir`, `operation`, `diff`, `truncated`; `cancel(reason)` |
 | `FileReadEvent` | stream | `read_file` | `path`, `root_dir`, `content_hash` |
 | `DirectoryListedEvent` | stream | `list_directory` | `path`, `root_dir`, `entry_count` |
 | `FileWrittenEvent` | stream | `write_file` | `path`, `root_dir`, `content_hash` |
 | `FileEditedEvent` | stream | `edit_file` | a `FileWrittenEvent` plus `diff`, `truncated` |
 | `DirectoryCreatedEvent` | stream | `create_directory` | `path`, `root_dir` |
-| `FilesSearchedEvent` | stream | `search_files`, `find_files`, `list_files`, `grep` | `path`, `root_dir`, `pattern`, `search` (`grep` or `find`), `match_count`, `truncated` |
+| `FilesSearchedEvent` | stream | `search_files`, `find_files`, `list_files`, `grep` | `path`, `root_dir`, `pattern`, `search_kind` (`grep` or `find`), `match_count`, `truncated` |
 
-`FileChangeRequestEvent` is a decision. It fires after the path has passed the
-access checks and, for `write_file` and `edit_file`, after the conflict check,
-so a listener only sees changes that would otherwise go ahead: a denied path,
-a missing parent for `write_file`, a parent that is not a directory, a stale
-`expected_hash` for a file that exists, or a directory that collides with a
-file emits no request, so a listener cannot approve what the policy or the
-filesystem refuses. A
-listener may take a while (a human approving the diff, say), so once the
-request returns the path is resolved and checked again, and a write or edit
-re-reads the file just before writing and checks that it still holds what the
-listener was shown: a file changed in the meantime fails after it was
-announced instead of being overwritten, and an edit does not recreate a file
-deleted in the meantime. This holds the window between the check and the write
-(see [Security model](#security-model)) to what it is without a listener for
-readable targets. For a target the workspace cannot read, an approved write has
-no content guard; passing `expected_hash` instead refuses the write before
-announcement. A listener that calls `cancel(reason)`
-stops the change before it touches the disk, and the model gets the reason as the tool
-result. A listener that raises instead aborts the run, as any raising event
-listener does, and the change is not applied. `diff` is the unified diff from
-the current content to the proposed content: a new file diffs from empty, a
-file the workspace cannot read is announced with the file headers alone and
-`truncated` set, since what it holds cannot be shown, and a `create_directory`
-has no diff. A `create_directory` on a directory that already exists changes
-nothing and emits nothing. The other events are notifications.
+`FileChangeRequestedEvent` is a decision; the other events are notifications.
+
+- **When it fires**: after the path has passed the access checks and, for
+  `write_file` and `edit_file`, after the conflict check. A denied path, a
+  missing parent for `write_file`, a parent that is not a directory, a stale
+  `expected_hash` for a file that exists, or a directory that collides with a
+  file emits no request, so a listener cannot approve what the policy or the
+  filesystem refuses. A `create_directory` on a directory that already exists
+  changes nothing and emits nothing.
+- **Re-check after the listener**: a listener may take a while (a human
+  approving the diff, say), so once the request returns the path is resolved
+  and checked again, and a write or edit re-reads the file just before writing
+  and checks that it still holds what the listener was shown: a file changed in
+  the meantime fails after it was announced instead of being overwritten, and an
+  edit does not recreate a file deleted in the meantime. This holds the window
+  between the check and the write (see [Security model](#security-model)) to
+  what it is without a listener for readable targets. For a target the
+  workspace cannot read, an approved write has no content guard; passing
+  `expected_hash` instead refuses the write before announcement.
+- **Cancel or raise**: a listener that calls `cancel(reason)` stops the change
+  before it touches the disk, and the model gets the reason as the tool result.
+  A listener that raises instead aborts the run, as any raising event listener
+  does, and the change is not applied.
+- **Diff**: `diff` is the unified diff from the current content to the proposed
+  content. A new file diffs from empty, a file the workspace cannot read is
+  announced with the file headers alone and `truncated` set, and a
+  `create_directory` has no diff.
 
 `FileEditedEvent` subclasses `FileWrittenEvent`, so a listener for writes
-receives edits too and can read the `diff` when it has one. Before this
-release `edit_file` emitted a plain `FileWrittenEvent`, so a serialized edit
-had the kind `file_system.file_written`; it is now `file_system.file_edited`.
-A listener registered for `FileWrittenEvent` still receives it; code that
-matches on the serialized kind needs to accept both. Diffs are cut at
+receives edits too and can read the `diff` when it has one. A serialized edit
+has the kind `file_system.file_edited`. Diffs are cut at
 `MAX_EVENT_DIFF_CHARS` (8192) with a `truncated` flag, so a persisted or
 forwarded event stream cannot be flooded by one large write, and a change
 whose text is longer than `MAX_DIFF_SOURCE_CHARS` (32768) on either side is
@@ -262,7 +291,9 @@ exceeds 65536, bounding line-matching work before calling the differ.
 A final line without a newline is marked the way `git diff` marks it, so a
 change to the final newline alone is visible. A `FilesSearchedEvent` counts
 the matches the model received; `truncated` says the search stopped at
-`max_search_results` or `max_find_results`.
+`max_search_results` or `max_find_results`. `search` is the deprecated name of
+`search_kind`: it still reads, with a warning, and a payload saved under it
+still loads.
 
 `path` is the normalized location relative to `root_dir`, never an absolute
 path, so it is safe to echo to the model or a UI. `root_dir` is the emitting
@@ -281,21 +312,21 @@ its entries are. A denied or failed operation emits no event, including a
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness import FileSystem
-from pydantic_ai_harness.filesystem import FileChangeRequestEvent
+from pydantic_ai_harness.file_system import FileChangeRequestedEvent
 
 agent = Agent('{{ anthropic:large }}', capabilities=[LocalWorkspace('.'), FileSystem()])
 
-@agent.on_event(FileChangeRequestEvent)
+@agent.on_event(FileChangeRequestedEvent)
 async def hold_migrations(ctx, event):
     if event.path.startswith('migrations/'):
         event.cancel('migrations need a human')
 ```
 
 Other capabilities subscribe with `@on_event` on a method, the way
-`RepoContext` follows `FileReadEvent` and `DirectoryListedEvent`. A host with
-its own file tools can emit the same event types by importing them from
-`pydantic_ai_harness.filesystem`, which lets subscribers react without
-depending on tool names or raw model arguments.
+`RepoContext` follows `FileReadEvent`, `DirectoryListedEvent` and
+`FileWrittenEvent`. A host with its own file tools can emit the same event types
+by importing them from `pydantic_ai_harness.file_system`, which lets subscribers
+react without depending on tool names or raw model arguments.
 
 `FileSystem` emits no OpenTelemetry spans of its own: the core tool-call span
 already records each operation and its result, and the events above carry the
@@ -346,17 +377,34 @@ applies the same rule to absolute symlink targets.
   directories or 100,000 entries and end their result with a
   `[... walk cut short ...]` line.
 - **Binary detection.** `read_file` does not decode binary bytes into the model
-  context. It returns an image (PNG, JPEG, GIF, WebP) or PDF as `BinaryContent`,
-  recognized by its leading bytes rather than its extension, which Pydantic AI
-  sends [inside the tool result or on the user channel](../tools-advanced.md#tool-return-file-provenance)
-  depending on the model. If the model can't take that kind of file (an image on
-  a model without vision, or a PDF on Groq), Pydantic AI raises when it builds
-  the next request, which ends the run
-  ([input support by model](../input.md)). A file over 5 MB, the strictest
-  mainstream per-image limit, is described instead, as is any other binary file.
+  context. It returns an image, PDF or video as `BinaryContent`, recognized by
+  its leading bytes rather than its extension. Pydantic AI sends it
+  [inside the tool result or on the user channel](../tools-advanced.md#tool-return-file-provenance)
+  depending on the model. If the model can't take that kind of file, as its
+  profile's file-input flags say, the file is replaced by a note naming it, or
+  described first by [`FileUnderstanding`](../capabilities/file-understanding.md)
+  when that is on the agent ([input support by model](../input.md)).
+  Office documents, audio and Matroska video stay described rather than sent:
+  some models whose profile admits the kind reject the format (Gemini takes no
+  Office documents or Matroska, and OpenAI-compatible endpoints report audio
+  input for models that reject it), which would fail the request rather than
+  become a note.
+  With `max_image_side` set (`Coder` sets 1024), an image larger than that on
+  its longest side is downscaled to it first, in its own format and aspect
+  ratio, and the header names both sizes; the hash is still that of the file. An
+  image over 25 megapixels (for a baseline JPEG, at the 1/2 to 1/8 scale it
+  decodes at) is described instead of decoded. Downscaling needs Pillow, which
+  the `coder` extra installs; setting `max_image_side` without it raises an
+  `ImportError`. A file still over 5 MB after that, the strictest mainstream
+  per-image limit, is described instead, as is any other binary file.
 - **Optimistic concurrency.** `write_file`/`edit_file` accept an
   `expected_hash` so an agent operating on a stale read is told to re-read
-  rather than silently overwriting newer content.
+  rather than overwriting newer content.
+- **Ordered changes.** `write_file`, `edit_file` and `create_directory` are
+  [sequential tools](../tools-advanced.md#parallel-tool-calls-concurrency): when a
+  model sends several tool calls in one response, each change runs after the calls
+  before it, so a write into a directory created earlier in the response finds it.
+  The read tools still run in parallel.
 - **Text encodings.** Text is read as UTF-8, and a byte that isn't valid UTF-8
   is shown as U+FFFD. `edit_file` writes such bytes back unchanged when an edit
   matches only the text around them; `write_file` replaces the whole file with
@@ -372,14 +420,13 @@ applies the same rule to absolute symlink targets.
 To keep files somewhere else, write a `WorkspaceBackend` that implements
 `SupportsFilesystem` (and `SupportsCommands`, for ripgrep searches and
 `file_info` symlink targets) and attach it to the run. Containment, patterns,
-events, and hashes apply unchanged. This replaces the removed
-`FileSystemToolset.open_read` and `open_write` hooks.
+events, and hashes apply unchanged.
 
 To call a tool method yourself, outside a run, pass the workspace:
 
 ```python
 from pydantic_ai.workspaces import LocalWorkspaceBackend
-from pydantic_ai_harness.filesystem import FileSystem, FileSystemToolset
+from pydantic_ai_harness.file_system import FileSystem, FileSystemToolset
 
 
 async def main() -> None:
@@ -458,7 +505,7 @@ reject them.
 ## Configuration
 
 ```python {names="defined"}
-from pydantic_ai_harness.filesystem import DEFAULT_TOOL_NAMES, FileSystem
+from pydantic_ai_harness.file_system import DEFAULT_TOOL_NAMES, FileSystem
 
 FileSystem(
     root_dir=None,                 # str | Path -- containment boundary (None = the working directory; '/' = no checks)
@@ -467,6 +514,7 @@ FileSystem(
     read_only_patterns=[...],      # read-only globs (defaults to secrets/.git)
     max_read_lines=2000,           # most lines one read_file returns, and its default limit
     max_read_chars=50_000,         # cap on a whole read_file result, ending on a complete line
+    max_image_side=None,           # downscale images read_file returns to this longest side (needs Pillow; Coder sets 1024)
     max_list_results=1000,         # cap for list_directory
     max_search_results=1000,       # cap for search_files and grep
     max_find_results=1000,         # cap for find_files and list_files
@@ -507,7 +555,9 @@ or a workspace capability in Python).
 
 ## Durable execution
 
-`FileSystem` works under Temporal, DBOS, and Prefect; the [workspace guide](../workspace.md#durable-execution) shows what works on each engine. On Temporal only file-change requests and write events reach listeners live; see [live events on Temporal](../durable_execution/temporal.md#harness-workspace-capabilities).
+`FileSystem` works under Temporal, DBOS, Prefect, [Azure Durable Task](azure-durable-task.md), and [Render Workflows](render-workflows.md); the [workspace guide](../workspace.md#durable-execution) shows what works on each engine. On Temporal only file-change requests and write events reach listeners live; see [live events on Temporal](../durable_execution/temporal.md#harness-workspace-capabilities).
+
+On Azure Durable Task and Render, `write_file`, `edit_file` and `create_directory` run in the orchestrator or parent task, so file-change requests and write events reach listeners live. On Azure, events from the other tools are dropped, and listeners run in orchestrator code: they re-run on every replay, so keep them deterministic and idempotent, and they can't do I/O, so interactive approval of file changes through a UI or external service isn't supported on Azure yet. On Render, listeners run in the parent task, and events from the other tools are carried back to the run.
 
 ## Further reading
 

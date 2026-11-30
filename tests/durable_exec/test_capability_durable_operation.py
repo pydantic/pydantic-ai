@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import copy
 import gc
+import inspect
 import re
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Generator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Generator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -12,8 +13,9 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from inline_snapshot import snapshot
+from pydantic_core import PydanticSerializationError
 
-from pydantic_ai import Agent, AgentStreamEvent, ModelMessage, ModelSettings
+from pydantic_ai import Agent, AgentStreamEvent, FinalResultEvent, ModelMessage, ModelSettings
 from pydantic_ai.agent import AbstractAgent, AgentRunResult
 from pydantic_ai.capabilities import (
     CAPABILITY_TYPES,
@@ -55,6 +57,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     TextPart,
+    ToolCallPart,
     UserPromptPart,
 )
 from pydantic_ai.models import (
@@ -65,16 +68,24 @@ from pydantic_ai.models import (
     StreamedResponse,
 )
 from pydantic_ai.models._batch_model import BatchedModel
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import RunContext, Tool
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 
 from ..batch_utils import FAST_BATCH_SETTINGS
 from ..conftest import try_import
 from ..model_lifecycle_utils import LifecycleTrackingModel
+from ..models.conftest import scale_download_limits, serve_text_files
+from .preamble_text import (
+    RunAndStreamResult,
+    StructuredOutput,
+    plain_run_and_stream,
+    preamble_text_agents,
+    run_and_stream,
+)
 
 with try_import() as logfire_installed:
     from logfire.testing import CaptureLogfire
@@ -86,6 +97,7 @@ if TYPE_CHECKING:
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
     from pydantic_ai.durable_exec.prefect import PrefectDurability
+    from pydantic_ai.durable_exec.prefect._types import default_task_config
     from pydantic_ai.durable_exec.temporal import TemporalDurability
     from pydantic_ai.durable_exec.temporal._transports import _CapabilityOperationParams, _CapabilityOperationTransport
 
@@ -105,10 +117,11 @@ else:
         from prefect import flow
 
         from pydantic_ai.durable_exec.prefect import PrefectDurability
+        from pydantic_ai.durable_exec.prefect._types import default_task_config
 
         prefect_available = True
     except ImportError:  # pragma: lax no cover
-        flow = PrefectDurability = cast(Any, None)
+        flow = PrefectDurability = default_task_config = cast(Any, None)
         prefect_available = False
 
     try:
@@ -427,6 +440,64 @@ async def test_capability_operation_is_direct_outside_durable_context() -> None:
     assert not any('__capability__' in name for name, _ in durability.calls)
 
 
+async def test_capability_operation_maps_serialization_failure() -> None:
+    """The engine's backend receives the error that `serialization_failure` maps an unserializable result to."""
+
+    class TerminalFailure(Exception):
+        pass
+
+    backend_errors: list[Exception] = []
+
+    def serialization_failure(exc: Exception) -> TerminalFailure:
+        return TerminalFailure()
+
+    class SerializationBackend(_RecordingBackend):
+        async def execute(
+            self,
+            *,
+            operation_id: DurableOperationId,
+            name: str,
+            body: Callable[[], Awaitable[object]],
+            cache_key: tuple[object, ...],
+            config: object,
+        ) -> object:
+            try:
+                return await super().execute(
+                    operation_id=operation_id, name=name, body=body, cache_key=cache_key, config=config
+                )
+            except Exception as exc:
+                backend_errors.append(exc)
+                raise
+
+    class SerializationDurability(RecordingDurability):
+        engine_spec = replace(RecordingDurability.engine_spec, serialization_failure=serialization_failure)
+
+        def get_durable_operation_backend(self) -> SerializationBackend:
+            return SerializationBackend(self)
+
+    class NonSerializableCapability(AbstractCapability[None]):
+        id = 'non_serializable'
+
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            await self.read(ctx=ctx)
+
+        @durable_operation('read')
+        async def read(self, ctx: RunContext[None]) -> object:
+            return object()
+
+    agent = Agent(
+        TestModel(),
+        deps_type=type(None),
+        name='serialization_failure',
+        capabilities=[NonSerializableCapability(), SerializationDurability()],
+    )
+    with pytest.raises(TerminalFailure) as exc_info:
+        await agent.run('test')
+
+    assert backend_errors == [exc_info.value]
+    assert isinstance(exc_info.value.__cause__, PydanticSerializationError)
+
+
 async def test_capability_operation_model_id_swap_resolves_and_manages_model() -> None:
     events: list[str] = []
     built_models: list[LifecycleTrackingModel] = []
@@ -681,6 +752,97 @@ async def test_durable_model_scope_does_not_manage_registered_models() -> None:
     assert registered_events == ['request', 'stream-enter', 'stream-exit']
 
 
+async def test_durable_stream_replay_classifies_parts_as_the_unit_prepared_them() -> None:
+    """Text streamed before a tool call isn't the final result under any engine built on the base capability.
+
+    `DurableModel.request_stream` replays the unit's response against the parameters the unit's model prepared, in
+    which `'auto'` has resolved to tool output, so the replay finds the same final result as a plain run, and both
+    run methods replay the response's parts as the model streamed them.
+    """
+    durable = [await run_and_stream(agent) for agent in preamble_text_agents(RecordingDurability)]
+    assert durable == await plain_run_and_stream()
+    assert durable == snapshot(
+        [
+            RunAndStreamResult(
+                run_output='Paris',
+                stream_output='Paris',
+                final_result_tool_names=['final_result'],
+                run_responses=[
+                    [
+                        TextPart(content='Let me look that up.'),
+                        ToolCallPart(tool_name='look_up_city', args='{}', tool_call_id='call_1'),
+                    ],
+                    [ToolCallPart(tool_name='final_result', args='{"response":"Paris"}', tool_call_id='call_2')],
+                ],
+                stream_responses=[
+                    [
+                        TextPart(content='Let me look that up.'),
+                        ToolCallPart(tool_name='look_up_city', args='{}', tool_call_id='call_1'),
+                    ],
+                    [ToolCallPart(tool_name='final_result', args='{"response":"Paris"}', tool_call_id='call_2')],
+                ],
+            ),
+            RunAndStreamResult(
+                run_output='Paris',
+                stream_output='Paris',
+                final_result_tool_names=['final_result'],
+                run_responses=[
+                    [
+                        TextPart(content='Preamble text.'),
+                        ToolCallPart(tool_name='final_result', args='{"response":"Paris"}', tool_call_id='call_2'),
+                    ]
+                ],
+                stream_responses=[
+                    [
+                        TextPart(content='Preamble text.'),
+                        ToolCallPart(tool_name='final_result', args='{"response":"Paris"}', tool_call_id='call_2'),
+                    ]
+                ],
+            ),
+        ]
+    )
+
+
+async def _preamble_text_before_output_tool_then_failure(
+    _messages: list[ModelMessage], _info: AgentInfo
+) -> AsyncIterator[str | DeltaToolCalls]:
+    yield 'Preamble text.'
+    yield {0: DeltaToolCall(name='final_result', json_args='{"response":"Paris"}', tool_call_id='call_1')}
+    raise ModelAPIError('function', 'stream broke')
+
+
+async def test_durable_stream_replay_classifies_a_failed_stream_as_the_unit_prepared_it() -> None:
+    """A stream that fails after text and a tool call replays them as the unit's model classified them, then raises.
+
+    The unit hands back what the stream produced before it failed, and the replay classifies those parts against the
+    parameters the unit's model prepared, so the run sees the same final result before the error as a plain run.
+    """
+
+    async def final_result_tool_names_until_failure(agent: Agent[object, StructuredOutput]) -> list[str | None]:
+        tool_names: list[str | None] = []
+
+        async def handler(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+            async for event in stream:
+                if isinstance(event, FinalResultEvent):
+                    tool_names.append(event.tool_name)
+
+        with pytest.raises(ModelAPIError, match='stream broke'):
+            await agent.run('hello', event_stream_handler=handler)
+        return tool_names
+
+    def agent(capabilities: list[AbstractCapability[object]]) -> Agent[object, StructuredOutput]:
+        return Agent(
+            FunctionModel(stream_function=_preamble_text_before_output_tool_then_failure),
+            name='durability_preamble_text_then_failure',
+            output_type=StructuredOutput,
+            capabilities=capabilities,
+        )
+
+    durable = await final_result_tool_names_until_failure(agent([RecordingDurability()]))
+    assert durable == await final_result_tool_names_until_failure(agent([]))
+    assert durable == snapshot(['final_result'])
+
+
 async def test_durable_model_scope_manages_inferred_models(monkeypatch: pytest.MonkeyPatch) -> None:
     """A model inferred inside the worker has the same owned lifecycle as a resolver-built model."""
     events: list[str] = []
@@ -741,6 +903,24 @@ class CustomModelRequestOperation(AbstractCapability[Any]):
 
     @durable_operation('rewrite_request')
     async def rewrite_request(self, ctx: RunContext[Any], request: ModelRequestContext) -> ModelRequestContext:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request
+
+
+class UnannotatedCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation on the request context with no return annotation still returns the context."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(self, ctx: RunContext[Any], request: ModelRequestContext):
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request
+
+
+class AnyAnnotatedCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation on the request context annotated as returning `Any` still returns the context."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(self, ctx: RunContext[Any], request: ModelRequestContext) -> Any:
         request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
         return request
 
@@ -1617,6 +1797,20 @@ def test_decorated_capability_requires_explicit_stable_id() -> None:
         Agent(TestModel(), name='missing_id', capabilities=[MissingId(), RecordingDurability()])
 
 
+def test_capability_can_opt_its_id_less_instances_out_of_binding() -> None:
+    class OptionalId(AbstractCapability[Any]):
+        _durable_operations_need_id = False
+
+        @durable_operation('operation')
+        async def operation(self, ctx: RunContext[Any]) -> None:
+            pass  # pragma: no cover
+
+    agent = Agent(TestModel(), name='optional_id', capabilities=[OptionalId(), RecordingDurability()])
+    durability = RecordingDurability.from_agent(agent)
+    assert durability is not None
+    assert durability._bound_capability_operations == {}  # pyright: ignore[reportPrivateUsage]
+
+
 def test_duplicate_operation_names_fail_during_agent_construction() -> None:
     class Duplicate(AbstractCapability[Any]):
         id = 'duplicate'
@@ -1800,11 +1994,17 @@ async def test_decorated_model_request_hook_sees_the_model_before_capabilities_w
     assert not any(isinstance(model, BatchedModel) for model in recorder.models)
 
 
-async def test_custom_model_request_operation_round_trips_request_only_projection() -> None:
+@pytest.mark.parametrize(
+    'capability',
+    [CustomModelRequestOperation, UnannotatedCustomModelRequestOperation, AnyAnnotatedCustomModelRequestOperation],
+)
+async def test_custom_model_request_operation_round_trips_request_only_projection(
+    capability: type[CustomModelRequestOperation],
+) -> None:
     agent = Agent(
         TestModel(call_tools=[]),
         name='custom_model_request',
-        capabilities=[CustomModelRequestOperation(), RecordingDurability()],
+        capabilities=[capability(), RecordingDurability()],
     )
 
     result = await agent.run('original')
@@ -2075,6 +2275,52 @@ async def test_model_request_operation_schema_is_reused_when_the_capability_is_r
     # An operation that also takes a user-typed argument rebuilds its schema every time.
     rewrites = [collect_capability_operations(_define_prepare_capabilities()[1]())['rewrite'] for _ in range(2)]
     assert rewrites[0].schema.validator is not rewrites[1].schema.validator
+
+
+@dataclass
+class _DocumentedNote:
+    text: str
+    """What the note says."""
+
+
+class _NoteOperation(AbstractCapability[Any]):
+    id = 'note_operation'
+
+    @durable_operation('read_note')
+    async def read_note(self, note: _DocumentedNote) -> str:
+        raise NotImplementedError
+
+
+def test_operation_schema_reads_no_attribute_docstrings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Building an operation's schema reads no class source for attribute docstrings, unlike a tool's.
+
+    Not a VCR test: it builds schemas offline and asserts which class sources Pydantic reads, which no request shows.
+
+    Only an operation schema's validator is used. On Python < 3.13, Pydantic re-parses a dataclass's whole module to
+    read its attribute docstrings (https://github.com/pydantic/pydantic/issues/14309), which takes seconds over every
+    message type the `ModelRequestContext` projection reaches.
+    """
+    read_classes: list[type] = []
+    getsourcelines = inspect.getsourcelines
+
+    def recording_getsourcelines(cls: type) -> tuple[list[str], int]:
+        read_classes.append(cls)
+        return getsourcelines(cls)
+
+    monkeypatch.setattr(inspect, 'getsourcelines', recording_getsourcelines)
+    # An operation that also takes a user-typed argument rebuilds its schema every time, so an earlier test's cached
+    # schema can't hide a read.
+    collect_capability_operations(_define_prepare_capabilities()[1]())
+    # An operation without a run context or a model request context builds its schema on a separate path.
+    collect_capability_operations(_NoteOperation())
+    assert read_classes == []
+
+    def take_note(note: _DocumentedNote) -> str:
+        raise NotImplementedError
+
+    tool = Tool(take_note)
+    assert read_classes == [_DocumentedNote]
+    assert tool.function_schema.json_schema['properties']['text']['description'] == 'What the note says.'
 
 
 def test_recording_config_has_no_per_tool_override() -> None:
@@ -2367,7 +2613,6 @@ def dbos(tmp_path: Any) -> Generator[DBOS, None, None]:
     config: DBOSConfig = {
         'name': 'capability_durable_operations',
         'system_database_url': f'sqlite:///{tmp_path / "dbos.sqlite"}',
-        'run_admin_server': False,
     }
     instance = DBOS(config=config)
     DBOS.launch()
@@ -2564,3 +2809,89 @@ async def test_file_understanding_reads_a_recorded_description_instead_of_descri
     durability = RecordingDurability.from_agent(continued)
     assert durability is not None
     assert [name for name, _ in durability.calls if '__capability__' in name] == []
+
+
+_TEXT_DOWNLOAD_CASES = [
+    pytest.param({f'small{i}': 5 for i in range(11)}, None, id='within-the-total'),
+    pytest.param(
+        {f'doc{i}': 1000 for i in range(11)},
+        'File URL downloads for one model request exceed the total of 10240 bytes; '
+        'pass large files as `BinaryContent` instead.',
+        id='past-the-total',
+    ),
+]
+
+
+def _text_document_agent(name: str, durability: AbstractCapability[Any]) -> Agent[None, str]:
+    text_only = FunctionModel(
+        lambda messages, info: ModelResponse(parts=[TextPart('ok')]),
+        profile=ModelProfile(supports_document_input=False),
+    )
+    return Agent(
+        text_only,
+        name=name,
+        capabilities=[FileUnderstanding(fallback_subagent_model=TestModel()), durability],
+    )
+
+
+@requires_dbos
+@pytest.mark.parametrize(('sizes', 'error'), _TEXT_DOWNLOAD_CASES)
+async def test_dbos_file_understanding_text_downloads_share_one_total(
+    dbos: DBOS, sizes: dict[str, int], error: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A DBOS step runs in the workflow's context, so `describe` steps download one at a time within one total.
+
+    The limits are scaled down: 1 KiB per file and 10 KiB in total.
+    """
+    in_flight = serve_text_files(monkeypatch, sizes)
+    agent = _text_document_agent('dbos_file_understanding', DBOSDurability())
+    workflow_id = str(uuid.uuid4())
+
+    @DBOS.workflow(name=f'file_understanding_{workflow_id}')
+    async def workflow() -> None:
+        await agent.run([DocumentUrl(f'https://93.184.215.14/{name}.txt') for name in sizes])
+
+    scale_download_limits(monkeypatch)
+
+    with SetWorkflowID(workflow_id):
+        if error is None:
+            await workflow()
+        else:
+            with pytest.raises(ValueError) as exc_info:
+                await workflow()
+            assert str(exc_info.value) == error
+
+    assert in_flight == [1] * 11
+
+
+@requires_prefect
+@pytest.mark.xdist_group(name='prefect')
+@pytest.mark.parametrize(('sizes', 'error'), _TEXT_DOWNLOAD_CASES)
+async def test_prefect_file_understanding_text_downloads_share_one_total(
+    prefect_test_server: None, sizes: dict[str, int], error: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Prefect task runs in the flow's context, so `describe` tasks download one at a time within one total.
+
+    The limits are scaled down: 1 KiB per file and 10 KiB in total.
+    """
+    in_flight = serve_text_files(monkeypatch, sizes)
+    # A refused download cancels the request's other `describe` tasks, and Prefect leaves a task's result file open
+    # when the task is cancelled while writing it, which fails this test's teardown. The total doesn't depend on
+    # results being persisted.
+    monkeypatch.setitem(default_task_config, 'persist_result', False)
+    agent = _text_document_agent('prefect_file_understanding', PrefectDurability())
+
+    @flow
+    async def run() -> None:
+        await agent.run([DocumentUrl(f'https://93.184.215.14/{name}.txt') for name in sizes])
+
+    scale_download_limits(monkeypatch)
+
+    if error is None:
+        await run()
+    else:
+        with pytest.raises(ValueError) as exc_info:
+            await run()
+        assert str(exc_info.value) == error
+
+    assert in_flight == [1] * 11
