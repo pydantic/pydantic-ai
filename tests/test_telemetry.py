@@ -494,7 +494,7 @@ def test_an_errored_span_sets_error_type_without_content():
             raise ExampleError('private')
 
     [span] = exporter.get_finished_spans()
-    assert dict(span.attributes or {}) == {'error.type': 'tests.test_run_telemetry.ExampleError'}
+    assert dict(span.attributes or {}) == {'error.type': 'tests.test_telemetry.ExampleError'}
 
 
 def test_a_telemetry_scope_publishes_for_its_block_only():

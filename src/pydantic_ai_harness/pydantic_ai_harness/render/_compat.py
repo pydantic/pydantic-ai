@@ -18,7 +18,6 @@ from opentelemetry.trace import NoOpTracer
 from pydantic import TypeAdapter
 from typing_extensions import TypeVar as TypeVarExtensions
 
-from pydantic_ai import Agent
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.durable_exec import (
     JSON_CODEC,
@@ -480,8 +479,7 @@ class RenderRunContextCodec(Generic[AgentDepsT]):
 
     def _resolve_instrumentation(self, model: Model | None) -> InstrumentationSettings | None:
         """Recover instrumentation from worker configuration, never from the wire."""
-        # Binding supplies a concrete Agent.
-        if not isinstance(self._agent, Agent):  # pragma: no cover
+        if self._agent is None:
             return None
         instrumented = next((m for m in (model, self._agent.model) if isinstance(m, InstrumentedModel)), None)
         # The agent's `Instrumentation` capability wins over an `InstrumentedModel`, as it does in the run.

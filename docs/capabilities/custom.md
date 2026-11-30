@@ -1385,7 +1385,8 @@ class NoDeletes(AbstractCapability[Any]):
                 ctx,
                 'no_deletes refused call',
                 attributes={'no_deletes.tool': call.tool_name},
-                content={'no_deletes.arguments': repr(args)},
+                # Built only when content is allowed: `repr` of arbitrary arguments can be slow or raise.
+                content={'no_deletes.arguments': repr(args)} if ctx.trace_include_content else None,
             )
             return 'Deleting is not allowed.'
         with open_span(ctx, 'no_deletes checked call', attributes={'no_deletes.tool': call.tool_name}):
