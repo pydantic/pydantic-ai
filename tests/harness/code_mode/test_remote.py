@@ -161,9 +161,13 @@ async def test_remote_sandbox_url_accepted(capability: _MontyCapability, url: st
 
 
 async def test_unsupported_scheme_rejected(capability: _MontyCapability) -> None:
-    """A URL Monty's remote client cannot dial fails when the capability is built."""
+    """A URL Monty's remote client cannot dial fails before any code runs.
+
+    Code Mode checks it when the run starts; Dynamic Workflow, which checks all its settings up front,
+    when it is built. The same goes for the other `monty_sandbox` checks below.
+    """
     with pytest.raises(UserError, match='must be an `http://`') as exc_info:
-        capability.agent(monty_sandbox='sk-live-abc123:x@sandbox.example.com')
+        await capability.agent(monty_sandbox='sk-live-abc123:x@sandbox.example.com').run('never dials')
     assert 'sk-live-abc123' not in str(exc_info.value)
 
 
@@ -180,7 +184,7 @@ async def test_unsupported_scheme_rejected(capability: _MontyCapability) -> None
 async def test_url_beyond_server_root_rejected(capability: _MontyCapability, url: str) -> None:
     """The client calls one fixed method at the server root, so a path, query, or fragment fails up front."""
     with pytest.raises(UserError, match='must be the server root') as exc_info:
-        capability.agent(monty_sandbox=url)
+        await capability.agent(monty_sandbox=url).run('never dials')
     assert url not in str(exc_info.value)
     assert 'hunter2' not in str(exc_info.value)
 
@@ -300,10 +304,10 @@ async def test_failing_monty_sandbox_reaches_caller(
 
 
 async def test_pool_instead_of_function_rejected(capability: _MontyCapability) -> None:
-    """The pool itself, instead of a function that returns it, fails when the capability is built."""
+    """The pool itself, instead of a function that returns it, fails before any code runs."""
     pool = AsyncMontyRemote('https://sandbox.example.com')
     with pytest.raises(UserError, match='not the pool itself'):
-        capability.agent('1 + 1', monty_sandbox=pool)  # pyright: ignore[reportArgumentType]
+        await capability.agent('1 + 1', monty_sandbox=pool).run('never dials')  # pyright: ignore[reportArgumentType]
 
 
 def test_deprecated_sandbox_url_becomes_monty_sandbox() -> None:
