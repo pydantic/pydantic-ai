@@ -8656,6 +8656,8 @@ def test_roundtrip_loads_binary_image(ag_ui_version: str) -> None:
     """An inline image comes back from an AG-UI round trip as a `BinaryImage`, as it does from Vercel AI.
 
     Before `0.1.15` it travels as the retired `binary` part, with its bytes in `data`.
+
+    Unit test rather than VCR: it checks the adapter's local AG-UI conversion, which makes no provider request.
     """
     messages: list[ModelMessage] = [
         ModelRequest(
