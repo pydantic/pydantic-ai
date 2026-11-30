@@ -86,6 +86,11 @@ def removing_agent(folder: Path, ran: list[str]) -> Agent[None, str]:
     return Agent(streamed(respond), deps_type=type(None), tools=[tool])
 
 
+def settings_store(folder: Path) -> SettingsStore:
+    """A settings database in `folder`'s `db/`, as `--database` names one outside the Pax folder."""
+    return SettingsStore(folder / 'db' / 'config.db')
+
+
 def recording_approver(asked: list[PermissionRequest]) -> Approver:
     """An approver that approves every call `Permissions` holds, recording each request in `asked`."""
 
@@ -339,12 +344,15 @@ async def test_approval_handler_answers_held_calls_and_backstop_denies_the_rest(
     approve = recording_approver(asked)
 
     agent = removing_agent(tmp_path, ran)
-    result = await agent.run('go', capabilities=[*session_permissions(lambda: 'auto'), approval_handler(approve)])
+    result = await agent.run(
+        'go',
+        capabilities=[*session_permissions(lambda: 'auto', store=settings_store(tmp_path)), approval_handler(approve)],
+    )
     assert ran == [COMMAND] and [held.subject for held in asked] == [COMMAND]
     assert result.output == f'Tool said: ran {COMMAND}'
 
     other = DeferredToolRequests(approvals=[ToolCallPart('other', {}, tool_call_id='x')])
-    [_, unanswered, _] = session_permissions(lambda: 'auto')
+    [_, unanswered, _] = session_permissions(lambda: 'auto', store=settings_store(tmp_path))
     results = await unanswered.handle_deferred_tool_calls(None, requests=other)  # pyright: ignore[reportArgumentType]
     assert results is not None and list(results.approvals) == ['x']
     denial = results.approvals['x']
@@ -366,7 +374,10 @@ async def test_code_mode_holds_a_shell_call_from_run_code(tmp_path: Path) -> Non
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[next(calls, TextPart('done'))])
 
-    granted = (Shell[object](tools=['shell'], denied_commands=[]), *session_permissions(lambda: 'auto'))
+    granted = (
+        Shell[object](tools=['shell'], denied_commands=[]),
+        *session_permissions(lambda: 'auto', store=settings_store(tmp_path)),
+    )
     sandbox = speculative_capabilities(SpeculationCounters(), granted)
     capabilities = [LocalWorkspace(tmp_path), *granted, approval_handler(deny), *sandbox]
     await Agent(streamed(respond), capabilities=capabilities).run('go')
@@ -422,10 +433,10 @@ async def test_a_supplied_agents_self_delegation_is_refused_outside_full(
     ('shared', 'agent_name', 'carried'), [(True, 'helper', True), (False, 'self', True), (False, 'helper', False)]
 )
 async def test_delegates_that_carry_the_sessions_permissions_are_not_refused(
-    shared: bool, agent_name: str, carried: bool
+    tmp_path: Path, shared: bool, agent_name: str, carried: bool
 ) -> None:
     """Shared with the delegates, or bound to an agent delegating to `self`, `Permissions` reaches the delegate."""
-    permissions, _, keep = session_permissions(lambda: 'read-only')
+    permissions, _, keep = session_permissions(lambda: 'read-only', store=settings_store(tmp_path))
     sub_agents = SubAgents[None](
         include_self=True, agent_folders=None, shared_capabilities=[permissions] if shared else []
     )
@@ -507,7 +518,7 @@ async def run(
     capabilities = [
         LocalWorkspace(workspace),
         FileSystem[None](),
-        *session_permissions(lambda: mode, store=store),
+        *session_permissions(lambda: mode, store=store or settings_store(workspace)),
         *extra,
         approval_handler(person),
     ]
@@ -541,7 +552,7 @@ async def test_auto_asks_before_a_write_to_paxs_settings(tmp_path: Path, config_
     # The current folder too, as when an older Pax still uses the old one, so it isn't moved and stays protected.
     config_home.mkdir(parents=True)
     (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
-    person = await run(tmp_path, write(path), store=SettingsStore(tmp_path / 'db' / 'config.db'))
+    person = await run(tmp_path, write(path), store=settings_store(tmp_path))
     [asked] = person.asked
     assert asked.person_only and asked.subject == path
     assert approval_question(asked).questions[0].question == f'{PROTECTED} Write {path}?'
