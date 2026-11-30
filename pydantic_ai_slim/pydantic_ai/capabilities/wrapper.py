@@ -222,6 +222,13 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         )
 
     @property
+    def _has_after_model_request(self) -> bool:
+        return (
+            type(self).after_model_request is not WrapperCapability.after_model_request
+            or self.wrapped._has_after_model_request
+        )
+
+    @property
     def _has_compact_history(self) -> bool:
         return type(self).compact_history is not WrapperCapability.compact_history or self.wrapped._has_compact_history
 
