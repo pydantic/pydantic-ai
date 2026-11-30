@@ -548,11 +548,11 @@ Each hint defaults to `None`, meaning "unknown/unspecified", which is distinct f
 The same `annotations` argument is available on [`Tool`][pydantic_ai.tools.Tool]. Tools loaded from an
 [MCP server](mcp/client.md) automatically carry any annotations the server declares.
 
-Annotations are facts about a tool, and never change how Pydantic AI runs it by themselves: they're never sent to
-the model, and nothing in the framework gates, retries or reschedules a tool based on them. How a tool runs is set
-by separate fields on the tool:
+Annotations are facts you state about a tool, and they're never sent to the model. A capability may act on an
+annotation you set, since you set it on purpose. One you leave unset (`None`) means nothing and never changes
+anything. Nothing in Pydantic AI itself acts on annotations yet. How a tool runs is also set by separate fields on the tool:
 
-- `durable` decides whether a [durable execution](durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs the tool in a durable unit. It's never derived from annotations: a `long_running` or `read_only` tool keeps the engine's default placement unless you set `durable` yourself.
+- `durable` decides whether a [durable execution](durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs the tool in a durable unit. Annotations don't change it: a `long_running` or `read_only` tool keeps the engine's default placement unless you set `durable` yourself.
 - `sequential` makes the tool a [barrier](tools-advanced.md#parallel-tool-calls-concurrency) that runs alone.
 - `timeout` limits how long a [single call](tools-advanced.md#tool-timeout) may take.
 - `defer_loading` hides the tool until it's discovered via [tool search](tools-advanced.md#tool-search).

@@ -507,7 +507,7 @@ class Tool(Generic[ToolAgentDepsT]):
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
             annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
-                what the tool does to the world. These are hints, not guarantees, and are not sent to the model.
+                what the tool does to the world. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
@@ -756,11 +756,11 @@ class KindedToolDecorator(Protocol[_DecoratorDepsT, _KindArgsT_co, _KindContentT
 class ToolAnnotations:
     """Hints describing how a tool behaves, mirroring the [MCP `ToolAnnotations`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool) vocabulary, plus `long_running`.
 
-    These are **hints, not guarantees**: they describe the tool author's intent so that policy
-    capabilities (permission safelists, mutation tracking, staleness/checkpointing) can reason about
-    what a tool does to the world without pattern-matching tool names. They do not change how Pydantic
-    AI runs a tool, are never sent to the model, and should not be trusted for security decisions about
-    tools from untrusted sources.
+    They state the tool author's intent so that capabilities (permission safelists, mutation tracking,
+    staleness/checkpointing) can reason about what a tool does to the world without pattern-matching tool
+    names. A capability may act on an annotation that's set, since it was set on purpose; one left `None`
+    means nothing and never changes behavior. They're never sent to the model. Annotations on tools from
+    an MCP server are what that server declares, so only act on them for servers you trust.
 
     The default for every hint is `None`, meaning "unknown/unspecified", which is distinct from an
     explicit `True` or `False`.
@@ -790,9 +790,8 @@ class ToolAnnotations:
     long_running: bool | None = None
     """If `True`, the tool typically takes seconds or more to complete; if `False`, it returns quickly.
 
-    This is a fact about the tool, not a setting: it doesn't change how the tool is run. Consumers such as
-    realtime sessions, durable execution engines, and UIs may use it. MCP has no equivalent hint, so it's never
-    set on tools loaded from an MCP server.
+    Consumers such as realtime sessions, durable execution engines, and UIs may act on it when it's set. MCP has
+    no equivalent hint, so it's never set on tools loaded from an MCP server.
     """
 
     __repr__ = _utils.dataclasses_no_defaults_repr
@@ -868,7 +867,7 @@ class ToolDefinition:
     annotations: ToolAnnotations | None = None
     """Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] describing what this tool does to the world (read-only, destructive, idempotent, open-world, long-running).
 
-    These are hints, not guarantees, and are never sent to the model. They let policy capabilities reason
+    They're never sent to the model. They let capabilities reason
     about tool behavior instead of pattern-matching tool names. Populated from a tool's MCP `ToolAnnotations`
     or from the `annotations` argument on `@agent.tool` / `Tool(...)`. Defaults to `None` (unknown).
     """
