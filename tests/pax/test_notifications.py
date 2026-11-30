@@ -174,6 +174,26 @@ async def _ask_twice(messages: list[ModelMessage], info: AgentInfo) -> AsyncIter
     yield {n: DeltaToolCall(name='ask_user_question', json_args=arguments, tool_call_id=f'q{n}') for n in (1, 2)}
 
 
+class _Tty(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+async def test_shown_again_reports_even_an_unchanged_state(sent: list[str]) -> None:
+    """While the terminal shows another live session, that session writes to the pane instead."""
+    output = _Tty()
+    console = Console(file=output)
+    plugin = load_plugin(
+        notifications.NotificationsPlugin, PluginHost(name='notifications', console=console, settings={})
+    )
+    await plugin.dispatch(TurnStart(text='first'))
+    console.file = io.StringIO()
+    await plugin.dispatch(TurnEnd(text='first', outcome='completed'))
+    console.file = output
+    await plugin.dispatch(TurnStart(text='second'))
+    assert reports(output) == [WORKING, WORKING]
+
+
 async def test_questions_report_blocked_until_the_last_is_answered(sent: list[str]) -> None:
     output = io.StringIO()
     plugin = load_plugin(notifications.NotificationsPlugin, host(output=output))

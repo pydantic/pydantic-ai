@@ -521,7 +521,8 @@ Each moment above reports the state they add up to:
   when it failed, and `idle` when it was cancelled or before the first turn
 - `clear` on `session_end`
 
-A report that repeats the last one written is skipped.
+A report that repeats the last one written is skipped, unless the session was
+hidden since, when another session may have written to the pane.
 
 Reports need a terminal console but not a local desktop, so SSH sessions and
 headless runs on a terminal send them. Redirected output gets none. They are

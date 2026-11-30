@@ -128,7 +128,10 @@ class NotificationsPlugin(Plugin):
     def _write(self, report: str) -> None:
         # Redirected output gets no escape sequences; a session the terminal does not show prints nowhere.
         console = self.host.console
-        if report != self.written and console.is_terminal:
+        if not console.is_terminal:
+            # Other sessions may write to the pane meanwhile, so the next report is written whatever it is.
+            self.written = None
+        elif report != self.written:
             console.file.write(report)
             console.file.flush()
             self.written = report
