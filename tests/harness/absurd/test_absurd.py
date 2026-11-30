@@ -278,11 +278,11 @@ class TestDurability:
             p.tool_call_id: p.content for m in replayed.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)
         }
         assert first_returns == {'lookup_a': 'A', 'lookup_b': 'B'}
-        # Pins today's wrong behavior: https://github.com/pydantic/pydantic-ai/issues/14502. Once a diverged
-        # replay is detected, this run should fail instead, and this test should expect that error.
+        # Pins today's wrong behavior: https://github.com/pydantic/pydantic-ai/issues/14502. Once it's fixed, this
+        # run should either fail or return each call's own result; update this test to match.
         assert replayed_returns == {'lookup_a': 'B', 'lookup_b': 'A'}, (
             'Absurd no longer serves a diverged replay the checkpoint of another call; '
-            'see https://github.com/pydantic/pydantic-ai/issues/14502 and update this test to expect the error'
+            'see https://github.com/pydantic/pydantic-ai/issues/14502 and update this test to match the fix'
         )
         assert lookups['calls'] == 2
 
