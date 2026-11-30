@@ -97,71 +97,94 @@ def test_main_fails_closed_without_github_output(tmp_path: Path, monkeypatch: py
 _NO_SIGNATURE = '::error::Claude Code failed without the subscription-limit signature; not falling back to OpenCode.'
 
 
-# Result-message shapes the pinned Claude Code (2.1.330) writes: `api_error` is an error category,
+_ERROR_DURING_EXECUTION_RESULT: dict[str, object] = {
+    'type': 'result',
+    'subtype': 'error_during_execution',
+    'is_error': True,
+    'num_turns': 1,
+    'errors': [],
+}
+_API_ERROR_RESULT: dict[str, object] = {
+    'type': 'result',
+    'subtype': 'success',
+    'is_error': True,
+    'num_turns': 1,
+    'result': 'Failed to authenticate. API Error: 401\n100% of requests rejected: invalid x-api-key',
+    'api_error_status': 401,
+    'api_error_type': 'authentication_error',
+    'terminal_reason': 'api_error',
+}
+_CLAUDE_AUTHORED_RESULT: dict[str, object] = {
+    'type': 'result',
+    'subtype': 'success',
+    'is_error': True,
+    'num_turns': 12,
+    'result': 'Claude-authored review text',
+    'api_error_status': None,
+    'terminal_reason': 'completed',
+}
+
+
+# Message shapes the pinned Claude Code (2.1.330) writes: `api_error` is an error category,
 # `terminal_reason` a short name, and an API-error turn's `result` the API error text.
 @pytest.mark.parametrize(
-    ('result_message', 'annotation'),
+    ('messages', 'annotation'),
     [
         pytest.param(
-            {'type': 'result', 'subtype': 'error_during_execution', 'is_error': True, 'num_turns': 1, 'errors': []},
+            [_ERROR_DURING_EXECUTION_RESULT],
             f'{_NO_SIGNATURE} session failed; no API-error fields were recorded in the execution file'
             ' is_error=true num_turns=1',
             id='no-api-error-fields',
         ),
         pytest.param(
-            {
-                'type': 'result',
-                'subtype': 'success',
-                'is_error': True,
-                'num_turns': 1,
-                'result': 'Failed to authenticate. API Error: 401\n100% of requests rejected: invalid x-api-key',
-                'api_error_status': 401,
-                'api_error_type': 'authentication_error',
-                'terminal_reason': 'api_error',
-            },
+            [{'type': 'system', 'subtype': 'init'}],
+            f'{_NO_SIGNATURE} session failed; no API-error fields were recorded in the execution file',
+            id='no-result-message',
+        ),
+        pytest.param(
+            [_API_ERROR_RESULT],
             f'{_NO_SIGNATURE} api_error_status=401 terminal_reason=api_error api_error_type=authentication_error'
             ' result=Failed to authenticate. API Error: 401%0A100%25 of requests rejected: invalid x-api-key',
             id='api-error-status',
         ),
         pytest.param(
-            {
-                'type': 'result',
-                'subtype': 'success',
-                'is_error': True,
-                'num_turns': 1,
-                'result': 'API Error: Unable to connect to API (ECONNREFUSED)',
-                'api_error_status': None,
-                'api_error': 'connection_failed',
-                'terminal_reason': 'api_error',
-            },
+            [
+                {
+                    'type': 'result',
+                    'subtype': 'success',
+                    'is_error': True,
+                    'num_turns': 1,
+                    'result': 'API Error: Unable to connect to API (ECONNREFUSED)',
+                    'api_error_status': None,
+                    'api_error': 'connection_failed',
+                    'terminal_reason': 'api_error',
+                }
+            ],
             f'{_NO_SIGNATURE} api_error=connection_failed terminal_reason=api_error'
             ' result=API Error: Unable to connect to API (ECONNREFUSED)',
             id='api-error-without-status',
         ),
         pytest.param(
-            {
-                'type': 'result',
-                'subtype': 'success',
-                'is_error': True,
-                'num_turns': 12,
-                'result': 'Claude-authored review text',
-                'api_error_status': None,
-                'terminal_reason': 'completed',
-            },
+            [_CLAUDE_AUTHORED_RESULT],
             f'{_NO_SIGNATURE} terminal_reason=completed',
             id='claude-authored-result',
+        ),
+        pytest.param(
+            [_API_ERROR_RESULT, _CLAUDE_AUTHORED_RESULT],
+            f'{_NO_SIGNATURE} terminal_reason=completed',
+            id='last-result-message',
         ),
     ],
 )
 def test_main_no_signature_annotation_fails_closed(
-    result_message: dict[str, object],
+    messages: list[dict[str, object]],
     annotation: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     execution = tmp_path / 'claude-execution-output.json'
-    execution.write_text(json.dumps([result_message]), encoding='utf-8')
+    execution.write_text(json.dumps(messages), encoding='utf-8')
     output = tmp_path / 'github-output.txt'
     monkeypatch.setenv('EXECUTION_FILE', str(execution))
     monkeypatch.setenv('GITHUB_OUTPUT', str(output))

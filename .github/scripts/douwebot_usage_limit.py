@@ -65,23 +65,6 @@ def is_usage_limit_file(path: str) -> bool:
     return is_usage_limit(_read_execution_file(path))
 
 
-def _annotationize(text: str) -> str:
-    """Escape `text` for a single-line GitHub Actions error annotation.
-
-    Annotations must stay on one line: line feeds become `%0A`, carriage returns
-    are dropped, and percent signs become `%25`, matching the workflow command's
-    percent-escaping rules.
-    """
-    return text.replace('%', '%25').replace('\r', '').replace('\n', '%0A')
-
-
-def _stringify(value: object) -> str:
-    """Render one API-error diagnostic value as annotation text."""
-    if isinstance(value, str):
-        return value
-    return json.dumps(value)
-
-
 def _no_signature_annotation(payload: object) -> str:
     """Build the no-signature error annotation, including API details when present.
 
@@ -99,16 +82,14 @@ def _no_signature_annotation(payload: object) -> str:
         fields += ['api_error_type', 'result']
     parts = ['Claude Code failed without the subscription-limit signature; not falling back to OpenCode.']
     present = [field for field in fields if result.get(field) is not None]
-    if present:
-        parts.extend(f'{field}={_stringify(result[field])}' for field in present)
-    else:
+    if not present:
         parts.append('session failed; no API-error fields were recorded in the execution file')
-        parts.extend(
-            f'{field}={_stringify(result[field])}'
-            for field in ('is_error', 'num_turns')
-            if result.get(field) is not None
-        )
-    return '::error::' + _annotationize(' '.join(parts))
+        present = [field for field in ('is_error', 'num_turns') if result.get(field) is not None]
+    for field in present:
+        value = result[field]
+        parts.append(f'{field}={value if isinstance(value, str) else json.dumps(value)}')
+    # A workflow command is one line: escape `%` and line feeds, and drop carriage returns.
+    return '::error::' + ' '.join(parts).replace('%', '%25').replace('\r', '').replace('\n', '%0A')
 
 
 def main() -> None:
