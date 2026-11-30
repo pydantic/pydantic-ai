@@ -94,6 +94,28 @@ async def test_prepare_model_request_runs_per_attempt_and_before_model_request_o
     assert result.usage.requests == 1
 
 
+async def test_prepare_model_request_sees_the_step_settings_on_a_later_attempt():
+    """`ctx.model_settings` is the step's resolved settings on every attempt, not the previous attempt's prepared ones."""
+    seen: list[dict[str, Any]] = []
+
+    async def add_seed(ctx: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
+        seen.append(dict(ctx.model_settings or {}))
+        request_context.model_settings = {**(request_context.model_settings or {}), 'seed': request_context.attempt}
+        return request_context
+
+    calls: list[int] = []
+    agent = Agent(
+        fails_first(calls),
+        deps_type=type(None),
+        model_settings=ModelSettings(max_tokens=100),
+        capabilities=[Hooks[None](prepare_model_request=add_seed), RetrySameModelOnError()],
+    )
+    result = await agent.run('x')
+    assert result.output == 'hello'
+    assert calls == [1, 2]
+    assert seen == [{'max_tokens': 100}, {'max_tokens': 100}]
+
+
 async def test_prepare_model_request_decorator_registration():
     prepared: list[int] = []
     hooks = Hooks[None]()

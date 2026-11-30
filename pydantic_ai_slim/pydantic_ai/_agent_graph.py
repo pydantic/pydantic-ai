@@ -3909,6 +3909,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         state.described_attempts = failed.log.attempts
         while True:
             baseline.restore(request_context)
+            # The hooks on this attempt see the settings it starts from: `RunContext.model_settings` is the step's
+            # resolved settings, not the ones the previous attempt's `prepare_model_request` left on its request.
+            run_context.model_settings = _copy_settings(request_context.model_settings)
             await baseline.resolve_native_tools(run_context, request_context)
             await self._prepare_for_attempt_model(ctx, run_context, request_context, baseline)
             state.response = None
