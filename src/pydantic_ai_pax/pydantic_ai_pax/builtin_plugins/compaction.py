@@ -3,7 +3,9 @@
 The built-in `compaction` plugin: Code Puppy's compaction chain from harness, `/compact`, and a context gauge.
 
 The chain is `FallbackCompaction` over `SummarizingCompaction` then `SlidingWindowCompaction`, so a
-failed or over-budget summary degrades to truncation. `compact_now` drives the chain for `/compact`.
+failed or over-budget summary degrades to truncation. `compact_now` drives the chain for `/compact`,
+which raises a summary the model got wrong instead, so the user sees the summarizer's error. While the
+`run.decision_model` setting names a model, `RelevanceCompaction` judged by it leads the automatic chain.
 """
 
 from collections.abc import Sequence
@@ -22,21 +24,33 @@ from pydantic import (
 
 from pydantic_ai import ModelMessage, ModelResponse, RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, on_event
-from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UsageLimitExceeded
+from pydantic_ai.exceptions import (
+    FallbackExceptionGroup,
+    ModelAPIError,
+    UnexpectedModelBehavior,
+    UsageLimitExceeded,
+    UserError,
+)
+from pydantic_ai.models import Model
 from pydantic_ai_harness.compaction import (
+    CompactionStrategy,
     ContextUsageMeasuredEvent,
     FallbackCompaction,
+    RelevanceCompaction,
     ReportContextUsage,
     SlidingWindowCompaction,
     SummarizingCompaction,
     compact_now,
+    estimate_context_tokens,
     estimate_message_tokens,
 )
 from pydantic_ai_pax.commands import Command
+from pydantic_ai_pax.models.decision_model import decision_model
 from pydantic_ai_pax.plugins import ConversationChanged, Plugin, PluginHost, SessionEnd, TurnEnd
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
 from pydantic_ai_pax.runtime import agent_instrumentation
 from pydantic_ai_pax.ui.menus.field_menu import first_error, shown
+from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import Status
 
 
@@ -163,24 +177,44 @@ class CompactionSource:
         return f'Reset {row.label}.'
 
 
-def build_chain(config: CompactionSettings) -> FallbackCompaction[None]:
-    """Code Puppy's chain: summarise, and truncate when the summary fails or blows the usage limit."""
+def build_chain(
+    config: CompactionSettings, *, judge: Model | None = None, explicit: bool = False
+) -> FallbackCompaction[None]:
+    """Code Puppy's chain: summarise, and truncate when the summary fails or blows the usage limit.
+
+    With a decision model as `judge`, `RelevanceCompaction` runs first, reducing steps with the summarizer
+    (or, for `truncation`, by cutting their tool results). With `explicit`, for `/compact`, a summary the
+    model got wrong (`UnexpectedModelBehavior`) is raised rather than truncated, so the user sees why their
+    compaction didn't summarize. `/compact` passes no `judge`: `RelevanceCompaction` keeps a history that
+    already fits its target, which would leave `/compact` nothing to do below the threshold.
+    """
+    fallback_on: tuple[type[Exception], ...] = (ModelAPIError, FallbackExceptionGroup, UsageLimitExceeded)
+    if not explicit:
+        fallback_on = (*fallback_on, UnexpectedModelBehavior)
     sliding: SlidingWindowCompaction[None] = SlidingWindowCompaction(
         max_messages=1, keep_tokens=config.protected_tokens
     )
-    if config.strategy == 'truncation':
-        return FallbackCompaction(
-            fallback_chain=[sliding], max_fraction=config.threshold, context_window=config.context_window
+    summarizer: SummarizingCompaction[None] | None = None
+    if config.strategy == 'summarization':
+        summarizer = SummarizingCompaction(
+            model=config.summarization_model, max_messages=1, keep_tokens=config.protected_tokens
         )
-    summarizer: SummarizingCompaction[None] = SummarizingCompaction(
-        model=config.summarization_model, max_messages=1, keep_tokens=config.protected_tokens
-    )
+    chain: list[CompactionStrategy[None]] = [] if summarizer is None else [summarizer]
+    if judge is not None:
+        relevance = RelevanceCompaction[None](
+            judge,
+            summarizer=summarizer,
+            max_fraction=config.threshold,
+            context_window=config.context_window,
+            keep_tokens=max(config.protected_tokens, 1),  # It needs a tail; `protected_tokens` may be 0.
+        )
+        chain = [relevance, *chain]
     return FallbackCompaction(
-        fallback_chain=[summarizer, sliding],
+        fallback_chain=[*chain, sliding],
         max_fraction=config.threshold,
         context_window=config.context_window,
-        fallback_on=(ModelAPIError, FallbackExceptionGroup, UsageLimitExceeded),
-        background_start=config.background_start if config.background_compaction else None,
+        fallback_on=fallback_on,
+        background_start=config.background_start if config.background_compaction and summarizer else None,
     )
 
 
@@ -219,6 +253,17 @@ class CompactionPlugin(Plugin[CompactionSettings]):
     def __init__(self, host: PluginHost[None], settings: CompactionSettings) -> None:
         super().__init__(host, settings)
         self.chain = build_chain(settings)
+
+    async def prepare(self) -> None:
+        try:
+            judge = await decision_model(self.host)
+        except UserError as exc:  # Compaction keeps working without relevance compaction.
+            self.host.console.print(
+                f'Relevance compaction is off: {exc}', style=theme.color(theme.WARNING), markup=False
+            )
+            return
+        if judge is not None:
+            self.chain = build_chain(self.settings, judge=judge)
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         return (
@@ -291,10 +336,16 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             # would otherwise trade a sliver of its head for a summary plus the kept first prompt, and grow.
             # The kept messages can still exceed it by the whole message that crosses it.
             tail = min(self.settings.protected_tokens, tokens // 2)
-            chain = build_chain(self.settings.model_copy(update={'protected_tokens': tail}))
+            chain = build_chain(self.settings.model_copy(update={'protected_tokens': tail}), explicit=True)
             after = await compact_now(chain, before, model=model, focus=focus, tracer=tracer)
-        saved = tokens - sum(estimate_message_tokens(after))
-        if saved <= 0:
+        remaining = sum(estimate_message_tokens(after))
+        if remaining >= tokens:
             return 'Nothing to compact: compacting would not make the conversation smaller.'
         await conversation.commit_messages(after)
-        return f'Compacted {len(before)} messages down to {len(after)}; about {saved:,} of {tokens:,} tokens saved.'
+        # The status row's figure, which the per-message counts exceed when requests sent less than the history
+        # holds (tool results cleared per request), but which still measures the old history after a compaction.
+        context = min(estimate_context_tokens(before), tokens)
+        compacted = f'Compacted {len(before)} messages down to {len(after)}'
+        if remaining >= context:
+            return f'{compacted}.'
+        return f'{compacted}; about {context - remaining:,} of {context:,} tokens saved.'
