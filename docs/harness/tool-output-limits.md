@@ -271,7 +271,8 @@ produced it. File attachments pass through unchanged, as files in a return value
 Because each attachment is reduced on its own, many nested calls that each stay under the band
 can still add up to a large result. To bound them at the source, scope the capability to the
 nested tools (with `tool_filter`, or by leaving it unset) so each nested call is reduced as it
-returns.
+returns. When one capability covers both levels, keep a `Spill` band's `over` above the size of
+the note it writes, or the outer level spills the nested call's note a second time.
 
 ### `ToolReturn.metadata` is preserved
 
