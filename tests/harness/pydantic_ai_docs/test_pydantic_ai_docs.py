@@ -448,7 +448,7 @@ def test_temporal_names_the_toolset_activities_after_the_capability_id(
 
     from pydantic_ai.durable_exec.temporal import TemporalDurability
 
-    agent = Agent(TestModel(), name='docs_agent', capabilities=[docs, TemporalDurability()])
+    agent = Agent(TestModel(), name='docs_agent', capabilities=[docs, TemporalDurability[None]()])
     durability = TemporalDurability.from_agent(agent)
     assert durability is not None
     names = {

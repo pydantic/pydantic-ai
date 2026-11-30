@@ -2116,20 +2116,10 @@ class TestLocalFileNavigation:
 
 
 @pytest.mark.parametrize(('browser', 'toolset_id'), [(BrowserUse(), 'browser_use'), (BrowserUse(id='web'), 'web')])
-def test_temporal_names_the_toolset_activities_after_the_capability_id(
-    browser: BrowserUse[None], toolset_id: str
-) -> None:
-    """Temporal refused the agent while the `browse_web` toolset had no `id`; it now has one to name its activities."""
-    pytest.importorskip('temporalio')
-    from temporalio.activity import _Definition as ActivityDefinition  # pyright: ignore[reportPrivateUsage]
+def test_the_toolset_id_is_the_capability_id_or_browser_use(browser: BrowserUse[None], toolset_id: str) -> None:
+    """A durable engine refuses a leaf toolset without an `id`, since it names the toolset's durable units after it.
 
-    from pydantic_ai.durable_exec.temporal import TemporalDurability
-
-    agent = Agent(TestModel(), name='browser_agent', capabilities=[browser, TemporalDurability()])
-    durability = TemporalDurability.from_agent(agent)
-    assert durability is not None
-    names = {
-        ActivityDefinition.must_from_callable(activity).name  # pyright: ignore[reportUnknownMemberType]
-        for activity in durability.temporal_activities
-    }
-    assert f'agent__browser_agent__toolset__{toolset_id}__call_tool' in names
+    This module avoids naming that engine: the harness durable-engine CI job collects every test module that does,
+    and that job has no `browser_use` to import.
+    """
+    assert browser.get_toolset().id == toolset_id
