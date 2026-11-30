@@ -30,6 +30,7 @@ from pydantic_ai.durable_exec.conformance import (
     Support,
 )
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import ModelResponse
 
 REFUSAL = UserError('not supported inside a durable unit')
 
@@ -489,3 +490,19 @@ async def test_a_nested_run_on_the_suite_model_is_answered_and_counted() -> None
         assert (result.output, conformance._NESTED) == (ANSWER, {'model.unprompted_request': 1})  # pyright: ignore[reportPrivateUsage]
     finally:
         conformance._NESTED.clear()  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_the_model_fallback_case_falls_back_without_an_engine(tmp_path: Path) -> None:
+    """Outside an engine, and unstreamed, the `ModelFallback` case's fallback makes the call and the step model answers.
+
+    It runs the case's own stand-ins offline, with no provider exchange to record, so it isn't a VCR test.
+    """
+    calls = CALLS['ModelFallback']
+    model = conformance._scripted_model(calls.made)  # pyright: ignore[reportPrivateUsage]
+    capabilities = [part for part in calls.build(tmp_path) if isinstance(part, AbstractCapability)]
+    result = await Agent(model, capabilities=capabilities).run(PROMPT)
+    assert result.output == ANSWER
+    assert [message.model_name for message in result.all_messages() if isinstance(message, ModelResponse)] == [
+        'conformance:fallback',
+        model.model_name,
+    ]

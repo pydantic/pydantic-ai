@@ -31,6 +31,7 @@ from ..messages import (
     ToolReturnPart,
 )
 from ..models import Model, ModelRequestContext, ModelRequestParameters, StreamedResponse
+from ..models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from ..models.wrapper import WrapperModel
 from ..settings import ModelSettings
 from ..tools import RunContext
@@ -187,7 +188,6 @@ class _UnavailableFirst(AbstractCapability[None]):
 
 def _fallback_model() -> Model:
     """A model that makes the `echo` call, under whatever name the agent gives the tool, with the scripted ID."""
-    from ..models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 
     def call(info: AgentInfo) -> ToolCallPart:
         [echo] = info.function_tools
