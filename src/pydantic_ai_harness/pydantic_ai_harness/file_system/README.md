@@ -357,17 +357,19 @@ applies the same rule to absolute symlink targets.
   directories or 100,000 entries and end their result with a
   `[... walk cut short ...]` line.
 - **Binary files.** `read_file` does not decode binary bytes into the model
-  context. An image, PDF or video up to 5 MB, recognized by its leading bytes
-  rather than its extension, is returned as `BinaryContent`. If the model can't
-  take that kind of file, it gets a note naming the file instead, or a
-  description from
+  context. It recognizes an image (PNG, JPEG, GIF, WebP), PDF, or video (MP4,
+  QuickTime, WebM, FLV, MPEG, WMV, 3GP) by its leading bytes rather than its
+  extension. With `max_image_side` set (`Coder` sets 1024), a larger image is
+  first downscaled to fit, which needs Pillow (the `coder` extra installs it);
+  the hash is still that of the file. A file of those kinds up to 5 MB is then
+  returned as `BinaryContent`, and one still over 5 MB is described instead. If
+  the model can't take that kind of file, it gets a note naming the file
+  instead, or a description from
   [`FileUnderstanding`](https://pydantic.dev/docs/ai/capabilities/file-understanding/)
   when that is on the agent. Office documents, audio, and Matroska video are
   described rather than sent, since some models reject those formats. Other
   binary files are described by size, media type, and their first 64 bytes in
-  hex. With `max_image_side` set (`Coder` sets 1024), a larger image is
-  downscaled to fit first, which needs Pillow (the `coder` extra installs it);
-  the hash is still that of the file.
+  hex.
 - **Optimistic concurrency.** `write_file`/`edit_file` accept an
   `expected_hash` so an agent operating on a stale read is told to re-read
   rather than overwriting newer content.

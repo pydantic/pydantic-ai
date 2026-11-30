@@ -224,13 +224,13 @@ Printed output over 10 MiB makes `run_code` return a model retry.
 
 ### Resource limits
 
-`resource_limits` defaults to 30 seconds of execution time (`max_duration_seconds`) and a 256 MiB heap per snippet. Time spent awaiting nested tools doesn't count. A snippet that runs out of time is stopped and its session reset, losing variables, imports, and definitions; the model retry says so and lists the nested calls already made.
+`resource_limits` defaults to 30 seconds of execution time per snippet (`max_duration_seconds`) and a 256 MiB heap. Time spent awaiting nested tools doesn't count. A snippet that runs out of time is stopped and its session reset, losing variables, imports, and definitions; the model retry says so and lists the nested calls already made.
 
 Other limits:
 
 - **Sleep**: sleeps get their own per-snippet allowance of `max_duration_seconds`. A sleep past it raises `TimeoutError` and keeps the session.
-- **Suspensions**: `max_suspensions` (default 1,000 per session) caps how often code pauses for the host, counting tool calls, OS callbacks, and other host interactions, so it isn't a tool-call count. Once it's exhausted, host interactions fail and `run_code` lists the calls already started, so the model can check partial results before restarting.
-- **Nested tool calls**: `max_tool_calls` (default 100) caps nested calls per `run_code` call. A call past it fails at its call site in the sandbox, and the model retry lists the calls already started and whether each finished.
+- **Suspensions**: `max_suspensions` (default 1,000 per session) caps how often code pauses for the host, counting tool calls, OS callbacks, and other host interactions, so it isn't a tool-call count. Once it's exhausted, host interactions fail and `run_code` lists the calls already started. Restarting discards REPL state, and calling those tools again repeats their side effects, so check partial results first; nothing restarts or replays automatically.
+- **Nested tool calls**: `max_tool_calls` (default 100) caps nested calls per `run_code` call. A call past it fails at its call site in the sandbox, and the model retry lists the calls already started and whether each finished (a tool can apply a change before it stops).
 - **Run limit**: nested calls, plus the `run_code` call making them, count toward the run's [`tool_calls_limit`](../agent.md#usage-limits). A call that would exceed it ends the run with [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded], even if the snippet catches it.
 
 To override the limits:
