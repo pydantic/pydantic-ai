@@ -263,8 +263,8 @@ class ModelProfile(TypedDict, total=False):
     lookalike's note that names the application's block. Each value is a marker that was measured, rather than free
     text. A `<system>` tag in text from a user, a tool or a file gets a note whichever marker it copies.
 
-    No model profile sets `'seal'`. See [What each rendering gives up](../message-history.md#what-each-rendering-gives-up)
-    for how the two markers measured.
+    No model profile sets `'seal'`. See
+    [What each rendering gives up](../message-history.md#what-each-rendering-gives-up) for how the two markers measured.
     """
 
     default_framing_announcement: FramingAnnouncement
