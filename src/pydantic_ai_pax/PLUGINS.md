@@ -1206,7 +1206,7 @@ settings using the former import paths are redirected to the new modules.
 | `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
 | `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.md`, else `CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
 | `persistence` | `pydantic_ai_pax.runtime.sessions` | `{}` | Harness step checkpoints for interrupted session recovery |
-| `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, and the context warning |
+| `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, `/auto-compact`, and the context warning |
 | `refinement` | `pydantic_ai_pax.builtin_plugins.refinement` | `{}` | `/refine`: the model reviews and revises its last answer |
 | `system_one` | `pydantic_ai_pax.builtin_plugins.system_one` | `{}` | while the `run.decision_model` setting names a decision model, the `system_one` tool and `smart_search` judged by it; nothing while unset; `compaction` reads the same setting on its own; see [A System One decision model](docs/reference.md#a-system-one-decision-model) |
 | `hooks` | `pydantic_ai_pax.builtin_plugins.hooks` | `{}` | runs your commands before and after tool calls and turns; see [lifecycle hooks](#lifecycle-hooks-commands-from-settings) |
@@ -1418,6 +1418,10 @@ workspace and its default filenames: one instruction file per directory,
 | `nested_traversal` | `true` | when the agent reads, lists, writes or edits in a directory, tell it about the instruction files of that directory and of every directory between it and the workspace |
 | `nested_inject` | `"contents"` | what nested traversal adds: `"contents"` (the file itself) or `"pointer"` (one line naming the file) |
 
+After a turn that sent the model a changed instruction file, `repo_context` adds
+`AGENTS.md updated` to the status row's `plugins` group until the next prompt; see
+[Status line](docs/reference.md#status-line).
+
 Under home, the walk-up reads every directory up to and including `~`, not just
 the repository. Add a root to `repo_context.walk_up_roots` to stop it elsewhere;
 avoid a root that other users can write to, such as `/tmp`, whose `AGENTS.md`
@@ -1452,8 +1456,9 @@ to bind its own history compaction, `compaction` would be greyed out the same wa
 so two compaction chains never run together.
 
 `compaction` directly registers harness `FallbackCompaction` with
-`max_fraction=threshold`; harness owns the automatic trigger. `/compact` runs the
-same chain unconditionally, with the protected-token target capped at half the
+`max_fraction=threshold`, or `max_tokens=threshold_tokens` when that is set; harness owns the
+automatic trigger. `/compact` runs the same chain unconditionally, with the protected-token
+target capped at half the
 conversation, and keeps the history unless the result is smaller, counted as the provider reported
 the tokens. Its optional
 focus is free text, not shell arguments:
@@ -1464,8 +1469,12 @@ propagate. With the experimental `background_compaction` on, the chain also gets
 `background_start`: it writes the summary in the background ahead of the threshold and swaps it in
 when compaction is due; `/compact` without a focus uses a held summary, with a focus drops it, and
 unloading the plugin cancels one still running. `/plugins disable compaction` turns automatic compaction,
-`/compact`, and its context warning off. `/plugins configure compaction` edits its
-settings (`strategy`, `threshold`, `protected_tokens`, `context_window`,
+`/compact`, and its context warning off. Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
+choices are shares of the window labelled with their tokens; bare `/auto-compact` opens that menu in the
+terminal through `host.plugins.edit_settings`, and `/auto-compact 150k` saves `threshold_tokens` and
+`/auto-compact 70%` saves `threshold` and clears `threshold_tokens`, through `host.plugins.save_settings`, so the
+plugin reloads for the next turn. `/plugins configure compaction` edits its
+settings (`threshold` and `threshold_tokens` as **Compact at**, `strategy`, `protected_tokens`, `context_window`,
 `summarization_model`, and the experimental `background_compaction` and `background_start`; see the
 [reference](docs/reference.md#compacting-the-conversation)) and reloads it for the next turn. A
 declaration under the same name changes them too:
