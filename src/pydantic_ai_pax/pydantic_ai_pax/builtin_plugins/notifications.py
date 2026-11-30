@@ -13,7 +13,16 @@ import anyio
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, on_event
 from pydantic_ai_harness.ask_user import AskUserAnsweredEvent, AskUserRequestedEvent
-from pydantic_ai_pax.plugins import NoSettings, Plugin, PluginHost, SessionEnd, SessionStart, TurnEnd, TurnStart
+from pydantic_ai_pax.plugins import (
+    NoSettings,
+    Plugin,
+    PluginHost,
+    SessionEnd,
+    SessionStart,
+    TurnEnd,
+    TurnOutcome,
+    TurnStart,
+)
 
 ProgramState = Literal['idle', 'working', 'blocked', 'done', 'error', 'clear']
 
@@ -30,6 +39,14 @@ def status_report(state: ProgramState, *, kind: Literal['question'] | None = Non
     if message is not None:
         pairs.append(f'msg={base64.b64encode(message.encode()).decode()}')
     return f'\x1b]7501;{":".join(pairs)}\x1b\\'
+
+
+_AT_REST: dict[TurnOutcome, str] = {
+    'completed': status_report('done', message=FINISHED),
+    'failed': status_report('error', message=FAILED),
+    # A program the user interrupts reports `idle`.
+    'cancelled': status_report('idle'),
+}
 
 
 async def notify(message: str) -> None:
@@ -54,62 +71,74 @@ async def notify(message: str) -> None:
 
 @dataclass
 class _QuestionNotice(AbstractCapability[None]):
-    """Report blocked and notify before the question picker waits, and report working once it is answered."""
+    """Track open questions for the status report, and notify before the question picker waits."""
 
     plugin: 'NotificationsPlugin'
 
     @on_event(AskUserRequestedEvent)
     async def _asked(self, ctx: RunContext[None], event: AskUserRequestedEvent) -> None:
-        self.plugin.report('blocked', kind='question', message=QUESTION)
+        self.plugin.questions.add(event.request.id)
+        self.plugin.report()
         if self.plugin.local:
             await notify(QUESTION)
 
     @on_event(AskUserAnsweredEvent)
     async def _answered(self, ctx: RunContext[None], event: AskUserAnsweredEvent) -> None:
-        self.plugin.report('working')
+        self.plugin.questions.discard(event.request_id)
+        self.plugin.report()
 
 
 class NotificationsPlugin(Plugin):
     """Notify on completed and failed turns and before the question picker waits; report each state to the terminal.
 
     Reports are OSC 7501 sequences, which terminals that do not implement them ignore, so they are sent
-    without asking first, also over SSH.
+    without asking first, also over SSH. Turns can overlap, as a `/fork` runs beside the foreground, so
+    the reported state is derived from every open turn and question rather than from the latest event.
     """
 
     def __init__(self, host: PluginHost[None], settings: NoSettings) -> None:
         super().__init__(host, settings)
         # A remote process cannot address the local desktop notification service.
         self.local = host.console.is_terminal and not (os.environ.get('SSH_CONNECTION') or os.environ.get('SSH_TTY'))
+        self.turns = 0
+        self.questions: set[str] = set()
+        self.at_rest = status_report('idle')
+        """What to report once no turn is open: `idle`, or how the last turn ended."""
 
-    def report(
-        self, state: ProgramState, *, kind: Literal['question'] | None = None, message: str | None = None
-    ) -> None:
-        """Write an OSC 7501 report to the terminal the session shows on, if any."""
+    def report(self) -> None:
+        """Report the session's current state."""
+        if self.questions:
+            self._write(status_report('blocked', kind='question', message=QUESTION))
+        elif self.turns:
+            self._write(status_report('working'))
+        else:
+            self._write(self.at_rest)
+
+    def _write(self, report: str) -> None:
+        # Redirected output gets no escape sequences; a session the terminal does not show prints nowhere.
         console = self.host.console
         if console.is_terminal:
-            console.file.write(status_report(state, kind=kind, message=message))
+            console.file.write(report)
             console.file.flush()
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
-        return (_QuestionNotice(self),) if self.host.console.is_terminal else ()
+        return (_QuestionNotice(self),)
 
     async def on_session_start(self, event: SessionStart) -> None:
-        self.report('idle')
+        self.report()
 
     async def on_turn_start(self, event: TurnStart) -> None:
-        self.report('working')
+        self.turns += 1
+        self.report()
 
     async def on_turn_end(self, event: TurnEnd) -> None:
-        if event.outcome == 'completed':
-            self.report('done', message=FINISHED)
-            if self.local:
-                await notify(FINISHED)
-        elif event.outcome == 'failed':
-            self.report('error', message=FAILED)
-            if self.local:
-                await notify(FAILED)
-        else:
-            self.report('idle')
+        self.turns = max(self.turns - 1, 0)
+        if not self.turns:
+            self.questions.clear()
+            self.at_rest = _AT_REST[event.outcome]
+        self.report()
+        if self.local and event.outcome != 'cancelled':
+            await notify(FINISHED if event.outcome == 'completed' else FAILED)
 
     async def on_session_end(self, event: SessionEnd) -> None:
-        self.report('clear')
+        self._write(status_report('clear'))

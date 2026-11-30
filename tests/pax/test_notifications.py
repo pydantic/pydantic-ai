@@ -2,9 +2,10 @@
 
 import base64
 import io
+import json
 import re
 import subprocess
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 
 import anyio
@@ -13,6 +14,8 @@ from pydantic import JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent, ToolDefinition
+from pydantic_ai.messages import ModelMessage
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
 from pydantic_ai_pax.app import DEFAULT_PLUGINS
@@ -85,7 +88,6 @@ async def test_nonlocal_or_noninteractive_is_quiet(
         monkeypatch.setenv(environment, 'remote')
     output = io.StringIO()
     plugin = load_plugin(notifications.NotificationsPlugin, host(terminal=environment != 'pipe', output=output))
-    assert (plugin.capabilities == ()) == (environment == 'pipe')
     await plugin.dispatch(TurnEnd(text='secret prompt', outcome='completed'))
     assert sent == []
     # Status reports travel through the terminal, so they reach it over SSH too.
@@ -138,29 +140,43 @@ async def test_status_report_unload_clears(sent: list[str]) -> None:
     assert reports(output) == [{'state': 'clear', 'app': 'pax'}]
 
 
-async def test_question_reports_blocked_until_answered(sent: list[str]) -> None:
+async def test_overlapping_turns_report_working_until_the_last_ends(sent: list[str]) -> None:
+    """A `/fork` fires its own turn events beside the foreground turn's."""
+    output = io.StringIO()
+    plugin = load_plugin(notifications.NotificationsPlugin, host(output=output))
+    await plugin.dispatch(TurnStart(text='fork'))
+    await plugin.dispatch(TurnStart(text='foreground'))
+    await plugin.dispatch(TurnEnd(text='fork', outcome='completed'))
+    await plugin.dispatch(TurnStart(text='another fork'))
+    await plugin.dispatch(TurnEnd(text='another fork', outcome='cancelled'))
+    await plugin.dispatch(TurnEnd(text='foreground', outcome='failed'))
+    error = {'state': 'error', 'app': 'pax', 'msg': 'Task failed. Check the terminal for details.'}
+    assert reports(output) == [WORKING] * 5 + [error]
+
+
+async def test_questions_report_blocked_until_the_last_is_answered(sent: list[str]) -> None:
     output = io.StringIO()
     plugin = load_plugin(notifications.NotificationsPlugin, host(output=output))
 
     async def answer(request: AskUserRequest) -> AskUserResponse:
-        assert reports(output) == [QUESTION]
         return AskUserResponse(cancelled=True)
 
-    class QuestionModel(TestModel):
-        def gen_tool_args(self, tool_def: ToolDefinition) -> JsonValue:
-            return {
-                'questions': [
-                    {'question': 'secret question', 'header': 'Secret', 'options': [{'label': 'Yes'}, {'label': 'No'}]}
-                ]
-            }
+    async def ask_twice(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if len(messages) > 1:
+            yield 'done'
+            return
+        question = {'question': 'secret question', 'header': 'Secret', 'options': [{'label': 'Yes'}, {'label': 'No'}]}
+        arguments = json.dumps({'questions': [question]})
+        yield {n: DeltaToolCall(name='ask_user_question', json_args=arguments, tool_call_id=f'q{n}') for n in (1, 2)}
 
     agent = Agent(
-        QuestionModel(call_tools=['ask_user_question']),
+        FunctionModel(stream_function=ask_twice),
         deps_type=type(None),
         capabilities=[AskUser(answerer=answer), *plugin.capabilities],
     )
+    await plugin.dispatch(TurnStart(text='private prompt'))
     await agent.run('private prompt')
-    assert reports(output) == [QUESTION, WORKING]
+    assert reports(output) == [WORKING, QUESTION, QUESTION, QUESTION, WORKING]
     assert 'secret' not in output.getvalue()
 
 

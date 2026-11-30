@@ -498,13 +498,18 @@ nonzero exits, and timeouts are nonfatal. Cancellation still propagates. It emit
 no notification-specific telemetry.
 
 It also writes [OSC 7501](https://control-codes.page/proposals/osc-7501/) Program
-Status reports for the terminal's root record, with `app=pax`, to the console of
-the session the terminal shows: `idle` on `session_start`, `working` on
-`turn_start` and once an `AskUserAnsweredEvent` arrives, `blocked` with
-`kind=question` on `AskUserRequestedEvent`, `done` or `error` on a completed or
-failed `turn_end` (`idle` on a cancelled one), and `clear` on `session_end`.
-`msg`, base64 as the protocol requires, holds the same generic text as the
-notification. Reports need a terminal console but not a local desktop, so SSH
+Status reports for the terminal's root record, with `app=pax`, to the session's
+console. On `session_start`, each `turn_start` and `turn_end`, and each
+`AskUserRequestedEvent` and `AskUserAnsweredEvent`, it reports the state all of
+them add up to: `blocked` with `kind=question` while any question waits,
+`working` while any turn is open (a `/fork` runs one beside the foreground), and
+otherwise how the last turn to end finished: `done` when it completed, `error`
+when it failed, `idle` when it was cancelled or before the first. `session_end`
+sends `clear`. `msg`, base64 as the protocol requires, holds the same generic
+text as the notification. A live session the terminal does not show writes
+nothing, and there is no plugin moment for the terminal switching sessions, so
+after a switch the pane keeps the previous session's last report until the shown
+one changes state. Reports need a terminal console but not a local desktop, so SSH
 sessions send them; they are sent without querying support first, since
 terminals ignore an OSC they do not know. `/permissions` approvals are asked
 without an `ask_user` event, so they do not report `blocked`, and Pax waits on no

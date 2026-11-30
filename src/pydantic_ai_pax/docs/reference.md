@@ -3828,12 +3828,15 @@ emitted.
 The same plugin reports the session's state to the terminal with
 [OSC 7501](https://control-codes.page/proposals/osc-7501/) (the Program Status
 Protocol), which Ghostty-based terminals such as cmux show per pane: `idle` at
-start, `working` while a turn runs, `blocked` with `kind=question` while an
-`ask_user` question waits, `done` or `error` when a turn finishes (`idle` when it
-is cancelled), and `clear` on exit. Each report carries `app=pax` and, where it
-has one, the same generic message as the notification. Reports are escape
-sequences, so they reach the terminal over SSH too; terminals that do not
-implement OSC 7501 ignore them, and redirected output gets none.
+start, `working` while a turn (or a `/fork`) runs, `blocked` with
+`kind=question` while an `ask_user` question waits, `done` or `error` when the
+last running turn finishes (`idle` when it is cancelled), and `clear` on exit.
+Each report carries `app=pax` and, where it has one, the same generic message as
+the notification. Reports are escape sequences, so they reach the terminal over
+SSH too; terminals that do not implement OSC 7501 ignore them, and redirected
+output gets none. With several live sessions, only the one the terminal shows
+reports, and switching sessions keeps the pane's last report until the shown
+session's state changes.
 
 ### Herdr integration
 
