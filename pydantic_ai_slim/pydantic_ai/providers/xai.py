@@ -110,6 +110,9 @@ class XaiProvider(Provider[AsyncClient]):
         keys are kept; an evicted one isn't closed, since a request may still be using it, and gRPC closes its channel
         once no request holds it.
 
+        Drop this once the SDK can send metadata per request, or sends `conversation_id` as `x-grok-conv-id`:
+        https://github.com/xai-org/xai-sdk-python/issues/256.
+
         Returns `None` when this provider was built from a pre-configured `xai_client`, whose settings it can't copy, or
         for a `derived` key when the `metadata` already sets an `x-grok-conv-id`, which then takes precedence.
         """
