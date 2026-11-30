@@ -18,6 +18,7 @@ from pydantic_ai import (
     Agent,
     AgentStreamEvent,
     CapabilityEvent,
+    CustomEvent,
     EnqueuedMessagesEvent,
     FinalResultEvent,
     FunctionToolCallEvent,
@@ -1393,9 +1394,14 @@ async def test_continue_as_new_replays_a_history_recorded_without_publishing_buf
     Unsandboxed, so the patched `workflow.patched` is the one the workflow calls.
     """
 
-    # Without the patch marker, the workflow runs the way it did before: the buffered events are lost.
+    # Without this change's patch markers, the workflow runs the way it did before: the buffered events are lost.
+    real_patched = workflow.patched
+
     def unpatched(patch_id: str) -> bool:
-        return False
+        return patch_id not in {
+            'pydantic_ai:publish_buffered_events_before_continue_as_new',
+            'pydantic_ai:deliver_buffered_events_before_continue_as_new',
+        } and real_patched(patch_id)
 
     monkeypatch.setattr(workflow, 'patched', unpatched)
     received, messages, history = await _run_continue_as_new_enqueue_workflow(client, continues_as_new=True)
@@ -1409,13 +1415,33 @@ async def test_continue_as_new_replays_a_history_recorded_without_publishing_buf
 
 # Without a topic, there is nothing to publish ahead of `continue_as_new`, but the listeners still run ahead of it.
 
+
+@dataclass
+class _FollowUpHeard(CustomEvent, name='continue_as_new_follow_up_heard'):
+    """Emitted by a listener while the buffered events are delivered, so it lands behind them in the buffer."""
+
+
 _topicless_listened: list[list[Any]] = []
+_topicless_heard: list[str] = []
+_topicless_handled: list[str] = []
 _topicless_hooks = Hooks[object]()
 
 
 @_topicless_hooks.on.event(EnqueuedMessagesEvent)
 async def _listen_topicless(ctx: RunContext[object], event: EnqueuedMessagesEvent) -> None:
     _topicless_listened.append(_user_prompts(event.messages))
+    await ctx.emit(_FollowUpHeard())
+
+
+@_topicless_hooks.on.event(_FollowUpHeard)
+async def _hear_follow_up(ctx: RunContext[object], event: _FollowUpHeard) -> None:
+    _topicless_heard.append(event.name)
+
+
+async def _record_topicless_handled(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for event in stream:
+        if isinstance(event, EnqueuedMessagesEvent | _FollowUpHeard):
+            _topicless_handled.append(type(event).__name__)
 
 
 def _continue_as_new_without_stream(ctx: RunContext[object]) -> None:
@@ -1429,7 +1455,11 @@ _topicless_agent = Agent(
     tools=[get_answer],
     capabilities=[
         _topicless_hooks,
-        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG, continue_as_new=_continue_as_new_without_stream),
+        TemporalDurability(
+            activity_config=BASE_ACTIVITY_CONFIG,
+            event_stream_handler=_record_topicless_handled,
+            continue_as_new=_continue_as_new_without_stream,
+        ),
     ],
 )
 
@@ -1454,8 +1484,13 @@ class TopiclessContinueAsNewWorkflow:
 async def test_continue_as_new_without_a_topic_dispatches_buffered_events_once(
     client: Client, continues_as_new: bool
 ) -> None:
-    """An `on_event` listener sees the event of content delivered where the run continues as new, exactly once."""
+    """An `on_event` listener sees the event of content delivered where the run continues as new, exactly once.
+
+    So do the listeners of an event that listener emits during that delivery, and the `event_stream_handler` gets both.
+    """
     _topicless_listened.clear()
+    _topicless_heard.clear()
+    _topicless_handled.clear()
     async with Worker(
         client,
         task_queue=TASK_QUEUE,
@@ -1476,12 +1511,42 @@ async def test_continue_as_new_without_a_topic_dispatches_buffered_events_once(
     assert (latest.run_id != handle.first_execution_run_id) is continues_as_new
     assert _user_prompts(messages) == ['Hello', 'Follow-up']
     assert _topicless_listened == [['Follow-up']]
+    assert _topicless_heard == ['continue_as_new_follow_up_heard']  # once, not again at the stream position
+    assert _topicless_handled == ['EnqueuedMessagesEvent', '_FollowUpHeard']
     replay = await Replayer(
         workflows=[TopiclessContinueAsNewWorkflow],
         workflow_runner=UnsandboxedWorkflowRunner(),
         data_converter=pydantic_data_converter,
     ).replay_workflow(history)
     assert replay.replay_failure is None
+
+
+async def test_continue_as_new_stops_delivering_to_a_listener_that_keeps_emitting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Delivery ahead of `continue_as_new` gives up on a listener that answers every event with another one."""
+    heard: list[str] = []
+    hooks = Hooks[None]()
+
+    @hooks.on.event(_FollowUpHeard)
+    async def _emit_another(ctx: RunContext[None], event: _FollowUpHeard) -> None:
+        heard.append(event.name)
+        await ctx.emit(_FollowUpHeard())
+
+    monkeypatch.setattr(workflow, 'patched', lambda patch_id: True)
+    durability = TemporalDurability[None]()
+    ctx = RunContext[None](
+        deps=None, model=TestModel(), usage=RunUsage(), root_capability=hooks, _event_stream_buffer=[_FollowUpHeard()]
+    )
+    with pytest.raises(UserError, match='still emitting events after 100 rounds'):
+        await durability._deliver_buffered_events(ctx)  # pyright: ignore[reportPrivateUsage]
+    assert len(heard) == 100
+
+    # Without a listener or a handler there is nothing to deliver.
+    unlistened = RunContext[None](
+        deps=None, model=TestModel(), usage=RunUsage(), _event_stream_buffer=[_FollowUpHeard()]
+    )
+    await durability._deliver_buffered_events(unlistened)  # pyright: ignore[reportPrivateUsage]
 
 
 # --- Guards and validation ------------------------------------------------------------------------
