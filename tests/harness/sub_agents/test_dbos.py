@@ -9,11 +9,12 @@ from pathlib import Path
 import pytest
 
 from pydantic_ai import Agent, Tool
-from pydantic_ai.capabilities import PrefixTools, SetToolMetadata
+from pydantic_ai.capabilities import DynamicCapability, PrefixTools, SetToolMetadata
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import RunContext
+from pydantic_ai.toolsets import DynamicToolset
 from pydantic_ai_harness import DenyUnanswered
 from pydantic_ai_harness.ask_user import AskUser
 from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE
@@ -268,13 +269,23 @@ async def test_the_parents_managed_permissions_reach_a_durable_child_in_the_work
 
 @pytest.mark.parametrize(
     ('managed', 'shape'),
-    [(True, 'capability'), (True, 'wrapped'), (True, 'toolset'), (False, 'capability')],
-    ids=['managed', 'managed_wrapped', 'managed_toolset', 'unmanaged'],
+    [
+        (True, 'capability'),
+        (True, 'wrapped'),
+        (True, 'toolset'),
+        (True, 'dynamic_capability'),
+        (True, 'dynamic_toolset'),
+        (False, 'capability'),
+    ],
+    ids=['managed', 'managed_wrapped', 'managed_toolset', 'managed_dynamic', 'managed_dynamic_toolset', 'unmanaged'],
 )
 async def test_a_durable_delegate_with_its_own_sub_agents_is_refused_under_a_managed_layer(
     dbos: DBOS, managed: bool, shape: str
 ) -> None:
-    """Its child-workflow delegations can't see the layer it inherited; without a layer it runs as before."""
+    """Its own durable units can't see the layer it inherited; without a layer it runs as before.
+
+    A `DynamicCapability` or `DynamicToolset` counts, since it could build a `SubAgents` or `SubAgentToolset`.
+    """
     grandchild = Agent(FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('grandchild done')])))
     sub_agents = SubAgents[object](agents=[SubAgent(grandchild, name='grandchild')])
     toolset = SubAgentToolset[object](
@@ -291,9 +302,13 @@ async def test_a_durable_delegate_with_its_own_sub_agents_is_refused_under_a_man
     child_agent = Agent(
         FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('child done')])),
         name=f'delegating_child_{managed}_{shape}',
-        toolsets=[toolset] if shape == 'toolset' else [],
+        toolsets=[
+            *([toolset] if shape == 'toolset' else []),
+            *([DynamicToolset[object](lambda ctx: toolset, id='team_tools')] if shape == 'dynamic_toolset' else []),
+        ],
         capabilities=[
             *([PrefixTools[object](wrapped=sub_agents, prefix='team')] if shape == 'wrapped' else []),
+            *([DynamicCapability[object](lambda ctx: sub_agents, id='team')] if shape == 'dynamic_capability' else []),
             *([sub_agents] if shape == 'capability' else []),
             DBOSDurability[object](),
         ],

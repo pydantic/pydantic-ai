@@ -18,7 +18,7 @@ import anyio
 
 from pydantic_ai import AgentStreamEvent, CapabilityEvent, capture_run_messages
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HookTimeoutError
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, DynamicCapability, HookTimeoutError
 from pydantic_ai.capabilities.abstract import leaf_capabilities
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
 from pydantic_ai.exceptions import (
@@ -54,7 +54,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
     ToolDenied,
 )
-from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, FunctionToolset
 
 # Private import: pydantic-ai has no public way to tell capability-contributed
 # toolsets apart from the agent's own in `agent.toolsets`.
@@ -2017,7 +2017,8 @@ def _check_durable_delegate(ctx: RunContext[Any], agent_name: str, agent: Abstra
     if managed_layer_not_held_by(ctx, agent):
         # In such a unit, only the delegate agent's own capabilities can be read, not the layer it got.
         raise UserError(
-            f'Sub-agent {agent_name!r} is bound to a durable execution engine and has its own `SubAgents` or `SubAgentToolset` '
+            f'Sub-agent {agent_name!r} is bound to a durable execution engine and has its own `SubAgents` or `SubAgentToolset`, '
+            'or a `DynamicCapability` or `DynamicToolset` that could build one, '
             'but no `Permissions` with the same `max_mode` and `managed_rules`: '
             'a delegation it makes through a child workflow would run without the `max_mode` and `managed_rules` '
             "of this run's `Permissions`, so it is refused (https://github.com/pydantic/pydantic-ai/issues/14944)."
@@ -2025,14 +2026,24 @@ def _check_durable_delegate(ctx: RunContext[Any], agent_name: str, agent: Abstra
 
 
 def _delegates(agent: AbstractAgent[Any, Any]) -> bool:
-    """Whether `agent` has a `SubAgents`, wrapped or not, or a `SubAgentToolset` among its toolsets."""
+    """Whether `agent` has a `SubAgents` or a `SubAgentToolset`, wrapped or not, or could get one at run time.
+
+    A `DynamicCapability` or `DynamicToolset` counts, since what it builds isn't known before the run.
+    """
     # Imported here: `_capability` imports this module.
     from pydantic_ai_harness.sub_agents._capability import SubAgents
 
     capabilities = leaf_capabilities(agent.root_capability)
-    if any(isinstance(found, SubAgents) for capability in capabilities for found in wrapper_chain(capability)):
+    if any(
+        isinstance(found, (SubAgents, DynamicCapability))
+        for capability in capabilities
+        for found in wrapper_chain(capability)
+    ):
         return True
-    return any(_tree_has(toolset, lambda node: isinstance(node, SubAgentToolset)) for toolset in agent.toolsets)
+    return any(
+        _tree_has(toolset, lambda node: isinstance(node, (SubAgentToolset, DynamicToolset)))
+        for toolset in agent.toolsets
+    )
 
 
 def _check_remote(ctx: RunContext[Any], agent_name: str, model: str | None) -> None:
