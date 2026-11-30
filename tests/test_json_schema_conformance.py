@@ -283,21 +283,24 @@ _WALKS = [
 ]
 
 
-_KNOWN_DANGLING: dict[tuple[str, bool | None], set[str]] = {
-    # Anthropic's SDK rejects a boolean definition under `$defs`, so strict mode transforms these schemas as written,
-    # folding `definitions` into the description. https://github.com/pydantic/pydantic-ai/pull/8379 and
-    # https://github.com/pydantic/pydantic-ai/pull/9560 left boolean strict subschemas as they are.
-    ('pydantic_ai.providers.anthropic.AnthropicJsonSchemaTransformer', True): {'definitions-true', 'definitions-false'},
-}
-"""Corpus cases a walk is expected to leave `$ref`s dangling in, by transformer and `strict`."""
-
-
 @pytest.mark.parametrize(('name', 'strict'), _WALKS)
 @pytest.mark.filterwarnings('ignore:`dict` fields are not supported by Anthropic in strict mode:UserWarning')
 def test_walk_resolves_every_ref(name: str, strict: bool | None):
-    """Every `$ref` a transformer leaves in its output points at something in that output, with `strict=True` too."""
+    """Every `$ref` a transformer leaves in its output points at something in that output, with `strict=True` too.
+
+    The exceptions are the corpus cases in `known_dangling`, by transformer and `strict`.
+    """
+    known_dangling: dict[tuple[str, bool | None], set[str]] = {
+        # Anthropic's SDK rejects a boolean definition under `$defs`, so strict mode transforms these schemas as
+        # written, folding `definitions` into the description. https://github.com/pydantic/pydantic-ai/pull/8379 and
+        # https://github.com/pydantic/pydantic-ai/pull/9560 left boolean strict subschemas as they are.
+        ('pydantic_ai.providers.anthropic.AnthropicJsonSchemaTransformer', True): {
+            'definitions-true',
+            'definitions-false',
+        },
+    }
     dangling = _dangling_refs(TRANSFORMERS[name], strict=strict)
-    expected = _KNOWN_DANGLING.get((name, strict), set())
+    expected = known_dangling.get((name, strict), set())
     assert set(dangling) == expected, f'`{name}` with `strict={strict}` leaves `$ref`s pointing at nothing: {dangling}'
 
 

@@ -516,10 +516,11 @@ def test_strict_true_unreferenced_draft07_definitions():
 
 
 def test_strict_true_referenced_untyped_draft07_definition():
-    """With strict=True, a referenced `definitions` entry `transform_schema()` can't type is transformed as on main.
+    """With strict=True, a referenced `definitions` entry `transform_schema()` can't type keeps the schema as written.
 
-    Under `$defs`, `transform_schema()` rejects `{}`. Main left `definitions` for it to fold into the description, and
-    Anthropic accepts the dangling `$ref` that leaves in a tool the model gets without `strict`, so that output stays.
+    Under `$defs`, `transform_schema()` rejects `{}`. Left in place, `definitions` folds into the description and its
+    `$ref` dangles, which Anthropic accepts in a tool the model gets without `strict`. A unit test: the fallback happens
+    in `walk()`, and the models whose requests go out without `strict` can't be recorded here.
     """
     schema: dict[str, Any] = {
         'type': 'object',
@@ -539,8 +540,11 @@ def test_strict_true_referenced_untyped_draft07_definition():
     )
 
 
-def test_strict_true_draft07_definitions_fallback_raises_main_error():
-    """When the schema as written fails `transform_schema()` too, the fallback raises the error main raises."""
+def test_strict_true_draft07_definitions_fallback_raises_as_written_error():
+    """When the schema as written also fails `transform_schema()`, the fallback raises that error.
+
+    A unit test: the error is raised in `walk()`, before any request is built.
+    """
     schema: dict[str, Any] = {
         'type': 'object',
         'properties': {'value': {'$ref': '#/definitions/Anything'}, 'extra': {}},
@@ -561,7 +565,10 @@ def test_draft07_definitions_kept_without_strict(strict: bool | None):
 
 
 def test_constructor_takes_the_base_keyword_arguments():
-    """The constructor still takes the keyword arguments it inherited before it handled `definitions`."""
+    """The constructor takes the keyword arguments of `JsonSchemaTransformer`'s.
+
+    A unit test: no request passes these arguments; only code constructing the transformer directly does.
+    """
     transformer = AnthropicJsonSchemaTransformer(
         _tree_schema('$defs'), strict=True, prefer_inlined_defs=True, simplify_nullable_unions=True
     )

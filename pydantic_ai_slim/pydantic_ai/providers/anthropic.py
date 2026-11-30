@@ -419,9 +419,9 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
         try:
             return transform_schema(schema)
         except (ValueError, TypeError):
-            # `transform_schema()` rejects a moved entry it can't type, such as `{}`, which main never sent under
-            # `$defs`. Main left `definitions` for it to fold into the description, and Anthropic accepts the dangling
-            # `$ref`s that leaves in a tool sent without `strict`, so transform the schema as written, as main did.
+            # `transform_schema()` rejects a moved entry it can't type, such as `{}`. Left in place, `definitions` folds
+            # into the description instead, leaving its `$ref`s dangling, which Anthropic accepts in a tool sent without
+            # `strict`, so the schema is transformed as written.
             self.schema, self.defs = as_written, deepcopy(as_written.get('$defs', {}))
             self._definitions_as_written = None
             return transform_schema(super().walk())
