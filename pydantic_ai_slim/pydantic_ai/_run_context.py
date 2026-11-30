@@ -681,6 +681,15 @@ class RunContext(Generic[RunContextAgentDepsT]):
         return base.from_agent(self.agent)
 
     @property
+    def _run_durability(self) -> BaseDurabilityCapability[object] | None:
+        # Searches the run's own capability tree, so an engine passed to `run(capabilities=...)` counts too.
+        durable_exec = sys.modules.get('pydantic_ai.durable_exec._base')
+        if durable_exec is None or self.root_capability is None:
+            return self._durability
+        base: type[BaseDurabilityCapability[object]] = durable_exec.BaseDurabilityCapability
+        return base._from_capability(self.root_capability)  # pyright: ignore[reportPrivateUsage]
+
+    @property
     def last_attempt(self) -> bool:
         """Whether this is the last attempt at running this tool before an error is raised."""
         return self.retry == self.max_retries
@@ -1498,7 +1507,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         queue = self.pending_messages
         if isinstance(queue, EnqueueGuard):
             raise queue.in_flight_error()
-        if (durability := self._durability) is not None and durability.in_durable_context:
+        if (durability := self._run_durability) is not None and durability.in_durable_context:
             if durability.engine_spec._steps_identified_by_start_order:  # pyright: ignore[reportPrivateUsage]
                 engine, unit = durability.engine_name, durability.durable_unit_noun
                 raise UserError(

@@ -876,8 +876,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         are registered with the worker. Walks the agent's capability chain and returns the single
         match or `None`, raising a `UserError` if multiple instances are attached.
         """
+        return cls._from_capability(agent.root_capability)
+
+    @classmethod
+    def _from_capability(cls, root_capability: AbstractCapability[Any]) -> Self | None:
+        """Return the single instance of this durability capability in a capability tree, like `from_agent`."""
         found: list[Self] = []
-        for capability in leaf_capabilities(agent.root_capability):
+        for capability in leaf_capabilities(root_capability):
             while isinstance(capability, WrapperCapability):
                 capability = capability.wrapped
             if isinstance(capability, cls):

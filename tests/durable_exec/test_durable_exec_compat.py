@@ -1325,6 +1325,30 @@ async def test_in_flight_under_user_chosen_sequential_mode_follows_the_engine(st
     ]
 
 
+async def test_in_flight_follows_an_engine_passed_per_run() -> None:
+    """An engine passed to `run(capabilities=...)` refuses `ctx.in_flight` as one on the agent does."""
+    outcomes: list[str] = []
+
+    class StartsWork(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            try:
+                outcomes.append(f'live work: {len(ctx.in_flight.live())}')
+            except UserError as error:
+                outcomes.append(str(error))
+
+    agent = Agent(TestModel(), name='in_flight_per_run', deps_type=type(None), capabilities=[StartsWork()])
+
+    with agent.parallel_tool_call_execution_mode('sequential'):
+        await agent.run('go', capabilities=[_StartOrderJournalDurability()])
+
+    assert outcomes == [
+        '`ctx.in_flight` is not supported in Start-order journal stub runs yet: Start-order journal stub identifies '
+        'each recorded unit by the order it starts in, so on recovery work running alongside the run could start its '
+        'units in a different order and read the recorded result of another unit '
+        '(https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+    ]
+
+
 def test_the_json_codec_leaves_out_what_a_compaction_replaced() -> None:
     """A JSON-mode durable operation crosses its boundary through `JSON_CODEC`, which leaves out `replaced`.
 
