@@ -3283,8 +3283,8 @@ def union_point_alias_to_str(point: UnionPointAlias) -> str:
 def test_output_type_union_function_member_optional_or_alias_arg(
     output_type_factory: Callable[[Any], Any],
     output_function: Callable[..., str],
-    data: dict[str, Any],
-    argument: Any,
+    data: dict[str, object],
+    argument: object,
     expected: str,
     replaced_by_hook: bool,
 ):
@@ -3296,7 +3296,7 @@ def test_output_type_union_function_member_optional_or_alias_arg(
     argument, which makes the union resolve the member by value.
     """
 
-    def replace_output_with_argument(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any) -> Any:
+    def replace_output_with_argument(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any) -> object:
         return argument
 
     sent_kind, sent_data = ('Banana', {'length': 1.0}) if replaced_by_hook else (output_function.__name__, data)
@@ -3334,7 +3334,7 @@ def test_output_type_union_function_member_optional_or_alias_arg(
 async def test_output_type_union_function_member_optional_or_alias_arg_streamed(
     output_type_factory: Callable[[Any], Any],
     output_function: Callable[..., str],
-    data: dict[str, Any],
+    data: dict[str, object],
     expected: str,
 ):
     """When streaming, a union output function whose argument is optional or a type alias runs on every partial
@@ -3353,6 +3353,68 @@ async def test_output_type_union_function_member_optional_or_alias_arg_streamed(
         outputs = [output async for output in result.stream_output(debounce_by=None)]
     assert outputs[-1] == expected
     assert all(isinstance(output, str) for output in outputs)
+
+
+UnionIntsListAlias = TypeAliasType('UnionIntsListAlias', list[int])
+
+
+def union_ints_to_str(ids: list[int]) -> str:
+    return f'ints {ids}'
+
+
+def replace_output_with_ints(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any) -> list[int]:
+    return [1, 2]
+
+
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'members,kind,data,capabilities,expected',
+    [
+        pytest.param(
+            [UnionIntsAlias[int], Banana], 'UnionIntsAlias', {'response': [1, 2]}, [], [1, 2], id='generic-alias-picked'
+        ),
+        pytest.param(
+            [UnionIntsListAlias, union_ints_to_str, Banana],
+            'Banana',
+            {'length': 1.0},
+            [Hooks(before_output_process=replace_output_with_ints)],
+            [1, 2],
+            id='alias-before-function-replaced-by-hook',
+        ),
+        pytest.param(
+            [union_ints_to_str, UnionIntsListAlias, Banana],
+            'Banana',
+            {'length': 1.0},
+            [Hooks(before_output_process=replace_output_with_ints)],
+            'ints [1, 2]',
+            id='function-before-alias-replaced-by-hook',
+        ),
+    ],
+)
+def test_output_type_union_alias_member(
+    output_type_factory: Callable[[Any], Any],
+    members: list[object],
+    kind: str,
+    data: dict[str, object],
+    capabilities: list[AbstractCapability[Any]],
+    expected: object,
+):
+    """A union's type alias member matches what the type it aliases matches. Picking a generic alias member returns
+    its value instead of raising `TypeError`, and a value a hook returns goes to the first member in union order that
+    matches it, an alias member included, as it would for the type the alias stands for.
+    """
+
+    def return_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content=json.dumps({'result': {'kind': kind, 'data': data}}))])
+
+    agent = Agent(FunctionModel(return_member), output_type=output_type_factory(members), capabilities=capabilities)
+    assert agent.run_sync('Hello').output == expected
 
 
 def test_output_type_union_text_fallback_invalid_data_retries():
