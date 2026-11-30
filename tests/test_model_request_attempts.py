@@ -67,7 +67,8 @@ class RetrySameModelOnError(AbstractCapability[None]):
 
 async def test_prepare_model_request_runs_per_attempt_and_before_model_request_once():
     """Also pins what `wrap_model_request` sees: `ctx.model_settings` keeps the initially resolved value after
-    the handler returns, and `request_context.model_settings` holds the settings the last attempt was sent with."""
+    the handler returns, and `request_context.model_settings` holds the settings the last attempt passed to the
+    model."""
     before: list[int] = []
     prepared: list[tuple[int, str]] = []
     wrapped: list[tuple[object, object, object]] = []

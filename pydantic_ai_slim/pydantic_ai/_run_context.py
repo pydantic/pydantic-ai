@@ -355,8 +355,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
     (model defaults, agent-level, capability, and run-level) have been merged.
     Available throughout the model-request lifecycle. A `wrap_model_request` hook's `ctx` keeps the
     initially resolved value, also after its handler returns; read `request_context.model_settings`
-    there for the settings the last attempt was sent with. Currently `None` in tool hooks, output
-    validators, and during agent construction.
+    there for the settings the last attempt passed to the model. Currently `None` in tool hooks,
+    output validators, and during agent construction.
 
     During a realtime session this holds the merged
     [`RealtimeModelSettings`][pydantic_ai.realtime.RealtimeModelSettings] the session was opened
