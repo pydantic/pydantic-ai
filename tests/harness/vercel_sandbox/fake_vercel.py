@@ -147,9 +147,9 @@ class FakeSandbox:
         """End the session as Vercel does when it stops or destroys the sandbox: its commands are killed."""
         self.status = status
         for process in self.processes:
-            if process.returncode is None:
-                with suppress(ProcessLookupError, PermissionError):  # macOS reports EPERM for an exited group
-                    os.killpg(process.pid, signal.SIGKILL)
+            # The whole group, even once its leader exited: a command's background children outlive it.
+            with suppress(ProcessLookupError, PermissionError):  # macOS reports EPERM for an exited group
+                os.killpg(process.pid, signal.SIGKILL)
 
 
 @dataclass

@@ -477,6 +477,10 @@ class VercelSandboxBackend(WorkspaceBackend, SupportsCommands):
         async def close() -> None:
             # Under the lock, so a sandbox still being created is recorded before its client closes.
             async with self._lock:
+                if self._operations:
+                    # One started while this waited for the lock: the last to finish closes the client.
+                    self._close_after_operation = True
+                    return
                 client = self._detach_client()
             if client is not None:
                 await _close_quietly(client)

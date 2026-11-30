@@ -280,6 +280,31 @@ class TestClientLifecycle:
             (tmp_path / 'release').touch()
         assert [client.closed for client in host.clients] == [True]
 
+    async def test_an_operation_starting_as_aclose_begins_keeps_the_client_until_it_ends(
+        self, host: FakeVercel, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        backend = VercelSandboxBackend()
+        await backend.run(['true'])
+        (client,) = host.clients
+        finished: list[str] = []
+        finished_at_close: list[list[str]] = []
+        close = client.aclose
+
+        async def recording_close() -> None:
+            finished_at_close.append([*finished])
+            await close()
+
+        monkeypatch.setattr(client, 'aclose', recording_close)
+
+        async def run() -> None:
+            finished.append((await backend.run(['echo', 'ok'])).stdout)
+
+        # `aclose` finds nothing in flight, then waits for the lock while the command starts and takes it first.
+        async with anyio.create_task_group() as group:
+            group.start_soon(backend.aclose)
+            group.start_soon(run)
+        assert finished_at_close == [['ok\n']]
+
     async def test_concurrent_acloses_close_the_client_once(
         self, host: FakeVercel, caplog: pytest.LogCaptureFixture
     ) -> None:
