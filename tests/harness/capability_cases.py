@@ -1249,8 +1249,9 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(
             (('browse_web', {'task': 'Find the price of the Pro plan.'}),),
             _browser_use,
-            # Its browser agent's request, which `_durable_cases.UNPROMPTED_REQUEST` names.
-            durable_steps=DurableSteps(requests=('model.unprompted_request',)),
+            # Its browser agent's two requests (a browsing step, then the answer), which `_durable_cases` counts under
+            # `UNPROMPTED_REQUEST`, the second one numbered.
+            durable_steps=DurableSteps(requests=('model.unprompted_request', 'model.unprompted_request.2')),
         ),
     ),
     'SmartSearch': CapabilityCase(
