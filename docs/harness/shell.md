@@ -393,8 +393,11 @@ no lasting effect. Set
 `persist_cwd=True` to make `cd` sticky across calls: each command is wrapped so
 that after it runs, its final working directory is recorded to a private file
 inside the workspace, and that directory is carried into subsequent calls. The path is only
-updated when the command exits `0`. If the recorded directory disappears, the next command reports a retry and resets to the workspace working directory. The record is written out-of-band (not
-to stdout) so command output can never spoof the tracked directory.
+updated when the command exits `0`. The update happens in the workspace as the command finishes,
+in the same workspace call, so if the call fails after that (a dropped connection, a cancelled run),
+the directory may already have moved, like any file the command wrote. If the recorded directory disappears, the next command reports a retry and resets to the workspace working directory. The record is written out-of-band (not
+to stdout) so command output can't change the tracked directory, and the command runs in a subshell, so it can't
+change how the directory is recorded.
 
 The instructions name the working directory through [`AnnounceWorkingDirectory`](announce-working-directory.md), which states it once however
 many capabilities bring it, and starts a sandbox that isn't running to ask for it.

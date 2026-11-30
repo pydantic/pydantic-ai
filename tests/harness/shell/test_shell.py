@@ -488,6 +488,14 @@ class TestCwdCapture:
         state_dir = shell_dir / '.pydantic-ai-harness/shell/run-state'
         assert [path.read_text() for path in state_dir.iterdir()] == [str(shell_dir / 'subdir')]
 
+    async def test_command_removing_the_state_folder_keeps_its_directory(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path
+    ) -> None:
+        # `git clean -fdx` removes the gitignored `.pydantic-ai-harness`; the directory is still saved.
+        ctx = _ctx(shell_dir)
+        assert await persist_toolset.run_command(ctx, 'rm -rf .pydantic-ai-harness && cd subdir') == '(no output)'
+        assert await persist_toolset.run_command(ctx, 'echo "$PWD"') == f'[stdout]\n{shell_dir / "subdir"}\n'
+
 
 class TestForRunIsolation:
     """B3: `get_toolset` builds one shared instance at agent construction, so
@@ -1140,20 +1148,29 @@ class TestRunCommand:
         await ts.run_command(_ctx(shell_dir), 'PATH=/nonexistent; cd nested')
         assert await ts.run_command(_ctx(shell_dir), 'echo "$PWD"') == f'[stdout]\n{shell_dir / "subdir" / "nested"}\n'
 
-    async def test_persist_cwd_ignores_functions_the_command_defines(self, shell_dir: Path) -> None:
-        """A command's own `test`, `printf` or `pwd` function doesn't change how its directory is saved."""
-        ts = ShellToolset(
-            allowed_commands=[],
-            denied_commands=[],
-            denied_operators=[],
-            default_timeout=10.0,
-            max_output_chars=50_000,
-            persist_cwd=True,
-            allow_interactive=False,
+    async def test_persist_cwd_ignores_functions_and_variables_the_command_defines(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path, tmp_path_factory: pytest.TempPathFactory
+    ) -> None:
+        """A command's own functions, or its own values for the wrapper's variables, don't change how its directory is saved."""
+        elsewhere = tmp_path_factory.mktemp('elsewhere') / 'state'
+        command = (
+            'test() { echo t; return 1; }; printf() { echo p; }; pwd() { echo /; }; mv() { :; }; '
+            f'__harness_state={elsewhere}; __harness_staged={elsewhere}; cd subdir'
         )
-        command = 'test() { echo t; return 1; }; printf() { echo p; }; pwd() { echo /; }; cd subdir'
-        assert await ts.run_command(_ctx(shell_dir), command) == '(no output)'
-        assert await ts.run_command(_ctx(shell_dir), 'echo "$PWD"') == f'[stdout]\n{shell_dir / "subdir"}\n'
+        assert await persist_toolset.run_command(_ctx(shell_dir), command) == '(no output)'
+        assert not elsewhere.exists()
+        assert (
+            await persist_toolset.run_command(_ctx(shell_dir), 'echo "$PWD"') == f'[stdout]\n{shell_dir / "subdir"}\n'
+        )
+
+    async def test_persist_cwd_saved_after_an_unterminated_heredoc(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path
+    ) -> None:
+        """The command is parsed on its own, so a heredoc it leaves open can't swallow the step that saves its directory."""
+        await persist_toolset.run_command(_ctx(shell_dir), 'cd subdir; cat <<EOF\nhello')
+        assert (
+            await persist_toolset.run_command(_ctx(shell_dir), 'echo "$PWD"') == f'[stdout]\n{shell_dir / "subdir"}\n'
+        )
 
     async def test_persist_cwd_not_updated_when_an_exit_trap_fails_the_command(self, shell_dir: Path) -> None:
         """The directory is saved on the command's final status, after any `EXIT` trap it set has run."""

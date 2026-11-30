@@ -53,15 +53,18 @@ _COMMAND_ID = re.compile(r'[0-9a-f]{32}')
 """A background command's ID: the name of its job directory."""
 
 # The `persist_cwd` wrapper around a `run_command` command. `_command_script` sets `__harness_state` (the saved
-# directory's file), `__harness_staged` (this call's new directory, before it replaces the saved one),
-# `__harness_wd` (the working directory), `__harness_marker` and `__harness_lost` first.
-# `command -p` finds the tools whatever `PATH` the command sets; `$(...; printf x)` keeps a path's trailing newlines.
-# The start is one line, so the shell numbers the command's lines as before.
+# directory's file), `__harness_staged` (a fresh name for the file this call's directory is captured in),
+# `__harness_wd` (the working directory), `__harness_marker`, `__harness_lost` and `__harness_cmd` (the command) first.
+# The command runs through `eval` in a subshell, so it parses on its own and cannot reach the variables or functions
+# the outer shell saves the directory with. The subshell writes its final directory to fd 4, and the outer shell reads
+# it back from fd 5: both are open on a file that is removed by name before the command runs, so the command can't
+# reach it either. `$(...; printf x)` keeps a path's trailing newlines.
 _PERSIST_CWD_START = ' '.join(
     (
+        # `set -C` makes every `>` here refuse a name that already exists, such as a symlink.
         # `__harness_put` saves `$__harness_cwd` as a run's first directory, through a temp file and `ln`,
         # which never replaces a file a parallel call saved first.
-        '__harness_put() { { command -p mkdir -p -- "${__harness_state%/*}" &&',
+        'set -C; __harness_put() { { command -p mkdir -p -- "${__harness_state%/*}" &&',
         'printf %s "$__harness_cwd" > "$__harness_state.$$" &&',
         'command -p ln -- "$__harness_state.$$" "$__harness_state"; } 2>/dev/null;',
         '__harness_ok=$?; command -p rm -f -- "$__harness_state.$$" 2>/dev/null; return $__harness_ok; };',
@@ -77,39 +80,40 @@ _PERSIST_CWD_START = ' '.join(
         'else __harness_cwd=$__harness_wd;',
         '__harness_put && $__harness_lost && { printf %s "${__harness_marker}lost"; exit 1; };',
         'fi; cd "$__harness_cwd" || exit;',
-        # The command runs in a subshell, so an `EXIT` trap it sets runs before the outer shell reads its status.
-        # Its stderr moves to fd 3, so the shell's own report of a subshell killed by a signal can be dropped.
-        'exec 3>&2; { ( exec 2>&3 3>&-\n',
+        # A fresh file for this call's directory, created in a subshell so a failure can't end the shell; a
+        # workspace that can't save runs on. (`command exec` would do it in one step, but bash 3.2 then spins
+        # forever on a later `exit`.)
+        'if (: >"$__harness_staged") 2>/dev/null; then exec 4>>"$__harness_staged" 5<"$__harness_staged";',
+        'else exec 4>/dev/null 5</dev/null; fi; command -p rm -f -- "$__harness_staged" 2>/dev/null;',
+        'set +C;',
     )
 )
-"""The one-line `persist_cwd` prefix that reads the saved directory and opens the command's subshell."""
+"""The one-line `persist_cwd` prefix that reads the saved directory and opens the file the command's directory is staged in."""
 
 _PERSIST_CWD_SAVE = '\n'.join(
     (
-        '',
-        '__harness_ec=$?',
-        # Still in the subshell: stage the final directory, recreating the state folder if the command removed it.
-        # A staged file whose write failed is removed; the `||` also keeps a `set -e` command from failing here.
-        # `command` skips any `pwd`, `test` or `printf` function the command defined.
-        '__harness_cwd=$(command pwd 2>/dev/null; command printf x); __harness_cwd=${__harness_cwd%?x}',
-        'case $__harness_cwd in /*) command test -d "$__harness_cwd" &&',
-        '{ { command test -d "${__harness_state%/*}" || command -p mkdir -p -- "${__harness_state%/*}"; } &&',
-        'command printf %s "$__harness_cwd" > "$__harness_staged"; } 2>/dev/null ||',
-        'command -p rm -f -- "$__harness_staged" 2>/dev/null ;; esac',
-        'exit $__harness_ec',
+        # The command's subshell: an `EXIT` trap it sets runs before the outer shell reads its status. Its stderr
+        # moves to fd 3, so the shell's own report of a subshell killed by a signal can be dropped. The command runs
+        # with fd 4 closed, so neither it nor a background job it starts can write the staged directory.
+        'exec 3>&2; { ( exec 2>&3 3>&- 5<&-; eval "$__harness_cmd" 4>&-; __harness_ec=$?',
+        '__harness_cwd=$(command pwd 2>/dev/null; command printf x)',
+        'command printf %s "${__harness_cwd%?x}" >&4; exit $__harness_ec',
         '); } 2>/dev/null',
-        # Back in the outer shell: save the staged directory only on a final status of `0`, and only if it is
-        # still a directory after any `EXIT` trap ran. The last call to finish wins.
-        '__harness_ec=$?; exec 3>&-',
-        'if [ "$__harness_ec" -eq 0 ] && test -f "$__harness_staged"; then',
-        '__harness_cwd=$(command -p cat -- "$__harness_staged" 2>/dev/null; printf x); __harness_cwd=${__harness_cwd%x}',
-        'test -d "$__harness_cwd" && command -p mv -f -- "$__harness_staged" "$__harness_state" 2>/dev/null',
+        # Back in the outer shell, which the command never ran in: save the directory only on a final status of `0`,
+        # and only if it is still a directory after any `EXIT` trap ran. It goes through a fresh temp file, so a
+        # state folder the command removed is made again. The last call to finish wins.
+        '__harness_ec=$?; exec 3>&- 4>&-',
+        'if [ "$__harness_ec" -eq 0 ]; then',
+        '__harness_cwd=$(command -p cat <&5 2>/dev/null; printf x); __harness_cwd=${__harness_cwd%x}',
+        'case $__harness_cwd in /*) test -d "$__harness_cwd" && { command -p mkdir -p -- "${__harness_state%/*}" &&',
+        '(set -C; printf %s "$__harness_cwd" >"$__harness_state.$$") &&',
+        'command -p mv -f -- "$__harness_state.$$" "$__harness_state"; } 2>/dev/null ;; esac',
+        'command -p rm -f -- "$__harness_state.$$" 2>/dev/null',
         'fi',
-        'command -p rm -f -- "$__harness_staged" 2>/dev/null',
         'exit $__harness_ec',
     )
 )
-"""The `persist_cwd` suffix that closes the subshell and saves the final directory on exit `0`."""
+"""The `persist_cwd` suffix that runs the command in a subshell and saves its final directory on exit `0`."""
 
 _POSIX_JOB_HINT = '(e.g.\n`tail` in a later shell call) and stop the process with `kill` and the\nreturned PID.'
 """How the `shell` description says to read a job's log and stop it; on a `'windows'` workspace it is replaced."""
@@ -233,7 +237,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         """
         if not self._persist_cwd:
             return self
-        toolset = ShellToolset(
+        return ShellToolset(
             allowed_commands=self._allowed_commands,
             denied_commands=self._denied_commands,
             denied_operators=self._denied_operators,
@@ -249,9 +253,6 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             tools=self._tools,
             id=self.id,
         )
-        # Shared, so the run-end cleanup on this instance finds the job directory without looking it up again.
-        toolset._jobs_dirs = self._jobs_dirs
-        return toolset
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         """Offer no tools when the workspace cannot execute commands; fail a run with no workspace."""
@@ -492,9 +493,8 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         start = (
             f'__harness_state={state} __harness_staged={shlex.quote(await self._staged_cwd_path(ctx, marker))} '
             f'__harness_wd={working_dir} __harness_marker={marker} __harness_lost={lost}; '
-            f'{_PERSIST_CWD_START}'
         )
-        return lambda command: f'{start}{command}{_PERSIST_CWD_SAVE}'
+        return lambda command: f'{start}__harness_cmd={shlex.quote(command)}; {_PERSIST_CWD_START}\n{_PERSIST_CWD_SAVE}'
 
     @recoverable
     async def run_command(
