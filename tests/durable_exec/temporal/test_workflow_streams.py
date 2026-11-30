@@ -1533,7 +1533,10 @@ async def test_continue_as_new_stops_delivering_to_a_listener_that_keeps_emittin
         heard.append(event.name)
         await ctx.emit(_FollowUpHeard())
 
-    monkeypatch.setattr(workflow, 'patched', lambda patch_id: True)
+    def always_patched(patch_id: str) -> bool:
+        return True
+
+    monkeypatch.setattr(workflow, 'patched', always_patched)
     durability = TemporalDurability[None]()
     ctx = RunContext[None](
         deps=None, model=TestModel(), usage=RunUsage(), root_capability=hooks, _event_stream_buffer=[_FollowUpHeard()]
