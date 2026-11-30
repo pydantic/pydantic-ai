@@ -1193,15 +1193,15 @@ class TestCodeMode:
         assert '(50 items total)' in message  # long list cut to its first few
         assert '(10000 items total)' in message  # mapping items are cut before rendering
 
-    async def test_temporal_disables_elapsed_time_limits_but_keeps_memory_limit(
+    async def test_durable_execution_disables_elapsed_time_limits_but_keeps_memory_limit(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Temporal replays `run_code`, so its elapsed timer cannot decide workflow control flow."""
+        """Durable engines replay `run_code`, so its elapsed timer cannot decide workflow control flow."""
 
-        def in_temporal_workflow() -> bool:
+        def in_durable_execution(ctx: object) -> bool:
             return True
 
-        monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset.in_temporal_workflow', in_temporal_workflow)
+        monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset.in_durable_execution', in_durable_execution)
         options: tuple[CodeModeResourceLimits | None, ...] = (
             None,
             {'max_duration_seconds': 0.001, 'max_memory': 8 * 1024 * 1024},
@@ -5770,6 +5770,7 @@ def test_agent_spec_schema_publishes_the_spec_expressible_fields() -> None:
     definitions = AgentSpec.model_json_schema_with_capabilities([CodeMode])['$defs']
     assert sorted(definitions['spec_params_CodeMode']['properties']) == snapshot(
         [
+            'allow_final_output',
             'defer_loading',
             'description',
             'dynamic_catalog',
@@ -5787,7 +5788,12 @@ def test_agent_spec_schema_publishes_the_spec_expressible_fields() -> None:
 
 def test_from_spec_forwards_the_spec_fields() -> None:
     code_mode = CodeMode[None].from_spec(
-        tools=['add'], max_tool_calls=5, resource_limits={'max_duration_seconds': 2.0}, speculate='declared', id='code'
+        tools=['add'],
+        max_tool_calls=5,
+        resource_limits={'max_duration_seconds': 2.0},
+        speculate='declared',
+        id='code',
+        allow_final_output=True,
     )
     assert (
         code_mode.tools,
@@ -5795,10 +5801,12 @@ def test_from_spec_forwards_the_spec_fields() -> None:
         code_mode.resource_limits,
         code_mode.speculate,
         code_mode.id,
+        code_mode.allow_final_output,
     ) == (
         ['add'],
         5,
         {'max_duration_seconds': 2.0},
         'declared',
         'code',
+        True,
     )

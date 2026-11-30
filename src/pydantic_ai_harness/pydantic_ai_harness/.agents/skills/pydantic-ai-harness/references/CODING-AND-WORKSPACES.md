@@ -100,7 +100,7 @@ the last 16,000 bytes of output after `[... output truncated, N earlier bytes om
 log's path (`.pydantic-ai-harness/shell/<id>/output.log`), and its commands outlive the run;
 `delegate_task` has one delegate, `self`):
 
-- `read_file(path, offset=0, limit=None)`, `write_file(path, content)`,
+- `read_file(path, offset=1, limit=None)`, `write_file(path, content)`,
   `edit_file(path, old_text=None, new_text=None, replacements=None)`
 - `list_files(path='.', glob=None)`,
   `grep(pattern, path='.', glob=None, file_type=None, ignore_case=False, literal=False, context=0)`
@@ -213,21 +213,23 @@ agent = Agent(
 ```
 
 Tool arguments (scripted tests need them; `expected_hash` exists only with `content_hashes=True`, the default):
-`read_file(path, offset=0, limit=None)`, `write_file(path, content, expected_hash=None)`,
+`read_file(path, offset=1, limit=None)`, `write_file(path, content, expected_hash=None)`,
 `edit_file(path, old_text=None, new_text=None, replacements=None, expected_hash=None)`,
 `list_directory(path='.')`, `search_files(pattern, path='.', include_glob=None)`,
 `find_files(pattern, path='.')`, `create_directory(path)`, `file_info(path)`; `list_files` and `grep`
 as under Coder.
 
-`read_file` returns `[header, BinaryContent]` for a PNG, JPEG, GIF, WebP or PDF up to 5 MB (detected
-from its leading bytes, not its extension), and a text description (size, media type, and for other
-binary files the first 64 bytes in hex) for any other binary file; text files come back as a string.
-With `max_image_side` set (`Coder` sets 1024; `FileSystem` defaults to `None`), an image longer than that
-on either side is downscaled first, in its own format; the header adds a
-`Shown downscaled from WxH to wxh pixels.` line and keeps the file's own size and hash; one over 25
-megapixels at its decoding scale is described as too large. It needs Pillow
-(the `coder` extra); setting `max_image_side` without it raises `ImportError`.
-A file over 64 MiB is described by its size instead of read: find the lines with `search_files` or `grep`.
+`read_file` returns `[header, BinaryContent]` up to 5 MB for an image (PNG, JPEG, GIF, WebP), PDF or
+video (MP4, QuickTime, WebM, FLV, MPEG, WMV, 3GP), detected from its leading bytes, not its extension. A
+model whose profile says it can't take that kind of file gets a note in its place, or a description when
+`FileUnderstanding` is on the agent. Office documents, audio and Matroska stay described, since some
+models whose profile admits the kind reject the format. Any other binary file gets a text description
+(size, media type and the first 64 bytes in hex); text files come back as a string. With `max_image_side`
+set (`Coder` sets 1024; `FileSystem` defaults to `None`), an image longer than that on either side is
+downscaled first, in its own format; the header adds a `Shown downscaled from WxH to wxh pixels.` line
+and keeps the file's own size and hash; one over 25 megapixels at its decoding scale is described as too
+large. It needs Pillow (the `coder` extra); setting `max_image_side` without it raises `ImportError`. A
+file over 64 MiB is described by its size instead of read: find the lines with `search_files` or `grep`.
 
 `read_file` has the tool kind `READ_FILE_KIND` (`file_system.read_file`). `ToolOutputLimits`'
 `read_tool_result` and `grep_tool_result`, `Memory`'s `read_memory` and `RepoContext`'s inventory tool step aside for it when
@@ -334,6 +336,19 @@ model reads with file tools; short values are masked everywhere).
   Clean up with `stop_command` or your own code. They need `mv` and `base64` in the workspace, and
   `setsid` for process-group stops.
 - `persist_cwd` does not apply to `shell`. A read-only workspace gets no Shell tools.
+
+## AnnounceWorkingDirectory
+
+`AnnounceWorkingDirectory()` adds one instruction line naming the workspace's working directory (The working directory is `/repo`.), so the model uses relative paths. `Shell` and `FileSystem` bring it themselves (not when `defer_loading=True`), and copies merge by its fixed `id`, so the line appears once. Add it yourself when your own tools work in `ctx.workspace`. Asking the workspace starts a sandbox that isn't running before the first request; without a workspace, or with one that is gone, the line is left out.
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+
+from pydantic_ai_harness import AnnounceWorkingDirectory
+
+agent = Agent('test', capabilities=[LocalWorkspace('.'), AnnounceWorkingDirectory()])
+```
 
 ## Sandbox workspaces
 
@@ -706,7 +721,8 @@ an ancestor's file is sent once as a workspace-sourced `ContextFilePart` (again 
 
 `nested_traversal=True` (the default) surfaces the instruction files between the working directory and
 whatever `FileSystem` reads, lists, writes or edits in, shallowest first, each directory once while its note is in the
-conversation (`nested_inject='contents'` by default, or `'pointer'`), in the message tail so the cached
+conversation, and again on a run's first traversal after the file a note inlined changed
+(`nested_inject='contents'` by default, or `'pointer'`), in the message tail so the cached
 prefix stays stable. Notes are workspace-sourced `DataCapabilityPart`s, `ContextFilePathPart`
 (`<context_file_path>`) or `ContextFilePart` (`<context_file path="...">`), from
 `pydantic_ai_harness.repo_context`; find them by type, and their `directory` field. With it on, the

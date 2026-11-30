@@ -21,13 +21,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          python-version: "3.12"
-
       - name: Collect CI duration telemetry
         continue-on-error: true
-        run: uv run --no-project --with certifi --with logfire python .github/scripts/ci_duration.py collect --output ci-duration-record.json
+        run: |
+          python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/telemetry-requirements.txt
+          python3 .github/scripts/ci_duration.py collect --output ci-duration-record.json
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
