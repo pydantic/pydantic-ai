@@ -139,18 +139,12 @@ AGENT_START_HEALTH_CHECK = re.compile(
     r'python3\s+(?P=path)\s+check\b'
 )
 
-# The agent-start recheck's step id. Its `account` output selects the engine's Z.AI key.
+# The agent-start recheck's step id. The job's later provider-health steps read its outputs.
 AGENT_START_HEALTH_STEP_ID = 'agent_start_health'
-# The primary and backup Coding Plan keys, which the gate, the recheck and the host record all receive.
-ZAI_KEYS = {
-    'ZAI_API_KEY': '${{ secrets.ZAI_API_KEY }}',
-    'ZAI_BACKUP_API_KEY': '${{ secrets.ZAI_BACKUP_API_KEY }}',
-}
-# The engine's provider credential: the backup key only when the recheck selected that account.
-ENGINE_CREDENTIAL = (
-    f"${{{{ steps.{AGENT_START_HEALTH_STEP_ID}.outputs.account == 'backup' "
-    '&& secrets.ZAI_BACKUP_API_KEY || secrets.ZAI_API_KEY }}'
-)
+# The Coding Plan key, which the gate, the recheck and the host record all receive.
+ZAI_KEYS = {'ZAI_API_KEY': '${{ secrets.ZAI_API_KEY }}'}
+# The engine's provider credential.
+ENGINE_CREDENTIAL = '${{ secrets.ZAI_API_KEY }}'
 
 # The agent job's first package install: the engine runtime from the hash-locked requirements
 # `shared/engine-zai.md` installs, so every later install by name finds its packages installed.
@@ -641,7 +635,7 @@ def check_compiled_runner_contract(lock: Path) -> list[Violation]:
         if env.get('PAI_MODEL') != 'anthropic/${{ vars.GH_AW_ZAI_MODEL }}':
             missing.append('the Z.ai model from `vars.GH_AW_ZAI_MODEL`, selected through Anthropic')
         if env.get('ANTHROPIC_API_KEY') != ENGINE_CREDENTIAL:
-            missing.append('injection of the account-selected Z.ai key at the provider proxy')
+            missing.append('injection of the Z.ai key at the provider proxy')
     return [Violation(str(lock), 'compiled-runner-contract', 'Missing ' + ', '.join(missing) + '.')] if missing else []
 
 
@@ -1287,7 +1281,7 @@ def check_provider_health_agent_start(workflows_dir: Path = WORKFLOWS_DIR) -> li
         )
         stop_condition = f"steps.{steps[recheck].get('id')}.outputs.ready != 'true'" if recheck is not None else None
         after_recheck = steps[recheck + 1 : execution] if recheck is not None else []
-        recheck_name, replace_name, stop_name, account_stop_name = AGENT_START_HEALTH_STEPS
+        recheck_name, replace_name, stop_name = AGENT_START_HEALTH_STEPS
         # The monitor recognizes these steps by name, so a renamed step reads as a setup failure.
         named = (
             recheck is not None
@@ -1306,24 +1300,6 @@ def check_provider_health_agent_start(workflows_dir: Path = WORKFLOWS_DIR) -> li
             and steps[recheck].get('id') == AGENT_START_HEALTH_STEP_ID
             and all(_as_mapping(gate_env).get(key) == value for key, value in ZAI_KEYS.items())
         )
-        # A failed replacement leaves the gate's account in the artifact; the run must not go on under another one.
-        replace_id = next((step.get('id') for step in after_recheck if step.get('name') == replace_name), None)
-        account_condition = (
-            f"steps.{replace_id}.outcome == 'failure' && steps.{AGENT_START_HEALTH_STEP_ID}.outputs.account "
-            '!= needs.provider_health.outputs.account'
-        )
-        guards_account = (
-            replace_id is not None
-            and _as_mapping(_as_mapping(jobs.get('provider_health')).get('outputs')).get('account')
-            == '${{ steps.health.outputs.account }}'
-            and any(
-                step.get('name') == account_stop_name
-                and _normalized_condition(str(step.get('if', ''))) == _normalized_condition(account_condition)
-                and str(step.get('run', '')).rstrip().endswith('exit 1')
-                and not step.get('continue-on-error')
-                for step in after_recheck
-            )
-        )
         if (
             recheck is None
             or gate_env is None
@@ -1331,7 +1307,6 @@ def check_provider_health_agent_start(workflows_dir: Path = WORKFLOWS_DIR) -> li
             or not named
             or not stops
             or not keyed
-            or not guards_account
         ):
             violations.append(
                 Violation(
@@ -1339,9 +1314,8 @@ def check_provider_health_agent_start(workflows_dir: Path = WORKFLOWS_DIR) -> li
                     'provider-health-agent-start',
                     'The agent job must rerun the default-branch provider-health check with the gate environment '
                     'before engine execution, then fail before inference unless it reports ready. The steps must '
-                    'keep the names in `agent_provider_health.AGENT_START_HEALTH_STEPS`, the recheck its id '
-                    f'`{AGENT_START_HEALTH_STEP_ID}`, and the gate both Z.AI keys and an `account` output. A failed '
-                    "replacement must stop the job when the recheck's account differs from the gate's.",
+                    'keep the names in `agent_provider_health.AGENT_START_HEALTH_STEPS`, and the recheck its id '
+                    f'`{AGENT_START_HEALTH_STEP_ID}`. The gate must pass `ZAI_API_KEY`.',
                 )
             )
     return violations
@@ -1393,7 +1367,7 @@ def _records_host_result(job: Mapping[str, object], gate_env: Mapping[str, objec
     }
     record_command = (
         f'python3 -I {controller} record --agent-session agent/agent-session.jsonl '
-        '--health-artifact provider-health/provider-health.json --output provider-health/run-result.json'
+        '--output provider-health/run-result.json'
     )
     record = next(
         (
