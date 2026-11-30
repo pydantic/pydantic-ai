@@ -65,7 +65,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "4056"
+      - "1372"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -79,11 +79,11 @@ interactions:
         background: false
         billing:
           payer: developer
-        completed_at: 1796048111
-        created_at: 1796048107
+        completed_at: 1796066232
+        created_at: 1796066231
         error: null
         frequency_penalty: 0.0
-        id: resp_035f198b9c155d7b006b0d84eb964c87d19050dc01dc55f14d
+        id: resp_0e043a9e539ce1aa006b0dcbb7823c87d1bd4cb37c6056efdd
         image:
           context_compression: disabled
         incomplete_details: null
@@ -98,9 +98,9 @@ interactions:
         - content:
           - annotations: []
             logprobs: []
-            text: The image shows a slice of kiwi fruit.
+            text: The file shows a sliced kiwi.
             type: output_text
-          id: msg_035f198b9c155d7b006b0d84ef1fec87d1bc1cdbf8ddee6fec
+          id: msg_0e043a9e539ce1aa006b0dcbb85a6087d18f16ee4a5a1e9cd5
           phase: final_answer
           role: assistant
           status: completed
@@ -159,13 +159,13 @@ interactions:
               ttl_12h_tokens: 0
               ttl_30m_tokens: 0
             cached_tokens: 0
-          output_tokens: 13
+          output_tokens: 11
           output_tokens_details:
             reasoning_tokens: 0
-          total_tokens: 107
+          total_tokens: 105
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:15:11.657554+00:00
+  recorded_at: 2026-11-30T19:17:12.889544+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -231,7 +231,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "4467"
+      - "1463"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -245,11 +245,11 @@ interactions:
         background: false
         billing:
           payer: developer
-        completed_at: 1796048116
-        created_at: 1796048111
+        completed_at: 1796066234
+        created_at: 1796066233
         error: null
         frequency_penalty: 0.0
-        id: resp_0b05efad0b9f99a4006b0d84efc0d087d195ac4b0b9fc3675f
+        id: resp_081df5fc7964688f006b0dcbb900b887d1a314d4515becb20e
         image:
           context_compression: disabled
         incomplete_details: null
@@ -264,9 +264,9 @@ interactions:
         - content:
           - annotations: []
             logprobs: []
-            text: The image shows a slice of kiwi.
+            text: The file shows a sliced kiwi fruit.
             type: output_text
-          id: msg_0b05efad0b9f99a4006b0d84f3a64087d19ae845028135d54c
+          id: msg_081df5fc7964688f006b0dcbba15a887d1b531a8c4a1f29172
           phase: final_answer
           role: assistant
           status: completed
@@ -331,7 +331,7 @@ interactions:
           total_tokens: 106
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:15:16.240269+00:00
+  recorded_at: 2026-11-30T19:17:14.460898+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -397,7 +397,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "5260"
+      - "1165"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -411,11 +411,11 @@ interactions:
         background: false
         billing:
           payer: developer
-        completed_at: 1796048121
-        created_at: 1796048116
+        completed_at: 1796066235
+        created_at: 1796066234
         error: null
         frequency_penalty: 0.0
-        id: resp_047753a320cebd5f006b0d84f4548087d19b599b32be5aa0b5
+        id: resp_05c9dc6035046ba7006b0dcbba8a2887d1ae8bacaf9f7e7dcc
         image:
           context_compression: disabled
         incomplete_details: null
@@ -430,9 +430,9 @@ interactions:
         - content:
           - annotations: []
             logprobs: []
-            text: The file shows a sliced kiwi.
+            text: The file shows a slice of kiwi fruit.
             type: output_text
-          id: msg_047753a320cebd5f006b0d84f8f3a087d18040cb483e080430
+          id: msg_05c9dc6035046ba7006b0dcbbb50f887d190e687daff56fb0e
           phase: final_answer
           role: assistant
           status: completed
@@ -491,13 +491,13 @@ interactions:
               ttl_12h_tokens: 0
               ttl_30m_tokens: 0
             cached_tokens: 0
-          output_tokens: 11
+          output_tokens: 13
           output_tokens_details:
             reasoning_tokens: 0
-          total_tokens: 105
+          total_tokens: 107
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:15:21.579418+00:00
+  recorded_at: 2026-11-30T19:17:15.720005+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -563,7 +563,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "5018"
+      - "1088"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -577,11 +577,11 @@ interactions:
         background: false
         billing:
           payer: developer
-        completed_at: 1796048126
-        created_at: 1796048122
+        completed_at: 1796066236
+        created_at: 1796066235
         error: null
         frequency_penalty: 0.0
-        id: resp_05703227051cab14006b0d84f9d17887d1bc09373040d7b1dc
+        id: resp_00f336002c2742fa006b0dcbbbcc2887d18fc2f3f1a66908c0
         image:
           context_compression: disabled
         incomplete_details: null
@@ -596,9 +596,9 @@ interactions:
         - content:
           - annotations: []
             logprobs: []
-            text: The image shows a slice of kiwi fruit.
+            text: The file shows a slice of kiwi fruit.
             type: output_text
-          id: msg_05703227051cab14006b0d84fe699c87d1a6dccbf1bd1cf98d
+          id: msg_00f336002c2742fa006b0dcbbc700087d18c9dfcad035456cb
           phase: final_answer
           role: assistant
           status: completed
@@ -663,7 +663,7 @@ interactions:
           total_tokens: 107
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:15:26.832308+00:00
+  recorded_at: 2026-11-30T19:17:16.892630+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -731,7 +731,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "70"
+      - "20"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -744,7 +744,7 @@ interactions:
           message: "input_image image_url unsupported image format: unknown"
           param: null
           type: invalid_request_error
-  recorded_at: 2026-11-30T14:15:26.987460+00:00
+  recorded_at: 2026-11-30T19:17:16.996063+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -812,7 +812,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "32"
+      - "33"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -825,7 +825,7 @@ interactions:
           message: "input_image image_url unsupported image format: image/avif"
           param: null
           type: invalid_request_error
-  recorded_at: 2026-11-30T14:15:27.105657+00:00
+  recorded_at: 2026-11-30T19:17:17.106961+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -893,7 +893,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "199"
+      - "150"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -906,7 +906,7 @@ interactions:
           message: "input_image image_url unsupported image format: image/bmp"
           param: null
           type: invalid_request_error
-  recorded_at: 2026-11-30T14:15:27.384819+00:00
+  recorded_at: 2026-11-30T19:17:17.336320+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -974,7 +974,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "20"
+      - "25"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -987,7 +987,7 @@ interactions:
           message: "input_image image_url unsupported image format: image/tiff"
           param: null
           type: invalid_request_error
-  recorded_at: 2026-11-30T14:15:27.488314+00:00
+  recorded_at: 2026-11-30T19:17:17.437052+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -1053,7 +1053,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "5984"
+      - "1382"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -1063,15 +1063,15 @@ interactions:
     body:
       type: json
       content:
-        id: resp_04dce3a7b20bad7e006b0d84ff8f7887d184341661007dcdbf
+        id: resp_0ba2abff0507d85c006b0dcbbd838c87d1848c837b5120ec9f
         object: response
-        created_at: 1796048127
+        created_at: 1796066237
         status: completed
         access_programs: null
         background: false
         billing:
           payer: developer
-        completed_at: 1796048133
+        completed_at: 1796066238
         error: null
         frequency_penalty: 0.0
         image:
@@ -1084,14 +1084,14 @@ interactions:
         model: gpt-6.1-terra
         moderation: null
         output:
-        - id: msg_04dce3a7b20bad7e006b0d8504e47487d1890a3ed06295195d
+        - id: msg_0ba2abff0507d85c006b0dcbbe7cb887d1afee3df11931620c
           type: message
           status: completed
           content:
           - type: output_text
             annotations: []
             logprobs: []
-            text: The file is a one-page PDF labeled "Dummy PDF file."
+            text: The PDF contains the text "Dummy PDF file."
           phase: final_answer
           role: assistant
         parallel_tool_calls: true
@@ -1147,13 +1147,13 @@ interactions:
               ttl_12h_tokens: 0
               ttl_30m_tokens: 0
             cached_tokens: 0
-          output_tokens: 17
+          output_tokens: 14
           output_tokens_details:
             reasoning_tokens: 0
-          total_tokens: 121
+          total_tokens: 118
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:15:33.557452+00:00
+  recorded_at: 2026-11-30T19:17:18.900116+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -1218,7 +1218,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "5433"
+      - "1469"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -1228,15 +1228,15 @@ interactions:
     body:
       type: json
       content:
-        id: resp_0a9d734cec3ee288006b0d8505a38c87d1b1deeca8485b7625
+        id: resp_066c9b0ea7c85cbe006b0dcbbefe9487d18051f1f17068c3a0
         object: response
-        created_at: 1796048133
+        created_at: 1796066239
         status: completed
         access_programs: null
         background: false
         billing:
           payer: developer
-        completed_at: 1796048138
+        completed_at: 1796066240
         error: null
         frequency_penalty: 0.0
         image:
@@ -1249,13 +1249,7 @@ interactions:
         model: gpt-6.1-terra
         moderation: null
         output:
-        - id: rs_0a9d734cec3ee288006b0d850a1a1887d18b71d98cfd5f8b20
-          type: reasoning
-          content: []
-          encrypted_content: >-
-            gAAAAABrDYULgRIxkzNuteP9rwTsjOi3CIDM5M3WYBDXz62iDn-w5Y7KIGDCe00ajDqSb76KyD_C7ypzcxFH0jWJvRaw5I7E5DbvNwb48DQqxbBLgRDOL4OgwN6ro_draz-sqLgoLoYV-Xq9ddgkMQyhCBsEKkFcVvJ57dhH26W9grLEDtRSIftqHNCpkFT3tojoINTtDWWxVXBidLOyjy6Vt-cslDG2UIkVUFYqvymoXUlLRfPAHeilRHF6rz4Euqm7zDP2GajOUJibtcvi8FMMedT6YVFtbPYfDZ2ES2ymhi3kzYsKC99H16yg5PKWS1q1kWKvtrxqQtuCePqSa6UJDtDXMV4QVw-hdmbbRocHgxjsCmvTpAqdYv2X2skSso4pNcYIx__fibyDLaDFtRbyHNiG59vgOUYqxftcg2cEQeHvMA9ZEQCFzX4e5FlNObD6y_D0tRlypWozeLr805lBaXejZYTDwE9jNLuM_fRVI6CJ31bcwrc8Oq-PODRC3WdqlhFzH8I8u6Fc-E3sMAPv5QbnnEPrnSTaVp1PgXIDht243kLvYh0xRhhmGR3DrLW1X5sZTQWQF_csFcwAl-q21ScCuzl2rU9_2LtfQTU0FQ4oRpy3Fe549PSVlTwPUZVGWM7PVUCU5oc3039G9JD9GR8ZRjrEBS9eL1FBkBWqM-07u5E7sQMQ6F5qXU7NlW9QTKrFvSM9q0oFFi4ATzufVRSmjjPVVhL4iXmJSb1pwYLwFm2QacdYjHgk-ddRFOKLncgCHveW1TOfkc9IOwD3GJRfY2Ao8FjAR-Nm-qIoG0Ld_oKdnvvzF_yAFokVlVrXUiblsQwbS9uASNzisPvG60FYCY3MNVhPKEDsUY0GUX11cXRVtMyxLSc5QHBt3yV8DksFo_rHt4m2FuhfSVBPlDH-_kl8vQBAyj_LKj_-lrfKQqlG7gxlr81pPwit7HP8_TkzYXAPG9NpE5gvenUp12oXo-JtlEtEsMZSjt3sQzw-RYT7ZFJ5UQBTEACk-hEp1KeACx6HBj0T8efHqZiuWuG77CC5hPubpO_Se_riEKUmv1feFRP5uSaMVxs6PEcD8JIT6O1B4Rh9521fDlupO51f8-Kj_eBF2_adqxZrHV1wxb5oXbbN-3HjeDqJhHEdpoFm1zZnguSYFhbI7-WZlvi6QZu9nZzudqHkHn1iBrwiGnT5GRd56CWSODFl5EuejUfw5yIfgqXNTraTELrmjokxsJWWXZdyxiHo7DbGbQ6EkFaSZzfzre-fSYauUV15QsWq5INvbl8dNheh3Diq-VhN6XlkZBYOCAj9Ybx2ChdBamfHk15w3-2QJCya5wjEqWtx9NC-EnkIZplAoOwNyye4o6Dx1_LpPyWt6aaeF0iPTPOURUrpTDUU9qtk6kiEoPKB8qQYr4f5bJe4s-1pgiMG2p6bXjB0fzkSl5ANXDzLdQemeTJS3J50doztdISTECDtD_TQ_CMVR8yRJ9BrGHPFM6-WoO8A90RC-UAVgnwmx0GItz2rQqIFnOPvLvZaCd6RhNFm8g3cgTcSNqSaqL9zpseSahWBlgZmqrsNmW1JpFHZYA3eM4sbjxy73TxT6OjmGiTzXYXTWDAw7zffOitwn_JY4LWs9Eule9Enp8A6-ai9eAOCmmeEP6jfAno-tttQ1rayQdPzGMGDTa98d46XBYd-SnM9LzGCBFCfhr6Mstcx-tD1PxyRdsGX6uuf-V4MBZn86wgZBbptQca2wssxO8QRKfGY7WGiyQn6GCQJqJWFYGHycUetaQ-yqC2glmkTZcAb6oZ3ItEeHyXl_0oLTSD2WPeM63mW-_pXTmLVtvbngTEpKKQrNn6sn6qQnTtHtrghNoHIDV8sPXAQT5KR41Hc0wBwN9vTQtrxKw_iK5Ss9YNFj18mkjo3akn-sr2ScgQvkvEP0IDSEVBI9ratE_HIV9-Htfj9k1RzNUb16IZBnSWAq7b13kspofbr4SaOjTFKe9DRi80RVIpjX05a4CzBN9-wzhMl6XqMOMVjc37UTCpLF80lF_XCBCiJBbDL5TGmePgVywMJMaLtj0udCZl40vhH3_ZaTJdLrx6ePjqZUdXbvaf04Y7lkCcN50B819tPTRq6sKo2r2TnwS1RIPJZBWualJc7nUV6MKqPvNcTdKX8pdiMNHa0SMfOe80y6GQn7dUtl0c4AcfKiuYdryysFliiJCaRDgsz2G7jhOf2HPXxznOa7jV-pF0gHmNHrVgtwVNMGLEcFFzhEeKF69tlDXb7Xci3P3FVY4snjjfrACIckpzputo98_T1X2nSJAY3DVWd-A8SG3UchjpKbk-qdW5Qt_1KB4pffRKsteMlMutCQh_2lrmKAZgraqc-rYAig77kR4SIbF8l3wwJgPMxU1iVCxM8anasTI6LgiFA3YfMECsV3eJk2VFix6jyzw2QY4mTrD_WlZlsXZZzmNdOE-ihHK0M09GAUZRioI2m_WKhB9jdbFleMXMh33ko381PsfTtrXri2v7UoGIajKJ9212wRVymydfpRpEFzT5Sb78FKkVxQws_SeklgZA4-AF_HLzHZE0MXjhLGzwSWM-LFK9OwuA9WADiksObWD_tiRmCQtwJl9FSk1owe3wU5IkcvzXPebCOAZb9-P2bsZ558lZNdBWXVSI2K2waUKJ0shRmSTtnDyq99F-uSeVRGyy90ZRoWA2VeAiGtf8t-F3fay69mJu5nVuvJbzbrk0E6KPpUhDz9csrNJPiYfRzaYCzCLJkoW8Fdj6M14kFll2w59eQPUjwwMiGqbND2iRRDZBQfRg4DZqW4bJI-K2-vSzigDq-AZwwKQiLounC-5-GjAA0ZFaz3orpJ-5F60OiCbTdXd2GskL5rV8bMLtS8_GXinDQ_xVe5cZv6KGMdqgab1Naq6PzfZ5REeTyHmVvhkuSw2GYKytv6eV7tIa27eLMvs9zLwg40sxKqfBBymuF75emtUmoAd6U1FGcgJ_PLX3iiDG_bbcuDIkV2HXjl0g9uN6-RgrmQFLEn6ZvL-SBbg==
-          summary: []
-        - id: msg_0a9d734cec3ee288006b0d850a9cc887d1b4893dbf8c996674
+        - id: msg_066c9b0ea7c85cbe006b0dcbbfefbc87d1a02c63fd4b41c33d
           type: message
           status: completed
           content:
@@ -1318,13 +1312,13 @@ interactions:
               ttl_12h_tokens: 0
               ttl_30m_tokens: 0
             cached_tokens: 0
-          output_tokens: 49
+          output_tokens: 14
           output_tokens_details:
-            reasoning_tokens: 33
-          total_tokens: 137
+            reasoning_tokens: 0
+          total_tokens: 102
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:15:39.081153+00:00
+  recorded_at: 2026-11-30T19:17:20.475349+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -1390,7 +1384,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "4509"
+      - "1847"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -1400,15 +1394,15 @@ interactions:
     body:
       type: json
       content:
-        id: resp_09100f644510e064006b0d850b288c87d183571db3816cf079
+        id: resp_0056a565499a0345006b0dcbc099a087d19b3497f0d4df4d90
         object: response
-        created_at: 1796048139
+        created_at: 1796066240
         status: completed
         access_programs: null
         background: false
         billing:
           payer: developer
-        completed_at: 1796048143
+        completed_at: 1796066242
         error: null
         frequency_penalty: 0.0
         image:
@@ -1421,20 +1415,14 @@ interactions:
         model: gpt-6.1-terra
         moderation: null
         output:
-        - id: rs_09100f644510e064006b0d850eace887d198bdd5ee1cb0348e
-          type: reasoning
-          content: []
-          encrypted_content: >-
-            gAAAAABrDYUPJCxiVwVKE23LLhBzjKoq65T-W4XVsHxTDIzM2kmLYU6NTyHA8St62ZxrF7ue5aQIbjWmKmloHkHjYRXeFhmLjm8GZJ9I0C38klw7py-j15zHH1E92Cj4ukRZCwcX7myjtTXNu-kXdYU4WdVrSWX1FNL17zE5Xvfaa28jTG5ldxDmgHOqU5BBbu74B9ihdhR18SHFX4KRiNf9QeqnMX3h-tpw9g7W5wVy3y2Mv1YotfH1b7EIdyPKiAroFH2yx6HbN2S8rbC3YDtPUwyMzFEzuVAqOXnmtGKYS-AW-TFgC_WPZeeJagFhyTbcmSKPfaY46k3yCQti5yye-WZSML8iuqJvgSIElmKoYdWBjWUxlGUO4fdXbUkLz8kTipiyI7cf6DARBWfh5znve_1PU5iypzleWw8RM6LFkSiOnrisvsDj2k67OP69njJ0aDhXpFRGmunrFKQzTapXOV4S3MVT6K80bX1uqQeUgKCCF_9na-44wtdu31vyp2cVx9nK6phifaklPDEgZwqsYKlpuuH3WQCGbD82IyIIIqE2Jc2ICK3pnHWIJGQzHH8h1eSKnr17fvW6neQNrpdH__mAisIgUma7YwHMC-OR0Qh5XBqL4kr0DNDAZ4FzP_4V7cugyrQkVRrVgnNDHMOTiehy9ozhKKNblxCrTj4r1s5C90iACSB79-0jwILpW6t57wCJoJSBih2cgP1kDimQFs3ZzjoWq8c47sMoML3EMQayATGaVFR63D9XVFJ3vPofCjfrn0y7X4yCcTu2LR-kam_gl-xVaWneK8Gfp10o4VoZN86P3k-nBoeqyjGL6NgOYemjZAJACp7C7KStglcHwQ-yQaEPuZW0maahUPkISoejpme7BaAexCj2Y7KEgmEe1tnp1P-8ecvzt8EjaZWMeZhiPHrPuw48IcmBiPKncwkpngOcRNsdAXceAMr3lHifP5anRoYmuhll_4o9Ofy4i159sUww2RFziYUoLmLbJG3aJI0XaZmKOsCIgaR6rGEGP-PPpsBEulAdq631j4GVF7w9efepZFWTTSGzHOmyO-MkGjdTh4-Qk2OJXIrc1uf_tVVKkVrude7rrWIoC75F98i0YzoUAG64aILIUdMu7k4v3KIDeOC7I3_XWcfMLkIrfHR9oOraO2LrsFtBfGhIYVqM25xl41WNSHQJ9iDcv-ia_1sMM_UJpArQ1rrpQYwL_bYgCBYBPBN4p6ilBpZhYUclVuHI7ll3U9zokaGpKqSYna1P1LZZ6nCieYBWXeusXpP6rrgehPZhP-JJRKRUyRTnN0-6lMhau4Y-ZZ9X7cDWceVn8pUyXUPFyt1sOyNYMXigkC7SJgrcfBehhUzl8B2RJR3Hmv9mlslHUcdYH0xo54jpvVVTm55mvWZ9uZ4ev9bY4CS58PEju3pMrl2kuW8jNUhwWIZHrzGNzA4VV9aS51qMOD8ZhlJW3zidHt8Oz60UXUPUJNG6Zodd4f3UOoIPsejUiE0XKMS8wETQv72uAbeU92OHMT-dMxxzmaf8QGZTYxvjK6d-57D1oFqiHot0t_qSErAUPsgcr8xLRO_noEUPxVgqk6BILpHjyDmBPDe-4TaGQYrpekBJOrT8GJO4V0_aMilfJmEYKiASnnVjrfwCOMi3ShbddL9zs7KHZGv5K9j8c9TX5wSM2U23jkA9ASHwzX0TTvHFTOuDDEdXzVmE82uoGi8xEYUieVg2ACWpb4zs9tsHp1CMyDq1evdsNuME-HDRlTuOsmHyJgdS8jeCJ9qaU464p-6jUOmSRH16ExPmTEgw5vW4exheEUgPJdchFriE5MNRWKUCVaYWZaNPzwMrapS5Iv98R6xhaSUAL5NDW1Gk_fROHVCJsVVYSUl3Um0wzIOzSkOJy6Ob8vTRhx7ULaB30MnqYSD987B1kAV6Y7w4gJI0cS5Jzv_jiGdoz_wclm6YFSeIBdb0heVsXBMLS0LhUDH3fro46jY-WcXdYttnuloOVH9ogkuggkPH62aRJ3krNTN8r-acG1pIPInHTvKyg6u95Vc2j4Gv9n6RbqcYVUdp-vjrq_qiYW2KCZizsJ0TbBZoEtAumYhDZ3tim7uR6wL5fPJ-kE2EE4zv_Kh59XgaVvkYuizPGy84RfYL5aM-plb1B9MijbAKcQenvJ4F0jBEe4K-jBgfhr-WRyC0d9ge1iFEGdHMO_jSq7-UPv6VHToS51KRpScOXBdDkqdYpLHTn_iYiGsC_PZBaD8k27mLWoTn580OkXyk-WOyWQifudfCyVR3w_IppeFeZqUgxgzVzURzAjCKSvrUbCQUN0bdkUrnj13EBSKVLbJEEWJRlzKzfgrBUenaUdumqbQ2WAMnER1zWjd5j0PeIcsWaoObDRWY1yM1KEHNYfGffJkP5ZmrLW9l_ePv8fs9hdCFT2CslpOlgSrfZYn8lFA5fyq5FUdQNCIX7JJXeAlY7NNOrjQawL1zqE0gffO0g8sKpAe3-SoJ-wfhCAmBRygm6y7wYizGZ71x_C4oreywL5ylgzcVlUWTj8ZumURE6JddNTJX0zSyTtGUwZwFIqgKHlmQHi2gGc1zt58r9E2-uNzaJ_EG49TBw9RKzGcWe0g0eyo8fjsWq5CIpy57wCOnnTQRAFinXZWO8CZ8iUHe-qs4sRHS33_qjs3UCK1jt95bOPQfd5OVkZf_U7DBjtHJTZGHP3kokMR5HfTI0Wh8Hb5wCl0Vofgvp4WrnBfRG2PqFxUWHU511131LiCDHIs1_ertEvETqrPPbNa3IumDSro9k0KmkWCsT37ULOptfmGHcp5joa8Pkj_ryL9YYlNJSImZ2awiMS9sNUTJJRAXHmE3SQXKqWEN-eM-fv-_VcFNqZ_xDOZEiAB5Fapuzzu9C_IGt26E46DdW5TDcD-B94ORH456RekPOTHo1N5dwzE7A9SMO3XULYVMkhWgpggsbHYlDICNRY51_AnY0QmxPjmFYJg0QOGgUkXZ38ooI2mTCj7XTX1oeayRktwDMMhIMKmK9FXu5awE89ls-w==
-          summary: []
-        - id: msg_09100f644510e064006b0d850f078087d1829c862c0ea32fd4
+        - id: msg_0056a565499a0345006b0dcbc1c7c887d19d53c31bdfc2b32e
           type: message
           status: completed
           content:
           - type: output_text
             annotations: []
             logprobs: []
-            text: The file is a note identifying "pineapple" as the secret word.
+            text: The file contains a note identifying "pineapple" as the secret word.
           phase: final_answer
           role: assistant
         parallel_tool_calls: true
@@ -1490,13 +1478,13 @@ interactions:
               ttl_12h_tokens: 0
               ttl_30m_tokens: 0
             cached_tokens: 0
-          output_tokens: 51
+          output_tokens: 19
           output_tokens_details:
-            reasoning_tokens: 30
-          total_tokens: 145
+            reasoning_tokens: 0
+          total_tokens: 113
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:15:43.675562+00:00
+  recorded_at: 2026-11-30T19:17:22.435407+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -1561,7 +1549,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "12478"
+      - "3688"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -1571,15 +1559,15 @@ interactions:
     body:
       type: json
       content:
-        id: resp_06d761efdcb6bdfb006b0d850fbf3887d182e4f305daeaec5e
+        id: resp_0d0b86fdffed335c006b0dcbc2856887d1a5667ffa3996a65b
         object: response
-        created_at: 1796048146
+        created_at: 1796066244
         status: completed
         access_programs: null
         background: false
         billing:
           payer: developer
-        completed_at: 1796048155
+        completed_at: 1796066246
         error: null
         frequency_penalty: 0.0
         image:
@@ -1592,20 +1580,20 @@ interactions:
         model: gpt-6.1-terra
         moderation: null
         output:
-        - id: rs_06d761efdcb6bdfb006b0d851b336087d1921ffd025d236aad
+        - id: rs_0d0b86fdffed335c006b0dcbc5917c87d1b283ed0343c18e05
           type: reasoning
           content: []
           encrypted_content: >-
-            gAAAAABrDYUcOzHJdatsMb6x77tVjkBcUF_rKHu3pVJVLcvODecGe69U-K0GachRVdLssjWaF7pyY61f3LSPZBIJF8xzR-GOX0-QtnXe2CZMczBtD_JUAwb9svVzIXXz0tZW_HaBonup5vz50ljc6k6KJ8u4XO8lEyqZKVKRFkN-8-9XCxZcUHCJJHwQ_6UPcx6iq_4IRad7ueRYpc8cO4b2f2MWfbeWu1Dr-3yVDSPEjKc5CCC5tl7YNtE_xeGtD55iFw_HT_nhm2q8ZAGOu4MVgmDe8vdYjK4mPgP_g83f8_4JIgVnPUqAmTvaoOe2Gc1HOv_YAFQhIL7PkBrEnjHdKQ6FZC1PaltL4QMHXRPtpNIDAk8i_fHiZZ4dQ0TPb9edl2eYA3bj14rZ_wSBpOtkbOzS77ts9mkenMFuhZbJOw6CQ3VZS8BsmOZ0Y8fJAhdoJc5rspbMRWxUl16941xnQjdIV00B2exgbLp-b30WiXeJdbLBI1hG0P_HeSXsL31vufpbVcKI-Y8G8x40ODJp90NuNVkRQC1GbNwVkQRHR5B3iCxGnln1sU7hVOKSVEJE6xBiz26UVWF5up5k9v1-OMtStm1gQXCm3c2EfKs39VngWh1pLpc03uKA3X7YSNw6gkSNR6fWhvhZoVsw-hG4tAw3Wh_FyaVCLrw-jAg_2oHmq1UFKSbW1r4Avo8WH-hTWo_zhrrIrPIDe79gCiznZoQkuyFLbb-IOnim7pfcrex50o3xPe-vjJm1cuNOfIiitfk31M-LENiPeCJNpucZ7kOtukfwTDuNz0rtEO8_wM3A7HR5fWyhlBW8RPS1u8xG_sYWERDCqqLu7KTcAayvoI1CE4Hq-zMaT-R5gMi7H-67ZaGTVJ5JyvZCs0GEzW0eXdYYudRjPPIQ4Xyr-EVlruBGF-PCC9RyK9k7rWpI8bHSc1o_OupHiwweikIZzdz1O6tsNKB8jXIVo7Ilw3haBMKamEajdVgtelQNbMZQ0wA11JGJz0chNpk0gjjhU8V47w6TCXSmsosfdt9ABRHbeDGu2DAcFeB9MEIDqinDC8F4RgdexcaR_pJN2C8L6UYEwB1mRHpplegadkW3h-A5_zYZiSGSrS2PzcRp2eaUx9Kv3KzNoOUh7ej4Pc5yXc0yePIZH4HpTXxkACGr4Ft1jOAR6YJYeixm6RlxvdnbRQJyKDLsYi_Oc5giYzqN5dIdCCNXQBzu5yPPu7mxwaAn5HYLsVrinz7NlB4spMIzUkRaU7kRrSVXsSY8VQrMdu2Cw6VerB1pRGaQqYvnAe7mbM1z00NgCVPdthOrlZYb1mJG6IUKThW28qhBKbS-P7BnrD3hfw04eLsCl-yBzTW-KdFb7ReNqs7mqVJ8K9uwLuTsubESNuRhXrMtOjJyyOFXzS1RF489NVl6DIkpDZEg0SOX0DSOreGdO2R6gq-xb9NDAoK59KniX-GcXwA-N6C4H59itNbKQ-JSqdob0h2hROxB8rKkP_2-kwtvjEKouUkyBqkQlLE5DuA1ozp32k5XsY9OVugN6vw61shSn31n67kPDCRX38bJFGa-osrmgIfcknnZEXFCbOEDVaaqmUfIE8W5LWUhA0nV0fgpuic6lW6s2SWb0kW2GAKVag-2zNs8cVbpJ2Uug7TDVDek2MHVc9oSHqKjaKnvurazEAPlAjBuJVSv6_UxTBsdEkG0NqfXE_GpCrrUcf0ZMhWXaGqwX4tdGEEOi9BN4_GA8ZpLIfnJSXjiBW0uzGVER4iaXyGiuCzETdMIZiotXwihw3L2Y38O_qw_zqwLdmn_YW3DXth-eK36TFp3CtE-kInvsZ4y89ucda02dTvmjXo_8Z9X6jKl-J7cqiTVxN0qtshLLjyjFkhBhtGBNAUzQhwOwghyOucgusdP8NijyFJ0l7u9SdsdYBX2ylLHFE1XCMU0vzK8sHURXmT0NQRtSBFqspf5Vy9qvgw6uWoXnWv7v8tv-ih5Qj79qukVbBhCFEpFokVeXz8Z2u_t0yo1tYdOt4opbvyYbKCe0eRIOor1FL_MKGXncwGHC6Fql7RGWqw_Wag8f1anxSXlGm5p4gmXq4kFUozjjV_3HSLpXnVEBWK24ER4LFUu-T5urY1q8TIb-aXzyCZiB1-OCbhXs6ImvsZhjbYqOD50k3afmtcaG48VQ3J6firR6DuvWC-inqXZxxe-XIRtz6-b8Au2mVcdxkZ7yK-Jy5foUnMcc8HCFlDvhuHUWpHYH70qmIqWeVDT_etEV-N9cSJTGNv7UMcVwjISZN-Q_KngV_f6Or05ejiwd016mmiPn9y4lsnvzVp701e0Pm39uoIHpwIN_4UAXHogrJt4wMosO27gSc11dvOZggwhvL2rimdYlOCbQ_pIMCAhxZwTdy8JrzeoH0ygo7CAPtKFc-yqoqB6d19lKqAcZuRMq2cc6Y6uYIV26YhSqurCGtD_FaEHhLCbc-AEq-BQoR4oGpLenEqrXtJ41Fmh0quUUqMw22yInbgRTH7Jy8cmFaQrj4BezyGxqRiTmBbOH4VbnLGGKrXqUodOI6pI95mta7LKBoM2TIaHq8cIaFA2g-bw57YaCYaybPUHGu4QQAPqWxTISfuhgvfp_caUUpLUgslhALwZekibk_JWWLhME1e4J29Z_7ejpWR4woDoU8V9SUhNt0QrNrm6q6j_zOrSl-DcvNbgqc8j0L0IfdpN31EP_IaDjy6dxOU1tN9D2onN0IPR04GK9mJCM_hjBNQ_rI4RXzc1MSNsSL2EF2o_uX9APOpIRgPU1mc4ergSpf_UhRin4DBr36rSfPA5EqgrN3l2Ss5nGlJ8bGyfRuLPaDPoNP-gnYWnh8zC__a8qpoakAS0kMWsbmYRl1lcggYug5dKLCvSxhNGNAMyTNp91uinipsWvqpWyIKMFOb5rt_bV9naf31Im0hQSYa6S_4VJm3AJ5i6X-le5sQcZ8gG-RvGZw==
+            gAAAAABrDcvGV5KWmSQ3hO0tPOlU1nb_1HKMTPxrjXAsdmGIdrc_vccl13BVIMIiUQV8M_JT-WIAGoLvQJ-utWlYXKjdNT7FdsDD-z6_XYU8UEBfpt4DB567rKnjullT0rQOyht47vcE_ETENJxingZs2ZvW35G9niftvfsm9aCLLjxMNKKuDZRmJq4ySOKUU6hk3mDRwzoMkg2jSOXJfWbfXe9GRH4B3RKbQRLGtal0r7NdsdXKQnotSCmYV3sFIHXk0MLJ_stMqB-9RZAil-QuLjPAJWUdAvaPoT-DgDgDR4ZVF81khR-2ucWsZMtrTNHyBZ0dYwYLATNH-WzngMllv-ZA_6tbt5o97QxOq7m1QEqDGOUM-Q_AdKsJ5RiXQPj97l3O0MXmnEkKHXe-XndMdgjvqA7s2KupirBk2jQj-JMZ9rTJajhJGVXe3ZXE4WGFYFDhIIUMNOrrbIikvqANpgq4OZP_690qSoxQjKLMFFwU2KZzE5ie3QjRb_9tzQIoLF366a89maPQ849apUMVRiHOlZa1uDcD8DDaGPiMIBtrkvqHO2nkO3cokg30YHawJH9EYxSkIb3OczNlB-6rIEkb-Cno016OF4KLlJ_z3tNVYh-3OSXkLhNdbQYlG5VPfpCITQmp-dWRRtY-D1Vk7UcKOC1a9cX68G3zj0lQ79vBPnJW43m3TotUrwVz53cmnkOp3LL5nuQVIO2h1wOJ8U57IFquJT2QbIPwXzzeGJj7eUVlBbwjQl0_1rIA7XXNu7uHoLZCfFDwj0kXPNtlX4geaKq3VNg7sqJ79dAYa3gGgOFAQzk9CPnviUJqB7qw7fo3fd2kYMdSOonBIm4jDrVyIzobQ0lbmqeGoLiPYYhqmgMuZzvYNRo4C3wQczkeACTuVGXJRa1EkUO5NXKq5tZXceCWzqELXTjPrqsnpre-4R4WXXkj4c0E0EMbatmelljmgiqAvOb2JGIF8DFKzWQ0FuaDscew8f5wpcknjZ70lhLveTOBMAZs__vwaUGruXD-d3Bf2jrwDJ-33KDhBM92JKfE_vVtaVXR_hR9bAPjr0AwVJ_DyB1KxYUAZjUpfsHY6QEqGJ3LTdSILGx9BkJFnTHHgW__pCBDb9r9gJg-zAiRURVw4G5YCyb_HWSQUczrBAjjhcrq7lFt4iB9jB4VVXTHWdtxF0xddrC7T_8qGB6LZzooubhryOP-Movz3X4LJa2EloYk31PjJ06AMXg6tRz4Fh3Q81u1_9NDJpMDE0cq45XOTiPe1fBR9d1elTF6O4LsvaYmkGbf-0_3i4zqaksl3ZRKIlDL8JrILd-QEAEkfeQ_sjKxwdTYeeV7RQaB3dOgWCuoEZETIfryWc8XJ_MOUxNROTfkukjs54-9ueJIlMtpfVp9gU06lLnbHrPBMrobg5jdSYC4rIJW1ZHq8Elau1aj-xnY2p87BdpwtwYsD_0mpZeSxWRm6ILowQ1lMW8UK-eUXr8BPkQi8A_sM33nXD2XGpjKuN0mNPAsZgs58sBrPyDbxvGY4fVKbN8XCYW9qvC0WhufRoT8m_0nXet7ePGVlDAZIwPBWAfIPNwWu-6Qv0ZxQVih0QXuG7Nphy6lT3oguMo1Gwp_rlHFl11nLL2MTE_KUreSqwkD0qmE-FkTsRXXgfcxC2sbrUuVRhHHSkxi48BitzLmYo_rXtMN_4Sg40_7DxTCEAgRHLTDvPtM_Vc6YlCVvRwxq_dZxGDRUa9w46ExHhxtwEbqQR4_svcjkT5O-uKpkQRDAeqKHUe8DIczsp9YhirqxROz7J4IiLmOYywNDt0dL6P5ZwTyi3eqJzKTpOnOBCZlrgi5YUrG_ld4CtQCS9-yGCrfsQcKbML_Xp7Y__HJ2g725fUgpmRrhEGjUWoybIUeMeQU_6qOl_wqH4x4pRTYgXRbms0hZVBAV1AsG9i9OJjssjHgMF8mu5ebKVQr-n2agfYFa94vTREyrh2WOhJ1zv23aUtDWg86yW22nxi9Uu8l9JVtRfNtRXSgdBO5ePRX2Iqf8_aw6n6jbUUkEf7av0vjwtkpbf5pyyTuuKqSmAbVequ7Hl1SOzssz2RXG52FWP1Xi1yWBc_1kreiYcGjGKG6hnoZEc592a2gnc8jLmd0D45WtRDRlEYXLNH3FthvMkcq7iaXalyPCgxRFOYQuvo2ncMk_q5HQtDzKjgh9Tfen5-eTULwBzE-iXaoftZ0f7O245GUak0Fi5zssqhb3FVKEYOFfhfzN4F8E24mcbr1NOA-uJzHXNTvyX9BLJa9iD8azq9TrHrGrTt9ILg7Y_UZXK8-qYxjYpY0KCUIkAFnbu4p_ldYN_WYr6HKRjIvp2uvwgJFYF9Ev5d_QWNGpSEsMGW4dW7IsvFCbMMveqN4UtZqvrUKoxX3eqZnSIcdDcYx_8_YwdxT7XPTPeMfcELXCNT8C98jXq7WSIMFhVpl2TO01eO6pssxHJ-gsnXu70RUWtgpD1PnfQ_AVbO_5_XSRfyDTO4tBom9tc-aIx_d79cckc_A-ea4HnMWOBqnQhqg0x3jc49zduQXU3reX3cRJe2YCT76G3-RY0_Bf_7MqUxUHk2pgtt213MKjYzu1_w51S5GBSnaKI2FSoAWaOizWUFSRk-jSlTtFcdYmGuARB_9epVS3D6QaOXIBSzb3NCE8DkC7RVp7UQBkn-AdW9BmFwVQphxYDhsMKpqPS_n4W3yE215W9p4kQVSke9HC0UMv1qSBKf7eSPY0YGIlXKudHH_qDuaedeytewSs6s3gjf5zEyMBVrdjQFEBh-3F-GkUUBQpEfoKWbwiwHsT36FhaKWGBFrkeV_EJ0MMvFe-uxfW4YV0oBU8l7KBrBxShXjEkvn6XMrp5azUZIFnBo93F9rXxnsCVQwZBBc0dZxRzx9JxcNQyZYFOhW8Ozq76HKP1M=
           summary: []
-        - id: msg_06d761efdcb6bdfb006b0d851ba97487d1924632c5b655a01e
+        - id: msg_0d0b86fdffed335c006b0dcbc5d7b487d181b9ace7e603a6bd
           type: message
           status: completed
           content:
           - type: output_text
             annotations: []
             logprobs: []
-            text: The CSV contains the secret word "pineapple."
+            text: The file contains the secret word "pineapple."
           phase: final_answer
           role: assistant
         parallel_tool_calls: true
@@ -1661,13 +1649,13 @@ interactions:
               ttl_12h_tokens: 0
               ttl_30m_tokens: 0
             cached_tokens: 0
-          output_tokens: 43
+          output_tokens: 39
           output_tokens_details:
-            reasoning_tokens: 27
-          total_tokens: 159
+            reasoning_tokens: 23
+          total_tokens: 155
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:15:56.235205+00:00
+  recorded_at: 2026-11-30T19:17:26.217825+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -1733,7 +1721,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "8049"
+      - "1454"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -1743,15 +1731,15 @@ interactions:
     body:
       type: json
       content:
-        id: resp_0f579ec65da58433006b0d851c4f2c87d18d259f97ede19bba
+        id: resp_0a7e8348252fd821006b0dcbc649b487d19861f2b9b35247b4
         object: response
-        created_at: 1796048156
+        created_at: 1796066246
         status: completed
         access_programs: null
         background: false
         billing:
           payer: developer
-        completed_at: 1796048164
+        completed_at: 1796066247
         error: null
         frequency_penalty: 0.0
         image:
@@ -1764,20 +1752,20 @@ interactions:
         model: gpt-6.1-terra
         moderation: null
         output:
-        - id: rs_0f579ec65da58433006b0d8523586087d1b38c28dd64516381
+        - id: rs_0a7e8348252fd821006b0dcbc6f09c87d1add53a2ce9c6a516
           type: reasoning
           content: []
           encrypted_content: >-
-            gAAAAABrDYUkA99-FBRrHEDyVY4CLCp0qyV_B2b1dgCAK--Su5DRNpB0io9aTGXP1BS8dNBezZmTHHTCw66IFm4PG6aksK6fqtDtr7eAhSTTMjGQNlsCNMXepPO3kAv9Me5L5O-dZ7e3a5iiZvp4HwSdVG2fxuXJras5qeZ_BOLwiJPwyKN5qRJw3LE4Fa-zMRZqiOE8FCuxSVsil0zHyY8o977W1VtHRroRu5Psz6HsA7uWvhI9aztdcCBfKU5pdIYrFMKGELNVdyye4AcLNLoFcOov6zdlJhZLKwbLHWMtQjrCBlQKjcrtE5kWquGE5Qd6sT1uumFe4Ut8JKw5wY-_IQ3q2uQUd2h4dcDUI1BuWYaAnSHoJLbzRLNQdaI4RRXKwVKvgK9x37OF8ndWK13UDcRUg4wbt7RCzLZjd3JxZubZherG85nGREFSvpSUd1IiTyJDTZOQpJBYBqvI0ZPMv1nEX6UZXRuSDDjeJ0pyjtebu09dGXQUTKxhJ85t2byq3NmTowU0mJ5hpxa6Teu3bXrBdF8MHhax6f_S1DY4IBMBoWHeRV7SC7w_upbMyzOo7_GEkP66psEyDG23NamWOtCTfTaQDaHoIk2V90ZH0aaCJQsUr0onC8P0_oV_6zkYj-ID3hu8tAqhUJTyd51wOyGup3b9QDwjVm_FaLxAXxGnp4QkT0I0o-K8c4mkkVf7R6pORAUzhP3govX4mC7k2HFns5K6otuy64RfdIWj33e6nBIVuLdEn8jZYAG1VWwZ4hSv7x0sIEGYS4ht9wDeNMC5F7dgyENfSJZayePufY-E7BIIXCjyoZR5P4z9FN6lts7xFRBS3fNw5cUoSBfePb33l-iVqz63vIo2sENJYnrMkNsg2R2daSULthMPCzL92Gq75ib5Yc7EK1o616X7TOYgBYGCZCwm2KcBlBHvhOhjwbB_kwhJonimagnHNePlNk0sOwVg25Vgj3mOoQKGd4HZ8FgBiPKayAqZt7K3Xq3n0OzMkHrUu2CR3_mu2-FlVWEuR3wZ6ef2jnaV3I4xQYQAJXXsLg4dsa5z2ak-rJmVgH6hirypgQo4SvqtCpLyKXNoptkM95-5k7uKh-t2zb1YUOcBdqqOxxYy3hNZgwA595Mj6jmzO6AWZhtdQMUj_dA8rQ2foJc73MebBmHRCYkJWsPAAeQ_UyvnIdLNxSYjyU5AmetkPZeidyPBmLb1eKwuZFJe0toMuuPi3GJ3SeXw16VrDyXXIE7yzt0mcc76BQmtjjSDGLW-wyp7OTYhi_agEBQu83dkKIx-0OjAmk_qYQOnd6a4ldZK89GA2SZTGwWsmHfm-3amMoqrytKg4kwr8r9fryid2g9aRiOcOzrY3-v_HZLZRTmapgsO4ia2Aifbo7sUSQFC3nu4K0pFHZO4fMo6yOngCEbhUQFPvvKiMXKearynkENZ-F1lEa5NEXCvQ2MgctafoPCcvxYkBUGNGON5FbBzY8DmPkMc-mLCeeOUabQz-I5BkVv7YrIxbrq5uR_uByJSNVEYkp--rKAJIiL5hyRIESFe4Nd4ppVmoZsMac3vlpILGJEJlkScr5EL3KLXcbm_bn7jQsDvb4wHoQGjZ-etVnuRobYDMrsSpsntM-uVaRLqX4tCRcVaHJUHJzhZvwHtG00edQU8vc4epQYbBTNM9MciL7iur4uWVwWmDdXe7Y42d5D8zX7Nqfj9Tw39uoi8ZKHw7NU66bOdybb5AfCc_nDmjqTJORM2U2VToDgDvJp_I4ak05NgupDwRUNDo8tKBr3FPLLu6m2bqf-bP5W_eNQov3UfzxHl-Dsnldj2dHkZ5ak5_mhY3RwoQ4JwZbb-CaOeiSU_J9a5P8ncJFtfZUpdFe5yOyTNhd6nejnotKUllYx8tW13wAZm-njY1hHC_LqRpMlfWQKgjm4h84OI7RJ09F1lddqoBpxEr15wPHWT_dxpBbGv2buLi-GkZ2tKuDnoUFtqIXzogbDvEZ6akCLfDW1-Gr-Kb482ZKBVp_ygm8v9o8IeyywIWbuhHCVJuYeT7Qa75nSuxG5uvsNLqDutDPwCLix6oDpAUQW4-GJRDsH4BJNTO9SRLFBCZqhODJmlzZ_VK9uiPyXZh6T1LU7RJboipMBumoQYlQHX8FwSvkw0zFQ4QUPeeNvuxGBoMiB978A_6hCq15Dt1UNIJOLCNc1rRs5BuSBPn51W8hxlU3DH6iQuLzLsnVOySDfoZKIx-dZQv5Z9RSjhcwxkhNX7vLQbF-vKAgqhTSXayUJl-K7WX3Xz0opVGAyhpc6_rMgxI-RjpFAN4-wz2f-hclmwxs0ey8KFWWkr8ILBcgyz53ihgy-42QYV-8LWRckhweTlUAupJNYnYvf54Uvw_tt9v7sHH8ZVwtj8-zr04L7r3ypkurWcMbZjhpidaoys9bc_gHCTbolfgOOXZN-cBC00A4pHHC0MbQWVu17bjYur5unXGT0qIEjZE4MEHvJQV04BLYcTyGEvSgIwlPg6Y-Hh4BsJK3xT_vIOOGiGQrf38i704T5zCD54SmwDGzF-SuEcKyP2n9cQaOWuQjpVMlU6ocWSdXpgomTgKXbotoxTCx8fHf6aGbjA9n013ADqimx4jVSzNXl7M3qAAgDtURYilmJ2EEQKl3cJYWXze3UGeafuHT227kgLrJxBpZOQgGdOEmtmF1jqqsJMZHMGqNdgoLH3qRR5Lv1JHsKqZ9M4hG5LgrQdyCnPF9ncVVGvVVKwkd1h0J36MHVWh0d-l4k7ZmOSO-YTWiuWeU3v4ESp0KQlVQnlZopq-qe3TAMzV8oStvpUv9b_Jv57dzXxLowPytDTWC289GLDwwgNQLP4B5x4Al8ZvTL_9l8b_CqGAjpg50EBGkMCOFaIzUqZnG_rK80TZZhfSFVVSMUlDUmsWwSchJXf03ZDp2kbgAFzeg8uqQr3HexrIw3x5uSNtXd9DekYJ8UyuBK2s0egCtRT2-H4mK_NCt4FMt5_qrdeVAeXYBsPVys68ksN
+            gAAAAABrDcvHjy48hgbS5DOuVK1lsDJ3C9hK2y90d6jvdUhTiOTwpd0WBJObss_8EETzGKnsqqv-B_KAjOO9ARjDaXX7VMnA95JEU7opW3_wtXcBLVkh748bQiQNyhEglVhvKjmbux1lybHkHvMBsmTjGB8QcTXQWuCTzfIv-KPi9QLf1hiqAvrFGSL_naUENV8Jch5JNdX1NqumVyZfNS5aveb3y-Xlix-N72K5lGKeVn-3INADhqiXFO4n7NdnjHStL5pdpxLF709heczhRnnnfwiEkcCoTjvi5y1mwouKPRzAXHKjDtCTyLEuM2Z3qa7GHEzD6c94BeqtdAR_NiF0pMiqCM6UrK6lffQf6DOBctTEkFFpL86xEj3SBBnkAY3awX7FqjlZQ90LDvWLQdOMP4IeQreuTrkdTMHLv79EGNhP8J8jG_JSJJaOZ_np_pvgQ16ANZn0Hra8RKCQ92V64dV8VCW5LlCrgS7N-3SCuJwnbd5AeDpYPQkWFbITxc_jhAyrLHwbvqJNyJ9g1nOLrVJsL72xBFRGwYFqkqCslU2ZfV-VvYABbUohK0dWowtEK-4QoGoTOWMgP7V7QJONUNBrBPXogn90JzWYRH634WbL22YBF0KjfqgP530R6RFNP9ekXBLjekJPSxtoY5MttxnzpGN9_4SsvbrymFcUVOlfro5_S12sLT4EGGs9mKKnSse_eBMAQ0CrL8b0IfJNkQBSjNyS6oWChyCCm3snTCahNBBwe3zYrKXAKibi9YcBUne_Co2JWJKjG36gPsbz8iLcDFfsNyCboVWElWgfgGZOb8cyGOUkIPXPAQJQUS_BGBMZfpxlEKkVRDkMlqskqHNKs31LrX0Q6a1w5bUsUuS3-I3qFtea3dynEyI-i4PZL7PVWPayKMpodhe6Z_Vck4_5lvrGCn89hCvEaxpId4t0oeN_Ni3YqScVvGbLDT3nscwkbDCaKFI_XdrIIgztvt8VVfocx8drQZeTRFkm5JY2Ze8QVeVxkY5G_2II9yOkKm3vsoXRpkd_3DpDgzZYQGIgz_GHHGzBon9a2dVM8Rz4-jWj3s-fFzTtBoAtIeQdtDk6Z3QhyJciIW-coTuUcDxIUkNfbsCoFa4TGqxnZpNo8VX0CosfhKGjoH2efOnh_OmTArZC45matn885O9iTPnFNB6mnrsBDERtfJ8zQXlP39cNJh0Vs08zn2Z1dD1sIkXCYNEx8BcrPwOJ1C5YmP0Bim3zIcbdP8vG7QFf50-BLVejlEpGQ7Kyaqu7kj4yMndR7XiSTpMLaFllkNu9tsfcY01XOxfymdUT-0MtPtnxti8bksTape5rYvpE31xfityk6XYQuIo91MQt2qxWovRan7YBOlqVqphGj1RKlLF0HHiJx1-of5KTljfPAMWRxDCzU3FpvMLIC19_zvmsYUKaDFb1wlKRf4TUCNDNxC9MCj8zIMOddQntibCCUOE0wxloqbC-89IK1OUGW9nKwPD6htc59EYqacTmJ8OBOSVgjC9po25InKSV7rCW7Xtajt6lsCJZOU3CLTV-0oUKTo4m0h7I2HqJXY8FBNLbHIVUFiY_Og47AbSAonCZswLtN11F4BX2V2C5MWe4Hl-unLsX-a5hisqK-ln7WxN9B4ilymrJ0B8iKlncahgic2EB8xcjOIsYOxP8kj60SRlwY4ClZglWLLjwnp3_OWPwp3LOywNL0zpXo8Rz3TiX4ujfr2gpG79d2YDkyXyS5MaTzQGo5a3Pl64N4qyPxwT00I_yOnkSKmA2HdVv6BjlPAY_4CXi-Emz8_0Bg1axkaXN1Luu2tdCPuV2KZkzJDjsu918BPLrtG83ITh6pwUUh-t74dGfj8-uuOdheB6QEZRlURh_kAA8wMOI4fxaZDhtsJLvaMl1UiiKlR3-Kijj-5XgirmC5Y21_dxFUYVfMH9dIXUrdGqGbq84k7Xq3niUudwiJcVSMFGL4IpdBKkhWpkvx1UjviUedEW7Yyyparw2hg-Wwgf4AqPsmt45VG1cixUKoRjoyRMraBeNa7FxWSelUit0SPqFNy1qxE3dI1GVNPRUSHga8HbTJmIPhOSQt3IdVWX4lI3cDUOBLH8HjPeSEbWeD7Bg-VpeXeC4Crok-pFDLJgbc67Z85EHJT2SlPo9JPflXmNhcC-y-jD0UYA7HlW-pKVRksUhBOIUYfOIMuKQz_-lJsSIez8IhA652kMlQBVl7OGIwMh3G-QzF_IHo0RrHzyhRrNt6AESQaJQvw-l_wLE2a1hbt6efOIakQQHcW_zfG5rnInHlzUzoed56iVIgL8JpSEcDABf3NbPNid1VlT9QzNw3TwEqlJFuUNjU0Ltfe6ZW5eq7f5LHW--08_G3Fkn_ZMwQ6jCezy4oTid1U4l1hdaPhoQGuOYEwAuz3BwIThIz6q7JetRViQx8fiV2gYKlWXrRQWi8jdpWzjPeB5sk1ulhEc4-OrrBz0ykIqg6KWPGrrcVPL6KXUvwG4wPEXo2JWillmOGOPZf9Z0qMJNu78h12u7x-8mw7SqxPlyI4qJUhm2sc_9w_pX-0F9XTCAT6mFCatd4R1mFmNmbvs_0CF-RUo8gyscf3IF6wfQ9Oml-OOH2BuMjWBK8yethEsYS-xcrfoNFx0Jaa_9gqMysCwvotJYwhmZFcLEwPUmKFArijKpNeMd_6feHKzAJtJz3-VKWLBmpt2OEFfUGMS3S0z1h_nHsyV5jki00dS9x0xYUQ7GHauYmQqp4-MygZvt864HS-9UUyeXV_Xf4r7hYfyATHtN3zTPPoPSTt52uZtgHBg1S6Yx3FyIa_u8LZe8ad9VeEpdlGOBqz_7Fek0KcSFGRoCGndY95NF2DuRHOgUkjmBMYeEapOCZO40OKzabXS4-LLvdf0p71McMoadaA==
           summary: []
-        - id: msg_0f579ec65da58433006b0d8523c05887d199a3ea0d6874306d
+        - id: msg_0a7e8348252fd821006b0dcbc7336887d1b98ed74a1b0bda61
           type: message
           status: completed
           content:
           - type: output_text
             annotations: []
             logprobs: []
-            text: An HTML file containing the secret word "pineapple."
+            text: The HTML file contains the secret word "pineapple."
           phase: final_answer
           role: assistant
         parallel_tool_calls: true
@@ -1833,13 +1821,13 @@ interactions:
               ttl_12h_tokens: 0
               ttl_30m_tokens: 0
             cached_tokens: 0
-          output_tokens: 46
+          output_tokens: 38
           output_tokens_details:
-            reasoning_tokens: 29
-          total_tokens: 149
+            reasoning_tokens: 21
+          total_tokens: 141
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:16:04.360015+00:00
+  recorded_at: 2026-11-30T19:17:27.747988+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -1905,7 +1893,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "5849"
+      - "2143"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -1915,15 +1903,15 @@ interactions:
     body:
       type: json
       content:
-        id: resp_0cc00010f40a9a2f006b0d85246ed887d1b626b59c1f69c540
+        id: resp_02d2312e625a7f4a006b0dcbc7d3bc87d1be40a17e05d8a73d
         object: response
-        created_at: 1796048165
+        created_at: 1796066248
         status: completed
         access_programs: null
         background: false
         billing:
           payer: developer
-        completed_at: 1796048170
+        completed_at: 1796066249
         error: null
         frequency_penalty: 0.0
         image:
@@ -1936,14 +1924,14 @@ interactions:
         model: gpt-6.1-terra
         moderation: null
         output:
-        - id: msg_0cc00010f40a9a2f006b0d8529c54087d18d03cc188e2e9501
+        - id: msg_02d2312e625a7f4a006b0dcbc99ad487d1bac5273ab777ae59
           type: message
           status: completed
           content:
           - type: output_text
             annotations: []
             logprobs: []
-            text: The file states that the secret word is pineapple.
+            text: The file contains the secret word "pineapple."
           phase: final_answer
           role: assistant
         parallel_tool_calls: true
@@ -2005,7 +1993,7 @@ interactions:
           total_tokens: 115
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:16:10.292806+00:00
+  recorded_at: 2026-11-30T19:17:29.974372+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -2071,7 +2059,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "6620"
+      - "3989"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -2081,15 +2069,15 @@ interactions:
     body:
       type: json
       content:
-        id: resp_0a4ebde3c43bfa52006b0d852a5d2487d184cd1c32b5ca7e31
+        id: resp_0ce525dc3fecab2c006b0dcbca0c4887d1b1b31cf7ba0bf759
         object: response
-        created_at: 1796048172
+        created_at: 1796066252
         status: completed
         access_programs: null
         background: false
         billing:
           payer: developer
-        completed_at: 1796048176
+        completed_at: 1796066253
         error: null
         frequency_penalty: 0.0
         image:
@@ -2102,20 +2090,20 @@ interactions:
         model: gpt-6.1-terra
         moderation: null
         output:
-        - id: rs_0a4ebde3c43bfa52006b0d8530053c87d1b4661449e08baf03
+        - id: rs_0ce525dc3fecab2c006b0dcbcd027c87d19e50c6c6e7787e79
           type: reasoning
           content: []
           encrypted_content: >-
-            gAAAAABrDYUwYdRqKgYtSg8NgIkBT1Ko-6Ai488tE1de-CjLHvJ-OyN9y3OiLJa2-va4oCn1ZAoc4GS1zm8bnqq80z_2EM8GPF4IPtkm6YVf30MkLf6G8m2M7SJQghF9WjKsEl8mn5dP8PVqJDQ0KBPeb4x1rAW7Xl4OhOqa5UsWJOjSAfafeZ7_HunFpK-lqym18PIhS1ZfIdyQia2q--dfySboHMQxDcwlxkkaAX6pWJo64KmarwvGxPyATBSUc0kYiwpyeGPfhKUgxPuj0RI_j9QsKv8TlbJdPyxX5r5TVdWpXSPoFCUJ2MxHHlRXKSPzmUOdBuvSWyu6L9u6BQj20S5jwUF2nbM7GUhhJ22fJ0q-trAPuNjCpBwKaWOnC-GUew7S6njZzulpzcUQFTazVV2GMs7e6Qk8W26K4zqi73-vkWfmzzaytKk1uk_N19SrDbYKRn9JALM_ps_9nhiiD1u2kJGeeX9mFLXhB5bUPC7fN40dAjysDcgAiaXVEyN6dfZZxcAcWauB4mrPpqQLn1AMeccFSVHjNpn-BNGbTSj1w8NwPSEe_5G1EWTLfSmrhnJtY-xpSqRjrhsAujiZIii24Cdj5oVwJF9k7kYU65VEAjICTAuqk9kw0ZCiIN2MfL7ygm3x1IcV56oT2EH2wRW74_QYvEc5niVduquSWUtgYx6ItLLEkMBYgykr91fuweCuNopK6A9FUbdeMAReUxPuBT6FFMDwar_JFoSccHHi1J7U8_I_k2zMgKFMSEWHXOYzPQ5c7GlRcXOPIZ8xNG6OaOjIomBsUxUESY-DDo7VlvclgC3Em-J8eVBzF07Ex0q17oXMak3LZAh822zL290UemDCdzH0qkbE8G5IOKhoA37RYu7IPrckLhNJGYM6sWhJgPI17VzrAkvjrmr1R5jpAgPVphl49ui_3tjyrt4tz2pp8WCXRkJNitRsgJUm1a6icIf7m4B4Mo1vkyjxukRT4iJ0y85-yNmdxbRvrbakC3ZN30dy7PnZfVuWX6Z4X7rU8QR7OAS5DeUn156NFYynLaDzA19Aswy0MRaYSEFjQGvs50o-Tw4LJVU2Bj795nCQ62t9esP0wIyXbncivG0_byjczY4Hmb1Qm-Tbjq_rt3HmqztGPzoU9ChiTwoVTizEQnZYxdfpcw8YnzkHvQi9fmlelKOL62HGdRNYEfNZ3EiCliJSJX_xjpN7jhjbqyJB-gSe4Cu-GU3h0t8cEJHuGFtJzqMcDNRhAh6qvx81faUCvzmI7gDVeOhaX8Kf71nVLTq5AxbboY_SFLxqAOXno_0OzMHVKhJTuH8yyemxmlujUY8faOBoLrBB12b5xQL2nRqfwi2BQGWhIihVyJRBezF1zSLSelftoHeJbtlzLjbwV2a_Uww7zhL9RW9Bmnvk9E_OnDTuV14hqPlIJ_bNpYzR9UHeqlKXaynLeYnOeagtlvpL1m70IuzgMgYdE1sRkgQqGEEC1Eznr6js4CRkuClPXI4lhKAqmlZeV88MnJnCSHdcwsFrbK4hEYnflN8j5c8KrEEhA3YhiLCLanEveDnaig28usfNmuekFbjaqZOPAbIfqwbwXnBNoo6tSXd5JbJorhhCzxD1cEE8ch6cgvsH7QT0WvPMqQH5A9saAzuQgx5PXLYddCCHg11qb_cgJbQEA9fpZFs5frv3rvQtac2pfMwYtWcu5dIpyF-WEyhwaJeCDrIDYHyfnLwjRMEBPpmPxMVG3d5RG1cuQTflyLQtS68eNtsuKMT9en7cUUpsY3T9aXQS4C8OYCD4pDHj4L0oqtPT6C3JAiup1XcO-A6XD-E7L3Qmyjk0kLTn8ZHnu6yqD7FyZ6rYYmBCdggO-t61VXn09vSY6WiJXYvcZdH1hpuFz5FaqjLLD0hzXLXtqUmZPqXbNJEQofbTdENbpLwFsXzOgKASgtXS7HsSAIn_Ms3k6BIJiXxhwhNi6dW2c-L1zdtmf-SSaPRngpvp8kkUlvFmWT1Myf5wN9PMeuE-QTb3t6bwAF0fqdKieIF7nkfSr14lcThFjvepjxPLSWBpP7iC2MqW75-QS3tiK4qY9jRTYRtShwOiqUF9tvIebxZYnZIy06S_ZV9i5-5D5guQUIVe8ZdtFQUgfv91AQ5HrgC6XjQdOI0vo69Fx5VyoVLB07ijmxW6PDsw5pShaWbhZRwGwOWBotRGwvbhNjdACEIeHeJSd_-IRTc1bDySRDIwVBPrbPUO925vVXtjCo-n2qb3yGzEHagjq994Ipe7FXyvN33kOwLIW3QOvMYzkX1IujkCRqPq9yxD-362oILSWJrvRZfTnX8PoBSB_RHca1WkaVYLDfpqqUF0vQYFJ1vfuMa00BYBC0Sjqvn6kGVGZ9Vp_u2AqNkGcyAd2--eQpgaHixVG2969KfcsUAth6fIev34c-8QkHsXgdEWng11dPISAGrfjrSqXDGRbdLD53D4lWBbfd4gYqMc1zTaMQhet6mpbZ3OR1aGXKjj9SVNLHqyb_7xKPZ2oXIepXGtp3YV9M-Sa258Nuw4NPBHrljiORnYHJCvWvGu8HF67Bd5WT6YlVCXRsXXTtLK61gLjOJ0smguaJNPN2WaND2CZUPKECtyWVwKWjnqKdIltQPWUyI31aWz7vV__4OPlc4lTqoQysVT7tIuQtZLrmEpa0Tp2j7DN8t1WwGiLcKYSSee8C_DuqA_pALM_mQeHWFT1cx-5pdcGgLVxLjA8ZBiq_PprWQrJF9YWxfXJQovlwZp_xY7pFpCxzQr8KhzMRRV9zC3h7mQiq5G6p5cafGdTMh3AKhsQ2DG62LgTGGtOvfpc1PEeS4pPpAyJbomNTIKkjgHk6_TSpoB39GLVUL1W1cdjMXBID_rxDBKXr9BGwvOOnuvmUkGjX2C6ZpE3hXMKEPaC0IAfkQkeFYSXcMnDtPGho2FIM0qnyNrKeGWUNzMQlcm6JUZZYokbyfLqRsNDY4_v-xRxViaIGMxx08rfDBkoc2p2oXGRtrcOH9_lWN8MDzxj5nu-hMO5jCUtthNot8AqtsckvOhFu-_KxWaVjY=
+            gAAAAABrDcvOokPeGDJUdul0XCCeZRhQwRlvjYKmBYWN6ieLYganCERUFhxHEzcY-1HFXTk9Cb2Bqu5DisTrgW1NxlpDSEGhFaBWy-Yh72O7-ujvDSSLm2fNiEmVQxxkcYZUqIaF-uwnptKhbrHCB1etKBgnXubQHfX1POwU_96KrnHWTht-OwM2C73x6Le_Ut-oVPIc8FRDmL89QbMs1xvO7ufdHJ1zv6mWLvXaoEwSzhgTW1Re8mbVZ6NLPoir3qHnfA7vMqIMSGal2dLWk5-vLPW8HUicnKESWHzP0jb6W1DwFbRM622x1vDVi-fg2T4gCKywSvO7c2eGadqCCjGMb1G7F2PlooVag6f4MrUWa6ysnBbvBpK5oONwEU1WA1mSc0lK6vYzCaTQAtth5e-S7Bf3CfvmZYC3anJTmkQS4DOrTsDs8VF3-nWS2_3KWUzhiKdUiwEo7PCO6WD6eyFsbB-Cs01GvoNgS7zBUG68mOMsAkTmgij2yHHVaRL4Pk1-DEy0GamO6yVXIQcWxwF0x_ijZfV98_VJXpjDlASXNyKFfDs2DKBV7YEkXPA0XriQEwTyLujDNSkPWLtfO3RfXRWpM-K7FfxM8LQ4psP76b9YPb5t0v7sdOImtKLMkWKw2tdVuBfqrSRCH2eBsOVluEE8UNNiRnrafNlHVLE4vzBYySOzUqa5A4Ba46-WeNguKFEVNqicvZVd3ZJqHAUvTCBpkkuo-Zlscu26kKBXKuznZtow2N3lP6u0h87BnXtfZl0jipTzSU92Q89tDoib543Fq0M7XfUTmf23l8xa1bajYV7Q0m1-RNrLY32CgZhhQZ_vsRcCy1gNwJENt5VjCEUsnoQW77qoKrzogQ7Gryxyc8j_Pcg_bQsWORcUFWtJusH-GjLUslzaE5sGZjgUAnmn22YOXvPlxHeVDemcs862Iq8_3qDysh8nYUQ-O_W-HC895NKxgGDTJcbfF8TuNwmc8GbPJibvIrYY9-kGGHwrmOyE68TtzDY6MopMZXIPgovbmlhdUFKTOSVVUjh7mOSxujjoaPNQGTuNZNDHGaP1Ki4OPtJmoa33kGg_ubmh7ZZtv0DD0F-HZCv3t_Vz-oQ8tnXBZfotv6ZM-NQNSsOoiVjtkAQXINxtIXGFDZbbWnBkk8NIET_xQ_N36VOJGiT2FGKqgy7h3JjXN7v6WmfyTsuIw4-tb-UEOYmAjfBSwNkpKkY6A-XSwTH85HyA4i2NHk71oUF4ieFObzQTo50ibMdfdfyP3Exc8lxtngvFp2_Wzr2StS-8oKezo0vnQGw18CLxu7cIvMK8wVmkVypQD4J4ZfnXYakWm-Ox679SZBlFMEet5rnP3O-T1ioqbwLcSWJz7w1IgfaLjf3-CayRr7xBaWlx3pxRLXnVyFh26lygJ1LM3ABR4yiAYYMcormItzUE_LaLX4OV_bN0j-C0k4xpNmkvFqN6sB3qgttuJV7Y7fAatFZiANqASlg_-s3onUudwCj__3ATaDNsCPmi-2U4rekGnGZMyPnJriul3XMm-eQV7nwt2Af3bs1JISelamM7oPQF8t_0_ln6yvH7XZmDaX1UDqMCZXMfMe9SJXT7nw3zfpZ59PAnQV1lNuLD0TU4mLo1nksuUtk5gaYueZbv2DLi_e5kAoYYLMO0jzNCvAk3CWNPtsKjbnKe0JKiB72MMrT-pA__R-2c5wPD7ZJ5sNJ1u5Z87A8hOSvV0f5VYb3n8LfSRyIizD4P7oLhp-X2SpmWvJN-NHuQBmEDEMKkRiVue8y3zVZwgqC-p9C-E0I2c2SiSXAzS2RAo-0hPdHvJF8B2kj23UjeLJ0eJETSONDk-U36vHqJKt24cadphFd-SIe8wM84i9erWzZCpEx5hwP5d-EEBWfZssBhyUrGX6BPV29geGgmU--plGUwV2jepOIkwyTiVMNNvg51Woaj1a3VpfClwfM1UqfLD7STW_usK0bOyvCH99IBa8x_8sLi2v5NXD7WpH0Uih3BKPy8BHnEvld1advY4ppDVlcoL6TvPj8lN3FiWIbnsqyPYe40ekyS0zAxdSh8jKpK7fTZxjhnDErIUMD93itGTOZ6s2WlupQjZx8sRGakAXVJnrb7Z4TU4NnWFPzj7KBuMG22Cm2teQIFNLGYdo6kc30bB8Lutn0-nmLzvp8ARn3XxHNVwMhyIwH_sYpoV73hxeTjsQ2d6Te4nByFztejmfgIrVdbpprAsSpNjRusqJuc5ejiSWwaE28dE63LQZQW6cxf-Qrjj5n_bCiphy_errZXqnsJ9ZGMR7wGp_cw3b2bYuUwdpiwViKfSv42OQxzXeIBnmPavSyB3A_2A9puVf9yReULXeq6mEuZtIWIzgMHnUpz3N7ZDepUwZuhykGiIaGErazlc-P1697-7pYTpJRTfy_tvz-dks3CVkmp-7h-JGH_fN5Ku_1JSzXJp-_0QnM5qzHpWAIOwsvAdx1LZQ4NKFYkVn4U-VetAgYN4vzgPuFTsVBrVh9y5DN_FLwFr7KVpHWKI8U51-KhRdqDVxenET_bB8QEApbeTG71sRGozjcmUKpbnokPmbkPMGjKRxlmuWChayoeg2ymQ2R_EiwqYEOuEcIXYZDz_d9Q_ADTCF05-pPvXVthi_jG8ZZzM6kyBwafDzEh6e9iXrfxZeYWygftGGWl_cWhEkgm06ivWuqdvrvRJyhx32E3Nv6_96-nuJPaB3AVA8CdP3eu3A8aZfa2k9sG-nOlxgqb5H14_p3ah4Oi2shQ0jzrZ0ZCSinYsIcy-LZdUlVfS87YsmARaz8ykS52hM6SDfKxbwlksQ56_K1SBJonJgp-3kVWgUTyBzStDDs9tEOiOg1gEAnFQ2QVAh6OPwzRhkelbwQN-vj71GPXT3j2KKvaWS4LouFIudm8w_AVpfjArULiwkNY8quGf3hl88A09_QtaPNv99orYfty7O2hYABiZVawl85gANlNkwJOHiNx1B4l-0EkSPaSzuUfhQZ5RcfCedNorO-GhCby4iti2Gw6M2d8Q20p2Q8y5rKT4YCOmKSUGg7U6PC-dAu8iBHrrnoS6wYLi7dU6r0TNJGjzh84wcg8POEEZYFd_1e1EtitXqJ4YM8ul1U=
           summary: []
-        - id: msg_0a4ebde3c43bfa52006b0d8530620887d18e3c8c13b5869222
+        - id: msg_0ce525dc3fecab2c006b0dcbcd6ea087d182de89202d8674c1
           type: message
           status: completed
           content:
           - type: output_text
             annotations: []
             logprobs: []
-            text: The spreadsheet contains the secret word "pineapple."
+            text: The file is a spreadsheet containing the secret word "pineapple."
           phase: final_answer
           role: assistant
         parallel_tool_calls: true
@@ -2171,13 +2159,13 @@ interactions:
               ttl_12h_tokens: 0
               ttl_30m_tokens: 0
             cached_tokens: 0
-          output_tokens: 48
+          output_tokens: 56
           output_tokens_details:
-            reasoning_tokens: 32
-          total_tokens: 160
+            reasoning_tokens: 37
+          total_tokens: 168
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:16:16.990391+00:00
+  recorded_at: 2026-11-30T19:17:34.048308+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -2243,7 +2231,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "4769"
+      - "2704"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -2253,15 +2241,15 @@ interactions:
     body:
       type: json
       content:
-        id: resp_0d0966ff6434d43f006b0d8531106487d1860be8c6e8324bbe
+        id: resp_0ad2bd8056677723006b0dcbce229c87d1a3ee3887d9e00266
         object: response
-        created_at: 1796048178
+        created_at: 1796066254
         status: completed
         access_programs: null
         background: false
         billing:
           payer: developer
-        completed_at: 1796048181
+        completed_at: 1796066256
         error: null
         frequency_penalty: 0.0
         image:
@@ -2274,20 +2262,14 @@ interactions:
         model: gpt-6.1-terra
         moderation: null
         output:
-        - id: rs_0d0966ff6434d43f006b0d8534dbbc87d183c6008373bdc1ec
-          type: reasoning
-          content: []
-          encrypted_content: >-
-            gAAAAABrDYU1ZKUc5bDf9sLpkoHxJtiPGpL2fFrcyUUKbuZeivvmuWI2SA-G1TZMz8QAPk_d-SuFA_1U8iMYwB9knUMe4qqWow12b1Ai7l2dq0C2hlPkJridYuUSMy1dPFRVf49slzQGysl1wsOtm50WWCcGwMZCnvf73Bd7jYkh1lozVVwqW_Yi-ZJpfWjM4CAs28tb37FVNPJvP9gB1CV4RoW5BuY_8devfjJ9VWh0sPTZvdycSdY78RrsL8c7OVd4afkKw7BwOnWkc74DS0QM3B9AvR2vpTyHKQT5SuzXbUpKMTCv4UCpvrNO06OEE9hYhFL01E00hbMnuk6MoXeq137Oqmi4uM6sPxMZg_SMOglNCt3qLeUtNkHftiG5pg3V7WhKV3AQggtHRqL_puD7cazlUFMsrDOLJkVioZsx9TAiFqeuEKE20D3D8-GwOZwv3z-oORoMdJwVAbQ4Q3U9unHMCvdLqulKmEMovOosHzBR7honLunu-PQyoAuQwlWZa2_WrkYG1RG_fmarrEPz8H6asDnwn88e3NrYjGh_09aVjyksfsV9THUf_ss-OK6g80H8LYCkBvWrqV2uLuvAVHwTU_QUKzT6iJRZcseOA3mgYckMl8hntRwyZc_1RnKIORCQ9iUB2sMG4wVDAw-CtRKOefDfBcdQOn0aEpdigml3qCSXcSz3HRS4oNy1RSANjeTGGm_pY16MyC5D4y0qQ6v3STtN4tmoVc1xACSFwx4txS2kwbfLKvhXnzjmz_Z6SEyub3kX6acQc9B-Hb1XASeyr2hHg9Q_WpLgk4LnbBm3CoiKlzpU5E_Y2jwwbBiJfHwz3x0aCNPIJTv-CP5D0pr_2eklGCH_DnNADiznM1OGgxGnHcVTr5c6IcTsGeWgOwB8nb1Fzbhrp57X9m0VoZ4cKMQTNMh1MKvaItGq74CjeIfmyO0V1RcpYpqJQTWhAZW4VIzmV8p6v2sA68jQ6PYEUX7-B3AwzX0jueUXixh6-15sBVfQubIo4PKaFxCc2H88mrKE45U_sOv5l5sGYO58Dc9hfD1xNKF4D_-RlpyS40HBTHqjcQza69WGMp2wMhhVSI6bg5Q-MI9FHJTqurnNU8012Ptt1XRFwLVrFL0wNJLv26Lt3nJR3GfE3tSszCQkikqtfUAjtTmCCJ8IHtMHzSUvabge5Mr3v7Gvp0q5vuLKt7AxOKLeYbX8PJMyrs1j9iRZEEMG8qV5KzUJojd366KPeWaSy1zOUARSKOzSUQD4j9Kc2aUf7HwzWQJLG46rdwmV5uWRTjieMDuC5FqmZekvNXUd2IfcIglvdc3MZDdRbUdxdk9JsUt_4AzKn4TDGbReeb7D-ry9Dgj9JnCyohDmqX_1fZswMMmCH2RGAYSyWTPjHtjkF4nBwZaCowEKjEcfm_nuy0UkFhKzJePjv9imB13E3_1L_cjv4LK_NxhnfxLWcPobfHl6vqntMkBvMBrWJyxlqyzeuhlT8ZBbxGj7YpbxXIOHzFdxUrY39q6QZ57eU_3URTkExK1uxcYKEH1rezdXV0vs1ibY0b90O1MHksnYKR_Oc_EBrivtq92qCjTuwE3ewviMhKFfKG1jiMdih3km5YUFGkOAi0VzsONyLRDFlDIPWaNeDhEYiIyyggDzBhyPGBP1s2qKhRyZJ6_sAt6i70_8HwWz3nWEo3PHBhsKC4s4oJOz5kRQh5Y9liVw0P66wYXK_yY2JOsLLHHsk_2KctTQwinKy42Pb6jh5-DJC1rQFJ7LWAWir6Umw3peVpGIEm_CSCSN4qfiDT5TV3xUzfAy0Hdo_orztxQs-WLzh0JqeGd5g_g0R7j2zPcBkc9AYqu7NLzQg8y63-n0KTTkARpWdRcuJuHhVDYCELhCNNQaWMc8Cfxx6K7eMrTWHG0TDoa-5rTtD7MyGTxpqh0_yyaNiLcH9Z3EiO086CLmaV-PePoKbZzKQ5F2dhZmbg27ttpXKtWvZPYJmnGDMdal_JoNIjCJ_ku4ytuk7q8TSXu8Im5lTb-03W_55hZ24jTkw7GHc9Is7I-LhR72sWs7fHLDndpGkLgy0ug1BNQ6RiLOhiXVUxOQfJ4DZRGYQbwUe4pawja0ctkSiNqPJEF2dxdpQP9R59nxdg5eOzDAiXgf2DZEW8AxvjOKPToKxrClQX461ueZnq14S40tk262N0arBLm0CjUv5E9cvTwt_fV1YAmu7tK7uR69IqGtNsmlvI5reLZPqI-o0gJa7IOHin2GLuC4zITXVERE8woW3jg4E2OSQuf57Be46___ZFQhJbQoVkRY0OLuit9i6XZDKzE56_AQLikuUNeHcMQ2K66UG4AsibUEeoA5OY4T29uFc7kNtD5c8KfJlj43vjjS_1FF9m6iYcscxHlq_qqSbLjKgmcA70XDyZjWCtGnc44vZU33lE7iUlncdHcB60-wFfxZERhYzEh-yLw7pf3Z3NIjyG0yHLAsyacND5ueZ61vTAvPUseVjFT3xr4YwHLnIySjaEXyFHFMaVzQMC_xuqeNgwYPtfLiWSg8cav0NjlSV042mezZibSBcusC0AQ_32VESGOuFVxfZ3NTg9GTPc5dikMFEqrgSLjrknFuR6yMWbHoKAzHAtASqTeDDrjt6hBoUqSgZ_Vja1OF6T4ArH6ZOg5p-DTZq0ATLP5APKrvqHWjXycdDLuY8kQp2To_5CeRC_Th_rXbbk50LT4wzwG6IWvSSAhHfnqjHJrZnh1Fcu0dHucWFOSkdVBot3rxXzhRQfTZf3eTugLQ9fR5Eh5e9T7oxYYBkPuh8rBLfhPyfBG0XddqjbpI-P1S
-          summary: []
-        - id: msg_0d0966ff6434d43f006b0d853527a087d1b1485b4cd783e6ab
+        - id: msg_0ad2bd8056677723006b0dcbd0286487d1978895112c9f9356
           type: message
           status: completed
           content:
           - type: output_text
             annotations: []
             logprobs: []
-            text: A dummy PowerPoint file contains a single slide for testing document input.
+            text: The file is a dummy PowerPoint containing a single test slide.
           phase: final_answer
           role: assistant
         parallel_tool_calls: true
@@ -2343,10 +2325,10 @@ interactions:
               ttl_12h_tokens: 0
               ttl_30m_tokens: 0
             cached_tokens: 0
-          output_tokens: 36
+          output_tokens: 17
           output_tokens_details:
-            reasoning_tokens: 16
-          total_tokens: 134
+            reasoning_tokens: 0
+          total_tokens: 115
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:16:21.839662+00:00
+  recorded_at: 2026-11-30T19:17:36.851764+00:00

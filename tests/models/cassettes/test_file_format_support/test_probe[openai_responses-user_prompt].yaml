@@ -50,7 +50,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "2430"
+      - "1768"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -64,11 +64,11 @@ interactions:
         background: false
         billing:
           payer: developer
-        completed_at: 1796048226
-        created_at: 1796048223
+        completed_at: 1796066198
+        created_at: 1796066197
         error: null
         frequency_penalty: 0.0
-        id: resp_0859e7899e0a3c42006b0d855fc22c87d1aca6a7d81bb5f4c7
+        id: resp_0419a56077469111006b0dcb94e71c87d1860a6ffe606ffee5
         image:
           context_compression: disabled
         incomplete_details: null
@@ -83,9 +83,9 @@ interactions:
         - content:
           - annotations: []
             logprobs: []
-            text: A cross-section of a kiwi fruit.
+            text: A cross-section of a green kiwi fruit.
             type: output_text
-          id: msg_0859e7899e0a3c42006b0d8561aba887d1903be6db138b66f4
+          id: msg_0419a56077469111006b0dcb962d6487d185274110e5024d7f
           phase: final_answer
           role: assistant
           status: completed
@@ -135,13 +135,13 @@ interactions:
               ttl_12h_tokens: 0
               ttl_30m_tokens: 0
             cached_tokens: 0
-          output_tokens: 12
+          output_tokens: 13
           output_tokens_details:
             reasoning_tokens: 0
-          total_tokens: 49
+          total_tokens: 50
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:17:06.197509+00:00
+  recorded_at: 2026-11-30T19:16:38.767871+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -192,7 +192,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "5323"
+      - "1665"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -206,11 +206,11 @@ interactions:
         background: false
         billing:
           payer: developer
-        completed_at: 1796048231
-        created_at: 1796048226
+        completed_at: 1796066200
+        created_at: 1796066199
         error: null
         frequency_penalty: 0.0
-        id: resp_0efe15d2ca5afad8006b0d8562516487d1ad629f2bd9a1a5d7
+        id: resp_0881d30011d5ac0a006b0dcb9713e887d185916fbd6d7a7402
         image:
           context_compression: disabled
         incomplete_details: null
@@ -222,12 +222,18 @@ interactions:
         moderation: null
         object: response
         output:
+        - content: []
+          encrypted_content: >-
+            gAAAAABrDcuYIbhHLVSNPxfHAnbAnJMGxGYc24KyHrJ5xTY4wSifAQy0KwlaSKB6QGavh5IK8SueZowpQPgVBeNPcseUT38rbRf_XC0Rr97bGNlnvF2mcx8EhnuwuEQx1rGYJgTOcdfwSZ5PtMUuZZzxk-wSWqT4OHBO6o6sXTD1ywhS6dXJNz943QZp7Jzh8KgfxhPrnq7D8SGxSp1PS3gR5ZjsEAcvYwVDDY9dLRup6jo1QsOsbHl8hOafvdLRyPJbmSfzKQbWlVrsJMXbeTmQmCheNAnUt5ctx26Lf8fexEY4mhIab-y6dsEZEOFbrSiSApSxyfvI3_DgnZgFk5bF6VRfnAhkOEKsb4m1lHY6XHQCKtQBPpveehGS47egtQeABRtjuwe5LoINCq5dcnkaEqOtj6eztVnVB6JSXp_SlOqJr3qdxvSJTlZ_eimDMM2YBQTPhkRRbNGhU6IQqrU4SZfOlpytAwVYRcEHeIwrr64VgNuWJzHkXWSm4uqDP7K0fRl_0PoN21zFySNTPkQjoBSNeM-d8fctXRuT3ZgxLcFNxCajVDy2G6ZSwXfHKoGg-3vSmGqAR0RadT82XghbGMcvv1tGY0If-G8MkuYwPWub4NLJMQ-x1nnealMJCDA3qNmTSAaFJ7V_FpdfzWj9rkrEzQACeNXKqOnUT-u9uH8xfFfEcjZZD7pIa1jnxrWEbojecpjiSeG0OoiPTtRQY9dscfQ7o8d4rWIscLyPVstLrkY2Av3TmMDcM_8s58d5rO0WIe0shv9ZFRIka3lirOULQ9ltL_HeN2xWXnRovaPAcoonHoX_G-ES9JiJog6xCCkiYIilAKPkTBU-zSqJ9nIDhjs9NfeKxT19kLqJlp9In0E5-qmqVl_uLWcKo6WHLlXU8UWjD-xLRmoKLyJ7ZHrb6jVq4pkq1FvND1Y2Hsd_QhSr3UUYK24ovQG2XA-Q_EUPtlx5fuK7ZsrfomQnMps8cAp5zvzLCqCiGoCo52k09oWbhegFx_9aHXByXtDU-ziZezgA5XNhFWjLcUIDTr57NQAB_3VGNocQa1TuT_y3bdInOyWuE-ENhUgY3JZqbg4tncAqoNHiEjX2O-4jj-h0_9C6CfA8m2xCbGlYlMDZsegKsS50MIDbVmmgMdLPx2zMh_ED14gAWzCIm-pg7SH1C_jl2XiBcLo_L9Te-1-J7Zxl-WQC8PbJV_uuegaFRPwVj7HM2Ifa_eNHCJ2HTmCRbCZUQ-yxmfPMQq3dKC5JCyS_-FGMMY5ZYO9rItDQZdjJx2JO-UFi3J5vpk4jDXr9WVUmsScSkOqxPl844-JAUWNUq9cdv-4RrVeetl5UW_am2Ani_QLT6xDYGudy5YozKJDpMWwBqFa5j8LRecxalOFvEaRFh8Jiukk7q52SGlgrKnhqT8qJ7ZcI9ro3yUPzvuBL0CLgZjYSBLu0paWCdvbN9fLNUIEm1N7vW8qbEV1PyjUxK4msjlxGEdN8wZvMRE5pK4Q5xt5ZMfpbw4PAwdZAu9SXX-9hTmMcgBwAFKcjWmKVrL7KFAJfIzox2yJ3N0RWXpsg3pskDj26Eom0qOqIeKHHRmQ0fgoog7RMNwbPMhrCJ3NELxECxxS7dP0tjWIU2D7xQL5FWwlCH5uLDaI0-1qZeI6O1Jm23lUOB_ZhIzojJB5eIKpoSrMEa9fn0DDE-r2AaiEEYdIjVcFWbAp6HEZF55j0RKwV_ZziLn_n6BdVGm8jDZZHWmSXP6EK4VfzVEncaV49mJiTMvLmIzZPYdODTsmP9QGbvK__6iPRqV7FLe6AojupgE_NbLna83-xmPkjmmIlhV89wBFxrbj3bT3Nu4Cn2quaUEVIMNd7KJtNm6ErGSYr3FrUKoFqfrru96UFC2Np8CqCZU9MiFrtdV1llWZJDs-k4uUnfJ5RjxDq7jV_jsxmzJOkkBVLVBmI3PdaDr1fbAXuqMF9HzUy2NqKXxceupCfMR7I9dDj9DVWMSiofE0iRdhjj2J8HxrqCKYAFTUjL-PHqngghCDTV9rh_YG9PXy4Ugv1MhZxm_Bxo7VHG6YvrjenBkaJPRQlHOrNUCV8IldJa799d-QoEBNQxkEkcwWcHP0feoX5rSWTyPg0IRmsFmZLj1OWIJ5rXMLrmqTweLbkc2xFdDAXmiCoL1QjTPhwe6ySA1XYBsUI0IVNPvYskr8if9kxeSnHS18fe6GfCpY_qL05pMcAGwtI0szHyg9kbuvITROrby5ocy4BoUrA98RMOJAgcD3R-IJg04-d-rJSijj1HjxmxiRzKXG6D2Ncun1lxn1gPzumvbzprqeqXx89Nf4ZO8vZPLQpli1SpvYTve14HKNwcjKK5V1kwbbpk7vZDY8IZ0guU_N1toGN9qB59Hp387iYZ1ObWbMRW-pcEhsN9habcEy_7CUnTFpqTN7zAMGoeVO_ftOkAy1Pk9rxA236sbFxzCS6Pl9JnL2NWc0BuwX0nT5VkpvPNj9vV-ar-ZvY-J-8IZ2OTYDrO-OmJhFSzg70mXg3g04PoaTmDPIvyKV_nyu0mPuXgayBgeuBFjYD1KIZG1gqVIPbPhOT1FR4wBOMa9I5Hw8yDgHZyHlHLyGf2-8iknlINlJA9Ejl6rZP4tdm2pZX86I6MSb2H50E_YLgkhXL7OoKJsUD31f7qVG7_AA=
+          id: rs_0881d30011d5ac0a006b0dcb98104c87d1b6b1a013291f8d44
+          summary: []
+          type: reasoning
         - content:
           - annotations: []
             logprobs: []
-            text: A cross-section of a green kiwi fruit.
+            text: A cross-section of a kiwi fruit.
             type: output_text
-          id: msg_0efe15d2ca5afad8006b0d856709a487d1bc892718a2c0a7d7
+          id: msg_0881d30011d5ac0a006b0dcb981b9c87d1bff0620c715f23c3
           phase: final_answer
           role: assistant
           status: completed
@@ -277,13 +283,13 @@ interactions:
               ttl_12h_tokens: 0
               ttl_30m_tokens: 0
             cached_tokens: 0
-          output_tokens: 13
+          output_tokens: 31
           output_tokens_details:
-            reasoning_tokens: 0
-          total_tokens: 50
+            reasoning_tokens: 17
+          total_tokens: 68
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:17:11.642646+00:00
+  recorded_at: 2026-11-30T19:16:40.734743+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -334,7 +340,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "3016"
+      - "2992"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -348,11 +354,11 @@ interactions:
         background: false
         billing:
           payer: developer
-        completed_at: 1796048234
-        created_at: 1796048231
+        completed_at: 1796066203
+        created_at: 1796066201
         error: null
         frequency_penalty: 0.0
-        id: resp_0efa4483e713f782006b0d8567d40087d187eb8faafd275c1f
+        id: resp_02bd4e1c3c599ed2006b0dcb98eec087d192e81317d35bec49
         image:
           context_compression: disabled
         incomplete_details: null
@@ -366,8 +372,8 @@ interactions:
         output:
         - content: []
           encrypted_content: >-
-            gAAAAABrDYVqDow8aWrS_B5VxBrmhKxzb7eJRive0F606MIOyX8zcNVu21PFN5hcZf4s59dp44Ni2cKHfTf527d_z4wKnqd9cYqk0HBToyCHibHBRtUopJ97UCHIerqxIYFUGXolgM_g3cCDlaBfLzyRKUvzHf4na8BGCy13kxWOZyViEJmpvQwyzwfiIu9djNGf_rhTElRfVuUOnhtoj-NXXJ_Sj0L7nYInmZwPu28hnFun_bWYj4uJfIdHHlHOLqW24p22IQVqFUHY8cQaeuJdhMvKuBfJTzDPKVPOfWEqnANSkNENZF5kVoLOwVr1tQghNkqSWL9LB_uLVe6ilRZ9jD5SP08i0kYsZiW-sgO5SEfMdwgdCVEVo1F2UGT7lWV9nDALVKLKaP9b-SFdYyGwUlL0GP5PC2gOK3AwqW8PO_bWWtY5up90RPADB9Sm7-LnOfxxDNEc95yUguDKGrss7FRJZ9c7T2oL_mASwUlI4u9xPuybIAVS6_Ct78yvwWpOXJiCNyZ-P4MnhdS4WUtMtcz9rgN7httlTYPCpf5lNfhb2sPHm372FvUzHdfIHldNpnT7-BxQV6BNB_iaTA8_q_p_-kRRUGIRN87Ih_MsUfiLy9Y-YNZt1hCQ78ahp5OKJg4lAhtIcv0DUKv1R8Dk-h8Xx4pPwADT_iDQFd5iVeCj37RhD6nZhuyELLMykFDEdC6bm7beNpfGmdXUPIjjPzTMIX-xWXvF1xI6b4XxBtjIBClVUJdMK2z8ozB1p9reWBK3PrsyamNH1rijNB3aUsx2tfdKVxgnHGssMpLB9xatB7qXA3ROY5I6Z02mvTcvCHl6ZxZk0nG7v2K_1SbQm1q2HOQ74VklO6QP21BSsYZxCxxFOIyHFpGMODoXq4M-jsXZyU0WYHcLFAZsSAhIQxGacu9hSC0l1LAlsmCR1SUPaLE7LBn5dP-d5bXiJ1PVWIBUEvyBjh_liJdSAs0D0iEltzUmmPr7J216pfn-_ZohV-KS2KWa0edGxPkazm_AHvPQ7_HGSSl22CaCP1-itBXLZ554CnLPuEqgEuL1PFrJmU0hH7ls0kiReIw54WUUi9W6U5Y9KCEr61lv_AtGLkiJrJrHf0ixR9BRsq8imFtLgoMB7fnoCjdF_PzjcU76VBKoTcGwoO6eURuZKsZMGdaDn_a4cmvHQCdu0-AcQQSTlGvlN2YRcftH2VN2Wxb292loOosRW6lmdSYAwVOvFt1LoDITZmbU4e5Y0OceSwBQcOkSzfJv_RKHcPmJvC19fV-zy0m-lvcxif14tiTAYwNwfeEGu7f-14eAvNQQz1fxmt0IE5OYiGjmc39iY0FdmVohEuk98yuKqj3NoOI0ZCONmjJUpEFE6CjaLBmKEkX1rLsQtK-Aavi-JmKRJZfJRrI4HbXPmy_Kd5hMAeCz8BcpjipR3TIyJkzfECFfhYOypWo_o0UvNiD5sZ9QrP5WKtuzkSZcAtYnayplo1l5O6dJ1I-OxfSXJpKly8gArajPq5sh5NDPWEqGpp5-9D3jD-aksiBiFfMWptl4SlGkSX74j2eyCu90eRTzVteGFFFiDWTab2swUraTMctVxNTv4BmNpRiypJ2iYQj-1LfRbRCVPquhjCctzj0quW9ZDoY92P6-ycRQmMBW1Bw6T8X9tR6bWDxnUUcj9cSAYgGBoKlidQ4bvdf_-I97B29Dgt983u_0Kv8kCoyv0UyhSsYS9AqeqcAbuzNpOHDcFyqw_M-mhd5oTprDAMqySiK625QV1QMO7dX93__4_4ILJoPulqplqIX50d1l_cBMlqTizbGqrbbs214kvM_uhXa3kveDrfGrVzCxS7kUbIamfVoxEEFG3-g8hOouPFJQZshNl2XEL291oCQpm7jk-ZUG1MjlDpvYVs-DA5SAQYWS1qc-Xep7yk3SO1ZYeC0J1TwlzjWwZEXud0QwEEnBLnJxjg6CcKMedhIu-UIvVFJskJpN1N8NURimwdv2y_nkvnn5JkSGfYMjRvt_QfSRHVLKpo0IFUCu1Bu3Cd4YaHJ_9mWs8aDxkc78mlk8JmB8LuYutZqK-Zh_HzvxgFqdRG0xexecU9J-BYUCn1INMnMmWZbbGNGyj9G7zM8moCzWqj14apqw2_RXckko8f8ReNHJaIw_bfe-A28pxtlONn23VTNajoFEeHKH5X-Nt_JkC0bQwSapC16KX5XByFxDUQhP0Dsv5TbFlEOOv8HdOkcNYwwm52Gu8iGpIolZO6RkRpq7nVm5u1HS9MZVvXZquN0kn98JPF-4aGlnsBBVVrI5ED7QdK0F9iPqkOPldHg01iti7qw5j_XAPte691GETUjP13nD4L3d14gxLcJTqjbMHMPgsjylu6t1fRX2-uxLJwcorX98ieu-eUfx7JXWfKzwtQgColT9UEIxftw9zMxrJCwWz8jVREFuQ_ONHwVEIo19xHDkS7KYHUSZu2g39686zgi_0Srba6EeopcLek3cbk7htrET0j-zSEJ1uQvi5alD3rJBJZSKNPEaGrNTSBJSGD6ksTq8u0cR6hiEeexG2iPP88yAdtcYWAyuq0n36bj_s1KKvKEZ2PodIwMqLK0XohoBhU9cn46r6fho0BFgdS7gIFXv8AFn1_6MFLxP2ldiIxow1PGOArHHXhlCHqtT_AxodOTqdGA5CoTmojFvjhX9EJ5Eq-tklFC14kqrc7wG0kgZ5KdxRR3z560JXYSHinPBl4iJt2iB3JbzScs9k7JL0V0mUDtAMUlHIGQaeWPOVr0vwuNPxDxSiyH3IHO75CT155Qf6s3bW6ZSPJRmvQ8-5LYkTT3xUQuywqeVh7284sFXOftL_PsAt0YgBFZoHv_o2nOTNpJjQnr87KuMQvspf7TI7bVO
-          id: rs_0efa4483e713f782006b0d856a706887d1876c59c0de2a841d
+            gAAAAABrDcub5io-fXaCvAekp7QznzPmVvwcdAjx7qNsCW85iKKT-zmt_44ziLyBTzuT8xk-oCiXkqbY9Q5Mk9XO0oVHSevx7CJqXxv2KKBjntuJpBgo9G2pzL8eHcRU1eeq3BWovtOwVlVyIDBM2NP_t1m4dBIPTXtY_NorrZUSHu-V0b_BhpgMrpj56GP3rGxw9s5g5kcxiOtXjBVRm6Fb3wgE9ubARolGbTqxoPce-DjIIH8lsuPMFRg074U1oDFUHeNsQsjpfOf8E49YFEEVK5unira-jGlkBwJA3jwOxaJfpCa9EwELhmhuojsjijKJ1zxEKg5pxWwZDBPc7kVRruFOqRIPuli5grPEPBxd-pM9o3uWUnS-We0_7iuobvTg484EttoqOA7omhljRDIlTKbqzBASNJOsGZMgfXkIXdyftSwqE0IIY7AKh9VIXXf3s4NVad1bIO5wR_UO9tcfb5vicBL8Yhi5Nfb6Ifa5zpi4Faxet_t9howEj73PPwQ7N1axWvXmjBQ2-FAPACoXgj9UMJwrSEcZAgoP9us71ObPn8hnV7FrYyITra8M_SB8H-T272JIlp5Ucia2wJ4LsKFUcF9hss1rw785kCfdDoSK-2X-ukgPdiDZB4LPmxQ5LC58s8jwbckGjpC0gv7kVDsRuFsLU6JUa-6RAoICjNNQOQe4ZAxBz3OuydQWhsLxN-f6bvEj7cWEy76JpkJnFFOVFUJ2k2fF8mtoOpLmVRAKX7c2XukhseqDDzVTo5mkMczVaiUjpvuoLyPkOam2l2BsZ3De5tDYAo_FN10TMFTMxwQDcAqlbv5gqhvRdxMqJKK7tzGG4K_F4Px24plD_6j0Ome3cXwM2FvFe7Ie34d6vtGyGwvY3JWIiD33-7o4wbc8cYtG0DsmwwGFf6vAT7RhdfDXFvcW2HQCNHmLuEkuHqe9rGC1R3MNv-rRyFf9aScH9ETAUcQbhnmIb892gAL9UjYC6Ndb7zApZ6s3NJYXJlMmx1qNr48kcTaMRbixfKC3VK1o4Vbw6gUC7oYiDiUHJbGnJC_0TPCJQwPyz651Wrcp6FS9xojI1m7FX8yX_d82e5fJuWRcQpcRdbTjZ2yOW_f7auN24AUSNPcPMz3C3BnEZsUhBA8yZxvdzyLYVfkeUxphfqPEpXw6xXELU-lXPE3rx-z0zxxmB9Bd3CWRwAF_vnrtXeOkIdcudrzgwefT4mCE-S82bqlOK1xBzsr5jXZDTvJ_H0qP6vle1T-5ifpplsa8yRKi5e60v49YQkRg2Ako0ztvFqp_wsR-OSr8hhPmkdGMg-41J-OC_BIepDaxmmO64hImJOag1_KdGlUagqnt-o6CmivqQfLlkGqAQ-YPEiLj_5gAe_XiICxrz9YLKwXMojTGP9tmx_c1GhWR6thTKQ8KLDhBr490cVr5FwTmdSlw8DbNvl_wo5T3_jZsCRdG2eaQAPoM6El5w4dJDQFzGMj0K6qv-FN0Xgkg8VLwp7h-09QF-lRddnCT1sdbRuVSVp4j_toBQm4zwxLtDf_ePqoFvQseX05tbHUIJTLe0vYcOa8LEF_zJAbMwK_MFQjcYGbXk1IP9uXYEnOImL97yhvdAxnvURG2zsTa2Vmem24czvgs2Q-E-d62RDqvEirGrihpsjkvSrJir_znWMidCZVK0BtMTToz47ByF4W9dDoOIv9wbtuwDVZkgXqRBwzU9qg2HpDvYhR_sDMlDevEHiwqca1ZjAHNr9UcItwsqqgbIiBfEf9gJN1sJ21Sn6w3xV7V90c28G5l-vF_PHNtPL5XaluU5yR1k_JtK91tIFQaW2rYtOw-KSfXNqgGD1WxmlDvuN4mvEtmsswmkkfiPI3tsUFZAdzrzS-PRHYR-Hdm7BfvD_Qoy-M0ibxqTjIsVf0L1gIuL5wbLtFLR4gl7Ua4tSadAQCHaCIyi56nL9FswA57L7F6hbbavzsE1N-xizJ_3KDzDXtukWRJGTFxUOJp30_SlRjmx3x89Iisq4J0Zex8ODFkABiARGbctyipKnusoSQRd5wCFA1i1tLqJgGOM3VlQtUf2UH0JF96T5luoZWfp8556eSq33PkIGQFah8t59aW5YOEQSCK11N_Fm1B0Hx507JTqIM0QsNDsHNVKACbuME9QJeJcE33MtAK_zWbbNP-9WZwvK7NZ5JlFE0QX9zQCoLfJZGzxHPRaaXQWXrWe2qn016Zru-bP-BSuMrQwfXwrqnoBenftS8dc0GVKl7avQA8zSSR3B9eYe0X7OcAFkCcXxx7-gLje1VjZwaOp0XGvJPX2G5GcAZ0fKH-tILEv5YKJV7XXJk01Bn8vhiDc95arFUiHjvUIxnmCnJgBM5q-XL6oW844Mc6-xSCu_JkSuHM_bwK9hOx4-A7CRurkuK7WxDsSv3AXxDISYRIxiBh623KW_of6mbRmYHLtqzG-aSiu-_p6oO7u-PGPe-zR0mfBvoG_j46eYQ2Go0tzPWFxV1L_CF9GqpSOCjd466e3mkIoCXuyu9krmBKK92C9FhBW94waX4W3YGMCc7oq9l1k9By9J0-npMNSEgDWaCyr0DNzHoLgkEjsEMh9ZoRBPrpGL8fdfj5N_eO1HCMFzGawjzCX7WyxXS0vFC8H0LlZe0niT77LbDV3sAxTymabk3GZoTq7oHnZ2c=
+          id: rs_02bd4e1c3c599ed2006b0dcb9b9ae087d1be7410163949e116
           summary: []
           type: reasoning
         - content:
@@ -375,7 +381,7 @@ interactions:
             logprobs: []
             text: A cross-section of a kiwi fruit.
             type: output_text
-          id: msg_0efa4483e713f782006b0d856a83b087d1843da40b3d5148fe
+          id: msg_02bd4e1c3c599ed2006b0dcb9baaf487d1871685a84ee1094c
           phase: final_answer
           role: assistant
           status: completed
@@ -425,13 +431,13 @@ interactions:
               ttl_12h_tokens: 0
               ttl_30m_tokens: 0
             cached_tokens: 0
-          output_tokens: 47
+          output_tokens: 31
           output_tokens_details:
-            reasoning_tokens: 33
-          total_tokens: 84
+            reasoning_tokens: 17
+          total_tokens: 68
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:17:14.844711+00:00
+  recorded_at: 2026-11-30T19:16:43.937831+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -482,7 +488,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "3338"
+      - "2157"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -496,11 +502,11 @@ interactions:
         background: false
         billing:
           payer: developer
-        completed_at: 1796048238
-        created_at: 1796048235
+        completed_at: 1796066206
+        created_at: 1796066204
         error: null
         frequency_penalty: 0.0
-        id: resp_086b61c7ad58d5a2006b0d856aef3887d188bb9356d1457a19
+        id: resp_0cf8249ac336df45006b0dcb9c0b1887d1831a749fb1bd3c1a
         image:
           context_compression: disabled
         incomplete_details: null
@@ -515,9 +521,9 @@ interactions:
         - content:
           - annotations: []
             logprobs: []
-            text: A close-up of a sliced kiwi fruit.
+            text: A cross-section of a green kiwi fruit.
             type: output_text
-          id: msg_086b61c7ad58d5a2006b0d856d866c87d18a6cd95d596b9834
+          id: msg_0cf8249ac336df45006b0dcb9daf6887d1803bd5ab325af412
           phase: final_answer
           role: assistant
           status: completed
@@ -573,7 +579,7 @@ interactions:
           total_tokens: 50
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:17:18.265961+00:00
+  recorded_at: 2026-11-30T19:16:46.206009+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -626,7 +632,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "31"
+      - "37"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -639,7 +645,7 @@ interactions:
           message: "input_image image_url unsupported image format: unknown"
           param: null
           type: invalid_request_error
-  recorded_at: 2026-11-30T14:17:18.376000+00:00
+  recorded_at: 2026-11-30T19:16:46.349688+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -692,7 +698,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "49"
+      - "22"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -705,7 +711,7 @@ interactions:
           message: "input_image image_url unsupported image format: image/avif"
           param: null
           type: invalid_request_error
-  recorded_at: 2026-11-30T14:17:18.514883+00:00
+  recorded_at: 2026-11-30T19:16:46.510983+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -758,7 +764,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "28"
+      - "40"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -771,7 +777,7 @@ interactions:
           message: "input_image image_url unsupported image format: image/bmp"
           param: null
           type: invalid_request_error
-  recorded_at: 2026-11-30T14:17:18.622421+00:00
+  recorded_at: 2026-11-30T19:16:46.635153+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -824,7 +830,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "18"
+      - "19"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -837,7 +843,7 @@ interactions:
           message: "input_image image_url unsupported image format: image/tiff"
           param: null
           type: invalid_request_error
-  recorded_at: 2026-11-30T14:17:18.713807+00:00
+  recorded_at: 2026-11-30T19:16:46.759354+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -888,7 +894,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "2977"
+      - "1915"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -898,15 +904,15 @@ interactions:
     body:
       type: json
       content:
-        id: resp_0a43960bb3de4edd006b0d856ecfcc87d19a559efdd414fe2d
+        id: resp_00d7a867673cee81006b0dcb9ed80487d1ad1988d0e8fa7580
         object: response
-        created_at: 1796048239
+        created_at: 1796066207
         status: completed
         access_programs: null
         background: false
         billing:
           payer: developer
-        completed_at: 1796048241
+        completed_at: 1796066208
         error: null
         frequency_penalty: 0.0
         image:
@@ -919,7 +925,7 @@ interactions:
         model: gpt-6.1-terra
         moderation: null
         output:
-        - id: msg_0a43960bb3de4edd006b0d8571471c87d19a8e135714cc6bc8
+        - id: msg_00d7a867673cee81006b0dcba00ae487d1ae5c99f184deb396
           type: message
           status: completed
           content:
@@ -979,7 +985,7 @@ interactions:
           total_tokens: 66
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:17:21.773123+00:00
+  recorded_at: 2026-11-30T19:16:48.768062+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -1029,7 +1035,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "3514"
+      - "2716"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -1039,15 +1045,15 @@ interactions:
     body:
       type: json
       content:
-        id: resp_0fef4ca0b98b3378006b0d8571ddb087d19776e4806de5034c
+        id: resp_0e70a061eec5068e006b0dcba0d52087d1802c4d7ccad512b9
         object: response
-        created_at: 1796048242
+        created_at: 1796066208
         status: completed
         access_programs: null
         background: false
         billing:
           payer: developer
-        completed_at: 1796048245
+        completed_at: 1796066211
         error: null
         frequency_penalty: 0.0
         image:
@@ -1060,20 +1066,20 @@ interactions:
         model: gpt-6.1-terra
         moderation: null
         output:
-        - id: rs_0fef4ca0b98b3378006b0d8573875487d184fe31181fdca783
+        - id: rs_0e70a061eec5068e006b0dcba20c7487d194655d1e212add23
           type: reasoning
           content: []
           encrypted_content: >-
-            gAAAAABrDYV1_eEKLPMAO7XHHDWxwGtY5ZqvVHX70sEu1PvNiBIN3wM7olWiAw99MrZJ6ws05cjNE7k1T5u3bf36Pu2dUtZtgmd9XaCmpuiVK_O635iByTxu1-JjP90o0E_VSSYIVt8pyg8aMWWwI8-8yed5GmR9nX6QKWt5fxL3nz3BXm0bqJAHrPdv3Hr-F2s412BbIRX-Y7amofRsK3FnKXA-suwkkrH6DcU8nRrvlmU8T-Vj3J-hPgUraN-5BNUwgVGxrE0AC7JOnhT7YLwD5-HQWtx_WPL8NYGcVDZHZ_yPeQPHaErYneklN5b-jCVaBhq2qkqHJKTIXgkmTMsnktuQBCNb0jthWDE_fLZCgTRFbj5uvtZY4quwehx2Neg3hF0ORMRe8qrrzlvKRNg43TTQjIM1DOq4l7U0w7SmKDVCLppAie1hd_cfHWCgZtueEq_uY2zC_z9Cf04RHQZGFrxZUxOKx7GONrZzKkHqgJeXSYDkjUY8q-vuMI7cLq5EmgxOJGisF6YBmQOQr0b3aMYBU2qG-rEuOYjlt1j6NiigOT2UXbY3DEcTkNZBPVrCbqg93-SFw2PH-Qh1xu_CG5dx2-rBghVnZziZHLYJvq8-9f1IOUdKqA1_o0FFO-X5hd6XG24SHwePGt9WVJ4IroJVs0lBUuHabHr41CMz2gkDmWgsD8De_ldL9w1xwxMdEE7s7KkYAfiHRezXGqgwtDOcYipd1b_QjeJbh74i9jHIVjBoJkMsJOdGQaEDPXY-J8ppeIg7Lc8U0KCithoICzflcM83acqZYU0vYzz8FM55u84Qn0g-K0DE-5yI0wLnep3Qv0rCqf13qJiJQZBTyUlPtPfbwW6g7ruzi7zhLIiT4MXAtNfr96o0ScYe5NW9KL45Gmh84kPBpRLTZai5fj-TzJHxxKYaULwPEDHUs7-_9nlO-Q4NSnwlXkCOXHIehPd0kXJXFs8i8IXUDbA8yR8uePbw-x2MyKPNZDFUflTTuHESnKopyMyjhZDCn6V4-Uig5WcU6TTipOA-SnExpX-v5bAZi3ZkYIZraBxNZxckUhL4KRHwmK8PxPAya2cj9JwbzRHFN1kljvunzEmzekabAaqHH83NZtin5V9DR0WoT50D8A4c8DT0rmd1srz0mLmAVWl6mamqai750OV2d-fZ9fBdJaoooxIf-gpGxa-lasVaCmAupkvqME2YDiLTfL3axcUpL9U9LgcHsWXqEnpzYWeeGZZo9rm8ZbhWr0ZoS3JKl1FHynTLWtla97QNy4zNH8MA7AYh9rGeAl7DMCYA9CIDbPqKCRriZKL6yiyLgdrNbBBFpcFRD-UPnkbewKPLe7tB-Hy_z-PzIoMiZSksHq16yNmV23daOh_u6K_Pd9Bv5S4TxujwlwgqeCR9XWNv_8IdzEMqQqSESjKhZf7UW7w_JcB26sQFhfELWXUWip_ARoHnZFpRwKM-kQ23bU_XdzTEKUmAfjy2VQRGzjdsF6zx2wpYMmo9kjsTn5P3T1p7ZOwP0__2bcHHv_3dVfjztM-mXhXdHiaZgFB6JoqP79-q4-JGkTSwMeEIytOWN0eh9-ciTn7SJBcus7S_20aeZmwuweuLs7eq8tTFtJJlmFZP1zua7C7y6ZwgyyV961zCfaG8nY7ocFO--oCNvlzuSN7bzYSU8my0D6v8LXRVKK_qOPF66lxozToXZp2p71B0xoojica5EUSf03MqUCqqFORFQy8QaBSAUbdQVcy6tenREKHnuavELRCi3GzLT_cdoofCy6C6dKoZAnRVC2Hz7f8iOIl-qa03-IsPg9qwLTaPD846aO92VEOMD2D_M8eq47HmQVAMLBXpN0PEMM4GIYkWXBHEZrbED8m_75EiGXIFqCqTDglsiefYdupeBq4Tq-uBgy68Uje_WnifrrTufpqiIWewJPy9ELhw7ieFQGNVeLt4UGN2mWUF7LW2aklmRdc7LuEpSeOSVt6n_ZFBgSU2p0bk1H_MpXvVJf-1-D7vmZttn9czce_xUuauuRDvLT5hxLu6k5nlCMvC-hQndgqcmesLNN88-CzVVyL6I6SveIrYTUrZ6CUITgd0LxbUBAlITIZCeeG6cIjK1RgF6zif1-9iFc2ygirl5zY4dURRFPKOPRAEbNpOD55mJuneVQIWQnaDMidoWp5BMt3eJVZT90oznaARcEglqCrrMGq1phn765yx_Q1UjaTZ7wcNFtISTgznFIWZofkQ1jzLrz8UBIRzd27nR_-hDCkl35c51ri4xoRXSQoPjDzQOHDl2lGwkGjnpoQOBViPJ13KQac1yRN4hzv3nhywDNgJBupNVZSG3gckodgCPXiQfUOJd69KuS-N8trgSxFy1jxfcQVc0ZFULNiU1d9Nr3WHtpPX4KljqgjS162gQRjtYtJE0h4Y9VqsXCwVQfoHqtgFVtu_tE90lkIDnEcywScsyYn_KDNdIvXf1_UbnI66VGnqZcdkbVuaMqUy3qbwGj82ygjuAOiWUh4uGX9t1rUZJAp9_-63ou8CA8YCmkk7ArdW4FFAbPweXbbVNvb_5cNxRc0tAKYVoEOvwI-ad1zPJqy1uyPLstFWYjB7bAaNhxRFpOd8M0Dp714F2zLcp0jyilNNurHLQzboPiB_CuaTIzww4r51_v5R9yrhW-LP--peC8gfmQ89vnilHhSR41MV3oGqxuUO99fT0u-RocqaV_mDPX6VaRN33Fvdlb8XUO7eONPjhC3OCYSk-k0BTx4eEON10nF0lwIW0f8Zd1wGbk21FNlHfcWhuGqNJ1nXqzURr_9Bg7bdtK93nu_Opkw8eC4EIiH4QS5B-P5GikYV2A6xKdQgbbHnPlCENenWXdxNhOPIPjyu9mXnBPKjGeb7s4bOunpM-5ir79HUXHBNG1FaUDcQyySJfYKLkDr-nu9AAA2o1XzzrcaEA8rygPbEhhgItssbJlVskI4Nlh8GP8bp5mZnmtl8tnGZLhwYBanK_BbNvDVFBDd5-xdJAeOfS35M6jj_xuiOCR5p-Pcvx5uNBRmNspd785QrXAqdBn_66SPWHXzIKoordPyWWqAhGp94MeASNNVzn1Vxoz46IB3KBMXYtmtBQ4tzsZZ-fuHLmuc=
+            gAAAAABrDcujoXh0NkkzHI7nbMf6VUHdGvQzDro0AXs1CJhpv5WSrThtG8xkTLuFrqMMBHdRwEjEJmDykM7Sw__ZdE4b16jWX0-YNIHig49FCmmQW6xBEsbqTANA7pGg9zWDNMObe9u6kGhsYtego8Zw3k3MBUJDjqK0mry_SE1yqXRb8iOARHqlq4vmDSyYTLdSYzXTTO0lrm0Wo4y4a8q3n2v6V-waKFUmzrAlRCPHeelCKH6UcfUPfwM1yH26kKWP8MbFNffcozuILrGK0JnhbhJ2X5x1JSIbhDAY9GpiAzMXIYCSoo8sKuIC6eP0a0jEtA3vG0eMsKe9I_7ofFe1nzVck5SK8vCN3jxUvHaI1xvLgrUoXuLSPAtW_vkbxf2RDjtYe20iVRElQh3owgKnMAoyLgK5n58yxxpUlInoq3w9mOAiosmcBiHQ1FKgyzpD4wayAIfvEdNnC5W6uE2xLoaF9g7M_H0Y3SnR_Dr6-K-u08kkF9TrMIuBcVhK1rQzdhbj4yez9IzVYAwimGbjYjMNNADcs2xBSOdVPHVuxxMJtu2Pbcg_T8CEk1W7P5U-KFcjNwg48APLpY-AOetKBU4-lPJ-8Q2xoPiMbVEb-Vw3bTp5qiFe7Vxqj01tR1kQ46EUNgO40trqZdFsnwFqcs_o_okhQWmzWy4Q2gONmowZRMQBVEK1M8KEs6TWj0XoXoAvemrIeQgqsXosOCNGPiq4NWTshqQTh-xT_NLMip9_OhhFBVFrNPw166Ua3-kg7uYAZgnRxrQoMjSurhPsywToB6S6-7SgE-XYs2IYYXet4x0MHGhybl0j5_CrvW99tw46xn03r5sNI2Rov6_h12Nj8woAEgbk-jwIirVfo7UNaa0wQoEwaDs5TZpG_aSWgLKS6PV7yt_c0T4hlxRiyDViXj3rb3oAUP9DbH_vLjrUHJOi2uro2vByFl3OtHosM1-wzipX2gsVXiIDjlCtNSS1Z79ba-QoJoo9qpReCO_1hDYcjMv1lShw16gZn49R-rhIKUFu6Va7hGNZm8t_ZCThV1mcgKn9ymouH7Zk0QODZ5PBzOS0912B1LbL9ykNNz-pFZRe3SL5uMeSGDSs2z3j-Wgh3KEnd8orun3kDLZHN54KGgAzJ4_4DJU7SBgupkGpk6ACEbMTXwp_JPjwYeOlhUR_8Jwh_R1_F4zbeBLpbkcWMgT6EOGMOV0YYPY7-6K5o0wBdZB_aLbaAR1ntaCGNMQhPNPdyp4Y54sKeal7lRADF_kF-lHZo4QbKI8roJ4YPWDI5THuYwT24Vb4MGKgOUTexqecgq_RmE35F5ZvEJvuDLalm2I8-BmsCg7Z8wiAYjN4tDKApLfGfcErY2uj7Hc5xDeJ0MvSXaTYFUhd7xhLi07ucqNFi2ebgsaYP7v1pAbNy1FfmnHtrSP7A8053XOc4qSdaZ7yUh2zGaoFIFVQr6BRTBOu59k1ytEr7na6Hcu8CnwJOc6oD6SerldbTJ0xpaK5ChNEIoz9puqd9-w-OZn3TG5tnSYkq2dQH0XoYVLH1zUCPvrBeRw6nLTPDrynWvRT6-CVCp8LQObUtJmjkyYg3u2CybGH0aaduopKyx4grKDef-ghNgm5H0KN-o92tBgu-eXjMcFj0q-EQE6LPGrqMH43sIaTZgJ6Q-_iLppYlUx0mnQijUMMLuSby9rJWrDWodWj_jzxSUmeg4WKxs3Q7Paeu_x4LuTzIkqaFwUeD7LRMS277iQQta2uqpi1jbaFzelGDHH0YzyeTcYJrfv6YYnzZ4CQZ5aBvI9qIztBf94p7Mch8D8XW7NI3gnLAAOrCvsvvmOT2StqwU6aQlMMOwwcOevDGeNpIYmC-LVDKcRr-Gw1F307P8pQ0MJMoFxtSFmLp18LcuPfa6ose-2jF7N18b85KnKy_XFUfEfJbXxVOvyMmBhfMGBE0DF1ZAzGKqPTUCeTQvA-qvXwVqhmaPkFoSzxfRINpSenWb3ml4m76oDjSS1-fsA20ElesswgmFFs1Feg9k_w4Fp8yVPODiyMC6S8um15yd9EFogjfblelIM52CdeUcpM2nCav5-x6a049nKqamA5p4z1M2vyiPR6rkj3smJIoLoSDHsDh3ClOjjLTwvcTr_nbt2wgUno4DUDEvos7NYWYB8ZZF6VxIs3Hh-JaHyTOG95ld34dHPBRKGE3mFxP0iHUp4T6vAobk41Ora8z1et_sqicOm42bNzmXZ9YHbRfcsvP6pcpMnvEXw2QIKTxrM3kOtLM9R2XlbWl7GrMSU_xHqoyNfKkJPlH6c9OidBpPZIp-dLk4DrL9SegT2V5_fyagw6zln6leel356CnQ42SluLZCT702BLMAP8fMTPFGiiQv5ZnX4kiVZmjz0tG5-P7JcJPp1BB_1pqtO8HHtaYBGcffQ7w4ZS5XXsLl3kS19iM3r11xh-TAZvJeZqrEiRLmC8Odev1qpVVBFl_Z7Zlvk2A1YAHn3bpRh8zp1SnbwGv3H93HmriHn8M60_NZ2cGqYhULYx5awIJ3z_abTHP1elwXT0cvgN9ZGuIU4A-N-CDzEKIBKUrPfpgLyp_GRzyNzM2mbAiRZAPxub2390TjQGRYFhJeJ9PPnaQGKorzejpgaXqFXcvZG-Ofu2I2zuPPj6gc12yNDEpWZZwRAkhFa9L7-KGg21ffEXzzaMkX6hHOoOFJbahnZNMeg1iKvmpQx3cXJuhaYCj2yuTu9S5iKq_I6KpJu5l9ljfAFReILSRjObM8xi-nOxBvk3_YvyWgZwMj7oG_gC8_fo-EIaOA18B0Gf4L-OD_8OIgS6zDyZDNkYsRjANs5_Ljk0EQRjzEpJ9CAhkis5BDtPrazDVFY9YonGDCDFlvnf8RZW-GdFAogxwcUfuFWfYeDFFCTHWPzquqgaDqPB9yosHXW7U7zpBpuUTICVucIfw-jA4zmgsdSdGBkpNoiwB8mq5CQ4Ls56rQl4N4suINyBhF46hiaqjEQtAUsht1cJfp0k7FbvQ_OmVj5EBvYiR9rLuMUAOBCNdm6zqWATzBdua1fgH_IbuqRHPLzWKf8Sf-bB3uR2tpWnQXD6Bcmd2vVHn36HfX4zHfGHntIaA0XF1YkrEKbkKCywcc4n1GKYknkS35Y8zrbzFeM6s_qsx34oLfjEo3fkA57-QG_VZzakHZzexAbVdbLorLLmFQWusp2lHwVxhURNuLREJxTXSGKvqqheGd0T5kmW_shoicU1BgQusLU_hZYZOoasAjVjJSBufy-fO_aunMIxZcRNkF4TRucEf_Eniw5kDhrrQMXjyN8GD2OSobVcPnVLUcJrUXbZTRjvgLdEpK5SX6G9t4nfIEPBrEH2BQ==
           summary: []
-        - id: msg_0fef4ca0b98b3378006b0d8574c58087d1aadbfea884d3ad64
+        - id: msg_0e70a061eec5068e006b0dcba309b887d1b303c613e3df4fe2
           type: message
           status: completed
           content:
           - type: output_text
             annotations: []
             logprobs: []
-            text: It states that the secret word is pineapple.
+            text: The file states that the secret word is pineapple.
           phase: final_answer
           role: assistant
         parallel_tool_calls: true
@@ -1120,13 +1126,13 @@ interactions:
               ttl_12h_tokens: 0
               ttl_30m_tokens: 0
             cached_tokens: 0
-          output_tokens: 65
+          output_tokens: 80
           output_tokens_details:
-            reasoning_tokens: 50
-          total_tokens: 101
+            reasoning_tokens: 64
+          total_tokens: 116
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:17:25.363528+00:00
+  recorded_at: 2026-11-30T19:16:51.563043+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -1177,7 +1183,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "3429"
+      - "1767"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -1187,15 +1193,15 @@ interactions:
     body:
       type: json
       content:
-        id: resp_03fa40970243064b006b0d85756eb087d18bf163c4f5b59bb0
+        id: resp_0798ed10f42ddbf8006b0dcba3a41c87d1a2c8c770a8947fc8
         object: response
-        created_at: 1796048245
+        created_at: 1796066211
         status: completed
         access_programs: null
         background: false
         billing:
           payer: developer
-        completed_at: 1796048248
+        completed_at: 1796066213
         error: null
         frequency_penalty: 0.0
         image:
@@ -1208,20 +1214,20 @@ interactions:
         model: gpt-6.1-terra
         moderation: null
         output:
-        - id: rs_03fa40970243064b006b0d857746cc87d1b9e9150358be4bb7
+        - id: rs_0798ed10f42ddbf8006b0dcba485c887d1928b25b747f06740
           type: reasoning
           content: []
           encrypted_content: >-
-            gAAAAABrDYV4VbFXWo1BWQZN3ZA54UvEBvxZPIAFj5rl_f_rPsSGEqpUrNjS1WJgHlrj2c_R8TD-2Jl9nKnk5xIBRZNF71nu49xx2MVnh66VEBnQSRv8GNaflloNYHptUwFHH0ZwmLOLjbpi1D7G2aVDzQgNGk6vztRgtbYv71DRSdGmKQRLzgaXncwTuvuD9DU2oCiQOVoptkru7FeNAwWGMvuwu-wffiF77f5w21_y004rWNzBUjigZWyY7RrHku2oadU4ZZhaS51m-xe46eQd8-4YdOAP0iGHcLoBpXW8w6cQ1orglRlBeovEkvI7RIjFRoYutZ5ACvaNVOC04-kPZIZwQ8AB0qEZZRHn8gxibgAOVejq0Wt7mNAvNpvUs0iGoBISKTB3ZeYBLQhAOL03bN5vAOKwYEWQkJlGngwBcxqpEyB6peftaNkXB-xIiWPXZ5mTmIKSB3ATpSRbY_t3P_tWFE9Ber7_VjXdNWEz_xqwjEI1uoeNCloP4gYWqzZ77SETi9KmzaFBk2pypEZdgy_wdhDx1MEhvc3FifNcIJj65AA2cMcepruDn-0AO4PqxEI3F2TpVbfSV_F0xzIOVHUopdD40atytfbo32b1_HxjJgLnpIe4_ITgspiO_j8nAbE7-08kCehbM4qI18am1bdfWUiMB35ynv34qYNuOviavDTE99bu5M6IfPW7WDyOpHJncoaA_6JBUuIum0zj0j40Ae2CHM0QWWDhsGsML60qMYxtL5VslWZJPgR2fwHThJ5_CiiXeK4tEp7mgY30QHS0x6VjDUoBSgk3tv0ZFH1w-7NHU35uV0x3g9qC4kokSSxBkWQt6lVLm5icwIyX4Tfh1jX7ag6gPL20j6fSdIwaOyua-q6E-2bAmCVwDojORE3IQebm_Fol8GY3lPEFP7REnNvSgGmzfIFiwpCUTvpVMQmE3Xv80D7P01S1QK9tTC4JPmCbXtodlK0CVZWGDxA3wwcETzUGNnw_lwlyZXXycX_UXfPKfVD5hQeehYZJ191jTN2oTUcHRGl3NJFdZDe70fYKahd3mkAUBLHjjbMEqcYST15x2UWNiWsKXzrhG_xiX93bWoQsA2w2EIN9Zlj0ZvWCWgFCRLQcfu15UQNe0imasMMA-r2S4YjWPtoO8Te5YzTvsS04jBJFuB7q6nViqw7rWhoczvMPX7nlYA_4hNfj2r3D-q1pC9VUo0QWAQW4ngs4NsFV_XJ0iCH7LeJV4zz0bNAA7hLxoPkeggUwpCpBxiwLYDmFjPZ74A7t2dN2BrzyIOcgtCl9SGR4ChNOWVXmNKBqv5DJLNvXpyD85RP5VHcBm-OxIwJqgK233EyQVOqs8LOdxJciMvS8dZznOAbqLQVt98X99OoU8tD47-yrImeU_1n15hg2Axq-nnRPQyIJjduMMgO1Qf68G6TBFk50C2tImfLLoFGhwZofw7DiA29MJtjTi8VRMgApjRYk5FyYNYm-piSix6V3EANdijvsSP7hsujMK8c7tDe768NUXffNO5TkdzmzY2jKSc1TDrkv3Mvqd3h4JatcKRYAmQCb1QSHG7qJrVFZI48T0njQkcm5_vtWYCzciAhECtMKWeW7_FAsSpKStt4Im9MQOPU_1-B0n_-peqrecQxVsOWVpB-2cuvbPgng6ZEybWn4Fx1vfE1gb35emInD9AaYaKiwwK2NabUyhdvNLetWIVPEgasbajf0sKWxu0hWuXlrIImb7KOkZpH99Ew2Apwza-PoZ6dKhi4lw-uPWfevXr5y-1uaXFzP8mmXL7hP1Y6UgT0n80dXm1hT8SsQRTAKTvfrQsWuOFwYjz4A7vZHRXBqISmxin4UFc4z9oV9yil3sreBDQvmqkNutyE8qo_JB1XeXOtIchGpfArl1wdDQ3US8v6-ey4vbTJV7Zquq1xwSkDLx_Bpj66Y6bPpnLfWCJgwVJ8iBs9jkmAtWsj0COVSBzLoVZL6AVvJB2wfwQqETdOkogNkvrY69ZSRND87rSUW4SSh9fxe8m_a4xtaTBNcwovpR99odu1GH3vFgk2z5icpOJE6GvyDz7zsJUzZfkUhxImzEOCvznizjfhq2joSv8ji3yE7O7S1hnQzcCc8uIR_51Fd3Qc4xp9zocqujUtTNjZjRhLmvYUJFrrRdSUSfyq9NsrraIqygqYYZY1G7gPV6_gDEjGh-NITyYvMJsYVcqRwhqQj6GU9pNyQQq9MTXkyokKrw4DeR_5gyaU_oC00NHG3tjfKPMfkM1qNYy7zydczVi8--nPYSyz3lFmRQLHeXxmuhAX-52hhzQX4u6a46QQP2J-hKDeOoL3qKiE_0U-fFNRdk7_r9glC-rR_u53e7zVOO9e4ZTYUIpCP0QFCyrhU0OSxerwp_V6QhB11T6Yh9zGfyfhy61s0DD5DDJcBdIHlGhA0SxWuZoIdjYglEqOQ9Bo3I0h9N1jt5QVrBkHsUILVHnbf1UAM5XwS9eSpbH5R30CRhgJMSw5-JzFoKA2pyohdKXiiSFwiQftnxGmn564E38OTbDPwVsy0WMjKQR_9p70IJcEt9HanhrDmlzzi4F16G3jxYRQpwO14Ei3YQ7__lrMUWBAGmzhZxXI8aR1KO6YOW6eE0Y7LO2jPeZxorpojQe8bLJO_-Wv-96jJhvjlmSOVMisVzZHHFuj-S8vOL4K-T-VXQsO-WH_8jAaCmsDjjTpeVKZo_k33ix9ldfREEfyqqf-43bvC57LvtB2ITkdW_ykdNh2jJ3yE4bJirU6g995viCsLonS5niBf89UnuysWPfT8XQ1qy42Qjgc_4v1dFLE9i6yKhhharPjbG-T9PAgTMnBvjgnh2TzF2zyQkHk5Uj1q8V3G140cICyJ-fm53vGFI_wWzx7G
+            gAAAAABrDculFKQqRK5SijvNsRJI3zXJQmvd48d0MiinoKqVAHp9alLEME6fpMBhvfpZXgBk_1-EHk-oIc4MFecpN-2pB0aRJ3BGk300bJgQ-tdh-MJktnS-M_Fow2Q7988-G2PPeo7JRl48rjCKmVUP9EcAp7oCruKHXH9OzYmCnnIbEooyJPrSRKIbD-zlwl9GKpwwtXn2mhCI6UfLczqtw1JQHqJoIaasrwieQLcTnIdkLza-Cdz_UkT05nDnFheVYHj5mYmmEAKtC0EKrFdI7TL3CNYh7JEwG5sQU1fWD8netDuL_0MksXiBQAtj6wO12EjnHxlQuerg4ckT-92LP5ALwEVJxM0e2XQLLYtERfUR5amZVVIVHqXeMeOZSANwA4g3jeKXJiGRbtHRsc8VvIK7POF66HAYdam42u2tHIjnc7i0FDNcKh-D3AybbAVc44PJeKqnuKXEoe9dclQ8jxWtbFSIAsF9nW3W8ieLIQPuClrKQKO6S8WevGJHVj6qv7o8OI8Lgdt7w7CgHzYmeDctiO9EuVod2QEPRP4caS0BE6jeP42zUkwDp8o6JhDHMaJ37XG2AS9EJDoijlcK-8JnmvGiwtP_z56b3sqoTyOY7IM_RLyUHle7HPpPODYfQvkZx4nRKBRjmJgMad0d6HpIh8nbB7FAlULYBXe5DDZjJtGVCxqOWntbNIXRLyDYNkENUnbimM7dVYS8ZXcwMolYfxYPSdz5tsF4c_lXnOf3RYhqzvQ-scOITGfc02CzMQx_IluJr01bqoqq3KwHaTFTJhnnB0i2hPfD7hRleuBjw3eoj-WPuyXS1HiLqCdzrLLj_wsM96PhwjpWx6xDK_asfG-XWpqAwfdCRt7gj8qiV50IZ8YNlkUSOC0zHhI9CzpmsMV7SzOq8p6Vb8U31UXwzFYJG_MNJEiBbVG_aZ0Lh-6koH5ae0vuOhMyld3pdDLG0mfE47xf9s1T0EoE-aeJFKUrOStcMW-PeRPKG5XxYRzl948zwgjgAFtfddYIfupxZxFztZqekBQxlwe9VhbIc9LxiNialLO8FxLRZ8zCMFT0kZWe4tRSSZbEnCUzThGyLjEiF1lYi0XNVNhBIx_bETFok39WQUbiZColAMtBBJd_v5ihAFKDtf6sKxX430H1yV227Np_5NtTHI5Pg5VxTHIwEJyxHQaUpiNiS0y52MsQEOAgZuIpXpu4G1r2Orc9TaTYR7yjMrpo8TSNWlHJw-OTwAe2ZR9H6JR3TLQ0lKuONhMoriIcbIi0u1S8sp1eUnvmP11RmjMSq2Pu8w2wt0HzMHOejPpEm7eDttsV5GI-Hf5Kvwse_9a8hCoHHdverYzwrsuKTlCAeKQKMe9cjnJuyPK7jMeMjU3A3hBpQXLkjcqWnmrOcaXB2LJ-UeSNvzA6jXTNpuADHE9c9CAtyqH803__TQ2QlbYGegscMqfh-5SJdONQvVe7VmLqRwiPFTQt8XW2QrsCtdM0Nlh9QPvXaYAfSE1vZEbBkmzUg1wNt3rtvQm-Qkni5SSM5TTJXNC8cq5P1-GCy1TMBZn0dSf7s2BphqzXHN_qS_KVeMhIWdQ8dAeei-1bfaBKFW0buwzONFg8tDlLXqMGKHe95obDk9rd1zPFCb9pOryl9lOOSCDhXqNF55R3qAmM_LmXZVKvyYxVBBMYVYXhBGrvcVUY6-PT706CCmuUKMhia5GieThsv_wSs_8WXTyYpUfmjbr1BuCTiOfMZO2RIbFSeRKubMalLCJR678QujK5CZSk_DTkOVPH1ZfTNg-mDTXwOpDp2mfDDrh20jjWkpdgebWi1OPOI8mBxEsNHNV9Je00Ne-0zVBMu4p9lsyEzHV-T4bL9rOw-dViobSFsYZkPaYyfnBd01SnrGD3C_Lzv__bzynwDVGnVpGCEfWAjmrU0PqUuDCwwbO4P_94Nv1UqlUslAVQGQelQkyPn8RlRGHCqLTbQ7vG_PnsMBiRGlpln9hE0ULEiFjmuv4ryYEDAlQ0HgWXP_gBDRXZJLJKPHah5Kc8CAesEQcYK1mLSiy3LqY7sYBlFZMqpePmkCQQzQm_xJh2KdogYD3ySd2rTaH2fvSLKjIFIvule_ID6Do93od8J_ZHsh5mF76cvoCUpHIx_BhjxmByOTO6v8BmlPtbHn0M2p000_K94pMvKX160kB5Dq5Krxz2BAmGUMRgBTF0LyQEk9pjFMObPe7FbHfKT1IW63pnn__54eXMzGXA5VW9fgFsrjaJXZ7rOlFFKqRGu_sBOqGhRX9mk0jwoXRCml4YtvlKIgh0Ii8epZhaYHUXoFp5Zm6bOJbS2ZrFU5FWrHnXBTkZ85IV11o-uiH3HY3bcIy0-CKf5F6vvMwSGMyx0p5md9MwpNjw8cNgKKsJ3lnPQHmU1PjcpSNqHVLlRfXPaf42bH54ihPU3hbs0weHV0Ee0X5Gy-UBtfT6P2cNRB5iUThoKDkrOr2QHLCJBKApvqp9AI-JsxqgC5kucLiVow2vT-2hb7ezJAlDrAcv0Ua1iOgC_YWKR4cfXkud2IW2Wot94j2bMTvgymEfAPHx6gKuL5AP4JAWGFkHxZwKScorApuxYH7IBxkUoF-kIZfq0ynlaK8tOS0-EGYTCiSABVyZaFLbRKDow01MNf8e-OXqQArR_8q6KPj1b5AiUG2tOOqemDTKwVQyERXIEL9wmWlhY04fSwNp3khns-FSlfCmtlClu0w2HnguPmU9_1x9UqkMWddGOHjHl5stpSV5At-Y5yr5scW05Fud4Ac2thQYOIBoejpbXZqROcA3372s-I2KMZRrZUVzoi8Jg6hjHtOMidx0eR1i4VJv6xmM0A==
           summary: []
-        - id: msg_03fa40970243064b006b0d8577fdb887d1920014250bbaf257
+        - id: msg_0798ed10f42ddbf8006b0dcba4dd1887d19d1f6e2d4c335674
           type: message
           status: completed
           content:
           - type: output_text
             annotations: []
             logprobs: []
-            text: The note says the secret word is "pineapple."
+            text: A note states that the secret word is pineapple.
           phase: final_answer
           role: assistant
         parallel_tool_calls: true
@@ -1268,13 +1274,13 @@ interactions:
               ttl_12h_tokens: 0
               ttl_30m_tokens: 0
             cached_tokens: 0
-          output_tokens: 50
+          output_tokens: 44
           output_tokens_details:
-            reasoning_tokens: 33
-          total_tokens: 92
+            reasoning_tokens: 28
+          total_tokens: 86
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:17:28.876829+00:00
+  recorded_at: 2026-11-30T19:16:53.411247+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -1324,7 +1330,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "5708"
+      - "4062"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -1334,15 +1340,15 @@ interactions:
     body:
       type: json
       content:
-        id: resp_095ca1847d80286b006b0d8578f78487d1b9ef21a96425dd33
+        id: resp_08697f12415f48f2006b0dcba585c887d1be835123eb867737
         object: response
-        created_at: 1796048250
+        created_at: 1796066215
         status: completed
         access_programs: null
         background: false
         billing:
           payer: developer
-        completed_at: 1796048254
+        completed_at: 1796066217
         error: null
         frequency_penalty: 0.0
         image:
@@ -1355,20 +1361,14 @@ interactions:
         model: gpt-6.1-terra
         moderation: null
         output:
-        - id: rs_095ca1847d80286b006b0d857d831487d18a9affce683c644c
-          type: reasoning
-          content: []
-          encrypted_content: >-
-            gAAAAABrDYV-c5Kgth6z2rma3icLFM4Gv0ofJybN5ORFLcbm7IXgyiJs-qPDch5QIqnRsOjNfDx1iWTrSPPSGpqgQRnOPVqi4iYuD4GlI09wjIyGiu8C-5IVDDkqVcaZ1ebRaQeFleEmC4swWqIh7K-Qfpr3dALILGG9adBqKAS2BtCbmn0B4TpFC_xEDYJv4hUGnV-aSxqem7mifOAlKq5PH-6zfPXZjAAIXfzTSsKwlUlHGAI0kbtKA_gXtL1vEqW3nB59oX6fU1m7a77gnMqwp8W6JKlVhdWgYHaStZ2MZk-h73_TPHo6XsN8eld4VEVnO-hoy85km992t0zsXzE4bWgvXOqC3M-_tTA9fBhpiLhHgNiHx3w-aR3druvus1wqE4flogE4CUYtkqB4LJQGO-p1cPLFTg_6mCMFwahEGp4OE_WckypcOCOhkQTwmPEjWgrWSZASCeBQS_2dLz0WOlr3conlFQqAzsRfV9OTyDCKgD3PeaH5gzMYRhyqttQDzvfOCVTWOBrNTovDVvgCXlYM2M7tE5l2TaB2eg_e3DNu3i7qEWonZ8SO1hbpdkGpT5J2s2eflDIIj_SBeZy9T8vws7ir5GjBUNGtL-AzrjyLIr8m3Ed4qXSfCAq3__meMn14u9l760tRahtq8AHd2_2kKSxcxzusxPkRK3CjbxtVJFJd8wDcho_lM2OELHhF39LGrWeMWiuBzM5K-URhU7YCWjqWsZn2hf1Hvd2V3pIZCq5zmUpNFJgZPamirDZKhb91kbn6Ncxk8AtoPRqudFzFOFdjHnK0WWf-fgJjdWPxK63D8NqAMfb2o_wQGDNbkTW_yACwG8V33XkQJBixLJrvlTVtRqZ7Fhm5ClRhI8RtVayamtaPtDPDAwgQ2c0FRY6QBp8jV8UoC_0QV1XadJQ6Ea0iO4ERf_E4LX49q5QlbcioHQEwvIF_xpDR-K2nQb6EfFoRCWyzxhWGR-vpnPJzyKuDKqxrfw6nOqn13wQ13NVRTmkkXAZkXGWe5s0vioCb46_YzvVHCWGmqObYsUFMz3kZkjOfinCGSrYzFNyX095RyOxaOvCXZydYZK47SOadMSIixHj2qy3WJPaSqrhOZj6A9qJEkqitPCfF5xuedOJDr0Cwnahiq9ImCmQcuWds4PR59Eh1xnsWz49rfM5cXNN3vXx1EYKq2O6J846T_f2V95uHN_pXzlSB4RKSgRJun-zG5Z26ME5bjv0h9XeQq0mFWNVyn4z_dw_31IqZ55niVY8ioTJ_O92FcC8SkQJLsHFAtCRqNnuU8RuQh4vtoJ99qNsXS595s2hfPGb_vvTczs1VeHonOENU2cvwEWH6Tcx27-t6dI_2yDrXTouEa9LqDjP7yLkadIXFY2lHKp76uMQx9E6ypoD3JCGG98qiXbkfTd5jl7-HgkbcSehAOLk5hEk-769isDZaT65x5oL0_KakalJOhBQ7N_Img21E_9eFm_wZXkZLRl5YP9OhglC4cqsswvsuv3v_Z33jPeoU0lI5tf6WDqJrXjfx4dNaCwqt3yTXJVLxhN_XenPFadEw50w_FixsIXsKkCvmkzgnkGpn3gVrHZYiNN0iI32dwwzJFzWcgWSNfY0qnqC1BSyKCou0smIeL_ZKbcM_0jV1U_HUyDABIASDxqoSTZ1vvyQwJsTZpOkPQPIqK_QypGD3Pynz-sBOTBASJV77PnSLSvCU5taFOTGBB_UcA88ihGi1hk_gSVd9-aFHi4_Tka_-saRzeZ33CnTk-dHR36nk0HC91Ca-7yFUPEt79gnCx5q6hKCtDMBj7laKKQoy--drsmVSCumodUknKTqWUKFh3NR5pg4VXVQCm45VLDnjOshL-6rFPXzjRQeC3ja9k3Xc-9tcWYHskwxzkTObgKvg6BhW6dKUBFlI4WirfiIzfMDzEw847zUy-4ppU1CQGJgesKEngjTJpoWNXB2wxbb0G30qJgYzJZX15zPuHHQTeihShGZLmOqKE-yg5rkpJJ14DGh5Ez-of_edrwsNCGLzaqaUxCVxAvMmCcSOYLV-5OtYOLHh95yCznPOwOCmHqBmUxLmdzAXJ0u5ItKTIkbakoY08u21e-ogLg3UUDP811rOoBImOUsVm4XYYjXwUHYlqGDYL9AK2sHn-Ch5do5dfLhDmsO6xAFDSMNzm5ooMm7UkPp8qz6PTg-50zfCLFCW1NIZA6M6bnwA4pOwKnbvuxqUEWjx9frPytiX7GZMC6aTesBUK6Crxzpll3-NqIjoa647OWuJkymYoyRMBW4MWw2X53B_FXrHn1rrB5LEWu3Q8EhmR61sM-SNnAjX2MnorNoT0LaA5hldO2UwKoavqacwQszDTgW-EzQoVyOkTfdqtklk_nc9QKgvdumiEnClRw2yvoW_bSmFYW6iGt2i0hn8wA23JjPXm1MXr1SAb63HfEvT4ifkzHbON9Q4hK7yr60kmF_GnQjXKTwTRvt3zJVAwOjsQrFOkfLHd5FWoOakE4VpZApMuekT2qejEehnRW6sCvR7l0euHw6bFVMCyy7t7u6p7gkpfMGRgxSUPyJyQ801782VH7-mSnzwRWc0hl4z12mouNK7CaL2Zg_JwpbMbr9XipSS1MW838Sx48ae3ZrEFcKvOPJBH53IuwZ5cQ6dT7qrQdrAqWyRVOxfGKNyrtiDx2elVmrsrxBFhDs4dd4-ZnfeBCYT8nnjiyG69bRU238_GW_Us98ntMmWVaavOM0K1IX2XTyJ1tgaKguiWjqSVqGpMpaWlLEagVy-lpYoeYl7JxT-I98ekzX_rqmJFxAa3ytMN0mnWGtmXt45j5iBvfvcmHLUgHpX0bXtTSai7ZLrNcD2aBw5h4bKJf82yjnYV785WSuJOmEPuylLwE-cYLCkRlnlJDPFIpRmstDFm75G-Zlp5Uc1qW4y-ydBbzT63e9ydYw5G1NfydL4
-          summary: []
-        - id: msg_095ca1847d80286b006b0d857e052087d1aeb4a163ef09e651
+        - id: msg_08697f12415f48f2006b0dcba8f12c87d198d125055149d36e
           type: message
           status: completed
           content:
           - type: output_text
             annotations: []
             logprobs: []
-            text: The CSV file lists "pineapple" as the secret word.
+            text: The file contains a key-value entry identifying "pineapple" as the secret word.
           phase: final_answer
           role: assistant
         parallel_tool_calls: true
@@ -1415,13 +1415,13 @@ interactions:
               ttl_12h_tokens: 0
               ttl_30m_tokens: 0
             cached_tokens: 0
-          output_tokens: 56
+          output_tokens: 21
           output_tokens_details:
-            reasoning_tokens: 37
-          total_tokens: 120
+            reasoning_tokens: 0
+          total_tokens: 85
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:17:34.685122+00:00
+  recorded_at: 2026-11-30T19:16:57.592422+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -1472,7 +1472,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "3344"
+      - "1853"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -1482,15 +1482,15 @@ interactions:
     body:
       type: json
       content:
-        id: resp_06223c87ff99f367006b0d857ec12c87d18aeee0ca1dafd649
+        id: resp_007c4dcd3e346d9b006b0dcba9b52087d197a9e685a2131c12
         object: response
-        created_at: 1796048254
+        created_at: 1796066217
         status: completed
         access_programs: null
         background: false
         billing:
           payer: developer
-        completed_at: 1796048257
+        completed_at: 1796066219
         error: null
         frequency_penalty: 0.0
         image:
@@ -1503,14 +1503,20 @@ interactions:
         model: gpt-6.1-terra
         moderation: null
         output:
-        - id: msg_06223c87ff99f367006b0d8581ad6487d194892e16664f7a17
+        - id: rs_007c4dcd3e346d9b006b0dcbaaaf8c87d181e6dd6a2bf064d8
+          type: reasoning
+          content: []
+          encrypted_content: >-
+            gAAAAABrDcur74P2jYl_tZGlhMyKpAW7w7vOF4U3U9GhX3gOSah_c_H25oCOlpeR_7DZfsCPxFbtnkZLeQ2ixn6EPI8EJbxmuFuPAOY5x88Gc_xY0ky4dufTO-e266p1qYuUhORkGGuDFNXVf5lasOYrRgko6dsr7nBzxhzB7MVHRTgLhGPqch5-knLm0j0WH1yRHvEYdUxxVRXOpLlslpVntL8Fdz6ZZkPm4xf1WEaOM8K0qH3TiRYCrXPLQfgVhI8i41OJ-PObxebZJK4fhr01XkXsAGSmFN2M1KU2zsT1NgabFq_v3WeSkxv1tBTK1wDnw2guqvfLNZ0ZJrY9KSj4M0Tfb5VRL2V3rrI9xRPiHsQfsfr9dJDxY1W_1coiYu72pqW6gqoJ9jYvuY47RouywQswIOJB1Q6kl-S_w4JD7KN3DCrzT-mRHAZYdTIUQkpGWhMPKjiKPCm_DVq5M-0mI2FopvTJFv_WwbAuZc9h04Ntb1OXHNekFamei8dfHhteJCsTOzidQXeQistEcqhZV7PCKVdxNx33nuLjUBsQc4welAq7gg08B8Xx6ngOCbBmCZiW_BHz4HymRoPSi3Cpu3ORmAMHn6WCNG05dNwiDGU7nzHp1rboI5RpCjJZLxZg14tlz3aSpPX5uh6MYIos71GWvXfRLSYRHc4HeXcGmRkvazpuuDg94-sb8D-JLrzrr-bynGIfjNAlScIDv7LJD5fZd1kOHYEFk75BECWtrY47xHUMZfFBNt0aVCfaEAfPLCUMHTdDoon0Xpoh1iieoJg2KDlZ-M3QQDBvyJiwMBUxhgzOhYFnPyjSeDZRNuCF4RL0zUAtybt_Q0lbc2emoA8uIzPF1RZWy2I8QkcVRka8AgO_xSJPTViA8KAgG8mpAyNqd2YfscondXCuVbN6DFwg11aHhjmcQfLeG1mOMcOy77e_hG6rb-6VpjepPPeV3Yw2CoY1oNRtB-52nUkQ2xZKKdtD2K_xNOIr6LEYr-hXEr6qbi0jOqZjNcrGkS8Bgaw5PAYXuGPLBLwzMLI0GTUsnLYqkiDsHMYM2X8_UEdKopYcFh0x52ER5HhhBwq9YnqQEqWSzDx7mJGCHjUpkgJYTu65EoRYCXLKuNlc7-BA6EKdQGN7Eb1DqalPxAN4mPmt41abxhCT_Hc2Jz8_YEKRbS4X6TcQPx2TlMHlqwWySuyA2Q3mtw1VXDL4vUiQm87xHZ8AWP3HbwEXPGWIvO5A23e7ZwNXFvz1Kf7PgTRbbw3nPZd8J3YdShNXSSLffDhERj-cGVsafPp9kueqi2D3RIFSmUTkl-mwWXe-Lg61eKB1RG9FFGodNGbxwgT9cbYlBg-D0_ePoXOWE_l8_RBdz0St535sgapjoisZ0sS3UbIc3HCYKFF2KSlnYoYFqSaTnu-HZwTUTWbU9BJEvJ77Jsh0ELSE-Qixc4xIsI-0VVKEZaO0VYQoApGGr7yagDvfv2aZ8zNoCKR1xxxr45eO3wnni1wSAYhoqsoyOfhL0_xCwPOMPI-VxDom8w5eQIPUKw2gy1Xn5o0MsYYgcnk6FfsXvY20jEgtI0IoXh4vP9daTzag38EQo-XreKmnRfhMHC570zX1Vab2JZ73iPZXwLVB94Kr19dcGARxeh-iHMZ1LCAVBUGUSFoZni6i5T6lWSzfeE6_bsoNj5XlKHrCfd4EBrtCLMI6_wFfTIGecIVOYmcwiDu3p6D4lBsx_hafx3TlNliYupj5N5I5RbAqO5LBS2PEfPBuManbGWhTmzHRUzxM7qgIpHdJFOloh2BlmEc33h-BURQSB7zs9yP0MUHQnyVLEzMAE6d7YjhBDGz7Yxi2fNJWiuxHL8V2zaze_73sFyYuvtCRZVxaKHvvS7hGV8QveowJUf9_jL_KlcPa00FwpCMxlRA6-U-J-eUsMSYs8LkXNLAhRrFpknPFeRswGHhyoyH8sSvpvmOTmaqbHa5I36arQCzFHgw0q0qX1fdZDYsDeZt67zswDHSI5CQJRXfQm5Pdl75T6sIbwQgldRgqBFnqHjzw74eBPeeAwZypE4uzgSbWTAYl5zufs8YQZ61HgyOxxhZSIRJSD6IuzSlLBuZbeGXRUzFUSgC4R7ObfpyQTyPEnAQ4Vx1Il0uIXroqHcOW1ARFwO5FJGwEnCcrpEGFW7f9_gLAYH0C2dQtYY1NwC-LMoqA9ICLFRRFcgS2XbSVptxKd948SpbeazqEwwG9HhDRnIkQD2z3bN_POgNuLb6RgmRwKbDBIy_jhwiXZxRXUg6k3ZGaiUZG_yhZ_-Bau8sEZxqTkAi43Gb3LXUsm0aId_S5DkYNGmJZKfNtr3-cVkXsnv6BXY_9QUNI47kpOwYe3aJx6itK9R02d7bQqSnlmRRKgzd_8BtKp3zi7bAVObPhjuHc3nktHYkkdl4QUOEsEKO48KKR_ljKeRyNrI7VEbxCOvzBJsmCfz9-30bm8Wd5XF_UoWODja6rZk0NebJ37I1wUBrIXec628IY6eGIf1YGhb7b1F9P5WbKw-MfzsmUhTRlysFD6SZz94fNQwniiSjUKF3PbrjZKR36YhxJ6lU8brGZSwEGrxxiUMQ7HTSoVYCdJx2JnDhfxGlhm0fxVb3CkpLATGratb8NMl1cvJEMgWx0hwp4C_WL9PflvCuwcbuD8UIklloQv2ETTU63s9BgzaGocnnBtXNk5uuZNU5kumZIvxvDYF9QDCVtox-ihqSiKUZp5zs=
+          summary: []
+        - id: msg_007c4dcd3e346d9b006b0dcbaafeb087d1a0dcf675da6372ba
           type: message
           status: completed
           content:
           - type: output_text
             annotations: []
             logprobs: []
-            text: The HTML file says the secret word is pineapple.
+            text: The HTML file states that the secret word is pineapple.
           phase: final_answer
           role: assistant
         parallel_tool_calls: true
@@ -1557,13 +1563,13 @@ interactions:
               ttl_12h_tokens: 0
               ttl_30m_tokens: 0
             cached_tokens: 0
-          output_tokens: 14
+          output_tokens: 36
           output_tokens_details:
-            reasoning_tokens: 0
-          total_tokens: 65
+            reasoning_tokens: 19
+          total_tokens: 87
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:17:38.111153+00:00
+  recorded_at: 2026-11-30T19:16:59.578547+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -1614,7 +1620,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "2912"
+      - "2962"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -1624,15 +1630,15 @@ interactions:
     body:
       type: json
       content:
-        id: resp_0a39a7c3b9516d75006b0d85822dac87d1ac9e4b37c2109f47
+        id: resp_092edf2349ee8b91006b0dcbaba88c87d1a79e316e5aab957f
         object: response
-        created_at: 1796048259
+        created_at: 1796066221
         status: completed
         access_programs: null
         background: false
         billing:
           payer: developer
-        completed_at: 1796048260
+        completed_at: 1796066222
         error: null
         frequency_penalty: 0.0
         image:
@@ -1645,14 +1651,14 @@ interactions:
         model: gpt-6.1-terra
         moderation: null
         output:
-        - id: msg_0a39a7c3b9516d75006b0d8584bdcc87d1b58e2dd0cab70f3a
+        - id: msg_092edf2349ee8b91006b0dcbae3d0c87d19b669c515bd5d746
           type: message
           status: completed
           content:
           - type: output_text
             annotations: []
             logprobs: []
-            text: The file says the secret word is pineapple.
+            text: The file states that the secret word is pineapple.
           phase: final_answer
           role: assistant
         parallel_tool_calls: true
@@ -1699,13 +1705,13 @@ interactions:
               ttl_12h_tokens: 0
               ttl_30m_tokens: 0
             cached_tokens: 0
-          output_tokens: 13
+          output_tokens: 14
           output_tokens_details:
             reasoning_tokens: 0
-          total_tokens: 62
+          total_tokens: 63
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:17:41.103168+00:00
+  recorded_at: 2026-11-30T19:17:02.625452+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -1756,7 +1762,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "4343"
+      - "4449"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -1766,15 +1772,15 @@ interactions:
     body:
       type: json
       content:
-        id: resp_02bff9a74f7f5b94006b0d85852c6487d195d2e4a58df4242c
+        id: resp_0a8bfd66b5e2ebe5006b0dcbaebf0487d19c62b5968fe67efa
         object: response
-        created_at: 1796048263
+        created_at: 1796066224
         status: completed
         access_programs: null
         background: false
         billing:
           payer: developer
-        completed_at: 1796048265
+        completed_at: 1796066227
         error: null
         frequency_penalty: 0.0
         image:
@@ -1787,20 +1793,20 @@ interactions:
         model: gpt-6.1-terra
         moderation: null
         output:
-        - id: rs_02bff9a74f7f5b94006b0d8588a3f087d1986649f48b815b4a
+        - id: rs_0a8bfd66b5e2ebe5006b0dcbb1fc3087d1ba77b0711d7b4112
           type: reasoning
           content: []
           encrypted_content: >-
-            gAAAAABrDYWJL1nnFzbjJ8-T6c2XLi5f0QBqIQFdIsJ6X4SX2MG8PuTuWlAGiDEt0cc7fx6quSlP_qjY0ZQhWZxkuSQOuKHu_ugwkUsTfzWp4nGYpMLywhFHRkrs1SnVVEKnElAXjlcA-f8Y_GyNXuLLl6pfXEHdHmej88ykPfWGCbGwuifupox1hAdqYzFAXqPv7IZF0OQndo28VktiEOj7Cd4p7NYpU6imm8QYEhC_K0OXz9VbgbCjlTEB3QQCTVm1DBEY5r66_vKFf9e0w62fowSrl2pw1pk60GC-p-hmEbyHET5KJITZUPmS5_ijaI2TZ3k0Agms4KFeXF68zwMXJ2R1TMufAOXj-5IRiNKMrh374xoJiLmQ4Y2k1gc_SxTvKffyUJC8Ynx907m2ikTIIcozq5jQrgpsDvj_FI2pX0uX6NLedeMLx-aDNM1gEUqssNV5LDZce-tpKj2ODALUmSB6hNeS45Z0P56w8QJXfqLUBOqWpYBcs4VQ38v-7dyvPGolV2U48GvPbqkzqVl72JuhJtNp4Admd3N9o9LgqwBYm2ssC14AK4le-j5JONsIgB6lEP9Vk3t6HJ7VKXZ3JmtEv4mHGQwz93qAjYITTdc0xA3Yqu-8XmwvUDNC7qSmlxZM3l7MZwNGeMqohTn8RDPFfg-aXn0I5v9lw3U6z6f3UH_8v1vsuCaYPl4MwSLYnRJgKnnlvsl6U9TWFZfFGKx32qjstvmNzH9Ta3P1FfixQG02D1FUeR0vb5SfjLYVyt4qpH6HJkZ8PoJ54y-79a4HJ_DYCoG04-v6xCGm5Jy2ROsNWq8_CqPk27qgQXZrF6jCN6r5D0udZ7huxezsZ4ZIxtLtXJ71onc7A1Mtwq4t2u1z-wPQKSdope64_nyTfAtgeXJgbJVInKeiiYt_GlbZ0sAg_yskawaUc7kytYWqUxHmHDJ1YLt1HwxoJtzpbkkstJC3iwqzMLIE398G7z0I8QtL9lveuDb_pVko3MYzRFnszhBQX5S2jnp-O6fvv0ezSIK4cEhfK_mN-ADG4a6viwqRlVFk2C8iIa1SHA_VvBilrWKlZG4MPAIxnd2YIx4a28iT8ACpDt7Uf-iaJjptM9Ov0neyYdAJoasA7fbZXDFw_Rjc9FXg-Zb7eIDIN943QNkF6Fl5s6rO11ugCX14ieV0_0n2_pyyCw04QuQLhY38cS3UMSJ2ld3KZvhEAAnfWN_z1nwh4yLADhkBgT8hJfaHqSlV6qxXWjNHyKzM1nkyNmx2cfv6Txr-PVx9Mk71XZGoDKZRAW7sYnrFtbAcsLM2KzfnKZ0X4PzuJVTOBrbEHMinvvWOPg3VySL0-CQjOtDUM7QmqUGYofYtJR1WGyioMk1ih8N1Kf6OM6xi0YFvQunshlEBKv7F9PMNT0JIfw7SpJ0c3GTP0Pddc-XVU4I0hWXbHHVJI9FFtUlINfIXJIRoNUDEMsGEtgR0nQ3KwVjCFGnWF9gpooyfhKsy4ail8WGZIu8BLgVxgGEipS9Trh6oJt6k29wLQPPaGzq9XOraQr_9d6Su6YJan9V3bNY7f2HhVDttWHqxv1dPIV-qo7o6GECZF6eMBWZXiiu9xV8kjzLj0UdtgfRzAS46_jAqFZIwcMx0w8U98bXGGi7AFQnHSz5960WFDVrgQ5TZ5cRYQpGVUUaERasvpgcuW4spbGWyiW8XDe7ASUT5y6l9IYu1IJ9VMjn3DgAMRoOaPtkVoaz7yScQyiX-VNUljKJYAAmmzLGRI41THMCt0Kv7gU1RBHaqeVDktLE_oYu5cOiugu9sOc_lCncEFelVsUzR6bkTzI6DtIHZ4QmnUdLlezEXKT2z2qT06lgqPg4QgWiXTFQJSscfJEhP2rOc-vW3kAEJa8nNJzM7YL35uemon4FsArsyxBhqp6nRxNAlCEZIHQbRwJHUM5j0xo0b-wXyawrPdFcExNG3zapq51r577r-DPSiEUKRz4G4bsu3sbYZue_EUhOcYGqiIZoSwJFMR3wNokOa_S3LvGNdhzl6-YqxyefQliSlUmt90B9RspM9PLEnhMI0lkdERgYRvIVdEXTwqho50DTbeWuPdo2akbA3ecWH8cDfJ3OGjs5A951NoDuRlHpUJ2lFzuDvpIGaXBLpPCAbfW8VcQk2ug9OnrjhrGqJ0g5Kmhj4992H_Wtl8hktYl95GD99hqUSpUSThGIHRZ4oMH_D0TeA0p3prt7NkI9EfqYhdzh3MucW8OPkuXfxbPnuIF7R6zXD1lBO6l_L4C-1O4YhKwvpMVRs-zkuGOwZ6nSAJKOKyQ_GTbTrZ7NLLgy398Kyt94MO3oqztSBcvHZtg-9B4TqW6TgBVUTDciCfqZYnTIzAVxxSZOqCPJG7-rtpFbTdgM6D1NmghhR9JEcmLLJAnmJDNV7LRIqb6fsMe7kR0bwnJNrhUfrlcpmt2JChC0LF1sRZjxZ8ATohvW3_8m5vadRyhIVrHPM-yYvH9T8bWSCKaNcYvDDE2y84tk4Yx5-ctcm0ElqjHt8RsgQeZ1bsxOG_bEXR-ZEDXFTa_ZYBlT4zQY5_tilzXs4pPBBAfIvOXTFcY_10l8qXUQyLVazqQWUO0oWxLGG2sW959bMSKw7bJVUxvd-MjFkm-drF-sZ7w6CiGNEk4f1-6TyHqeQrlNVEZ-8IbE5oIvcL7rd1BzOyDks4M_p
+            gAAAAABrDcuzSofWyKqFYXDZeUXXcWeIQUPV9nmTBpcN79-H-_59y_bsEEbSkzah3TV-bDXp9R6uGXIowTZ0hFqJ-eOaUBnAXOlLtpxGSkjkUh5Bfvbc8hIJHzsCnLBf1fcqez5Su7ebOK4Dbr5j-n2rKDSbhVbR5etSRPIDF2y68HBEqAIMJqa5DdExvuRPt7w9e2iz0f1WgDPul6hTBp-9PW4RyxZKeZ2uGJGTsAErX46sMyiUdgBKLMwWbruwmogDj3LQrVyLhv_omaeIFNGpEd1D1GLxQ1hZ9kAYYtiQsRD-RWudGhmZWAOYea6-phZObzb9Wm5SoeVvnUJ_bEtjVW-Jv8VYnzrhik_0dol2gYwIdLkM_FmUU4RU2GPXRuxOqM1HqQkg95-U6SlAxcjAGEb9nQtFMMOEHNnX_ttgqVI7UMIZlnfoCuAPsPVSUFd8UvhPi3b_ucS7Exroxy61k2RQsRXtVMC2BXBZvTvqDbq3CTtw4Cn47UzYVfYTFf0m5Fw4C8b5i_iUImUfU21DIvVbd5wVFx_m9UkE7tGsjDkTaL6YiUl5q098ziQ3NYm8H15HPedP_cYpqGDLZQVINyjTa7PXrchF0TTCE_IaPVal3gcIzpzAmgp1-k6u9bwsyQTDLph5TsxUNz58c343Sz0QgCxZ5lcR4wwHFBQX2jE24AZrNb89IgrQIY7lXW-Kixe37bPq0cyJ3FwkZ0CoNS5nvRhmjmNdq9Jtj4s3QLaSepAfH-WWODKAO8RhmM6fN1cXrpMxbsJPlyuT8N8Ypgs8Q1DU1ZTGYemKTnP3AarsR73cqnFr3zMtFWGsiUVtjbT-YCyk-WwADzHQQ4KRe_ToguQKrQ_LRbUpWn5vgFtbaAirudFc3Ro7neAifAxCjaPN4ug5L8n5xzmVD4WCeEmXuBGSZ_Ye_PLf-3lVvvIdNCAtH_qf3uhNXag1irrm-xetoe0L7YdniQs7gF14GHnywVH8PhYeI68jou0x7If5983_C0bRNAF1A3Rb8L054EpDY4CSBsGV_EZJY5Ov0fdIt9HcNaC2fE1ub6kkPpNgoJSMMc1VxmHufOYlSx8P3jmKn-ga4Ev4yMui2dez_t8OZu7tgp2CDtIH7wwNejDGGLlTuoZQDHBpFVTvOL95Es3diuOEvOG-jdDHMmXyOH1WhfV5AWSw6XtGRXGA3dfltWJRWiup2AFBDPezNUueEqf6HRez1tnkt42uzH5fPM1dCDFEiPyc2uOrigQ5m_h0ZFx16vLDw85D5gSRlVwixiM6zyytrlztHSGGMcUECixoIFY8lApNDkV3YBJXz2KRHEofKTZtVzh3_wEH0sGIZxrmE3jr1f9KBnWy3oKdW7GeehIH5aa0QsgdKZpY7H_w7TLhJy0XzT3RfuPEfOeFkX8jRUcll5HHUHZj1iruQ_r9p1YEWhecQA5nD_5HgdmPQWyQEo0gF-fQ4RMg0g9B4SQgK69-IQIO2fWO3dwpEC5okg4NQl1YVbXyF4IFyF-hHtp5q_MHD0Pw0hhupcBXCRnBaAql0iEmpzluywWNXcMi0Z0vNDw1C7pVyXYs3Jcn-pciYtupPRgxicMygGpa6tZbO47BFvVfL4j1pvSVRem1wIvh9ndXBwgt1UFjahChpJvRsbCTFWiFPRmnDBawRyIGmCWe8-g7fYyxbi027w9l-Yr7pNTUBism6VjnJ14W8IQSJzSTQZPNiaXs8kkhz556Sh1bAdawTXijk-1MAT64t-Syz-7Rr-FTe329nQDVVZ3BfSCas0flk6xxtaXV1D6LC1Nql9WjiOz938fZKDk1s8nP8X0LOrHtYZW4mB6SlwFYXg6Bz8vM-YhVpQnVBYBW4C-CKM600Xu0EYNV4ALBTtP_urwI0FqzvBg-FZF5SZ5-QL6cTX-wWNul-mVsdmoMJ57Fxx9bhNIhS5i6q2R__qnoRD7bVPJxLTEkVqMGMUIVSQt3uVCPWGscIqqnxgPhYDGNb01n8yljjcvNKhLc2j3kKaDKqJ0aw20KjvTinTccl5niXRLw14L2wMTa5wk5FB7d5gKnaTvJj-ATn6aD97e-ZAmpqnPmKOUvZ9cCVMnczr6Z7KOE5UrXkVnxYRHDcM4kOVaEVWq4lLhLvEiRTx9UyWlpfdYOeqctI0IwGT55cJ3jj1mtnIll5KypIDfn7rEEMm7ikNiy1KCu8vblwJTNh5g5E3Hf6tMgjqDXoymsTFQLJkaW6PvlI8bsHDeBPLql3b1FHROq48-uSuIWNt00ih0JCrLI_0nPW0wJtdZLAav0PWW_QSc5MA_LLUTIgmLSJG41GtlTOqfdKu2ekirtlKq4KT0O0qFrmgYaGdxCsxFvQkVskC7dGsFUIH-ObwBqJvkCKnY3lmTL_rBgEN1X72Yp1h1U4KG8XWnI4LT9S2cVkDNpY4Z1C7AX-vYSaSzKa0_WwY4qES2d9lPw7vF_Nbm1iGE2PNS5yI_1giA5KTPc1SdjOKmenPRKI0zIR3n-NswmOKj_ZN_eahHTVIKIfXqUs2lmZ5U5HMwrFnqu9xrVhp8-qaYB4hKRTcSGv41gAbO9vfFLgd7hhzRdj6kyXTBGDmgpIRvQZHrU_pv7_IVnRPLGYoIk9C8los2wrTQIQ3wYazW9fNGvGqd_Xv44F-V_IVu16THtYU6tNfmJJWrzS4TDJkl2ZLrncPM2prhSMHdi-PPVe1yl80PCLfdsBCG_rg_zRnk77s24mFLg4DemJjMCEI7Vu0R6HMbemeV-Akow0k38sRfRpxHRG0ryE4QxrViB0v75T9JH7-V9UozZAKoEl909RcRR_Q3v2bMlPKObMejq7CD2NE_g8RTVcBoIkfKDFcBrMMcG-h1_1rU=
           summary: []
-        - id: msg_02bff9a74f7f5b94006b0d8588d17487d19e6103625eea40ca
+        - id: msg_0a8bfd66b5e2ebe5006b0dcbb2999487d1bccee7a1bc34b884
           type: message
           status: completed
           content:
           - type: output_text
             annotations: []
             logprobs: []
-            text: The spreadsheet identifies "pineapple" as the secret word.
+            text: A spreadsheet identifies "pineapple" as the secret word.
           phase: final_answer
           role: assistant
         parallel_tool_calls: true
@@ -1847,13 +1853,13 @@ interactions:
               ttl_12h_tokens: 0
               ttl_30m_tokens: 0
             cached_tokens: 0
-          output_tokens: 33
+          output_tokens: 47
           output_tokens_details:
-            reasoning_tokens: 15
-          total_tokens: 93
+            reasoning_tokens: 29
+          total_tokens: 107
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:17:45.522998+00:00
+  recorded_at: 2026-11-30T19:17:07.207971+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -1904,7 +1910,7 @@ interactions:
       content-type:
       - application/json
       openai-processing-ms:
-      - "4828"
+      - "3974"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -1914,15 +1920,15 @@ interactions:
     body:
       type: json
       content:
-        id: resp_0e13e8660b4cc618006b0d85899ae087d1be661d57452712f4
+        id: resp_00c6f60cc72e17f0006b0dcbb34a8887d18d4c4787b8d6d554
         object: response
-        created_at: 1796048266
+        created_at: 1796066228
         status: completed
         access_programs: null
         background: false
         billing:
           payer: developer
-        completed_at: 1796048270
+        completed_at: 1796066231
         error: null
         frequency_penalty: 0.0
         image:
@@ -1935,20 +1941,20 @@ interactions:
         model: gpt-6.1-terra
         moderation: null
         output:
-        - id: rs_0e13e8660b4cc618006b0d858d7be087d1998f79eb5c50effa
+        - id: rs_00c6f60cc72e17f0006b0dcbb60b8487d18a9c62ca50f4cada
           type: reasoning
           content: []
           encrypted_content: >-
-            gAAAAABrDYWOlamWzNpJjGX3Lgo_1Kjtl_sKJ6U_fV0HAYPlCLSpwH_eVkVadNbJ1s7p6RVrxHvNL8Q3NF6v4L29OkwZ5fSJL8oCYFrjyA1LSaPeTbOMX-zA9aGspjSuU5AuQD34UPSnDWjGOYMR91wNh__fojQYhrxV0449dVLuyxQUYt2KI5hPWOmFTIgxxH54aqPKzsnRzMm4GGXv2NaUiI5SkKyWeZ-DcWYZGd46jNUa6PDrrQK9Ri6l9pDjKl9uGVHLj8PVDaAz8KuRJhlgWpHYbekzBkQANJW-XXryOm6JC3IuXqz-dJy8Ua2c8GvWy5MKwG8CLksmb4lBiiTYAuuJ6rsM_QHRwqmifE8HpyFNVkr0pGOJiNTdwhq2PbTNhPJ0VcgkYv1ava0YU-jPp1Zb354JriT04SWGQb7LPRGRCoeAmvCdMerhvytMhdFHT7UKiVOmDOspfAvHPH9q9LGkDXQ2JjkQEXBKg5THgPtODcTRBT8hfUrH4XHtttpWNT6TnVo18ctsNMp04fiK7h9vrgaeNnV-yXVfPlslO619YKUaDgqvmX4N8glBpm-2h4hfTy2as_nhLwYHq8hU-cb6k9-bxVycXctujLJdYpGmozeGB2CihOYJ6baIrUwvuTJjWyTQOZLnAYS7LuHH-BYk8cBAuKMJXJYMjKsHaK4HmDuPlGSOIJBlIi1hSNEqfQgKjwkJrvWmp02SnpUubZ0BYAyMWcW3LEL0uc8N9CJQpgEfsiCnp7VSC_ANVCfe2mm9u59R2_EUYRSnpDLx82T4sUIDJF0s7sW1_4dagtNrTntc-_fO_6YvghYFZzl2hxMbOUxo2oe7_cZetjoUb65LiFxyrTphkZz66aLJyv1Wz5XnXGCZPkvJteb6wnBgaRdCk3DXmuSXQyhtPoAFSV7zWJHrgGiLulbitwYgw4EeQB8ezjRBzpcpLUriUgD-69RgmkkAYN5w8LQrNJdbwQPgXTYD7nTk58G9b-eq4q9u5P9SXuqCWz8WLJyBOI3reH0gD7XFnBhjqCvuh6hk4-7fP0zO_Ti0NcmJ1U0ett8dVvLwAU0yPGVX4yxlh1DSX-fSrofCjaFANRYzbmaNpcRsILSrAkzRDMwWE0qM33b-34Sim7Yng6TvEIn8fgN5H3mhbOxxuiPt_tviC9KWDuehlXLfB7fgFpKA9qeS43aFenbRjFb2KMwL25xk0oREtyWe-SolpnLLsgUiupdxbC-VUDxAzZMJVQGnSI4lYT4F8IowxZEKM62whhFlUyyZL33eGyTNU9lO5hFa1b4rTTFrrIUjRqPOiGfTMQzWd34Q84kvTtNW4i1SUWblzRo_vyYfy27RSuT9drQ9EKqXn7otaiKA3Yy7WGCNUgELt5KzHGlz0pwuzjrxrwTvGTA9_w6DTN5nUQY-9g17mGZ0PRHlQuHkkP5EUoTv-V_8ui6DKtsrEMmkLfFzEiZ3-EAEz8Z4m8CCvR-uCtWnC1M--Cn3szDX9tR9wQTOxjpYA5pY-Sq-mnWHUZFMhUZR_lDxKWblXdjvZZK_aqdPYtePZRAJ_Lg9pGUyDSkEBlrEnnMMSv_ybpxcQHrCQBHZHldPpZCsrUKZMg2fJ-TFxV45124ACHDVAYsOQqY8t_fbkQ-Qz95xaFznlEJepHN0uzhJzTwSp6vA_Ygshfw8w1Xeuj4ka57Ye2Tn_cHGtOwqzPkj8WYd5btvhA0RtbSB1ovwcUrQFYZaNAOfwvSgkFLN3Q7AuVYmImebpAfAejO-oAWDUMAu__M47f2i1nEgNDY9MbnL30raQ63n82kzj3Gxhgi2DIhzBO3ti_OrgBplS-ABgraAcARHysjwphTMLMlCRJ_k2LItJbD6DOMFy4b6N0hpdfwjK0AN3BAS7PFVwxxmTZdlyV4SYCFcEA5PFqJRYZ0uPfW6GJ_yWMAJt5SiSlVQZqr8RLSnB5Ip-jfI0XC071F3EzSYvA1jlKgahjUrpYQ54p7-UK2vnTmbHZpDTXgWWK_EQxbb8H0dI84ZaUnE2-EPhSXCl3homowhIfN8a4ZwjqQ2Cker5_gBGTaw9A90RItdV60fHyxtC9SFwsI-C3sspLRnBHyd9ZHQtewyk1AW3iovI3Oi1gTL2zRU_ntrqSFer0wwu4weElFM06pYV_BYJmgBGvpRD0i3SDcFk5vopSfZaye4lej0-Ya5E1mihOn6u56RhSa21qdQEJfBGSm0FeWwXquyhEPzxgafIibhXR1ybcb-RxbyOQ0ryBGxlzOQ1gmUwLHrx7oz8NvID5VWyHYNvdbANlkdfSU0WAbbU8Vlag1n6xce19-4osmbOMjf_D7IkByiBrwYIEZSuACOly9Ea1VLxQBtMH5a0yUPS3XsE_fjkatGo-KcvC4Ns4-tqnNd0cbUSFWB4BfDdVQpqoWz5jb7AFimUGmOK8Kl-wJTTv_qJ3y2daiNm_pXzlo5RPXZL3TBMOUXydOVE1EPESp8KWI8z8mgLVXMpFapEbXPAPmBrgVHa-28EJiAxS17h_59RAEcfw_zepF9CAgczx3GcxS3lL-LQ8O2H7aKGY_YAx0b1HuMiEfXSItQFRy9V9c40CML4Ggoed3kegMDclZPu6QEH-mhiVWlv7XgnTfaKddndkJOADBJ85TcedcItTVK44OxGCahi9mW_dEWrOJQH5VgABfg-GPJhI8EUTaXRRc8VHNfPMr_nhzaNFuZjWx3gXgabk9kc2V35-IhEHi4oZzsa-8g3UQvs4UZm9xgNpTsWJPKA6dsiOxG-KEQtb5PW5ekScImiqZqBez9HO4KVaWj7jO4lR_PgS-AWiREmFFZM6ig4XXvc_zgPb1MjA==
+            gAAAAABrDcu3-28mggugIYfNtDSSbC0fqzfCFUgglV73ncrqn6spEF1Uo9Ct4zwUAlN8niqKtouMi7OS7AjJh3PoSaSaXzNO9-slxPRdZ6zo5dJ3bOWRuyYn_ZeSTh45Iq7XlUkuLS3nRX02AOCe1MprlIj0viepDOzckGJBpXO52Yj6CWstGEijewzWeLhhH0ktYK0hfNXzbKsZMDXTKxeIymX9jW44xhvjyMiGkdglYu8YQRnKkrCLNQpdEpmrgcaxx4NtNJHRFKdOBjtXB5JLHmLbBVw_gfQFcSTKH2x0b4PwBkLxln-N9LCBCeDODi6POHlekyuLC8GSEvFehupLnh01pdtCnk9B6g93qTFfNr_8S9R39XLehEf8zQ0AwvXoqPUy2PMFc3EuJvJIyiJdTfp2e6fxxw088MactpKjfguImS87_ZTyt3FHLPZbxBeUQ9SRPAe9Ru53fbSbXvyk4ujPRhtGOiorMzt50CXGlRpuWNHWVsTOZqVvjoCZwZRv9afEBlhyW48eWlLvHB1KQxzPRAl_e9GfdoTDCaNbCPrslgk8Pwvn3K7-ZxQUjOb-2L97KxAfIPeaUYIX6xwH_T0EIVJt-fTf0klBQ04G65Mlg3n7C4vT0gaqXt1dt3yLZ7XTRohQiTxQb1sRxzslyktwvCFUyZ7bZq7EPrqoW8qQIfvndWBIqb9GWUkW_8rkLbv7o9A_mjlxT-98QhUaamcvMYd3WAamryu3QuIYy713rs_8M2D3RZVfofDLAZ9woT5RrcozOzD9kWNIv9UYPNNqgiqXBDYc-CVy6YeWro2L_ALvSkzv-aBCc5qXMe-zWmHKxsH0ZpxeMTUvBQGvXQ389Po0Tr2qcnP6P9WL--Urtqew7sJil6DdfQ-P_opXf9PqkHZwDIXYh3LErSX0cMs1boGx3io1trNY4qViBT7Jym04iQKZwq90_iA7gN7AI2WhsxNyVaceytOtsFzmy3H_B-_kLBGyL98aiYU1MuLM-9OGGPpViZxqlK4YwC6F9-thkKr965dI4Ko4ExH50U3NP0Lzjj8Aw92tCmxTLn69Ba8Qe6xluwKhOAn6v_DRYueTF93HIWrz5iH4t8blCC6WCO1ezC5ZDaad3Br1EKj-v45nSuE8n5yscLCocwlIV-YKOPIr1QIcWQpOhZqQFJlfHC7cpZOsw5oINXEgHXIhpjkH1z3_CgAIKSi36yeIIN9_eOm7IGURg1hpCz-cE6u31nG4ovGEEBW-NfGqDOp4MwRZMGTDRfpTcMOd-AQMrwR2DSNcoEyEFQbtxede3BrANp9YxWzxRNQ5Gk1ulQ1FgidKnGP3kVZzb7WI0WiekwkpqjBsCsYeFCGHUV4CfFMwmgn42O0g849E0W7jBpQHiznwMnv36OhfHRJMh3gTrFQWWh_PK8QhRwSUDD-h9UfLas1tqGB4W6PRndzUbgzWs8jYegwUSnjqeGWOJukHWmxFZMH152_bWRAQPizRebWcotRPM31ElbdEIHeXz_DDri1y8_Hv38p6y_ROfvD1XuouBsxF9gxV_pekK5qklD2LIDFOtIF5IT_pze10emBrwJSUz99NnKQzfKaeC_tmFXWYPXI6VcT_gp-qyO4WoJPSlqeq4xJKchyWEU4J3qFD9QJ7ee5KHiiUzgaq5uG2VqDestEyksMwhm8F11jZtm-E1mQnpSGUKXMX7hPjBQI0AIPIanGicwvpJ-pc0hC9jXxboKA-l1jd-isYZ-MYDRDjmOLaYUysip4NC83UcfyaOfing5pR0Ls5kqRv3W7L8duJ49lhiKe8nYyg2W3Pb4rIPlbWXJWhHE-Xdn_fM4AruKILa_Aj0yzKCtg-nzbpDUl1yha1_EmPs5cXZBg63U7E0ocTxkt8iERwg64iKtolkHmqfW3-3ELodniWuFyVhm3ug339Fatxcud9s2E9A2EuPTJOG7iRXyTvwBQLOfUQ0pBPS2aVrWKZvNyEnpKxicpTF8nuC-hUeGpz_-NMbJmZW29dPIbUNRcihY8dITVOfopbPaGVRNhtZ3v7nbi5oIrIpU-pffNAJ_qfbz0oTvQIwRBOWr7MJ_kRxUX0KjuYx8GiIy_WIS97oODrd8oB6ikTgcAKEOfM1I2vqsReypFU_h1F7ZBf7OFFzlx--YwmO08_N0SIRoJf0iF6kQ-Dq4kTavA7K7pi95Kd5ItqmqF0WFP4RvL8bAJ89QqWzH47-FpU9mi5AsMuV_3p3c5shMaRnTtMIBEp6O1mHHwBU1BfjNKssO8avzCWbZ6y69-EjzeODzVK7-JtXwRDrpZo11LotDKnzX0wjP3BglQ1SFxeLamSvSzHS0YO-iluyJ7IQBlgGDkCVrVCKnEb2xWAkPfVnBgvtZhozLxFRvBXa_2Aqkrg8hH2bOcatMKLYOoJ0xx2WOVh0PdSxp86xeLKvZa-Rm4WPWfDlVerdLmGhEGoyMqblz4-WD-1tkx4gyW-LXHebbZIFk0BVl5k1G9Suzm7vahTrlNaqvpI5kgzyK4rnIpuNmX3Ro5yFU7Dx51N8VUXWqc6dE4A_awAw9_SiiWGDzcwlovppQBPRfMrF9OoWGkGp3cedjlyN27rgPTDFw_12OWEcJXvP7eY4T1WgW6xoTfZd7gyWLxn4MV9e80Tn99IhEAq1uTklF3UUIuZMrHMqaXVY45g850ClP-0Xax05xMwE_n1ES6u9sFsIekpVdeU7XDB11mcDlAXoSB14TuwGfrpIFZZ3uXGKuGRPW4qf21KE3CSgn4xoNHDwx78KIGHxcAlHCBegDfkITreTh0w7nz_ppWej9EGy6ifk2FP3z3qMoxBd0CGtPmdDBeUuJhpvyB6m-9INCtTnpOsmoYzmp4EWIx7GaN_B5RDuxvK8NaxPSwn3e0UFJuCflGFMAvyWMtfTeHepu8O_PcE6Qy0gXVsBlxmdYu-dShxvoJOWvTL6u4vWZhIYXAHNMZ2dtrJSXPH8oo1VGBDJNOMxkSQqRs=
           summary: []
-        - id: msg_0e13e8660b4cc618006b0d858dcc2487d1934401dd9f152dad
+        - id: msg_00c6f60cc72e17f0006b0dcbb6c74087d1b3e7e82e0a8b10db
           type: message
           status: completed
           content:
           - type: output_text
             annotations: []
             logprobs: []
-            text: A single-slide test presentation labeled "Dummy PPTX file."
+            text: A single-slide presentation used to test document input.
           phase: final_answer
           role: assistant
         parallel_tool_calls: true
@@ -1995,10 +2001,10 @@ interactions:
               ttl_12h_tokens: 0
               ttl_30m_tokens: 0
             cached_tokens: 0
-          output_tokens: 46
+          output_tokens: 56
           output_tokens_details:
-            reasoning_tokens: 28
-          total_tokens: 92
+            reasoning_tokens: 40
+          total_tokens: 102
         user: null
         metadata: {}
-  recorded_at: 2026-11-30T14:17:50.443364+00:00
+  recorded_at: 2026-11-30T19:17:11.275203+00:00

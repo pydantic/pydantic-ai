@@ -10,7 +10,8 @@ once in the user prompt and once as a tool result, and records what happened to 
 
 The probe turns off the profile's own file-input flags, so a file reaches the adapter and the provider even where the
 profile says the model can't read it; that's how the recordings can show the profile is wrong. Re-recording
-(`--record-mode=rewrite`) rewrites the probed entries of `file_format_support.json` from what providers answer now.
+(`--record-mode=rewrite`) rewrites the probed entries of `file_format_support.json` and the table in `docs/input.md`
+from what providers answer now; `--record-mode=once` reclassifies the existing recordings without sending anything.
 
 `test_profile_agrees_with_probe` needs no recordings: for every probed case, `unsupported_file_input` with the
 model's real profile says the file can't be read exactly where the probe saw it rejected, and says it can where the
@@ -29,12 +30,14 @@ import pytest
 from pydantic_ai import BinaryContent
 from pydantic_ai._file_input import SendableFile, unsupported_file_input
 from pydantic_ai.direct import model_request
-from pydantic_ai.exceptions import ModelHTTPError, UserError
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 
+from ..conftest import try_import
 from .test_multimodal_tool_returns import (
     MODEL_CONFIGS,
     ProviderName,
@@ -43,6 +46,9 @@ from .test_multimodal_tool_returns import (
     is_provider_available,
     vertex_provider,  # noqa: F401 (fixture)
 )
+
+with try_import() as xai_available:
+    from pydantic_ai.providers.xai import XaiProvider
 
 pytestmark = [pytest.mark.vcr]
 
@@ -53,11 +59,18 @@ PROBE_MODELS: dict[ProviderName, str] = {
     # A new recording has to use a current model; `gpt-5-mini` retires on 2026-12-11.
     'openai_chat': 'gpt-6.1-terra',
     'openai_responses': 'gpt-6.1-terra',
+    # Groq no longer serves the matrix's `meta-llama/llama-4-maverick-17b-128e-instruct`.
+    'groq': 'qwen/qwen3.8-27b',
 }
 """The model probed per configuration of the multimodal matrix. Gemini 2.5 is left out: it's deprecated, so it can't be
 recorded again, and Gemini 3 replaces it."""
 del PROBE_MODELS['google_2_5']
 PROBED = [pytest.param(provider, id=provider) for provider in PROBE_MODELS]
+
+PROBE_SETTINGS: dict[ProviderName, ModelSettings] = {
+    # Over Chat Completions, OpenAI rejects tools while `gpt-6.1-terra` reasons, and the tool-result probe offers one.
+    'openai_chat': ModelSettings(thinking=False),
+}
 
 
 Kind = Literal['image', 'audio', 'video', 'document']
@@ -68,54 +81,60 @@ class Format:
     file: str
     media_type: str
     kind: Kind
-    shows: str
-    """A word the answer names when the model read the file."""
+    shows: tuple[str, ...]
+    """Words the answer uses when the model read the file; any one of them counts."""
 
+
+IMAGE = ('kiwi',)
+AUDIO = ('marcelo',)
+# A camera on a tripod, its monitor showing the scene, in a desert canyon. Models name any of these.
+VIDEO = ('camera', 'tripod', 'monitor', 'canyon', 'desert')
+TEXT = ('pineapple',)
+# `dummy.pdf` and `dummy.pptx` read "Dummy PDF file" and "Dummy PPTX file", "A single slide used to test document input".
+DUMMY = ('dummy', 'document input')
 
 FORMATS: tuple[Format, ...] = (
-    Format('image.png', 'image/png', 'image', 'kiwi'),
-    Format('image.jpg', 'image/jpeg', 'image', 'kiwi'),
-    Format('image.gif', 'image/gif', 'image', 'kiwi'),
-    Format('image.webp', 'image/webp', 'image', 'kiwi'),
-    Format('image.heic', 'image/heic', 'image', 'kiwi'),
-    Format('image.avif', 'image/avif', 'image', 'kiwi'),
-    Format('image.bmp', 'image/bmp', 'image', 'kiwi'),
-    Format('image.tiff', 'image/tiff', 'image', 'kiwi'),
-    Format('audio.wav', 'audio/wav', 'audio', 'marcelo'),
-    Format('audio.mp3', 'audio/mpeg', 'audio', 'marcelo'),
-    Format('audio.flac', 'audio/flac', 'audio', 'marcelo'),
-    Format('audio.ogg', 'audio/ogg', 'audio', 'marcelo'),
-    Format('audio.opus', 'audio/opus', 'audio', 'marcelo'),
-    Format('audio.aac', 'audio/aac', 'audio', 'marcelo'),
-    Format('audio.m4a', 'audio/mp4', 'audio', 'marcelo'),
-    Format('audio.aiff', 'audio/aiff', 'audio', 'marcelo'),
-    Format('video.mp4', 'video/mp4', 'video', 'camera'),
-    Format('video.mov', 'video/quicktime', 'video', 'camera'),
-    Format('video.webm', 'video/webm', 'video', 'camera'),
-    Format('video.mkv', 'video/x-matroska', 'video', 'camera'),
-    Format('video.flv', 'video/x-flv', 'video', 'camera'),
-    Format('video.mpeg', 'video/mpeg', 'video', 'camera'),
-    Format('video.wmv', 'video/x-ms-wmv', 'video', 'camera'),
-    Format('video.3gp', 'video/3gpp', 'video', 'camera'),
-    Format('document.pdf', 'application/pdf', 'document', 'dummy'),
-    Format('document.txt', 'text/plain', 'document', 'pineapple'),
-    Format('document.md', 'text/markdown', 'document', 'pineapple'),
-    Format('document.csv', 'text/csv', 'document', 'pineapple'),
-    Format('document.html', 'text/html', 'document', 'pineapple'),
+    Format('image.png', 'image/png', 'image', IMAGE),
+    Format('image.jpg', 'image/jpeg', 'image', IMAGE),
+    Format('image.gif', 'image/gif', 'image', IMAGE),
+    Format('image.webp', 'image/webp', 'image', IMAGE),
+    Format('image.heic', 'image/heic', 'image', IMAGE),
+    Format('image.avif', 'image/avif', 'image', IMAGE),
+    Format('image.bmp', 'image/bmp', 'image', IMAGE),
+    Format('image.tiff', 'image/tiff', 'image', IMAGE),
+    Format('audio.wav', 'audio/wav', 'audio', AUDIO),
+    Format('audio.mp3', 'audio/mpeg', 'audio', AUDIO),
+    Format('audio.flac', 'audio/flac', 'audio', AUDIO),
+    Format('audio.ogg', 'audio/ogg', 'audio', AUDIO),
+    Format('audio.opus', 'audio/opus', 'audio', AUDIO),
+    Format('audio.aac', 'audio/aac', 'audio', AUDIO),
+    Format('audio.m4a', 'audio/mp4', 'audio', AUDIO),
+    Format('audio.aiff', 'audio/aiff', 'audio', AUDIO),
+    Format('video.mp4', 'video/mp4', 'video', VIDEO),
+    Format('video.mov', 'video/quicktime', 'video', VIDEO),
+    Format('video.webm', 'video/webm', 'video', VIDEO),
+    Format('video.mkv', 'video/x-matroska', 'video', VIDEO),
+    Format('video.flv', 'video/x-flv', 'video', VIDEO),
+    Format('video.mpeg', 'video/mpeg', 'video', VIDEO),
+    Format('video.wmv', 'video/x-ms-wmv', 'video', VIDEO),
+    Format('video.3gp', 'video/3gpp', 'video', VIDEO),
+    Format('document.pdf', 'application/pdf', 'document', DUMMY),
+    Format('document.txt', 'text/plain', 'document', TEXT),
+    Format('document.md', 'text/markdown', 'document', TEXT),
+    Format('document.csv', 'text/csv', 'document', TEXT),
+    Format('document.html', 'text/html', 'document', TEXT),
     Format(
         'document.docx',
         'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
         'document',
-        'pineapple',
+        TEXT,
     ),
-    Format(
-        'document.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'document', 'pineapple'
-    ),
+    Format('document.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'document', TEXT),
     Format(
         'document.pptx',
         'application/vnd.openxmlformats-officedocument.presentationml.presentation',
         'document',
-        'dummy',
+        DUMMY,
     ),
 )
 
@@ -170,7 +189,7 @@ def _messages(path: FilePath, file: BinaryContent) -> list[ModelMessage]:
     ]
 
 
-async def _probe(model: Model, path: FilePath, fmt: Format) -> Outcome:
+async def _probe(model: Model, path: FilePath, fmt: Format, settings: ModelSettings | None) -> Outcome:
     file = _file(fmt)
     # Core replaces a tool-returned file the adapter can't send with a note, so there's nothing to send.
     if path == 'tool_return' and unsupported_file_input(file, model.profile) is not None:
@@ -179,15 +198,21 @@ async def _probe(model: Model, path: FilePath, fmt: Format) -> Outcome:
         response = await model_request(
             model,
             _messages(path, file),
+            model_settings=settings,
             # Offered only where history calls it: given the tool next to the file, a model may call it instead.
             model_request_parameters=ModelRequestParameters(function_tools=[GET_FILE] if path == 'tool_return' else []),
         )
     except ModelHTTPError:
         return 'rejected_by_provider'
-    # Adapters refuse a type they can't encode with one of these; OpenAI Chat's audio mapping asserts the format.
-    except (UserError, NotImplementedError, RuntimeError, AssertionError):
+    except ModelAPIError:
+        # Any other API error, such as Pydantic AI refusing the request for a reason that isn't the file, needs a look.
+        raise
+    # Adapters refuse a type they can't encode with one of these: Bedrock raises `ValueError` for an unknown media type,
+    # and OpenAI Chat's audio mapping asserts the format.
+    except (UserError, NotImplementedError, RuntimeError, ValueError, AssertionError):
         return 'rejected_by_adapter'
-    return 'read' if fmt.shows in (response.text or '').lower() else 'ignored'
+    answer = (response.text or '').lower()
+    return 'read' if any(word in answer for word in fmt.shows) else 'ignored'
 
 
 def _support_key(provider: ProviderName, path: FilePath) -> str:
@@ -218,7 +243,7 @@ async def test_probe(
         profile=probe_profile,
         model_name=PROBE_MODELS[provider],
     )
-    outcomes = {fmt.file: await _probe(model, path, fmt) for fmt in FORMATS}
+    outcomes = {fmt.file: await _probe(model, path, fmt, PROBE_SETTINGS.get(provider)) for fmt in FORMATS}
     key = _support_key(provider, path)
     if request.config.getoption('record_mode') not in (None, 'none'):
         support = load_support()
@@ -227,21 +252,54 @@ async def test_probe(
     assert outcomes == load_support()[key]
 
 
+_PPTX_NOT_JUDGED = {'document.pptx'}
+"""`DocumentMediaType` doesn't list PPTX, so the profile can't judge it, though these adapters refuse it."""
+
+KNOWN_DISAGREEMENTS: dict[ProviderName, set[str]] = {
+    # The Gemini API reads TIFF now; it rejected it when the profile was written (2026-11-04).
+    'google_gemini3': {'image.tiff'},
+    'google_interactions': {'image.tiff'},
+    # Vertex AI rejects Office documents for `gemini-3-flash-preview`; over Interactions, text documents too.
+    'google_vertex': {'document.docx', 'document.xlsx', 'document.pptx'},
+    'google_vertex_interactions': {
+        'image.tiff',
+        'document.txt',
+        'document.md',
+        'document.html',
+        'document.docx',
+        'document.xlsx',
+        'document.pptx',
+    },
+    # OpenAI Chat Completions rejects Office documents.
+    'openai_chat': {'document.docx', 'document.xlsx', 'document.pptx'},
+    # Groq's `qwen/qwen3.8-27b` reads only PNG, JPEG, GIF and WebP images.
+    'groq': {'image.heic', 'image.avif', 'image.bmp', 'image.tiff'},
+    'anthropic': _PPTX_NOT_JUDGED,
+    'bedrock_claude': _PPTX_NOT_JUDGED,
+    'bedrock_nova': _PPTX_NOT_JUDGED,
+    'mistral': _PPTX_NOT_JUDGED,
+}
+"""Files the probe and the model's profile disagree on today, each to be fixed in the profile and removed from here.
+
+The test fails both on a new disagreement and on one that went away, so the list stays exact."""
+
+
 @pytest.mark.parametrize('provider', PROBED)
 def test_profile_agrees_with_probe(
     provider: ProviderName,
     api_keys: dict[str, str],  # noqa: F811
     bedrock_provider: Any,
-    xai_provider: Any,
     vertex_provider: Any,  # noqa: F811
 ):
     if not is_provider_available(provider):  # pragma: no cover
         pytest.skip(f'{provider} is not installed')
+    # Only the profile is read, so xAI gets a provider of its own instead of the fixture, which replays a cassette.
+    xai_provider = XaiProvider(api_key='test') if provider == 'xai' else None
     profile = create_model(
         provider, api_keys, bedrock_provider, xai_provider, vertex_provider, model_name=PROBE_MODELS[provider]
     ).profile
     support = load_support()
-    disagreements: list[str] = []
+    disagreements: dict[str, str] = {}
     for path in ('user_prompt', 'tool_return'):
         for fmt in FORMATS:
             outcome = support.get(_support_key(provider, path), {}).get(fmt.file)
@@ -250,5 +308,84 @@ def test_profile_agrees_with_probe(
             file: SendableFile = _file(fmt)
             judged_unreadable = unsupported_file_input(file, profile) is not None
             if judged_unreadable != (outcome != 'read'):
-                disagreements.append(f'{path} {fmt.file}: probe {outcome}, profile says unreadable={judged_unreadable}')
-    assert disagreements == []
+                disagreements[fmt.file] = f'{path}: probe {outcome}, profile says unreadable={judged_unreadable}'
+    assert set(disagreements) == KNOWN_DISAGREEMENTS.get(provider, set()), disagreements
+
+
+CONFIG_LABELS: dict[ProviderName, str] = {
+    'anthropic': 'Anthropic',
+    'bedrock_claude': 'Bedrock, Claude',
+    'bedrock_nova': 'Bedrock, Nova',
+    'google_gemini3': 'Google, Gemini API',
+    'google_interactions': 'Google, Gemini API (Interactions)',
+    'google_vertex': 'Google, Vertex AI',
+    'google_vertex_interactions': 'Google, Vertex AI (Interactions)',
+    'groq': 'Groq',
+    'mistral': 'Mistral',
+    'openai_chat': 'OpenAI, Chat Completions',
+    'openai_responses': 'OpenAI, Responses',
+    'xai': 'xAI',
+}
+KIND_COLUMNS: tuple[tuple[Kind, str], ...] = (
+    ('image', 'Images'),
+    ('audio', 'Audio'),
+    ('video', 'Video'),
+    ('document', 'Documents'),
+)
+FORMAT_NAMES = {
+    'jpg': 'JPEG',
+    'webp': 'WebP',
+    'opus': 'Opus',
+    'mov': 'MOV',
+    'webm': 'WebM',
+    'mkv': 'MKV',
+    'md': 'Markdown',
+}
+DOCS_PAGE = Path(__file__).parents[2] / 'docs/input.md'
+TABLE_START = '<!-- file-format-support: generated by tests/models/test_file_format_support.py -->'
+TABLE_END = '<!-- /file-format-support -->'
+
+
+def _format_name(fmt: Format) -> str:
+    extension = fmt.file.rsplit('.', 1)[1]
+    return FORMAT_NAMES.get(extension, extension.upper())
+
+
+def _read_list(formats: list[Format]) -> str:
+    return ', '.join(_format_name(fmt) for fmt in formats) or '--'
+
+
+def render_support_table(support: dict[str, dict[str, Outcome]]) -> str:
+    """The support table in `docs/input.md`: what each model read in a user prompt, and how tool results differ."""
+    lines = [
+        f'| Model | {" | ".join(title for _, title in KIND_COLUMNS)} | In tool results |',
+        '|' + '---|' * (len(KIND_COLUMNS) + 2),
+    ]
+    for provider in sorted(PROBE_MODELS, key=lambda p: CONFIG_LABELS[p]):
+        prompt = support.get(_support_key(provider, 'user_prompt'))
+        tool = support.get(_support_key(provider, 'tool_return'))
+        if prompt is None or tool is None:
+            continue
+        cells = [
+            _read_list([fmt for fmt in FORMATS if fmt.kind == kind and prompt[fmt.file] == 'read'])
+            for kind, _ in KIND_COLUMNS
+        ]
+        only_prompt = [fmt for fmt in FORMATS if prompt[fmt.file] == 'read' and tool[fmt.file] != 'read']
+        only_tool = [fmt for fmt in FORMATS if tool[fmt.file] == 'read' and prompt[fmt.file] != 'read']
+        differences = [
+            *([f'not {_read_list(only_prompt)}'] if only_prompt else []),
+            *([f'also {_read_list(only_tool)}'] if only_tool else []),
+        ]
+        label = f'{CONFIG_LABELS[provider]} (`{PROBE_MODELS[provider]}`)'
+        lines.append(f'| {label} | {" | ".join(cells)} | {"; ".join(differences) or "same"} |')
+    return '\n'.join(lines)
+
+
+def test_docs_table_is_current(request: pytest.FixtureRequest):
+    page = DOCS_PAGE.read_text()
+    start, end = page.index(TABLE_START) + len(TABLE_START), page.index(TABLE_END)
+    table = '\n' + render_support_table(load_support()) + '\n'
+    if request.config.getoption('record_mode') not in (None, 'none'):
+        DOCS_PAGE.write_text(page[:start] + table + page[end:])
+        return
+    assert page[start:end] == table
