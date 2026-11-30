@@ -468,13 +468,11 @@ jobs:
         env:
           PYRIGHT: ${{ steps.pyright-rs.outputs.path }}
           # A failure here only hands the check to pyright and its own budget below, so a slowdown
-          # fails the pull request only when pyright shows it too. On 2026-11-12 eight runners each
-          # checked one pull request with both (https://github.com/pydantic/pydantic-ai/actions/runs/43321752660):
-          # pyright-rs took 35.3 to 47.6 s (median 40.0 s), and pyright 6.0 to 6.6 times as long. 55
-          # is pyright's 370 s budget divided by the highest of those ratios, so a pyright-rs run that
-          # points to a pyright run over that budget hands the check to pyright. It is about 1.15x the
-          # slowest of those pyright-rs runs, and a run 1.5x their median exceeds it.
-          PYRIGHT_TIME_BUDGET: "55"
+          # fails the pull request only when pyright shows it too. The budget is 1.5x the median
+          # pyright-rs run, so a jump like the one in #8177 still exceeds it. Over 319 pull request
+          # runs from 2026-11-28 to 30, pyright-rs took 40 s at the 10th percentile, 47 s at the
+          # median, 55 s at the 90th and 59 s at most, so 70 leaves the slowest of them 11 s.
+          PYRIGHT_TIME_BUDGET: "70"
           UV_NO_SYNC: "1"
         run: make typecheck-changed
 
