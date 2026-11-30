@@ -99,6 +99,7 @@ from pydantic_ai_pax.plugins import (
     PluginHost,
     SessionEnd,
     Transcript,
+    collect,
     load_plugin,
 )
 from pydantic_ai_pax.runtime.imported_history import imported_kind
@@ -2754,14 +2755,15 @@ class TestCompaction:
                 tasks.cancel_scope.cancel()
         else:
             next(answers)
-        compaction = load_plugin(
-            CompactionPlugin,
-            PluginHost[None](
-                name='compaction',
-                console=Console(file=io.StringIO()),
-                settings={'strategy': strategy, 'summarization_model': 'test'},
-                conversation=session,
-            ),
+        compaction = collect(
+            CompactionPlugin.from_host(
+                PluginHost[None](
+                    name='compaction',
+                    console=Console(file=io.StringIO()),
+                    settings={'strategy': strategy, 'summarization_model': 'test'},
+                    conversation=session,
+                )
+            )
         )
         notice = await compaction.commands.execute_async('/compact')
         assert notice is not None and notice.startswith('Compacted'), notice
@@ -2782,7 +2784,7 @@ class TestCompaction:
         self, checkout: Path, provider: FakeProvider, ending: str
     ) -> None:
         from pydantic_ai_harness.compaction import SlidingWindowCompaction
-        from pydantic_ai_harness.step_persistence.conversations import SqliteConversationStore
+        from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 
         working_dirs: list[str] = []
 
@@ -2814,7 +2816,7 @@ class TestCompaction:
             deps=None,
             plugins=[*loaded.capabilities, compaction, Probe()],
             workspace=checkout,
-            conversations=SqliteConversationStore(database=checkout.parent / 'sessions.db'),
+            conversations=SqliteSessionStore(database=checkout.parent / 'sessions.db'),
         )
         loaded.host.conversation = session
         await plugin_of(loaded).command(['fake'])
