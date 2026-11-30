@@ -463,9 +463,7 @@ def parse_permission_rule(rule: str, verdict: PermissionVerdict, *, reason: str 
         return _shell_rule(rule, name, inner, verdict, reason=reason)
     if inner is None:
         return PermissionRule(verdict, tools=[name], reason=reason)
-    arg, equals, glob = inner.partition('=')
-    arg, glob = arg.strip(), glob.strip()
-    arg, glob = (arg, glob) if equals and arg.isidentifier() and glob else ('path', inner)
+    arg, glob = _argument_glob(rule, inner)
     if arg == 'path' and inner.endswith(':*'):
         # Otherwise it would be a `path` glob that a shell tool's call never matches, so a deny would refuse nothing.
         raise UserError(f'Permission rule {rule!r} uses `:*`, which only `Bash(...)` and `Shell(...)` take.')
@@ -497,6 +495,18 @@ def _shell_rule(
             f'write `{name}({inner}:*)` to allow them.'
         )
     return PermissionRule(verdict, command=command, reason=reason)
+
+
+def _argument_glob(rule: str, inner: str) -> tuple[str, str]:
+    """The argument a rule's parenthesized text globs, and the glob: `arg=glob`, or `path` for a bare glob."""
+    arg, equals, glob = inner.partition('=')
+    arg, glob = arg.strip(), glob.strip()
+    if not (equals and arg.isidentifier()):
+        return 'path', inner
+    if not glob:
+        # Otherwise it would be a `path` glob of the text itself, so a deny would refuse nothing.
+        raise UserError(f'Permission rule {rule!r} names {arg!r} but gives no glob for it: write `{arg}=<glob>`.')
+    return arg, glob
 
 
 def _path_glob(rule: str, glob: str, verdict: PermissionVerdict) -> str:

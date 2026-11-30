@@ -1016,6 +1016,11 @@ class TestParsePermissionRule:
         with pytest.raises(UserError, match='starts its path with'):
             parse_permission_rule(rule, 'deny')
 
+    @pytest.mark.parametrize('rule', ['deploy(env=)', 'web_fetch(url = )', 'read_file(path=)'])
+    def test_a_named_argument_without_a_glob_raises(self, rule: str) -> None:
+        with pytest.raises(UserError, match='but gives no glob for it'):
+            parse_permission_rule(rule, 'deny')
+
     @pytest.mark.parametrize('rule', ['mcp__github__*', 'mcp__github__create_?', 'tool[s]', 'mcp__*(x)'])
     def test_a_wildcard_in_a_tool_name_raises(self, rule: str) -> None:
         with pytest.raises(UserError, match='has a wildcard in its tool name'):
