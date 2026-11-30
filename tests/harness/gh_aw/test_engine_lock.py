@@ -209,11 +209,16 @@ override-dependencies = ["pillow>=13.0.0"]
 [tool.uv.workspace]
 members = []
 """
-    requirements = b'cryptography==49.0.0 \\\n    --hash=sha256:00\npillow==12.3.0\nidna==3.20\n'
+    # `idna` is pinned twice, under two environment markers, as a universal lock can pin it.
+    requirements = (
+        b'cryptography==49.0.0 \\\n    --hash=sha256:00\npillow==12.3.0\n'
+        b"idna==3.10 ; sys_platform == 'win32'\nidna==3.20 ; sys_platform != 'win32'\n"
+    )
 
     assert engine_lock.outside_root_requirements(root_project, requirements) == [
         "requirements.txt pins cryptography==49.0.0, outside the root project's `cryptography>=50.0.0`.",
         "requirements.txt pins pillow==12.3.0, outside the root project's `pillow>=13.0.0`.",
+        "requirements.txt pins idna==3.10, outside the root project's `idna>=3.15`.",
     ]
 
 

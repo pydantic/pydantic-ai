@@ -161,14 +161,17 @@ def outside_root_requirements(root_project: str, requirements: bytes) -> list[st
     """Return each pin outside the root project's `constraint-dependencies` or `override-dependencies`."""
     uv = _RootProject.model_validate(tomllib.loads(root_project)).tool.uv
     lock = requirements.decode('ascii', errors='replace')
-    pins = {match[1]: match[2] for match in re.finditer(r'^([a-z0-9][a-z0-9._-]*)==(\S+)', lock, re.M)}
+    # A universal lock can pin one package more than once, under different environment markers.
+    pins: dict[str, list[str]] = {}
+    for match in re.finditer(r'^([a-z0-9][a-z0-9._-]*)==(\S+)', lock, re.M):
+        pins.setdefault(match[1], []).append(match[2])
     found: list[str] = []
     for requirement in map(Requirement, dict.fromkeys([*uv.constraint_dependencies, *uv.override_dependencies])):
-        pin = pins.get(canonicalize_name(requirement.name))
-        if pin is not None and not requirement.specifier.contains(pin, prereleases=True):
-            found.append(
-                f"requirements.txt pins {requirement.name}=={pin}, outside the root project's `{requirement}`."
-            )
+        for pin in pins.get(canonicalize_name(requirement.name), []):
+            if not requirement.specifier.contains(pin, prereleases=True):
+                found.append(
+                    f"requirements.txt pins {requirement.name}=={pin}, outside the root project's `{requirement}`."
+                )
     return found
 
 
