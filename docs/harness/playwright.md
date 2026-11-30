@@ -296,14 +296,15 @@ profile dedicated to the agent, never your everyday browser, and set
 `allowed_domains` when the agent reads pages you do not control.
 
 Loaded tab and frame URLs must pass the policy's navigation and subframe rules
-before each page operation. On refusal, close or navigate the blocked tab in the
+before each page operation; inline `srcdoc`, `data:` and `blob:` subframes are
+not checked. On refusal, close or navigate the blocked tab in the
 provider browser and retry; Pydantic AI leaves it unchanged.
 
 Only tabs showing an `http(s)` page, `about:blank` or Chromium's error page are
 adopted. Any other tab, such as `chrome://newtab/`, an extension page, or a
 `file:`, `data:` or `blob:` document, is left out whatever the policy, and so is
-a tab holding a frame from outside the web, such as the `chrome-extension://`
-frame a password manager injects. Give the agent a profile whose extensions do
+a tab holding a non-web frame other than an inline `srcdoc`, `data:` or `blob:`
+one, such as the `chrome-extension://` frame a password manager injects. Give the agent a profile whose extensions do
 not inject frames. When an adopted tab moves to such a page or gets such a
 frame, the call that finds it returns a tool error and the agent stops using
 that tab, which stays open in the browser. A frame that appears during a call
