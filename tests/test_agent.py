@@ -6757,13 +6757,16 @@ async def test_agent_name_already_set():
 
 
 def test_agent_name_set_by_another_thread():
-    """A run keeps the name another thread's run set after this run's entry point found the agent unnamed.
+    """`_infer_name` keeps a name another thread's run set after this run's entry point found the agent unnamed.
 
-    Not a public-API test: the race needs another thread to name the agent between the entry point's
-    `name` check and `_infer_name`, and no public hook runs there.
+    Naming the agent at construction stands in for the other thread. Not a public-API test: the race needs
+    another thread to name the agent between the entry point's `name` check and `_infer_name`, and no public
+    hook runs there.
     """
     my_agent = Agent('test', name='fig_tree')
 
+    # Makes this test the caller frame, which holds the agent as `my_agent`, so an `_infer_name`
+    # that overwrote the set name would rename the agent.
     def entry_point() -> None:
         my_agent._infer_name(inspect.currentframe())  # pyright: ignore[reportPrivateUsage]
 
