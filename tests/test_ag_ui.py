@@ -3925,7 +3925,7 @@ def test_dump_load_roundtrip_binary_content() -> None:
                     content=[
                         'Describe this image',
                         ImageUrl(url='https://example.com/image.png', media_type='image/png'),
-                        BinaryContent(data=b'raw image data', media_type='image/jpeg'),
+                        BinaryImage(data=b'raw image data', media_type='image/jpeg'),
                     ]
                 ),
             ]
@@ -5156,6 +5156,30 @@ def test_load_messages_legacy_binary_content(image_content: BinaryContent, docum
             )
         ]
     )
+
+
+@skip_if_ag_ui_1_0
+def test_load_messages_legacy_binary_data_image_narrows_to_binary_image(
+    image_content: BinaryImage,
+) -> None:
+    """A retired `binary` part carrying image `data` loads as `BinaryImage`."""
+    message = UserMessage(
+        id='msg_1',
+        content=[
+            legacy_binary(
+                data=image_content.base64,
+                mime_type=image_content.media_type,
+            )
+        ],
+    )
+
+    loaded = AGUIAdapter.load_messages([message])
+    assert len(loaded) == 1
+    part = loaded[0].parts[0]
+    assert isinstance(part, UserPromptPart)
+    assert isinstance(part.content, list) and len(part.content) == 1
+    assert part.content[0] == image_content
+    assert type(part.content[0]) is BinaryImage
 
 
 @skip_if_ag_ui_1_0
@@ -8166,7 +8190,7 @@ def test_load_multimodal_url_sources(
 
 @requires_ag_ui('0.1.15')
 def test_load_multimodal_data_source() -> None:
-    """Test that multimodal data source input content is converted to BinaryContent."""
+    """A multimodal data source with an image loads as `BinaryImage`."""
     messages = AGUIAdapter.load_messages(
         [
             UserMessage(
@@ -8184,7 +8208,14 @@ def test_load_multimodal_data_source() -> None:
             ModelRequest(
                 parts=[
                     UserPromptPart(
-                        content=[BinaryContent(data=b'hello', media_type='image/png')], timestamp=IsDatetime()
+                        content=[
+                            BinaryImage(
+                                data=b'hello',
+                                media_type='image/png',
+                                identifier='aaf4c6',
+                            )
+                        ],
+                        timestamp=IsDatetime(),
                     ),
                 ],
                 metadata={'__pydantic_ai__': {'ui_message_id': 'msg-1'}},
