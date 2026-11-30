@@ -2307,7 +2307,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         """
         assert self.name is None, 'Name already set'
         if function_frame is not None:  # pragma: no branch
-            if parent_frame := function_frame.f_back:  # pragma: no branch
+            if parent_frame := self._entry_point_caller(function_frame):  # pragma: no branch
                 for name, item in parent_frame.f_locals.items():
                     if item is self:
                         self.name = name
@@ -2318,6 +2318,25 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                         if item is self:
                             self.name = name
                             return
+
+    def _entry_point_caller(self, function_frame: FrameType) -> FrameType | None:
+        """The frame that called the entry point running in `function_frame`, past the methods running on this agent.
+
+        A method running on this agent, like a subclass's `run` that calls `super().run()`, would name the agent
+        `self`, so the caller is the frame that called that method. An `asynccontextmanager` method runs one frame
+        below its caller, under contextlib's `__aenter__`.
+        """
+        frame = function_frame.f_back
+        while (
+            frame is not None
+            and frame.f_code.co_argcount
+            and frame.f_code.co_varnames[0] == 'self'
+            and frame.f_locals.get('self') is self
+        ):
+            frame = frame.f_back
+            if frame is not None and frame.f_globals.get('__name__') == 'contextlib':
+                frame = frame.f_back
+        return frame
 
     @staticmethod
     @contextmanager
