@@ -491,7 +491,8 @@ class GoalReanchor(Generic[AgentDepsT]):
 
     No model call and no dependencies: it asks the model to check its next action advances the
     user's first request, which is already in the conversation, so it never repeats the user's text
-    in system voice. Falls back to a static line when there is no user message yet. Add it to
+    in system voice. On a sub-agent, whose task comes from the agent that delegated it, it points at
+    that task instead, as the delegating agent's. Falls back to a static line when there is no user message yet. Add it to
     `SystemReminders.dynamic_reminders`.
     """
 
@@ -501,8 +502,8 @@ class GoalReanchor(Generic[AgentDepsT]):
         # The model works from the latest compaction summary on, so that is the history the note points into;
         # it points at the request rather than repeating the user's text.
         window = post_compaction_window(ctx.messages)
-        if _first_user_text(window) is not None:
-            return _GOAL_NOTE
+        if (goal := _original_goal(window)) is not None:
+            return _DELEGATED_GOAL_NOTE if goal.delegated else _GOAL_NOTE
         if _opening_compaction(window) is not None:
             return _COMPACTED_GOAL_NOTE
         return self.fallback
@@ -519,6 +520,11 @@ _LLM_INSTRUCTIONS = (
 _GOAL_NOTE = (
     "Re-read the user's original request, their first message in this conversation, and check that your next "
     'action advances it. If it is already satisfied, produce the final answer.'
+)
+
+_DELEGATED_GOAL_NOTE = (
+    'Re-read the task the delegating agent gave you, its first message in this conversation, and check that your '
+    'next action advances it. If it is already satisfied, produce the final answer.'
 )
 
 _COMPACTED_GOAL_NOTE = (
@@ -834,26 +840,38 @@ def _build_compact_transcript(messages: Sequence[ModelMessage], max_messages: in
     if summary is not None:
         sections.append(f'Summary of earlier conversation:\n{_quote("summary", summary)}')
     if goal is not None:
-        sections.append(f'Original goal:\n{goal}')
+        sections.append(f'Original goal:\n{_quoted_goal(goal)}')
     if recent:
         sections.append('Recent activity:\n' + '\n'.join(recent))
     return '\n\n'.join(sections) if sections else 'No activity yet.'
 
 
-def _original_goal(window: Sequence[ModelMessage]) -> str | None:
-    """The original goal, quoted in a `<goal>` element, or `None` when the window has none.
+@dataclass(frozen=True)
+class _Goal:
+    text: str
+    delegated: bool
+    """Whether it's a sub-agent's task in the delegating agent's words, rather than a user prompt."""
+
+
+def _original_goal(window: Sequence[ModelMessage]) -> _Goal | None:
+    """The run's original goal, or `None` when the window has none.
 
     That's the first user prompt before the first response, else a sub-agent's task sent before it in the
-    delegating agent's words, labeled as theirs, else the first user prompt anywhere in the window.
+    delegating agent's words, else the first user prompt anywhere in the window.
     """
     opening = list(takewhile(lambda message: not isinstance(message, ModelResponse), window))
     if (text := _first_user_text(opening)) is not None:
-        return _quote('goal', text)
+        return _Goal(text, delegated=False)
     task = next((part.content for message in opening for part in message.parts if is_parent_message(part)), None)
     if task:
-        return _quote('goal', task, role='delegating agent')
+        return _Goal(task, delegated=True)
     text = _first_user_text(window)
-    return None if text is None else _quote('goal', text)
+    return None if text is None else _Goal(text, delegated=False)
+
+
+def _quoted_goal(goal: _Goal) -> str:
+    """`goal` in a `<goal>` element, a delegated task labeled with the delegating agent's role."""
+    return _quote('goal', goal.text, role='delegating agent') if goal.delegated else _quote('goal', goal.text)
 
 
 def _opening_compaction(window: Sequence[ModelMessage]) -> CompactionPart | None:
