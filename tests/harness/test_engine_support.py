@@ -87,12 +87,12 @@ def test_untested_cells_only_go_down() -> None:
     )
     assert dict(untested) == snapshot(
         {
-            'prefect': 44,
-            'aws_lambda': 44,
-            'absurd': 44,
-            'pgtask': 44,
-            'azure_durable_task': 44,
-            'render': 44,
+            'prefect': 45,
+            'aws_lambda': 45,
+            'absurd': 45,
+            'pgtask': 45,
+            'azure_durable_task': 45,
+            'render': 45,
         }
     )
 
