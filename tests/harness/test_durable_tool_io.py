@@ -130,7 +130,9 @@ async def test_dbos_recovery_does_not_repeat_tool_requests(
     with SetWorkflowID(workflow_id):
         assert await _WORKFLOWS[name]() == 'done'
     first_run = count_requests()
-    assert set(first_run.values()) <= {1}, f'a request was made more than once: {first_run}'
+    assert first_run == Counter(calls.durable_steps.requests), (
+        f'the calls made {dict(first_run)}, not each of {calls.durable_steps.requests} once'
+    )
 
     steps = await dbos.list_workflow_steps_async(workflow_id)
     # Re-execute the workflow function from after its last step, the way recovery does. Calling it
