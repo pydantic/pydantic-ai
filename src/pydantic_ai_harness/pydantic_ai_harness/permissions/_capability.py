@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, MutableSet,
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import Any, ClassVar, Literal, NamedTuple, cast
 
+from opentelemetry.trace import NoOpTracer, get_current_span
 from pydantic import BaseModel, ValidationError
 
 from pydantic_ai.agent import AbstractAgent
@@ -34,6 +35,7 @@ from pydantic_ai_harness.permissions._rules import (
     COMMAND_LIMIT,
     PermissionRule,
     PermissionRuleSpec,
+    PermissionVerdict,
     command_matches,
     decide,
 )
@@ -91,6 +93,21 @@ class _PersonOnlyMetadata(BaseModel):
     """The `person_only` flag of a call `Permissions` holds, whether as a `PermissionRequest` or a plain approval."""
 
     permissions: _PersonOnly
+
+
+class _Decision(NamedTuple):
+    verdict: PermissionVerdict
+    source: Literal['rule', 'protected', 'mode', 'approved', 'remembered']
+    asked: _Asked | None = None
+    reason: str | None = None
+    action: PermissionAction | None = None
+    """What a denied call would have done, `None` for a call that runs no command and writes no file."""
+    managed: bool = False
+    """Whether one of `managed_rules` decided the call, so only a person may approve it."""
+
+    @property
+    def person_only(self) -> bool:
+        return self.managed or (self.asked is not None and self.asked.person_only)
 
 
 class _AskedMetadata(BaseModel):
@@ -327,7 +344,11 @@ class Permissions(AbstractCapability[AgentDepsT]):
 
     def mode_for(self, ctx: RunContext[AgentDepsT]) -> PermissionMode:
         """The permission mode for `ctx`'s run, as it stands now: `mode`, held to `max_mode`."""
-        return max(_read(self.mode, ctx), _read(self.max_mode, ctx), key=_STRICTNESS.__getitem__)
+        return _stricter(*self._modes(ctx))
+
+    def _modes(self, ctx: RunContext[AgentDepsT]) -> tuple[PermissionMode, PermissionMode]:
+        """`mode` and `max_mode` as they stand now, each function read once."""
+        return _read(self.mode, ctx), _read(self.max_mode, ctx)
 
     async def after_tool_validate(
         self,
@@ -345,18 +366,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
         """
         if ctx.tool_call_approved or not _holds_for_a_person(self):
             return args
-        try:
-            asked = await self._asks(ctx, tool_def=tool_def, args=args)
-        except SkipToolExecution:
-            # Left to `before_tool_execute`, which refuses it.
-            return args
-        except ApprovalRequired as held:
-            # A managed ask on a tool that neither runs a command nor writes a file.
-            if person_only_request(held.metadata):
-                raise
-            return args
-        if asked is not None and asked.person_only:
-            raise ApprovalRequired(metadata=_AskedMetadata(permissions=asked).model_dump())
+        decision = await self._decide(ctx, *self._modes(ctx), tool_def=tool_def, args=args)
+        # A denied call is left to `before_tool_execute`, which refuses it.
+        if decision.verdict == 'ask' and decision.person_only:
+            raise _refusal(decision)
         return args
 
     async def before_tool_execute(
@@ -368,26 +381,44 @@ class Permissions(AbstractCapability[AgentDepsT]):
         args: dict[str, Any],
     ) -> dict[str, Any]:
         """Refuse a call a rule denies, and hold one asked about until it is approved, unless remembered."""
-        asked = await self._asks(ctx, tool_def=tool_def, args=args)
-        if asked is None:
+        person, ceiling = self._modes(ctx)
+        decision = await self._decide(ctx, person, ceiling, tool_def=tool_def, args=args)
+        mode = _stricter(person, ceiling)
+        decision = self._settle(ctx, call.tool_name, decision)
+        _trace(ctx, mode, decision)
+        if decision.verdict == 'allow':
             return args
-        if ctx.tool_call_approved and asked.person_only and _reviewed(ctx.tool_call_metadata):
-            # An `ApprovalReviewer` approved a protected call whose request did not say so: ask a person.
-            raise ApprovalRequired(metadata=_AskedMetadata(permissions=asked).model_dump())
-        if ctx.tool_call_approved:
-            if not in_durable_context(ctx) and not asked.person_only and _remember(ctx.tool_call_metadata):
-                self.remembered.add(RememberedApproval(ctx.conversation_id, call.tool_name, asked.subject))
-            return args
-        # A protected change is approved one call at a time: no remembered approval covers it.
-        if not asked.person_only and self._is_remembered(ctx, call.tool_name, asked.subject):
-            return args
-        raise ApprovalRequired(metadata=_AskedMetadata(permissions=asked).model_dump())
+        raise _refusal(decision)
 
-    def _is_remembered(self, ctx: RunContext[AgentDepsT], tool_name: str, subject: str) -> bool:
+    def _settle(self, ctx: RunContext[AgentDepsT], tool_name: str, decision: _Decision) -> _Decision:
+        """Allow a call asked about that was approved, remembering it if asked to, or was remembered before."""
+        asked = decision.asked
+        if decision.verdict != 'ask':
+            return decision
+        person_only = decision.person_only
+        if ctx.tool_call_approved:
+            if person_only and _reviewed(ctx.tool_call_metadata):
+                # An `ApprovalReviewer` approved a protected call whose request did not say so: ask a person.
+                return decision
+            if (
+                asked is not None
+                and not person_only
+                and not in_durable_context(ctx)
+                and _remember(ctx.tool_call_metadata)
+            ):
+                self.remembered.add(RememberedApproval(ctx.conversation_id, tool_name, asked.subject))
+            return decision._replace(verdict='allow', source='approved')
+        # A protected change is approved one call at a time: no remembered approval covers it.
+        if asked is not None and not person_only and self._remembered(ctx, tool_name, asked.subject):
+            return decision._replace(verdict='allow', source='remembered')
+        return decision
+
+    def _remembered(self, ctx: RunContext[AgentDepsT], tool_name: str, subject: str) -> bool:
         if in_durable_context(ctx):
             # In-process memory would not survive a replay or a move to another worker; history does.
-            remembered = _Remembered(conversation_id=ctx.conversation_id, subject=subject)
-            return _remembered_in(ctx.messages, remembered, tool_name)
+            return _remembered_in(
+                ctx.messages, _Remembered(conversation_id=ctx.conversation_id, subject=subject), tool_name
+            )
         return RememberedApproval(ctx.conversation_id, tool_name, subject) in self.remembered
 
     async def after_tool_execute(
@@ -402,7 +433,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         """Inside a durable run, record a call approved with `remember=True` in its `ToolReturnPart`'s metadata."""
         if not (ctx.tool_call_approved and in_durable_context(ctx) and _remember(ctx.tool_call_metadata)):
             return result
-        asked = await self._asks(ctx, tool_def=tool_def, args=args)
+        asked = (await self._decide(ctx, *self._modes(ctx), tool_def=tool_def, args=args)).asked
         if asked is None or asked.person_only or _nests_tool_return(result):
             return result
         tool_return = cast(ToolReturn[Any], result) if isinstance(result, ToolReturn) else ToolReturn[Any](result)
@@ -414,10 +445,16 @@ class Permissions(AbstractCapability[AgentDepsT]):
         )
         return replace(tool_return, metadata={**existing, **remembered.model_dump()})
 
-    async def _asks(
-        self, ctx: RunContext[AgentDepsT], *, tool_def: ToolDefinition, args: dict[str, Any]
-    ) -> _Asked | None:
-        """What to ask about this call, or `None` to run it; raises `SkipToolExecution` when a rule denies it."""
+    async def _decide(
+        self,
+        ctx: RunContext[AgentDepsT],
+        person: PermissionMode,
+        ceiling: PermissionMode,
+        *,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+    ) -> _Decision:
+        """Whether the rules, protected paths, or mode allow, ask about, or deny this call, before approvals and memory."""
         command = shell_command(tool_def, args)
         posix = ctx.workspace.platform != 'windows'
         # A managed deny inside quotes stays a deny: the person it restricts mustn't approve their way past it.
@@ -427,26 +464,32 @@ class Permissions(AbstractCapability[AgentDepsT]):
         rule = await _decided(ctx, self.rules, tool_def=tool_def, args=args, command=command, posix=posix)
         subject = _subject(tool_def, args, command)
         # Every deny before any ask: a person approving a managed ask must not run a call a rule denies.
+        action = None if subject is None else subject[0]
         if managed is not None and managed.verdict == 'deny':
-            return _rule_asks(ctx, managed, subject, managed=True)
+            return _Decision('deny', 'rule', reason=managed.reason, action=action, managed=True)
         if rule is not None and rule.verdict == 'deny':
-            return _rule_asks(ctx, rule, subject)
+            return _Decision('deny', 'rule', reason=rule.reason, action=action)
         if managed is not None and managed.verdict == 'ask':
-            return _rule_asks(ctx, managed, subject, managed=True)
-        person, ceiling = _read(self.mode, ctx), _read(self.max_mode, ctx)
-        mode = max(person, ceiling, key=_STRICTNESS.__getitem__)
-        if mode != 'full' and (protected := await self._protected(ctx, subject, posix=posix)) is not None:
-            return protected
+            return _Decision('ask', 'rule', _rule_asks(managed, subject, managed=True), managed.reason, managed=True)
+        if (
+            _stricter(person, ceiling) != 'full'
+            and (protected := await self._protected(ctx, subject, posix=posix)) is not None
+        ):
+            return _Decision('ask', 'protected', protected, protected.reason)
         # The ceiling before the person's own ask rules, so one of theirs can't drop its hold for a person only. Each
         # layer's own allow skips only its own mode's blanket ask.
         held = self._mode_asks(
             ceiling, tool_def=tool_def, args=args, command=command, allowed=managed is not None, ceiling=True
         )
         if held is not None:
-            return held
+            return _Decision('ask', 'mode', held, held.reason)
         if rule is not None and rule.verdict == 'ask':
-            return _rule_asks(ctx, rule, subject)
-        return self._mode_asks(person, tool_def=tool_def, args=args, command=command, allowed=rule is not None)
+            return _Decision('ask', 'rule', _rule_asks(rule, subject), rule.reason)
+        asked = self._mode_asks(person, tool_def=tool_def, args=args, command=command, allowed=rule is not None)
+        if asked is not None:
+            return _Decision('ask', 'mode', asked, asked.reason)
+        allowing = rule or managed
+        return _Decision('allow', 'mode') if allowing is None else _Decision('allow', 'rule', reason=allowing.reason)
 
     async def _protected(
         self, ctx: RunContext[AgentDepsT], subject: tuple[PermissionAction, str] | None, *, posix: bool
@@ -517,6 +560,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
         return None
 
 
+def _stricter(person: PermissionMode, ceiling: PermissionMode) -> PermissionMode:
+    return max(person, ceiling, key=_STRICTNESS.__getitem__)
+
+
 def _read(
     mode: PermissionMode | Callable[[RunContext[AgentDepsT]], PermissionMode], ctx: RunContext[AgentDepsT]
 ) -> PermissionMode:
@@ -553,31 +600,46 @@ def _subject(
 
 
 def _rule_asks(
-    ctx: RunContext[AgentDepsT],
-    rule: PermissionRule[Any],
-    subject: tuple[PermissionAction, str] | None,
-    *,
-    managed: bool = False,
+    rule: PermissionRule[Any], subject: tuple[PermissionAction, str] | None, *, managed: bool = False
 ) -> _Asked | None:
-    """What an `'ask'` rule asks about a call; raises `SkipToolExecution` for a `'deny'` rule.
+    """What a rule asks about a call that runs a command or writes a file; `None` for any other call.
 
     A managed rule's ask is for a person only.
     """
-    what = 'tool call' if subject is None else _WHAT[subject[0]]
-    source = 'A managed permission rule' if managed else 'A permission rule'
-    if rule.verdict == 'deny':
-        message = f'{source} denied this {what}, so it did not run. Do not retry it.'
-        raise SkipToolExecution(ToolDenied(f'{message} Reason: {rule.reason}' if rule.reason else message))
     if subject is None:
-        # Not a command or file write, so it takes the plain approval flow, like `requires_approval=True`.
-        if ctx.tool_call_approved and not (managed and _reviewed(ctx.tool_call_metadata)):
-            return None
-        metadata: dict[str, Any] = {'reason': rule.reason} if rule.reason else {}
-        if managed:
-            metadata |= _PersonOnlyMetadata(permissions=_PersonOnly(person_only=True)).model_dump()
-        raise ApprovalRequired(metadata=metadata or None)
-    reason = rule.reason or f'{source} asks before this {what}.'
+        return None
+    source = 'A managed permission rule' if managed else 'A permission rule'
+    reason = rule.reason or f'{source} asks before this {_WHAT[subject[0]]}.'
     return _Asked(action=subject[0], subject=subject[1], reason=reason, person_only=managed)
+
+
+def _refusal(decision: _Decision) -> SkipToolExecution | ApprovalRequired:
+    """The exception that refuses a call `decision` denies, or holds one it asks about."""
+    asked, reason = decision.asked, decision.reason
+    if decision.verdict == 'deny':
+        what = 'tool call' if decision.action is None else _WHAT[decision.action]
+        source = 'A managed permission rule' if decision.managed else 'A permission rule'
+        message = f'{source} denied this {what}, so it did not run. Do not retry it.'
+        return SkipToolExecution(ToolDenied(f'{message} Reason: {reason}' if reason else message))
+    if asked is None:
+        # Not a command or file write, so it takes the plain approval flow, like `requires_approval=True`.
+        metadata: dict[str, Any] = {'reason': reason} if reason else {}
+        if decision.managed:
+            metadata |= _PersonOnlyMetadata(permissions=_PersonOnly(person_only=True)).model_dump()
+        return ApprovalRequired(metadata=metadata or None)
+    return ApprovalRequired(metadata=_AskedMetadata(permissions=asked).model_dump())
+
+
+def _trace(ctx: RunContext[AgentDepsT], mode: PermissionMode, decision: _Decision) -> None:
+    """Record the decision on the open `execute_tool` span; the reason only with `trace_include_content`."""
+    span = get_current_span()
+    if isinstance(ctx.tracer, NoOpTracer) or not span.is_recording():
+        return
+    span.set_attributes(
+        {'permissions.decision': decision.verdict, 'permissions.source': decision.source, 'permissions.mode': mode}
+    )
+    if decision.reason is not None and ctx.trace_include_content:
+        span.set_attribute('permissions.reason', decision.reason)
 
 
 def _nests_tool_return(result: object) -> bool:
