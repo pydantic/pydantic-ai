@@ -20,6 +20,8 @@ from __future__ import annotations as _annotations
 import asyncio
 import json
 import math
+import os
+import tempfile
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -29,7 +31,7 @@ from typing import Literal, NotRequired, cast
 
 import anyio
 import httpx2
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from .. import __version__
@@ -57,30 +59,40 @@ try:
         HookInput,
         HookJSONOutput,
         HookMatcher,
+        McpSdkServerConfig,
         Message,
         RateLimitEvent,
         ResultMessage,
-        SdkMcpTool,
         StreamEvent,
         ToolResultBlock,
         Transport,
         UserMessage,
-        create_sdk_mcp_server,
     )
-    from claude_agent_sdk.types import EffortLevel
-except ImportError as _import_error:  # pragma: no cover
+    from claude_agent_sdk.types import EffortLevel, SystemPromptFile
+    from mcp.server import Server, ServerRequestContext
+    from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, PaginatedRequestParams, Tool
+except ImportError as _import_error:
     raise ImportError(
         'Please install `claude-agent-sdk` to use the Claude Agent provider, '
         'you can use the `claude-agent` optional group — `pip install "pydantic-ai-slim[claude-agent]"`'
     ) from _import_error
 
-__all__ = ('ClaudeCodeSessions', 'ClaudeCodeTransport', 'CONVERSATION_HEADER', 'INHERIT_MCP_SERVERS_HEADER')
+__all__ = (
+    'ClaudeCodeSessions',
+    'ClaudeCodeTransport',
+    'CONVERSATION_HEADER',
+    'INHERIT_MCP_SERVERS_HEADER',
+    'KEEP_TRANSCRIPTS_HEADER',
+)
 
 CONVERSATION_HEADER = 'x-pydantic-ai-conversation-id'
 """Carries the request's `conversation_id` from `ClaudeAgentModel` to the transport. It never leaves the process."""
 
 INHERIT_MCP_SERVERS_HEADER = 'x-pydantic-ai-claude-agent-inherit-mcp-servers'
 """Carries `claude_agent_inherit_mcp_servers`, as JSON, from `ClaudeAgentModel` to the transport, like the above."""
+
+KEEP_TRANSCRIPTS_HEADER = 'x-pydantic-ai-claude-agent-keep-transcripts'
+"""Carries `claude_agent_keep_transcripts` from `ClaudeAgentModel` to the transport, like the above."""
 
 _MCP_SERVER = 'pydantic_ai'
 _TOOL_PREFIX = f'mcp__{_MCP_SERVER}__'
@@ -112,6 +124,11 @@ _ENV = {
     'CLAUDE_CODE_DISABLE_ATTACHMENTS': '1',
     'CLAUDE_CODE_DISABLE_CLAUDE_MDS': '1',
     'CLAUDE_CODE_DISABLE_AUTO_MEMORY': '1',
+    # No transcript under `~/.claude/projects/` unless `claude_agent_keep_transcripts` asks for one: a session is sent
+    # its history, so nothing reads it back (verified: with this, Claude Code writes none).
+    'CLAUDE_CODE_SKIP_PROMPT_HISTORY': '1',
+    # No telemetry. `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` turns it off too; this is its documented opt-out.
+    'DISABLE_TELEMETRY': '1',
     'DISABLE_AUTO_COMPACT': '1',
     'DISABLE_COMPACT': '1',
     # Pydantic AI retries a failed request itself, as `max_retries` says (verified: with this, a 529 is sent once).
@@ -154,29 +171,6 @@ class _Tool(BaseModel):
     name: str
     description: str = ''
     input_schema: dict[str, JsonValue]
-
-    @field_validator('input_schema')
-    @classmethod
-    def _local_references_only(cls, schema: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        """The Agent SDK validates tool arguments with `jsonschema`, which fetches a schema's remote references."""
-        if remote := sorted(_remote_references(schema)):
-            raise ValueError(f'A tool schema can only reference its own definitions, not {", ".join(remote)}.')
-        return schema
-
-
-_REFERENCE_KEYS = frozenset({'$ref', '$dynamicRef', '$recursiveRef'})
-
-
-def _remote_references(schema: JsonValue) -> Iterator[str]:
-    if isinstance(schema, dict):
-        for key, value in schema.items():
-            if key in _REFERENCE_KEYS and isinstance(value, str) and not value.startswith('#'):
-                yield value
-            else:
-                yield from _remote_references(value)
-    elif isinstance(schema, list):
-        for item in schema:
-            yield from _remote_references(item)
 
 
 class _TextBlock(BaseModel):
@@ -244,6 +238,8 @@ class _MessagesRequest(BaseModel):
     stream: bool = False
     inherit_mcp_servers: bool | list[str] = False
     """`claude_agent_inherit_mcp_servers`, from its header: the user's own MCP servers Claude Code may bring."""
+    keep_transcripts: bool = False
+    """`claude_agent_keep_transcripts`, from its header."""
 
     @property
     def calls_tools(self) -> bool:
@@ -287,6 +283,7 @@ class _SessionConfig:
     effort: EffortLevel | None
     max_tokens: int
     inherit_mcp_servers: str
+    keep_transcripts: bool
 
     @classmethod
     def of(cls, request: _MessagesRequest) -> _SessionConfig:
@@ -300,6 +297,7 @@ class _SessionConfig:
             effort=request.output_config.effort if request.output_config else None,
             max_tokens=request.max_tokens,
             inherit_mcp_servers=json.dumps(request.inherited_servers),
+            keep_transcripts=request.keep_transcripts,
         )
 
 
@@ -460,6 +458,8 @@ class _Session:
     """The configured names of the user's own MCP servers the session offers."""
     pending_results: list[ToolResultBlock] = field(default_factory=list[ToolResultBlock])
     """Results of Claude Code's own tool calls that came after the response with the call had ended."""
+    system_prompt_file: str = field(init=False)
+    """The file Claude Code reads the system prompt from, which is removed when the session closes."""
 
     def result(self, tool_use_id: str) -> asyncio.Future[dict[str, JsonValue]]:
         if (future := self.results.get(tool_use_id)) is None:
@@ -504,12 +504,26 @@ class _Session:
             if isinstance(block, ToolResultBlock) and block.tool_use_id in self.external_calls
         ]
 
-    def tool(self, tool: _Tool) -> SdkMcpTool[dict[str, JsonValue]]:
-        async def call(arguments: dict[str, JsonValue]) -> dict[str, JsonValue]:
-            tool_use_id = self.claims[_claim_key(f'{_TOOL_PREFIX}{tool.name}', arguments)].pop(0)
-            return await self.result(tool_use_id)
+    def server(self, tools: list[_Tool]) -> McpSdkServerConfig:
+        """The agent's tools as an MCP server, which hands each call to the agent to run and validate.
 
-        return SdkMcpTool(name=tool.name, description=tool.description, input_schema=tool.input_schema, handler=call)
+        Not the Agent SDK's `create_sdk_mcp_server`, which validates arguments itself with `jsonschema`: that
+        fetches a schema's remote references, and a `pattern` can take it exponential time.
+        """
+        listed = ListToolsResult(
+            tools=[Tool(name=tool.name, description=tool.description, input_schema=tool.input_schema) for tool in tools]
+        )
+
+        async def list_tools(ctx: ServerRequestContext, params: PaginatedRequestParams | None) -> ListToolsResult:
+            return listed
+
+        async def call_tool(ctx: ServerRequestContext, params: CallToolRequestParams) -> CallToolResult:
+            arguments = params.arguments or {}
+            tool_use_id = self.claims[_claim_key(f'{_TOOL_PREFIX}{params.name}', arguments)].pop(0)
+            return CallToolResult.model_validate(await self.result(tool_use_id))
+
+        server = Server(_MCP_SERVER, on_list_tools=list_tools, on_call_tool=call_tool)
+        return McpSdkServerConfig(type='sdk', name=_MCP_SERVER, instance=server)
 
     def continuation(self, messages: list[_Message]) -> _Message | None:
         """The new user message, when `messages` is the session's history followed by one; otherwise `None`."""
@@ -566,11 +580,42 @@ class _Session:
                 return
         raise ClaudeCodeExited()
 
+    async def write_system_prompt(self) -> SystemPromptFile:
+        """The system prompt in a file only the user can read, not in Claude Code's arguments.
+
+        Other users can read a process's arguments, and Linux limits one argument to 128 KiB.
+        """
+        self.system_prompt_file = path = await anyio.to_thread.run_sync(_write_private_file, self.config.system_prompt)
+        return SystemPromptFile(type='file', path=path)
+
     async def close(self) -> None:
         self.broken = True
         for future in self.results.values():
             future.cancel()
-        await self.client.disconnect()
+        try:
+            await self.client.disconnect()
+        finally:
+            await self.remove_system_prompt()
+
+    async def remove_system_prompt(self) -> None:
+        # Shielded, so a cancelled scope, like Prefect's task timeout, doesn't leave the prompt on disk.
+        with anyio.CancelScope(shield=True):
+            await anyio.Path(self.system_prompt_file).unlink(missing_ok=True)
+
+
+def _session_env(config: _SessionConfig) -> dict[str, str]:
+    env = {**_ENV, 'CLAUDE_CODE_MAX_OUTPUT_TOKENS': str(config.max_tokens)}
+    if config.keep_transcripts:
+        del env['CLAUDE_CODE_SKIP_PROMPT_HISTORY']
+    return env
+
+
+def _write_private_file(text: str) -> str:
+    # `mkstemp` creates the file readable and writable by the user alone.
+    fd, path = tempfile.mkstemp(prefix='pydantic-ai-claude-agent-', suffix='.txt')
+    with os.fdopen(fd, 'w', encoding='utf-8') as file:
+        file.write(text)
+    return path
 
 
 def _claim_key(tool_name: str, arguments: Mapping[str, object]) -> str:
@@ -622,16 +667,20 @@ class ClaudeCodeSessions:
             await self.release_lease()
 
     def _client_options(
-        self, session: _Session, request: _MessagesRequest, disallowed_tools: list[str]
+        self,
+        session: _Session,
+        request: _MessagesRequest,
+        disallowed_tools: list[str],
+        system_prompt: SystemPromptFile,
     ) -> ClaudeAgentOptions:
         config = session.config
-        server = create_sdk_mcp_server(_MCP_SERVER, tools=[session.tool(tool) for tool in request.callable_tools])
+        server = session.server(request.callable_tools)
         hooks = [HookMatcher(matcher=f'^{_TOOL_PREFIX}', hooks=[session.pre_tool_use])]
         if request.inherited_servers:
             hooks.append(HookMatcher(matcher=f'^{MCP_PREFIX}', hooks=[session.pre_external_tool_use]))
         return ClaudeAgentOptions(
             model=config.model,
-            system_prompt=config.system_prompt,
+            system_prompt=system_prompt,
             tools=[],
             mcp_servers={_MCP_SERVER: server},
             # Only `claude_agent_inherit_mcp_servers` lets Claude Code bring the user's own MCP servers and connectors.
@@ -647,7 +696,7 @@ class ClaudeCodeSessions:
             cli_path=self.options.cli_path,
             cwd=self.options.cwd,
             client_app=f'pydantic-ai/{__version__}',
-            env={**_ENV, 'CLAUDE_CODE_MAX_OUTPUT_TOKENS': str(config.max_tokens)},
+            env=_session_env(config),
         )
 
     async def _find_user_mcp_servers(self) -> dict[str, str]:
@@ -691,9 +740,14 @@ class ClaudeCodeSessions:
     async def _start(self, request: _MessagesRequest) -> _Session:
         session = _Session(config=_SessionConfig.of(request), loop=asyncio.get_running_loop())
         disallowed_tools = await self._inherited_servers(session, request.inherited_servers)
-        options = self._client_options(session, request, disallowed_tools)
-        transport = self.transport_factory(options) if self.transport_factory is not None else None
-        session.client = ClaudeSDKClient(options=options, transport=transport)
+        system_prompt = await session.write_system_prompt()
+        try:
+            options = self._client_options(session, request, disallowed_tools, system_prompt)
+            transport = self.transport_factory(options) if self.transport_factory is not None else None
+            session.client = ClaudeSDKClient(options=options, transport=transport)
+        except BaseException:
+            await session.remove_system_prompt()
+            raise
         try:
             await session.client.connect()
             if request.inherited_servers:
@@ -895,10 +949,15 @@ class ClaudeCodeTransport(httpx2.AsyncBaseTransport):
             body = _MessagesRequest.model_validate_json(await request.aread())
         except ValidationError as e:
             return _error_response(400, 'invalid_request_error', f"Claude Code can't serve this request: {e}")
-        # `ClaudeAgentModel` streams every request, and a request's history ends with the user's turn.
-        assert body.stream and body.messages[-1].role == 'user'
+        if not body.stream:
+            # Only `ClaudeAgentModel` streams every request, so this is another model given a `ClaudeAgentProvider`.
+            message = 'Claude Code only streams: use `ClaudeAgentModel` with a `ClaudeAgentProvider`.'
+            return _error_response(400, 'invalid_request_error', message, retry=False)
+        # A request's history ends with the user's turn.
+        assert body.messages[-1].role == 'user'
         if (inherit := request.headers.get(INHERIT_MCP_SERVERS_HEADER)) is not None:
             body.inherit_mcp_servers = _inherit_ta.validate_json(inherit)
+        body.keep_transcripts = KEEP_TRANSCRIPTS_HEADER in request.headers
 
         try:
             session, kept = await self.sessions.open(request.headers.get(CONVERSATION_HEADER), body)

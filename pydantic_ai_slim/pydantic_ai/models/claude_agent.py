@@ -9,6 +9,7 @@ from typing import Literal, cast
 from typing_extensions import override
 
 from .. import usage
+from .._framing import noting_transport_tags
 from ..exceptions import UnsupportedSettingWarning
 from ..messages import ModelMessage, ModelResponse
 from ..profiles import ModelProfileSpec
@@ -18,11 +19,15 @@ from . import ModelRequestParameters
 try:
     from anthropic.types.beta import BetaCompactionConfigParam
 
-    from ..providers._claude_agent_sessions import CONVERSATION_HEADER, INHERIT_MCP_SERVERS_HEADER
+    from ..providers._claude_agent_sessions import (
+        CONVERSATION_HEADER,
+        INHERIT_MCP_SERVERS_HEADER,
+        KEEP_TRANSCRIPTS_HEADER,
+    )
     from ..providers.claude_agent import ClaudeAgentProvider
     from .anthropic import AnthropicModel, AnthropicModelName, AnthropicModelSettings
     from .anthropic._request_params import PreparedMessagesCreate
-except ImportError as _import_error:  # pragma: no cover
+except ImportError as _import_error:
     raise ImportError(
         'Please install the `anthropic` and `claude-agent-sdk` packages to use the Claude Agent model, '
         'you can use the `claude-agent` optional group — `pip install "pydantic-ai-slim[claude-agent]"`'
@@ -40,6 +45,10 @@ knobs, apart from those `AnthropicModel` already reports or rejects because the 
 """
 
 
+_CLAUDE_CODE_TAGS = ('system-reminder',)
+"""The tags Claude Code adds to a request in its own voice: copies in text from a user, a tool or a file get a note."""
+
+
 class ClaudeAgentModelSettings(AnthropicModelSettings, total=False):
     """Settings used for a Claude Agent model request."""
 
@@ -53,6 +62,14 @@ class ClaudeAgentModelSettings(AnthropicModelSettings, total=False):
     [`NativeToolCallPart`][pydantic_ai.messages.NativeToolCallPart] and a
     [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart], as with Anthropic's own MCP connector.
     Defaults to `False`: Claude Code offers only the agent's own tools.
+    """
+
+    claude_agent_keep_transcripts: bool
+    """Let Claude Code keep each session's transcript, as it does for any Claude Code session.
+
+    Claude Code then writes it in its configuration directory, where it shows up in `claude --resume`. Defaults to
+    `False`: Pydantic AI sends each session the history it needs, so nothing reads the transcript back, and an agent
+    that makes many requests leaves no files behind.
     """
 
 
@@ -115,6 +132,17 @@ class ClaudeAgentModel(AnthropicModel):
         if provider == 'claude-agent':
             provider = ClaudeAgentProvider()
         super().__init__(model_name, provider=provider, profile=profile, settings=settings)
+
+    @override
+    def prepare_messages(
+        self,
+        messages: list[ModelMessage],
+        model_request_parameters: ModelRequestParameters | None = None,
+    ) -> list[ModelMessage]:
+        # Claude Code adds `<system-reminder>` blocks of its own after the request leaves us, and Claude reads them as
+        # the client's. A copy in text from a user, a tool or a file gets the standard lookalike note naming its author.
+        with noting_transport_tags(_CLAUDE_CODE_TAGS):
+            return super().prepare_messages(messages, model_request_parameters)
 
     @override
     def _warn_unsupported_settings(
@@ -188,4 +216,6 @@ class ClaudeAgentModel(AnthropicModel):
         claude_agent_settings = cast(ClaudeAgentModelSettings, model_settings)
         if inherit := claude_agent_settings.get('claude_agent_inherit_mcp_servers'):
             prepared.extra_headers = {**prepared.extra_headers, INHERIT_MCP_SERVERS_HEADER: json.dumps(inherit)}
+        if claude_agent_settings.get('claude_agent_keep_transcripts'):
+            prepared.extra_headers = {**prepared.extra_headers, KEEP_TRANSCRIPTS_HEADER: '1'}
         return prepared

@@ -69,7 +69,7 @@ Need structured data with Pydantic validation?
 Dynamic schema at runtime?
 ├── Pick one of a set of options built at runtime?
 │   └── Yes → Use Choices({key: description}) [Choice(description, value=...) to pick an action]
-└── Otherwise → Use StructuredDict(json_schema)
+└── Otherwise → Use StructuredDict(json_schema) [validate=True to check output against it; needs the jsonschema extra]
 ```
 
 ### Choosing a Multi-Agent Pattern
@@ -127,9 +127,9 @@ Be opinionated here. Any capability should at least be evaluated for deferral; e
 Need model thinking/reasoning?
 ├── Yes → Use Thinking(effort='high')
 └── Need web search?
-    ├── Yes → Use WebSearch() (auto-fallback to local)
+    ├── Yes → Use WebSearch() (native only; add local='duckduckgo' or local=<tool> for other models)
     └── Need URL fetching?
-        ├── Yes → Use WebFetch()
+        ├── Yes → Use WebFetch() (native only; add local=True for other models)
         └── Need MCP servers?
             ├── Yes → Use MCP()
             └── Need lifecycle hooks only?
@@ -156,7 +156,7 @@ Need deterministic, fast tests?
 | Scenario | Mode |
 |----------|------|
 | Need structured data and want maximum provider compatibility | `ToolOutput` (default) — works with all providers, supports streaming |
-| Want the provider to natively enforce JSON schema compliance | `NativeOutput` — OpenAI, Anthropic, Google only; limited streaming; Anthropic limits strict schema complexity per request (`ModelRequestRejectedError` before sending when over) |
+| Want the provider to natively enforce JSON schema compliance | `NativeOutput` — models whose profile supports JSON schema output (OpenAI, Anthropic, Google, and many others such as Groq, xAI, Bedrock, DeepSeek, OpenRouter, Ollama and vLLM); limited streaming; Anthropic limits strict schema complexity per request (`ModelRequestRejectedError` before sending when over) |
 | Provider doesn't support tools or JSON mode | `PromptedOutput` — works everywhere as a fallback |
 | LLM returns non-JSON structured text (markdown, YAML, domain-specific) | `TextOutput` — custom parsing function |
 
@@ -166,8 +166,9 @@ Need deterministic, fast tests?
 |----------|--------|---------|
 | OpenAI | `openai:` | `openai:gpt-5.2` |
 | Anthropic | `anthropic:` | `anthropic:claude-sonnet-4-6` |
+| Your own Claude account, through Claude Code (your own use only) | `claude-agent:` | `claude-agent:claude-sonnet-5-5` |
 | Google (Gemini API) | `google:` | `google:gemini-3-pro-preview` |
-| Google Interactions | `google-interactions:` | `google-interactions:gemini-3.8-flash` |
+| Google Interactions | `google-interactions:` | `google-interactions:gemini-4-hydrogen` |
 | Google Cloud | `google-cloud:` | `google-cloud:gemini-3-pro-preview` |
 | Groq | `groq:` | `groq:llama-3.3-70b-versatile` |
 | Mistral | `mistral:` | `mistral:mistral-large-latest` |
@@ -198,6 +199,8 @@ Need deterministic, fast tests?
 
 For GitHub Copilot device login, use `GitHubCopilotOAuthFlow(client_id=...)` from `pydantic_ai.providers.github_copilot`. Call `start()`, display the returned `verification_uri` and `user_code`, then await `wait_for_authorization()`. Pass its `access_token` to `GitHubCopilotProvider(api_key=...)`. The application must have device flow enabled; GitHub authorization does not establish Copilot entitlement or acceptance of that application's token. Browser opening, credential storage, and renewal stay application-owned. See the [Copilot provider guide](https://pydantic.dev/docs/ai/models/github-copilot/#device-login).
 
+To run an agent on your own Claude subscription instead of an API key, use the `claude-agent:` prefix or `ClaudeAgentModel` from `pydantic_ai.models.claude_agent`, with the `claude-agent` extra. You sign in to Claude Code once with `claude auth login`; Pydantic AI never reads, stores or forwards those credentials. It is for your own use only: Anthropic doesn't let developers offer Claude subscription login in their products, so use `anthropic:` with an API key for anything you offer to other people. See the [Claude Agent guide](https://pydantic.dev/docs/ai/models/claude-agent/).
+
 To let the users of an open-source or local app run it on their own ChatGPT plan, use `OpenAIChatGPTOAuthFlow(app_name=..., host_id=...)` from `pydantic_ai.providers.openai_chatgpt`: open `authorization_url()` in the browser and await `exchange_code_from_callback()`, which listens on `http://127.0.0.1:1455/auth/callback`. Persist the returned credentials, including the issued `client_id` that later sign-ins pass back, and give them to `OpenAIChatGPTProvider` with an `OpenAIResponsesModel`. Credentials without plan usage (`plan_usage_granted` is `False`) are refused. See the [ChatGPT plan usage guide](https://pydantic.dev/docs/ai/models/openai-chatgpt/).
 
 ### Tool Decorator Comparison
@@ -215,10 +218,10 @@ To let the users of an open-source or local app run it on their own ChatGPT plan
 | `Thinking` | Model thinking/reasoning at configurable effort | Yes |
 | `Hooks` | Decorator-based lifecycle hook registration | No |
 | `RaiseContentFilterError` | Raises `ContentFilterError` for model responses with `finish_reason='content_filter'` | Yes |
-| `WebSearch` | Web search — native when supported, local fallback | Yes |
-| `WebFetch` | URL fetching — native when supported, custom fallback | Yes |
+| `WebSearch` | Web search — native only by default; `local='duckduckgo'`, `local=True` or a tool adds a local fallback for other models | Yes |
+| `WebFetch` | URL fetching — native only by default; `local=True` or a tool adds a local fallback for other models | Yes |
 | `ImageGeneration` | Image generation — native when supported, direct fallback via an image model name or `ImageGenerator` | Yes |
-| `MCP` | MCP server — native when supported, direct connection | Yes |
+| `MCP` | MCP server — runs the server locally by default; `native=True` uses the provider's MCP tool where supported | Yes |
 | `LocalWorkspace` | A `ctx.workspace` on this machine (host subprocesses and files, no isolation); `read_only=True` refuses commands and changes; `authority='user'` or `'none'` marks its files as not the operator's, `path_authority={path: level}` per directory or file | Yes |
 | `FileUnderstanding` | Replaces files the serving model's profile rejects with descriptions written by `fallback_subagent_model`, judged per attempt (each `ModelFallback` candidate by its own profile) | Yes |
 | `PrepareTools` | Filters or modifies tool definitions per step | No |
@@ -227,6 +230,8 @@ To let the users of an open-source or local app run it on their own ChatGPT plan
 | `Toolset` | Wraps an `AbstractToolset` | No |
 | `ProcessHistory` | Wraps a history processor function — a thin wrapper over the `before_model_request` hook | No |
 | `ModelFallback` | Attempts other models when a request fails or its response is rejected | Yes |
+| `RetryOnModelErrors` | Retries the same model on rate limits, overloaded or unavailable models, 5xx and connection errors, with backoff | Yes |
+| `Caching` | Prompt caching across providers; several providers cache nothing without it | Yes |
 | `BatchModelRequests` | Sends model requests through the OpenAI, Anthropic or Gemini batch API at batch prices; runs started together share batches | Yes |
 
 ### When to Use Each Agent Method
