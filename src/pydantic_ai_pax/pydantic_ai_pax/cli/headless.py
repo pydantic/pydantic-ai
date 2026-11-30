@@ -2,7 +2,7 @@
 
 import os
 import sys
-from collections.abc import AsyncGenerator, Collection
+from collections.abc import AsyncGenerator, Collection, Sequence
 from contextlib import asynccontextmanager
 
 from anyio import CancelScope
@@ -48,13 +48,15 @@ async def run_headless(
     session_id: str | None = None,
     fork_session: bool = False,
     only_plugins: Collection[str] | None = None,
+    launch_plugins: Sequence[str] = (),
 ) -> int:
     """Print only the final answer; preserve sessions and report failures on stderr.
 
     `resume_from` imports the `resume` session from Claude Code or Codex first.
 
     A supplied `agent` runs without any plugins, like `chat(..., load_plugins=False)`.
-    `resume`, `session_id`, `fork_session`, and `only_plugins` work as for `chat`, except that `resume` needs an ID.
+    `resume`, `session_id`, `fork_session`, `only_plugins`, and `launch_plugins` work as for `chat`, except that
+    `resume` needs an ID.
     """
     if resume == '':
         # The browser needs a terminal, which a headless run has none of.
@@ -80,6 +82,7 @@ async def run_headless(
             headless=True,
             load_plugins=load_plugins,
             only_plugins=only_plugins,
+            launch_plugins=launch_plugins,
         )
         # Nobody is asked in a headless run, so a folder you never decided about stays untrusted.
         if (notice := undecided_notice(shell.session.trust)) is not None:
@@ -121,10 +124,10 @@ async def run_headless(
 
 
 async def _load_plugins(loader: SessionPlugins[None]) -> None:
-    """Load every enabled plugin but `ask_user`, skipping one that a plugin loaded before it includes."""
+    """Load every enabled or launched plugin but `ask_user`, skipping one that a plugin loaded before it includes."""
     # Skip before activation, even when a saved declaration overrides the built-in.
     for entry in loader.entries():
-        if entry.declaration.enabled and entry.name != 'ask_user':
+        if loader.wanted(entry) and entry.name != 'ask_user':
             # Read afresh: a plugin loaded earlier in this loop may include this one.
             current = next(other for other in loader.entries() if other.name == entry.name)
             if current.included_in is None:

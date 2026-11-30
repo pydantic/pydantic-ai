@@ -33,7 +33,13 @@ SCANNER = PluginSettings(id='scanner', factory='tests.pax.own_plugin_fixture:Sca
 ASK_USER = PluginSettings(id='ask_user', factory='pydantic_ai_pax.builtin_plugins.ask_user_menu')
 
 
-async def _start(store: SettingsStore, *, keys: str = '', only_plugins: frozenset[str] | None = None) -> str:
+async def _start(
+    store: SettingsStore,
+    *,
+    keys: str = '',
+    only_plugins: frozenset[str] | None = None,
+    launch_plugins: tuple[str, ...] = (),
+) -> str:
     output = io.StringIO()
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
         pipe.send_text(f'{keys}/exit\r')
@@ -44,6 +50,7 @@ async def _start(store: SettingsStore, *, keys: str = '', only_plugins: frozense
             store=store,
             builtin_plugins=(ASK_USER,),
             only_plugins=only_plugins,
+            launch_plugins=launch_plugins,
         )
     return output.getvalue()
 
@@ -138,6 +145,40 @@ class TestMinimal:
         assert 'scanner: tests.pax.own_plugin_fixture:Scanner (enabled, loaded)' in after
         assert [saved.enabled for saved in store.plugins()] == [True]
 
+    async def test_a_launch_plugin_loads_under_the_limit(self, tmp_path: Path) -> None:
+        # `pax --minimal -x scanner`: minimal plus scanner, which stays disabled in the store.
+        store = SettingsStore(tmp_path / 'config.db')
+        store.save_plugin(SCANNER.model_copy(update={'enabled': False}))
+        text = await _start(
+            store, keys='/plugins list\r', only_plugins=frozenset({'ask_user'}), launch_plugins=('scanner',)
+        )
+        assert 'Plugin scanner: tools port_scan, whois' in text
+        assert 'scanner: tests.pax.own_plugin_fixture:Scanner (disabled, loaded for this launch)' in text
+        assert [saved.enabled for saved in store.plugins()] == [False]
+
+    def test_a_launch_plugin_is_not_held_off_so_the_project_s_own_still_needs_approval(self, tmp_path: Path) -> None:
+        # A held-off copy of the project's declaration would pass for an approved one, which `-x` never loads.
+        pinned = SCANNER.model_copy(update={'id': 'pinned'})
+        process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'), only=(), launch=['pinned'])
+        with pytest.raises(ValueError, match='pinned: declared by the project'):
+            process.check_launch({'pinned': pinned}, console=Console(file=io.StringIO()))
+
+    def test_flag_with_plugin_flag_is_minimal_plus_that_plugin(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        argv = ['pax', '--database', str(tmp_path / 'config.db'), '--minimal', '-x', 'scanner']
+        monkeypatch.setattr('sys.argv', argv)
+        seen: list[object] = []
+
+        async def fake_chat(
+            *_: object, only_plugins: frozenset[str] | None, launch_plugins: list[str], **__: object
+        ) -> None:
+            seen.append((only_plugins, launch_plugins))
+
+        monkeypatch.setattr('pydantic_ai_pax.app.chat', fake_chat)
+        cli.run()
+        assert seen == [(MINIMAL_PLUGINS, ['scanner'])]
+
     async def test_enabling_a_held_off_built_in_saves_nothing(self, tmp_path: Path) -> None:
         store = SettingsStore(tmp_path / 'config.db')
         text = await _start(store, keys='/plugins enable ask_user\r/plugins list\r', only_plugins=frozenset())
@@ -210,7 +251,9 @@ class TestMinimal:
         cli.run()
         assert seen == [{*MINIMAL_PLUGINS, 'web'}]
 
-    @pytest.mark.parametrize('other', [['--agent', 'pydantic_ai:Agent'], ['--update'], ['config']])
+    @pytest.mark.parametrize(
+        'other', [['--agent', 'pydantic_ai:Agent'], ['--update'], ['config'], ['acp'], ['--login']]
+    )
     def test_flag_refuses_what_loads_no_plugins(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], other: list[str]
     ) -> None:
