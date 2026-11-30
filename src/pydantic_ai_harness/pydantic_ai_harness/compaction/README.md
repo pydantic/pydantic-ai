@@ -665,11 +665,11 @@ the history, matching the run the result came in, the tool call ID and the tool 
 history the run was given that this store never saw, or an external call's result passed back in
 `DeferredToolResults`, counts toward `ResetNotice.unlogged_tool_calls`, and the default notice then
 says that some of the cleared calls are not in the log, so a call the model can't find there may
-still have run. The work log's own `search_work_log` and `read_work_log` calls are left out. The
-check reads the whole log once, through `WorkLog`'s `count_unlogged` durable operation, and only
-when the reset clears a tool call. When the log can't be read, every cleared call counts: when no
-conversation ID is known, or when `compact_now` runs with a `WorkspaceWorkLogStore` that keeps logs
-in the run's workspace, since there is no run.
+still have run. The work log's own `search_work_log` and `read_work_log` calls, and calls that were
+denied and never ran, are left out. The check reads the whole log once, through `WorkLog`'s
+`count_unlogged` durable operation, and only when the reset clears a tool call. When the log can't
+be read, every cleared call counts: when no conversation ID is known, or when `compact_now` runs
+with a `WorkspaceWorkLogStore` that keeps logs in the run's workspace, since there is no run.
 
 The notice is a `ResetNoticePart`, an instruction
 [capability part](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) in the application's voice, like a [receipt](#compaction-receipts): the model gets it as a mid-conversation system message, and a later compaction or summary doesn't take it for the user's words. Its

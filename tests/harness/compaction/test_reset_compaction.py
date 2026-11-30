@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from typing_extensions import TypedDict
 
 import pydantic_ai_harness
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, RunContext, Tool
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import AbstractCapability
@@ -298,6 +298,32 @@ async def _external(work_log: WorkLog[None]) -> list[ModelMessage]:
     return resumed.all_messages()
 
 
+def delete_file(path: str) -> str:
+    return f'deleted {path}'
+
+
+async def _denied(work_log: WorkLog[None]) -> list[ModelMessage]:
+    """A call the user denied, on the same store: it never ran, so the log has nothing to hold for it."""
+    script = Script(
+        [
+            ModelResponse(parts=[ToolCallPart('delete_file', {'path': 'a.txt'}, tool_call_id='a1')]),
+            ModelResponse(parts=[TextPart('Not deleted.')]),
+        ]
+    )
+    agent = Agent(
+        script.model(),
+        deps_type=type(None),
+        tools=[Tool(delete_file, requires_approval=True)],
+        output_type=[str, DeferredToolRequests],
+        capabilities=[work_log],
+    )
+    paused = await agent.run('Delete a.txt.', conversation_id=_CONVERSATION)
+    resumed = await agent.run(
+        message_history=paused.all_messages(), deferred_tool_results=DeferredToolResults(approvals={'a1': False})
+    )
+    return resumed.all_messages()
+
+
 async def _output_tool(work_log: WorkLog[None]) -> list[ModelMessage]:
     """An earlier run on the same store ended with an output tool call."""
     script = Script([ModelResponse(parts=[ToolCallPart('final_result', {'city': 'Paris'}, tool_call_id='o1')])])
@@ -312,7 +338,7 @@ class _CoverageCase:
     history: Callable[[WorkLog[None]], Awaitable[list[ModelMessage]]]
     """Prepares the store, then returns the history the reset run continues."""
     logged: bool
-    """Whether the log holds every call the reset clears."""
+    """Whether the log holds every call the reset clears that ran or got a result from elsewhere."""
 
 
 _COVERAGE_CASES = [
@@ -322,6 +348,7 @@ _COVERAGE_CASES = [
     _CoverageCase('native-recorded', _native_recorded, logged=True),
     _CoverageCase('native-imported', _native_imported, logged=False),
     _CoverageCase('external-result', _external, logged=False),
+    _CoverageCase('denied', _denied, logged=True),
     _CoverageCase('output-tool', _output_tool, logged=True),
 ]
 
