@@ -42,6 +42,12 @@ to integrate another engine without importing Pydantic AI internals.
 Harness workspace capabilities such as `Coder`, `Shell`, and `FileSystem` also run inside a durable agent; the
 [workspace guide](../workspace.md#durable-execution) shows how, and what works on each engine.
 
+!!! note "Realtime sessions"
+    A [realtime session](../realtime/overview.md) can't run in workflow code: its live provider
+    connection can't be recorded or replayed, so the engines in Pydantic AI and Pydantic AI Harness
+    refuse it, and its browser-call signaling, with a [`UserError`][pydantic_ai.exceptions.UserError].
+    Open the session outside the workflow; see [Realtime deployment: durable execution](../realtime/deployment.md#durable-execution).
+
 ## Enqueueing and emitting from a durable unit
 
 When an engine runs a tool call or a capability's [durable operation](../capabilities/custom.md#durable-capability-operations) in a durable unit, the unit's recorded result carries what it enqueued with [`ctx.enqueue()`][pydantic_ai.tools.RunContext.enqueue] and emitted with [`ctx.emit()`][pydantic_ai.tools.RunContext.emit]. Code in the workflow queues those messages when the unit completes, on the first run and again on every replay, so a replayed run sees the same messages as the run that recorded them. Events work the same way, except on a first run where the engine runs the unit in the run's own process (DBOS, Prefect, and the in-process [harness](../harness/index.md) engines): there, an event is still delivered live while the unit runs, as outside durable execution, and isn't emitted again when the unit completes. A replay, a cache hit, or a unit that runs on another worker, such as a Temporal activity, emits the recorded events when the unit completes. A message a tool enqueues still goes next to that tool's result. A tool that runs in workflow code doesn't need this: for example, a DBOS function tool, or a tool with `durable=False` (see below). Its calls reach the run directly.

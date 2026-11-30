@@ -518,6 +518,11 @@ Gotchas:
 - Delivered results skip tool-result/tool-error hooks; an unexpected tool failure shows the model only the error type.
 - Sequential tools and realtime sessions run normally. A tool's `ctx.enqueue()` inside its durable
   activity, step or task is queued when the tool finishes (on replay too), not while it runs.
+- A run that executes tools sequentially (AWS Lambda in every durable run, Absurd and pgtask by default,
+  DBOS with a workspace attached and no child-workflow toolsets) runs background tools in the foreground,
+  gives the model no background instructions, and emits one `UserWarning` per run naming the affected tools.
+  With DBOS child-workflow toolsets, every other tool is marked `sequential` and runs in the foreground with
+  no warning.
 
 ## See also
 
