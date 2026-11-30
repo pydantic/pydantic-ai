@@ -311,9 +311,9 @@ with workflow.unsafe.imports_passed_through():
 # at module import time (e.g. module-level construction of `TemporalAgent`).
 warnings.filterwarnings('ignore', message='`TemporalAgent` is deprecated', category=PydanticAIDeprecationWarning)
 
+# No `xdist_group`: see `temporal_env` in `conftest.py`.
 pytestmark = [
     pytest.mark.vcr,
-    pytest.mark.xdist_group(name='temporal-durability'),
     pytest.mark.filterwarnings(
         'ignore:`TemporalAgent` is deprecated:pydantic_ai._warnings.PydanticAIDeprecationWarning'
     ),
