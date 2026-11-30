@@ -7,11 +7,11 @@ Keep the tool list the model sees fixed while the tools behind it are many or ch
 ```mermaid
 flowchart TB
     accTitle: Tool Bridge: three fixed tools in front of many
-    accDescr: The model sees ToolBridge's three dispatcher tools, tool_search, tool_describe and tool_call, plus the native tools. tool_search and tool_describe return the bridged tools' names, descriptions and schemas, and tool_call runs a bridged tool by name through the same validation and hooks as a direct call. Native tools, such as tools that need approval, tools with a tool_kind and code-execution tools, are called directly.
+    accDescr: The model sees ToolBridge's three dispatcher tools, tool_search, tool_describe and tool_call, plus the tools it doesn't bridge. tool_search and tool_describe return the bridged tools' names, descriptions and schemas, and tool_call runs a bridged tool by name through the same validation and hooks as a direct call. Tools not bridged, such as tools the tools option doesn't select, tools that need approval, tools with a tool_kind and code-execution tools, are called directly.
     model(["model"])
     bridge["ToolBridge()<br/>tool_search, tool_describe,<br/>tool_call"]:::capability
-    bridged["bridged tools<br/>such as MCP servers' tools"]:::external
-    native["native tools<br/>approval, tool_kind,<br/>code execution"]
+    bridged["bridged tools<br/>the agent's tools,<br/>MCP servers' tools"]
+    native["tools not bridged<br/>not selected, approval,<br/>tool_kind, code execution"]
     model <-->|"tool call, result"| bridge
     bridge -->|"tool_call(name, args_json)"| bridged
     model <-->|"called directly"| native
