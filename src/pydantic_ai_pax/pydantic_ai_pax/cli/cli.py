@@ -29,6 +29,8 @@ _RELAUNCH_WORKTREE = 'CLAI_RELAUNCH_WORKTREE'
 """Carries a removable checkout's launch `HEAD` across `/update`; an environment variable, so older builds ignore it."""
 _RELAUNCH_WORKSPACE = 'CLAI_RELAUNCH_WORKSPACE'
 """Carries across `/update` the directory a terminal session moved to, so the new build's session starts there."""
+_RELAUNCH_ONLY = 'CLAI_RELAUNCH_ONLY'
+"""Carries across `/update` the plugins a `--minimal` launch may load, one per line, with those enabled since."""
 _RELAUNCH_WEB = 'CLAI_RELAUNCH_WEB'
 """Carries the web UI's port and token across `/update`, so its open pages reconnect.
 
@@ -172,13 +174,17 @@ def run(*, splash: Splash | None = None) -> None:
     _launch(args, parser, splash)
 
 
-def _only_plugins(args: argparse.Namespace) -> frozenset[str] | None:
-    """The plugins a `--minimal` launch loads, with `web` when it serves the web UI; `None` loads every enabled one."""
+def _only_plugins(args: argparse.Namespace, *, handed_over: str | None) -> frozenset[str] | None:
+    """The plugins a `--minimal` launch loads, with `web` when it serves the web UI; `None` loads every enabled one.
+
+    `handed_over` is what the build before `/update` let in since its own launch, as `_RELAUNCH_ONLY` holds it.
+    """
     if not args.minimal:
         return None
     from pydantic_ai_pax.config.builtins import MINIMAL_PLUGINS
 
-    return MINIMAL_PLUGINS | {'web'} if args.web else MINIMAL_PLUGINS
+    only = MINIMAL_PLUGINS | {'web'} if args.web else MINIMAL_PLUGINS
+    return only | {name for name in (handed_over or '').splitlines() if name}
 
 
 def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: Splash | None) -> None:
@@ -200,6 +206,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
     relaunched = os.environ.pop(_RELAUNCH_WORKTREE, None)  # Popped so tools and later launches never see it.
     served = _web_handoff(os.environ.pop(_RELAUNCH_WEB, None))  # Likewise, and the model never reads the token.
     moved_to = os.environ.pop(_RELAUNCH_WORKSPACE, None)
+    handed_only = os.environ.pop(_RELAUNCH_ONLY, None)
     worktree = launched = None
     try:
         store = SettingsStore(args.database)
@@ -228,7 +235,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
             agent_model=agent is not None and agent.model is not None and not model,
         )
         settings = settings_for(project)
-        only_plugins = _only_plugins(args)
+        only_plugins = _only_plugins(args, handed_over=handed_only)
         if args.prompt is not None:
             from pydantic_ai_pax.cli.headless import run_headless
 
@@ -399,6 +406,9 @@ def _relaunch(args: argparse.Namespace, relaunch: 'Relaunch', *, launched: 'Work
     _remember_worktree(_hand_over_workspace(relaunch.workspace, launched))
     if relaunch.web is not None:
         os.environ[_RELAUNCH_WEB] = f'{relaunch.web.port} {relaunch.web.token}'
+    if relaunch.only_plugins is not None:
+        # Kept through `/update` as through `/reload`: a plugin enabled meanwhile, such as `web` for `/web`.
+        os.environ[_RELAUNCH_ONLY] = '\n'.join(sorted(relaunch.only_plugins))
     sys.stdout.flush()
     os.execv(relaunch.executable, argv)
 

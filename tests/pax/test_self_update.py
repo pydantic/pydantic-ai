@@ -55,6 +55,7 @@ from pydantic_ai_pax.cli.self_update import (
 )
 from pydantic_ai_pax.commands import set_completions
 from pydantic_ai_pax.config import Settings, UpdateChannel
+from pydantic_ai_pax.config.builtins import MINIMAL_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import InstallProgress
@@ -963,6 +964,51 @@ def test_update_restarts_with_the_plugins_still_launched(tmp_path: Path, monkeyp
     monkeypatch.setattr('sys.argv', ['pax', '--database', 'config.db', '-x', 'first', '-x', 'second'])
     cli_module.run()
     assert execs == [['/tools/pax', '--plugin', 'second', '--database', str(tmp_path / 'config.db')]]
+
+
+def test_update_keeps_what_a_minimal_launch_let_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A plugin enabled during a `--minimal` launch stays loaded after `/update`, as after `/reload`."""
+    updates, _ = _updates(['main'])
+
+    def build(*, channel: Callable[[], UpdateChannel]) -> Updates:
+        return updates
+
+    monkeypatch.setattr(session_runtime, 'Updates', build)
+    inputs(monkeypatch, ['/plugins enable first', '/update now', '/exit'])
+    real_chat = app.chat
+    seen: list[object] = []
+
+    async def chat(*args: object, store: SettingsStore, only_plugins: frozenset[str] | None, **kwargs: object) -> None:
+        seen.append(only_plugins)
+        if len(seen) > 1:
+            return
+        await real_chat(
+            Agent(TestModel()),
+            deps=None,
+            settings=Settings(model='test', update_channel='main'),
+            console=Console(file=StringIO(), width=200),
+            store=store,
+            builtin_plugins=[PROBE.model_copy(update={'id': name}) for name in ('first', 'second')],
+            only_plugins=only_plugins,
+        )
+
+    execs: list[list[str]] = []
+
+    def execv(path: str, argv: list[str]) -> None:
+        execs.append(argv)
+
+    monkeypatch.setattr(app, 'chat', chat)
+    monkeypatch.setattr(os, 'execv', execv)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('CLAI_RELAUNCH_ONLY', '')  # So the variable the CLI sets is unset again after the test.
+    monkeypatch.setattr('sys.argv', ['pax', '--database', 'config.db', '--minimal'])
+    cli_module.run()
+    assert execs == [['/tools/pax', '--minimal', '--database', str(tmp_path / 'config.db')]]
+    assert os.environ['CLAI_RELAUNCH_ONLY'] == '\n'.join(sorted({*MINIMAL_PLUGINS, 'first'}))
+    # The new build's `--minimal` launch lets `first` in again, and leaves the variable out of the environment.
+    cli_module.run()
+    assert seen == [MINIMAL_PLUGINS, {*MINIMAL_PLUGINS, 'first'}]
+    assert 'CLAI_RELAUNCH_ONLY' not in os.environ
 
 
 @pytest.mark.parametrize(
