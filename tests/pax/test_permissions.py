@@ -181,6 +181,7 @@ async def test_permissions_command_shows_and_sets_the_mode(tmp_path: Path) -> No
     assert 'Permissions: Read only: every file write and command asks first.' in text
     assert 'Usage: /permissions [full|auto|read-only]' in text
     assert shell.context.settings.permissions == 'read-only'
+    assert 'read-only' in shell.status.text()
     assert shell.commands.get('permissions').complete([]) == ('full', 'auto', 'read-only')  # pyright: ignore[reportOptionalMemberAccess]
 
 
@@ -445,5 +446,5 @@ async def test_delegates_that_carry_the_sessions_permissions_are_not_refused(
 
 
 def test_settings_copy_the_harness_permission_mode() -> None:
-    """CLAI spells `PermissionMode` out so reading settings imports no harness code; the copy must match."""
+    """Pax spells `PermissionMode` out so reading settings imports no harness code; the copy must match."""
     assert get_args(PermissionMode) == get_args(HarnessPermissionMode)

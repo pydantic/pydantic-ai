@@ -15,6 +15,12 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from pydantic_ai_pax.config import SETTING_FIELDS, STORED_MAIN_CHANNEL, PluginSettings, Settings, resolve_settings
 from pydantic_ai_pax.config.plugin_requirements import Requirements, merged_requirements
 
+# Re-exported: plugins imported them from here before `paths` existed.
+from pydantic_ai_pax.paths import (
+    config_dir as config_dir,
+    state_dir as state_dir,
+)
+
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 _JSON_OBJECT: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
 _CHAIN: TypeAdapter[list[str]] = TypeAdapter(list[str])
@@ -23,6 +29,9 @@ _PLUGIN_NAMES = {'logfire': 'observability'}
 _STORED_PLUGIN_NAMES = {name: stored for stored, name in _PLUGIN_NAMES.items()}
 _CURRENT_PACKAGE = re.compile(r'^pydantic_ai_pax(?=[.:]|$)')
 """Factories are stored under `pydantic_clai2`, which older builds import too; `PluginSettings` renames it on read."""
+_LOGFIRE_FACTORY = re.compile(r'pydantic_(?:clai2|ai_pax)\.builtin_plugins\.logfire(?::\w+)?')
+_LOGFIRE_SERVICE_NAME = 'logfire-service-name'
+"""The `applied_migrations` row recording that a saved Logfire `service_name` left the old default."""
 
 
 def canonical_plugin_id(plugin_id: str) -> str:
@@ -59,7 +68,7 @@ class StoredAccount:
     label: str | None = None
     """A name the user gave it; the profile is shown when there is none."""
     plugin_login: str | None = None
-    """The plugin `/login` name that signed it in, such as `claude`; `None` when CLAI keeps its credentials."""
+    """The plugin `/login` name that signed it in, such as `claude`; `None` when Pax keeps its credentials."""
 
 
 _OPEN_FLAGS = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NONBLOCK', 0)
@@ -75,7 +84,7 @@ def read_regular_file(path: Path) -> bytes:
 
 
 def file_sha256(path: Path) -> str:
-    """The SHA-256 of a file's bytes, as `approve_files` records it; `''` when it is not a regular file CLAI can read."""
+    """The SHA-256 of a file's bytes, as `approve_files` records it; `''` when it is not a regular file Pax can read."""
     try:
         return hashlib.sha256(read_regular_file(path)).hexdigest()
     except OSError:
@@ -85,18 +94,6 @@ def file_sha256(path: Path) -> str:
 def setting_json(value: JsonValue) -> str:
     """A setting value as the JSON text the store keeps, so two values compare by their exact JSON."""
     return _JSON.dump_json(value).decode()
-
-
-def config_dir() -> Path:
-    """The user's CLAI folder, honouring `XDG_CONFIG_HOME`."""
-    return Path(os.getenv('XDG_CONFIG_HOME', str(Path.home() / '.config'))) / 'pydantic-clai2'
-
-
-def state_dir() -> Path:
-    """Where CLAI keeps state that is not a preference, honouring an absolute `XDG_STATE_HOME`."""
-    root = os.environ.get('XDG_STATE_HOME', '')
-    state = Path(root) if os.path.isabs(root) else Path.home() / '.local' / 'state'
-    return state / 'pydantic-clai2'
 
 
 class SettingsStore:
@@ -147,7 +144,21 @@ class SettingsStore:
                 'CREATE TABLE IF NOT EXISTS accounts (provider TEXT NOT NULL, profile TEXT NOT NULL, label TEXT, '
                 'plugin_login TEXT, position INTEGER NOT NULL, PRIMARY KEY (provider, profile))'
             )
+            # Folder trust decisions, by the absolute folder they were made for, sit beside the rest for the
+            # same reason. A repository's own files never reach this table: only `/trust` and the trust prompt write it.
+            connection.execute(
+                'CREATE TABLE IF NOT EXISTS workspace_trust (path TEXT PRIMARY KEY, trusted INTEGER NOT NULL)'
+            )
             connection.execute('PRAGMA user_version = 1')
+            # Data migrations are recorded here, not by raising `user_version`: `config.db` is shared with older
+            # installs, which refuse to open any version but 0 and 1. Older builds never read this table.
+            connection.execute('CREATE TABLE IF NOT EXISTS applied_migrations (name TEXT PRIMARY KEY)')
+            connection.execute('BEGIN IMMEDIATE')
+            if not connection.execute(
+                'SELECT 1 FROM applied_migrations WHERE name = ?', (_LOGFIRE_SERVICE_NAME,)
+            ).fetchone():
+                _migrate_logfire_service_name(connection)
+                connection.execute('INSERT INTO applied_migrations VALUES (?)', (_LOGFIRE_SERVICE_NAME,))
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
@@ -229,7 +240,7 @@ class SettingsStore:
 
     @staticmethod
     def _remove_model(connection: sqlite3.Connection, name: str) -> bool:
-        # Keep the default check and the deletes atomic across CLAI sessions.
+        # Keep the default check and the deletes atomic across Pax sessions.
         connection.execute('BEGIN IMMEDIATE')
         row = connection.execute("SELECT value_json FROM settings WHERE key = 'model'").fetchone()
         if row is not None and _JSON.validate_json(row[0]) == name:
@@ -267,7 +278,7 @@ class SettingsStore:
         Raises `ValueError` if another session took `new` since the name was checked.
         """
         with self._connect() as connection:
-            # Keep the checks and the renames atomic across CLAI sessions, as removal does.
+            # Keep the checks and the renames atomic across Pax sessions, as removal does.
             connection.execute('BEGIN IMMEDIATE')
             row = connection.execute("SELECT value_json FROM settings WHERE key = 'model'").fetchone()
             if row is not None and _JSON.validate_json(row[0]) == f'chain:{old}':
@@ -493,6 +504,20 @@ class SettingsStore:
                 [(str(root.resolve()), key) for key in keys],
             )
 
+    def workspace_trust(self, path: Path) -> bool | None:
+        """Whether you trusted the folder at `path`, by its absolute path; `None` when you never decided."""
+        with self._connect() as connection:
+            row = connection.execute('SELECT trusted FROM workspace_trust WHERE path = ?', (str(path),)).fetchone()
+        return None if row is None else bool(row[0])
+
+    def set_workspace_trust(self, path: Path, *, trusted: bool) -> None:
+        """Remember whether you trust the folder at `path`, by its absolute path, replacing an earlier decision."""
+        with self._connect() as connection:
+            connection.execute(
+                'INSERT INTO workspace_trust VALUES (?, ?) ON CONFLICT(path) DO UPDATE SET trusted = excluded.trusted',
+                (str(path), int(trusted)),
+            )
+
     def model_settings(self, model: str) -> dict[str, JsonValue]:
         """Saved overrides for one model; empty when none."""
         with self._connect() as connection:
@@ -515,6 +540,26 @@ class SettingsStore:
     def plugins_dir(self) -> Path:
         """Folder scanned for drop-in plugins, next to the settings database."""
         return self.path.parent / 'plugins'
+
+
+def _migrate_logfire_service_name(connection: sqlite3.Connection) -> None:
+    """Move a saved Logfire `service_name` off `pydantic-clai2`, the default before the rename.
+
+    The settings menu and project setup save every option, so the old default was saved by anyone who changed
+    any of them. Any other name was chosen and stays. An older Pax that saves the old default again afterwards
+    keeps it, as this runs once.
+    """
+    for plugin_id, declaration in connection.execute('SELECT id, declaration FROM plugins').fetchall():
+        saved = _saved_declaration(declaration)
+        factory, settings = saved.get('factory'), saved.get('settings')
+        if (
+            isinstance(factory, str)
+            and _LOGFIRE_FACTORY.fullmatch(factory)
+            and isinstance(settings, dict)
+            and settings.get('service_name') == 'pydantic-clai2'
+        ):
+            settings['service_name'] = 'pydantic-ai-pax'
+            connection.execute('UPDATE plugins SET declaration = ? WHERE id = ?', (setting_json(saved), plugin_id))
 
 
 def _saved_declaration(declaration: str) -> dict[str, JsonValue]:

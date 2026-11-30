@@ -292,6 +292,12 @@ records a model request's or tool call's span, and a model request's token and c
 invocation that ran it, and an agent run's span in each invocation that did work for it. A resumed
 execution's traces show only the work that invocation did, and costs are counted once.
 
+A run started without `run_id=` gets a default built from a hash of the durable execution ARN, the
+agent's `name`, and how many runs that agent has started in the invocation so far, across all its
+`run_durable` calls. Its default `conversation_id` follows from it, so a resumed execution gives each
+run the IDs it had before. Runs are numbered in the order they start, so pass `run_id=` to runs of one
+agent that start concurrently. A run started inside a parallel branch gets a random ID.
+
 ## Constraints
 
 - **Steps are at least once, and retried by default.** A step is checkpointed after it runs, so an
@@ -331,8 +337,10 @@ execution's traces show only the work that invocation did, and costs are counted
 - **Changing the shape of the run breaks in-flight executions.** A resumed execution matches
   checkpoints by the order operations are reached, so anything that changes the number or order of
   steps breaks executions started under the old code: adding or removing a tool or MCP server,
-  flipping a `metadata={'aws_lambda': False}` opt-out, or adding an `event_stream_handler` (which
-  switches the model step to `model.request_stream` and adds handler steps). SDK 2.0 and later
+  flipping a `metadata={'aws_lambda': False}` opt-out, adding an `event_stream_handler` (which
+  switches the model step to `model.request_stream` and adds handler steps), or upgrading an agent with
+  an `event_stream_handler` to a version that hands it `ModelResponseRejectedEvent`, which adds a
+  handler step for each rejected response. SDK 2.0 and later
   compare each step's type and name on replay, so these changes, and renaming the agent, a toolset
   `id` or a tool, or changing the id a non-default model runs under (a `models=` key or the `model=`
   passed to `agent.run`), which is [part of its step names](#what-gets-checkpointed), fail the
@@ -340,6 +348,11 @@ execution's traces show only the work that invocation did, and costs are counted
   served another step's recorded result, which usually fails to decode but can return the wrong
   data. Either way, deploy under a new published version and let in-flight executions drain on the
   old one.
+- **A held dynamic toolset is built outside any step.** A `DynamicToolset` built with
+  `per_run_step=False` is resolved once per run and held for its steps. Its factory, and the
+  `for_run` of the toolset it returns (for an `MCPToolset`, its `auth` or `headers` function), run in
+  the handler on every invocation, so keep them deterministic given the run's `deps` and leave their
+  I/O to the steps.
 - **Step results must survive the SDK serializer.** Results are checkpointed through the Lambda
   SDK's serializer. Tool results are encoded by Pydantic first, so structured returns such as
   `ToolReturn` and `BinaryContent` round-trip; a value Pydantic cannot serialize does not.

@@ -16,11 +16,12 @@ from uuid import uuid4
 from anyio import CancelScope, fail_after, to_thread
 from anyio.lowlevel import checkpoint
 from pydantic import BaseModel, JsonValue, ValidationError
-from rich.console import Console
+from rich.console import Console, RenderableType
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Hooks, WrapperCapability
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_pax.commands import Commands, added_plugin
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.features import CAPABILITY_REQUIREMENTS
@@ -34,6 +35,7 @@ from pydantic_ai_pax.config.plugin_requirements import (
 from pydantic_ai_pax.config.settings_store import SettingsStore, canonical_plugin_declarations, canonical_plugin_id
 from pydantic_ai_pax.models.profiles import provider_of
 from pydantic_ai_pax.plugins import (
+    ComposerAnswerer,
     Conversation,
     DepsT,
     ForkInfo,
@@ -121,7 +123,7 @@ class PluginEntry(Generic[DepsT]):
 
     @property
     def shipped(self) -> bool:
-        """Declared by CLAI or the project file, so `add` replaces it and `remove` restores it."""
+        """Declared by Pax or the project file, so `add` replaces it and `remove` restores it."""
         return self.builtin or self.project
 
     @property
@@ -161,10 +163,11 @@ class PluginEntry(Generic[DepsT]):
         """Human-readable enabled/loaded/failed state."""
         if self.included_in is not None:
             return f'included in {self.included_in}'
+        if self.loaded is not None:
+            # Disabled but loaded only for this launch, as `pax -x NAME` loads it: off again next time.
+            return 'enabled, loaded' if self.declaration.enabled else 'disabled, loaded for this launch'
         if not self.declaration.enabled:
             return 'disabled'
-        if self.loaded is not None:
-            return 'enabled, loaded'
         return f'enabled, failed: {self.error}' if self.error else 'enabled, not loaded'
 
 
@@ -206,18 +209,19 @@ class SessionPlugins(Generic[DepsT]):
         default_model_name: Callable[[], Awaitable[str | None]] | None = None,
         resolve_model: Callable[[str], Awaitable[Model | str]] | None = None,
         model_settings: Callable[[str], ModelSettings | None] | None = None,
+        composer: ComposerAnswerer | None = None,
     ) -> None:
-        """Join `process`, the plugins every live session of this CLAI shares.
+        """Join `process`, the plugins every live session of this Pax shares.
 
         Without one, the session gets a process of its own over `store`, with `builtin` as the
-        declarations shipped with CLAI, as a host with one session does. `project` comes from the
+        declarations shipped with Pax, as a host with one session does. `project` comes from the
         session's `.clai/settings.json`; the store overrides it and the built-ins.
 
         `enabled=False` lists and loads no plugins at all, without changing anything saved.
 
         `full_screen` is handed to every host; the shell binds it to the live renderer per prompt.
         `conversation`, `status`, `submit_prompt`, `send_input`, `interrupt`, `sessions`, `setting`, `tasks`,
-        `workspace`, `default_model`, `default_model_name`, and `commands` are handed to every host; see `PluginHost` for the defaults. `running`
+        `workspace`, `default_model`, `default_model_name`, `composer`, and `commands` are handed to every host; see `PluginHost` for the defaults. `running`
         says whether a turn runs, `inputs` the prompt holding the input that waits for it, `queued` how much waits
         when there is no prompt, `forks` lists its background `/fork` runs, and `live_id` names the session in `host.live`, by default a new ID.
         """
@@ -246,12 +250,13 @@ class SessionPlugins(Generic[DepsT]):
         self._default_model_name = default_model_name
         self._resolve_model = resolve_model
         self._model_settings = model_settings
+        self._composer = composer
         self._project = canonical_plugin_declarations(project)
         self._entries: dict[str, PluginEntry[DepsT]] = {}
         self._loaded: dict[str, LoadedPlugin[DepsT]] = {}
         # Capabilities that rejected their configuration while a run was set up, by plugin, until it loads again.
         self._suspended: dict[str, list[object]] = {}
-        # The capability CLAI built from a `module:Class` declaration's settings, by plugin.
+        # The capability Pax built from a `module:Class` declaration's settings, by plugin.
         self._from_settings: dict[str, AbstractCapability[DepsT]] = {}
         self._guards: dict[str, PluginGuard[DepsT]] = {}
         # Plugins unloaded while a turn runs, with their `session_end` reasons; `None` between turns.
@@ -277,6 +282,7 @@ class SessionPlugins(Generic[DepsT]):
             workspace=workspace,
             resolve_model=resolve_model,
             model_settings=model_settings,
+            composer=composer,
         )
         self.live_session = LiveRuntime(
             live_id=live_id or uuid4().hex,
@@ -291,7 +297,7 @@ class SessionPlugins(Generic[DepsT]):
 
     @property
     def process(self) -> ProcessPlugins[DepsT]:
-        """The plugins every live session of this CLAI shares."""
+        """The plugins every live session of this Pax shares."""
         return self._process
 
     @property
@@ -321,15 +327,19 @@ class SessionPlugins(Generic[DepsT]):
         for name, previous in self._entries.items():
             if name not in refreshed and previous.loaded is not None:
                 refreshed[name] = previous
-        includes = {
-            name: _includes(entry.declaration.factory, entry.loaded)
-            for name, entry in refreshed.items()
-            if entry.loaded is not None
-        }
+        self._entries = refreshed
+        includes = self._loaded_includes()
         for entry in refreshed.values():
             entry.included_in = included_by(entry.declaration.factory, includes)
-        self._entries = refreshed
         return list(refreshed.values())
+
+    def _loaded_includes(self) -> dict[str, frozenset[str]]:
+        """Each loaded plugin's name, with the factories it includes, from this session's own entries."""
+        return {
+            name: _includes(entry.declaration.factory, entry.loaded)
+            for name, entry in self._entries.items()
+            if entry.loaded is not None
+        }
 
     def _registration_order(self) -> list[PluginEntry[DepsT]]:
         """Shipped plugins first, in declaration order, then everything else by name.
@@ -357,7 +367,7 @@ class SessionPlugins(Generic[DepsT]):
     def run_capabilities(self) -> list[AgentCapability[DepsT]]:
         """`capabilities()` as a run binds them, with settings-built capabilities guarded.
 
-        Only a capability CLAI built itself from a `module:Class` declaration's saved settings is
+        Only a capability Pax built itself from a `module:Class` declaration's saved settings is
         guarded, and only when nothing in it is a `Hooks`: there a setup `UserError` can only mean
         those settings are wrong. Capabilities a plugin's `get_capabilities` returns, and any policy hook, stay
         unguarded, so whatever they raise still fails closed every turn.
@@ -423,7 +433,7 @@ class SessionPlugins(Generic[DepsT]):
     async def load_all(self, *, fresh: bool = False) -> None:
         """Load enabled plugins, re-importing after a shell reload so host event types match.
 
-        A declaration whose own module is not installed, such as a built-in saved by another CLAI
+        A declaration whose own module is not installed, such as a built-in saved by another Pax
         version, is skipped quietly: `/plugins list` still shows the failure. Loading it explicitly
         with `/plugins enable`, `add`, or `reload` still raises.
         """
@@ -455,10 +465,24 @@ class SessionPlugins(Generic[DepsT]):
         for failure in failures:
             await self.fire(failure)
 
+    def wanted(self, entry: PluginEntry[DepsT]) -> bool:
+        """Whether `entry` should be loaded: enabled, or named by `pax -x` for this launch.
+
+        `-x` never loads the project's own declaration, which `declared` passes through as is: that waits
+        for `/plugins enable`, which approves it. Once approved, the saved approval stands in for it.
+        """
+        return entry.declaration.enabled or (
+            entry.name in self._process.launch and entry.declaration is not self._project.get(entry.name)
+        )
+
     def _loads_at_start(self, entry: PluginEntry[DepsT]) -> bool:
-        """Whether `load_all` loads `entry`: enabled, not loaded yet, and not included in a loaded plugin."""
-        # Read afresh: a plugin loaded earlier in this loop may include this one.
-        return entry.declaration.enabled and entry.loaded is None and self._entry(entry.name).included_in is None
+        """Whether `load_all` loads `entry`: enabled or launched, not loaded yet, and not included in a loaded plugin."""
+        # From what is loaded now: a plugin loaded earlier in this loop may include this one.
+        return (
+            self.wanted(entry)
+            and entry.loaded is None
+            and included_by(entry.declaration.factory, self._loaded_includes()) is None
+        )
 
     async def load(self, name: str, *, fresh: bool = False) -> None:
         """Import, build the plugin, collect its contributions, and fire `session_start`.
@@ -520,13 +544,20 @@ class SessionPlugins(Generic[DepsT]):
     def _host(self, entry: PluginEntry[DepsT], declaration: PluginSettings, *, process: bool) -> PluginHost[DepsT]:
         """The plugin's host. A process-scoped plugin's follows the session being handled, else this one."""
         host: PluginHost[DepsT] | None = None
+        # Taken now: `/plugins disable` or `remove` drops the name from the launch before other sessions unload it.
+        launched = entry.name in self._process.launch
 
         def save(settings: dict[str, JsonValue]) -> None:
             assert host is not None, 'settings are saved once the plugin is built'
-            self._save(entry, host, settings)
+            self._save(entry, host, settings, launched=launched)
 
         def here() -> PluginHost[None]:
             return self._process.here(self)._base
+
+        async def ask_here(
+            request: AskUserRequest, /, *, approval: bool, preamble: RenderableType | None
+        ) -> AskUserResponse | None:
+            return await here().ask_in_composer(request, approval=approval, preamble=preamble)
 
         submit_prompt, send_input, setting = self._submit_prompt, self._send_input, self._setting
         host = PluginHost[DepsT](
@@ -556,6 +587,7 @@ class SessionPlugins(Generic[DepsT]):
             default_model_name=self._default_model_name,
             resolve_model=(lambda name: here().resolve_model(name)) if process else self._resolve_model,
             model_settings=(lambda name: here().model_settings(name)) if process else self._model_settings,
+            composer=ask_here if process else self._composer,
         )
         return host
 
@@ -570,7 +602,8 @@ class SessionPlugins(Generic[DepsT]):
 
     async def _unload_included(self, entry: PluginEntry[DepsT], loaded: LoadedPlugin[DepsT]) -> None:
         included = _includes(entry.declaration.factory, loaded)
-        for other in self.entries():
+        # Only loaded plugins are unloaded, and `_entries` holds every one, so the declarations need no new read.
+        for other in list(self._entries.values()):
             if other.loaded is not None and other.declaration.factory in included:
                 await self.unload(other.name)
 
@@ -616,10 +649,13 @@ class SessionPlugins(Generic[DepsT]):
         declaration = PluginSettings.model_validate({**saved.model_dump(), 'settings': applied.settings})
         return declaration, ignored_notice(entry.name, applied.ignored)
 
-    def _save(self, entry: PluginEntry[DepsT], host: PluginHost[DepsT], settings: dict[str, JsonValue]) -> None:
+    def _save(
+        self, entry: PluginEntry[DepsT], host: PluginHost[DepsT], settings: dict[str, JsonValue], *, launched: bool
+    ) -> None:
         """Persist a host's saved settings, or, while `/plugins add` is trying them, update what it will save.
 
         Saved values this build ignored are written back unchanged, with their tags: it cannot judge them.
+        A plugin `launched` for this launch only leaves the saved declaration as enabled or disabled as it is.
         """
         update: dict[str, object] = {'settings': settings, 'enabled': True}
         store = self._process.store
@@ -627,8 +663,10 @@ class SessionPlugins(Generic[DepsT]):
         if staged is not None:
             self._process.staged[entry.name] = staged.model_copy(update=update)
             return
-        # The declaration saved now, not at load: another CLAI process may have replaced it since.
+        # The declaration saved now, not at load: another Pax process may have replaced it since.
         stored = self._process.stored(entry.name)
+        if launched:
+            update['enabled'] = (stored or entry.declaration).enabled
         if stored is None:
             store.save_plugin(entry.declaration.model_copy(update=update), requires=host.requirements)
             return
@@ -737,7 +775,7 @@ class SessionPlugins(Generic[DepsT]):
     async def restart(self, *, project: Sequence[PluginSettings]) -> None:
         """Load every session-scoped plugin again, with `project` as the project file's declarations.
 
-        As CLAI starting in another directory would: what a plugin read from `host.workspace`
+        As Pax starting in another directory would: what a plugin read from `host.workspace`
         is read again. Process-scoped plugins, which no session's directory decides, stay loaded
         (so `web` keeps its page, and `observability` what it read at launch, such as the Git email),
         and their capabilities come after the others'.
@@ -798,17 +836,17 @@ class SessionPlugins(Generic[DepsT]):
         if entry is None or self._is_shared(name):
             return
         try:
-            if entry.loaded is not None and (again or not entry.declaration.enabled):
+            if entry.loaded is not None and (again or not self.wanted(entry)):
                 await self.unload(name)
             now = next((entry for entry in self.entries() if entry.name == name), None)
-            if now is not None and now.declaration.enabled and now.loaded is None and now.included_in is None:
+            if now is not None and self.wanted(now) and now.loaded is None and now.included_in is None:
                 await self.load(name)
         except PluginError as exc:
             self._console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
         await self._load_released(entry)
 
     def _report(self, name: str, error: BaseException, event: type[HostEvent]) -> None:
-        """Show a plugin handler's failure, which CLAI carries on from, and record it as a handled error."""
+        """Show a plugin handler's failure, which Pax carries on from, and record it as a handled error."""
         self._console.print(str(PluginError(name, error)), style=theme.color(theme.ERROR), markup=False)
         telemetry.handled_error('Plugin {plugin!r} failed handling {event}', error, plugin=name, event=event.__name__)
 
@@ -844,6 +882,8 @@ class SessionPlugins(Generic[DepsT]):
         _requested('disable', name)
         requires = self._requirements(entry)
         await self.unload(name)
+        # Disabled on purpose: a session started later in this launch doesn't load it again.
+        self._process.launch -= {name}
         self._process.store.save_plugin(entry.declaration.model_copy(update={'enabled': False}), requires=requires)
         await self._load_released(entry)
 
@@ -856,6 +896,8 @@ class SessionPlugins(Generic[DepsT]):
         _requested('remove', name)
         requires = self._requirements(entry)
         await self.unload(name)
+        # Removed on purpose, like a disable: a session started later in this launch doesn't load it again.
+        self._process.launch -= {name}
         checkout_notice = ''
         # A relative path never names a drop-in, only an approval saved before paths were anchored: forget it.
         if entry.path is not None and entry.path.is_absolute() and not entry.shipped:
@@ -889,7 +931,7 @@ class SessionPlugins(Generic[DepsT]):
         """Load the enabled plugins `owner` could include that it no longer keeps off."""
         included = INCLUDED.get(owner.declaration.factory, {})
         for entry in self._registration_order():
-            if entry.declaration.factory in included and entry.declaration.enabled and entry.included_in is None:
+            if entry.declaration.factory in included and self.wanted(entry) and entry.included_in is None:
                 # Like `load_all`: one that fails is reported and keeps its error, and the rest still load.
                 try:
                     await self.load(entry.name)
@@ -901,7 +943,7 @@ class SessionPlugins(Generic[DepsT]):
         await self._process.change(name, lambda: self._reload(name), origin=self, again=True)
 
     async def _reload(self, name: str) -> None:
-        if not self._entry(name).declaration.enabled:
+        if not self.wanted(self._entry(name)):
             raise ValueError(f'Plugin {name} is disabled; enable it before reloading.')
         _requested('reload', name)
         await self._load_again(name, fresh=True)
