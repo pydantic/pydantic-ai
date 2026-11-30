@@ -3984,6 +3984,11 @@ async def test_durability_validates_only_resolved_runtime_capability_layers():
         capabilities=[base_factory, WrapperCapability(wrapped=TemporalDurability())],
     )
 
+    # The patch replaces `in_workflow` on `temporalio.workflow` itself. A replay-safe tracer provider that
+    # an earlier test's `LogfirePlugin` left in Logfire's proxy would then believe it runs in a workflow
+    # and raise, so the run gets a tracer provider of its own.
+    from opentelemetry.sdk.trace import TracerProvider
+
     # Only `in_workflow` is faked, so keep the default-ID hook and replay telemetry off the real workflow APIs.
     with (
         patch('pydantic_ai.durable_exec.temporal._durability.workflow.in_workflow', return_value=True),
@@ -3993,7 +3998,9 @@ async def test_durability_validates_only_resolved_runtime_capability_layers():
             return_value=False,
         ),
     ):
-        result = await agent.run('hello', capabilities=[Instrumentation(InstrumentationSettings())])
+        result = await agent.run(
+            'hello', capabilities=[Instrumentation(InstrumentationSettings(tracer_provider=TracerProvider()))]
+        )
         assert result.output == 'skipped'
 
         with pytest.raises(UserError, match='Capabilities added per-run inside a Temporal workflow'):
