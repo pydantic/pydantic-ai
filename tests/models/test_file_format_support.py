@@ -376,8 +376,8 @@ def render_support_table(support: dict[str, dict[str, Outcome]]) -> str:
             *([f'not {_read_list(only_prompt)}'] if only_prompt else []),
             *([f'also {_read_list(only_tool)}'] if only_tool else []),
         ]
-        label = f'{CONFIG_LABELS[provider]} (`{PROBE_MODELS[provider]}`)'
-        lines.append(f'| {label} | {" | ".join(cells)} | {"; ".join(differences) or "same"} |')
+        # The page names models by alias, so the row names the provider and API; `PROBE_MODELS` has the model.
+        lines.append(f'| {CONFIG_LABELS[provider]} | {" | ".join(cells)} | {"; ".join(differences) or "same"} |')
     return '\n'.join(lines)
 
 
