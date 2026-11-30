@@ -112,7 +112,8 @@ def matches(location: str, globs: Sequence[str], *, posix: bool, pattern: bool =
     if shell is None:
         return True
     wildcards = shell if any(part.char is None for part in shell) else []
-    folded = [(glob if posix else glob.replace('\\', '/')).lower() for glob in globs]
+    # A trailing `/` names a folder, as in `.gitignore`; locations never end in one, so it is dropped.
+    folded = [(glob if posix else glob.replace('\\', '/')).lower().rstrip('/') or '/' for glob in globs]
     # `*` crosses `/` in a glob, so `{glob}/*` covers everything in a matching folder, as `.gitignore` does.
     return any(
         _matches_glob(location, wildcards, form)

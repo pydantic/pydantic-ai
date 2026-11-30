@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -54,10 +55,6 @@ from pydantic_ai_harness.permissions import (
 )
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgents
-from tests.conftest import try_import
-
-with try_import() as prefect_installed:
-    from pydantic_ai.durable_exec.prefect._cache_policies import PrefectAgentInputs
 
 
 def _calls(*calls: tuple[str, Mapping[str, object]]) -> FunctionModel:
@@ -942,8 +939,11 @@ class TestProtectedPaths:
     @pytest.mark.parametrize(
         ('path', 'held'), [('.pax/plugins/deep/x.py', True), ('sub/.git/hooks/pre-push', True), ('.paxx/x', False)]
     )
-    async def test_a_folder_glob_covers_everything_in_the_folder(self, tmp_path: Path, path: str, held: bool) -> None:
-        person = await _protected_run(tmp_path, ('write_file', {'path': path, 'content': 'x'}))
+    @pytest.mark.parametrize('globs', [('.pax', '.git/hooks'), ('.pax/', '.git/hooks/')])
+    async def test_a_folder_glob_covers_everything_in_the_folder(
+        self, tmp_path: Path, path: str, held: bool, globs: tuple[str, ...]
+    ) -> None:
+        person = await _protected_run(tmp_path, ('write_file', {'path': path, 'content': 'x'}), protected_paths=globs)
         assert bool(person.asked) is held
 
     async def test_a_link_into_a_protected_path_asks(self, tmp_path: Path) -> None:
@@ -1105,9 +1105,17 @@ async def _reviewer_approved_call(*capabilities: AbstractCapability[None]) -> Ru
     return ctx
 
 
-def _prefect_key(ctx: RunContext[None]) -> str | None:
-    """The key Prefect caches a tool call under, from its `RunContext` and arguments."""
-    return PrefectAgentInputs().compute_key(
+@pytest.fixture(scope='module')
+def prefect_key() -> Callable[[RunContext[None]], str | None] | None:
+    """The key Prefect caches a tool call under, from its `RunContext` and arguments; `None` without `prefect`.
+
+    `prefect` is heavy and only one check needs it, so it is imported here, before the test's event loop runs.
+    """
+    if importlib.util.find_spec('prefect') is None:  # pragma: no cover
+        return None
+    from pydantic_ai.durable_exec.prefect._cache_policies import PrefectAgentInputs
+
+    return lambda ctx: PrefectAgentInputs().compute_key(
         task_ctx=MagicMock(), inputs={'ctx': ctx, 'args': {'command': 'echo x > notes.md'}}, flow_parameters={}
     )
 
@@ -1222,13 +1230,13 @@ class TestProtectedCallsDeferredBeforePermissions:
         ],
     )
     async def test_without_protection_a_reviewer_approval_leaves_the_call_as_it_was(
-        self, permissions: list[AbstractCapability[None]]
+        self, permissions: list[AbstractCapability[None]], prefect_key: Callable[[RunContext[None]], str | None] | None
     ) -> None:
         """No marker in its `tool_call_metadata`, so neither the tool nor a durable cache key sees a change."""
         seen = await _reviewer_approved_call(*permissions)
         assert seen.tool_call_approved and seen.tool_call_metadata is None
-        if prefect_installed():  # pragma: no branch
-            assert _prefect_key(seen) == _prefect_key(replace(seen, tool_call_metadata=None))
+        if prefect_key is not None:  # pragma: no branch
+            assert prefect_key(seen) == prefect_key(replace(seen, tool_call_metadata=None))
 
     @pytest.mark.parametrize(
         'permissions',
