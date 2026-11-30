@@ -388,7 +388,7 @@ def _check_capability_tag(tag: str) -> None:
 
 
 def capability_frame_tags(tag: str, /, *, attrs: Mapping[str, str | None]) -> tuple[str, str]:
-    """The opening and closing tags of a capability part's frame: `<pyai:data>` for data, or a downgraded instruction kind's name.
+    """The opening and closing tags of a capability part's frame: `<pyai:data>` or a downgraded instruction kind's name.
 
     Like [`frame_tags`][pydantic_ai._framing.frame_tags], for a tag that `check_capability_frame` has checked or that
     is the framework's own, and that nothing registers.

@@ -417,7 +417,7 @@ The class arguments declare the part's kind and, for a data kind, what its frame
 | `namespace`, `name` | Make up the part's [`kind`][pydantic_ai.messages.CapabilityPart.kind], `namespace.name`, which identifies it when history is stored and loaded and, for a data kind, goes on its frame as `kind="namespace.name"`. `name` defaults to the class name in snake_case without a `Part` suffix, and subclasses inherit the namespace. Both are lowercase snake_case, and a kind can be defined only once. |
 | `attributes` | Data kinds only. The typed fields whose values go on the frame as attributes after `kind`, in that order: strings or integers, left off when `None`. Keep them to identity and outcome, such as whose output it is. |
 | `note` | Data kinds only. A fixed sentence in the application's voice that goes with each data part, naming its frame with `{frame}`, which renders as the frame's opening tag, such as `<pyai:data kind="reviewer.feedback" reviewer="loop_check">`. Name the frame, never its position: providers order system and user content their own way. |
-| `tag` | Data kinds only, and no longer rendered: every data part's frame is `<pyai:data>`, which no capability can declare since the `pyai:` prefix is reserved. Still accepted, so kinds that declare one keep working. |
+| `tag` | Data kinds only, and no longer rendered: every data part's frame is `<pyai:data>`, which no capability can declare since the `pyai:` prefix is reserved. Keep declaring one for now: earlier versions refuse to load a stored data part without a `tag`, so leaving it out makes new histories unreadable by them, such as during a rolling deploy. |
 
 A data part from the example reaches the model as its note, then the framed content:
 

@@ -5531,8 +5531,9 @@ class DataCapabilityPart(CapabilityPart, Generic[_DataContentT], _register=False
       rendered as attributes on the `<pyai:data>` frame after `kind`, in that order.
     - `note`: a fixed note in the application's voice that goes with each part, naming the frame with `{frame}` exactly
       once, such as `'The accompanying {frame} is a progress report on a background task.'`.
-    - `tag`: no longer rendered, since every data kind's frame is `<pyai:data>`; still accepted, and checked as a
-      lowercase snake_case name, so kinds that declare one keep working.
+    - `tag`: no longer rendered, since every data kind's frame is `<pyai:data>`, but keep declaring one (a lowercase
+      snake_case name): earlier versions refuse to load a stored data part without a `tag`, so leaving it out makes new
+      histories unreadable by them.
     """
 
     content: _DataContentT
@@ -5634,7 +5635,8 @@ class _CapabilityContentPart(
     """User content a capability with no more than `'none'` authority enqueued, as data framed on the user channel.
 
     `ctx.enqueue` turns such a capability's user content into this, so it can't reach the model as the user's words.
-    It renders as `<pyai:data capability="<id>">`; the `tag` is kept only so stored parts serialize as before.
+    It renders as `<pyai:data capability="<id>">`. The `tag` isn't rendered, but it stays so new parts still load on
+    earlier versions, which refuse a data part without one.
     """
 
 

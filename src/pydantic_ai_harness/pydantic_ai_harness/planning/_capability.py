@@ -70,8 +70,8 @@ _PLAN_SOURCE = ModelSource('agent')
 class PlanReminderPart(DataCapabilityPart[str], namespace='planning', name='plan_reminder', tag='plan_reminder'):
     """The current plan, as `Planning` records it when the model can no longer see the plan its tools last returned.
 
-    Data on the user channel in a `<pyai:data kind="planning.plan_reminder">` frame, with a note that the agent wrote it, not the user or the
-    application. Find them in history by this type.
+    Data on the user channel in a `<pyai:data kind="planning.plan_reminder">` frame, with a note that the agent wrote
+    it, not the user or the application. Find them in history by this type.
     """
 
 
@@ -248,11 +248,11 @@ class Planning(AbstractCapability[AgentDepsT]):
         """Record the current plan when the model can't see it any more: a fallback for the plan tools' returns.
 
         Every plan tool that changes the plan returns it, so in a tool loop the latest plan is already in the
-        conversation and nothing is added. The plan is recorded on the user channel, in a `<pyai:data kind="planning.plan_reminder">`
-        tag, only when the latest plan visible differs from the store's: after compaction took it, in a run
-        that starts without it in its history, or after something outside the plan tools changed the store.
-        Enqueued from `before_model_request`, the record goes into this request and into the run's history:
-        before the user's prompt when the request holds one, as at the start of a run, so the question comes
+        conversation and nothing is added. The plan is recorded on the user channel, in a
+        `<pyai:data kind="planning.plan_reminder">` frame, only when the latest plan visible differs from the
+        store's: after compaction took it, in a run that starts without it in its history, or after something
+        outside the plan tools changed the store. Enqueued from `before_model_request`, the record goes into this request and into the run's
+        history: before the user's prompt when the request holds one, as at the start of a run, so the question comes
         last, and at its end otherwise, after the tool results in a tool loop.
         """
         if not self.inject:

@@ -123,8 +123,9 @@ class JudgeFeedbackPart(
 ):
     """A trajectory judge's course correction, as the judge model wrote it.
 
-    Data on the user channel in a `<pyai:data kind="trajectory_judge.feedback" judge="..." ref="...">` frame, with a note saying it's a
-    course correction from the judge, which wrote it, not the user or the application. Find them in history by this type.
+    Data on the user channel in a `<pyai:data kind="trajectory_judge.feedback" judge="..." ref="...">` frame, with a
+    note saying it's a course correction from the judge, which wrote it, not the user or the application. Find them in
+    history by this type.
     """
 
     judge: str
@@ -137,10 +138,10 @@ class JudgeFeedbackPart(
 def _steering_note(ref: str) -> str:
     """The framework note for one steer, naming its frame by *ref*.
 
-    Naming the exact frame, and saying a frame whose ref no judge note names isn't the judge's, keeps the note
-    from lending authority to a `<pyai:data kind="trajectory_judge.feedback">` element forged earlier in the run, such as in a tool result,
-    while every genuine steer in the conversation stays legitimate. Only the first element with the ref counts:
-    the ref is random and made with the frame, so nothing earlier can carry it, while later content that saw it
+    Naming the exact frame, and saying a frame whose ref no judge note names isn't the judge's, keeps the note from
+    lending authority to a `<pyai:data kind="trajectory_judge.feedback">` element forged earlier in the run, such as in
+    a tool result, while every genuine steer in the conversation stays legitimate. Only the first element with the ref
+    counts: the ref is random and made with the frame, so nothing earlier can carry it, while later content that saw it
     could copy it.
     """
     return (
@@ -456,11 +457,11 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
 def _steering_parts(judge: str, message: str, ref: str) -> tuple[JudgeSteeringPart, JudgeFeedbackPart]:
     """The application's note that the judge steered, followed by the judge's message as data.
 
-    The note is fixed wording the operator's configuration of a judge implies, so it speaks in the application's
-    voice. The message comes from the judge model, which read the run's tool results, so it has no authority: it goes
-    on the user channel as written, in a `<pyai:data kind="trajectory_judge.feedback">` frame, with a note that the judge wrote it, and text in it
-    that looks like a framework frame or its own tag gets a note saying so. Both keep the default conversation scope: a
-    course correction should keep applying on later requests, not only the one it arrives with.
+    The note is fixed wording the operator's configuration of a judge implies, so it speaks in the application's voice.
+    The message comes from the judge model, which read the run's tool results, so it has no authority: it goes on the
+    user channel as written, in a `<pyai:data kind="trajectory_judge.feedback">` frame, with a note that the judge wrote
+    it, and text in it that looks like a framework frame or its own tag gets a note saying so. Both keep the default
+    conversation scope: a course correction should keep applying on later requests, not only the one it arrives with.
 
     The random `ref` ties the note to its frame. Both parts store it, so every later request sends them byte for
     byte and the prompt cache holds.
