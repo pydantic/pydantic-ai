@@ -37,7 +37,7 @@ from douwebot_opencode_run import (
     Provider,
     run_with_fallback,
 )
-from pr_review_checks import CHECKS, GENERAL, ReviewCheck
+from pr_review_checks import CHECKS, GENERAL, ReviewCheck, changed_files, select
 from run_pr_review_check import (
     Usage,
     build_prompt,
@@ -200,6 +200,83 @@ def test_context_regenerates_a_diff_another_path_overwrote(tmp_path: Path) -> No
     assert (written / 'changed-files.txt').read_text() == f'{source}\t+1 -1\t{regenerated}\n'
     assert (written / regenerated).read_text().endswith('OL:1 -allow_private = False\nNL:1 +allow_private = True\n')
     assert not (written / shared).exists()
+
+
+def test_review_diffs_against_the_base_its_file_list_compares_against(tmp_path: Path) -> None:
+    """An event's `base.sha` can lag a base-branch commit the head already holds, as on #11485.
+
+    The PR files API, behind the shared file list, compares against the base branch's tip, so the `detect` step and the
+    review must too, or a base-branch file gets no row.
+    """
+    origin = tmp_path / 'origin'
+    origin.mkdir()
+    _git(origin, 'init', '-q', '-b', 'main')
+    _git(origin, 'config', 'user.email', 'test@example.com')
+    _git(origin, 'config', 'user.name', 'Test')
+    (origin / 'a.py').write_text('a = 1\n')
+    _git(origin, 'add', '.')
+    _git(origin, 'commit', '-q', '-m', 'main')
+    lagging = _git(origin, 'rev-parse', 'HEAD')
+    _git(origin, 'checkout', '-q', '-b', 'stack')
+    (origin / 'stacked.py').write_text('b = 1\n')
+    _git(origin, 'add', '.')
+    _git(origin, 'commit', '-q', '-m', 'base branch')
+    _git(origin, 'checkout', '-q', '-b', 'feature')
+    (origin / 'a.py').write_text('a = 2\n')
+    _git(origin, 'commit', '-q', '-am', 'head')
+    head = _git(origin, 'rev-parse', 'HEAD')
+    workspace = tmp_path / 'workspace'
+    _git(tmp_path, 'clone', '-q', str(origin), str(workspace / 'pr-head'))
+    (workspace / '.github' / 'scripts').mkdir(parents=True)
+    (workspace / '.github' / 'scripts' / 'pr_review_checks.py').symlink_to(
+        WORKSPACE / '.github' / 'scripts' / 'pr_review_checks.py'
+    )
+    jobs = yaml.load(
+        (WORKSPACE / '.github' / 'workflows' / 'pr-review-checks.yml').read_text(encoding='utf-8'),
+        Loader=yaml.BaseLoader,
+    )['jobs']
+    [selection] = [step for step in jobs['detect']['steps'] if step.get('name') == 'Select checks and files']
+    [review] = [step for step in jobs['review']['steps'] if step.get('name') == 'Review with OpenCode']
+    values = {
+        'github.event.pull_request.base.sha': lagging,
+        'github.event.pull_request.base.ref': 'stack',
+        'github.event.pull_request.head.sha': head,
+    }
+
+    def evaluate(value: str) -> str:
+        return re.sub(r'\$\{\{ (\S+) \}\}', lambda expression: values[expression[1]], value)
+
+    output = tmp_path / 'output'
+    subprocess.run(
+        ['bash', '-e', '-c', selection['run']],
+        cwd=workspace,
+        env={
+            **os.environ,
+            **{name: evaluate(value) for name, value in selection['env'].items()},
+            'PATH': f'{Path(sys.executable).parent}{os.pathsep}{os.environ["PATH"]}',
+            'GITHUB_OUTPUT': str(output),
+            'GITHUB_REPOSITORY': 'pydantic/pydantic-ai',
+            # The step fetches from GitHub; this repository stands in for it.
+            'GIT_CONFIG_COUNT': '1',
+            'GIT_CONFIG_KEY_0': f'url.{origin}.insteadOf',
+            'GIT_CONFIG_VALUE_0': 'https://github.com/pydantic/pydantic-ai.git',
+        },
+        check=True,
+        capture_output=True,
+    )
+    for line in output.read_text().splitlines():
+        name, _, value = line.partition('=')
+        values[f'needs.detect.outputs.{name}'] = value
+    base = evaluate(review['env']['BASE_SHA'])
+    context = workspace / '.github' / '.review-context'
+    (context / 'diff').mkdir(parents=True)
+    (context / 'pr-details.json').write_text('{}')
+    (context / 'diff' / 'a.py.diff').write_text('NL:1 +a = 2\n')
+    (context / 'changed-files.txt').write_text('a.py\t+1 -1\tdiff/a.py.diff\n')
+    # As `run_pr_review_check.main` does before it starts the review.
+    files = select(changed_files(workspace / 'pr-head', base, head))['general']
+    written = write_context('general', files, workspace, base=base, head=head)
+    assert (written / 'changed-files.txt').read_text() == 'a.py\t+1 -1\tdiff/a.py.diff\n'
 
 
 @pytest.mark.parametrize('check', CHECKS, ids=lambda check: check.name)
