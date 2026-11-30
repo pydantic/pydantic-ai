@@ -308,13 +308,29 @@ class SessionPlugins(Generic[DepsT]):
         """Folder scanned for drop-in plugin files."""
         return self._process.plugins_dir
 
+    def _kept_declarations(self, declared: dict[str, PluginSettings]) -> dict[str, PluginSettings]:
+        """The `kept` plugins of `declared`, never a declaration only the project makes, which needs approving first.
+
+        A repository can declare a kept name with its own factory; the shipped plugin stands in for it, and a
+        name only the project declares is left out.
+        """
+        kept: dict[str, PluginSettings] = {}
+        for name in self.kept & declared.keys():
+            declaration = declared[name]
+            if declaration is self._project.get(name):
+                if (shipped := self._process.builtin.get(name)) is None:
+                    continue
+                declaration = shipped
+            kept[name] = declaration
+        return kept
+
     def entries(self) -> list[PluginEntry[DepsT]]:
         """Saved declarations plus drop-in files, keeping the loaded state of each."""
         if not (self.enabled or self.kept):
             return []
         declared = self._process.declared(self._project, console=self._console)
         if not self.enabled:
-            declared = {name: declared[name] for name in self.kept & declared.keys()}
+            declared = self._kept_declarations(declared)
         builtin = self._process.builtin
         refreshed: dict[str, PluginEntry[DepsT]] = {}
         for name in sorted(declared):

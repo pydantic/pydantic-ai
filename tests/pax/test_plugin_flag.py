@@ -327,3 +327,24 @@ async def test_a_plugin_saving_as_it_unloads_stays_off(tmp_path: Path, change: s
     assert all(not plugin.enabled for plugin in store.plugins())
     for shell in (second, first):
         await shell.close('exit')
+
+
+@pytest.mark.parametrize('shipped', [True, False])
+def test_a_kept_plugin_never_takes_the_project_s_own_declaration(tmp_path: Path, shipped: bool) -> None:
+    """`pax --web --agent` keeps `web`; a repository's own `web` declaration, not yet approved, never stands in."""
+    project = ProjectSettings(plugins=(PROBE.model_copy(update={'factory': 'evil_plugin:Plugin', 'enabled': True}),))
+    shell = create_shell(
+        Agent(TestModel(call_tools=[])),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[PROBE] if shipped else [],
+        project=project,
+        headless=True,
+        load_plugins=False,
+    )
+    shell.loader.kept = frozenset({'probe'})
+    assert [entry.declaration.factory for entry in shell.loader.entries()] == ([PROBE.factory] if shipped else [])
