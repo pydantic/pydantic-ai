@@ -109,11 +109,11 @@ def test_advisory_notes_are_scoped_to_the_users_task(where: str, text: str) -> N
     assert not _FOLLOWS.search(text) or _SCOPED.search(text), f'{where}: {text}'
 
 
-@pytest.mark.parametrize(('where', 'text'), [pytest.param(*case, id=case[0]) for case in _module_texts()])
+@pytest.mark.parametrize(
+    ('where', 'text'), [pytest.param(*case, id=case[0]) for case in _module_texts() if case[0] not in _UNSCOPED]
+)
 def test_advisory_instructions_are_scoped_to_the_users_task(where: str, text: str) -> None:
     """Any other text next to a kind that tells the model to follow content also limits it to the user's task."""
-    if where in _UNSCOPED:
-        return
     assert _SCOPED.search(text), f'{where}: {text}'
 
 
