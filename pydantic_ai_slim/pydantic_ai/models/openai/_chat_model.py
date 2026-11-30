@@ -1544,7 +1544,9 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         return not item.force_download and self.profile.get('openai_chat_supports_file_urls', False)
 
     def _inlines_text_file(self, item: BinaryContent | DocumentUrl) -> bool:
-        return isinstance(item, BinaryContent) or not self._sends_file_url(item)
+        if isinstance(item, BinaryContent):
+            return self._is_inlined_as_text(item)
+        return not self._sends_file_url(item) and _is_text_like_media_type(item.media_type)
 
     async def _map_document_url_item(self, item: DocumentUrl) -> ChatCompletionContentPartParam:
         """Map a DocumentUrl to a chat completion content part."""

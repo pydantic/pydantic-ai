@@ -2050,10 +2050,11 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         )
 
     def _inlines_text_file(self, item: BinaryContent | DocumentUrl) -> bool:
-        """Whether this adapter's message mapping inlines text file `item` into the prompt with `_format_inlined_text_file`.
+        """Whether this adapter's message mapping inlines file `item` as text, with `_format_inlined_text_file`.
 
         That frame writes the file's identifier and media type into the text, so `prepare_messages` checks them for
-        lookalikes along with the file's text, and a lookalike in either gets the note one in the text gets.
+        lookalikes along with the file's text, and a lookalike in either gets the note one in the text gets. It's asked
+        about bytes of any media type, and about a document URL whose media type is known.
         """
         return False
 

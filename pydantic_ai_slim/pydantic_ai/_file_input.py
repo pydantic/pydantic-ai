@@ -129,23 +129,23 @@ def inferred_media_type(item: SendableFile) -> str | None:
 
 
 InlinesTextFile: TypeAlias = Callable[[BinaryContent | DocumentUrl], bool]
-"""Whether a model's adapter inlines a text file into the prompt with its frame: `Model._inlines_text_file`."""
+"""Whether a model's adapter inlines a file into the prompt as text, with its frame: `Model._inlines_text_file`."""
 
 
 def text_file_content(item: object, *, inlines_text_file: InlinesTextFile) -> str | None:
-    """The text of text file `item` to check for lookalikes, or `None` when it isn't one.
+    """The text of file `item` to check for lookalikes, or `None` when it has none to check.
 
-    A file the adapter inlines (`inlines_text_file`) is checked as `format_inlined_text_file` frames it, with the
-    identifier and media type the adapter writes there. A text document given by URL is then a frame with no text in
-    it: its identifier and media type are known before the adapter downloads it, and its text only after.
+    A file the adapter inlines into the prompt as text (`inlines_text_file`), such as a `+yaml` one, is checked as
+    `format_inlined_text_file` frames it, with the identifier and media type the adapter writes there. A document given
+    by URL is then a frame with no text in it: its identifier and media type are known before the adapter downloads it,
+    and its text only after. Other bytes are checked as their text when `is_text_like_media_type` says they're text.
     """
-    if isinstance(item, BinaryContent) and is_text_like_media_type(item.media_type):
-        text = item.data.decode(errors='replace')
-        if not inlines_text_file(item):
-            return text
-        return format_inlined_text_file(text, media_type=item.media_type, identifier=item.identifier)
-    if isinstance(item, DocumentUrl):
-        media_type = inferred_media_type(item)
-        if media_type is not None and is_text_like_media_type(media_type) and inlines_text_file(item):
-            return format_inlined_text_file('', media_type=media_type, identifier=item.identifier)
+    if isinstance(item, BinaryContent):
+        if inlines_text_file(item):
+            text = item.data.decode(errors='replace')
+            return format_inlined_text_file(text, media_type=item.media_type, identifier=item.identifier)
+        if is_text_like_media_type(item.media_type):
+            return item.data.decode(errors='replace')
+    elif isinstance(item, DocumentUrl) and inferred_media_type(item) is not None and inlines_text_file(item):
+        return format_inlined_text_file('', media_type=item.media_type, identifier=item.identifier)
     return None
