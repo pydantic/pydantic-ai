@@ -1814,7 +1814,8 @@ out, and the full output stays in its log. Results that arrive later, while the 
 open shown too. `pax -p` and redirected output are unchanged.
 
 In the interactive prompt, consecutive calls of the read-only file tools (`read_file`, `file_info`,
-`list_directory`, `list_files`, `find_files`, `search_files`, and `grep`), direct or from inside `run_code`, share one line that grows as they arrive, such as
+`list_directory`, `list_files`, `find_files`, `search_files`, and `grep`), direct or from inside
+`run_code`, share one line that grows as they arrive, such as
 `● Explored 3 files, 2 searches, 1 listing · ctrl+o to expand`. Ctrl+O lists each call under it,
 with the arguments its own line would show. Any other tool call, visible text or thinking, a diff,
 or a failed call's row ends the line, and the next such call starts a new one. A `grep` keeps its
