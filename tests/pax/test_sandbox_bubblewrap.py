@@ -24,10 +24,12 @@ from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_pax import DEFAULT_PLUGINS, Session
+from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins import sandbox
 from pydantic_ai_pax.builtin_plugins.sandbox import BUBBLEWRAP_INSTRUCTIONS, SandboxPlugin, bubblewrap
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PERMISSIONS_SETTING, Settings, features
+from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, Transcript, load_plugin
@@ -364,3 +366,32 @@ def test_a_conversation_workspace_wraps_nothing_by_default() -> None:
     assert plain.local_wrapper() is None
     assert runs_unwrapped([plain], [])
     assert shell_line_workspace([plain], []) is None
+
+
+async def test_the_footer_of_a_session_with_the_shipped_plugins(
+    folder: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pax's own agent with every shipped plugin loaded runs commands unwrapped until `/sandbox bubblewrap`."""
+    monkeypatch.setattr(sandbox, 'bubblewrap_missing', lambda: None)
+    shell = create_shell(
+        create_stock_agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=False, width=200),
+        settings=Settings(model='test', permissions='auto', footer_fields=['permissions']),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=STOCK_PLUGINS,
+        project=ProjectSettings(),
+        headless=True,
+        workspace=folder,
+    )
+    try:
+        await shell.loader.load_all()
+        assert shell.status.text() == 'auto mode (no sandbox)'
+        await shell.commands.execute_async('/sandbox bubblewrap')
+        assert shell.status.text() == 'auto mode'
+        await shell.commands.execute_async('/sandbox bubblewrap off')
+        assert shell.status.text() == 'auto mode (no sandbox)'
+    finally:
+        await shell.loader.close('exit')
