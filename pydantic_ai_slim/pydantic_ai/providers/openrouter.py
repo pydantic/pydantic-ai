@@ -379,7 +379,11 @@ class OpenRouterProvider(_OpenAISDKProvider):
         ) and not model_name.lower().endswith('-pro')
 
         supports_inline_system_prompts = (
-            provider == 'openai' and not model_name.lower().startswith('gpt-oss-')
+            provider == 'openai'
+            and not model_name.lower().startswith('gpt-oss-')
+            # The OpenAI profile turns the role off where a model gets sealed `<system>` blocks, as GPT-6.1 Sol does.
+            and profile is not None
+            and profile.get('supports_inline_system_prompts', False)
         ) or model_name.lower().startswith(_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES.get(provider, ()))
 
         # Cache capability flags are set on the gateway layer based on the downstream provider.
