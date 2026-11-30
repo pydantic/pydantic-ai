@@ -248,7 +248,7 @@ To let the users of an open-source or local app run it on their own ChatGPT plan
 | `Instrumentation` | OpenTelemetry spans for the run, each model request and each tool call | Yes |
 | `XSearch` | Search over X posts; native on xAI models only, so on other models set `fallback_subagent_model` to an xAI model | Yes |
 | `NativeCompaction` | Compacts history on request with the serving model's own compaction API | Yes |
-| `OpenAICompaction` / `AnthropicCompaction` | Provider-side compaction when the provider's threshold is crossed (from `pydantic_ai.models.openai` / `.anthropic`) | No |
+| `OpenAICompaction` / `AnthropicCompaction` | Provider-side compaction when the provider's threshold is crossed (from `pydantic_ai.models.openai` / `.anthropic`) | Via `custom_capability_types` |
 
 ### When to Use Each Agent Method
 
