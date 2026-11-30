@@ -245,9 +245,13 @@ class WorkLog(AbstractCapability[AgentDepsT]):
         output_context: OutputContext,
         output: Any,
     ) -> Any:
-        """Record an output tool's call with the output it produced, once the output is final rather than partial."""
+        """Record an output tool's call with the output the model wrote, once it is final rather than partial.
+
+        Not `output`: an output function's return value goes to the application, never to the model, so it stays out
+        of a log the model can read.
+        """
         if (call := output_context.tool_call) is not None and not ctx.partial_output:
-            await self._append(ctx, _tool_record(ctx, call, 'success', _result_text(output)))
+            await self._append(ctx, _tool_record(ctx, call, 'success', _result_text(call.args_as_dict())))
         return output
 
     # --- durable operations ---

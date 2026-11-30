@@ -299,7 +299,8 @@ async def _external(work_log: WorkLog[None]) -> list[ModelMessage]:
 
 
 def delete_file(path: str) -> str:
-    return f'deleted {path}'
+    """A tool that needs approval; the cases deny it, so it never runs."""
+    raise NotImplementedError
 
 
 async def _denied(work_log: WorkLog[None]) -> list[ModelMessage]:
@@ -367,7 +368,8 @@ class TestResetCompaction:
             'Now Rome and Milan.', message_history=_history(), conversation_id=_CONVERSATION
         )
 
-        # The third request is the first over eight messages.
+        # The third request is the first over eight messages. This store never saw `_history()`'s lookup, so the
+        # notice says some cleared calls are not in the log.
         assert [len(_seen_notices(seen)) for seen in script.seen] == [0, 0, 1]
         assert _shape(result.all_messages()) == snapshot(
             [

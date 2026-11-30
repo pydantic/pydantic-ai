@@ -16,7 +16,7 @@ from inline_snapshot import snapshot
 from pydantic import BaseModel, TypeAdapter
 
 import pydantic_ai_harness.work_log
-from pydantic_ai import Agent, RunContext, ToolReturn
+from pydantic_ai import Agent, RunContext, ToolOutput, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, ValidatedToolArgs
 from pydantic_ai.exceptions import CallDeferred, ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import (
@@ -427,6 +427,35 @@ class TestWorkLog:
 {
   "city": "Paris",
   "days": 2
+}\
+""",
+                )
+            ]
+        )
+
+    async def test_an_output_functions_return_value_is_not_logged(self) -> None:
+        def book(city: str) -> str:
+            return 'booking reference SECRET-42'
+
+        store = InMemoryWorkLogStore()
+        agent = Agent(
+            _scripted([ToolCallPart('book', {'city': 'Paris'}, tool_call_id='o1')]),
+            capabilities=[WorkLog(store)],
+            output_type=ToolOutput(book, name='book'),
+        )
+
+        result = await agent.run('Book it.', conversation_id=_CONVERSATION)
+
+        # The application gets the return value; the model only wrote the arguments, and only those are logged.
+        assert result.output == 'booking reference SECRET-42'
+        assert _tool_entries(await store.read(_CONVERSATION)) == snapshot(
+            [
+                (
+                    'book',
+                    'success',
+                    """\
+{
+  "city": "Paris"
 }\
 """,
                 )

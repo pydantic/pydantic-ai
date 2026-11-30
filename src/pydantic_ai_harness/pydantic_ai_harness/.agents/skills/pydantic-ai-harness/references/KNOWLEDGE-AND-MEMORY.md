@@ -293,7 +293,7 @@ conversation ends), `FileWorkLogStore(directory)` (one JSONL file per conversati
 
 Gotchas:
 - Also logged: native (provider-run) tool calls with their results, and output tool calls with
-  their final output.
+  the output the model wrote (never an output function's return value).
 - Not logged: approval-gated calls until they run, external results passed in `DeferredToolResults`,
   argument-validation failures, the work log's own tool calls, user prompts, files (a placeholder
   names the media type), and history the run is given that this log never recorded.

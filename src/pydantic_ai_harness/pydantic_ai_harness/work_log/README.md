@@ -69,8 +69,10 @@ Each entry is one tool call, one model reply, or one piece of model thinking:
   provider reported the call failed, else `success`.
 - **Output tool calls.** A call to an
   [output tool](https://pydantic.dev/docs/ai/core-concepts/output/#tool-output), such as
-  `final_result`, with the output it produced, once that output is final rather than a partial one
-  from a stream.
+  `final_result`, with the output the model wrote as its content, once that output is final rather
+  than a partial one from a stream. An
+  [output function](https://pydantic.dev/docs/ai/core-concepts/output/#output-functions)'s return
+  value goes to your application, not to the model, so it is not logged.
 - **Model replies.** Each text part of a response, with `record_text=True` (the default). Thinking
   is logged only with `record_thinking=True`. `search_work_log`'s description tells the model which
   of the two the log holds, so it doesn't read a reply missing from the log as one it never gave.
