@@ -2306,9 +2306,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         RunUsage should be `self._infer_name(inspect.currentframe())`.
         """
         assert self.name is None, 'Name already set'
-        if function_frame is None or not (parent_frame := function_frame.f_back):
-            # Defensive: a frame is `None` only on an interpreter without stack frames, and each caller
-            # passes the frame of Python code called from Python, which always has a parent.
+        if function_frame is None or not (parent_frame := self._entry_point_caller(function_frame)):
+            # Defensive: a frame is `None` only on an interpreter without stack frames, and `_entry_point_caller`
+            # returns `None` only when no Python frame outside the agent called the entry point.
             return  # pragma: no cover
         for name, item in parent_frame.f_locals.items():
             if item is self:
@@ -2320,6 +2320,25 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 if item is self:
                     self.name = name
                     return
+
+    def _entry_point_caller(self, function_frame: FrameType) -> FrameType | None:
+        """The caller of the entry point running in `function_frame`, past the frames that hold this agent as `self`.
+
+        A frame whose first parameter `self` is this agent, like a subclass's `run` that calls `super().run()` or a
+        function taking the agent as `self`, would name the agent `self`. An `asynccontextmanager` method runs one
+        frame below its caller, under contextlib's `__aenter__`.
+        """
+        frame = function_frame.f_back
+        while (
+            frame is not None
+            and frame.f_code.co_argcount
+            and frame.f_code.co_varnames[0] == 'self'
+            and frame.f_locals.get('self') is self
+        ):
+            frame = frame.f_back
+            if frame is not None and frame.f_globals.get('__name__') == 'contextlib':
+                frame = frame.f_back
+        return frame
 
     @staticmethod
     @contextmanager

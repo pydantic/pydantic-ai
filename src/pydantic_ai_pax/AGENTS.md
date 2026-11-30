@@ -273,7 +273,8 @@ greys their rows out. Their saved `enabled` flag is untouched, so turning the
 including plugin off loads them again. Add a row there; do not special-case ids.
 
 Compaction registers harness `FallbackCompaction` directly with `max_fraction`
-and `context_window` for both strategies. While `run.decision_model` is set, `prepare` reads it
+(or `max_tokens`, when `threshold_tokens` is set) and `context_window` for both strategies, and
+passes the same trigger to `RelevanceCompaction`. While `run.decision_model` is set, `prepare` reads it
 (`models/decision_model.py`) and harness `RelevanceCompaction`, judged by that model, leads the automatic
 chain; a model with no endpoint prints a notice and leaves the plain chain. `/compact` builds its chain
 without the judge, since `RelevanceCompaction` keeps a history that already fits its target. Because the
@@ -292,8 +293,12 @@ only passes the setting, closes the chain in `on_session_end`, discards the summ
 conversations other than the shown one and its running tasks at each turn end and conversation
 change (not per task event, which would build one for every streamed event), and has `/compact` try the
 chain's `take_background_compaction` (without a focus) or `discard_background_compaction`
-(with one) before the capped chain. The status
-row's window does not depend on it: `Session.on_context_window` reports each
+(with one) before the capped chain. `threshold` and `threshold_tokens` are one **Compact at** row
+(`COMPACT_AT`) in `CompactionSource`, not a second picker. Bare `/auto-compact` opens that menu with
+`host.plugins.edit_settings`, and `/auto-compact VALUE` saves through `host.plugins.save_settings`; either
+reloads the plugin from its own handler, which then only formats its reply, since its instance has been
+unloaded. It sets no `Command.menu`: the web UI applies those edits without reloading the plugin. The status
+row's window does not depend on the plugin: `Session.on_context_window` reports each
 streamed request model's window, and the shell fills it in when no gauge has.
 Until a turn on the selected model runs in the conversation, `show_model` sets
 `Status.model_window` from the window `/model settings` saved for it, else its profile

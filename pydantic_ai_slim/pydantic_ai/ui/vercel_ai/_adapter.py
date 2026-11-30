@@ -26,7 +26,6 @@ from ...messages import (
     CompactionPart,
     DocumentUrl,
     FilePart,
-    FileUrl,
     ForceDownloadMode,
     ImageUrl,
     InstructionBaselinePart,
@@ -56,7 +55,6 @@ from ...messages import (
     UserContent,
     UserPromptPart,
     VideoUrl,
-    _multi_modal_content_identifier,  # pyright: ignore[reportPrivateUsage]
     _retry_feedback_speaks_for_the_harness,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
     narrow_message_parts,
@@ -91,6 +89,7 @@ from .._adapter import (
 from .._utils import (
     client_error_text,
     client_view,
+    custom_file_identifier,
     get_ui_message_id,
     set_ui_message_id,
     without_internal_text_metadata,
@@ -1369,7 +1368,7 @@ def _convert_user_prompt_part(
                             # Google `video_metadata`); see `BinaryContent.vendor_metadata`.
                             provider_metadata=dump_provider_metadata(
                                 vendor_metadata=item.vendor_metadata,
-                                identifier=_custom_file_identifier(item),
+                                identifier=custom_file_identifier(item),
                             ),
                         )
                     )
@@ -1390,7 +1389,7 @@ def _convert_user_prompt_part(
                                 force_download=item.force_download or None,
                                 vendor_metadata=item.vendor_metadata,
                                 kind=None if media_type else item.kind,
-                                identifier=_custom_file_identifier(item),
+                                identifier=custom_file_identifier(item),
                             ),
                         )
                     )
@@ -1420,18 +1419,6 @@ def _convert_user_prompt_part(
         }
 
     return ui_parts
-
-
-def _custom_file_identifier(item: BinaryContent | FileUrl) -> str | None:
-    """The identifier `load_messages` could not compute again from the file's content, if any.
-
-    `_identifier` alone doesn't say: `BinaryContent.narrow_type` and a reload from JSON store the computed hash there.
-    """
-    identifier = item._identifier  # pyright: ignore[reportPrivateUsage]
-    if not identifier:
-        return None
-    content = item.data if isinstance(item, BinaryContent) else item.url
-    return None if identifier == _multi_modal_content_identifier(content) else identifier
 
 
 def _user_prompt_part(content: list[UserContent]) -> UserPromptPart:
