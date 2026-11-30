@@ -55,9 +55,10 @@ _COMMAND_ID = re.compile(r'[0-9a-f]{32}')
 # The `persist_cwd` wrapper around a `run_command` command, run as `/bin/sh -c _PERSIST_CWD sh STATE STAGED START MARKER
 # LOST COMMAND`. The command runs through `eval` in this shell, as it would run on its own: `$$`, traps, `cd -` and
 # `exit` behave as without `persist_cwd`, and `eval` keeps an unterminated heredoc inside the command. The save runs in
-# a function defined before the command, so aliases the command defines can't change it, and the two paths it writes
-# are readonly, so the command can't point it elsewhere. The command can still redefine that function or write the
-# state file itself, which only affects its own run's directory, as it could with `cd`.
+# a function defined before the command, so aliases the command defines can't change it. The two paths it writes are
+# readonly, so the command can't point it elsewhere, and it only runs `ln` or `mv`, so calling it runs nothing new.
+# The command can still redefine that function or write the state file itself, which only affects its own run's
+# directory, as it could with `cd`.
 _PERSIST_CWD = r"""__harness_state=$1 __harness_staged=$2 __harness_cwd=$3 __harness_marker=$4 __harness_lost=$5
 __harness_cmd=$6
 set --
@@ -66,7 +67,11 @@ __harness_save() {
   [ ! -d "$__harness_state" ] && {
     command printf %s "$2" >"$__harness_staged" ||
       { command -p mkdir -p -- "${__harness_state%/*}" && command printf %s "$2" >"$__harness_staged"; }
-  } 2>/dev/null && command -p "$1" -- "$__harness_staged" "$__harness_state" 2>/dev/null
+  } 2>/dev/null && if [ "$1" = mv ]; then
+    command -p mv -- "$__harness_staged" "$__harness_state"
+  else
+    command -p ln -- "$__harness_staged" "$__harness_state"
+  fi 2>/dev/null
   __harness_ok=$?
   [ ! -e "$__harness_staged" ] || command -p rm -f -- "$__harness_staged"
   return $__harness_ok
@@ -85,7 +90,7 @@ __harness_finish() {
 }
 if [ -e "$__harness_state" ]; then
   __harness_cwd=
-  [ -f "$__harness_state" ] && IFS= read -r __harness_cwd <"$__harness_state"
+  [ -f "$__harness_state" ] && { IFS= read -r __harness_cwd <"$__harness_state" || :; }
   case $__harness_cwd in /*) [ -d "$__harness_cwd" ] ;; *) false ;; esac || {
     command -p rm -f -- "$__harness_state" 2>/dev/null
     printf %s "${__harness_marker}removed"
