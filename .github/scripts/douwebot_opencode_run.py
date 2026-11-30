@@ -433,6 +433,10 @@ def _handover(attempt: Attempt, restart_errors: frozenset[str]) -> str | None:
     # https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/to-session-error.ts
     if not attempt.finished and attempt.error_type in provider.handover_errors:
         return f'{provider.model} refused the run before its first step; retrying'
+    # A provider answers 410 Gone for a model it has retired, such as OpenCode Go's `hy4-flash-free` on 2026-11-30,
+    # which OpenCode 2.2.5 types `provider.invalid-request`. Retrying it never succeeds, and the next link may serve.
+    if not attempt.finished and attempt.status == 410:
+        return f'{provider.model} is no longer served (status 410); retrying'
     if attempt.finished and provider.restart_on_rate_limit and attempt.error_type == 'provider.rate-limit':
         return f'{provider.model} rate-limited the run after it took steps; restarting the run'
     if provider.restart_on_failure and attempt.error_type in restart_errors:
@@ -460,8 +464,8 @@ def run_with_fallback(
     `configured_chain`, a `PR_REVIEW_MODEL_CHAIN` value, replaces that chain with its own links, each one of
     `CHAIN_LINKS` running its entry's model. A link whose secret is empty is left out. A value that is invalid, or
     leaves no link, warns and leaves the chain as it is. A provider hands the run to the next link only when it refused
-    the run with one of its `handover_errors` before the run finished a step, or, with `restart_on_rate_limit`,
-    rate-limited it after. A link with `restart_on_failure`, OpenCode Go's or Mistral's, also hands it on after an error
+    the run with one of its `handover_errors` or a 410 before the run finished a step, or, with
+    `restart_on_rate_limit`, rate-limited it after. A link with `restart_on_failure`, OpenCode Go's or Mistral's, also hands it on after an error
     in `restart_errors`, whether or not the run finished a step. Every link but the last passes the result it served to
     `validate`, which raises `AnswerRejected` to hand the run on too; the caller checks the last link's result itself.
     The next link runs the run from scratch, and each link runs it at most once. The workflow's run number plus
