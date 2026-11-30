@@ -962,12 +962,8 @@ class TestSandboxCallDisplay:
         # still claimed and shown, like cold failures.
         assert [result.outcome for result in finished] == ['success', 'success', 'success', 'retried', 'retried']
         headers = [line for line in output.getvalue().splitlines() if line.startswith('\u25cf')]
-        # Eager execution can announce `run_code` before its `code` argument has finished streaming.
-        assert headers[0] in (
-            '\u25cf run_code',
-            '\u25cf run_code code="text = await read_file(path=\\"a.py\\")\\\u2026',
-        )
-        assert headers[1:] == [
+        # Eager execution shows the snippet's calls before its `code` has finished streaming, so they are its lines.
+        assert headers == [
             '\u25cf read_file a.py',
             '\u25cf read_file b.py',
             '\u25cf read_file missing.py',

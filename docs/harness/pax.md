@@ -211,9 +211,10 @@ with its exit code and line count, such as `⎿ exit 0 · 23 lines`, in red when
 command fails. A failed or refused call of any tool gets a red row with the reason.
 The rest of the shell output stays out of the way: press <kbd>Ctrl</kbd>+<kbd>O</kbd> to
 show it under the row, or `/set display.tool_output true` to always print a preview; the
-model always gets the full output. To list fewer lines, `/set display.tool_calls grouped`
-counts calls in a row instead, such as `● shell 4, grep 2`. That style prints no result
-rows.
+model always gets the full output. Consecutive file reads, searches, and listings share one
+line, such as `● Explored 3 files, 2 searches`, and <kbd>Ctrl</kbd>+<kbd>O</kbd> lists each
+call under it. To list fewer lines, `/set display.tool_calls grouped` counts calls in a row
+instead, such as `● shell 4, grep 2`. That style prints no result rows.
 
 ### Questions from the model
 

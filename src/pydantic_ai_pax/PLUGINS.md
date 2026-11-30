@@ -3213,7 +3213,9 @@ diffs even with `display.tool_output` off. A finished shell command always adds 
 (`⎿ exit 0 · 23 lines`, red when it fails), and a failed or refused call
 whose result a renderer does not claim gets a red row with the reason. Other shell output and grep
 results are hidden from the terminal, not from the model; in the interactive prompt, Ctrl+O shows
-a command's returned output under its row. Set `/set display.tool_output true`
+a command's returned output under its row. Consecutive `read_file`, `grep`, `find_files`, `glob`,
+and `list_files` calls no renderer claims share one `● Explored …` line there, and Ctrl+O lists
+them under it. Set `/set display.tool_output true`
 to show those details; `display.shell_lines` and `display.grep_lines` then control
 preview lengths (20 lines each by default). This setting does not suppress file
 diffs, plugin renderers, or interactive questions. With `/set display.tool_calls grouped`,

@@ -43,6 +43,7 @@ what exists once on the first and what each session has on the second (see "Per 
 | `ui/rendering/rendering.py` | streaming Markdown and thinking |
 | `ui/rendering/markdown_table.py` | `table_lines`: Markdown tables as Termflow draws them when they fit, else columns no narrower than their longest word, else one `Header: value` block per row |
 | `ui/rendering/command_syntax.py` | shell command highlighting: pure, table-driven detection of heredoc and `-c`/`-e` code languages, lexed with `theme.syntax_theme()`, dimmed, without underlines |
+| `ui/rendering/explored_group.py` | `ExploredGroup`: consecutive context-gathering calls (`GATHERING_TOOLS`) as one `● Explored …` line in the live prompt, its own transcript item that Ctrl+O expands into the calls; elsewhere each call keeps its header |
 | `ui/rendering/tool_group.py` | `display.tool_calls = grouped`: `ToolCallGroup`, one live line counting consecutive calls by tool, kept as its own transcript item in the live prompt; `finish()` closes it, `_drain()` does not |
 | `ui/menus/tool_calls_preview.py` | the sample of each `display.tool_calls` style shown in the `/set` choice picker (`FieldRow.preview`) |
 | `plugins/__init__.py` | `Plugin`, `PluginHost`, `LoadedPlugin`/`collect`, event dataclasses, and the `SessionCatalog`, `PluginCatalog`, and `TaskCatalog` protocols behind `host.sessions`, `host.plugins`, and `host.tasks`; `ComposerAnswerer`, behind `host.ask_in_composer`; `PluginHost.resolve_model` and `model_settings` expose session model/account/chain services to independent agents |

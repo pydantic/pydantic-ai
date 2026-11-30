@@ -294,7 +294,7 @@ async def test_call_header_names_the_questions_without_raw_json(sandboxed: bool)
     if sandboxed:
         call = ToolCallPart('ask_user_question', questions, tool_call_id='code__1')
         await renderer.on_stream_event(SandboxCallStartedEvent(tool_call_id='code__1', call=call))
-        assert output.getvalue() == '● run_code\n\n● ask_user_question Approach, Targets\n\n'
+        assert output.getvalue() == '● ask_user_question Approach, Targets\n\n'
     else:
         await renderer.on_stream_event(FunctionToolCallEvent(ToolCallPart('ask_user_question', questions)))
         assert output.getvalue() == '● ask_user_question Approach, Targets\n\n'
