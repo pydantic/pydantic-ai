@@ -30,6 +30,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     ModelResponseEndEvent,
+    ModelResponseRejectedEvent,
     ModelResponseStartEvent,
     PartEndEvent,
     PartStartEvent,
@@ -1579,6 +1580,8 @@ def _text_events(events: Sequence[AgentStreamEvent | AgentRunResultEvent[str]]) 
             seen.append('response start' if event.replaces is None else 'replacement start')
         elif isinstance(event, ModelResponseEndEvent):
             seen.append(('response end', event.status))
+        elif isinstance(event, ModelResponseRejectedEvent):
+            seen.append(('rejected', event.response.text))
         else:
             assert isinstance(event, AgentRunResultEvent)
             seen.append(('output', event.result.output))
@@ -1608,6 +1611,7 @@ class TestInputGuardrailParallelStreaming:
                     ('start', 'leaked '),
                     'final result',
                     ('response end', 'interrupted'),
+                    ('rejected', 'leaked '),
                     'replacement start',
                     ('start', 'nope'),
                     'final result',
@@ -1653,6 +1657,7 @@ class TestInputGuardrailParallelStreaming:
                 ('start', 'leaked '),
                 'final result',
                 ('response end', 'interrupted'),
+                ('rejected', 'leaked '),
                 'replacement start',
                 ('start', 'nope'),
                 'final result',

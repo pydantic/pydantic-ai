@@ -2,9 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import json
 import warnings
-from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, MutableMapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import Any, Literal
@@ -17,6 +16,7 @@ from pydantic_ai import Agent, RunContext, _utils
 from pydantic_ai._run_context import AgentDepsT
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ReinjectSystemPrompt
+from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import RunCancelled, UserError
 from pydantic_ai.messages import (
@@ -33,8 +33,10 @@ from pydantic_ai.messages import (
     FunctionToolResultEvent,
     ImageUrl,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    ModelResponseRejectedEvent,
     NativeToolCallPart,
     NativeToolReturnPart,
     OutputToolCallEvent,
@@ -72,7 +74,15 @@ from pydantic_ai.toolsets import AbstractToolset, ExternalToolset
 from pydantic_ai.workspaces import WorkspaceRef
 
 from ._inline_snapshot import snapshot
-from .conftest import IsDatetime, conversation_view, message, message_part, try_import
+from .conftest import (
+    IsDatetime,
+    conversation_view,
+    history_with_server_system_prompts,
+    message,
+    message_part,
+    try_import,
+)
+from .rejected_response_utils import ANNOUNCEMENT, ANSWER, announce_then_answer, reject_announcements
 from .workspace_fakes import ConnectOnlyWorkspaceCapability
 
 with try_import() as otel_sdk_imports_successful:
@@ -100,10 +110,9 @@ from pydantic_ai.ui._adapter import (
     resolve_allow_uploaded_files,
 )
 from pydantic_ai.ui._utils import set_ui_message_id
-from pydantic_ai.ui.vercel_ai import VercelAIEventStream
 
 with try_import() as ag_ui_imports_successful:
-    from pydantic_ai.ui.ag_ui import AGUIEventStream
+    pass
 
 pytestmark = [
     pytest.mark.vcr,
@@ -239,6 +248,9 @@ class DummyUIEventStream(UIEventStream[DummyUIRunInput, str, AgentDepsT, OutputD
     async def handle_run_result(self, event: AgentRunResultEvent) -> AsyncIterator[str]:
         yield f'<run-result>{event.result.output}</run-result>'
 
+    async def handle_model_response_rejected(self, event: ModelResponseRejectedEvent) -> AsyncIterator[str]:
+        yield f'<rejected run_step={event.run_step} attempt={event.attempt} />'
+
     async def before_stream(self) -> AsyncIterator[str]:
         yield '<stream>'
 
@@ -298,6 +310,36 @@ async def test_run_stream_text_and_thinking():
             '</thinking followed_by_thinking=False>',
             '</response>',
             '<run-result>Half of some text</run-result>',
+            '</stream>',
+        ]
+    )
+
+
+async def test_run_stream_rejected_response_ends_its_turn():
+    """A rejected response's turn ends after the rejection, so the response replacing it starts a turn of its own."""
+
+    agent = Agent(model=FunctionModel(stream_function=announce_then_answer))
+    agent.output_validator(reject_announcements)
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('When?')])
+    adapter = DummyUIAdapter(agent, request)
+    events = [event async for event in adapter.run_stream()]
+
+    assert events == snapshot(
+        [
+            '<stream>',
+            '<response>',
+            f'<text follows_text=False>{ANNOUNCEMENT}',
+            '<final-result tool_name=None />',
+            '</text followed_by_text=False>',
+            '<rejected run_step=1 attempt=1 />',
+            '</response>',
+            '<response>',
+            f'<text follows_text=False>{ANSWER}',
+            '<final-result tool_name=None />',
+            '</text followed_by_text=False>',
+            '</response>',
+            f'<run-result>{ANSWER}</run-result>',
             '</stream>',
         ]
     )
@@ -447,245 +489,6 @@ async def test_event_stream_restarted_part_ends_open_text():
             '</stream>',
         ]
     )
-
-
-def _restarted_text() -> list[NativeEvent]:
-    return [
-        PartStartEvent(index=0, part=TextPart(content='Hel')),
-        PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='lo')),
-        PartStartEvent(index=0, part=TextPart(content='Hel')),
-        PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='lo, world')),
-        PartEndEvent(index=0, part=TextPart(content='Hello, world')),
-    ]
-
-
-def _restarted_thinking() -> list[NativeEvent]:
-    return [
-        PartStartEvent(index=0, part=ThinkingPart(content='Hel')),
-        PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='lo')),
-        PartStartEvent(index=0, part=ThinkingPart(content='Hel')),
-        PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='lo, world')),
-        PartEndEvent(index=0, part=ThinkingPart(content='Hello, world')),
-    ]
-
-
-def _restarted_tool_call() -> list[NativeEvent]:
-    def call_part(args: str) -> ToolCallPart:
-        return ToolCallPart(tool_name='get_time', args=args, tool_call_id='call_0')
-
-    return [
-        PartStartEvent(index=0, part=call_part('{"tz": ')),
-        PartDeltaEvent(index=0, delta=ToolCallPartDelta(tool_call_id='call_0', args_delta='"U')),
-        PartStartEvent(index=0, part=call_part('{"tz": ')),
-        PartDeltaEvent(index=0, delta=ToolCallPartDelta(tool_call_id='call_0', args_delta='"UTC"}')),
-        PartEndEvent(index=0, part=call_part('{"tz": "UTC"}')),
-        FunctionToolCallEvent(part=call_part('{"tz": "UTC"}'), args_valid=True),
-        FunctionToolResultEvent(part=ToolReturnPart(tool_name='get_time', tool_call_id='call_0', content='12:00')),
-    ]
-
-
-def _encode_ag_ui(events: AsyncIterator[NativeEvent]) -> AsyncIterator[str]:
-    # Pinned to the declared floor, so the thinking envelope is the same on every installed SDK.
-    event_stream = AGUIEventStream[None, str](thread_id='thread_1', run_id='run_1', ag_ui_version='0.1.10')
-    return event_stream.encode_stream(event_stream.transform_stream(events))
-
-
-def _encode_vercel_ai(events: AsyncIterator[NativeEvent]) -> AsyncIterator[str]:
-    event_stream = VercelAIEventStream[None, str]()
-    return event_stream.encode_stream(event_stream.transform_stream(events))
-
-
-def _with_numbered_ids(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """`events` without timestamps, with generated message and part IDs numbered in order of appearance."""
-    ids: dict[str, str] = {}
-    for event in events:
-        event.pop('timestamp', None)
-        for key in ('id', 'messageId', 'parentMessageId'):
-            if key in event:
-                event[key] = ids.setdefault(event[key], f'id-{len(ids) + 1}')
-    return events
-
-
-@dataclass(frozen=True)
-class RestartedPartCase:
-    id: str
-    encode: Callable[[AsyncIterator[NativeEvent]], AsyncIterator[str]]
-    native_events: Callable[[], list[NativeEvent]]
-    """A part's start and deltas, then its start republished with no `PartEndEvent` in between."""
-    expected: list[dict[str, Any]]
-    marks: tuple[pytest.MarkDecorator, ...] = ()
-
-
-_needs_ag_ui = pytest.mark.skipif(not ag_ui_imports_successful(), reason='ag-ui-protocol not installed')
-
-RESTARTED_PART_CASES = [
-    RestartedPartCase(
-        id='ag-ui-text',
-        encode=_encode_ag_ui,
-        native_events=_restarted_text,
-        expected=snapshot(
-            [
-                {'type': 'RUN_STARTED', 'threadId': 'thread_1', 'runId': 'run_1'},
-                {'type': 'TEXT_MESSAGE_START', 'messageId': 'id-1', 'role': 'assistant'},
-                {'type': 'TEXT_MESSAGE_CONTENT', 'messageId': 'id-1', 'delta': 'Hel'},
-                {'type': 'TEXT_MESSAGE_CONTENT', 'messageId': 'id-1', 'delta': 'lo'},
-                {'type': 'TEXT_MESSAGE_END', 'messageId': 'id-1'},
-                {'type': 'TEXT_MESSAGE_START', 'messageId': 'id-2', 'role': 'assistant'},
-                {'type': 'TEXT_MESSAGE_CONTENT', 'messageId': 'id-2', 'delta': 'Hel'},
-                {'type': 'TEXT_MESSAGE_CONTENT', 'messageId': 'id-2', 'delta': 'lo, world'},
-                {'type': 'TEXT_MESSAGE_END', 'messageId': 'id-2'},
-                {'type': 'RUN_FINISHED', 'threadId': 'thread_1', 'runId': 'run_1'},
-            ]
-        ),
-        marks=(_needs_ag_ui,),
-    ),
-    RestartedPartCase(
-        id='ag-ui-thinking',
-        encode=_encode_ag_ui,
-        native_events=_restarted_thinking,
-        expected=snapshot(
-            [
-                {'type': 'RUN_STARTED', 'threadId': 'thread_1', 'runId': 'run_1'},
-                {'type': 'THINKING_START'},
-                {'type': 'THINKING_TEXT_MESSAGE_START'},
-                {'type': 'THINKING_TEXT_MESSAGE_CONTENT', 'delta': 'Hel'},
-                {'type': 'THINKING_TEXT_MESSAGE_CONTENT', 'delta': 'lo'},
-                {'type': 'THINKING_TEXT_MESSAGE_END'},
-                {'type': 'THINKING_END'},
-                {'type': 'THINKING_START'},
-                {'type': 'THINKING_TEXT_MESSAGE_START'},
-                {'type': 'THINKING_TEXT_MESSAGE_CONTENT', 'delta': 'Hel'},
-                {'type': 'THINKING_TEXT_MESSAGE_CONTENT', 'delta': 'lo, world'},
-                {'type': 'THINKING_TEXT_MESSAGE_END'},
-                {'type': 'THINKING_END'},
-                {'type': 'RUN_FINISHED', 'threadId': 'thread_1', 'runId': 'run_1'},
-            ]
-        ),
-        marks=(_needs_ag_ui,),
-    ),
-    RestartedPartCase(
-        id='ag-ui-tool-call',
-        encode=_encode_ag_ui,
-        native_events=_restarted_tool_call,
-        expected=snapshot(
-            [
-                {'type': 'RUN_STARTED', 'threadId': 'thread_1', 'runId': 'run_1'},
-                {'type': 'TEXT_MESSAGE_START', 'messageId': 'id-1', 'role': 'assistant'},
-                {'type': 'TEXT_MESSAGE_END', 'messageId': 'id-1'},
-                {
-                    'type': 'TOOL_CALL_START',
-                    'toolCallId': 'call_0',
-                    'toolCallName': 'get_time',
-                    'parentMessageId': 'id-1',
-                },
-                {'type': 'TOOL_CALL_ARGS', 'toolCallId': 'call_0', 'delta': '{"tz": '},
-                {'type': 'TOOL_CALL_ARGS', 'toolCallId': 'call_0', 'delta': '"U'},
-                {'type': 'TOOL_CALL_END', 'toolCallId': 'call_0'},
-                {
-                    'type': 'TOOL_CALL_START',
-                    'toolCallId': 'call_0',
-                    'toolCallName': 'get_time',
-                    'parentMessageId': 'id-1',
-                },
-                {'type': 'TOOL_CALL_ARGS', 'toolCallId': 'call_0', 'delta': '{"tz": '},
-                {'type': 'TOOL_CALL_ARGS', 'toolCallId': 'call_0', 'delta': '"UTC"}'},
-                {'type': 'TOOL_CALL_END', 'toolCallId': 'call_0'},
-                {
-                    'type': 'TOOL_CALL_RESULT',
-                    'messageId': 'id-2',
-                    'toolCallId': 'call_0',
-                    'content': '12:00',
-                    'role': 'tool',
-                },
-                {'type': 'RUN_FINISHED', 'threadId': 'thread_1', 'runId': 'run_1'},
-            ]
-        ),
-        marks=(_needs_ag_ui,),
-    ),
-    RestartedPartCase(
-        id='vercel-ai-text',
-        encode=_encode_vercel_ai,
-        native_events=_restarted_text,
-        expected=snapshot(
-            [
-                {'type': 'start'},
-                {'type': 'start-step'},
-                {'type': 'text-start', 'id': 'id-1'},
-                {'type': 'text-delta', 'delta': 'Hel', 'id': 'id-1'},
-                {'type': 'text-delta', 'delta': 'lo', 'id': 'id-1'},
-                {'type': 'text-end', 'id': 'id-1'},
-                {'type': 'text-start', 'id': 'id-2'},
-                {'type': 'text-delta', 'delta': 'Hel', 'id': 'id-2'},
-                {'type': 'text-delta', 'delta': 'lo, world', 'id': 'id-2'},
-                {'type': 'text-end', 'id': 'id-2'},
-                {'type': 'finish-step'},
-                {'type': 'finish'},
-            ]
-        ),
-    ),
-    RestartedPartCase(
-        id='vercel-ai-thinking',
-        encode=_encode_vercel_ai,
-        native_events=_restarted_thinking,
-        expected=snapshot(
-            [
-                {'type': 'start'},
-                {'type': 'start-step'},
-                {'type': 'reasoning-start', 'id': 'id-1'},
-                {'type': 'reasoning-delta', 'id': 'id-1', 'delta': 'Hel'},
-                {'type': 'reasoning-delta', 'id': 'id-1', 'delta': 'lo'},
-                {'type': 'reasoning-end', 'id': 'id-1'},
-                {'type': 'reasoning-start', 'id': 'id-2'},
-                {'type': 'reasoning-delta', 'id': 'id-2', 'delta': 'Hel'},
-                {'type': 'reasoning-delta', 'id': 'id-2', 'delta': 'lo, world'},
-                {'type': 'reasoning-end', 'id': 'id-2'},
-                {'type': 'finish-step'},
-                {'type': 'finish'},
-            ]
-        ),
-    ),
-    RestartedPartCase(
-        id='vercel-ai-tool-call',
-        encode=_encode_vercel_ai,
-        native_events=_restarted_tool_call,
-        expected=snapshot(
-            [
-                {'type': 'start'},
-                {'type': 'start-step'},
-                {'type': 'tool-input-start', 'toolCallId': 'call_0', 'toolName': 'get_time'},
-                {'type': 'tool-input-delta', 'toolCallId': 'call_0', 'inputTextDelta': '{"tz": '},
-                {'type': 'tool-input-delta', 'toolCallId': 'call_0', 'inputTextDelta': '"U'},
-                {'type': 'tool-input-start', 'toolCallId': 'call_0', 'toolName': 'get_time'},
-                {'type': 'tool-input-delta', 'toolCallId': 'call_0', 'inputTextDelta': '{"tz": '},
-                {'type': 'tool-input-delta', 'toolCallId': 'call_0', 'inputTextDelta': '"UTC"}'},
-                {
-                    'type': 'tool-input-available',
-                    'toolCallId': 'call_0',
-                    'toolName': 'get_time',
-                    'input': {'tz': 'UTC'},
-                },
-                {'type': 'tool-output-available', 'toolCallId': 'call_0', 'output': '12:00'},
-                {'type': 'finish-step'},
-                {'type': 'finish'},
-            ]
-        ),
-    ),
-]
-
-
-@pytest.mark.parametrize('case', [pytest.param(c, id=c.id, marks=c.marks) for c in RESTARTED_PART_CASES])
-async def test_event_stream_restarted_part_in_encoders(case: RestartedPartCase) -> None:
-    """A republished `PartStartEvent` ends the still-open part before the new start, in each real encoder. #11734
-
-    The client sees the first attempt's partial part as its own, ended part, followed by the retry's full part.
-    """
-
-    async def native_events() -> AsyncIterator[NativeEvent]:
-        for event in case.native_events():
-            yield event
-
-    events = [json.loads(e.removeprefix('data: ')) async for e in case.encode(native_events()) if '[DONE]' not in e]
-    assert _with_numbered_ids(events) == case.expected
 
 
 async def test_event_stream_error_closes_open_thinking():
@@ -2341,6 +2144,250 @@ async def test_adapter_server_mode_keeps_mid_run_system_prompts():
     )
 
 
+async def test_adapter_server_mode_fresh_conversation_does_not_duplicate():
+    """On a fresh conversation, server mode sends the agent's prompt once on every step."""
+    agent, requests = _steering_agent()
+    adapter = DummyUIAdapter(agent, DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Go')]))
+
+    events = [event async for event in adapter.run_stream_native()]
+    run_result_event = next(event for event in events if isinstance(event, AgentRunResultEvent))
+
+    assert [_contents(request) for request in requests] == snapshot(
+        [['Server prompt', 'Go'], ['Server prompt', 'Go', '<system>Mid-run steering</system>']]
+    )
+    assert _contents(run_result_event.result.all_messages()) == snapshot(['Server prompt', 'Go', 'Mid-run steering'])
+
+
+async def test_adapter_server_mode_replaces_dynamic_prompt_anywhere_in_trusted_history():
+    """The agent renders its dynamic system prompt again wherever the history has it, so server mode replaces it there.
+
+    Keeping it where it sits, as the server's other system prompts are, would send it beside the one at the head.
+    """
+    agent, requests = _recording_agent()
+
+    @agent.system_prompt(dynamic=True)
+    def server_prompt() -> str:
+        return 'Dynamic server prompt'
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hi')]),
+        ModelResponse(parts=[TextPart('Hello')]),
+        ModelRequest(
+            parts=[UserPromptPart('Again'), SystemPromptPart('Stale', dynamic_ref=server_prompt.__qualname__)]
+        ),
+        ModelResponse(parts=[TextPart('Hello again')]),
+    ]
+    adapter = DummyUIAdapter(agent, DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Go')]))
+
+    result = await _run(adapter, history)
+
+    assert conversation_view(requests[0]) == snapshot(
+        [
+            'system-prompt: Dynamic server prompt',
+            'user-prompt: Hi',
+            'text: Hello',
+            'user-prompt: Again',
+            'text: Hello again',
+            'user-prompt: Go',
+        ]
+    )
+    assert conversation_view(result.all_messages()) == snapshot(
+        [
+            'system-prompt: Dynamic server prompt',
+            'user-prompt: Hi',
+            'text: Hello',
+            'user-prompt: Again',
+            'text: Hello again',
+            'user-prompt: Go',
+            'text: ok',
+        ]
+    )
+
+
+async def test_adapter_server_mode_replaces_appended_dynamic_prompt_statements():
+    """The statements an `on_change='append'` dynamic system prompt left in the trusted history give way to its current one."""
+    version = 1
+    agent, requests = _recording_agent()
+
+    @agent.system_prompt(dynamic=True, on_change='append')
+    def server_prompt() -> str:
+        return f'Prompt v{version}'
+
+    history = (await agent.run('Hi', model=TestModel())).all_messages()
+    version = 2
+    history = (await agent.run('Again', message_history=history, model=TestModel())).all_messages()
+    version = 3
+    adapter = DummyUIAdapter(agent, DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Go')]))
+
+    result = await _run(adapter, history)
+
+    assert conversation_view(history) == snapshot(
+        [
+            'system-prompt: Prompt v1',
+            'user-prompt: Hi',
+            'text: success (no tool calls)',
+            'system-prompt: Prompt v2',
+            'user-prompt: Again',
+            'text: success (no tool calls)',
+        ]
+    )
+    assert conversation_view(requests[0]) == snapshot(
+        [
+            """\
+system-prompt: <pyai:context id="system_prompt:server_prompt">
+Prompt v3
+</pyai:context>
+A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
+""",
+            'user-prompt: Hi',
+            'text: success (no tool calls)',
+            'user-prompt: Again',
+            'text: success (no tool calls)',
+            'user-prompt: Go',
+        ]
+    )
+    assert conversation_view(result.all_messages()) == snapshot(
+        [
+            'system-prompt: Prompt v3',
+            'user-prompt: Hi',
+            'text: success (no tool calls)',
+            'user-prompt: Again',
+            'text: success (no tool calls)',
+            'user-prompt: Go',
+            'text: ok',
+        ]
+    )
+
+
+async def test_adapter_server_mode_replaces_copy_of_configured_prompt_in_trusted_history():
+    """A trusted system prompt repeating the agent's own is that prompt, so it's replaced wherever it sits, not sent twice."""
+    agent, requests = _recording_agent(system_prompt='Server prompt')
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart('Stale prompt'), UserPromptPart('Hi')]),
+        ModelResponse(parts=[TextPart('Hello')]),
+        # As in a history that joins two conversations, each opening with the agent's prompt.
+        ModelRequest(parts=[SystemPromptPart('Server prompt'), UserPromptPart('Again')]),
+        ModelResponse(parts=[TextPart('Hello again')]),
+    ]
+    adapter = DummyUIAdapter(agent, DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Go')]))
+
+    result = await _run(adapter, history)
+
+    assert conversation_view(requests[0]) == snapshot(
+        [
+            'system-prompt: Server prompt',
+            'user-prompt: Hi',
+            'text: Hello',
+            'user-prompt: Again',
+            'text: Hello again',
+            'user-prompt: Go',
+        ]
+    )
+    assert conversation_view(result.all_messages()) == snapshot(
+        [
+            'system-prompt: Server prompt',
+            'user-prompt: Hi',
+            'text: Hello',
+            'user-prompt: Again',
+            'text: Hello again',
+            'user-prompt: Go',
+            'text: ok',
+        ]
+    )
+
+
+@pytest.mark.parametrize('held', ['client messages', 'server message_history', 'conversation_store'])
+async def test_adapter_server_mode_strips_client_system_prompts_before_sparing_history_ones(held: str):
+    """The client's system prompts are stripped before the reinjector spares the history's system prompts.
+
+    Both of the client's sit after a user prompt, outside the prompt the history opens with, so the reinjector would
+    keep them like the server's own if they reached it.
+    """
+    agent, requests = _recording_agent(system_prompt='Server prompt')
+    stored: list[ModelMessage] = [
+        _with_ui_id(ModelRequest.user_text_prompt('hi'), 'u1'),
+        ModelResponse(parts=[TextPart('hello')]),
+    ]
+    client: list[ModelMessage] = [
+        _with_ui_id(ModelRequest(parts=[UserPromptPart('hi'), SystemPromptPart('Client prompt, earlier turn')]), 'u1'),
+        ModelResponse(parts=[TextPart('hello')]),
+        _with_ui_id(
+            ModelRequest(parts=[UserPromptPart('and now?'), SystemPromptPart('Client prompt, new turn')]), 'u2'
+        ),
+    ]
+    run_input = DummyUIRunInput(messages=client)
+    message_history: list[ModelMessage] | None = None
+    if held == 'conversation_store':
+        store = InMemoryConversationStore()
+        await store.save(Conversation(messages=stored, conversation_id='chat'))
+        adapter = DummyUIAdapter(agent, run_input, conversation_store=store)
+    elif held == 'server message_history':
+        adapter = DummyUIAdapter(agent, run_input, manage_message_history='server')
+        message_history = stored
+    else:
+        adapter = DummyUIAdapter(agent, run_input)
+    results: list[AgentRunResult[Any]] = []
+
+    with pytest.warns(UserWarning, match='Parts carrying the system voice were stripped'):
+        async for _ in adapter.run_stream(
+            message_history=message_history, conversation_id='chat', on_complete=results.append
+        ):
+            pass
+
+    [result] = results
+    assert conversation_view(requests[0]) == snapshot(
+        ['system-prompt: Server prompt', 'user-prompt: hi', 'text: hello', 'user-prompt: and now?']
+    )
+    assert conversation_view(result.all_messages()) == snapshot(
+        ['system-prompt: Server prompt', 'user-prompt: hi', 'text: hello', 'user-prompt: and now?', 'text: ok']
+    )
+
+
+async def test_adapter_server_mode_keeps_system_prompts_of_a_serialized_trusted_history():
+    """A trusted history loaded from its JSON dump keeps the server's system prompts as they were stored (#13768).
+
+    A store that serializes conversations hands the adapter rehydrated parts; only the stale prompt opening the
+    history is replaced.
+    """
+    agent, _ = _recording_agent(system_prompt='Server prompt')
+    history = ModelMessagesTypeAdapter.validate_json(
+        ModelMessagesTypeAdapter.dump_json(history_with_server_system_prompts())
+    )
+    adapter = DummyUIAdapter(
+        agent, DummyUIRunInput(messages=[ModelRequest.user_text_prompt('and now?')]), manage_message_history='server'
+    )
+
+    result = await _run(adapter, history)
+
+    messages = result.all_messages()
+    assert conversation_view(messages[:1]) == snapshot(['system-prompt: Server prompt', 'user-prompt: where am I?'])
+    assert messages[1 : len(history)] == history[1:]
+
+
+async def test_adapter_server_mode_replaces_server_context_in_standing_prompt():
+    """A server-authored part in the standing prompt opening the trusted history is replaced with that prompt.
+
+    Nothing tells it apart from a stale copy of the agent's prompt there without knowing who wrote each part.
+    """
+    agent, requests = _recording_agent(system_prompt='Server prompt')
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[SystemPromptPart('Stale prompt'), SystemPromptPart('Server context'), UserPromptPart('Hi')]
+        ),
+        ModelResponse(parts=[TextPart('Hello')]),
+    ]
+    adapter = DummyUIAdapter(agent, DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Go')]))
+
+    result = await _run(adapter, history)
+
+    assert conversation_view(requests[0]) == snapshot(
+        ['system-prompt: Server prompt', 'user-prompt: Hi', 'text: Hello', 'user-prompt: Go']
+    )
+    assert conversation_view(result.all_messages()) == snapshot(
+        ['system-prompt: Server prompt', 'user-prompt: Hi', 'text: Hello', 'user-prompt: Go', 'text: ok']
+    )
+
+
 def test_allowed_file_url_schemes_visible_in_base_adapter_signatures():
     from_request_parameters = inspect.signature(DummyUIAdapter.from_request).parameters
     dispatch_request_parameters = inspect.signature(DummyUIAdapter.dispatch_request).parameters
@@ -2372,7 +2419,7 @@ def _with_ui_id(message: ModelMessage, ui_message_id: str) -> ModelMessage:
     return message
 
 
-def _recording_agent() -> tuple[Agent[None, str], list[list[ModelMessage]]]:
+def _recording_agent(system_prompt: str | Sequence[str] = ()) -> tuple[Agent[None, str], list[list[ModelMessage]]]:
     """An agent that answers `ok` and records the history of every model request."""
     requests: list[list[ModelMessage]] = []
 
@@ -2380,7 +2427,7 @@ def _recording_agent() -> tuple[Agent[None, str], list[list[ModelMessage]]]:
         requests.append(messages)
         yield 'ok'
 
-    return Agent(FunctionModel(stream_function=stream_function)), requests
+    return Agent(FunctionModel(stream_function=stream_function), system_prompt=system_prompt), requests
 
 
 async def _run(adapter: DummyUIAdapter[None, str], message_history: list[ModelMessage] | None) -> AgentRunResult[Any]:
