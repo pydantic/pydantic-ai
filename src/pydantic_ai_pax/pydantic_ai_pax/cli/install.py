@@ -21,3 +21,11 @@ def tool_distribution() -> str:
 def command_name() -> str:
     """The command this install provides: `clai2` from a `pydantic-clai2` environment, otherwise `pax`."""
     return _COMMANDS[tool_distribution()]
+
+
+def agent_name() -> str:
+    """The name integrations such as herdr show for the running agent: `pax`, also under the `clai2` command.
+
+    A distribution of Pax that ships under its own name replaces this function, as it replaces `command_name`.
+    """
+    return 'pax'

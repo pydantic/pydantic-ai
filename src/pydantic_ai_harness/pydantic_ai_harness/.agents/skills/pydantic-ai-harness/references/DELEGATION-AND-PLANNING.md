@@ -137,7 +137,9 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   order) from the run's workspace. TOML needs `name`, `description`, and `developer_instructions`;
   unknown keys, including sandbox or permission settings, skip the file with a warning. A run without
   a workspace skips it. A sequence of paths reads exactly those (and fails at run start without a workspace).
-  Pass `workspace=LocalWorkspaceBackend('/app')` to read definitions from elsewhere.
+  Pass `workspace=LocalWorkspaceBackend('/app')` to read definitions from elsewhere. A definition file below
+  `'operator'` workspace authority (`authority_of(path)`) is skipped with a warning before name collisions, so it
+  can't shadow an operator one; read operator-owned ones through `workspace=`.
 - `forward_usage=True`: children share the parent's usage, so a parent `usage_limits` bounds the tree.
   A `SubAgent.usage_limits` gives that child isolated accounting (its tokens stop aggregating).
 - `inherit_tools=False`: `True` is deprecated. Bind tools directly to explicit child agents, use
@@ -150,7 +152,9 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   callback enables `delegate_task(working_directory=...)`. Import `DelegationWorkspaceRequest` from
   `pydantic_ai_harness.sub_agents`. Validate permitted delegates and paths in the callback.
   Keep returned workspaces alive until background children finish. Parent/delegate read-only restrictions
-  still apply; supply trusted read-only tools too. Managed tasks save the resolved directory and reject
+  still apply, and the delegate's workspace gets the lowest authority the parent gives anything in or above
+  that directory: `'none'` for a directory outside the parent's working directory unless a parent
+  `path_authority` entry contains it; supply trusted read-only tools too. Managed tasks save the resolved directory and reject
   directory changes on resume. Remote and durable delegations reject this argument.
 - `include_self=False`: `True` lists the running agent as delegate `self` (fresh run with all bound
   capabilities). `max_depth=3` caps nesting, counting the top-level run.
@@ -367,6 +371,8 @@ models; `True` makes them follow the parent run's resolved model, e.g. after a p
 `resource_limits=None` (backstop 256 MB, no time cap; dict merges, `'unlimited'` disables),
 `call_scheduler=None` (a `(RunContext) -> WorkflowCallScheduler` factory, called once per `run_workflow`
 call, for integrations that decide when sub-agent calls start; not called under `DBOSDurability`),
+`monty_sandbox=None` (a Monty server root URL, or a function returning an `AsyncMontyRemote` such as
+`logfire.agent_sandboxes`, to run the script on a remote worker; same values as Code Mode's),
 `id`/`description`/`defer_loading`.
 
 Gotchas:
@@ -387,6 +393,9 @@ Gotchas:
   budget...', 'last_error': ..., 'completed': [...]}`; later calls in that run are refused.
 - Children do not inherit the parent's workspace: give each its own workspace capability. Children
   gathered in parallel on one checkout can overwrite each other's edits.
+- With `monty_sandbox`, setup errors (bad URL or credentials, a failing pool function) reach the caller;
+  a worker crash or lost connection becomes a model retry listing completed sub-agent results. Under
+  Temporal the script runs in workflow code, so the worker must be reachable on replay.
 - `defer_loading=True` requires a stable `id`. `workflow.reveal(agent)` adds a sub-agent mid-run.
 - A `WorkflowCallScheduler` gets each call as a `WorkflowCall` (`agent_name`, `start`) and must release
   held calls in `flush`. Under `AWSLambdaDurability` a released call has to await `call.start()`
