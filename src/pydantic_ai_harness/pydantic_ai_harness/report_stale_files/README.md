@@ -30,7 +30,7 @@ agent = Agent(
 ```mermaid
 flowchart TB
     accTitle: Report Stale Files: name files that changed since the model saw them
-    accDescr: FileSystem tools emit read and write events, and ReportStaleFiles records each file's content hash. The user, another agent, or a build step changes or deletes a file in the workspace. Before the next model request, ReportStaleFiles reads the recorded files through the workspace. A file whose hash no longer matches is named in a StaleFilesPart sent to the model with the request.
+    accDescr: FileSystem tools emit read and write events, and ReportStaleFiles records each file's content hash. The user, another agent, or a build step changes or deletes a file in the workspace. Before the next model request, ReportStaleFiles reads the recorded files through the workspace. A file whose hash no longer matches, or that was deleted, is named in a StaleFilesPart sent to the model with the request.
     fs["FileSystem tools<br/>read and write files"]
     rec["ReportStaleFiles()<br/>records content hashes"]:::capability
     other["user, another agent,<br/>or a build step"]:::external
@@ -42,7 +42,7 @@ flowchart TB
     other -->|"changes or<br/>deletes a file"| ws
     rec --> check
     ws --> check
-    check -->|"hash differs"| part --> model
+    check -->|"changed or deleted"| part --> model
     classDef capability stroke:#E520E9,stroke-width:2px
     classDef external stroke:#0E9C86,stroke-width:2px
     classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
