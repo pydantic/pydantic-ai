@@ -44,6 +44,8 @@ from pydantic_ai import (
     ToolDefinition,
     ToolReturnPart,
     UnexpectedModelBehavior,
+    UsageLimitExceeded,
+    UsageLimits,
     UserError,
     UserPromptPart,
     VideoUrl,
@@ -75,9 +77,11 @@ with try_import() as imports_successful:
         OpenRouterModel,
         OpenRouterModelSettings,
         _map_openrouter_provider_details,  # pyright: ignore[reportPrivateUsage]
+        _openrouter_reported_cost,  # pyright: ignore[reportPrivateUsage]
         _openrouter_settings_to_openai_settings,  # pyright: ignore[reportPrivateUsage]
         _OpenRouterChatCompletion,  # pyright: ignore[reportPrivateUsage]
         _OpenRouterChatCompletionChunk,  # pyright: ignore[reportPrivateUsage]
+        _OpenRouterUsage,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.models.test import TestModel
     from pydantic_ai.native_tools import OpenRouterWebSearchToolSettings
@@ -3632,3 +3636,165 @@ async def test_eager_input_streaming_sent_to_openrouter(
     assert ('eager_input_streaming' in tool_param) is expected_eager_key
     if expected_eager_key:
         assert tool_param['eager_input_streaming'] is True
+
+
+async def _run_openrouter_mock_json(
+    model_name: str,
+    usage_payload: dict[str, Any],
+    *,
+    usage_limits: UsageLimits | None = None,
+) -> tuple[ModelResponse, Any]:
+    body = {
+        'id': 'gen-cost-test',
+        'object': 'chat.completion',
+        'created': 1704067200,
+        'model': model_name,
+        'provider': 'TestProvider',
+        'choices': [
+            {
+                'index': 0,
+                'message': {'role': 'assistant', 'content': 'ok'},
+                'finish_reason': 'stop',
+                'native_finish_reason': 'stop',
+            }
+        ],
+        'usage': usage_payload,
+    }
+    async with AsyncOpenAI(
+        api_key='test',
+        base_url='https://openrouter.example/api/v1',
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: httpx2.Response(200, json=body))),
+    ) as client:
+        model = OpenRouterModel(model_name, provider=OpenRouterProvider(openai_client=client))
+        result = await Agent(model).run('hi', usage_limits=usage_limits)
+    return result.response, result.usage
+
+
+@pytest.mark.vcr(ignore_hosts=['openrouter.example'])
+async def test_openrouter_reported_cost_populated_for_unpriced_model(allow_model_requests: None) -> None:
+    response, run_usage = await _run_openrouter_mock_json(
+        'minimax/minimax-m3.1-flash',
+        {
+            'prompt_tokens': 10,
+            'completion_tokens': 5,
+            'total_tokens': 15,
+            'cost': 0.00125,
+            'is_byok': False,
+            'cost_details': {'upstream_inference_cost': 0.00125},
+        },
+    )
+    assert (response.provider_details or {}).get('cost') == 0.00125
+    assert run_usage.cost == Decimal('0.00125')
+
+    with pytest.raises(UsageLimitExceeded, match='cost_limit'):
+        await _run_openrouter_mock_json(
+            'minimax/minimax-m3.1-flash',
+            {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15, 'cost': 0.00125, 'is_byok': False},
+            usage_limits=UsageLimits(cost_limit=Decimal('0.001')),
+        )
+
+
+@pytest.mark.vcr(ignore_hosts=['openrouter.example'])
+async def test_openrouter_reported_cost_stream(allow_model_requests: None) -> None:
+    chunks: list[dict[str, Any]] = [
+        {
+            'id': 'gen-cost-stream',
+            'object': 'chat.completion.chunk',
+            'created': 1704067200,
+            'model': 'minimax/minimax-m3.1-flash',
+            'provider': 'TestProvider',
+            'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'ok'}, 'finish_reason': 'stop'}],
+        },
+        {
+            'id': 'gen-cost-stream',
+            'object': 'chat.completion.chunk',
+            'created': 1704067200,
+            'model': 'minimax/minimax-m3.1-flash',
+            'provider': 'TestProvider',
+            'choices': [],
+            'usage': {
+                'prompt_tokens': 10,
+                'completion_tokens': 5,
+                'total_tokens': 15,
+                'cost': 0.0025,
+                'is_byok': False,
+            },
+        },
+    ]
+    sse_body = ''.join(f'data: {json.dumps(chunk)}\n\n' for chunk in chunks) + 'data: [DONE]\n\n'
+    async with AsyncOpenAI(
+        api_key='test',
+        base_url='https://openrouter.example/api/v1',
+        max_retries=0,
+        http_client=httpx2.AsyncClient(
+            transport=httpx2.MockTransport(
+                lambda _: httpx2.Response(200, content=sse_body.encode(), headers={'content-type': 'text/event-stream'})
+            )
+        ),
+    ) as client:
+        model = OpenRouterModel('minimax/minimax-m3.1-flash', provider=OpenRouterProvider(openai_client=client))
+        async with Agent(model).run_stream('hi') as result:
+            assert await result.get_output() == 'ok'
+            assert (result.response.provider_details or {}).get('cost') == 0.0025
+            assert result.usage.cost == Decimal('0.0025')
+
+
+@pytest.mark.vcr(ignore_hosts=['openrouter.example'])
+async def test_openrouter_reported_cost_byok_and_fallbacks(allow_model_requests: None) -> None:
+    # BYOK uses upstream_inference_cost rather than OpenRouter's 0 BYOK fee.
+    _, byok_usage = await _run_openrouter_mock_json(
+        'minimax/minimax-m3.1-flash',
+        {
+            'prompt_tokens': 10,
+            'completion_tokens': 5,
+            'total_tokens': 15,
+            'cost': 0,
+            'is_byok': True,
+            'cost_details': {'upstream_inference_cost': 0.0042},
+        },
+    )
+    assert byok_usage.cost == Decimal('0.0042')
+
+    # BYOK without upstream_inference_cost does not overwrite genai-prices with 0.
+    _, byok_unpriced = await _run_openrouter_mock_json(
+        'minimax/minimax-m3.1-flash',
+        {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15, 'cost': 0, 'is_byok': True},
+    )
+    assert byok_unpriced.cost is None
+
+    _, byok_priced = await _run_openrouter_mock_json(
+        'openai/gpt-5-mini',
+        {'prompt_tokens': 1000, 'completion_tokens': 500, 'total_tokens': 1500, 'cost': 0, 'is_byok': True},
+    )
+    assert byok_priced.cost is not None and byok_priced.cost > 0
+
+    # Non-BYOK 0 (e.g. a :free route) is a real reported zero cost.
+    _, free_usage = await _run_openrouter_mock_json(
+        'minimax/minimax-m3.1-flash',
+        {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15, 'cost': 0, 'is_byok': False},
+    )
+    assert free_usage.cost == Decimal('0')
+
+    # Pydantic AI Gateway reported cost takes precedence over OpenRouter's cost.
+    _, gw_usage = await _run_openrouter_mock_json(
+        'minimax/minimax-m3.1-flash',
+        {
+            'prompt_tokens': 10,
+            'completion_tokens': 5,
+            'total_tokens': 15,
+            'cost': 0.00125,
+            'logfire_ai_gateway': {'cost': '0.5'},
+        },
+    )
+    assert gw_usage.cost == Decimal('0.5')
+
+    # Negative or non-finite costs are rejected.
+    _, negative_usage = await _run_openrouter_mock_json(
+        'minimax/minimax-m3.1-flash',
+        {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15, 'cost': -0.5},
+    )
+    assert negative_usage.cost is None
+    for bad_cost in (float('nan'), float('inf')):
+        bad_usage_data = _OpenRouterUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15, cost=bad_cost)
+        assert _openrouter_reported_cost(bad_usage_data) is None

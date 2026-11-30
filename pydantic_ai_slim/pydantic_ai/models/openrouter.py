@@ -4,6 +4,7 @@ from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
+from decimal import Decimal
 from itertools import chain
 from typing import Annotated, Any, Literal, TypeAlias, cast
 
@@ -11,6 +12,7 @@ from pydantic import BaseModel, Discriminator, ValidationError, field_validator
 from typing_extensions import TypedDict, override
 
 from .. import _model_errors, usage
+from .._gateway_cost import gateway_reported_cost, parse_cost
 from .._run_context import RunContext
 from .._utils import is_str_dict
 from ..exceptions import (
@@ -744,6 +746,22 @@ def _dump_openrouter_annotations(annotations: list[_OpenRouterAnnotation]) -> li
     return [annotation.model_dump(mode='json') for annotation in annotations]
 
 
+def _openrouter_reported_cost(usage_data: _OpenRouterUsage) -> Decimal | None:
+    """Cost OpenRouter reported for a request, distinguishing standard billing from BYOK.
+
+    On standard requests, OpenRouter's `usage.cost` is the total billed amount (tokens plus any
+    OpenRouter tool/annotation fees). On BYOK requests (`is_byok=True`), `usage.cost` is only
+    OpenRouter's BYOK fee (often `0`), while `cost_details.upstream_inference_cost` holds the
+    upstream model inference cost; when that field is absent on BYOK, return `None` so callers fall
+    back to `genai-prices` instead of overwriting the estimate with `0`.
+    """
+    if usage_data.is_byok:
+        raw_cost = usage_data.cost_details.upstream_inference_cost if usage_data.cost_details else None
+    else:
+        raw_cost = usage_data.cost
+    return parse_cost(raw_cost)
+
+
 def _map_openrouter_usage(
     response: _OpenRouterChatCompletion | _OpenRouterChatCompletionChunk,
     provider: str,
@@ -752,9 +770,14 @@ def _map_openrouter_usage(
 ) -> usage.RequestUsage:
     request_usage = _map_openai_usage(response, provider, provider_url, model)
 
-    if response.usage and (details := response.usage.prompt_tokens_details):
-        if cache_write_tokens := details.cache_write_tokens:
+    if response.usage:
+        if (details := response.usage.prompt_tokens_details) and (cache_write_tokens := details.cache_write_tokens):
             request_usage.cache_write_tokens = cache_write_tokens
+        if (
+            gateway_reported_cost({'usage': response.usage.model_dump(exclude_none=True)}) is None
+            and (reported_cost := _openrouter_reported_cost(response.usage)) is not None
+        ):
+            request_usage.cost = reported_cost
 
     return request_usage
 
