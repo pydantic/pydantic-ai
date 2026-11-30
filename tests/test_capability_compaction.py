@@ -72,7 +72,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
 from ._inline_snapshot import snapshot
 from .batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
-from .conftest import IsDatetime, conversation_view
+from .conftest import IsDatetime, IsInstance, IsStr, conversation_view
 from .continuation_utils import ScriptedContinuationModel, scripted_response
 from .function_model_prefix import COMPACTION_REWRITES_HISTORY
 
@@ -957,6 +957,97 @@ async def test_resumed_request_stays_out_of_new_messages():
     assert result.new_messages() == [result.all_messages()[-1]]
 
 
+# Keyed by the compacted step alone: the new messages don't depend on reinjection, which only changes the usage,
+# since the usage counts the reinjected system prompt.
+RESUMED_RUN_COMPACTION_NEW_MESSAGES: dict[int, list[ModelMessage]] = {
+    2: snapshot(
+        [
+            ModelRequest(parts=[CompactionPart(content='summary')]),
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='call_1')],
+                usage=IsInstance(RequestUsage),
+                model_name='function:model_function:',
+                model_id='function:function:model_function:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='my_tool', content='tool result', tool_call_id='call_1', timestamp=IsDatetime()
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='call_2')],
+                usage=IsInstance(RequestUsage),
+                model_name='function:model_function:',
+                model_id='function:function:model_function:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='my_tool', content='tool result', tool_call_id='call_2', timestamp=IsDatetime()
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='done')],
+                usage=IsInstance(RequestUsage),
+                model_name='function:model_function:',
+                model_id='function:function:model_function:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    ),
+    3: snapshot(
+        [
+            ModelRequest(parts=[CompactionPart(content='summary')]),
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='call_2')],
+                usage=IsInstance(RequestUsage),
+                model_name='function:model_function:',
+                model_id='function:function:model_function:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='my_tool', content='tool result', tool_call_id='call_2', timestamp=IsDatetime()
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='done')],
+                usage=IsInstance(RequestUsage),
+                model_name='function:model_function:',
+                model_id='function:function:model_function:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    ),
+}
+
+
 @pytest.mark.parametrize('compacted_step', [2, 3])
 @pytest.mark.parametrize('reinject', [False, True])
 async def test_resumed_request_kept_by_compaction_stays_out_of_new_messages(reinject: bool, compacted_step: int):
@@ -1001,11 +1092,8 @@ async def test_resumed_request_kept_by_compaction_stays_out_of_new_messages(rein
     result = await agent.run(message_history=[ModelRequest(parts=[UserPromptPart('Original prompt')])])
     [record] = result.compactions
     assert (record.messages_before, record.messages_after) == {2: (3, 4), 3: (5, 4)}[compacted_step]
-    resumed, summary, *_ = result.all_messages()
-    assert resumed.parts[-1] == UserPromptPart('Original prompt', timestamp=IsDatetime())
-    assert summary.parts == [CompactionPart(content='summary')]
     # Everything after the resumed request is new, the summary included.
-    assert result.new_messages() == result.all_messages()[1:]
+    assert result.new_messages() == RESUMED_RUN_COMPACTION_NEW_MESSAGES[compacted_step]
 
 
 async def test_request_compaction_needs_a_run():
