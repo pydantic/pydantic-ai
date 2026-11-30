@@ -133,7 +133,7 @@ _CLAUDE_AUTHORED_RESULT: dict[str, object] = {
         pytest.param(
             [_ERROR_DURING_EXECUTION_RESULT],
             f'{_NO_SIGNATURE} session failed; no API-error fields were recorded in the execution file'
-            ' is_error=true num_turns=1',
+            ' `is_error`=true `num_turns`=1',
             id='no-api-error-fields',
         ),
         pytest.param(
@@ -143,8 +143,8 @@ _CLAUDE_AUTHORED_RESULT: dict[str, object] = {
         ),
         pytest.param(
             [_API_ERROR_RESULT],
-            f'{_NO_SIGNATURE} api_error_status=401 terminal_reason=api_error api_error_type=authentication_error'
-            ' result=Failed to authenticate. API Error: 401%0A100%25 of requests rejected: invalid x-api-key',
+            f'{_NO_SIGNATURE} `api_error_status`=401 `terminal_reason`=api_error `api_error_type`=authentication_error'
+            ' `result`=Failed to authenticate. API Error: 401%0A100%25 of requests rejected: invalid x-api-key',
             id='api-error-status',
         ),
         pytest.param(
@@ -160,18 +160,18 @@ _CLAUDE_AUTHORED_RESULT: dict[str, object] = {
                     'terminal_reason': 'api_error',
                 }
             ],
-            f'{_NO_SIGNATURE} api_error=connection_failed terminal_reason=api_error'
-            ' result=API Error: Unable to connect to API (ECONNREFUSED)',
+            f'{_NO_SIGNATURE} `api_error`=connection_failed `terminal_reason`=api_error'
+            ' `result`=API Error: Unable to connect to API (ECONNREFUSED)',
             id='api-error-without-status',
         ),
         pytest.param(
             [_CLAUDE_AUTHORED_RESULT],
-            f'{_NO_SIGNATURE} terminal_reason=completed',
+            f'{_NO_SIGNATURE} `terminal_reason`=completed',
             id='claude-authored-result',
         ),
         pytest.param(
             [_API_ERROR_RESULT, _CLAUDE_AUTHORED_RESULT],
-            f'{_NO_SIGNATURE} terminal_reason=completed',
+            f'{_NO_SIGNATURE} `terminal_reason`=completed',
             id='last-result-message',
         ),
     ],
