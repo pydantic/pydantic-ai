@@ -267,7 +267,7 @@ limits = SpendLimits(budgets=[Budget(usd=Decimal('100'), window='day')], store=s
 
 Amounts are integer billionths of a dollar, so counters don't drift with rounding error over many requests, and a key holds up to about $9.22 billion. One script applies every window of a response, so no client sees it half-applied, unless a counter overflows, which keeps the windows already applied. A write that errors has an unknown outcome, since the connection can drop after the write landed, and nothing retries it.
 
-Keys are `{prefix}:budget-key`. The braces are a Redis Cluster hash tag, which puts all of a store's keys in one slot so one script can update several. An empty `prefix`, or one containing a brace, is refused. `BudgetStatus.key` omits the prefix.
+Keys are `{prefix}:budget-key`. The braces are a Redis Cluster hash tag, which puts all of a store's keys in one slot so one script can update several, and a cluster keeps them all on one node. An empty `prefix`, or one containing a brace, is refused. `BudgetStatus.key` omits the prefix.
 
 Counters an earlier release wrote without the hash tag are still read and added to the total, so upgrading needs no migration. During a rolling deploy, old-release workers miss what upgraded workers wrote, so keep the deploy short, and treat a downgrade as a reset. Nothing refreshes the old key's expiry, so when it expires the total drops by what it held. The fallback goes away in 0.28.0. Before that, move by hand any window with `retain='forever'` or a horizon longer than the gap between the two releases.
 
