@@ -1782,4 +1782,6 @@ class ConditionalTools(AbstractCapability[Any]):
 
 In YAML this would be `- ConditionalTools: {hidden_tools: [dangerous_tool]}`. In Python code, the full constructor is available: `ConditionalTools(condition=my_check, hidden_tools=['dangerous_tool'])`.
 
+The JSON schema that [`AgentSpec.to_file`][pydantic_ai.agent.AgentSpec.to_file] writes takes each parameter's type from its type hint. If a hint can't be resolved at runtime in the module of the class that declares the field, like a type imported there under `if TYPE_CHECKING:`, the schema of a dataclass capability leaves that parameter out, or accepts any value for it if it's required. A capability that defines its own `__init__` gets only its name in the schema instead. Override `from_spec` with the parameters a spec can set, or import the type at runtime.
+
 See [Extensibility](../extensibility.md) for packaging conventions and the broader extension ecosystem.
