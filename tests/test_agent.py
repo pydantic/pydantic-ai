@@ -6377,6 +6377,11 @@ async def test_agent_name():
 
     my_wrapper = WrapperAgent(Agent('test'))
 
+    async with my_wrapper.iter('Hello', infer_name=False) as agent_run:
+        async for _ in agent_run:
+            pass
+    assert my_wrapper.name is None
+
     async with my_wrapper.iter('Hello') as agent_run:
         async for _ in agent_run:
             pass

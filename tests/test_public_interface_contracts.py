@@ -232,6 +232,8 @@ _UNFORWARDED_BY_DESIGN: dict[tuple[str, str], frozenset[str] | None] = {
     ('AbstractAgent', 'run_stream_events'): frozenset({'infer_name'}),
     ('AbstractAgent', 'run_stream_sync'): frozenset({'infer_name'}),
     ('AbstractAgent', 'run_sync'): frozenset({'infer_name'}),
+    ('WrapperAgent', 'iter'): frozenset({'infer_name'}),
+    ('WrapperAgent', 'compact_history'): frozenset({'infer_name'}),
     # Same for `infer_name`. `focus` and `reason` are folded into the `compact=` options the run is
     # given, which is how a run receives them.
     ('AbstractAgent', 'compact_history'): frozenset({'infer_name', 'focus', 'reason'}),
@@ -293,9 +295,6 @@ _UNFORWARDED_BY_DESIGN: dict[tuple[str, str], frozenset[str] | None] = {
     # conditional is residue of the removed `output_retries` deprecation shim (`24c8cdca7`) rather
     # than a compatibility mechanism; the other nine keywords forward unconditionally.
     ('WrapperAgent', 'override'): frozenset({'retries'}),
-    # Resolved from the caller's frame before delegating, like `AbstractAgent.run` (see that note): the
-    # wrapped agent's `iter` sees only this method's frame.
-    ('WrapperAgent', 'iter'): frozenset({'infer_name'}),
 }
 
 

@@ -422,10 +422,11 @@ async def test_a_run_started_by_a_handler_is_a_regular_run():
 
 async def test_a_wrapper_agent_compacts_through_the_wrapped_agent():
     summarize = Summarize()
-    agent = WrapperAgent(Agent(FunctionModel(not_sent), capabilities=[summarize]))
-    result = await agent.compact_history(history(), focus='the database')
+    wrapper_agent = WrapperAgent(Agent(FunctionModel(not_sent), capabilities=[summarize]))
+    result = await wrapper_agent.compact_history(history(), focus='the database')
     assert [request.focus for request in summarize.calls] == ['the database']
     assert [record.handler for record in result.compactions] == ['summarize']
+    assert wrapper_agent.name == 'wrapper_agent'
 
 
 async def test_a_later_run_is_not_compaction_only():

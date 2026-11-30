@@ -390,6 +390,9 @@ class WrapperAgent(AbstractAgent[AgentDepsT, OutputDataT]):
         Forwarded rather than run through this agent's `run()`, so a wrapped agent that runs it its own way, like
         `DBOSAgent` in a workflow of its own, still does.
         """
+        if infer_name and self.name is None:
+            self._infer_name(inspect.currentframe())
+
         return await self.wrapped.compact_history(
             message_history,
             focus=focus,
@@ -405,7 +408,7 @@ class WrapperAgent(AbstractAgent[AgentDepsT, OutputDataT]):
             timeout=timeout,
             usage=usage,
             metadata=metadata,
-            infer_name=infer_name,
+            infer_name=False,
             toolsets=toolsets,
             event_stream_handler=event_stream_handler,
             capabilities=capabilities,
