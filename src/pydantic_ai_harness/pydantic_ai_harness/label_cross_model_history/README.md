@@ -10,7 +10,7 @@ Tell the model when earlier assistant turns in its conversation came from anothe
 flowchart TB
     accTitle: Label Cross Model History: tell the model when earlier turns came from another model
     accDescr: Before each model request, LabelCrossModelHistory compares the model_id of every ModelResponse in the history with the model the request goes to. When a turn came from another model, it appends a notice to treat those turns as inherited context. Fresh or single-model history, and responses without a model_id, get no notice.
-    history["message history<br/>model_id of each<br/>ModelResponse"]:::external
+    history["message history<br/>model_id of each<br/>ModelResponse"]
     label["LabelCrossModelHistory()<br/>compares with the model<br/>the request goes to"]:::capability
     notice["appended notice: earlier<br/>turns came from another<br/>model, check them"]
     model(["model"])

@@ -17,7 +17,7 @@ description: "Scan a Pydantic AI agent's memory files and skills for prompt inje
 flowchart TB
     accTitle: Artifact Scanning: check memory and skills before they are stored or loaded
     accDescr: Memory and Skills pass each memory write, memory file and skill to ArtifactScanner, which looks for prompt injection, credential exfiltration and hidden content. Clean text is stored or loaded as usual. A flagged memory write is refused, a flagged memory file is withheld, and a flagged skill is left out of the catalog.
-    sources["Memory and Skills<br/>memory writes, memory<br/>files, skills"]:::external
+    sources["Memory and Skills<br/>memory writes, memory<br/>files, skills"]
     scanner["ArtifactScanner()<br/>injection, exfiltration,<br/>hidden content"]:::capability
     clean["stored or loaded<br/>as usual"]
     flagged["flagged: write refused,<br/>file withheld, skill<br/>left out of the catalog"]:::blocked
