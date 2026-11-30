@@ -171,6 +171,8 @@ class Instrumentation(AbstractCapability[Any]):
     # a run — if the agent loop ever issues concurrent model requests, accesses to
     # these fields would race.
     _agent_name: str = field(default='agent', repr=False, init=False)
+    _run_start: int = field(default=0, repr=False, init=False)
+    """How many messages the run's history held when it started."""
     _run_usage: RunUsage = field(default_factory=RunUsage, repr=False, init=False)
     """Usage this run recorded while its span was open, credited by `_usage_attribution`.
 
@@ -270,6 +272,7 @@ class Instrumentation(AbstractCapability[Any]):
         """Return a fresh copy for per-run state isolation."""
         inst = replace(self)
         inst._agent_name = (ctx.agent.name if ctx.agent else None) or 'agent'
+        inst._run_start = len(ctx.messages)
         # Usage this run's span is accountable for, credited by `_usage_attribution` for as long as
         # the span is open in `wrap_run`; see `_run_span_end_attributes`.
         inst._run_usage = RunUsage()
@@ -428,8 +431,9 @@ class Instrumentation(AbstractCapability[Any]):
         if new_messages is None:
             # A failed run records the last request it sent, which ends with the run's own messages. They start at the
             # first message carrying this run's `run_id` or a part the run added, like a request that merged the run's
-            # first request into an earlier one, but there are no more of them than the run added: a request the run
-            # resumed without a prompt carries its `run_id` too.
+            # first request into an earlier one, and no later than where the run started, as when a history processor
+            # rebuilt the run's first message without either. There are no more of them than the run added: a request
+            # the run resumed without a prompt carries its `run_id` too.
             added = self._last_added_messages
             added_parts = {id(part) for message in added for part in message.parts}
             first = next(
@@ -440,7 +444,7 @@ class Instrumentation(AbstractCapability[Any]):
                 ),
                 len(message_history),
             )
-            new_messages = message_history[max(first, len(message_history) - len(added)) :]
+            new_messages = message_history[max(min(first, self._run_start), len(message_history) - len(added)) :]
         # Counted in `pydantic_ai.all_messages` entries, not `ModelMessage`s: a request makes one entry
         # per role, so a system prompt and a user prompt make two.
         new_message_index = len(otel_messages) - len(

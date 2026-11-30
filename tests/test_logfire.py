@@ -5607,8 +5607,10 @@ def test_a_retry_past_the_budget_records_its_cause_alone(
 
 
 def _sends(messages: list[ModelMessage], prompt: str) -> bool:
-    """Whether the request being sent carries the user prompt `prompt`."""
-    return any(isinstance(part, UserPromptPart) and part.content == prompt for part in messages[-1].parts)
+    """Whether the request being sent carries `prompt`, as a user prompt or as what a tool returned."""
+    return any(
+        isinstance(part, UserPromptPart | ToolReturnPart) and part.content == prompt for part in messages[-1].parts
+    )
 
 
 def _answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -5617,6 +5619,8 @@ def _answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         raise RuntimeError('the model failed')
     if _sends(messages, 'call a tool'):
         return ModelResponse(parts=[ToolCallPart('a_tool')])
+    if _sends(messages, 'call a tool, then fail'):
+        return ModelResponse(parts=[ToolCallPart('returns_fail')])
     if info.output_tools:
         return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 1})])
     return ModelResponse(parts=[TextPart('an answer')])
@@ -5624,6 +5628,10 @@ def _answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
 
 def a_tool() -> str:
     return 'done'
+
+
+def returns_fail() -> str:
+    return 'fail'
 
 
 def copy_messages(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -5777,7 +5785,6 @@ RUN_SPAN_INDEX_CASES = [
         capabilities=(ProcessHistory(copy_messages),),
         expected_index=2,
         failed_run_tail=[{'role': 'user', 'parts': [{'type': 'text', 'content': 'fail'}]}],
-        marks=(pytest.mark.moves_cache_prefix(reason=HOOK_REWRITES_REQUEST),),
     ),
     RunSpanIndexCase(
         # The copied resumed request carries this run's `run_id`, but the run was given it.
@@ -5791,7 +5798,85 @@ RUN_SPAN_INDEX_CASES = [
         capabilities=(ProcessHistory(copy_messages),),
         expected_index=3,
         failed_run_tail=[],
-        marks=(pytest.mark.moves_cache_prefix(reason=HOOK_REWRITES_REQUEST),),
+    ),
+    RunSpanIndexCase(
+        # The processor rebuilds every message without its `run_id` or the run's parts, so the run's messages
+        # start where the run started.
+        id='history-processor-rebuilds-messages-tool-then-model-fails',
+        prompts=('call a tool, then fail',),
+        history=(
+            ModelRequest(parts=[UserPromptPart('question 1')]),
+            ModelResponse(parts=[TextPart('an answer')]),
+        ),
+        capabilities=(
+            ProcessHistory(
+                lambda messages: [
+                    ModelRequest(parts=copy.deepcopy(message.parts))
+                    if isinstance(message, ModelRequest)
+                    else ModelResponse(parts=copy.deepcopy(message.parts))
+                    for message in messages
+                ]
+            ),
+        ),
+        expected_index=2,
+        failed_run_tail=[
+            {'role': 'user', 'parts': [{'type': 'text', 'content': 'call a tool, then fail'}]},
+            {'role': 'assistant', 'parts': [{'type': 'tool_call', 'id': IsStr(), 'name': 'returns_fail'}]},
+            {
+                'role': 'user',
+                'parts': [{'type': 'tool_call_response', 'id': IsStr(), 'name': 'returns_fail', 'result': 'fail'}],
+            },
+        ],
+    ),
+    RunSpanIndexCase(
+        # The processor rebuilds the requests that hold a user prompt, so the run's first request carries neither its
+        # `run_id` nor its parts, while the response after it still holds the run's parts.
+        id='history-processor-rebuilds-prompt-requests-tool-then-model-fails',
+        prompts=('call a tool, then fail',),
+        history=(
+            ModelRequest(parts=[UserPromptPart('question 1')]),
+            ModelResponse(parts=[TextPart('an answer')]),
+        ),
+        capabilities=(
+            ProcessHistory(
+                lambda messages: [
+                    ModelRequest(parts=copy.deepcopy(message.parts))
+                    if isinstance(message, ModelRequest)
+                    and any(isinstance(part, UserPromptPart) for part in message.parts)
+                    else message
+                    for message in messages
+                ]
+            ),
+        ),
+        expected_index=2,
+        failed_run_tail=[
+            {'role': 'user', 'parts': [{'type': 'text', 'content': 'call a tool, then fail'}]},
+            {'role': 'assistant', 'parts': [{'type': 'tool_call', 'id': IsStr(), 'name': 'returns_fail'}]},
+            {
+                'role': 'user',
+                'parts': [{'type': 'tool_call_response', 'id': IsStr(), 'name': 'returns_fail', 'result': 'fail'}],
+            },
+        ],
+    ),
+    RunSpanIndexCase(
+        # The processor puts two messages ahead of the history, so the run's messages start after four.
+        id='history-processor-prepends-messages-model-fails',
+        prompts=('fail',),
+        history=(
+            ModelRequest(parts=[UserPromptPart('question 1')]),
+            ModelResponse(parts=[TextPart('an answer')]),
+        ),
+        capabilities=(
+            ProcessHistory(
+                lambda messages: [
+                    ModelRequest(parts=[UserPromptPart('background')]),
+                    ModelResponse(parts=[TextPart('noted')]),
+                    *messages[:],
+                ]
+            ),
+        ),
+        expected_index=4,
+        failed_run_tail=[{'role': 'user', 'parts': [{'type': 'text', 'content': 'fail'}]}],
     ),
     RunSpanIndexCase(
         # The run fails before its first request, so only the history it was given is recorded.
@@ -5820,7 +5905,7 @@ def test_run_span_new_message_index(
         FunctionModel(_answer),
         system_prompt=case.system_prompt,
         output_type=case.output_type,
-        tools=[a_tool],
+        tools=[a_tool, returns_fail],
         capabilities=[*case.capabilities, Instrumentation(settings=settings)],
     )
     history = list(case.history)
