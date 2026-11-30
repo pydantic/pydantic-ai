@@ -385,8 +385,7 @@ class ProcessPlugins(Generic[DepsT]):
 
         `only` names the plugins this launch loads (`pax --minimal`); the others count as disabled until the
         process ends, and nothing is saved for them. `launch` names plugins every session loads at start even
-        when disabled, as `pax -x NAME` asks for; `only` never holds them
-        off.
+        when disabled, as `pax -x NAME` asks for; `only` never holds them off.
         """
         self.store = store
         self.builtin = canonical_plugin_declarations(builtin)
