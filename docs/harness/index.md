@@ -97,7 +97,7 @@ agent = Agent(
 
 On a remote sandbox, `Coder` names the working directory and loads repo instructions at run start, so it creates the sandbox before the model's first request.
 
-Compose your own when `Coder`'s own settings cannot give you the agent you want. A code reader that greps and reads but never writes or runs anything is a few capabilities, and nothing `Coder` exposes turns it into that:
+Compose your own when `Coder`'s own settings cannot give you the agent you want. A code reader that greps and reads but never writes or runs anything nearly works with `Coder`: a read-only workspace (`LocalWorkspace('.', read_only=True)`) refuses every write and every command, and narrows the file tools to the read-only set. What no `Coder` setting does is take the shell away. It always adds [`Shell`](shell.md)'s `shell` tool, so the model is offered a shell, calls it, and gets the workspace's read-only refusal back as a failed tool result, instead of never having had the tool. Composing the same agent from capabilities leaves the tool out of the toolset:
 
 ```python
 from pydantic_ai import Agent
