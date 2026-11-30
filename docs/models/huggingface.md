@@ -1,3 +1,7 @@
+---
+description: "Use open source models like Qwen and DeepSeek through Hugging Face Inference Providers with Pydantic AI, choosing the provider and the organization billed."
+---
+
 # Hugging Face
 
 [Hugging Face](https://huggingface.co/) is an AI platform with all major open source models, datasets, MCPs, and demos. You can use [Inference Providers](https://huggingface.co/docs/inference-providers) to run open source models like DeepSeek R1 on scalable serverless infrastructure.
@@ -97,52 +101,26 @@ agent = Agent(model)
 ...
 ```
 
+## Logprobs
+
+You can return logprobs from the model by setting `huggingface_logprobs` and `huggingface_top_logprobs` in the [`HuggingFaceModelSettings`][pydantic_ai.models.huggingface.HuggingFaceModelSettings]. They are returned under `provider_details['logprobs']`, for both streamed and non-streamed requests; a streamed response sets them once the stream has finished. Logprobs are not requested by default, so `provider_details` has no `logprobs` key unless `huggingface_logprobs` is set.
+
+```python {test="skip"}
+from pydantic_ai import Agent
+from pydantic_ai.models.huggingface import HuggingFaceModel, HuggingFaceModelSettings
+
+model = HuggingFaceModel('Qwen/Qwen3-235B-A22B')
+settings = HuggingFaceModelSettings(huggingface_logprobs=True, huggingface_top_logprobs=2)
+agent = Agent(model, model_settings=settings)
+
+result = agent.run_sync('Your prompt here')
+provider_details = result.response.provider_details or {}
+logprobs = provider_details.get('logprobs')
+```
+
+Support depends on the selected inference provider and model. `huggingface_top_logprobs` must be between 0 and 5 and requires `huggingface_logprobs=True`; see the [Hugging Face chat completion parameters](https://huggingface.co/docs/inference-providers/tasks/chat-completion#request).
+
 ## Streaming cancellation
 
-!!! warning "Cancellation limitations"
-    The `huggingface_hub.AsyncInferenceClient` exposes streaming responses only as an async iterator, with no separate handle for closing the underlying HTTP transport. Because of a [Python language rule on async generators](https://peps.python.org/pep-0525/), [`cancel()`][pydantic_ai.result.StreamedRunResult.cancel] cannot interrupt an in-flight chunk read while another coroutine is iterating the stream. Pydantic AI marks the response with `state='interrupted'`, but upstream generation may continue until the surrounding `async with agent.run_stream(...)` block exits.
-
-    For reliable cancellation, either pass `debounce_by=None` to [`stream_text()`][pydantic_ai.result.StreamedRunResult.stream_text], [`stream_output()`][pydantic_ai.result.StreamedRunResult.stream_output], or [`stream_response()`][pydantic_ai.result.StreamedRunResult.stream_response] and call `cancel()` from the same task that's iterating:
-
-    ```python {title="cancel_huggingface.py" test="skip"}
-    from pydantic_ai import Agent
-
-    agent = Agent('huggingface:Qwen/Qwen3-235B-A22B')
-
-
-    def should_stop(chunk: str) -> bool:
-        return len(chunk) > 100
-
-
-    async def main():
-        async with agent.run_stream('Write a long essay about Python') as result:
-            async for chunk in result.stream_text(debounce_by=None):
-                if should_stop(chunk):
-                    await result.cancel()
-                    break
-    ```
-
-    Or, if you need to keep debouncing, wrap the stream with [`contextlib.aclosing`](https://docs.python.org/3/library/contextlib.html#contextlib.aclosing) so the iterator is closed before `cancel()` runs:
-
-    ```python {title="cancel_huggingface_aclosing.py" test="skip"}
-    from contextlib import aclosing
-
-    from pydantic_ai import Agent
-
-    agent = Agent('huggingface:Qwen/Qwen3-235B-A22B')
-
-
-    def should_stop(chunk: str) -> bool:
-        return len(chunk) > 100
-
-
-    async def main():
-        async with agent.run_stream('Write a long essay about Python') as result:
-            async with aclosing(result.stream_text()) as stream:
-                async for chunk in stream:
-                    if should_stop(chunk):
-                        break
-            await result.cancel()
-    ```
-
-    Calling `cancel()` from a different task while iteration is in progress is not currently reliable on this provider.
+!!! note "Transport cancellation"
+    [`cancel()`][pydantic_ai.result.StreamedRunResult.cancel] safely interrupts an active local stream pull, including one running in another task. `huggingface_hub.AsyncInferenceClient` keeps the HTTP response in a client-owned exit stack and exposes no documented per-stream transport handle, so closing the returned iterator does not guarantee immediate HTTP teardown or when remote generation and billing stop. See [huggingface/huggingface_hub#4224](https://github.com/huggingface/huggingface_hub/issues/4224).
