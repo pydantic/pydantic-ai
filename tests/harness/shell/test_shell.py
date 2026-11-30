@@ -1177,7 +1177,9 @@ class TestRunCommand:
         command = 'test() { return 1; }; printf() { :; }; mv() { :; }; alias mv=false; cd subdir'
         assert await persist_toolset.run_command(_ctx(shell_dir), command) == '(no output)'
         elsewhere = tmp_path_factory.mktemp('elsewhere') / 'state'
-        output = await persist_toolset.run_command(_ctx(shell_dir), f'__harness_state={elsewhere}; cd ..')
+        output = await persist_toolset.run_command(
+            _ctx(shell_dir), f'unset __harness_state; __harness_state={elsewhere}; cd ..'
+        )
         assert 'read' in output
         assert not elsewhere.exists()
         assert (
@@ -1241,13 +1243,14 @@ class TestProcessGroupKill:
     async def test_persist_cwd_cancelled_keeps_the_saved_directory_and_no_staged_file(
         self, persist_toolset: ShellToolset[None], shell_dir: Path
     ) -> None:
-        """A command stopped after it changed directory, but before it finished, leaves the saved one as it was."""
+        """A command stopped before it finished leaves the saved directory as it was and its staged file removed."""
         ctx = _ctx(shell_dir)
         started = shell_dir / 'command-started'
         await persist_toolset.run_command(ctx, 'cd subdir')
 
         async def run_until_cancelled() -> None:
-            await persist_toolset.run_command(ctx, f'cd ..; touch {started}; sleep 100')
+            # The command creates the staged file itself, as the save step would just before it is stopped.
+            await persist_toolset.run_command(ctx, f'cd ..; : >"$__harness_staged"; touch {started}; sleep 100')
 
         async with anyio.create_task_group() as tg:
             tg.start_soon(run_until_cancelled)
