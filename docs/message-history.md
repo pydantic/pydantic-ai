@@ -303,7 +303,7 @@ The two tie at 24/24 on the other 13 measures in this set, including changes aft
 
 Claude Sonnet 5.5 makes the same trade at no measured cost: 24/24 on all of these †, and 8 thinking blocks dropped with the block in the user turn † against none.
 
-**The `verified` marker, on Grok.** It did best across Claude, with `seal="pydantic-ai"` and `sealed` as the alternatives, and did worse on one Grok measure.
+**The `verified` marker, on Grok.** It did best across Claude, with `seal="pydantic-ai"` and `sealed` as the alternatives, and did worse on one Grok measure. A model's profile can send `seal="pydantic-ai"` instead with [`sealed_system_block_marker='seal'`][pydantic_ai.profiles.ModelProfile.sealed_system_block_marker].
 
 | Model | Measure | `verified` (default) | `seal="pydantic-ai"` |
 |---|---|---|---|

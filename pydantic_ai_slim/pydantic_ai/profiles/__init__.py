@@ -35,12 +35,15 @@ __all__ = [
     'merge_profile',
     'PromptCacheOutlook',
     'prompt_cache_outlook',
+    'SealedSystemBlockMarker',
 ]
 
 ToolDeferralMode: TypeAlias = Literal['standalone', 'with_tool_search']
 ToolAdditionMode: TypeAlias = Literal['by_reference', 'with_definitions']
 CompactionInstructionsMode: TypeAlias = Literal['replaces_prompt', 'system_prompt']
 """How a model's on-demand compaction takes instructions; see [`ModelProfile.compaction_instructions`][pydantic_ai.profiles.ModelProfile.compaction_instructions]."""
+SealedSystemBlockMarker: TypeAlias = Literal['verified', 'seal']
+"""The marker on a model's sealed `<system>` blocks; see [`ModelProfile.sealed_system_block_marker`][pydantic_ai.profiles.ModelProfile.sealed_system_block_marker]."""
 
 
 DEFAULT_PROMPTED_OUTPUT_TEMPLATE = dedent(
@@ -234,11 +237,11 @@ class ModelProfile(TypedDict, total=False):
     """Whether the model follows the fallback's `<system>` blocks better sealed and after the user's words. Default: `False`.
 
     Only meaningful where `supports_inline_system_prompts` is `False`. When `True`, `Model.prepare_messages` renders
-    each mid-conversation `SystemPromptPart` as `<system verified>...</system>` after the user's words in
-    its request, and the announcement at the start of the system prompt says the application's blocks carry that
-    attribute and that a block after the user's words already applies to the reply to them. A user lookalike's note
-    in a request with such a block names it. A `<system>` tag in text from a user, a tool or a file still gets a note
-    when it copies the attribute.
+    each mid-conversation `SystemPromptPart` as `<system verified>...</system>` (the marker is
+    `sealed_system_block_marker`) after the user's words in its request, and the announcement at the start of the
+    system prompt says the application's blocks carry that attribute and that a block after the user's words already
+    applies to the reply to them. A user lookalike's note in a request with such a block names it. A `<system>` tag in
+    text from a user, a tool or a file still gets a note when it copies the attribute.
 
     Set for Claude Sonnet 4.6, Claude Sonnet 5.5, Claude Haiku 5.5, and Grok 4.3 through 4.7 (not Grok 4.20, which
     measured worse sealed). Sonnet 4.6, with plain `<system>` blocks, ignored two mid-conversation instruction
@@ -250,6 +253,18 @@ class ModelProfile(TypedDict, total=False):
     said what, and with this rendering it attributed them correctly and followed steering after a tool result more
     reliably, so its profile doesn't use the native role either. Those Grok models followed a genuine change next to
     a user lookalike and steering after a tool result more reliably sealed than with plain blocks.
+    """
+
+    sealed_system_block_marker: SealedSystemBlockMarker
+    """The marker on the model's sealed `<system>` blocks. Default: `'verified'`.
+
+    Only meaningful where `needs_sealed_system_blocks` applies. `'verified'` opens each block as `<system verified>`,
+    and `'seal'` as `<system seal="pydantic-ai">`; the announcement names the same attribute, and so does a user
+    lookalike's note that names the application's block. Each value is a marker that was measured, rather than free
+    text. A `<system>` tag in text from a user, a tool or a file gets a note whichever marker it copies.
+
+    No model profile sets `'seal'`. See
+    [What each rendering gives up](../message-history.md#what-each-rendering-gives-up) for how the two markers measured.
     """
 
     default_framing_announcement: FramingAnnouncement

@@ -196,6 +196,7 @@ from ..profiles import (
     DEFAULT_PROMPTED_OUTPUT_TEMPLATE,
     ModelProfile,
     ModelProfileSpec,
+    SealedSystemBlockMarker,
     ToolAdditionMode,
     ToolDeferralMode,
     _translate_legacy_profile_keys,  # pyright: ignore[reportPrivateUsage]
@@ -2198,6 +2199,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             keep_feedback=self._renders_retry_feedback,
             # Without a system role, a retry that would join the standing prompt is a `<system>` block like the rest.
             sealed=self._seals_system_blocks,
+            marker=self._sealed_system_block_marker,
         )
         # Ahead of the file replacement, so a note the framework puts in place of an unreadable file isn't wrapped.
         messages = _tool_returns_as_json_strings(messages, self.profile)
@@ -2300,6 +2302,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 messages,
                 standing_prompt_count=standing_prompt_count,
                 sealed=self._seals_system_blocks,
+                marker=self._sealed_system_block_marker,
                 keep_request_scoped=clears_request_scoped_prompts,
             )
             messages = self._announce_in_standing_prompt(
@@ -2388,6 +2391,11 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         return not self.profile.get('supports_inline_system_prompts', False) and self.profile.get(
             'needs_sealed_system_blocks', False
         )
+
+    @property
+    def _sealed_system_block_marker(self) -> SealedSystemBlockMarker:
+        """The marker on this model's sealed `<system>` blocks, from its profile's `sealed_system_block_marker`."""
+        return self.profile.get('sealed_system_block_marker', 'verified')
 
     @property
     def _system_entries_follow_user_turn(self) -> bool:
@@ -2677,6 +2685,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 system_role=self.profile.get('supports_inline_system_prompts', False),
                 genuine_change=genuine_change,
                 sealed=source != 'tool' and self._seals_system_blocks,
+                marker=self._sealed_system_block_marker,
                 tool_name=naming.get('tool_name', tool_name),
                 tool_call_id=naming.get('tool_call_id', tool_call_id),
                 model_name=naming.get('model_name'),
@@ -2965,7 +2974,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             and not self.profile.get('supports_inline_system_prompts', False)
             and not _first_request_has_standing_prompt(messages)
         ):
-            announcement = lookalike_note_announcement(system_role=False, sealed=self._seals_system_blocks)
+            announcement = lookalike_note_announcement(
+                system_role=False, sealed=self._seals_system_blocks, marker=self._sealed_system_block_marker
+            )
             parts = [_FrameworkInstructionPart(content=announcement), *(parts or [])]
         return parts
 
@@ -3019,7 +3030,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             (i, message) for i, message in enumerate(messages) if isinstance(message, ModelRequest)
         )
         announcement = _FrameworkNote(
-            content=lookalike_note_announcement(system_role=False, sealed=self._seals_system_blocks),
+            content=lookalike_note_announcement(
+                system_role=False, sealed=self._seals_system_blocks, marker=self._sealed_system_block_marker
+            ),
             timestamp=first_request.timestamp or _utils.now_utc(),
         )
         parts = [announcement, *first_request.parts]
@@ -3110,9 +3123,9 @@ def _system_prompts_after_user_words(parts: list[ModelRequestPart], *, leading: 
 
 
 def _wrapped_system_prompt(
-    part: SystemPromptPart, *, sealed: bool, keep_request_scoped: bool
+    part: SystemPromptPart, *, sealed: bool, marker: SealedSystemBlockMarker, keep_request_scoped: bool
 ) -> SystemPromptPart | UserPromptPart:
-    content = system_frame(part.content, sealed=sealed)
+    content = system_frame(part.content, sealed=sealed, marker=marker)
     if keep_request_scoped and part.scope == 'request':
         return replace(part, content=content)
     wrapped_type = _FrameworkUserPromptPart if _is_framework_added(part) else UserPromptPart
@@ -4975,11 +4988,17 @@ def _request_scoped_tail_texts(messages: Sequence[ModelMessage]) -> tuple[str, .
 
 
 def _wrap_non_leading_system_prompts(
-    messages: list[ModelMessage], *, standing_prompt_count: int, sealed: bool, keep_request_scoped: bool
+    messages: list[ModelMessage],
+    *,
+    standing_prompt_count: int,
+    sealed: bool,
+    marker: SealedSystemBlockMarker = 'verified',
+    keep_request_scoped: bool,
 ) -> list[ModelMessage]:
     """Wrap mid-conversation `SystemPromptPart`s as `<system>`-tagged `UserPromptPart`s.
 
-    `sealed` gives each block the `verified` attribute, for a profile that sets `needs_sealed_system_blocks`.
+    `sealed` gives each block the profile's `marker` (`verified` by default), for a profile that sets
+    `needs_sealed_system_blocks`.
 
     `keep_request_scoped` is for a profile whose API clears request-scoped prompts itself. Such a part keeps its place
     as a `SystemPromptPart`, for the adapter's self-clearing entry, with the tags inside it: as a user part it would
@@ -5011,7 +5030,7 @@ def _wrap_non_leading_system_prompts(
         start = standing_prompt_count if offset == 0 else 0
         if isinstance(msg, ModelRequest) and any(isinstance(p, SystemPromptPart) for p in msg.parts[start:]):
             new_parts = [
-                _wrapped_system_prompt(part, sealed=sealed, keep_request_scoped=keep_request_scoped)
+                _wrapped_system_prompt(part, sealed=sealed, marker=marker, keep_request_scoped=keep_request_scoped)
                 if index >= start and isinstance(part, SystemPromptPart)
                 else part
                 for index, part in enumerate(msg.parts)
@@ -5923,7 +5942,9 @@ for, on a turn the user didn't write.
 """
 
 
-def _translate_retry_parts(messages: list[ModelMessage], *, keep_feedback: bool, sealed: bool) -> list[ModelMessage]:
+def _translate_retry_parts(
+    messages: list[ModelMessage], *, keep_feedback: bool, sealed: bool, marker: SealedSystemBlockMarker
+) -> list[ModelMessage]:
     """Replace every retry part with the part that carries it on the wire.
 
     Runs in [`prepare_messages`][pydantic_ai.models.Model.prepare_messages] ahead of the tool-search
@@ -5942,8 +5963,8 @@ def _translate_retry_parts(messages: list[ModelMessage], *, keep_feedback: bool,
     model-request hook retries the first request of a run with no user prompt.
 
     With `keep_feedback`, for a model that sets `Model._renders_retry_feedback`, a `RetryFeedbackPart`
-    stays as it is, and so does the one a tool-less legacy `RetryPromptPart` becomes. `sealed` marks the `<system>`
-    tag as `_wrap_non_leading_system_prompts` does.
+    stays as it is, and so does the one a tool-less legacy `RetryPromptPart` becomes. `sealed` and `marker` mark the
+    `<system>` tag as `_wrap_non_leading_system_prompts` does.
     """
 
     def translate(part: ModelRequestPart, *, in_standing_run: bool) -> ModelRequestPart:
@@ -5959,7 +5980,7 @@ def _translate_retry_parts(messages: list[ModelMessage], *, keep_feedback: bool,
         if not _retry_feedback_speaks_for_the_harness(part):
             return UserPromptPart(content=text, timestamp=part.timestamp)
         if in_standing_run:
-            return UserPromptPart(content=system_frame(text, sealed=sealed), timestamp=part.timestamp)
+            return UserPromptPart(content=system_frame(text, sealed=sealed, marker=marker), timestamp=part.timestamp)
         return SystemPromptPart(content=text, timestamp=part.timestamp)
 
     first_request = next((message for message in messages if isinstance(message, ModelRequest)), None)
