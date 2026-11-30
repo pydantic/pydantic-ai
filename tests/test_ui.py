@@ -36,6 +36,7 @@ from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    ModelResponseRejectedEvent,
     NativeToolCallPart,
     NativeToolReturnPart,
     OutputToolCallEvent,
@@ -81,6 +82,7 @@ from .conftest import (
     message_part,
     try_import,
 )
+from .rejected_response_utils import ANNOUNCEMENT, ANSWER, announce_then_answer, reject_announcements
 from .workspace_fakes import ConnectOnlyWorkspaceCapability
 
 with try_import() as otel_sdk_imports_successful:
@@ -243,6 +245,9 @@ class DummyUIEventStream(UIEventStream[DummyUIRunInput, str, AgentDepsT, OutputD
     async def handle_run_result(self, event: AgentRunResultEvent) -> AsyncIterator[str]:
         yield f'<run-result>{event.result.output}</run-result>'
 
+    async def handle_model_response_rejected(self, event: ModelResponseRejectedEvent) -> AsyncIterator[str]:
+        yield f'<rejected run_step={event.run_step} attempt={event.attempt} />'
+
     async def before_stream(self) -> AsyncIterator[str]:
         yield '<stream>'
 
@@ -302,6 +307,36 @@ async def test_run_stream_text_and_thinking():
             '</thinking followed_by_thinking=False>',
             '</response>',
             '<run-result>Half of some text</run-result>',
+            '</stream>',
+        ]
+    )
+
+
+async def test_run_stream_rejected_response_ends_its_turn():
+    """A rejected response's turn ends after the rejection, so the response replacing it starts a turn of its own."""
+
+    agent = Agent(model=FunctionModel(stream_function=announce_then_answer))
+    agent.output_validator(reject_announcements)
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('When?')])
+    adapter = DummyUIAdapter(agent, request)
+    events = [event async for event in adapter.run_stream()]
+
+    assert events == snapshot(
+        [
+            '<stream>',
+            '<response>',
+            f'<text follows_text=False>{ANNOUNCEMENT}',
+            '<final-result tool_name=None />',
+            '</text followed_by_text=False>',
+            '<rejected run_step=1 attempt=1 />',
+            '</response>',
+            '<response>',
+            f'<text follows_text=False>{ANSWER}',
+            '<final-result tool_name=None />',
+            '</text followed_by_text=False>',
+            '</response>',
+            f'<run-result>{ANSWER}</run-result>',
             '</stream>',
         ]
     )
@@ -411,6 +446,42 @@ async def test_event_stream_error_closes_open_text():
             ' world',
             '</text followed_by_text=False>',
             "<error type='RuntimeError'>boom</error>",
+            '</response>',
+            '</stream>',
+        ]
+    )
+
+
+async def test_event_stream_restarted_part_ends_open_text():
+    """A republished `PartStartEvent` ends the still-open part before the new start is emitted. #11734
+
+    A retried durable activity republishes the model events it already published, so the retry's
+    `PartStartEvent` arrives with no `PartEndEvent` for the first attempt's part before it.
+    """
+
+    async def event_generator() -> AsyncIterator[NativeEvent]:
+        yield PartStartEvent(index=0, part=TextPart(content='Hel'))
+        yield PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='lo'))
+        # The retry republishes its part start without a `PartEndEvent` first.
+        yield PartStartEvent(index=0, part=TextPart(content='Hel'))
+        yield PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='lo, world'))
+        yield PartEndEvent(index=0, part=TextPart(content='Hello, world'))
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')])
+    event_stream = DummyUIEventStream(run_input=request)
+    events = [event async for event in event_stream.transform_stream(event_generator())]
+
+    assert events == snapshot(
+        [
+            '<stream>',
+            '<response>',
+            '<text follows_text=False>Hel',
+            'lo',
+            # the first attempt's part, closed with its recorded deltas applied
+            '</text followed_by_text=False>',
+            '<text follows_text=False>Hel',
+            'lo, world',
+            '</text followed_by_text=False>',
             '</response>',
             '</stream>',
         ]

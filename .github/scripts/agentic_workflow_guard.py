@@ -37,6 +37,8 @@ budget before anyone noticed, documented in #6766:
   and exhausted the repo's `GITHUB_TOKEN` rate limit to total credits that were always 0.
 - `engine_sys_path_order` — #10347 imported an engine revision from before #12818, so
   every lock's wrapper put the checkout ahead of installed packages on `sys.path` (#12815).
+- `engine_runtime_lock` — an agent job that does not install the default branch's hash-locked
+  engine runtime first gets dependency versions that vary from run to run.
 - `compiler_version_compatibility` — the compiler version in every generated lock
   must not appear in gh-aw's live blocked-version policy.
 - `lock_regenerated` — `.github/workflows/AGENTS.md` requires a recompiled
@@ -148,6 +150,20 @@ ZAI_KEYS = {
 ENGINE_CREDENTIAL = (
     f"${{{{ steps.{AGENT_START_HEALTH_STEP_ID}.outputs.account == 'backup' "
     '&& secrets.ZAI_BACKUP_API_KEY || secrets.ZAI_API_KEY }}'
+)
+
+# The agent job's first package install: the engine runtime from the hash-locked requirements
+# `shared/engine-zai.md` installs, so every later install by name finds its packages installed.
+ENGINE_RUNTIME_INSTALL = [
+    *('python3', '-P', '-m', 'pip', 'install', '--quiet', '--user', '--disable-pip-version-check'),
+    *('--require-hashes', '--no-deps', '--only-binary', ':all:'),
+    *('-r', '$RUNNER_TEMP/engine-zai-requirements.txt'),
+]
+# The same step fetches the requirements through the contents API with no `ref`, which serves the
+# default branch. A workspace copy can come from the PR's merge commit.
+ENGINE_RUNTIME_FETCH = re.compile(
+    r'/contents/\.github/workflows/shared/engine-zai-requirements\.txt"(?:\s|\\)*>\s*'
+    r'"\$RUNNER_TEMP/engine-zai-requirements\.txt"'
 )
 
 NEEDS_REFERENCE = re.compile(r'\bneeds\.([A-Za-z_][A-Za-z0-9_-]*)')
@@ -570,8 +586,8 @@ def check_compiled_runner_contract(lock: Path) -> list[Violation]:
     missing: list[str] = []
     runtime = str(_as_mapping(agent.get('env')).get('GH_AW_ENGINE_VERSION', ''))
     runtime_match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)', runtime)
-    if runtime_match is None or tuple(map(int, runtime_match.groups())) < (0, 70, 0):
-        missing.append('a published runtime pin of 0.70.0 or newer')
+    if runtime_match is None or tuple(map(int, runtime_match.groups())) < (0, 73, 0):
+        missing.append('a published runtime pin of 0.73.0 or newer')
     if len(executions) != 1:
         missing.append('exactly one public engine execution')
     else:
@@ -595,7 +611,7 @@ def check_compiled_runner_contract(lock: Path) -> list[Violation]:
             and command[0] == 'exec'
             and command[1] in {'node', '$GH_AW_NODE_EXEC'}
             and command[2] in harness_paths
-            and command[3] == 'clai2'
+            and command[3] == 'pax'
             for command in harness_commands[-1:]
         ):
             missing.append('the public Pax harness')
@@ -773,6 +789,32 @@ def check_daily_aic_guardrail(lock: Path) -> list[Violation]:
             "lists each recent run's artifacts and exhausts the `GITHUB_TOKEN` rate limit. With `-1` only "
             'in an import, that scan is skipped but its conclusion-job cache steps still run whenever the conclusion job runs. '
             "Set `max-daily-ai-credits: -1` in the source's own frontmatter and recompile.",
+        )
+    ]
+
+
+def check_engine_runtime_lock(lock: Path) -> list[Violation]:
+    """The agent job's first package install must install the default branch's engine runtime lock."""
+    workflow = _as_mapping(yaml.safe_load(lock.read_text(encoding='utf-8')))
+    steps = _as_mapping(_as_mapping(workflow.get('jobs')).get('agent')).get('steps')
+    installs = [
+        (run, command)
+        for raw_step in (steps if _is_object_sequence(steps) else ())
+        for run in [_as_mapping(raw_step).get('run')]
+        if isinstance(run, str)
+        for command in shell_commands(run)
+        if any(token in {'pip', 'pip3'} and command[i + 1 : i + 2] == ['install'] for i, token in enumerate(command))
+    ]
+    if installs and installs[0][1] == ENGINE_RUNTIME_INSTALL and ENGINE_RUNTIME_FETCH.search(installs[0][0]):
+        return []
+    return [
+        Violation(
+            str(lock),
+            'engine-runtime-lock',
+            'The agent job must install `.github/workflows/shared/engine-zai-requirements.txt`, fetched from the '
+            'default branch, with `--require-hashes --no-deps`, wheels only, before any other package '
+            'install. Keep the `Install the engine runtime from its hash-locked requirements` step of '
+            '`shared/engine-zai.md` as it is and recompile.',
         )
     ]
 
@@ -1842,6 +1884,7 @@ def run_checks(
         violations += check_ai_credits_accounting(lock)
         violations += check_daily_aic_guardrail(lock)
         violations += check_engine_sys_path_order(lock)
+        violations += check_engine_runtime_lock(lock)
     for source in sources:
         violations += check_safe_output_job_max(source)
         violations += check_timeout_declared(source)

@@ -293,8 +293,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     _loaded_dirs: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
     """Directories whose instruction files Strategy 1 put in the instructions, which Strategy 3 never repeats."""
 
-    _pending_chars: dict[str, int] = field(default_factory=dict[str, int], init=False, repr=False, compare=False)
-    """Characters each pending note in `_pending_dirs` inlined, counted against `nested_max_chars` until it's in history."""
+    _checked_dirs: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
+    """Directories Strategy 3 probed for an instruction file this run, so a note in history isn't compared with it again."""
+
+    _pending_inlined: dict[str, str] = field(default_factory=dict[str, str], init=False, repr=False, compare=False)
+    """The contents each pending note inlined, counted against `nested_max_chars` until it's in history."""
 
     _window_chars: int = field(default=0, init=False, repr=False, compare=False)
     """Characters the inlined notes in the history window hold, as of the latest `_sync_surfaced_dirs`."""
@@ -345,7 +348,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         run._ancestor_compaction = None
         run._pending_dirs = set()
         run._loaded_dirs = set()
-        run._pending_chars = {}
+        run._checked_dirs = set()
+        run._pending_inlined = {}
         run._window_chars = 0
         run._latest_compaction = None
         run._cached_working_dir = None
@@ -620,34 +624,49 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         return any(fnmatchcase(part, pattern) for part in parts for pattern in self.nested_exclude)
 
     async def _enqueue_directory(
-        self, ctx: RunContext[AgentDepsT], directory: Path, in_history: set[str], *, written_file: Path | None = None
+        self,
+        ctx: RunContext[AgentDepsT],
+        directory: Path,
+        in_history: dict[str, str | None],
+        *,
+        written_file: Path | None = None,
     ) -> None:
         key = str(directory)
         context_file = await find_dir_context_file(ctx.workspace, directory, self.filenames)
         # `_enqueue_context` skipped it if it was already surfaced, but parallel traversals can probe the same
         # directory concurrently, so check again after the await.
-        if context_file is None or self._surfaced(key, in_history):
+        if self._surfaced(key, in_history):
             return
-        self._pending_dirs.add(key)
-        # The model just wrote the instruction file itself, so a note would repeat what it wrote. The directory stays
-        # pending for the rest of this run, or until a compaction summarizes the write away; a later run, which keeps
-        # no pending state and finds no stamped note, may surface it once more.
-        if written_file is not None and await self._same_file(ctx.workspace, written_file, context_file.path):
+        self._checked_dirs.add(key)
+        if context_file is None:
             return
         content = context_file_part_content(context_file)
-        used = self._window_chars + sum(self._pending_chars.values())
+        if in_history.get(key) == content:
+            return
+        self._pending_dirs.add(key)
+        # The model just wrote the instruction file itself, so a note would repeat what it wrote. The directory counts
+        # as surfaced for the rest of this run, or until a compaction summarizes the write away; a later run, which
+        # finds no note holding what it wrote, may surface it once more.
+        if written_file is not None and await self._same_file(ctx.workspace, written_file, context_file.path):
+            return
+        used = self._window_chars + sum(len(pending) for pending in self._pending_inlined.values())
         inline = self.nested_inject == 'contents' and (
             self.nested_max_chars is None or used + len(content) <= self.nested_max_chars
         )
         if inline:
-            self._pending_chars[key] = len(content)
+            self._pending_inlined[key] = content
         ctx.enqueue(await self._note(ctx.workspace, context_file, key, content=content if inline else None))
 
-    def _surfaced(self, key: str, in_history: set[str]) -> bool:
-        return key in self._loaded_dirs or key in self._pending_dirs or key in in_history
+    def _surfaced(self, key: str, in_history: dict[str, str | None]) -> bool:
+        if key in self._loaded_dirs or key in self._pending_dirs:
+            return True
+        # A note that inlined the file goes stale when the file changes, so the run's first traversal compares them.
+        return key in in_history and (in_history[key] is None or key in self._checked_dirs)
 
-    def _sync_surfaced_dirs(self, messages: Sequence[ModelMessage]) -> set[str]:
+    def _sync_surfaced_dirs(self, messages: Sequence[ModelMessage]) -> dict[str, str | None]:
         """Update the pending notes against history, and return the directories whose note is in the window.
+
+        Each maps to the contents its latest note inlined, or `None` for a pointer or a note an earlier version saved.
 
         Call it once per traversal, before any `_surfaced` check.
 
@@ -660,13 +679,17 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         if latest is not self._latest_compaction:
             self._latest_compaction = latest
             self._pending_dirs.clear()
+            self._pending_inlined.clear()
         # The walk-up's parts share the type, but they aren't nested notes: they don't count against the budget.
         ancestors = {part.directory for part in self._ancestor_parts}
         notes = [note for note in _notes_in_window(messages) if note[0] not in ancestors]
-        in_history = {directory for directory, _ in notes}
-        self._window_chars = sum(chars for _, chars in notes)
-        self._pending_dirs -= in_history
-        self._pending_chars = {key: chars for key, chars in self._pending_chars.items() if key in self._pending_dirs}
+        in_history = dict(notes)
+        self._window_chars = sum(len(content) for _, content in notes if content is not None)
+        self._pending_dirs -= in_history.keys()
+        # A note sent over a stale one is in the window once the latest note for its directory holds its contents.
+        self._pending_inlined = {
+            key: content for key, content in self._pending_inlined.items() if in_history.get(key) != content
+        }
         return in_history
 
     async def _same_file(self, workspace: Workspace, written_file: Path, context_file: Path) -> bool:
@@ -759,8 +782,8 @@ def _latest_compaction(messages: Sequence[ModelMessage]) -> CompactionPart | Non
     return None
 
 
-def _notes_in_window(messages: Sequence[ModelMessage]) -> list[tuple[str, int]]:
-    """The directory and inlined characters of each nested note in the post-compaction window."""
+def _notes_in_window(messages: Sequence[ModelMessage]) -> list[tuple[str, str | None]]:
+    """The directory and inlined contents of each nested note in the post-compaction window, oldest first."""
     return [
         note
         for message in post_compaction_window(messages)
@@ -770,20 +793,20 @@ def _notes_in_window(messages: Sequence[ModelMessage]) -> list[tuple[str, int]]:
     ]
 
 
-def _notes(part: ModelRequestPart) -> Iterator[tuple[str, int]]:
-    """The directory each nested note in `part` surfaced, with the characters it inlined, if `part` holds one.
+def _notes(part: ModelRequestPart) -> Iterator[tuple[str, str | None]]:
+    """The directory each nested note in `part` surfaced, with the contents it inlined, if `part` holds one.
 
     A note is a `ContextFilePart`, which inlines its content, or a `ContextFilePathPart`, or, in a history an earlier
     version saved, user-channel text carrying the nested-note `origin` metadata, counted as inlining nothing.
     """
     if isinstance(part, ContextFilePart):
-        yield part.directory, len(part.content)
+        yield part.directory, part.content
     elif isinstance(part, ContextFilePathPart):
-        yield part.directory, 0
+        yield part.directory, None
     elif isinstance(part, UserPromptPart) and not isinstance(part.content, str):
         for item in part.content:
             if isinstance(item, TextContent) and (directory := _legacy_note_directory(item.metadata)) is not None:
-                yield directory, 0
+                yield directory, None
 
 
 def _legacy_note_directory(metadata: object) -> str | None:
