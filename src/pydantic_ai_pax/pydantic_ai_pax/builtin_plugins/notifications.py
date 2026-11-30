@@ -104,6 +104,8 @@ class NotificationsPlugin(Plugin):
         self.questions: set[str] = set()
         self.at_rest = status_report('idle')
         """What to report once no turn is open: `idle`, or how the last turn ended."""
+        self.written: str | None = None
+        """The last report written; repeating it would only make the live prompt repaint."""
 
     def report(self) -> None:
         """Report the session's current state."""
@@ -117,9 +119,10 @@ class NotificationsPlugin(Plugin):
     def _write(self, report: str) -> None:
         # Redirected output gets no escape sequences; a session the terminal does not show prints nowhere.
         console = self.host.console
-        if console.is_terminal:
+        if report != self.written and console.is_terminal:
             console.file.write(report)
             console.file.flush()
+            self.written = report
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         return (_QuestionNotice(self),)

@@ -151,7 +151,7 @@ async def test_overlapping_turns_report_working_until_the_last_ends(sent: list[s
     await plugin.dispatch(TurnEnd(text='another fork', outcome='cancelled'))
     await plugin.dispatch(TurnEnd(text='foreground', outcome='failed'))
     error = {'state': 'error', 'app': 'pax', 'msg': 'Task failed. Check the terminal for details.'}
-    assert reports(output) == [WORKING] * 5 + [error]
+    assert reports(output) == [WORKING, error]
 
 
 async def test_questions_report_blocked_until_the_last_is_answered(sent: list[str]) -> None:
@@ -176,7 +176,7 @@ async def test_questions_report_blocked_until_the_last_is_answered(sent: list[st
     )
     await plugin.dispatch(TurnStart(text='private prompt'))
     await agent.run('private prompt')
-    assert reports(output) == [WORKING, QUESTION, QUESTION, QUESTION, WORKING]
+    assert reports(output) == [WORKING, QUESTION, WORKING]
     assert 'secret' not in output.getvalue()
 
 

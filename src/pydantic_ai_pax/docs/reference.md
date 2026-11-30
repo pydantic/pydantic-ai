@@ -11,7 +11,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 - [Output](#output): [How tool calls look](#how-tool-calls-look), [Streaming](#streaming), [Code highlighting](#code-highlighting), [Grep previews](#grep-previews), [Shell preview limit](#shell-preview-limit), [Tool details](#tool-details), [Status line](#status-line), [Themes](#themes), [Spinners](#spinners)
 - [The agent](#the-agent): [Your instructions: /system_prompt](#your-instructions-system_prompt), [Code mode and speculative execution](#code-mode-and-speculative-execution), [Questions from the model](#questions-from-the-model), [Compacting the conversation](#compacting-the-conversation), [Task delegation](#task-delegation), [Ask Pax about itself](#ask-pax-about-itself)
 - [Sessions](#sessions): [Saved sessions and /resume](#saved-sessions-and-resume), [Background forks: /fork](#background-forks-fork), [Git worktrees](#git-worktrees), [Several sessions in the web UI](#several-sessions-in-the-web-ui)
-- [Plugins and integrations](#plugins-and-integrations): [Plugins](#plugins), [Built-in plugins at a glance](#built-in-plugins-at-a-glance), [MCP servers: /mcp](#mcp-servers-mcp), [Desktop notifications](#desktop-notifications), [Herdr integration](#herdr-integration), [Agent of Empires integration](#agent-of-empires-integration), [Telemetry and references](#telemetry-and-references)
+- [Plugins and integrations](#plugins-and-integrations): [Plugins](#plugins), [Built-in plugins at a glance](#built-in-plugins-at-a-glance), [MCP servers: /mcp](#mcp-servers-mcp), [Desktop notifications and terminal status](#desktop-notifications-and-terminal-status), [Herdr integration](#herdr-integration), [Agent of Empires integration](#agent-of-empires-integration), [Telemetry and references](#telemetry-and-references)
 - [Using Pax from code](#using-pax-from-code): [Your own agent](#your-own-agent), [Headless mode](#headless-mode), [The stock agent in your own code](#the-stock-agent-in-your-own-code), [Bring an agent](#bring-an-agent)
 - [Working on Pax](#working-on-pax): [Source layout](#source-layout), [Reload Pax during development](#reload-pax-during-development), [CI coverage](#ci-coverage)
 
@@ -3803,7 +3803,7 @@ and project trust. `/plugins disable mcp` removes the command and tools. In the
 web UI, bare `/mcp` opens the Settings window's MCP servers section, which lists
 the servers and runs the same form and subcommands in the page.
 
-### Desktop notifications
+### Desktop notifications and terminal status
 
 The built-in `notifications` plugin is enabled by default. Interactive sessions
 send a desktop notification when a turn finishes or fails, and when the model
@@ -3814,8 +3814,9 @@ macOS uses the system `osascript` notification service. Allow notifications for
 Script Editor in System Settings > Notifications; Focus modes can suppress them.
 Linux uses `/usr/bin/notify-send` when installed and a desktop notification service is
 available. Windows, redirected output, headless mode, and SSH sessions do not
-send notifications. These are local OS notifications, not terminal escape
-sequences, so local tmux sessions need no passthrough configuration. Pax does
+send notifications. Notifications are local OS notifications, not terminal
+escape sequences, so local tmux sessions need no passthrough configuration for
+them. Pax does
 not detect terminal focus; notifications are submitted even while you are
 looking at the terminal. Delivery and presentation depend on OS settings.
 
@@ -3827,16 +3828,21 @@ emitted.
 
 The same plugin reports the session's state to the terminal with
 [OSC 7501](https://control-codes.page/proposals/osc-7501/) (the Program Status
-Protocol), which Ghostty-based terminals such as cmux show per pane: `idle` at
-start, `working` while a turn (or a `/fork`) runs, `blocked` with
-`kind=question` while an `ask_user` question waits, `done` or `error` when the
-last running turn finishes (`idle` when it is cancelled), and `clear` on exit.
+Protocol). Ghostty-based terminals such as cmux show it per pane:
+
+- `idle` at start
+- `working` while a turn (or a `/fork`) runs
+- `blocked` with `kind=question` while an `ask_user` question waits
+- `done` or `error` when the last running turn finishes, or `idle` when it is cancelled
+- `clear` on exit
+
 Each report carries `app=pax` and, where it has one, the same generic message as
 the notification. Reports are escape sequences, so they reach the terminal over
-SSH too; terminals that do not implement OSC 7501 ignore them, and redirected
-output gets none. With several live sessions, only the one the terminal shows
-reports, and switching sessions keeps the pane's last report until the shown
-session's state changes.
+SSH too. Terminals that do not implement OSC 7501 ignore them, and redirected
+output gets none. tmux and screen drop OSC sequences they do not know, so a Pax
+inside them does not update the outer terminal. With several live sessions, only
+the one the terminal shows reports, and switching sessions keeps the pane's last
+report until the shown session's state changes.
 
 ### Herdr integration
 

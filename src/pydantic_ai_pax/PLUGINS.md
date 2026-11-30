@@ -479,41 +479,64 @@ the next title. AoE renames the tmux session to match.
 All file and process work runs off the event loop, and failures are logged at debug
 level, never raised into a turn. `/plugins disable aoe` stops reporting.
 
-## Desktop notifications
+## Desktop notifications and terminal status
 
 The default-enabled `notifications` plugin (`pydantic_ai_pax.builtin_plugins.notifications`)
-observes `turn_end` for completed and failed turns and `AskUserRequestedEvent`
-before the answer picker waits. Cancelled turns do not notify. It registers no
-tools or instructions and has no plugin settings. Its title is `Pax`; its
-messages contain only generic status text, never conversation content or errors.
+sends desktop notifications and reports the session's state to the terminal. It
+observes `session_start`, `turn_start`, `turn_end`, and `session_end`, and
+contributes one capability that observes `AskUserRequestedEvent` and
+`AskUserAnsweredEvent`. It registers no tools or instructions and has no plugin
+settings. Its messages contain only generic status text, never conversation
+content or errors.
+
+### Desktop notifications
+
+A notification titled `Pax` is sent for completed and failed turns, and before
+the answer picker waits. Cancelled turns do not notify.
 
 macOS uses `/usr/bin/osascript`; enable Script Editor notifications in System
 Settings > Notifications. Linux uses `/usr/bin/notify-send` when installed and a desktop
 notification service is available. OS permissions and Focus settings determine
 delivery. Windows, SSH, headless mode, and redirected output are skipped. Local
-tmux needs no passthrough because delivery uses the OS, not terminal escapes.
+tmux needs no passthrough for notifications because they go through the OS, not
+terminal escapes.
 The plugin does not detect focus and submits notifications even in the active
 terminal. Submission is awaited with a two-second timeout; missing services,
 nonzero exits, and timeouts are nonfatal. Cancellation still propagates. It emits
 no notification-specific telemetry.
 
-It also writes [OSC 7501](https://control-codes.page/proposals/osc-7501/) Program
-Status reports for the terminal's root record, with `app=pax`, to the session's
-console. On `session_start`, each `turn_start` and `turn_end`, and each
-`AskUserRequestedEvent` and `AskUserAnsweredEvent`, it reports the state all of
-them add up to: `blocked` with `kind=question` while any question waits,
-`working` while any turn is open (a `/fork` runs one beside the foreground), and
-otherwise how the last turn to end finished: `done` when it completed, `error`
-when it failed, `idle` when it was cancelled or before the first. `session_end`
-sends `clear`. `msg`, base64 as the protocol requires, holds the same generic
-text as the notification. A live session the terminal does not show writes
-nothing, and there is no plugin moment for the terminal switching sessions, so
-after a switch the pane keeps the previous session's last report until the shown
-one changes state. Reports need a terminal console but not a local desktop, so SSH
-sessions send them; they are sent without querying support first, since
-terminals ignore an OSC they do not know. `/permissions` approvals are asked
-without an `ask_user` event, so they do not report `blocked`, and Pax waits on no
-sign-in during a run, so `kind=permission` and `kind=auth` are not sent.
+### Terminal status
+
+The plugin writes [OSC 7501](https://control-codes.page/proposals/osc-7501/)
+Program Status reports to the session's console. Each one is for the terminal's
+root record and carries `app=pax`. `msg`, base64 as the protocol requires, holds
+the same generic text as the notification.
+
+Each moment above reports the state they add up to:
+
+- `blocked` with `kind=question` while any `ask_user` question waits
+- `working` while any turn is open; a `/fork` runs one beside the foreground
+- otherwise how the last turn to end finished: `done` when it completed, `error`
+  when it failed, and `idle` when it was cancelled or before the first turn
+- `clear` on `session_end`
+
+A report that repeats the last one written is skipped.
+
+Reports need a terminal console but not a local desktop, so SSH sessions and
+headless runs on a terminal send them. Redirected output gets none. They are
+sent without querying support first, since terminals ignore an OSC they do not
+know. tmux and screen drop OSC sequences they do not know, so a session inside
+them does not update the outer terminal.
+
+A live session the terminal does not show writes nothing. No plugin moment fires
+when the terminal switches sessions, so after a switch the pane keeps the
+previous session's last report until the shown one changes state.
+
+`/permissions` approvals are asked without an `ask_user` event, so they do not
+report `blocked`. Pax waits on no sign-in during a run, so `kind=permission`
+and `kind=auth` are not sent.
+
+### Turning it off
 
 `/plugins disable notifications` persists an off override. Use
 `/plugins enable notifications` to load it again or `/plugins remove notifications`
