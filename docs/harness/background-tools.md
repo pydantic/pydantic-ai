@@ -57,8 +57,10 @@ sequenceDiagram
 ```python
 from pydantic_ai_harness import BackgroundTools
 
-# By metadata key (default)
-BackgroundTools()                                 # metadata={'background': True}, or long_running=True
+# Default: metadata={'background': True}, or long_running=True
+BackgroundTools()
+
+# By metadata key
 BackgroundTools(tools={'background': True})       # metadata only; ignores long_running
 BackgroundTools(tools={'kind': 'research'})       # custom metadata key
 

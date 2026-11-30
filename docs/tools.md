@@ -550,7 +550,9 @@ The same `annotations` argument is available on [`Tool`][pydantic_ai.tools.Tool]
 
 Annotations are facts you state about a tool, and they're never sent to the model. A capability may act on an
 annotation you set, since you set it on purpose. One you leave unset (`None`) means nothing and never changes
-anything. Nothing in Pydantic AI itself acts on annotations yet. How a tool runs is also set by separate fields on the tool:
+anything. A capability that acts on an annotation says so in its docs: Pydantic AI Harness's
+[`BackgroundTools`](harness/background-tools.md#long-running-tools) runs a `long_running` tool in the background by
+default. How a tool runs is also set by separate fields on the tool:
 
 - `durable` decides whether a [durable execution](durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs the tool in a durable unit. Annotations don't change it: a `long_running` or `read_only` tool keeps the engine's default placement unless you set `durable` yourself.
 - `sequential` makes the tool a [barrier](tools-advanced.md#parallel-tool-calls-concurrency) that runs alone.
