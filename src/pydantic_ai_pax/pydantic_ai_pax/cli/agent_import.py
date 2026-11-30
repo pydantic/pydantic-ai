@@ -7,8 +7,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from importlib.util import find_spec
 from pathlib import Path
-from types import NoneType
-from typing import Any, get_args
+from types import NoneType, UnionType
+from typing import Any, Union, get_args, get_origin
 
 from pydantic_ai.agent import AbstractAgent
 
@@ -103,7 +103,9 @@ def _without_deps(path: str, agent: AbstractAgent[object, object]) -> ImportedAg
     A `deps_type` that admits `None`, such as `Deps | None`, runs with `deps=None`.
     """
     deps_type: object = agent.deps_type
-    if deps_type not in (NoneType, object, Any) and NoneType not in get_args(deps_type):
+    # Only a union's arguments say it admits `None`: `Callable[[str], None]` has `NoneType` among its own.
+    optional = get_origin(deps_type) in (Union, UnionType) and NoneType in get_args(deps_type)
+    if deps_type not in (NoneType, object, Any) and not optional:
         name = deps_type.__name__ if isinstance(deps_type, type) else str(deps_type)
         raise TypeError(
             f'--agent {path}: the agent needs deps of type {name}; point --agent at a '

@@ -32,7 +32,7 @@ def fixture_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """An importable module in the launch directory, removed from `sys.modules` afterwards."""
     (tmp_path / f'{_MODULE}.py').write_text(
         'from dataclasses import dataclass\n'
-        'from typing import Any\n'
+        'from typing import Any, Callable, Optional\n'
         'from pydantic import BaseModel\n'
         'from pydantic_ai import Agent, RunContext\n'
         'from pydantic_ai.models.test import TestModel\n'
@@ -53,6 +53,8 @@ def fixture_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         'object_deps_agent = Agent(TestModel(), deps_type=object)\n'
         'any_deps_agent = Agent(TestModel(), deps_type=Any)\n'
         'listed_deps_agent = Agent(TestModel(), deps_type=list[Deps])\n'
+        'callback_deps_agent = Agent(TestModel(), deps_type=Callable[[str], None])\n'
+        'typing_optional_deps_agent = Agent(TestModel(), deps_type=Optional[Deps])\n'
         'def deps_agent_alone():\n'
         '    return deps_agent\n'
         'def make_agent():\n'
@@ -180,6 +182,7 @@ def test_import_agent_reports_a_launch_directory_target_named_like_an_installed_
         (f'{_MODULE}:deps_agent', TypeError, 'the agent needs deps of type Deps'),
         (f'{_MODULE}:deps_agent_alone', TypeError, 'the agent needs deps of type Deps'),
         (f'{_MODULE}:listed_deps_agent', TypeError, r'the agent needs deps of type list\[.*Deps\]'),
+        (f'{_MODULE}:callback_deps_agent', TypeError, r'the agent needs deps of type typing.Callable'),
         ('clai_agent_flag_broken:agent', ModuleNotFoundError, 'clai_agent_flag_missing_dependency'),
     ],
 )
@@ -207,7 +210,9 @@ def test_import_agent_closes_an_async_factory_coroutine() -> None:
     assert [str(warning.message) for warning in caught] == []
 
 
-@pytest.mark.parametrize('attr', ['optional_deps_agent', 'object_deps_agent', 'any_deps_agent'])
+@pytest.mark.parametrize(
+    'attr', ['optional_deps_agent', 'typing_optional_deps_agent', 'object_deps_agent', 'any_deps_agent']
+)
 @pytest.mark.usefixtures('fixture_module')
 def test_import_agent_accepts_an_agent_whose_deps_may_be_none_without_deps(attr: str) -> None:
     imported = import_agent(f'{_MODULE}:{attr}')
