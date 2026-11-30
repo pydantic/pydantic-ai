@@ -321,6 +321,7 @@ these categories, whichever provider it came from:
 | [`ModelContextWindowExceededError`][pydantic_ai.exceptions.ModelContextWindowExceededError] | The input exceeds the model's context window. A subclass of `ModelRequestRejectedError`. |
 | [`ModelAuthenticationError`][pydantic_ai.exceptions.ModelAuthenticationError] | The provider rejected the credentials, or doesn't allow them to make the request, e.g. an HTTP 401 or 403. A subclass of `ModelRequestRejectedError`. |
 | [`ModelNotFoundError`][pydantic_ai.exceptions.ModelNotFoundError] | The provider couldn't find the model, deployment or other resource the request names, e.g. an HTTP 404. A subclass of `ModelRequestRejectedError`. |
+| [`ModelSchemaTooComplexError`][pydantic_ai.exceptions.ModelSchemaTooComplexError] | The provider couldn't compile the request's strict schemas, like Anthropic's 400 for a [schema that's too complex](anthropic.md#schema-complexity-limits). A subclass of `ModelRequestRejectedError`. |
 
 A provider's own signal decides between categories that share a status code: a 429 is a rate limit unless the
 provider says the quota is exhausted (the Gemini API names the exceeded quotas in its `RESOURCE_EXHAUSTED` error, so
@@ -413,8 +414,9 @@ print(should_retry(ModelHTTPError.for_category(ModelRateLimitError, status_code=
 ```
 
 [`ModelAuthenticationError`][pydantic_ai.exceptions.ModelAuthenticationError],
-[`ModelNotFoundError`][pydantic_ai.exceptions.ModelNotFoundError] and
-[`ModelContextWindowExceededError`][pydantic_ai.exceptions.ModelContextWindowExceededError] are all a
+[`ModelNotFoundError`][pydantic_ai.exceptions.ModelNotFoundError],
+[`ModelContextWindowExceededError`][pydantic_ai.exceptions.ModelContextWindowExceededError] and
+[`ModelSchemaTooComplexError`][pydantic_ai.exceptions.ModelSchemaTooComplexError] are all a
 `ModelRequestRejectedError`, so `should_retry` skips them too. Under [Temporal](../durable_execution/temporal.md#activity-retries), the activity
 doesn't retry them either, as they're in `non_retryable_model_errors` by default.
 
@@ -507,7 +509,7 @@ agent = Agent('{{ openai:medium }}', capabilities=[ModelFallback('{{ anthropic:m
 
 `ModelFallback` makes each attempt within the agent's own request loop, so capabilities see the model that will serve each attempt and prepare the request for it, each attempt is [batched](../batch.md) on its own model, and under [durable execution](../durable_execution/overview.md) each attempt is a durable model operation of its own. See [Model Fallback](../capabilities/model-fallback.md) for how it works, and [Migrating from `FallbackModel`](../capabilities/model-fallback.md#migrating-from-fallbackmodel) to move an agent over. [Recovery scopes compared](../retries.md#recovery-scopes) sets fallback beside retrying the same model and the other ways a request is attempted again.
 
-The rest of this section covers [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel], which remains the way to fall back with [direct model requests](../direct.md) or a standalone model, outside an agent. Its `fallback_on` policies, failed attempts and telemetry work the same way under `ModelFallback`, so the handler examples below apply to both.
+The rest of this section covers [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel], which remains the way to fall back with [direct model requests](../direct.md) or a standalone model, outside an agent. Its `fallback_on` policies, failed attempts and telemetry work the same way under `ModelFallback`, so the handler examples below apply to both. A `FallbackModel` has no single [profile](#inspecting-a-models-profile), so a capability's `get_instructions` or `get_model_settings` that reads `ctx.model.profile` in an agent whose model is a `FallbackModel` raises a [`UserError`][pydantic_ai.exceptions.UserError]. Use `ModelFallback` instead, which [resolves instructions and model settings for each model](../capabilities/model-fallback.md#instructions-for-each-model) it attempts.
 
 You can use [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] to attempt multiple models
 in sequence until one succeeds. Pydantic AI can switch to the next model when the current model
@@ -806,7 +808,8 @@ print(result.output)
     invalid-arguments failure, and only once its retry budget is exhausted does it surface as
     [`IncompleteToolCall`][pydantic_ai.exceptions.IncompleteToolCall] (a subclass of
     `OutputTokenLimitExceeded`, itself an `UnexpectedModelBehavior`). The exceptions are output that was cut off at
-    `'length'` into JSON that doesn't parse: an output tool call raises `IncompleteToolCall` right away, and
+    `'length'` into JSON that doesn't parse, or into a tool call with no arguments: an output tool call raises
+    `IncompleteToolCall` right away, and
     [`NativeOutput`][pydantic_ai.output.NativeOutput] or [`PromptedOutput`][pydantic_ai.output.PromptedOutput]
     text raises `OutputTokenLimitExceeded` right away.
 
