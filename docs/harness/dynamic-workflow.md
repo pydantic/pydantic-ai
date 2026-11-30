@@ -288,10 +288,11 @@ Attach `TemporalDurability` to the orchestrating agent alongside `DynamicWorkflo
 When any sub-agent in the catalog carries `DBOSDurability`, the script's sub-agent calls, and any
 `asyncio.sleep` it gathers, run one at a time inside a DBOS workflow, so recovery replays each
 call's steps in order. An `asyncio.gather` over sub-agents then takes the sum of their run times
-rather than the longest. A sub-agent that carries `DBOSDurability` checkpoints its model requests, MCP tool calls, and tools decorated with `@DBOS.step`, DBOS checks
-the roles those `@DBOS.step` tools require, and recovery runs on from its last checkpoint. Its other function tools run again on recovery, so put side effects in `@DBOS.step`
-tools. A sub-agent without `DBOSDurability` keeps no checkpoints, so recovery runs its model
-requests again.
+rather than the longest. A sub-agent that carries `DBOSDurability` checkpoints its model requests,
+MCP tool calls, and tools decorated with `@DBOS.step`, DBOS checks the roles those `@DBOS.step`
+tools require, and recovery runs on from its last checkpoint. Its other function tools run again on
+recovery, so put side effects in `@DBOS.step` tools. A sub-agent without `DBOSDurability` keeps no
+checkpoints, so recovery runs its model requests again.
 
 When sub-agents carry `AWSLambdaDurability`, the calls a script makes before it next waits run as
 branches of one Lambda `parallel` operation, so they still run concurrently and each keeps its own
