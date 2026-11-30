@@ -2762,6 +2762,8 @@ def test_azure_openai_gpt_oss():
             ),
             'default_framing_announcement': 'always',
             'openai_chat_supports_multiple_system_messages': False,
+            'supports_compaction_on_demand': True,
+            'compaction_instructions': 'system_prompt',
             'openai_chat_supports_document_input': False,
             'openai_responses_supports_websocket': False,
             'may_tokenize_special_tokens_in_content': True,
