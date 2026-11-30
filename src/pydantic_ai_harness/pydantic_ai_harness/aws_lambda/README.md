@@ -162,10 +162,10 @@ is cancelled before the handler returns, and `run_durable` waits `cancel_timeout
 default) for it to unwind; raise that for a workload whose cleanup is slow. If the timeout expires,
 the next invocation gets a fresh loop so loop-bound resources stay isolated, while the abandoned
 cleanup keeps running on the retired loop until its grace period ends (at its end, unfinished
-cleanup is cancelled and may not complete). Because that cleanup can overlap the next warm invocation, do not share
-mutable module-global state between the agent run and the handler, and account for external cleanup
-side effects (writing to a store, releasing a shared lock, emitting a metric) landing during a later
-invocation.
+cleanup is cancelled and may not complete). Because that cleanup can overlap the next warm
+invocation, do not share mutable module-global state between the agent run and the handler, and
+account for external cleanup side effects (writing to a store, releasing a shared lock, emitting a
+metric) landing during a later invocation.
 
 Loop reuse has one more consequence: do not detach background work from a tool with
 `asyncio.create_task()` or by leaving executor work unawaited. Detached work is not checkpointed and
@@ -254,7 +254,7 @@ Callback and step behavior:
 - **In-place answers:** When `ask` returns a decision immediately, nothing waits on the callback;
   resolving it later has no effect. Set `timeout` whenever `ask` may answer in place so the unused
   callback expires instead of staying open indefinitely.
-- **Retries and naming:** The `ask` step follows normal step rules: it is skipped on replay,
+- **Retries and naming:** The `ask` step follows normal step rules: it is not run again on replay,
   `step_config` applies to it, and the default retry policy can re-run it on failure, so make `ask`
   idempotent. Both the callback and the `ask` step are named after `HandleDeferredToolCalls(name=...)`
   (`deferred_tool_calls` by default).
