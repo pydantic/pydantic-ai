@@ -5724,7 +5724,10 @@ def test_include_return_schema_on_toolset_tool():
 
 
 def test_tool_annotations_default_is_none():
-    """A tool with no declared annotations leaves the field `None` (unknown), not an empty `ToolAnnotations`."""
+    """A tool with no declared annotations leaves the field `None` (unknown), not an empty `ToolAnnotations`.
+
+    Not a VCR test: no request is made; this pins the dataclass default.
+    """
     assert ToolDefinition(name='t').annotations is None
 
     def plain(x: int) -> int:
@@ -5733,74 +5736,86 @@ def test_tool_annotations_default_is_none():
     assert Tool(plain).tool_def.annotations is None
 
 
-def test_tool_annotations_via_decorators():
-    """`annotations` on `@agent.tool`, `@agent.tool_plain`, and `Tool(...)` reaches the `ToolDefinition`."""
-    agent = Agent('test', deps_type=int)
+async def test_tool_annotations_reach_the_model_from_every_decorator():
+    """`annotations` on each way to register a tool reaches the tool definitions the model is given.
+
+    Covers `@agent.tool`/`tool_plain`, `Tool(...)`, `FunctionToolset.tool`/`tool_plain` and
+    `Capability.tool`/`tool_plain`, which forward through separate layers. Not a VCR test: what's under test is what
+    the agent hands its model, which `FunctionModel` shows directly; no provider sees annotations
+    (`test_tool_annotations_do_not_leak_to_wire`).
+    """
+    seen: dict[str, ToolAnnotations | None] = {}
+
+    def capture(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.update({tool.name: tool.annotations for tool in info.function_tools})
+        return ModelResponse(parts=[TextPart('done')])
+
+    toolset = FunctionToolset[int]()
+
+    @toolset.tool(annotations=ToolAnnotations(read_only=True, open_world=True))
+    def toolset_ctx(ctx: RunContext[int], x: int) -> int:
+        return x  # pragma: no cover
+
+    @toolset.tool_plain(annotations=ToolAnnotations(destructive=True, long_running=False))
+    def toolset_plain(x: int) -> int:
+        return x  # pragma: no cover
+
+    capability = Capability[int]()
+
+    @capability.tool(annotations=ToolAnnotations(idempotent=True))
+    def capability_ctx(ctx: RunContext[int], x: int) -> int:
+        return x  # pragma: no cover
+
+    @capability.tool_plain(annotations=ToolAnnotations(long_running=True))
+    def capability_plain(x: int) -> int:
+        return x  # pragma: no cover
+
+    def explicit(x: int) -> int:
+        return x  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(capture),
+        deps_type=int,
+        toolsets=[toolset],
+        capabilities=[capability],
+        tools=[Tool(explicit, annotations=ToolAnnotations(read_only=False))],
+    )
 
     @agent.tool(annotations=ToolAnnotations(read_only=True))
-    def ctx_tool(ctx: RunContext[int], x: int) -> int:
+    def agent_ctx(ctx: RunContext[int], x: int) -> int:
         return x  # pragma: no cover
 
     @agent.tool_plain(
         annotations=ToolAnnotations(destructive=True, idempotent=False, open_world=True, long_running=True)
     )
-    def plain_tool(x: int) -> int:
+    def agent_plain(x: int) -> int:
         return x  # pragma: no cover
 
-    explicit = Tool(plain_tool, name='explicit', annotations=ToolAnnotations(read_only=False))
-    assert explicit.annotations == ToolAnnotations(read_only=False)
-    assert explicit.tool_def.annotations == ToolAnnotations(read_only=False)
+    @agent.tool_plain
+    def unannotated(x: int) -> int:
+        return x  # pragma: no cover
 
-    toolset = agent._function_toolset
-    assert toolset.tools['ctx_tool'].tool_def.annotations == ToolAnnotations(read_only=True)
-    assert toolset.tools['plain_tool'].tool_def.annotations == snapshot(
-        ToolAnnotations(destructive=True, idempotent=False, open_world=True, long_running=True)
+    await agent.run('hi', deps=1)
+
+    assert seen == snapshot(
+        {
+            'agent_ctx': ToolAnnotations(read_only=True),
+            'agent_plain': ToolAnnotations(destructive=True, idempotent=False, open_world=True, long_running=True),
+            'unannotated': None,
+            'explicit': ToolAnnotations(read_only=False),
+            'toolset_ctx': ToolAnnotations(read_only=True, open_world=True),
+            'toolset_plain': ToolAnnotations(destructive=True, long_running=False),
+            'capability_ctx': ToolAnnotations(idempotent=True),
+            'capability_plain': ToolAnnotations(long_running=True),
+        }
     )
-
-
-def test_tool_annotations_via_function_toolset_decorators():
-    """`annotations` on `FunctionToolset.tool` / `.tool_plain` reaches the `ToolDefinition`.
-
-    Agent-level decorators call `add_function` directly, so these toolset decorators need their own coverage.
-    """
-    toolset = FunctionToolset[None]()
-
-    @toolset.tool(annotations=ToolAnnotations(read_only=True))
-    def ctx_tool(ctx: RunContext[None], x: int) -> int:
-        return x  # pragma: no cover
-
-    @toolset.tool_plain(annotations=ToolAnnotations(destructive=True, long_running=False))
-    def plain_tool(x: int) -> int:
-        return x  # pragma: no cover
-
-    assert toolset.tools['ctx_tool'].tool_def.annotations == ToolAnnotations(read_only=True)
-    assert toolset.tools['plain_tool'].tool_def.annotations == snapshot(
-        ToolAnnotations(destructive=True, long_running=False)
-    )
-
-
-def test_tool_annotations_via_capability_decorators():
-    """`annotations` on `Capability.tool` / `.tool_plain` reaches the `ToolDefinition`.
-
-    Capability decorators forward to their own `FunctionToolset`, so they need their own coverage too.
-    """
-    capability = Capability[None]()
-
-    @capability.tool(annotations=ToolAnnotations(read_only=True))
-    def ctx_tool(ctx: RunContext[None], x: int) -> int:
-        return x  # pragma: no cover
-
-    @capability.tool_plain(annotations=ToolAnnotations(long_running=True))
-    def plain_tool(x: int) -> int:
-        return x  # pragma: no cover
-
-    tools = capability._function_toolset.tools
-    assert tools['ctx_tool'].tool_def.annotations == ToolAnnotations(read_only=True)
-    assert tools['plain_tool'].tool_def.annotations == ToolAnnotations(long_running=True)
 
 
 def test_tool_annotations_serialization_round_trip():
-    """`ToolDefinition` round-trips through JSON both with and without annotations (additive, back-compat)."""
+    """`ToolDefinition` round-trips through JSON both with and without annotations (additive, back-compat).
+
+    Not a VCR test: no request is made; this pins the serialized shape that durable engines and stored runs rely on.
+    """
     ta = TypeAdapter(ToolDefinition)
 
     annotated = ToolDefinition(
@@ -5825,7 +5840,8 @@ def test_tool_annotations_do_not_leak_to_wire():
     request body, so a leaked field could still match an existing recording and pass green. Asserting
     the mapped payload directly is what pins the wire contract (cache-prefix stability).
     """
-    openai = pytest.importorskip('pydantic_ai.models.openai')
+    pytest.importorskip('openai')
+    from pydantic_ai.models import openai
     from pydantic_ai.providers.openai import OpenAIProvider
 
     base = ToolDefinition(name='t', description='d', parameters_json_schema={'type': 'object', 'properties': {}})
