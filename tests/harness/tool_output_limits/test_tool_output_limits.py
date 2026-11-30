@@ -1200,7 +1200,7 @@ class TestAttachmentReduction:
         assert isinstance(attachment.content, str) and 'too large' in attachment.content
 
 
-def _code_mode_fetch_agent(cap: ToolOutputLimits[object], page: str) -> tuple[Agent[None, str], list[object]]:
+def _code_mode_fetch_agent(cap: ToolOutputLimits[None], page: str) -> tuple[Agent[None, str], list[object]]:
     """An agent whose `run_code` calls a nested `fetch` tool returning `page` as its `content`.
 
     Returns the agent and the list the model's view of the nested content is collected into.
@@ -1232,7 +1232,7 @@ def _run_code_return(messages: list[ModelMessage]) -> ToolReturnPart:
 class TestNestedAttachmentsThroughAnAgent:
     async def test_outer_scope_reduces_the_nested_content_the_model_receives(self):
         """Scoped to `run_code` only, the nested call's content reaches the model reduced, with its attribution."""
-        cap: ToolOutputLimits[object] = ToolOutputLimits(
+        cap: ToolOutputLimits[None] = ToolOutputLimits(
             bands=[Band(over=100, action=Truncate(max_chars=150))], tool_filter=['run_code']
         )
         agent, seen = _code_mode_fetch_agent(cap, 'P' * 2000)
@@ -1279,7 +1279,7 @@ PPPPPPPP\
         The outer level measures the spill note on the attachment, which is under the band, and leaves it as it is.
         """
         page = 'line\n' * 4_000
-        cap: ToolOutputLimits[object] = ToolOutputLimits(store=LocalFileOverflowStore(base_dir=tmp_path))
+        cap: ToolOutputLimits[None] = ToolOutputLimits(store=LocalFileOverflowStore(base_dir=tmp_path))
         agent, seen = _code_mode_fetch_agent(cap, page)
 
         result = await agent.run('go')
