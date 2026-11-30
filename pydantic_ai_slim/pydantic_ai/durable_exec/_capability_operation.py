@@ -6,6 +6,7 @@ from dataclasses import KW_ONLY, dataclass, replace
 from functools import update_wrapper, wraps
 from typing import Any, Generic, ParamSpec, TypeVar, cast, get_type_hints
 
+from pydantic_ai._enqueue import RecordedSideEffects
 from pydantic_ai._function_schema import (
     FunctionSchema,
     extract_return_schema_type,
@@ -73,6 +74,7 @@ class CapabilityOperationResult(Generic[ResultT]):
     value: ResultT
     _: KW_ONLY
     usage_delta: RunUsage
+    side_effects: RecordedSideEffects = None
 
 
 def capability_operation_result_type(result_type: object) -> type[CapabilityOperationResult[Any]]:

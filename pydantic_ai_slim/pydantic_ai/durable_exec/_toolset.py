@@ -28,7 +28,7 @@ from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool, WrapperTo
 from pydantic_ai._agent_graph import build_validation_context
 from pydantic_ai._cancel import RunCancellation
 from pydantic_ai._compaction_requests import CompactionRequests, RequestedCompaction
-from pydantic_ai._enqueue import EnqueueGuard
+from pydantic_ai._enqueue import EnqueueGuard, RecordedSideEffects, UnitSideEffects, recording_unit_side_effects
 from pydantic_ai._run_context import ToolNamePath, with_tool_name_path, without_tool_name_path
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.exceptions import (
@@ -40,7 +40,12 @@ from pydantic_ai.exceptions import (
     ToolFailed,
     UserError,
 )
-from pydantic_ai.messages import InstructionPart, ToolReturn, ToolReturnContent, _RecordsContentFiles  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.messages import (  # pyright: ignore[reportPrivateUsage]
+    InstructionPart,
+    ToolReturn,
+    ToolReturnContent,
+    _RecordsContentFiles,
+)
 from pydantic_ai.tools import (
     AgentDepsT,
     RunContext,
@@ -375,15 +380,20 @@ async def run_args_validator(tool: ToolsetTool[AgentDepsT], args: dict[str, Any]
         await result
 
 
+@dataclass(kw_only=True)
+class _CarriesSideEffects:
+    side_effects: RecordedSideEffects = None
+
+
 @dataclass
-class _ApprovalRequired:
+class _ApprovalRequired(_CarriesSideEffects):
     metadata: dict[str, Any] | None = None
     _: KW_ONLY
     kind: Literal['approval_required'] = 'approval_required'
 
 
 @dataclass
-class _CallDeferred:
+class _CallDeferred(_CarriesSideEffects):
     metadata: dict[str, Any] | None = None
     _: KW_ONLY
     # Left out of the payload unless it is a question, so plain deferrals journal as they did before it existed.
@@ -394,7 +404,7 @@ class _CallDeferred:
 
 
 @dataclass
-class _ModelRetry:
+class _ModelRetry(_CarriesSideEffects):
     message: str
     _: KW_ONLY
     kind: Literal['model_retry'] = 'model_retry'
@@ -410,7 +420,7 @@ class _ValidationErrorDetail:
 
 
 @dataclass
-class _ValidationError:
+class _ValidationError(_CarriesSideEffects):
     title: str
     _: KW_ONLY
     errors: list[_ValidationErrorDetail]
@@ -418,14 +428,14 @@ class _ValidationError:
 
 
 @dataclass
-class _ToolFailed:
+class _ToolFailed(_CarriesSideEffects):
     message: str
     _: KW_ONLY
     kind: Literal['tool_failed'] = 'tool_failed'
 
 
 @dataclass
-class _RunCancelled:
+class _RunCancelled(_CarriesSideEffects):
     # A sub-agent run awaited inside the tool cancelled itself; `_ToolCallProcessor._call_tool`
     # turns the re-raised exception into a failed tool return, as it does in-process.
     message: str
@@ -447,7 +457,7 @@ _ToolReturnResult = Annotated[
 
 
 @dataclass
-class _ToolReturn(_RecordsContentFiles):
+class _ToolReturn(_RecordsContentFiles, _CarriesSideEffects):
     """Legacy wire shape retained for decoding in-flight durable executions."""
 
     _content_field: ClassVar[str] = 'result'
@@ -458,7 +468,7 @@ class _ToolReturn(_RecordsContentFiles):
 
 
 @dataclass
-class _ToolContentResult(_RecordsContentFiles):
+class _ToolContentResult(_RecordsContentFiles, _CarriesSideEffects):
     # Emitted only when a user dict's `kind` collides with `'tool-return'`. Workers predating this
     # variant cannot decode it, but those payloads already failed to round-trip there; ordinary
     # results deliberately retain the legacy `tool_return` shape for rolling upgrades.
@@ -517,6 +527,39 @@ async def wrap_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:
                 for detail in exc.errors(include_url=False, include_context=False)
             ],
         )
+
+
+async def record_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:
+    """Run a tool call's durable unit body like `wrap_tool_call_result`, carrying what it enqueues and emits.
+
+    The container applies them with `apply_unit_side_effects` before it unwraps the result.
+    """
+    with recording_unit_side_effects() as effects:
+        result = await wrap_tool_call_result(coro)
+    return replace(result, side_effects=effects) if effects else result
+
+
+def tool_call_side_effects(result: CallToolResult) -> UnitSideEffects | None:
+    """What a tool call's recorded result carries, or `None` for a raw result an engine recorded before results were wrapped."""
+    return result.side_effects if isinstance(result, _CarriesSideEffects) else None
+
+
+async def apply_unit_side_effects(ctx: RunContext[Any], effects: UnitSideEffects | None) -> None:
+    """Queue the messages and emit the events a durable unit's recorded result carries, in container code.
+
+    Called with the result of every unit that records them, on the first run and on every replay alike, so
+    the run sees the same messages and events either way. Messages are queued first, then events, each in
+    the order the unit made them, before the unit's result is returned or raised: a tool that enqueues and
+    then raises `ModelRetry` still delivers its message, as it would outside durable execution. Both go
+    through `ctx` as the unit's own calls would have, so a message is held to the calling capability's
+    authority and an event gets its capability attribution.
+    """
+    if effects is None:
+        return
+    for pending in effects.enqueued:
+        ctx._queue_pending(pending)  # pyright: ignore[reportPrivateUsage]
+    for event in effects.emitted:
+        await ctx.emit(event)
 
 
 def unwrap_tool_call_result(result: CallToolResult) -> Any:

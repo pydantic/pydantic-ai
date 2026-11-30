@@ -1,0 +1,295 @@
+"""What a durable unit enqueues and emits travels in its recorded result, so a replay re-applies it (#7971).
+
+The engine here journals each unit's JSON payload by name and position, and a run that finds a unit in the
+journal returns the recorded payload without running the unit's body, as DBOS recovery, a Prefect cache hit
+or a Temporal replay does.
+"""
+
+from __future__ import annotations
+
+import copy
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any
+
+import pytest
+
+from pydantic_ai import Agent, AgentRunResultEvent, AgentStreamEvent, RunContext
+from pydantic_ai._enqueue import EnqueueGuard, recording_unit_side_effects
+from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.durable_exec import DurabilityEngineSpec
+from pydantic_ai.durable_exec._base import BaseDurabilityCapability
+from pydantic_ai.durable_exec._codec import JSON_CODEC
+from pydantic_ai.durable_exec._operation import DurableOperationId, OperationConfigRole
+from pydantic_ai.durable_exec._operation_backend import CallableOperationBackend
+from pydantic_ai.durable_exec._operation_names import JournalOperationNamer
+from pydantic_ai.durable_exec._toolset import CallToolResult, ToolConfig
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import (
+    CustomEvent,
+    FunctionToolResultEvent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RunUsage
+
+
+@dataclass(kw_only=True)
+class SyncProgress(CustomEvent, name='durable_unit_sync_progress'):
+    done: int
+    total: int
+
+
+class _Config:
+    def base(self, role: OperationConfigRole, operation_id: DurableOperationId) -> ToolConfig:
+        return {}
+
+    def for_tool(
+        self, role: OperationConfigRole, operation_id: DurableOperationId, tool: object | None, tool_name: str
+    ) -> ToolConfig:
+        return {}
+
+
+class _JournalBackend(CallableOperationBackend[ToolConfig]):
+    def __init__(self, durability: JournalDurability) -> None:
+        super().__init__(namer=JournalOperationNamer(durability.name), config=_Config())
+        self._durability = durability
+
+    async def execute(
+        self,
+        *,
+        operation_id: DurableOperationId,
+        name: str,
+        body: Callable[[], Awaitable[object]],
+        cache_key: tuple[object, ...],
+        config: object,
+    ) -> object:
+        journal = self._durability.journal
+        position = self._durability.positions.get(name, 0)
+        self._durability.positions[name] = position + 1
+        if (name, position) not in journal:
+            # A deep copy stands in for persisting the payload: nothing the run holds can leak into the journal.
+            journal[(name, position)] = copy.deepcopy(await body())
+        return copy.deepcopy(journal[(name, position)])
+
+
+class JournalDurability(BaseDurabilityCapability[Any]):
+    engine_spec = DurabilityEngineSpec(
+        engine_name='journal',
+        durable_unit_noun='unit',
+        durable_container_noun='journal',
+        codec=JSON_CODEC,
+    )
+
+    def __init__(self, journal: dict[tuple[str, int], object]) -> None:
+        super().__init__()
+        self.journal = journal
+        self.positions: dict[str, int] = {}
+
+    @property
+    def in_durable_context(self) -> bool:
+        return True
+
+    def get_durable_operation_backend(self) -> CallableOperationBackend[ToolConfig]:
+        return _JournalBackend(self)
+
+
+@dataclass
+class _SyncAgent:
+    agent: Agent[None, str]
+    tool_runs: list[int]
+    requests: list[list[ModelMessage]]
+
+
+def _sync_agent(journal: dict[tuple[str, int], object], *, crash_on_second_request: bool = False) -> _SyncAgent:
+    tool_runs: list[int] = []
+    requests: list[list[ModelMessage]] = []
+
+    async def stream_model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        requests.append(messages)
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name='sync_files', json_args='{"count": 2}', tool_call_id='call-1')}
+            return
+        if crash_on_second_request:
+            raise RuntimeError('worker crashed')
+        yield 'summarized'
+
+    agent = Agent(FunctionModel(stream_function=stream_model), name='sync', capabilities=[JournalDurability(journal)])
+
+    @agent.tool
+    async def sync_files(ctx: RunContext[None], count: int) -> str:
+        tool_runs.append(count)
+        await ctx.emit(SyncProgress(done=count, total=count))
+        ctx.enqueue('Sync finished. Summarize the diff for the user.')
+        return 'synced'
+
+    return _SyncAgent(agent, tool_runs, requests)
+
+
+async def _run(agent: Agent[None, str]) -> tuple[list[ModelMessage], list[AgentStreamEvent]]:
+    events: list[AgentStreamEvent] = []
+    messages: list[ModelMessage] = []
+    async with agent.run_stream_events('Sync the repo') as stream:
+        async for event in stream:
+            if isinstance(event, AgentRunResultEvent):
+                messages = event.result.all_messages()
+            else:
+                events.append(event)
+    return messages, events
+
+
+def _shape(messages: list[ModelMessage]) -> list[list[tuple[str, object]]]:
+    """Each message's parts as (kind, content), leaving out what differs between runs (timestamps, run IDs)."""
+    shape: list[list[tuple[str, object]]] = []
+    for message in messages:
+        if isinstance(message, ModelRequest):
+            shape.append(
+                [
+                    (part.part_kind, part.content if isinstance(part, UserPromptPart | ToolReturnPart) else None)
+                    for part in message.parts
+                ]
+            )
+        else:
+            shape.append(
+                [(part.part_kind, part.content if isinstance(part, TextPart) else None) for part in message.parts]
+            )
+    return shape
+
+
+def _event_shape(events: list[AgentStreamEvent]) -> list[object]:
+    return [
+        (event.done, event.total, event.tool_call_id) if isinstance(event, SyncProgress) else event.event_kind
+        for event in events
+    ]
+
+
+async def test_replay_applies_recorded_enqueue_and_emit_like_the_first_run():
+    journal: dict[tuple[str, int], object] = {}
+
+    first = _sync_agent(journal)
+    first_messages, first_events = await _run(first.agent)
+
+    assert first.tool_runs == [2]
+    # The enqueued message goes right after the tool's result, in the request the model answers.
+    assert _shape(first_messages) == [
+        [('user-prompt', 'Sync the repo')],
+        [('tool-call', None)],
+        [('tool-return', 'synced'), ('user-prompt', 'Sync finished. Summarize the diff for the user.')],
+        [('text', 'summarized')],
+    ]
+    # The event is attributed to the tool call, and reaches the stream before the tool's result.
+    progress_at = _event_shape(first_events).index((2, 2, 'call-1'))
+    result_at = next(i for i, event in enumerate(first_events) if isinstance(event, FunctionToolResultEvent))
+    assert progress_at < result_at
+
+    # The recorded tool result carries both.
+    [tool_payload] = [payload for (name, _), payload in journal.items() if 'call_tool' in name]
+    recorded = JSON_CODEC.load(CallToolResult, tool_payload)
+    assert recorded.side_effects is not None
+    assert [type(event) for event in recorded.side_effects.emitted] == [SyncProgress]
+    assert len(recorded.side_effects.enqueued) == 1
+
+    replay = _sync_agent(journal)
+    replay_messages, replay_events = await _run(replay.agent)
+
+    # Nothing ran again, and the run saw the same messages and events.
+    assert replay.tool_runs == []
+    assert replay.requests == []
+    assert _shape(replay_messages) == _shape(first_messages)
+    assert _event_shape(replay_events) == _event_shape(first_events)
+
+
+async def test_recovery_after_a_crash_keeps_the_enqueued_message_exactly_once():
+    journal: dict[tuple[str, int], object] = {}
+
+    crashed = _sync_agent(journal, crash_on_second_request=True)
+    with pytest.raises(RuntimeError, match='worker crashed'):
+        await _run(crashed.agent)
+    assert crashed.tool_runs == [2]
+
+    recovered = _sync_agent(journal)
+    messages, events = await _run(recovered.agent)
+
+    # The tool's unit was recorded before the crash, so recovery replays it instead of running it again.
+    assert recovered.tool_runs == []
+    [request] = recovered.requests
+    sent = [part.content for message in request for part in message.parts if isinstance(part, UserPromptPart)]
+    assert sent == ['Sync the repo', 'Sync finished. Summarize the diff for the user.']
+    assert _shape(messages)[2] == [
+        ('tool-return', 'synced'),
+        ('user-prompt', 'Sync finished. Summarize the diff for the user.'),
+    ]
+    assert _event_shape(events).count((2, 2, 'call-1')) == 1
+
+
+class _NoteOnFirstRequest(AbstractCapability[Any]):
+    id = 'note_on_first_request'
+
+    def __init__(self, calls: list[int]) -> None:
+        self.calls = calls
+
+    @durable_operation('before_model_request')
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        self.calls.append(len(request_context.messages))
+        if len(request_context.messages) == 1:
+            ctx.enqueue('Remember the house style.')
+        return request_context
+
+
+async def test_durable_model_request_hook_enqueue_is_recorded_and_replayed():
+    journal: dict[tuple[str, int], object] = {}
+    calls: list[int] = []
+
+    def build(*durability: JournalDurability) -> Agent[None, str]:
+        return Agent(
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')])),
+            name='hook',
+            capabilities=[_NoteOnFirstRequest(calls), *durability],
+        )
+
+    plain = await build().run('Write it')
+    first = await build(JournalDurability(journal)).run('Write it')
+    assert calls == [1, 1]
+    replayed = await build(JournalDurability(journal)).run('Write it')
+
+    # The durable hook ran once; its recorded result delivered the message on the replay too, as in a plain run.
+    assert calls == [1, 1]
+    assert _shape(plain.all_messages()) == [
+        [('user-prompt', 'Write it')],
+        [('user-prompt', 'Remember the house style.')],
+        [('text', 'ok')],
+    ]
+    assert _shape(first.all_messages()) == _shape(plain.all_messages())
+    assert _shape(replayed.all_messages()) == _shape(plain.all_messages())
+
+
+def test_payload_without_side_effects_keeps_its_shape():
+    """A result that carries nothing journals as it did before results could carry anything."""
+    payload = {'result': 'synced', 'kind': 'tool_return'}
+
+    recorded = JSON_CODEC.load(CallToolResult, payload)
+
+    assert recorded.side_effects is None
+    assert JSON_CODEC.dump(CallToolResult, recorded) == payload
+
+
+def test_guard_still_raises_where_no_result_carries_the_message():
+    """A unit that doesn't carry side effects, such as one the user opened, keeps refusing them."""
+    ctx = RunContext[None](
+        deps=None, model=TestModel(), usage=RunUsage(), pending_messages=EnqueueGuard('unit', 'journal')
+    )
+
+    with pytest.raises(UserError, match=r'`ctx\.enqueue\(\)` is not supported inside a durable unit'):
+        ctx.enqueue('later')
+    # Changing a queued message stays refused inside a carrying unit too: it may not be the unit's own.
+    with recording_unit_side_effects(), pytest.raises(UserError, match=r'`ctx\.dequeue\(\)` is not supported'):
+        ctx.dequeue('some-id')

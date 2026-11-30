@@ -32,6 +32,7 @@ from opentelemetry.trace import get_current_span
 from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import FunctionToolset, ToolsetTool
+from pydantic_ai._enqueue import recording_unit_side_effects
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
 from pydantic_ai._run_context import set_current_run_context
 from pydantic_ai._utils import aclose_if_supported, get_union_args, is_str_dict
@@ -143,17 +144,19 @@ from ._toolset import (
     DynamicToolsResult,
     Instructions,
     ToolConfig,
+    apply_unit_side_effects,
     call_dynamic_tool,
     get_dynamic_tools,
     guard_run_context,
     opts_out_of_durable_unit,
+    record_tool_call_result,
     resolve_tool_durable_config,
     run_args_validator,
+    tool_call_side_effects,
     toolset_for_unit,
     unwrap_recorded_tool_call_result,
     unwrap_tool_call_result,
     validate_dynamic_tool_args,
-    wrap_tool_call_result,
 )
 from ._utils import (
     CountTokensResult,
@@ -695,15 +698,18 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                         ):
                             request_context = projection.build_context(model)
                             usage_before = copy.copy(durable_ctx.usage)
-                            result = await call_declaration(
-                                declaration,
-                                recovered,
-                                params=semantic_params,
-                                model_request_context=request_context,
-                            )
+                            with recording_unit_side_effects() as effects:
+                                result = await call_declaration(
+                                    declaration,
+                                    recovered,
+                                    params=replace(semantic_params, run_context=durable_ctx),
+                                    model_request_context=request_context,
+                                )
                             operation_result = self._model_request_hook_result(declaration, result, model)
                         return CapabilityOperationResult(
-                            value=operation_result, usage_delta=durable_ctx.usage - usage_before
+                            value=operation_result,
+                            usage_delta=durable_ctx.usage - usage_before,
+                            side_effects=effects or None,
                         )
                     async with self._durable_model_scope(params.model_id, params.run_context) as (_, durable_ctx):
                         semantic_params = CapabilityOperationParams(
@@ -712,8 +718,11 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                             model_id=params.model_id,
                         )
                         usage_before = copy.copy(durable_ctx.usage)
-                        result = await call_declaration(declaration, recovered, params=semantic_params)
-                    return CapabilityOperationResult(value=result, usage_delta=durable_ctx.usage - usage_before)
+                        with recording_unit_side_effects() as effects:
+                            result = await call_declaration(declaration, recovered, params=semantic_params)
+                    return CapabilityOperationResult(
+                        value=result, usage_delta=durable_ctx.usage - usage_before, side_effects=effects or None
+                    )
 
                 operation = DurableOperation(
                     operation_id=CapabilityOperationId(capability_id, operation=operation_name),
@@ -813,6 +822,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 CapabilityOperationParams(run_context=ctx, arguments=arguments, model_id=model_id)
             ),
         )
+        await apply_unit_side_effects(ctx, result.side_effects)
         value = await self._operation_value(declaration, arguments, result.value, ctx)
         usage_delta = ctx.usage - usage_before
         if not usage_delta.has_values() and not usage_delta.unmeasured_requests:
@@ -1310,6 +1320,11 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             return unwrap_recorded_tool_call_result(payload)
         return unwrap_tool_call_result(payload)
 
+    async def _recorded_tool_result(self, payload: CallToolResult, ctx: RunContext[AgentDepsT]) -> Any:
+        """Apply what a tool call's unit enqueued and emitted to the run, then unwrap its recorded result."""
+        await apply_unit_side_effects(ctx, tool_call_side_effects(payload))
+        return self._unwrap_tool_result(payload)
+
     @contextmanager
     def _tool_call_payload_errors(self, tool_name: str) -> Generator[None]:
         """Map engine-specific failures while dispatching a tool call."""
@@ -1347,11 +1362,11 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 )
                 assert function_params.tool is not None
                 with self._tool_run_context_scope(function_params.ctx) as durable_ctx:
-                    return await wrap_tool_call_result(
+                    return await record_tool_call_result(
                         run_args_validator(function_params.tool, function_params.tool_args, durable_ctx)
                     )
             with self._tool_run_context_scope(params.ctx) as durable_ctx:
-                return await wrap_tool_call_result(
+                return await record_tool_call_result(
                     validate_dynamic_tool_args(
                         cast(DynamicToolset[AgentDepsT], toolset),
                         params.name,
@@ -1426,7 +1441,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             params = await backend.parameter_transports.prepare_function_call(toolset, params)
             assert params.tool is not None
             with self._tool_run_context_scope(params.ctx) as durable_ctx:
-                return await wrap_tool_call_result(
+                return await record_tool_call_result(
                     toolset.call_tool(params.name, params.tool_args, durable_ctx, params.tool)
                 )
 
@@ -1465,7 +1480,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 payload = await call_tool(
                     ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
                 )
-            return self._unwrap_tool_result(payload)
+            return await self._recorded_tool_result(payload, ctx)
 
         async def validate_args_operation(
             name: str,
@@ -1479,7 +1494,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 payload = await validate_args(
                     ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
                 )
-            self._unwrap_tool_result(payload)
+            await self._recorded_tool_result(payload, ctx)
 
         return DurableFunctionToolset(
             toolset,
@@ -1509,7 +1524,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
         async def call_tool_handler(params: DynamicToolsetCallToolParams) -> CallToolResult:
             with self._tool_run_context_scope(params.ctx) as durable_ctx:
-                return await wrap_tool_call_result(
+                return await record_tool_call_result(
                     call_dynamic_tool(
                         toolset,
                         params.name,
@@ -1569,7 +1584,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                     DynamicToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool_def=tool.tool_def),
                     config=config,
                 )
-            return self._unwrap_tool_result(payload)
+            return await self._recorded_tool_result(payload, ctx)
 
         async def validate_args_operation(
             name: str,
@@ -1584,7 +1599,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                     DynamicToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool_def=tool.tool_def),
                     config=config,
                 )
-            self._unwrap_tool_result(payload)
+            await self._recorded_tool_result(payload, ctx)
 
         return DurableDynamicToolset(
             toolset,
@@ -1713,7 +1728,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             assert params.tool is not None
             with self._durable_run_context_scope(params.ctx) as durable_ctx:
                 async with toolset_for_unit(toolset, durable_ctx) as unit_toolset:
-                    return await wrap_tool_call_result(
+                    return await record_tool_call_result(
                         unit_toolset.call_tool(params.name, params.tool_args, durable_ctx, params.tool)
                     )
 
@@ -1754,7 +1769,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 payload = await call_tool(
                     ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
                 )
-            return self._unwrap_tool_result(payload)
+            return await self._recorded_tool_result(payload, ctx)
 
         return DurableMCPToolset(
             toolset,

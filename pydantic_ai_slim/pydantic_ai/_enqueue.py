@@ -7,9 +7,13 @@ state for the pending message queue, not part of the wire-serializable message h
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterable, Sequence
+from collections.abc import Generator, Iterable, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal, SupportsIndex, TypeAlias
+from typing import TYPE_CHECKING, Annotated, Any, Literal, SupportsIndex, TypeAlias
+
+from pydantic import Discriminator, Field
 
 from ._appended_messages import append_to_history
 from ._capability_parts import operator_voice_lookalike
@@ -19,10 +23,12 @@ from ._uuid import uuid7
 from .exceptions import UserError
 from .messages import (
     Authority,
+    CapabilityEvent,
     CapabilityLoadDeltaPart,
     CapabilityPart,
     CapabilitySource,
     CompactionPart,
+    CustomEvent,
     DataCapabilityPart,
     EnqueuedMessagesEvent,
     InstructionBaselinePart,
@@ -550,13 +556,64 @@ def set_pending_priority(messages: list[PendingMessage], enqueue_id: str, priori
     return False
 
 
+@dataclass
+class UnitSideEffects:
+    """What code inside a durable unit enqueued and emitted, carried in the unit's recorded result.
+
+    A durable unit's recorded result is replayed on recovery (DBOS), cache hit (Prefect), or across the
+    activity boundary (Temporal) without re-running its code. So messages and events can't reach the run
+    while the unit runs: they're recorded here, and the container queues and emits them when it gets the
+    result, on the first run and on every replay alike.
+    """
+
+    enqueued: list[PendingMessage] = field(default_factory=list[PendingMessage])
+    """Messages from `ctx.enqueue()`, in the order they were enqueued."""
+
+    emitted: list[Annotated[CustomEvent | CapabilityEvent, Discriminator('event_kind')]] = field(
+        default_factory=list[CustomEvent | CapabilityEvent]
+    )
+    """Events from `ctx.emit()`, in the order they were emitted."""
+
+    def __bool__(self) -> bool:
+        return bool(self.enqueued or self.emitted)
+
+
+RecordedSideEffects: TypeAlias = Annotated[UnitSideEffects | None, Field(exclude_if=lambda effects: effects is None)]
+"""What a durable unit's body enqueued and emitted, as a field of its recorded result.
+
+Left out of the payload when there are none, so such results journal as they did before the field existed,
+and payloads recorded before it existed load as having none.
+"""
+
+_UNIT_SIDE_EFFECTS: ContextVar[UnitSideEffects | None] = ContextVar('pydantic_ai.unit_side_effects', default=None)
+
+
+@contextmanager
+def recording_unit_side_effects() -> Generator[UnitSideEffects]:
+    """Record what the durable unit body running inside this scope enqueues and emits, for its recorded result."""
+    effects = UnitSideEffects()
+    token = _UNIT_SIDE_EFFECTS.set(effects)
+    try:
+        yield effects
+    finally:
+        _UNIT_SIDE_EFFECTS.reset(token)
+
+
+def recorded_unit_side_effects() -> UnitSideEffects | None:
+    """The side effects the durable unit running now records in its result, or `None` outside such a unit."""
+    return _UNIT_SIDE_EFFECTS.get()
+
+
 class EnqueueGuard(list[PendingMessage]):
-    """Replaces `ctx.pending_messages` inside a durable unit, where enqueueing can't be supported.
+    """Replaces `ctx.pending_messages` inside a durable unit, where the run's queue can't be reached.
 
     A durable unit's recorded output is replayed on recovery (DBOS), cache hit (Prefect), or
-    across the activity boundary (Temporal) without re-running the code, so messages enqueued
-    inside it would be silently dropped; enqueueing raises an explanatory `UserError` instead.
-    `RunContext.dequeue` and `RunContext.set_enqueue_priority` raise `change_error` for the same reason.
+    across the activity boundary (Temporal) without re-running the code. A unit whose result
+    carries its side effects records an enqueued message in its
+    [`UnitSideEffects`][pydantic_ai._enqueue.UnitSideEffects], so the container queues it on
+    every replay. In any other unit the message would be silently dropped, so enqueueing raises
+    an explanatory `UserError` instead. `RunContext.dequeue` and `RunContext.set_enqueue_priority`
+    raise `change_error`, since the change would be lost on replay.
     """
 
     def __init__(self, unit_noun: str, container_noun: str):
@@ -566,7 +623,9 @@ class EnqueueGuard(list[PendingMessage]):
         self._container_noun = container_noun
 
     def append(self, pending: PendingMessage) -> None:
-        raise self._error('enqueue', 'the enqueued messages would be dropped', 'Enqueue messages')
+        if (effects := recorded_unit_side_effects()) is None:
+            raise self._error('enqueue', 'the enqueued messages would be dropped', 'Enqueue messages')
+        effects.enqueued.append(pending)
 
     def change_error(self, method: QueueChangeMethod) -> UserError:
         """The error for `ctx.<method>()`, a change to a queued message, inside the durable unit."""

@@ -34,6 +34,7 @@ from ._enqueue import (
     PendingMessageQueue,
     QueueChangeMethod,
     hand_built_capability_speech,
+    recorded_unit_side_effects,
     remove_pending,
     set_pending_priority,
     stamp_capability_parts,
@@ -1081,6 +1082,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
             UserError: If this `RunContext` isn't backed by a running agent's event stream, or the event
                 family doesn't belong to the current emitter.
         """
+        if self._record_in_durable_unit(event):
+            return event
         if self._event_stream_buffer is None:
             raise UserError(
                 '`emit` is only available during an agent run (from tools, capability hooks, or '
@@ -1115,6 +1118,22 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # decisions off its own reference as well as off the returned one.
         await self._publish_event(event)
         return event
+
+    def _record_in_durable_unit(self, event: _messages.CustomEvent | _messages.CapabilityEvent) -> bool:
+        """Record an emitted event in the result of the durable unit running now, returning whether it did.
+
+        The container emits it again when it gets the result, on the first run and on every replay alike, so it
+        reaches the run's event stream exactly once per recorded result. An event dispatched immediately isn't
+        recorded: its listeners have to decide before `emit` returns, which a recording can't wait for.
+        """
+        effects = recorded_unit_side_effects()
+        if effects is None or (isinstance(event, _messages.CapabilityEvent) and event.event_dispatch == 'immediate'):
+            return False
+        if event.tool_call_id is None and self.tool_call_id is not None:
+            event.tool_call_id = self.tool_call_id
+            event.tool_name = self.tool_name
+        effects.emitted.append(event)
+        return True
 
     async def _publish_event(self, event: _messages.AgentStreamEvent) -> None:
         """Put an event in the run's event stream, awaiting its listeners first if it's dispatched immediately.
@@ -1254,9 +1273,18 @@ class RunContext(Generic[RunContextAgentDepsT]):
         if pending is None:
             return None
         if isinstance(self.pending_messages, EnqueueGuard):
-            # Nowhere to deliver to, such as inside a durable unit, where the run's state isn't all available: its
-            # queue says why before anything else is looked up.
+            # Inside a durable unit, where the run's state isn't all available: the guard records the message in
+            # the unit's result, and the container queues it through `_queue_pending`, or it says why it can't.
             self.pending_messages.append(pending)
+            return pending.enqueue_id
+        self._queue_pending(pending, stacklevel=3)
+        return pending.enqueue_id
+
+    def _queue_pending(self, pending: PendingMessage, *, stacklevel: int = 2) -> None:
+        """Queue a built message as the caller of this context, held to its capability's authority.
+
+        Private framework plumbing, shared by `enqueue` and the container queueing what a durable unit enqueued.
+        """
         capability_id = self._calling_capability_id()
         owner = self._capability if self._capability is not None else self.capabilities.get(capability_id or '')
         # An app-facing callback capability, such as `Hooks`, runs the application's own functions: what they enqueue
@@ -1274,6 +1302,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
             # Stamped before it's queued: once queued, a run on another thread may deliver it at once, and it must
             # never reach the model with more authority than the capability has.
             pending.messages = stamp_capability_parts(pending.messages, capability_id, ceiling)
+        assert self.pending_messages is not None
         self.pending_messages.append(pending)
         if hand_built is not None:
             warnings.warn(
@@ -1281,9 +1310,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 'says, so the framework renders it in the right voice and your code can find it again by type: '
                 'see https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts',
                 UserWarning,
-                stacklevel=2,
+                stacklevel=stacklevel,
             )
-        return pending.enqueue_id
 
     def request_compaction(self, *, reason: _messages.CompactionReason = 'manual', focus: str | None = None) -> None:
         """Ask for the message history to be compacted before the next attempt at a model request.
