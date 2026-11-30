@@ -1830,7 +1830,8 @@ tool or other output follows. The `grouped` style shows only names and counts, s
 `display.tool_output` and `display.tool_arg_chars` and prints no result rows. File edits and
 writes still print their summary and diff, which ends the line.
 `/set` previews the headers of both styles when you pick one, without result rows.
-The default is `detailed`, one line per call, except that file reads, searches, and listings share one.
+The default is `detailed`, one line per call, except that file reads, searches, and listings
+share one.
 
 ### Streaming
 
