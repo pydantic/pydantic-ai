@@ -71,6 +71,7 @@ from .._file_input import (
     KNOWN_DOCUMENT_MEDIA_TYPES,
     FileInputKind,
     SendableFile,
+    inferred_media_type,
     unsupported_file_input,
     unsupported_file_note,
 )
@@ -138,6 +139,7 @@ from ..messages import (
     CapabilityLoadDeltaPart,
     CapabilityPart,
     CompactionPart,
+    DocumentUrl,
     FilePart,
     FileUrl,
     FinalResultEvent,
@@ -997,6 +999,12 @@ class Model(AbstractModel, Generic[InterfaceClient]):
 
     Set by adapters whose tool result channel carries text only, so `prepare_messages` knows such a request has a
     frame in it.
+    """
+    _inlines_text_files: ClassVar[bool] = False
+    """Whether this adapter's message mapping inlines text files into the prompt with `_format_inlined_text_file`.
+
+    That frame writes a file's identifier and media type into the text, so `prepare_messages` checks them for
+    lookalikes along with the file's text, and a lookalike in either gets the note one in the text gets.
     """
     _lookalike_notes_precede_tool_results: ClassVar[bool] = False
     """Whether the API takes a lookalike note ahead of a request's tool results.
@@ -2049,7 +2057,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
     def _format_inlined_text_file(self, text: str, *, media_type: str, identifier: str) -> str:
         """Frame a text file for a message-mapping step that inlines it into a text prompt.
 
-        It's downloaded or decoded in that step, so `prepare_messages` can't have seen its text.
+        It's downloaded or decoded in that step, so `prepare_messages` can't have seen its text. An adapter that calls
+        this sets `_inlines_text_files`.
         """
         formatted = _utils.format_inlined_text_file(text, media_type=media_type, identifier=identifier)
         if self.profile.get('may_tokenize_special_tokens_in_content', False):
@@ -2478,7 +2487,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         # With a system role, a tool's note goes right after the tool results even where the API takes it ahead of
         # them: a genuine change in the same turn was followed more reliably with the note after them.
         precede_tool_results = self._lookalike_notes_precede_tool_results and not inline_system
-        expanded = _with_capability_parts_rendered(authored, request)
+        expanded = _with_capability_parts_rendered(authored, request, inlines_text_files=self._inlines_text_files)
         # A tool or file note names the application's own mid-conversation system message in the same request, unless
         # the user's text there has a lookalike too, which "the other <system> block" would no longer pick out.
         # A capability part is never among the standing prompt the first request opens with, so neither is what it
@@ -2543,7 +2552,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         own worded "following", and one in the result's own text keeps `preceding`.
         """
         if relocated and isinstance(part, ToolReturnPart):
-            in_text, in_files = _tool_result_lookalike_tags(part)
+            in_text, in_files = _tool_result_lookalike_tags(part, inlines_text_files=self._inlines_text_files)
             located = [(tags, preceding) for tags in (in_text,) if tags] + [
                 (tags, False) for tags in (in_files,) if tags
             ]
@@ -5174,7 +5183,7 @@ _LookalikeSources: TypeAlias = list[tuple[LookalikeSource, list[str]]]
 
 
 def _with_capability_parts_rendered(
-    authored: ModelRequest, request: ModelRequest
+    authored: ModelRequest, request: ModelRequest, *, inlines_text_files: bool
 ) -> list[tuple[ModelRequestPart, _LookalikeSources, ModelRequestPart]]:
     """Each of `request`'s parts with its authored form and its lookalikes, and every capability part rendered in place.
 
@@ -5186,7 +5195,7 @@ def _with_capability_parts_rendered(
         if isinstance(part, CapabilityPart):
             expanded.extend(_rendered_capability_part(part))
         else:
-            expanded.append((original, _lookalike_sources(original), part))
+            expanded.append((original, _lookalike_sources(original, inlines_text_files=inlines_text_files), part))
     return expanded
 
 
@@ -5214,48 +5223,51 @@ def _rendered_capability_part(
     return rendered
 
 
-def _lookalike_sources(part: ModelRequestPart) -> list[tuple[LookalikeSource, list[str]]]:
+def _lookalike_sources(part: ModelRequestPart, *, inlines_text_files: bool) -> list[tuple[LookalikeSource, list[str]]]:
     """Who wrote the text in `part` that resembles a framework frame, with the system-voice tags and data frames it opens.
 
     A user prompt's text and its text files are checked separately, so each gets a note naming its author. A tool
     result is checked whole, its text files included. Retry feedback is checked for the text it quotes, and a
     compaction summary for the summarizer's text, not for the frame core puts around either. Text files are read as
-    UTF-8; other files have no text to check.
+    UTF-8; other files have no text to check. Where the adapter `inlines_text_files`, a text file is checked as the
+    frame it inlines it in (`_text_file_content`).
     """
     # TODO(v3): remove `RetryPromptPart`
     if isinstance(part, RetryPromptPart):  # pyright: ignore[reportDeprecated]
         part = _translate_legacy_retry_part(part)
     found: dict[LookalikeSource, list[str]] = {}
-    for source, text in _lookalike_texts(part):
+    for source, text in _lookalike_texts(part, inlines_text_files=inlines_text_files):
         if text is not None and (tags := lookalike_tags(text)):
             known = found.setdefault(source, [])
             known.extend(tag for tag in tags if tag not in known)
     return list(found.items())
 
 
-def _tool_result_lookalike_tags(part: ToolReturnPart) -> tuple[list[str], list[str]]:
+def _tool_result_lookalike_tags(part: ToolReturnPart, *, inlines_text_files: bool) -> tuple[list[str], list[str]]:
     """The system-voice tags and data frames lookalikes open in tool result `part`: in its own text, and in its text files."""
     in_text: list[str] = []
     in_files: list[str] = []
     for item in part.content_items(mode='str', wrap_if_error=False):
-        file_text = _text_file_content(item)
+        file_text = _text_file_content(item, inlined=inlines_text_files)
         found, text = (in_text, _text_of(item)) if file_text is None else (in_files, file_text)
         if text is not None:
             found.extend(tag for tag in lookalike_tags(text) if tag not in found)
     return in_text, in_files
 
 
-def _lookalike_texts(part: ModelRequestPart) -> Iterator[tuple[LookalikeSource, str | None]]:
+def _lookalike_texts(
+    part: ModelRequestPart, *, inlines_text_files: bool
+) -> Iterator[tuple[LookalikeSource, str | None]]:
     """The texts in `part` to check for lookalike frames, each with its author, in the order their notes go."""
     if isinstance(part, UserPromptPart):
         items: Sequence[UserContent] = [part.content] if isinstance(part.content, str) else part.content
         for item in items:
             yield 'user', _text_of(item)
         for item in items:
-            yield 'file', _text_file_content(item)
+            yield 'file', _text_file_content(item, inlined=inlines_text_files)
     elif isinstance(part, ToolReturnPart):
         for item in part.content_items(mode='str', wrap_if_error=False):
-            text = _text_file_content(item)
+            text = _text_file_content(item, inlined=inlines_text_files)
             yield 'tool', _text_of(item) if text is None else text
     elif isinstance(part, RetryFeedbackPart):
         yield 'retry', _retry_feedback_text(part)
@@ -5271,9 +5283,22 @@ def _text_of(item: object) -> str | None:
     return None
 
 
-def _text_file_content(item: object) -> str | None:
+def _text_file_content(item: object, *, inlined: bool) -> str | None:
+    """The text of text file `item` to check for lookalikes, or `None` when it isn't one.
+
+    `inlined` checks it as `_utils.format_inlined_text_file` frames it, with the identifier and media type the adapter
+    writes there. A text document given by URL is then a frame with no text in it: its identifier and media type are
+    known here, and its text only once the adapter downloads it.
+    """
     if isinstance(item, BinaryContent) and _utils.is_text_like_media_type(item.media_type):
-        return item.data.decode(errors='replace')
+        text = item.data.decode(errors='replace')
+        if not inlined:
+            return text
+        return _utils.format_inlined_text_file(text, media_type=item.media_type, identifier=item.identifier)
+    if inlined and isinstance(item, DocumentUrl):
+        media_type = inferred_media_type(item)
+        if media_type is not None and _utils.is_text_like_media_type(media_type):
+            return _utils.format_inlined_text_file('', media_type=media_type, identifier=item.identifier)
     return None
 
 
