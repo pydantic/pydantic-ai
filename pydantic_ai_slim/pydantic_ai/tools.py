@@ -507,7 +507,7 @@ class Tool(Generic[ToolAgentDepsT]):
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
             annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running, model-facing) describing
-                what the tool does to the world. They are not sent to the model.
+                how the tool behaves. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
@@ -757,7 +757,7 @@ class ToolAnnotations:
     """Hints describing how a tool behaves, mirroring the [MCP `ToolAnnotations`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool) vocabulary, plus `long_running` and `model_facing`.
 
     They state the tool author's intent so that capabilities (permission safelists, mutation tracking,
-    staleness/checkpointing) can reason about what a tool does to the world without pattern-matching tool
+    staleness/checkpointing) can reason about how a tool behaves without pattern-matching tool
     names. A capability may act on an annotation that's set, since it was set on purpose; one left `None`
     means nothing and never changes behavior. They're never sent to the model. Annotations on tools from
     an MCP server are what that server declares, so only act on them for servers you trust.
@@ -874,7 +874,7 @@ class ToolDefinition:
     """
 
     annotations: ToolAnnotations | None = None
-    """Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] describing what this tool does to the world (read-only, destructive, idempotent, open-world, long-running, model-facing).
+    """Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] describing how this tool behaves (read-only, destructive, idempotent, open-world, long-running, model-facing).
 
     They're never sent to the model. They let capabilities reason
     about tool behavior instead of pattern-matching tool names. Populated from a tool's MCP `ToolAnnotations`

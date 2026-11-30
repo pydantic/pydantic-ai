@@ -523,7 +523,7 @@ mapping built where you build it and emits exactly this `anyOf`-of-`const`s sche
 
 ## Behavior Annotations {#behavior-annotations}
 
-You can declare what a tool _does to the world_ using [`ToolAnnotations`][pydantic_ai.tools.ToolAnnotations],
+You can declare how a tool behaves using [`ToolAnnotations`][pydantic_ai.tools.ToolAnnotations],
 a small set of behavior hints mirroring the [MCP `ToolAnnotations`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool) vocabulary, plus `long_running` and `model_facing`:
 
 - `read_only`: the tool does not modify its environment.

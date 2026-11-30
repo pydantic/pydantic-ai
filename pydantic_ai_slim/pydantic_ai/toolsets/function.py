@@ -334,7 +334,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
             annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running, model-facing) describing
-                what the tool does to the world. They are not sent to the model.
+                how the tool behaves. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
@@ -529,7 +529,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
             annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running, model-facing) describing
-                what the tool does to the world. They are not sent to the model.
+                how the tool behaves. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
@@ -754,7 +754,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
                 and returns: `'public'`, `'redacted'` or `'private'`.
                 If `None`, the default value is determined by the toolset.
             annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running, model-facing) describing
-                what the tool does to the world. They are not sent to the model.
+                how the tool behaves. They are not sent to the model.
         """
         if docstring_format is None:
             docstring_format = self.docstring_format

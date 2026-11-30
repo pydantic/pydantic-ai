@@ -2019,7 +2019,9 @@ class TestCodeMode:
             return_schema={'type': 'string'},
             tool_kind='capability-load',
         )
-        static = _StaticToolset([_make_address_tool_def('get_user', 'Get a user.', 'street'), td_loader])
+        # Neither definition sets `model_facing`, so both stay native through the fallback on the framework's kinds.
+        td_search = dc_replace(_search_tool_def(), annotations=None)
+        static = _StaticToolset([_make_address_tool_def('get_user', 'Get a user.', 'street'), td_loader, td_search])
         wrapper = CodeMode[object](dynamic_catalog=False).get_wrapper_toolset(static)
         assert isinstance(wrapper, CodeModeToolset)
 
@@ -2031,6 +2033,8 @@ class TestCodeMode:
         assert 'load_capability' not in description
         assert 'load_capability' in tools
         assert tools['load_capability'].tool_def.tool_kind == 'capability-load'
+        assert f'async def {_SEARCH_TOOLS_NAME}' not in description
+        assert _SEARCH_TOOLS_NAME in tools
 
     async def test_model_facing_tool_not_sandboxed(self) -> None:
         """A tool annotated `model_facing=True` stays native under `tools='all'`: the model has to see its result."""
@@ -5752,8 +5756,8 @@ class TestCodeModeOSAccess:
 def _search_tool_def(description: str = 'Search for tools.', name: str = _SEARCH_TOOLS_NAME) -> ToolDefinition:
     """Create a ToolDefinition mimicking the search_tools tool from ToolSearchToolset.
 
-    Carries `tool_kind='tool-search'`, matching what pydantic-ai emits (since 1.95.0);
-    CodeMode routes it native off `tool_kind`, not its name.
+    Carries `tool_kind='tool-search'` and `model_facing=True`, matching what pydantic-ai emits;
+    CodeMode routes it native off the annotation, not its name.
     `test_search_tool_def_fixture_matches_tool_search_toolset` fails if the real tool drifts from it.
     """
 
