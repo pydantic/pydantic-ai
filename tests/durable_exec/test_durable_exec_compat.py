@@ -6,6 +6,7 @@ import sys
 import textwrap
 from collections.abc import AsyncIterable, Awaitable, Callable
 from dataclasses import dataclass, fields, replace
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, cast
 
 import pytest
@@ -17,7 +18,9 @@ from pydantic_ai import (
     DeferredToolRequests,
     DeferredToolResults,
     FunctionToolset,
+    ModelRequestAttempt,
     ModelResponse,
+    ModelResponseRejectedEvent,
     RunContext,
     TextPart,
     Tool,
@@ -78,7 +81,10 @@ from pydantic_ai.messages import (
     CapabilityLoadDeltaEvent,
     CapabilityLoadDeltaPart,
     CapabilityPart,
+    CompactionEndEvent,
     CompactionPart,
+    CompactionRecord,
+    CompactionStartEvent,
     CustomEvent,
     DataCapabilityPart,
     DeferredToolRequestsEvent,
@@ -147,7 +153,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets._dynamic import DynamicToolset
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 
 from ..manifests import union_members
@@ -1103,10 +1109,45 @@ def test_every_stream_event_and_message_part_round_trips_through_the_json_codec(
         ToolAvailabilityDeltaEvent(part=ToolAvailabilityDeltaPart()),
         CapabilityLoadDeltaEvent(part=CapabilityLoadDeltaPart(loaded=['refunds'])),
         ModelSettingsDeltaEvent(part=ModelSettingsDeltaPart(settings={'thinking': 'high'})),
+        CompactionStartEvent(
+            reason='manual', focus='decisions', model_name='m', provider_name='p', messages_before=4, cancelled=True
+        ),
+        CompactionEndEvent(
+            record=CompactionRecord(
+                part=CompactionPart(content='summary'),
+                handler='summarize',
+                reason='threshold',
+                model_name='m',
+                provider_name='p',
+                messages_before=4,
+                messages_after=2,
+                kept_from=1,
+                part_message_index=0,
+                part_index=0,
+            ),
+            usage=RequestUsage(input_tokens=100, output_tokens=10),
+        ),
         OutputToolCallEvent(part=ToolCallPart('final_result', tool_call_id='output')),
         OutputToolResultEvent(part=ToolReturnPart('final_result', 'done', tool_call_id='output')),
         DeferredToolRequestsEvent(requests=DeferredToolRequests(calls=[ToolCallPart('tool', tool_call_id='call')])),
         DeferredToolResultsEvent(results=DeferredToolResults(calls={'call': 'result'})),
+        ModelResponseRejectedEvent(
+            response=ModelResponse(parts=[TextPart('rejected')]),
+            reason=RetryFeedbackPart(content='try again', retry=RetryInfo(cause='model_retry')),
+            run_step=1,
+            attempt=1,
+        ),
+        ModelResponseRejectedEvent(
+            response=ModelResponse(parts=[TextPart('replaced')]),
+            reason=ModelRequestAttempt(
+                model_name='model',
+                outcome='rejected',
+                timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+                duration=timedelta(seconds=1),
+            ),
+            run_step=1,
+            attempt=2,
+        ),
         RealtimeTurnCompleteEvent(),
         RealtimeInputSpeechStartEvent(),
         RealtimeInputSpeechEndEvent(),
@@ -1266,7 +1307,8 @@ _NON_USER_CONTENT_ITEMS = [
 async def test_durable_run_rejects_non_user_content_tool_return_content_like_plain_run(item: dict[str, Any]) -> None:
     """A durable run rejects a `ToolReturn.content` item that isn't `UserContent` the same way a plain run does.
 
-    The recorded result keeps the item as the tool returned it, so the run checks the same `content`.
+    The recorded result keeps the item as the tool returned it, so the run checks the same `content`. Not a VCR
+    test: `TestModel` and an in-process journal pin journal and validation behavior no provider request carries.
     """
 
     def tool() -> ToolReturn:
@@ -1356,7 +1398,7 @@ def test_recorded_tool_return_content_loads_unchanged() -> None:
 
     Not a VCR test: it loads a recorded journal payload, which no provider request carries.
     """
-    recorded = {
+    recorded: dict[str, Any] = {
         'result': {
             'return_value': 'ok',
             'content': [{'kind': 'image-url', 'url': 'https://example.com/a.png', 'force_download': True}],
@@ -1385,9 +1427,12 @@ class _RepairToolReturnContent(AbstractCapability[Any]):
         self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any, result: Any
     ) -> Any:
         assert isinstance(result, ToolReturn)
-        content = cast(list[Any], result.content)
+        tool_return = cast(ToolReturn[Any], result)
+        content = cast(list[ImageUrl | dict[str, str]], tool_return.content)
         self.seen.extend(type(item).__name__ for item in content)
-        return replace(result, content=[ImageUrl(item['url']) if isinstance(item, dict) else item for item in content])
+        return replace(
+            tool_return, content=[ImageUrl(item['url']) if isinstance(item, dict) else item for item in content]
+        )
 
 
 class _RecoverFromToolError(AbstractCapability[Any]):
@@ -1397,8 +1442,9 @@ class _RecoverFromToolError(AbstractCapability[Any]):
     async def on_tool_execute_error(
         self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any, error: Exception
     ) -> Any:
-        self.errors.append(type(error).__name__)
-        return 'recovered'
+        # The tests using this assert the hook is never called.
+        self.errors.append(type(error).__name__)  # pragma: no cover
+        return 'recovered'  # pragma: no cover
 
 
 def _mixed_content_tool() -> ToolReturn:
@@ -1412,7 +1458,10 @@ def _mixed_content_tool() -> ToolReturn:
 
 
 async def test_after_tool_execute_sees_tool_return_content_as_returned_in_durable_run() -> None:
-    """A durable run hands the tool-execution hooks the `ToolReturn.content` the tool returned, as a plain run does."""
+    """A durable run hands the tool-execution hooks the `ToolReturn.content` the tool returned, as a plain run does.
+
+    Not a VCR test: `TestModel` and an in-process journal pin hook behavior no provider request carries.
+    """
 
     async def run(*capabilities: AbstractCapability[Any]) -> tuple[list[str], list[ModelMessage]]:
         repair = _RepairToolReturnContent()
@@ -1440,7 +1489,10 @@ async def test_after_tool_execute_sees_tool_return_content_as_returned_in_durabl
 
 
 async def test_on_tool_execute_error_is_not_called_for_tool_return_content_in_durable_run() -> None:
-    """`content` that isn't `UserContent` is rejected after the tool-execution hooks in both runs, so none sees it."""
+    """`content` that isn't `UserContent` is rejected after the tool-execution hooks in both runs, so none sees it.
+
+    Not a VCR test: `TestModel` and an in-process journal pin hook behavior no provider request carries.
+    """
 
     async def run(*capabilities: AbstractCapability[Any]) -> tuple[list[str], str]:
         recover = _RecoverFromToolError()
@@ -1515,3 +1567,30 @@ async def test_tool_return_with_non_user_content_payload_golden() -> None:
 
 async def _async_value(value: Any) -> Any:
     return value
+
+
+def test_the_json_codec_leaves_out_what_a_compaction_replaced() -> None:
+    """A JSON-mode durable operation crosses its boundary through `JSON_CODEC`, which leaves out `replaced`.
+
+    DBOS and Prefect durability pass objects (`IDENTITY_CODEC`); DBOS's pickling of a run result is covered by
+    `test_a_pickled_result_leaves_out_what_a_compaction_replaced`.
+    """
+    record = CompactionRecord(
+        part=CompactionPart(content='summary'),
+        handler='summarize',
+        reason='manual',
+        model_name='m',
+        provider_name='p',
+        messages_before=1,
+        messages_after=1,
+        kept_from=1,
+        part_message_index=0,
+        part_index=0,
+        replaced=[ModelRequest(parts=[UserPromptPart('the replaced history')])],
+    )
+    event = CompactionEndEvent(record=record)
+    assert 'replaced' not in JSON_CODEC.dump(CompactionRecord, record)
+    assert 'replaced' not in JSON_CODEC.dump(AgentStreamEvent, event)['record']
+    loaded = JSON_CODEC.load(AgentStreamEvent, JSON_CODEC.dump(AgentStreamEvent, event))
+    assert isinstance(loaded, CompactionEndEvent)
+    assert loaded.record == record and loaded.record.replaced is None
