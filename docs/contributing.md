@@ -11,7 +11,7 @@ Pydantic AI is maintained by a small team. We set our own priorities based on wh
 - **Found a bug?** Open an issue with a clear description and a minimal reproducible example. Including a [Logfire](https://logfire.pydantic.dev/) trace link helps us debug dramatically faster.
 - **Want a feature or API change?** Open an issue describing the problem you're solving. Do not start with code.
 - **Want to help build a feature?** Say so on the issue, or come to `#pydantic-ai` on [Pydantic Slack](https://logfire.pydantic.dev/docs/join-slack/). Offering to implement something is itself a vote for its priority, and it is how you become a "champion", which the next section explains.
-- **Have a fix or code to share?** Get a maintainer's agreement on the approach on the issue, then open a PR. You do not need to wait to be assigned: we assign an issue only to stop two people building the same thing.
+- **Have a fix or code to share?** For anything beyond a trivial fix, become a champion on the issue first and get a maintainer's agreement on the approach. We mostly do not want a PR before that. Assignment is no longer the thing you wait for, though: we assign an issue only to stop two people building the same thing.
 
 The rest of this page explains why we work this way and what to expect.
 
@@ -38,9 +38,9 @@ If it does belong in core:
 1. **Search first.** If an existing issue covers your need, comment there. If the closest match is only related, open a new issue and link it.
 2. **Describe the problem, not just the solution.** Tell us what you're building, what's blocking you, and what you've tried. This context matters more than code.
 3. **Propose a plan before building.** Post a short plan on the issue, or open a draft PR with just a `PLAN.md`. For larger features, we do short video calls with contributors to iterate on the design — a 20-minute call often saves weeks of async review cycles.
-4. **Get agreement on the approach, then open the PR.** You do not have to wait to be assigned. Assignment is the exception now, not the gate: we use it when more than one person wants to build the same thing, so nobody's work is wasted.
+4. **Become a champion, then open the PR.** The gate is the conversation, not the assignment: we mostly do not want a PR until someone has championed the issue and a maintainer has agreed on the approach. Once that has happened you do not need to wait to be assigned as well. Assignment is the exception now, used when more than one person wants to build the same thing so nobody's work is wasted.
 
-    One piece of automation to know about: if you open a PR for an issue **someone else** filed, our guard closes it unless that issue is assigned to you. So when you pick up another person's issue, ask for it on the issue or on Slack first and we will assign it to you. For an issue you filed yourself, a maintainer comment, label or assignment is enough.
+    Our automation holds you to that conversation: if you open a PR for an issue **someone else** filed, the guard closes it unless that issue is assigned to you, so ask for it on the issue or on Slack and we will assign it. For an issue you filed yourself, a maintainer comment, label or assignment is enough. Either way, a PR that arrives before the discussion is the case this is meant to catch.
 
 !!! warning
     Writing a large feature PR without prior alignment is the most common way for a contribution to stall or be closed.
