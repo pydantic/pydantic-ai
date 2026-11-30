@@ -685,6 +685,10 @@ class _JsonSchemaTestData:
 
     def _object_gen(self, schema: dict[str, Any]) -> dict[str, Any]:
         """Generate data for a JSON Schema object."""
+        property_names = schema.get('propertyNames')
+        if not _utils.is_str_dict(property_names):
+            property_names = None
+
         required = set(schema.get('required', []))
 
         data: dict[str, Any] = {}
@@ -697,13 +701,35 @@ class _JsonSchemaTestData:
         if (addition_props := schema.get('additionalProperties')) and (
             max_properties is None or max_properties > len(data)
         ):
-            add_prop_key = 'additionalProperty'
-            while add_prop_key in data:
-                add_prop_key += '_'
-            data[add_prop_key] = self._gen_any(addition_props)
+            if property_names is None:
+                add_prop_key = 'additionalProperty'
+                while add_prop_key in data:
+                    add_prop_key += '_'
+                data[add_prop_key] = self._gen_any(addition_props)
+            elif (add_prop_key := self._property_name_gen(property_names, data.keys() | properties.keys())) is not None:
+                data[add_prop_key] = self._gen_any(addition_props)
 
-        self._add_min_properties(data, properties, addition_props, self._finite_bound(schema, 'minProperties') or 0)
+        self._add_min_properties(
+            data,
+            properties,
+            addition_props,
+            self._finite_bound(schema, 'minProperties') or 0,
+            property_names,
+        )
         return data
+
+    def _property_name_gen(self, property_names: dict[str, Any], used_property_names: set[str]) -> str | None:
+        """Generate a property name not already used, trying a bounded range of deterministic seeds."""
+        seed = self.seed
+        try:
+            for offset in range(len(used_property_names) + 1):
+                self.seed = seed + offset
+                key = str(self._gen_any({'type': 'string', **property_names}))
+                if key not in used_property_names:
+                    return key
+            return None
+        finally:
+            self.seed = seed
 
     def _add_min_properties(
         self,
@@ -711,6 +737,7 @@ class _JsonSchemaTestData:
         properties: dict[str, Any],
         addition_props: dict[str, Any] | bool | None,
         min_properties: float,
+        property_names: dict[str, Any] | None,
     ) -> None:
         """Add optional properties, then additional ones where the schema allows them, until `minProperties` holds.
 
@@ -726,9 +753,14 @@ class _JsonSchemaTestData:
                 data[key] = self._gen_any(properties[key])
             elif addition_props is False:
                 return
-            else:
+            elif property_names is None:
                 while (key := f'additionalProperty_{next(numbers)}') in data or key in properties:
                     pass
+                data[key] = self._gen_any(addition_props or {})
+            else:
+                key = self._property_name_gen(property_names, data.keys() | properties.keys())
+                if key is None:
+                    return
                 data[key] = self._gen_any(addition_props or {})
 
     def _str_gen(self, schema: dict[str, Any]) -> str:
