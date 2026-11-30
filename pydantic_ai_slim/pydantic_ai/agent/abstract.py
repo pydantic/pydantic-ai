@@ -2305,19 +2305,22 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
 
         RunUsage should be `self._infer_name(inspect.currentframe())`.
         """
-        assert self.name is None, 'Name already set'
-        if function_frame is not None:  # pragma: no branch
-            if parent_frame := self._entry_point_caller(function_frame):  # pragma: no branch
-                for name, item in parent_frame.f_locals.items():
+        # Another thread's run can name the agent between the caller's `name` check and here.
+        if self.name is not None:
+            return
+        if function_frame is not None and (
+            parent_frame := self._entry_point_caller(function_frame)
+        ):  # pragma: no branch
+            for name, item in parent_frame.f_locals.items():
+                if item is self:
+                    self.name = name
+                    return
+            if parent_frame.f_locals != parent_frame.f_globals:  # pragma: no branch
+                # if we couldn't find the agent in locals and globals are a different dict, try globals
+                for name, item in parent_frame.f_globals.items():
                     if item is self:
                         self.name = name
                         return
-                if parent_frame.f_locals != parent_frame.f_globals:  # pragma: no branch
-                    # if we couldn't find the agent in locals and globals are a different dict, try globals
-                    for name, item in parent_frame.f_globals.items():
-                        if item is self:
-                            self.name = name
-                            return
 
     def _entry_point_caller(self, function_frame: FrameType) -> FrameType | None:
         """The caller of the entry point running in `function_frame`, past the frames that hold this agent as `self`.
