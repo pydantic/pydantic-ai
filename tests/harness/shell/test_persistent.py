@@ -304,7 +304,7 @@ class TestShellTool:
         # The 16,000-byte event budget ends one byte before the end of the secret.
         command = 'printf "%15977s%s" "" "$TMP_TOKEN"'
         await shell(tmp_path, {'command': command}, capabilities=[recorder], secret_env={'TMP_TOKEN': secret})
-        assert 'sk-l' not in recorder.output
+        assert recorder.output == ' ' * 15977
         assert recorder.finished.truncated
 
     async def test_large_sparse_log_is_not_scanned(self, tmp_path: Path) -> None:

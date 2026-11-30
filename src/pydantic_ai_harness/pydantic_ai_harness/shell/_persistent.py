@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import codecs
 from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from typing import Generic, Literal
 
 import anyio
@@ -73,6 +74,11 @@ def command_output(result: str, *, pid: int) -> str:
     return output if handles else result
 
 
+def _started(text: str, secret: str) -> int:
+    """The length of the longest end of `text` that `secret` starts with, short of the whole secret."""
+    return next((n for n in range(min(len(secret) - 1, len(text)), 0, -1) if text.endswith(secret[:n])), 0)
+
+
 class _CommandOutput(Generic[AgentDepsT]):
     """Emit at most `_OUTPUT_TAIL_BYTES` of the log as events, decoded incrementally."""
 
@@ -104,7 +110,8 @@ class _CommandOutput(Generic[AgentDepsT]):
     def _masked(self, text: str, *, final: bool) -> str:
         """The part of `held + text` safe to emit, masked; the rest is held for the next chunk."""
         text = self.held + text
-        cut = len(text) if final else max(0, len(text) - max(map(len, self.secrets), default=1) + 1)
+        # Hold back only the longest end of the text that a secret starts with.
+        cut = len(text) if final else len(text) - max(map(partial(_started, text), self.secrets), default=0)
         # Back to the start of any secret the cut would split, never past its end: a secret still arriving can
         # overlap the end of a complete one, and its seen part is in the held text only if the cut stays before it.
         while (span := next(secret_spans(text, self.secrets, cut), None)) and span[0] < cut:
