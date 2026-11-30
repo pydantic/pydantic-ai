@@ -127,7 +127,32 @@ it runs in the task handler on every attempt, so keep it deterministic and free 
 These are not checkpointed and run again on replay:
 
 - a tool call that raises `ModelRetry`, `ToolFailed`, `CallDeferred`, or `ApprovalRequired`;
+- a tool call whose `ToolReturn.content` holds items that aren't `UserContent`;
 - tools from a `DynamicToolset`.
+
+Upgrading Pydantic AI to a version in which stateless
+[`OpenAICompaction`](https://pydantic.dev/docs/ai/models/openai/#message-compaction) emits
+[compaction events](https://pydantic.dev/docs/ai/capabilities/compaction/#compaction-events) adds
+two `{name}__event_stream_handler` steps, one per event, to a run in which it compacts, so tasks
+already in flight that compact this way and have an `event_stream_handler` resume with a different
+step sequence: let them finish on the previous version before upgrading. Runs without an
+`event_stream_handler`, or that don't use `OpenAICompaction(stateless=True)`, are unaffected by
+that.
+
+With [`ModelFallback`](https://pydantic.dev/docs/ai/capabilities/model-fallback/), or a hook of your
+own that raises
+[`RetryModelRequest`](https://pydantic.dev/docs/ai/capabilities/custom/#model-request-attempts),
+stateless `OpenAICompaction` now compacts in each request attempt, for the model serving it. Every
+attempt that reaches compaction emits a compaction start event, even when its candidate isn't an
+`OpenAIResponsesModel` and declines to compact; only an `OpenAIResponsesModel` candidate makes the
+compaction call. When an attempt fails, its compaction is discarded and a later
+`OpenAIResponsesModel` candidate compacts again. Stateless `OpenAICompaction` also makes a run retry
+a request that exceeds the model's context window, even without `ModelFallback`: the request is
+compacted and sent again, which is one more compaction call and one more model request. A task
+already in flight that used stateless `OpenAICompaction` and hits either case can therefore resume
+with extra steps; let it finish on the previous version before upgrading. Without `ModelFallback`, a
+hook that raises `RetryModelRequest`, or an overflow, a step makes one attempt and compacts once, as
+before.
 
 ## Constraints
 

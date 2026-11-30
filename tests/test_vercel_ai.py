@@ -3461,6 +3461,7 @@ async def test_run_stream_output_tool():
                 'toolCallId': 'search_1',
                 'toolName': 'final_result',
                 'input': {'query': 'Hello world'},
+                'providerMetadata': {'pydantic_ai': {'tool_kind': 'output'}},
             },
             {
                 'type': 'tool-output-available',
@@ -4461,6 +4462,7 @@ async def test_run_stream_skipped_tool_returns():
                 'toolCallId': 'call-output',
                 'toolName': 'final_result',
                 'input': {'value': 'done'},
+                'providerMetadata': {'pydantic_ai': {'tool_kind': 'output'}},
             },
             {'type': 'tool-output-available', 'toolCallId': 'call-output', 'output': 'Final result processed.'},
             {
@@ -5417,6 +5419,45 @@ async def test_adapter_dispatch_request():
             '[DONE]',
         ]
     )
+
+
+@pytest.mark.parametrize(('field', 'value'), [('identifier', {'x': 1}), ('vendor_metadata', 'x')])
+async def test_adapter_dispatch_request_returns_422_for_malformed_uploaded_file(field: str, value: object):
+    """A client's uploaded file field that fails validation when its messages load is answered with 422."""
+    agent = Agent(model=TestModel())
+    request = SubmitMessage(
+        id='foo',
+        messages=[
+            UIMessage(
+                id='bar',
+                role='user',
+                parts=[
+                    FileUIPart(
+                        media_type='image/png',
+                        url='file-1',
+                        provider_metadata={
+                            'pydantic_ai': {'file_id': 'file-1', 'provider_name': 'openai', field: value}
+                        },
+                    ),
+                    TextUIPart(text='hi'),
+                ],
+            ),
+        ],
+    )
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': request.model_dump_json().encode('utf-8')}
+
+    starlette_request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+
+    response = await VercelAIAdapter.dispatch_request(starlette_request, agent=agent, allow_uploaded_files=True)
+
+    assert response.status_code == 422
+    assert response.media_type == 'application/json'
+    assert [error['loc'] for error in json.loads(bytes(response.body))] == [[field]]
 
 
 async def test_adapter_dispatch_request_cancellation_token():
@@ -16043,3 +16084,19 @@ def test_load_messages_reads_args_of_tool_input_error_part_from_raw_input():
     assert response.parts == snapshot(
         [ToolCallPart(tool_name='lookup_order', args={'order_id': 'o_1'}, tool_call_id='call_1')]
     )
+
+
+def test_dump_load_roundtrip_keeps_the_output_tool_kind():
+    """A custom-named output tool's call and return keep `tool_kind='output'` through dump and load.
+
+    Not VCR-backed: this pins local adapter serialization and makes no model request.
+    """
+    original: list[ModelMessage] = [
+        ModelResponse(parts=[ToolCallPart('submit_report', {'title': 'done'}, 'call_1', tool_kind='output')]),
+        ModelRequest(parts=[ToolReturnPart('submit_report', 'Final result processed.', 'call_1', tool_kind='output')]),
+    ]
+    reloaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(original))
+    call = next(iter_message_parts(reloaded, ModelResponse, ToolCallPart))
+    tool_return = next(iter_message_parts(reloaded, ModelRequest, ToolReturnPart))
+    assert (call.tool_name, call.tool_kind) == ('submit_report', 'output')
+    assert (tool_return.tool_name, tool_return.tool_kind) == ('submit_report', 'output')
