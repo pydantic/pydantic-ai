@@ -2274,7 +2274,7 @@ async def test_history_processor_removes_message_after_resumed_request_excludes_
         for replace_existing, label in [(None, 'no_reinject'), (False, 'reinject'), (True, 'reinject_replace')]
         for change in ['remove_after', 'remove_ahead', 'insert_after', None]
         # `replace_existing=True` rebuilds the resumed request on every step, so a change after it lands on the
-        # same step as a rebuild, which none of the matches follows: FOLLOWUP_ISSUE_URL
+        # same step as a rebuild, which none of the matches follows: https://github.com/pydantic/pydantic-ai/issues/15205
         if not (replace_existing and change in ('remove_after', 'insert_after'))
     ],
 )

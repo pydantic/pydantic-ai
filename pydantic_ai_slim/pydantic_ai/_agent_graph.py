@@ -7382,7 +7382,7 @@ def _first_new_message_index(
     same step as messages are added or removed after the request defeats all three, and the boundary
     lands off the request. `ReinjectSystemPrompt(replace_existing=True)` rebuilds the history's first
     request on every step, so when that is the resumed request, a history processor that adds or
-    removes a message after it triggers this: FOLLOWUP_ISSUE_URL.
+    removes a message after it triggers this: https://github.com/pydantic/pydantic-ai/issues/15205.
     """
     if resumed_request is not None:
         for index, message in enumerate(messages):
