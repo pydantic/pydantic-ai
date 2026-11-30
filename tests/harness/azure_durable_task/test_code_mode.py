@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import NoReturn
 
 import pytest
 
@@ -122,7 +122,7 @@ def test_remote_turns_run_as_activities_and_resume_from_history(durable_worker: 
 _SECRET = 'token-4d1f9c'
 
 
-def _refusing_pool() -> Any:
+def _refusing_pool() -> NoReturn:
     raise ConnectionRefusedError(f'the Monty server at https://user:{_SECRET}@monty.invalid refused the connection')
 
 
