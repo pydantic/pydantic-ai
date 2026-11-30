@@ -21,7 +21,7 @@ from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.workspaces import WorkspaceError
 from pydantic_ai_harness._events import event_ctx
 from pydantic_ai_harness.shell._events import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
-from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, POLL_MAX, POLL_MIN, Job, past_secrets
+from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, POLL_MAX, POLL_MIN, Job, past_secrets, secret_spans
 
 MAX_FOREGROUND_WAIT: float = 270.0
 """Longest a foreground `shell` call waits before returning handles to the still-running command.
@@ -105,7 +105,10 @@ class _CommandOutput(Generic[AgentDepsT]):
         """The part of `held + text` safe to emit, masked; the rest is held for the next chunk."""
         text = self.held + text
         cut = len(text) if final else max(0, len(text) - max(map(len, self.secrets), default=1) + 1)
-        cut = past_secrets(text, cut, self.secrets)
+        # Back to the start of any secret the cut would split, never past its end: a secret still arriving can
+        # overlap the end of a complete one, and its seen part is in the held text only if the cut stays before it.
+        while (span := next(secret_spans(text, self.secrets, cut), None)) and span[0] < cut:
+            cut = span[0]
         self.held = text[cut:]
         return self.redact(text[:cut])
 
@@ -150,21 +153,26 @@ class _CommandOutput(Generic[AgentDepsT]):
     async def finish(self) -> None:
         if self.ctx is None:
             return
-        tail = self._masked(self.decoder.decode(b'', final=True), final=True)
-        if tail:
-            await self.ctx.emit(CommandOutputEvent(text=tail))
+        # Status before size: once the job has exited, a size read after it is final.
+        running, exit_code = await self.job.status()
         clears = await self._clears()
         size = await self.job.size(self.job.output_path)
         line_count = None if clears else await _count_lines(self.job)
         # Counted again afterwards: a clear that began meanwhile leaves a size and count from two different logs.
         cleared = clears > 0 or await self._clears() != clears
+        truncated = cleared or size > self.offset
+        # The held text is flushed only when the whole log was read: otherwise it may be the start of a secret
+        # whose rest is unread, so it is dropped, which `truncated` tells consumers.
+        tail = self._masked(self.decoder.decode(b'', final=True), final=not running and not truncated)
+        if tail:
+            await self.ctx.emit(CommandOutputEvent(text=tail))
         await self.ctx.emit(
             CommandFinishedEvent(
                 pid=self.job.pid,
                 output_path=self.job.output_path,
                 status_path=self.job.status_path,
-                exit_code=(await self.job.status())[1],
-                truncated=cleared or size > self.offset,
+                exit_code=exit_code,
+                truncated=truncated,
                 # An emptied log no longer holds the earlier lines, so their count is unknown.
                 line_count=None if cleared else line_count,
             )
