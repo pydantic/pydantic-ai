@@ -117,7 +117,7 @@ _API_ERROR_RESULT: dict[str, object] = {
     'subtype': 'success',
     'is_error': True,
     'num_turns': 1,
-    'result': 'Failed to authenticate. API Error: 401\n100% of requests rejected: invalid x-api-key',
+    'result': 'Failed to authenticate. API Error: 401\r\n100% of requests rejected: invalid x-api-key',
     'api_error_status': 401,
     'api_error_type': 'authentication_error',
     'terminal_reason': 'api_error',
@@ -156,7 +156,7 @@ _CLAUDE_AUTHORED_RESULT: dict[str, object] = {
             [_API_ERROR_RESULT],
             f'{_NO_SIGNATURE} `api_error_status`=`401` `terminal_reason`=`api_error`'
             ' `api_error_type`=`authentication_error`'
-            ' `result`=Failed to authenticate. API Error: 401%0A100%25 of requests rejected: invalid x-api-key',
+            ' `result`=Failed to authenticate. API Error: 401%0D%0A100%25 of requests rejected: invalid x-api-key',
             id='api-error-status',
         ),
         pytest.param(
@@ -172,14 +172,19 @@ _CLAUDE_AUTHORED_RESULT: dict[str, object] = {
                     'subtype': 'success',
                     'is_error': True,
                     'num_turns': 1,
-                    'result': 'API Error: Unable to connect to API (ECONNREFUSED)',
+                    # Claude Code 2.1.330's message for a lost connection, which has no HTTP status.
+                    'result': (
+                        'API Error: Connection to the API was lost (ECONNRESET).'
+                        ' This is usually temporary \u2014 try again.'
+                    ),
                     'api_error_status': None,
                     'api_error': 'connection_failed',
                     'terminal_reason': 'api_error',
                 }
             ],
             f'{_NO_SIGNATURE} `api_error`=`connection_failed` `terminal_reason`=`api_error`'
-            ' `result`=API Error: Unable to connect to API (ECONNREFUSED)',
+            ' `result`=API Error: Connection to the API was lost (ECONNRESET).'
+            ' This is usually temporary \u2014 try again.',
             id='api-error-without-status',
         ),
         pytest.param(
