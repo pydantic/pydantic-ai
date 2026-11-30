@@ -18,7 +18,7 @@ from rich.console import Console
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capability
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, ExternalToolset, FunctionToolset
 from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers
 from pydantic_ai_pax import chat
 from pydantic_ai_pax.cli import cli, headless
@@ -76,9 +76,25 @@ class _Mixed(Plugin):
         ]
 
 
+class _FunctionTools(Plugin):
+    def get_capabilities(self) -> list[AgentCapability[None]]:
+        return [
+            Capability(tools=[port_scan]),
+            Capability(tools=[port_scan]),
+            Capability(),
+            Capability(toolsets=[CombinedToolset([FunctionToolset([whois])])]),
+        ]
+
+
 def test_tool_names_are_the_function_tools_known_before_a_run() -> None:
+    host: PluginHost[None] = PluginHost(name='tools', console=Console(file=io.StringIO()), settings={})
+    assert load_plugin(_FunctionTools, host).tool_names() == ['port_scan', 'whois']
+
+
+def test_tool_names_are_unknown_when_a_function_builds_tools_per_run() -> None:
+    # Listing the known ones would look like the full list, without the ones built per run.
     host: PluginHost[None] = PluginHost(name='mixed', console=Console(file=io.StringIO()), settings={})
-    assert load_plugin(_Mixed, host).tool_names() == ['port_scan', 'whois']
+    assert load_plugin(_Mixed, host).tool_names() is None
 
 
 @pytest.mark.parametrize(
@@ -88,6 +104,8 @@ def test_tool_names_are_the_function_tools_known_before_a_run() -> None:
         pytest.param(Unbound(), id='get-toolset-raises'),
         pytest.param(Capability(toolsets=[FunctionToolset([whois]).prefixed('lookup')]), id='prefixed'),
         pytest.param(Capability(toolsets=[FunctionToolset([whois]).renamed({'domain_info': 'whois'})]), id='renamed'),
+        pytest.param(Capability(toolsets=[_no_toolset]), id='toolset-function'),
+        pytest.param(Capability(toolsets=[ExternalToolset([])]), id='not-function-tools'),
     ],
 )
 def test_tool_names_are_unknown_when_a_capability_cannot_tell_them_before_a_run(

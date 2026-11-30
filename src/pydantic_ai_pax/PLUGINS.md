@@ -29,12 +29,13 @@ Once enabled plugins have loaded, the terminal prints a line for each loaded
 plugin Pax doesn't ship (a drop-in, installed, or project plugin; a declaration of
 a built-in's factory counts as shipped), naming the function tools its capabilities give the model:
 `Plugin scanner: tools port_scan, whois`. Pax reads the names without running
-anything, so when it can't tell them before a run it prints the plugin's `/plugins`
-summary instead, such as `1 capability`: when a capability or toolset is a function
-built per run, a toolset sits under a wrapper toolset that can rename its tools
-(`prefixed()`, `renamed()`), a capability's `get_toolset` raises before `for_agent`
-binds it, or the plugin declares no function tools (an MCP server's tools aren't
-known until a run). A `get_toolset` that raises never fails the launch.
+anything, so when it can't tell all of them before a run it prints the plugin's
+`/plugins` summary instead, such as `1 capability`, rather than a list missing some:
+when any capability or toolset is a function built per run, a toolset isn't a
+`FunctionToolset` (an MCP server's tools aren't known until a run), a toolset sits
+under a wrapper toolset that can rename its tools (`prefixed()`, `renamed()`), a
+capability's `get_toolset` raises before `for_agent` binds it, or the plugin declares
+no function tools. A `get_toolset` that raises never fails the launch.
 
 `pax --minimal`, or `chat(only_plugins=...)`, loads only the plugins it names for
 that launch. Every other plugin counts as disabled until the process ends, so yours
