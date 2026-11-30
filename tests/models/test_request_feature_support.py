@@ -170,10 +170,13 @@ DECISION_MODELS = frozenset({'TypeSafeModel', 'SystemOneModel', 'OpenAIDecisions
 
 FEATURE_CASES = [case for case in CASES if case.id not in DECISION_MODELS]
 
+PROMPT_FILE_SENT_AS_IS = (
+    "documented: a file in a user prompt is sent as it is, whatever the model's flag says (`supports_audio_file_input`)"
+)
+
 SENT_DESPITE_FLAG: dict[tuple[str, str], str] = {
-    ('OpenAIChatModel', 'audio_input'): (
-        "documented: a file in a user prompt is sent as it is, whatever the model's flag says (`supports_audio_file_input`)"
-    ),
+    ('OpenAIChatModel', 'audio_input'): PROMPT_FILE_SENT_AS_IS,
+    ('OpenRouterModel', 'audio_input'): PROMPT_FILE_SENT_AS_IS,
     ('SnowflakeModel', 'function_tools'): (
         'tracked gap: only `GoogleModel` checks `supports_tools` for function tools, '
         'https://github.com/pydantic/pydantic-ai/issues/14027 (F5)'
@@ -191,7 +194,6 @@ CACHE_POINT_HINT = 'documented: "Models that don\'t support caching will filter 
 MCP_GAP = 'tracked gap: https://github.com/pydantic/pydantic-ai/issues/14774'
 
 DROPPED_BECAUSE: dict[tuple[str, str], str] = {
-    ('OpenAIChatModel', 'allow_image_output'): CHAT_IMAGE_OUTPUT_GAP,
     ('GitHubCopilotModel', 'allow_image_output'): CHAT_IMAGE_OUTPUT_GAP,
     ('OpenRouterModel', 'allow_image_output'): CHAT_IMAGE_OUTPUT_GAP,
     ('GoogleInteractionsModel', 'cache_point'): CACHE_POINT_HINT,
