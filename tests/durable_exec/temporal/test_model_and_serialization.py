@@ -4346,8 +4346,9 @@ def test_payload_converter_leaves_out_what_a_compaction_replaced():
         assert loaded.replaced is None
 
 
-_response_durations: list[timedelta | None] = []
-"""The duration of each run's response, appended in workflow code, so each replay appends what it rebuilt."""
+_response_timings: list[tuple[datetime | None, timedelta | None]] = []
+"""The request timestamp and duration of each run's response, appended in workflow code, so a replay appends what it
+rebuilt."""
 
 
 async def _respond_slowly(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -4384,14 +4385,15 @@ class SlowModelWorkflow:
     @workflow.run
     async def run(self, stream: bool) -> str:
         result = await (_slow_streaming_agent if stream else _slow_agent).run('hi')
-        _response_durations.append(result.response.duration)
+        _response_timings.append((result.response.request_timestamp, result.response.duration))
         return result.output
 
 
 @pytest.mark.parametrize('stream', [False, True])
 async def test_response_duration_is_measured_in_the_activity_and_replayed(client: Client, stream: bool):
-    """The model's time is measured where the request runs, so a replay, which runs no activity, keeps it."""
-    _response_durations.clear()
+    """When the model was asked and how long it took are measured where the request runs, so a replay, which runs no
+    activity, keeps them."""
+    _response_timings.clear()
     async with Worker(
         client,
         task_queue=TASK_QUEUE,
@@ -4412,6 +4414,7 @@ async def test_response_duration_is_measured_in_the_activity_and_replayed(client
     ).replay_workflow(await handle.fetch_history())
     assert replay.replay_failure is None
 
-    recorded, replayed = _response_durations
-    assert recorded is not None and recorded >= timedelta(seconds=0.05)
-    assert replayed == recorded
+    (recorded_sent, recorded_duration), replayed = _response_timings
+    assert recorded_sent is not None
+    assert recorded_duration is not None and recorded_duration >= timedelta(seconds=0.05)
+    assert replayed == (recorded_sent, recorded_duration)

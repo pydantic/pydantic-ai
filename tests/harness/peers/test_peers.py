@@ -376,6 +376,7 @@ class TestPeers:
     "model_name": "function:respond:stream",
     "model_id": "function:function:respond:stream",
     "timestamp": "<datetime>",
+    "request_timestamp": "<datetime>",
     "duration": "<duration>",
     "kind": "response",
     "provider_name": null,

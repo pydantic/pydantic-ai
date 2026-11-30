@@ -1,4 +1,4 @@
-"""`ModelResponse.duration`: how long the model took to produce a response, measured where its request is sent."""
+"""`ModelResponse.duration` and `request_timestamp`: when the model was asked and how long it took, measured where the request is sent."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -52,17 +52,22 @@ async def test_a_response_records_how_long_its_request_took(clock: Clock):
         clock.advance(2)
         return ModelResponse(parts=[TextPart('hello')])
 
+    before = datetime.now(UTC)
     result = await Agent(FunctionModel(respond)).run('hi')
 
     response = result.response
     assert response.duration == timedelta(seconds=2)
-    # Serialized, it's kept.
+    assert response.request_timestamp is not None
+    assert before <= response.request_timestamp <= response.timestamp
+    # Serialized, they're kept.
     loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
     assert isinstance(loaded[-1], ModelResponse)
     assert loaded[-1].duration == timedelta(seconds=2)
-    # It differs between otherwise identical responses, so equality and `repr()` leave it out.
-    assert response == replace(response, duration=None)
+    assert loaded[-1].request_timestamp == response.request_timestamp
+    # They differ between otherwise identical responses, so equality and `repr()` leave them out.
+    assert response == replace(response, duration=None, request_timestamp=None)
     assert 'duration' not in repr(response)
+    assert 'request_timestamp' not in repr(response)
 
 
 async def test_a_response_that_has_a_duration_keeps_it(clock: Clock):
@@ -85,6 +90,7 @@ async def test_a_streamed_response_is_timed_to_the_providers_last_event(clock: C
         clock.advance(0.5)
 
     agent = Agent(FunctionModel(stream_function=stream))
+    before = datetime.now(UTC)
     async with agent.iter('hi') as run:
         async for node in run:
             if Agent.is_model_request_node(node):
@@ -95,7 +101,10 @@ async def test_a_streamed_response_is_timed_to_the_providers_last_event(clock: C
                             clock.advance(10)
 
     assert run.result is not None
-    assert run.result.response.duration == timedelta(seconds=2.5)
+    response = run.result.response
+    assert response.duration == timedelta(seconds=2.5)
+    assert response.request_timestamp is not None
+    assert before <= response.request_timestamp <= response.timestamp
 
 
 def _failing_once(clock: Clock) -> Callable[[list[ModelMessage], AgentInfo], ModelResponse]:
@@ -145,6 +154,25 @@ async def test_a_continued_response_adds_up_its_requests(clock: Clock):
     assert result.response.duration == timedelta(seconds=3)
 
 
+async def test_a_polled_background_job_has_no_duration(clock: Clock):
+    """Polling a job the server runs between the polls only times each round trip, so its duration is unknown."""
+    polls: list[datetime] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        clock.advance(1)
+        polls.append(datetime.now(UTC))
+        state = 'complete' if len(polls) == 3 else 'suspended'
+        return ModelResponse(parts=[TextPart('done')], state=state, provider_response_id='job')
+
+    result = await Agent(FunctionModel(respond)).run('hi')
+
+    assert result.output == 'done'
+    assert result.response.duration is None
+    # The job was asked for with the first request.
+    assert result.response.request_timestamp is not None
+    assert result.response.request_timestamp <= polls[0]
+
+
 @dataclass
 class _TimedStreamedResponse(ScriptedStreamedResponse):
     clock: Clock | None = None
@@ -190,9 +218,58 @@ async def test_a_continued_streamed_response_adds_up_its_requests(clock: Clock):
     assert result.response.duration == timedelta(seconds=3)
 
 
-def test_merging_a_segment_without_a_duration_leaves_it_unknown():
-    timed = ModelResponse(parts=[TextPart('hel')], state='suspended', duration=timedelta(seconds=1))
-    untimed = ModelResponse(parts=[TextPart('lo')])
+_FIRST_SENT = datetime(2026, 1, 1, tzinfo=UTC)
+_LATER_SENT = datetime(2026, 1, 1, 0, 1, tzinfo=UTC)
+
+
+def _segment(
+    *, model_name: str = 'm', response_id: str, duration: timedelta | None, sent: datetime | None
+) -> ModelResponse:
+    return ModelResponse(
+        parts=[TextPart(response_id)],
+        model_name=model_name,
+        provider_response_id=response_id,
+        state='suspended',
+        duration=duration,
+        request_timestamp=sent,
+    )
+
+
+def test_an_accumulated_turn_adds_up_its_segments_and_keeps_the_first_request_timestamp():
+    merged = merge_responses(
+        _segment(response_id='a', duration=timedelta(seconds=1), sent=_FIRST_SENT),
+        _segment(response_id='b', duration=timedelta(seconds=2), sent=_LATER_SENT),
+    )
+
+    assert merged.duration == timedelta(seconds=3)
+    assert merged.request_timestamp == _FIRST_SENT
+
+
+def test_an_accumulated_segment_without_a_duration_leaves_it_unknown():
+    timed = _segment(response_id='a', duration=timedelta(seconds=1), sent=_FIRST_SENT)
+    untimed = _segment(response_id='b', duration=None, sent=None)
 
     assert merge_responses(timed, untimed).duration is None
     assert merge_responses(untimed, timed).duration is None
+    # A turn recorded before responses carried a request timestamp keeps not having one.
+    assert merge_responses(untimed, timed).request_timestamp is None
+
+
+def test_a_polled_job_has_no_duration_and_keeps_the_first_request_timestamp():
+    merged = merge_responses(
+        _segment(response_id='job', duration=timedelta(seconds=1), sent=_FIRST_SENT),
+        _segment(response_id='job', duration=timedelta(seconds=1), sent=_LATER_SENT),
+    )
+
+    assert merged.duration is None
+    assert merged.request_timestamp == _FIRST_SENT
+
+
+def test_a_fresh_response_replacing_the_turn_keeps_its_own_duration_and_request_timestamp():
+    merged = merge_responses(
+        _segment(model_name='first', response_id='a', duration=timedelta(seconds=1), sent=_FIRST_SENT),
+        _segment(model_name='second', response_id='b', duration=timedelta(seconds=2), sent=_LATER_SENT),
+    )
+
+    assert merged.duration == timedelta(seconds=2)
+    assert merged.request_timestamp == _LATER_SENT

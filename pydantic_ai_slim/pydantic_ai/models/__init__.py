@@ -1303,23 +1303,27 @@ class Model(AbstractModel, Generic[InterfaceClient]):
 
     @classmethod
     def _time_requests_at_the_model_boundary(cls) -> None:
-        """Have each method of `cls` that sends a request record how long the model took on it, as `ModelResponse.duration`.
+        """Have each method of `cls` that sends a request record when it was sent and how long the model took on it.
 
-        Done here, for every model class, so a response is timed where its request is sent, by the model that answers it
+        These are `ModelResponse.request_timestamp` and `ModelResponse.duration`. Done here, for every model class, so a response is timed where its request is sent, by the model that answers it
         rather than one that passes it on (see `_answers_requests_itself`): a `FallbackModel` response carries the time
         of the model that produced it, and a durable model's response the time recorded where its request ran, which a
-        replay returns as is. A response that already has a duration keeps it, so the innermost model's wins.
+        replay returns as is. A response that already has them keeps them, so the innermost model's win.
         """
         request = cls.__dict__.get('request')
         if inspect.iscoroutinefunction(request):
 
             @wraps(request)
             async def timed_request(self: Model, *args: Any, **kwargs: Any) -> ModelResponse:
+                requested_at = _utils.now_utc()
                 start_ns = time.perf_counter_ns()
                 response = await request(self, *args, **kwargs)
-                if response.duration is None and self._answers_requests_itself:
+                if self._answers_requests_itself:
                     # In place, as the agent fills in `run_id`, so the response stays the object the model returned.
-                    response.duration = _ns_to_timedelta(time.perf_counter_ns() - start_ns)
+                    if response.duration is None:
+                        response.duration = _ns_to_timedelta(time.perf_counter_ns() - start_ns)
+                    if response.request_timestamp is None:
+                        response.request_timestamp = requested_at
                 return response
 
             cls.request = timed_request
@@ -1332,10 +1336,13 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             async def timed_request_stream(
                 self: Model, *args: Any, **kwargs: Any
             ) -> AsyncGenerator[StreamedResponse, None]:
+                # Taken before the stream is opened, which is when the request is sent.
+                requested_at = _utils.now_utc()
                 start_ns = time.perf_counter_ns()
                 async with request_stream(self, *args, **kwargs) as stream:
                     if stream._request_start_ns is None and self._answers_requests_itself:
                         stream._request_start_ns = start_ns
+                        stream._request_timestamp = requested_at
                     yield stream
 
             cls.request_stream = timed_request_stream
@@ -3230,6 +3237,8 @@ class StreamedResponse(ABC):
     _finished: bool = field(default=False, init=False)
     _request_start_ns: int | None = field(default=None, init=False, repr=False)
     """`time.perf_counter_ns()` when the model that answers the request started sending it, set where it opened this stream."""
+    _request_timestamp: datetime | None = field(default=None, init=False, repr=False)
+    """When the model that answers the request started sending it, as `ModelResponse.request_timestamp`."""
     _provider_end_ns: int | None = field(default=None, init=False, repr=False)
     """`time.perf_counter_ns()` when the provider sent its last event so far, or ended the stream.
 
@@ -3470,6 +3479,7 @@ class StreamedResponse(ABC):
             parts=self._parts_manager.get_parts(),
             model_name=self.model_name,
             timestamp=self.timestamp,
+            request_timestamp=self._request_timestamp,
             duration=self._duration(),
             usage=self.usage,
             provider_name=self.provider_name,
