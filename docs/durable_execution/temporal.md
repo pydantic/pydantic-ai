@@ -752,13 +752,14 @@ async def run_until_cancelled(prompt: str, token: CancellationToken) -> ModelRes
         await agent.run(prompt, cancellation_token=token)
     except RunCancelled as exc:
         last = exc.all_messages()[-1]
-        assert isinstance(last, ModelResponse)
-        return last  # state='interrupted', with what was streamed before the cancellation
+        if isinstance(last, ModelResponse):  # (3)!
+            return last  # state='interrupted', with what was streamed before the cancellation
     return None
 ```
 
 1. A cancellation reaches the activity with its next heartbeat, so a shorter `heartbeat_timeout` stops the run sooner. See the cost below.
 2. Call this from workflow code, with a token fired from a signal handler as shown above. After a workflow cancel or `wait_for()`, read the partial from `RunCancelled.from_cancellation()` instead.
+3. A run cancelled before its first model request was sent ends with a `ModelRequest`, so there's no partial to keep.
 
 The wait has a cost. A cancellation reaches the activity with its next heartbeat, which Temporal throttles to one per 80% of the activity's `heartbeat_timeout`, so the run can take that long to stop: about 24 seconds with the default `heartbeat_timeout` of 30 seconds. A shorter `heartbeat_timeout` makes cancelling faster.
 
