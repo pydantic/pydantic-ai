@@ -217,7 +217,11 @@ def _pydantic_ai_workspace(encoded):
             if rc is None:
                 return reply
             with rc:
-                reply['exit_code'] = rc.read().decode().strip()
+                # Bounded: a process the command left behind can replace `rc` with something large.
+                status = rc.read(32)
+                if len(status) == 32:
+                    raise OSError('the exit status file is too long')
+                reply['exit_code'] = status.decode().strip()
             (out, out_size), (err, err_size) = head('out'), head('err')
         except OSError:
             # The command replaced an output file with something that is not a regular file, or made it unreadable.

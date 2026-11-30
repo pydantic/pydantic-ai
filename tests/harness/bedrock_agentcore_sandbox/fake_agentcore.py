@@ -73,12 +73,11 @@ class FakeSession:
 
 
 def _kill(process: subprocess.Popen[bytes]) -> None:
-    """Kill a task's process group, as `stopTask` does, if it is still running."""
-    if process.poll() is None:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:  # pragma: no cover - the process exited between poll and kill
-            pass
+    """Kill a task's process group, as `stopTask` does, including a child the shell left behind."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:  # pragma: no cover - the whole group has already exited
+        pass
     process.wait()
 
 

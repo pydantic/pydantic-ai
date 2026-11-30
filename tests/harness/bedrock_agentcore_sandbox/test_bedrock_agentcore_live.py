@@ -34,7 +34,7 @@ from pydantic_ai_harness.bedrock_agentcore_sandbox import BedrockAgentCoreSandbo
 from .._docs_examples import documented_cleanup, python_blocks, run_block
 from .conftest import LIVE_REGION
 
-pytestmark = [pytest.mark.bedrock_agentcore_live, pytest.mark.anyio]
+pytestmark = pytest.mark.bedrock_agentcore_live
 
 
 @pytest.fixture
