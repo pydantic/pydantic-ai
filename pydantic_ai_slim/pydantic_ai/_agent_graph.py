@@ -4502,6 +4502,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         A rebuild on this step, like system-prompt reinjection's, replaces the request with a new object, which
         later steps could otherwise only find by its position, and a position only follows changes ahead of it.
         """
+        # On this step the pinned position is the history's last message, and the history only grows after it's
+        # pinned, so a non-zero index is always one past the request located by identity, value or position.
         index = ctx.deps.new_message_index
         if (
             self.is_resuming_without_prompt
@@ -7378,9 +7380,9 @@ def _first_new_message_index(
     step then tracks the request it located, so a rebuild on that step leaves identity matching
     working on later steps. Note the layers cover different *single* mutations: a rebuild on the
     same step as messages are added or removed after the request defeats all three, and the boundary
-    lands off the request. `ReinjectSystemPrompt(replace_existing=True)` rebuilds it on every step,
-    so a history processor that adds or removes a message after it triggers this:
-    FOLLOWUP_ISSUE_URL.
+    lands off the request. `ReinjectSystemPrompt(replace_existing=True)` rebuilds the history's first
+    request on every step, so when that is the resumed request, a history processor that adds or
+    removes a message after it triggers this: FOLLOWUP_ISSUE_URL.
     """
     if resumed_request is not None:
         for index, message in enumerate(messages):
