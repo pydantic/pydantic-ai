@@ -111,8 +111,8 @@ class DurabilityEngineSpec:
 
     This tells a capability that runs its own code in the durable container whether that code must not
     branch on elapsed wall-clock time: a wall-clock limit that fires on one execution but not on its
-    replay would make them diverge. Temporal and Azure Durable Task set it. DBOS and AWS Lambda also
-    re-run workflow code but keep the default for now (#12539).
+    replay would make them diverge. Temporal and Azure Durable Task set it. DBOS, Prefect, AWS Lambda,
+    Absurd, and pgtask also re-run workflow code but keep the default for now (#12539).
     """
 
     thread_wakeable_loop: bool = True
