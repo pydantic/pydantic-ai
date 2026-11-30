@@ -24,6 +24,7 @@ from pydantic_ai_harness.capability_creation import CapabilityStore
 from pydantic_ai_harness.conversation_search import SnapshotHistorySource
 from pydantic_ai_harness.memory import InMemoryMemoryStore
 from pydantic_ai_harness.planning import SqlitePlanStore
+from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLogEntry
 
 from ..append_only import ToolCall, skip_unless_installed
 from ..capability_cases import SCENARIO_RUNS, Contract, Scenario
@@ -117,6 +118,21 @@ def counting_requests(monkeypatch: pytest.MonkeyPatch, directory: Path) -> Calla
         SnapshotHistorySource, 'list_runs', _counted('history.list_runs', SnapshotHistorySource.list_runs)
     )
 
+    original_log_read = InMemoryWorkLogStore.read
+
+    # Each read is its own request: a read of an unknown entry reads the log again to name the valid range.
+    log_reads = 0
+
+    async def counted_log_read(
+        self: InMemoryWorkLogStore, log_id: str, start: int = 1, stop: int | None = None
+    ) -> list[WorkLogEntry]:
+        nonlocal log_reads
+        log_reads += 1
+        REQUESTS[f'work_log.read.{log_reads}'] += 1
+        return await original_log_read(self, log_id, start, stop)
+
+    monkeypatch.setattr(InMemoryWorkLogStore, 'read', counted_log_read)
+
     def snapshot() -> Counter[str]:
         counts = Counter(REQUESTS)
         if aws_count.exists():
@@ -147,6 +163,10 @@ class BuiltInEngineSuite(DurableEngineSuite):
         calls = CASES[name].calls if name in CASES else None
         steps = None if calls is None else calls.durable_steps
         return None if steps is None else steps.dbos if self.durable_steps == 'dbos' else steps.temporal
+
+    def expected_requests(self, name: str) -> Mapping[str, int] | None:
+        calls = CASES[name].calls if name in CASES else None
+        return None if calls is None else Counter(calls.durable_steps.requests)
 
     def model_request_unit(self, name: str) -> str | None:
         calls = CASES[name].calls if name in CASES else None

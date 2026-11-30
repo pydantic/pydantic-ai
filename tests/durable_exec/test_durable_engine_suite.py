@@ -185,7 +185,30 @@ def test_the_defaults_pin_nothing_and_count_nothing() -> None:
     assert suite.expected_units('case') is None
     assert suite.marks('case') == ()
     assert suite.model_request_unit('case') is None
+    assert suite.expected_requests('case') is None
     assert suite._run_breaks('case', _Script(), None, EngineRun('', ANSWER, ['model']), Counter()) == []  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_pinned_run_must_make_exactly_its_requests() -> None:
+    """A suite that pins a case's requests fails a run that makes one too few, one too many or another one.
+
+    It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+
+    def expected_requests(self: DurableEngineSuite, name: str) -> dict[str, int]:
+        return {'store.write': 1}
+
+    suite = _suite(expected_requests=expected_requests)
+    run = EngineRun('', ANSWER, ['model'])
+
+    def breaks(made: dict[str, int]) -> list[str]:
+        return suite._run_breaks('case', _Script(), None, run, Counter(made))  # pyright: ignore[reportPrivateUsage]
+
+    assert breaks({'store.write': 1}) == []
+    assert breaks({}) == ["the run made {}, not {'store.write': 1}"]
+    assert breaks({'store.write': 1, 'store.read': 1}) == [
+        "the run made {'store.write': 1, 'store.read': 1}, not {'store.write': 1}"
+    ]
 
 
 async def test_a_replayed_recovery_must_be_the_same_and_repeat_no_request() -> None:

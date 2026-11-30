@@ -81,6 +81,7 @@ from pydantic_ai_harness import (
     ReportToolErrors,
     RequireVerification,
     Researcher,
+    ResetCompaction,
     Shell,
     SlidingWindowCompaction,
     SmartSearch,
@@ -101,6 +102,7 @@ from pydantic_ai_harness import (
     ToolOutputLimits,
     TrajectoryJudge,
     WarnNearLimits,
+    WorkLog,
 )
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource
@@ -119,6 +121,7 @@ from pydantic_ai_harness.slack import Slack
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
 from pydantic_ai_harness.system_reminders import Reminder
+from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 
 from ..append_only import CLOCK, Fixture, discover_capabilities
 from ..capability_cases import (
@@ -388,6 +391,16 @@ def _check_prune_tool_results(merged: PruneToolResults[None]) -> None:
     assert merged.placeholder == '[second]'
 
 
+def _check_reset(merged: ResetCompaction[None]) -> None:
+    assert merged.keep_messages == 7
+
+
+def _reset_compaction(_: Path) -> list[AbstractCapability[None]]:
+    # The reset requires the `WorkLog` it points the model at to be registered on the agent.
+    work_log = WorkLog[None](InMemoryWorkLogStore())
+    return [work_log, ResetCompaction[None](work_log, max_messages=6, keep_messages=2)]
+
+
 def _check_tool_output_limits(merged: ToolOutputLimits[None]) -> None:
     assert merged.strip_ansi is True
 
@@ -497,6 +510,7 @@ CASES: dict[str, CapabilityCase] = {
                     'capability__memory.delete_memory',
                 ),
                 temporal=('capability__memory__load_snapshot', *('toolset__memory__call_tool',) * 4),
+                requests=('memory.write',),
             ),
         ),
     ),
@@ -546,6 +560,7 @@ CASES: dict[str, CapabilityCase] = {
                     'capability__planning.read_plan',
                     'capability__planning.read_plan',
                 ),
+                requests=('plan.set_items', 'plan.add_item'),
                 # Its run fails under Temporal (a `refused` cell in its support table, #7971), so nothing is recorded there.
             ),
         ),
@@ -735,7 +750,9 @@ CASES: dict[str, CapabilityCase] = {
                 counting_model('advisor.model', lambda _: ModelResponse(parts=[TextPart('advice')])), native=False
             ),
             durable_steps=DurableSteps(
-                dbos=('capability__advisor.consult',), temporal=('toolset__advisor__call_tool',)
+                dbos=('capability__advisor.consult',),
+                temporal=('toolset__advisor__call_tool',),
+                requests=('advisor.model',),
             ),
         ),
     ),
@@ -990,6 +1007,19 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('only a hook; each reports the run limits and its own `SpendLimits`')
     ),
     'ReportStaleFiles': CapabilityCase(Anonymous('only an event listener and a hook; two would send two notices')),
+    'ResetCompaction': CapabilityCase(
+        Combines(
+            'two would each clear the history, the second clearing what the first just kept',
+            lambda: (
+                ResetCompaction[None](WorkLog[None](InMemoryWorkLogStore()), max_messages=50, keep_messages=3),
+                ResetCompaction[None](WorkLog[None](InMemoryWorkLogStore()), max_messages=50, keep_messages=7),
+            ),
+            _check_reset,
+            # The reset requires the `WorkLog` it names to be registered beside it.
+            companions=lambda reset: [reset.work_log] if isinstance(reset, ResetCompaction) else [],
+        ),
+        build=_reset_compaction,
+    ),
     'SlidingWindowCompaction': CapabilityCase(
         Anonymous('composes as a tier under `TieredCompaction`'),
         build=lambda _: SlidingWindowCompaction(max_messages=6, keep_messages=2),
@@ -1176,6 +1206,7 @@ CASES: dict[str, CapabilityCase] = {
                     'capability__workspace__call',
                     'toolset__capability_creation__call_tool',
                 ),
+                requests=('store.write', 'store.list_all', 'store.disable'),
             ),
         ),
     ),
@@ -1228,7 +1259,9 @@ CASES: dict[str, CapabilityCase] = {
             (('aws_cli', {'command': 's3 ls'}),),
             lambda tmp_path: LocalStack(aws_cli_path=counting_aws_cli(tmp_path), include_instructions=False),
             durable_steps=DurableSteps(
-                dbos=('capability__localstack.aws_cli',), temporal=('toolset__localstack__call_tool',)
+                dbos=('capability__localstack.aws_cli',),
+                temporal=('toolset__localstack__call_tool',),
+                requests=('aws_cli',),
             ),
         ),
     ),
@@ -1310,7 +1343,12 @@ CASES: dict[str, CapabilityCase] = {
         requires='browser_use',
         # Temporal refuses its id-less toolset (a `refused` cell in its support table, #9233). Only the browser-use CI job installs
         # `browser_use`, and it doesn't run the durable suites, so neither checks this case in CI.
-        calls=Calls((('browse_web', {'task': 'Find the price of the Pro plan.'}),), _browser_use),
+        calls=Calls(
+            (('browse_web', {'task': 'Find the price of the Pro plan.'}),),
+            _browser_use,
+            # Its browser agent's request, which `_durable_cases.UNPROMPTED_REQUEST` names.
+            durable_steps=DurableSteps(requests=('model.unprompted_request',)),
+        ),
     ),
     'SmartSearch': CapabilityCase(
         Narrows(
@@ -1342,6 +1380,27 @@ CASES: dict[str, CapabilityCase] = {
         build=Unbuildable('Launches Chrome when a run starts, which the offline suites have no binary for.'),
         requires='websockets',
     ),
+    'WorkLog': CapabilityCase(
+        Narrows(
+            'one log per id under fixed tool names, and its store decides where raw tool results are kept',
+            lambda cls: (cls(InMemoryWorkLogStore()), cls(InMemoryWorkLogStore(), record_thinking=True)),
+        ),
+        build=lambda _: WorkLog[None](InMemoryWorkLogStore()),
+        calls=Calls(
+            (
+                ('search_work_log', {'query': 'tabs'}),
+                # An unknown entry asks the model to retry, which the operation records as data.
+                ('read_work_log', {'seq': 1}),
+            ),
+            lambda _: WorkLog[None](InMemoryWorkLogStore()),
+            # The answer's text is recorded after the last request, from workflow code.
+            durable_steps=DurableSteps(
+                dbos=('capability__work_log.search', 'capability__work_log.read', 'capability__work_log.append'),
+                temporal=(*('toolset__work_log__call_tool',) * 2, 'capability__work_log__append'),
+                requests=('work_log.read.1', 'work_log.read.2'),
+            ),
+        ),
+    ),
     'ConversationSearch': CapabilityCase(
         Narrows(
             'one `search_conversation_history` tool per id, and its source and scope bound what it can read',
@@ -1359,6 +1418,7 @@ CASES: dict[str, CapabilityCase] = {
             durable_steps=DurableSteps(
                 dbos=('capability__conversation_search.search',),
                 temporal=('toolset__conversation-search__call_tool',),
+                requests=('history.list_runs',),
             ),
         ),
     ),
@@ -1375,6 +1435,7 @@ CASES: dict[str, CapabilityCase] = {
             durable_steps=DurableSteps(
                 dbos=('capability__exa_agent.create_run', 'capability__exa_agent.resolve_run'),
                 temporal=('toolset__exa_agent__call_tool', 'capability__exa_agent__resolve_run'),
+                requests=('exa_agent.create', 'exa_agent.poll'),
             ),
         ),
     ),
@@ -1407,6 +1468,7 @@ CASES: dict[str, CapabilityCase] = {
                     'capability__exa_search.deep_search',
                 ),
                 temporal=('toolset__exa_search__call_tool',) * 3,
+                requests=('exa.search.None', 'exa.get_contents', 'exa.search.deep'),
             ),
         ),
     ),
@@ -1435,6 +1497,7 @@ CASES: dict[str, CapabilityCase] = {
                     'capability__you_research.finance_research',
                 ),
                 temporal=('toolset__you_research__call_tool',) * 3,
+                requests=('you.answer', 'you.research', 'you.finance_research'),
             ),
         ),
     ),
@@ -1451,6 +1514,7 @@ CASES: dict[str, CapabilityCase] = {
             durable_steps=DurableSteps(
                 dbos=('capability__you_search.web_search', 'capability__you_search.get_page'),
                 temporal=('toolset__you_search__call_tool',) * 2,
+                requests=('you.search', 'you.contents'),
             ),
         ),
     ),
@@ -1465,6 +1529,7 @@ CASES: dict[str, CapabilityCase] = {
             durable_steps=DurableSteps(
                 dbos=('capability__keenable_search.web_search', 'capability__keenable_search.get_page'),
                 temporal=('toolset__keenable_search__call_tool',) * 2,
+                requests=('keenable.search', 'keenable.fetch'),
             ),
         ),
     ),

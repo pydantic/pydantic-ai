@@ -282,6 +282,14 @@ class DurableEngineSuite:
         """
         return None
 
+    def expected_requests(self, name: str) -> Mapping[str, int] | None:
+        """The requests a run of the case `name` makes, by kind as `count_requests` counts them, to pin them.
+
+        `None`, the default, only checks that the run makes none twice. Pinning them fails a stand-in that stops making
+        its request, which would otherwise leave recovery nothing to repeat.
+        """
+        return None
+
     def model_request_unit(self, name: str) -> str | None:
         """The unit the engine records for a model request of the case `name`, which `expected_units` leaves out.
 
@@ -368,6 +376,9 @@ class DurableEngineSuite:
         breaks = [] if run.output == ANSWER else [f'the run returned {_describe(run.output)}, not {ANSWER!r}']
         if repeated := _repeated(first):
             breaks.append(f'a request was made more than once: {repeated}')
+        expected_requests = self.expected_requests(name)
+        if expected_requests is not None and first != Counter(expected_requests):
+            breaks.append(f'the run made {dict(first)}, not {dict(expected_requests)}')
         if observed is not None and tuple(run.observed) != observed:
             breaks.append(f'the run observed {run.observed}, not {list(observed)}')
         expected = self.expected_units(name)
