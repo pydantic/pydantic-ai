@@ -1,4 +1,4 @@
-"""Files whose changes need a maintainer's `compliance:approved` on the pull request's current head.
+"""Files whose changes need a maintainer's approving review of the pull request's current head.
 
 `tests/models/test_claude_agent_compliance.py` pins what keeps `ClaudeAgentModel` within Anthropic's terms for
 using a Claude subscription, and an agent that "fixes" a failing test there could put users' accounts at risk.
@@ -14,4 +14,3 @@ LOCKED_PATHS = frozenset(
         '.github/scripts/compliance_lock.py',
     }
 )
-APPROVAL_LABEL = 'compliance:approved'

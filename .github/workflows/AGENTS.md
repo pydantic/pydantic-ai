@@ -294,13 +294,15 @@ An `engine=opencode-zai` review from before the Coding Plan moved to `glm-5.4` n
 The gate and the `prior-findings` job read both attributions; `EARLIER_REVIEW_ATTRIBUTIONS` in `publish_douwebot_review.py` lists the earlier ones.
 
 `Gate: compliance lock` fails a PR that adds, changes, deletes or renames a file in `LOCKED_PATHS` of
-`.github/scripts/compliance_lock.py`, which lists the module itself, until it carries `compliance:approved`. The label counts only
-when its latest `labeled` event comes from a `User` with write access, after GitHub last received the current head:
-after the PR's newest `ci.yml` run on that head and after any force push. It's the newest run, since a branch can
-leave a commit and later return to it by a fast-forward, which records no force push. `ci.yml` doesn't run on label
-changes, so the approval doesn't move that time. Both are GitHub's own times; commit dates aren't read. A push after the approval needs the label removed and added again. A fork PR's runs aren't linked
-to it, so the gate fails closed there. The gate runs default-branch code like the others, so a PR can't loosen it
-for itself.
+`.github/scripts/compliance_lock.py`, which lists the module itself, until a maintainer other than its author approves
+its head in a review. The approval counts when GitHub records it on the current head, from a `User` with write access,
+and after GitHub last received that head: after the PR's newest `ci.yml` run on that head and after any force push.
+GitHub records the commit a review approved, so deleting workflow runs can't make an approval of another commit count.
+The time check stays because GitHub can move an earlier review's `commit_id` to the head on a later push. It's the
+newest run, since a branch can leave a commit and later return to it by a fast-forward, which records no force push.
+Both are GitHub's own times; commit dates aren't read. A push after the approval needs a new approval. A fork PR's
+runs aren't linked to it, so the gate fails closed there. The gate runs default-branch code like the others, so a PR
+can't loosen it for itself.
 
 `Gate: review findings dispositioned` applies at every size and counts findings on every head. Each inline
 thread a review bot starts needs a reply from a `User`: the pull request's author or a user with write access.

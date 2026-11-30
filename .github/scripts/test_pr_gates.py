@@ -1644,14 +1644,14 @@ LOCKED = ChangedFile(filename='tests/models/test_claude_agent_compliance.py')
 PUSHED = datetime(2026, 11, 26, 12, tzinfo=UTC)
 
 
-def labeled(at: datetime, login: str = 'reviewer', type: str = 'User') -> review_gates.IssueEvent:
-    return review_gates.IssueEvent.model_validate(
-        {
-            'event': 'labeled',
-            'actor': {'id': 5, 'login': login, 'type': type},
-            'created_at': at,
-            'label': {'name': 'compliance:approved'},
-        }
+def approval(
+    at: datetime = PUSHED + timedelta(minutes=5),
+    user: review_gates.ReviewUser = MAINTAINER,
+    head: str = HEAD,
+    state: str = 'APPROVED',
+) -> review_gates.Review:
+    return review_gates.Review.model_validate(
+        {'id': 30, 'user': user, 'state': state, 'commit_id': head, 'body': '', 'submitted_at': at}
     )
 
 
@@ -1659,11 +1659,17 @@ def compliance(github: ReviewGitHub) -> pr_gates.Verdict:
     return verdicts(github)['compliance']
 
 
-def locked_pr(**kwargs: object) -> ReviewGitHub:
-    github = ReviewGitHub(files=[LOCKED], labels=['size: M', 'compliance:approved'], permissions={'reviewer': 'write'})
+def locked_pr(*approvals: review_gates.Review, **kwargs: object) -> ReviewGitHub:
+    github = ReviewGitHub(files=[LOCKED], current_reviews=[review(), *approvals])
     for name, value in kwargs.items():
         setattr(github, name, value)
     return github
+
+
+NEEDS_APPROVAL = (
+    'Changes compliance-locked tests/models/test_claude_agent_compliance.py: '
+    'a maintainer other than its author approves this head in a review.'
+)
 
 
 def test_a_pr_that_changes_no_locked_file_passes_the_compliance_lock():
@@ -1680,66 +1686,61 @@ def test_a_pr_that_changes_no_locked_file_passes_the_compliance_lock():
         ),
     ],
 )
-def test_changing_a_locked_file_needs_the_approval_label(file: ChangedFile):
+def test_changing_a_locked_file_needs_an_approving_review(file: ChangedFile):
     """An edit, a deletion, a rename out of the list and a change to the list itself are all locked."""
     failures = compliance(ReviewGitHub(files=[file]))
     assert failures.failures == [
         f'Changes compliance-locked {file.previous_filename or file.filename}: '
-        'a maintainer reviews it and adds `compliance:approved`.'
+        'a maintainer other than its author approves this head in a review.'
     ]
 
 
-def test_a_maintainers_label_after_the_push_approves_the_head():
-    github = locked_pr(events=[labeled(PUSHED + timedelta(minutes=5))])
-    assert compliance(github) == pr_gates.Verdict(
-        summary=['@reviewer approved the compliance-locked changes on this head.']
+def test_a_maintainers_approval_of_the_head_after_the_push_approves_it():
+    assert compliance(locked_pr(approval())) == pr_gates.Verdict(
+        summary=['@maintainer approved the compliance-locked changes on this head.']
     )
 
 
 @pytest.mark.parametrize(
-    'events',
+    ('approvals', 'author_permission'),
     [
-        pytest.param([], id='no labeled event'),
-        pytest.param([labeled(PUSHED + timedelta(minutes=5), login='outsider')], id='no write access'),
-        pytest.param([labeled(PUSHED + timedelta(minutes=5), login='reviewer', type='Bot')], id='an app'),
-        pytest.param(
-            [labeled(PUSHED + timedelta(minutes=1)), labeled(PUSHED + timedelta(minutes=2), login='outsider')],
-            id='the latest labeler counts',
-        ),
+        pytest.param([], 'read', id='no review'),
+        pytest.param([approval(head=OLD_HEAD)], 'read', id='an approval of another commit'),
+        pytest.param([approval(state='COMMENTED')], 'read', id='a comment'),
+        pytest.param([approval(state='DISMISSED')], 'read', id='a dismissed approval'),
+        pytest.param([approval(user=STRANGER)], 'read', id='no write access'),
+        pytest.param([approval(user=BOT)], 'read', id='an app'),
+        pytest.param([approval(user=CONTRIBUTOR)], 'write', id='the author'),
     ],
 )
-def test_only_a_maintainer_can_approve(events: list[review_gates.IssueEvent]):
-    failures = compliance(locked_pr(events=events)).failures
-    assert failures == [
-        'Changes compliance-locked tests/models/test_claude_agent_compliance.py: '
-        'only a user with write access can add `compliance:approved`.'
-    ]
+def test_only_a_maintainers_approval_of_the_head_counts(approvals: list[review_gates.Review], author_permission: str):
+    github = locked_pr(*approvals, author_permission=author_permission)
+    assert compliance(github).failures == [NEEDS_APPROVAL]
 
 
 @pytest.mark.parametrize(
-    'events',
+    ('at', 'events'),
     [
-        pytest.param([labeled(PUSHED - timedelta(minutes=5))], id='labeled before the push'),
+        pytest.param(PUSHED - timedelta(minutes=5), [], id='approved before the push'),
         pytest.param(
-            [
-                labeled(PUSHED + timedelta(minutes=5)),
-                review_gates.IssueEvent(event='head_ref_force_pushed', created_at=PUSHED + timedelta(minutes=10)),
-            ],
-            id='a force push after the label',
+            PUSHED + timedelta(minutes=5),
+            [review_gates.IssueEvent(event='head_ref_force_pushed', created_at=PUSHED + timedelta(minutes=10))],
+            id='a force push after the approval',
         ),
     ],
 )
-def test_an_approval_from_before_the_head_doesnt_count(events: list[review_gates.IssueEvent]):
-    failures = compliance(locked_pr(events=events)).failures
+def test_an_approval_from_before_the_head_doesnt_count(at: datetime, events: list[review_gates.IssueEvent]):
+    """GitHub can move an earlier review's `commit_id` to the head on a push, so the approval must postdate the head."""
+    failures = compliance(locked_pr(approval(at), events=events)).failures
     assert failures == [
         'Changes compliance-locked tests/models/test_claude_agent_compliance.py: '
-        '`compliance:approved` predates the head; a maintainer reviews it, then re-adds the label.'
+        "its approval predates the head's last push; a maintainer approves the head again."
     ]
 
 
 def test_a_head_no_run_of_the_pr_shows_fails_closed():
     """A fork PR's runs aren't linked to it, so when its head was pushed is unknown."""
-    failures = compliance(locked_pr(events=[labeled(PUSHED + timedelta(minutes=5))], pushed=None)).failures
+    failures = compliance(locked_pr(approval(), pushed=None)).failures
     assert failures == [
         'Changes compliance-locked tests/models/test_claude_agent_compliance.py: '
         'no workflow run of this PR shows when its head was pushed.'

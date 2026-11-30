@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Protocol
 
-from compliance_lock import APPROVAL_LABEL, LOCKED_PATHS
+from compliance_lock import LOCKED_PATHS
 from pr_gates import ChangedFile, Commit, GateError, GhCli, Label, Verdict
 from publish_douwebot_review import (
     APPROVAL_BODY,
@@ -227,7 +227,7 @@ def review_verdicts(
     verdicts: dict[ReviewGate, Verdict] = {
         'douwebot': Verdict(),
         'github-dir': github_dir_change(github, pull),
-        'compliance': compliance_lock(github, pull),
+        'compliance': compliance_lock(github, pull, reviews),
     }
     size = github.size(pull)
     size_labels = {label.name for label in pull.labels if label.name.startswith('size:')}
@@ -278,16 +278,17 @@ def github_dir_change(github: ReviewGitHub, pull: ReviewPullRequest) -> Verdict:
     return Verdict(failures=[f'Only a maintainer may change `.github/`; this PR changes {", ".join(protected)}.'])
 
 
-def compliance_lock(github: ReviewGitHub, pull: ReviewPullRequest) -> Verdict:
-    """A change to a file in `LOCKED_PATHS` needs a maintainer's `APPROVAL_LABEL`, applied after the head was pushed.
+def compliance_lock(github: ReviewGitHub, pull: ReviewPullRequest, reviews: list[Review]) -> Verdict:
+    """A change to a file in `LOCKED_PATHS` needs an approving review of the head from a maintainer other than its author.
 
-    The label counts once its latest `labeled` event comes from a `User` with write access after GitHub last received
-    the current head: after this PR's newest CI run on it, and after any force push. The newest run, not the first,
-    since a branch can leave a commit and return to it later, by a force push and then a fast-forward, after an
-    approval of what came in between. CI runs on opened, pushed and reopened PRs, never on a label, so the approval
-    itself doesn't move that time. Both times are GitHub's own; commit dates are the author's, so they aren't read.
-    A fork PR's runs aren't linked to it, so it can't be approved here: a maintainer recreates it as a same-repository
-    PR.
+    The review counts when GitHub records it on the current head, from a `User` with write access who didn't open the
+    PR, and after GitHub last received that head: after this PR's newest CI run on it, and after any force push.
+    GitHub records the commit a review approved, so deleting workflow runs can't make an approval of another commit
+    count. The time check stays because GitHub can move an earlier review's `commit_id` to the head on a later push
+    (seen on #12375), and an approval from before the head arrived can't have reviewed it. It's the newest run, since a
+    branch can leave a commit and return to it later, by a force push and then a fast-forward. Both times are GitHub's
+    own; commit dates are the author's, so they aren't read. A fork PR's runs aren't linked to it, so it can't be
+    approved here: a maintainer recreates it as a same-repository PR.
     """
     locked = sorted(
         {path for file in github.changed_files() for path in (file.filename, file.previous_filename) if path}
@@ -296,23 +297,27 @@ def compliance_lock(github: ReviewGitHub, pull: ReviewPullRequest) -> Verdict:
     if not locked:
         return Verdict(summary=['No compliance-locked file changed.'])
     changes = f'Changes compliance-locked {", ".join(locked)}'
-    if APPROVAL_LABEL not in {label.name for label in pull.labels}:
-        return Verdict(failures=[f'{changes}: a maintainer reviews it and adds `{APPROVAL_LABEL}`.'])
-    events = github.issue_events()
-    labeled = [event for event in events if event.event == 'labeled' and event.label == Label(name=APPROVAL_LABEL)]
-    approval = max(labeled, key=lambda event: event.created_at, default=None)
-    if approval is None or approval.actor is None or not _maintainer(github, approval.actor):
-        return Verdict(failures=[f'{changes}: only a user with write access can add `{APPROVAL_LABEL}`.'])
-    approver = approval.actor
+    approvals = [
+        review
+        for review in reviews
+        if review.state == 'APPROVED'
+        and review.commit_id == pull.head.sha
+        and review.submitted_at is not None
+        and review.user.login != pull.user.login
+        and _maintainer(github, review.user)
+    ]
+    if not approvals:
+        return Verdict(failures=[f'{changes}: a maintainer other than its author approves this head in a review.'])
     if (last_push := github.pushed_at(pull.head.sha)) is None:
         return Verdict(failures=[f'{changes}: no workflow run of this PR shows when its head was pushed.'])
+    events = github.issue_events()
     pushed = max([last_push, *(event.created_at for event in events if event.event == 'head_ref_force_pushed')])
-    if approval.created_at <= pushed:
+    current = [review for review in approvals if review.submitted_at is not None and review.submitted_at > pushed]
+    if not current:
         return Verdict(
-            failures=[
-                f'{changes}: `{APPROVAL_LABEL}` predates the head; a maintainer reviews it, then re-adds the label.'
-            ]
+            failures=[f"{changes}: its approval predates the head's last push; a maintainer approves the head again."]
         )
+    approver = max(current, key=lambda review: review.submitted_at or pushed).user
     return Verdict(summary=[f'@{approver.login} approved the compliance-locked changes on this head.'])
 
 
