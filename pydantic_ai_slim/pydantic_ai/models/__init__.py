@@ -127,7 +127,7 @@ from .._unsupported_settings import (
 )
 from .._warnings import PydanticAIDeprecationWarning as PydanticAIDeprecationWarning
 from ..computer_use import COMPUTER_KIND
-from ..exceptions import DeprecatedModelWarning, ModelAPIError, UserError
+from ..exceptions import DeprecatedModelWarning, ModelAPIError, ModelFeatureUnsupportedError, UserError
 from ..messages import (
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
     STANDING_PROMPT_PLANTED_KEY,
@@ -685,8 +685,9 @@ class ModelRequestContext:
 
     Durable-execution capabilities carry this across the activity/step/task boundary in preference
     to the resolved model's own `model_id`, so an aliased model round-trips as the original string
-    the worker-side resolution chain can re-resolve. Only meaningful while `model` is still the run's
-    resolved model — a model swapped in by a hook invalidates it.
+    the worker-side resolution chain can re-resolve. Only meaningful while `model` is still the model
+    it was resolved to — the run's, or the one a `RetryModelRequest` named by a string — a model swapped
+    in by a hook invalidates it.
     """
 
     streaming: bool = False
@@ -721,6 +722,10 @@ class ModelRequestContext:
     _usage_response_ledger: _ModelRequestUsageLedger = field(
         default_factory=_ModelRequestUsageLedger, repr=False, compare=False
     )
+    _model_id_resolved_to: Model | None = field(default=None, repr=False, compare=False)
+    """The model `model_id` was resolved to for an attempt on another model than the run's: one a
+    [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] named by a string. While `model` is
+    still that model, `model_id` is its selection token as it is for the run's model."""
     _serving_wrapper: tuple[Model, Model] | None = field(default=None, repr=False, compare=False)
     """The model a capability's `get_wrapper_model` returned to serve the request, which is entered around it, and
     the model it wraps, whose lifecycle its owner manages."""
@@ -777,10 +782,9 @@ class ModelRequestContext:
     def _usage_attempts(self) -> tuple[ModelRequestAttempt, ...]:
         """The attempts of a request that failed with no response to carry them.
 
-        Filled from a `FallbackExceptionGroup` when every model of a `FallbackModel` failed on a non-streaming
-        request, before any `on_model_request_error` hook runs and before `wrap_model_request` unwinds. A
-        streamed request has none: `FallbackModel` only rejects responses outside streaming, so its failed
-        stream attempts were never billed. Attempts that preceded a
+        Filled from a `FallbackExceptionGroup` when every model of a `FallbackModel` failed, or from the error a
+        `FallbackModel` carries its attempts on when it raised another one, before any `on_model_request_error` hook
+        runs and before `wrap_model_request` unwinds. Attempts that preceded a
         response are on that response's `failed_attempts` instead, and a nested `FallbackModel`'s attempts
         are already flattened into its outer group, so each attempt appears once. An attempt with `usage`
         was billed. Request contexts copied with `dataclasses.replace()` see the same attempts.
@@ -1979,16 +1983,24 @@ class Model(AbstractModel, Generic[InterfaceClient]):
 
         # Check if output mode is supported
         if params.output_mode == 'native' and not self.profile.get('supports_json_schema_output', False):
-            raise UserError('Native structured output is not supported by this model.')
+            raise ModelFeatureUnsupportedError(
+                self.model_name, 'native_output', 'Native structured output is not supported by this model.'
+            )
         if params.output_mode == 'tool' and not self.profile.get('supports_tools', True):
-            raise UserError('Tool output is not supported by this model.')
+            raise ModelFeatureUnsupportedError(
+                self.model_name, 'tool_output', 'Tool output is not supported by this model.'
+            )
         if params.allow_text_output and not self.profile.get('supports_text_output', True):
-            raise UserError(
+            raise ModelFeatureUnsupportedError(
+                self.model_name,
+                'text_output',
                 'Text output is not supported by this model. Give the agent one structured `output_type`, '
-                'such as a `BaseModel`, without `str`, `NativeOutput` or `PromptedOutput`.'
+                'such as a `BaseModel`, without `str`, `NativeOutput` or `PromptedOutput`.',
             )
         if params.allow_image_output and not self.profile.get('supports_image_output', False):
-            raise UserError('Image output is not supported by this model.')
+            raise ModelFeatureUnsupportedError(
+                self.model_name, 'image_output', 'Image output is not supported by this model.'
+            )
 
         # Check native tools, handle fallback swap, and resolve deferred-tool visibility. A deferred
         # tool has to get here on its own account: one gated by an on-demand capability belongs to no
@@ -3238,7 +3250,7 @@ class StreamedResponse(ABC):
                         return None
 
                     index = last_start_event.index
-                    part = self._parts_manager.get_parts()[index]
+                    part = self._parts_manager.get_part(index)
                     if not isinstance(part, TextPart | ThinkingPart | BaseToolCallPart):
                         # Parts other than these 3 don't have deltas, so don't need an end part.
                         return None
@@ -5299,7 +5311,12 @@ def _tool_returns_as_json_strings(messages: list[ModelMessage], profile: ModelPr
 
 
 def _as_json_string_tool_return(part: ModelRequestPart) -> ModelRequestPart:
-    """`part` with its content as `{"tool_output": ...}` JSON when it's a successful string return of a tool's text."""
+    """`part` with its content as `{"tool_output": ...}` JSON when it's a successful string return of a tool's text.
+
+    Status text is recognised by its content, because history from an earlier run can hold it for an output tool that
+    isn't in this request and `ToolReturnPart` carries no marker for it. So a tool that returns exactly one of
+    `TOOL_STATUS_TEXTS` is sent as it is, without the JSON field.
+    """
     if (
         not isinstance(part, ToolReturnPart)
         or part.outcome != 'success'

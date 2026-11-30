@@ -3614,9 +3614,7 @@ async def test_request_structured_response(allow_model_requests: None):
             ModelResponse(
                 parts=[
                     ToolCallPart(
-                        tool_name='final_result',
-                        args={'response': [1, 2, 3]},
-                        tool_call_id='123',
+                        tool_name='final_result', args={'response': [1, 2, 3]}, tool_call_id='123', tool_kind='output'
                     )
                 ],
                 usage=RequestUsage(
@@ -3642,6 +3640,7 @@ async def test_request_structured_response(allow_model_requests: None):
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='123',
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -7297,9 +7296,14 @@ async def test_anthropic_api_version_2026_10_21_drops_sampling_settings(
     m = AnthropicModel(model_name, provider=AnthropicProvider(anthropic_client=mock_client))
     agent = Agent(m, model_settings=AnthropicModelSettings(temperature=0, extra_body={'metadata': {'keep': True}}))
 
-    with pytest.warns(UserWarning, match='Sampling parameters'):
+    with pytest.warns(UserWarning) as recorded:
         await agent.run('What is 2+2?')
 
+    assert [str(w.message) for w in recorded if 'Sampling parameters' in str(w.message)] == snapshot(
+        [
+            "Sampling parameters ['temperature'] are rejected by Anthropic API version '2026-10-21'; send `anthropic-version: 2023-06-01` via the client's `default_headers` or the `extra_headers` model setting to keep them. These settings will be ignored."
+        ]
+    )
     kwargs = get_mock_chat_completion_kwargs(mock_client)[0]
     assert kwargs['extra_body'] == {'metadata': {'keep': True}}
 
@@ -11564,6 +11568,7 @@ async def test_anthropic_tool_output(
                         tool_name='final_result',
                         args='{"city": "Mexico City", "country": "Mexico"}',
                         tool_call_id='toolu_01XUpRzXubYr7mWL7NhA1Hvr',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(
@@ -11594,6 +11599,7 @@ async def test_anthropic_tool_output(
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='toolu_01XUpRzXubYr7mWL7NhA1Hvr',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],

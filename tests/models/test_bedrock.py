@@ -1113,6 +1113,7 @@ The temperature in London on 1st January 2022 was 30°C.\
                         tool_name='final_result',
                         args={'date': '2022-01-01', 'city': 'London', 'temperature': '30°C'},
                         tool_call_id='tooluse_qVHAm8Q9QMGoJRkk06_TVA',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=821, output_tokens=31, cost=Decimal('0.000033075')),
@@ -1132,6 +1133,7 @@ The temperature in London on 1st January 2022 was 30°C.\
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -7552,6 +7554,7 @@ async def test_bedrock_model_with_code_execution_tool(allow_model_requests: None
                         tool_name='final_result',
                         args={'result': 7006652.0},
                         tool_call_id='tooluse_DaRsVjwcShCI_3pOsIsWqg',
+                        tool_kind='output',
                     ),
                 ],
                 usage=RequestUsage(input_tokens=1002, output_tokens=59, cost=Decimal('0.00049291')),
@@ -7571,6 +7574,7 @@ async def test_bedrock_model_with_code_execution_tool(allow_model_requests: None
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='tooluse_DaRsVjwcShCI_3pOsIsWqg',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -7612,6 +7616,7 @@ async def test_bedrock_model_with_code_execution_tool(allow_model_requests: None
                         tool_name='final_result',
                         args={'result': 14013304.0},
                         tool_call_id='tooluse_RyG7SphVTsuS_8GFmX9hIA',
+                        tool_kind='output',
                     ),
                 ],
                 usage=RequestUsage(input_tokens=1148, output_tokens=59, cost=Decimal('0.00054109')),
@@ -7631,6 +7636,7 @@ async def test_bedrock_model_with_code_execution_tool(allow_model_requests: None
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='tooluse_RyG7SphVTsuS_8GFmX9hIA',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -7795,6 +7801,7 @@ async def test_bedrock_model_code_execution_tool_stream(allow_model_requests: No
                         tool_name='final_result',
                         args='{"result":7006652.0}',
                         tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw',
+                        tool_kind='output',
                     ),
                 ],
                 usage=RequestUsage(input_tokens=1002, output_tokens=59, cost=Decimal('0.00049291')),
@@ -7814,6 +7821,7 @@ async def test_bedrock_model_code_execution_tool_stream(allow_model_requests: No
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -7863,7 +7871,9 @@ async def test_bedrock_model_code_execution_tool_stream(allow_model_requests: No
             ),
             PartStartEvent(
                 index=2,
-                part=ToolCallPart(tool_name='final_result', tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw'),
+                part=ToolCallPart(
+                    tool_name='final_result', tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw', tool_kind='output'
+                ),
                 previous_part_kind='builtin-tool-return',
             ),
             FinalResultEvent(tool_name='final_result', tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw'),
@@ -7876,12 +7886,18 @@ async def test_bedrock_model_code_execution_tool_stream(allow_model_requests: No
             PartEndEvent(
                 index=2,
                 part=ToolCallPart(
-                    tool_name='final_result', args='{"result":7006652.0}', tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw'
+                    tool_name='final_result',
+                    args='{"result":7006652.0}',
+                    tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw',
+                    tool_kind='output',
                 ),
             ),
             OutputToolCallEvent(
                 part=ToolCallPart(
-                    tool_name='final_result', args='{"result":7006652.0}', tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw'
+                    tool_name='final_result',
+                    args='{"result":7006652.0}',
+                    tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw',
+                    tool_kind='output',
                 ),
                 args_valid=True,
             ),
@@ -7890,6 +7906,7 @@ async def test_bedrock_model_code_execution_tool_stream(allow_model_requests: No
                     tool_name='final_result',
                     content='Final result processed.',
                     tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw',
+                    tool_kind='output',
                     timestamp=IsDatetime(),
                 )
             ),
@@ -8911,6 +8928,75 @@ async def test_bedrock_leading_assistant_message_prepended_for_nova(bedrock_prov
             {'role': 'user', 'content': [{'text': 'say goodbye'}]},
         ]
     )
+
+
+@pytest.mark.parametrize('model_name', ['mistral.mistral-large-3-675b-instruct', 'mistral.ministral-3-8b-instruct'])
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_bedrock_mistral_3_leading_assistant_and_tool_result_with_text_and_image(
+    allow_model_requests: None,
+    bedrock_provider: BedrockProvider,
+    vcr: Cassette,
+    image_content: BinaryContent,
+    model_name: str,
+):
+    """Mistral Large 3 and Ministral 3 accept a leading assistant turn, and text and an image next to a `toolResult`.
+
+    So the history is sent without a synthetic leading user turn, and the tool result and the next prompt share one
+    user turn instead of being split by a synthetic assistant turn. Pixtral Large still needs both.
+    """
+    agent = Agent(BedrockConverseModel(model_name, provider=bedrock_provider))
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        return '18C and sunny'  # pragma: no cover
+
+    result = await agent.run(
+        ['Should I bring a jacket, and what fruit is in this image? Answer in one sentence.', image_content],
+        message_history=[
+            ModelResponse(parts=[TextPart(content='Hi! I can look up the weather for you.')]),
+            ModelRequest(parts=[UserPromptPart(content='What is the weather in Paris?')]),
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='get_weather', args={'city': 'Paris'}, tool_call_id='weather01')]
+            ),
+            ModelRequest(
+                parts=[ToolReturnPart(tool_name='get_weather', content='18C and sunny', tool_call_id='weather01')]
+            ),
+        ],
+    )
+
+    assert single_request_body(vcr)['messages'] == snapshot(
+        [
+            {'role': 'assistant', 'content': [{'text': 'Hi! I can look up the weather for you.'}]},
+            {'role': 'user', 'content': [{'text': 'What is the weather in Paris?'}]},
+            {
+                'role': 'assistant',
+                'content': [{'toolUse': {'toolUseId': 'weather01', 'name': 'get_weather', 'input': {'city': 'Paris'}}}],
+            },
+            {
+                'role': 'user',
+                'content': [
+                    {
+                        'toolResult': {
+                            'toolUseId': 'weather01',
+                            'content': [{'text': '18C and sunny'}],
+                            'status': 'success',
+                        }
+                    },
+                    {'text': 'Should I bring a jacket, and what fruit is in this image? Answer in one sentence.'},
+                    {'image': {'format': 'jpeg', 'source': {'bytes': IsStr()}}},
+                ],
+            },
+        ]
+    )
+    expected_outputs = {
+        'mistral.mistral-large-3-675b-instruct': snapshot(
+            "You don't necessarily need a jacket in Paris right now as it's **18°C and sunny**, and the fruit in the image is a kiwi."
+        ),
+        'mistral.ministral-3-8b-instruct': snapshot(
+            "No, you don't need a jacket since it's sunny at **18°C in Paris**, and the fruit in the image is a **kiwi**."
+        ),
+    }
+    assert result.output == expected_outputs[model_name]
 
 
 async def test_bedrock_empty_history_prepended_for_anthropic(bedrock_provider: BedrockProvider):

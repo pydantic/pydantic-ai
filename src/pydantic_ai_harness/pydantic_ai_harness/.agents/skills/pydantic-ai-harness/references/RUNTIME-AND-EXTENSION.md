@@ -14,7 +14,7 @@ Agentic Workflow.
 | Let another model choose the main agent's model from a named menu | `ModelRouter` |
 | Resume, continue, or fork a run from saved history; audit tool side effects after a crash | `StepPersistence` |
 | Store a whole `Conversation` between runs, each message once, in SQLite, Postgres, or MongoDB | `pydantic_ai_harness.conversation_store`: `SqliteConversationStore`, `PostgresConversationStore`, `MongoConversationStore` (see [Conversation stores](#conversation-stores)) |
-| Survive worker crashes with automatic replay (Temporal, DBOS, Prefect) | core durability capability; most harness capabilities work inside it |
+| Survive worker crashes with automatic replay (Temporal, DBOS, Prefect) | `TemporalDurability`, `DBOSDurability`, `PrefectDurability`; most harness capabilities work inside them |
 | Checkpoint every model/tool step on AWS Lambda durable functions | `AWSLambdaDurability` |
 | Checkpoint every model/tool step in Postgres with Absurd | `AbsurdDurability` |
 | Checkpoint every model/tool step in Postgres with pgtask | `PGTaskDurability` |
@@ -32,6 +32,12 @@ within the model `RetryPolicy`, on Absurd and pgtask as a recorded failed attemp
 the task, at most as many times per model request as the task has attempts left. Render Workflows can't, so its
 task `Retry` applies. Set `model_settings={'max_retries': 0}` so the provider SDK doesn't also retry inside the
 durable unit.
+
+Every harness engine refuses a realtime session, and `answer_webrtc_offer()`, `create_client_secret()` and
+`hang_up()`, with a `UserError` in its handler, task, orchestration or workflow code: a live provider connection
+can't be replayed. Inside a step, activity or task that Pydantic AI runs, such as a tool call's, they run as
+usual (a retry re-runs the whole call); one you create yourself in that code is still refused. Outside that code
+the session runs but isn't durable; open it in the call-handling process and start durable work from its tools. See https://pydantic.dev/docs/ai/realtime/deployment/#durable-execution.
 
 ## ModelRouter
 
@@ -240,10 +246,21 @@ store takes the same connection arguments as the matching step store and can sha
 - The browser-oriented store Pax uses is `step_persistence.conversations.SqliteSessionStore`, formerly
   `SqliteConversationStore` there.
 
+## TemporalDurability, DBOSDurability and PrefectDurability
+
+Import them from `pydantic_ai_harness.temporal`, `pydantic_ai_harness.dbos` and `pydantic_ai_harness.prefect`
+(extras `[temporal]`, `[dbos]` and `[prefect]`). These modules re-export `pydantic_ai.durable_exec.<engine>`,
+where the code lives until Pydantic AI v3. Both paths give the same objects and the same recorded workflow,
+activity, step and task names, so existing `pydantic_ai.durable_exec.*` imports keep working until v3. The
+deprecated `TemporalAgent`, `DBOSAgent`, `PrefectAgent`, `PrefectFunctionToolset` and `PrefectMCPToolset` are
+only on the core path. See the [Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/),
+[DBOS](https://pydantic.dev/docs/ai/capabilities/durable_execution/dbos/) and
+[Prefect](https://pydantic.dev/docs/ai/capabilities/durable_execution/prefect/) docs.
+
 ## Harness capabilities under core durable execution
 
-Most harness capabilities run under core `TemporalDurability`, `DBOSDurability`, and
-`PrefectDurability` (`pydantic_ai.durable_exec.*`), but support is per capability:
+Most harness capabilities run under `TemporalDurability`, `DBOSDurability`, and `PrefectDurability`,
+whose code is in core until v3, but support is per capability:
 
 - `Agent(...)` with `TemporalDurability` raises `UserError` ("Toolsets that are 'leaves' ... need to
   have a unique id") for `AskUser`, `ExaSearch`, `ExaAgent`, `YouSearch`,
@@ -263,9 +280,9 @@ give the agent a `name`:
 ```python {test="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
-from pydantic_ai.durable_exec.temporal import TemporalDurability
 
 from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.temporal import TemporalDurability
 
 agent = Agent(
     'anthropic:claude-opus-5-5',
@@ -677,6 +694,10 @@ Gotchas: root tools at `session.cwd` through `session_config`, not a static `Fil
 `prompt_capabilities`. `models=[...]` exposes a model picker. Use async `run_acp_stdio` inside a running
 loop. Silence the warning with `warnings.filterwarnings('ignore', category=HarnessExperimentalWarning)`
 (importing `pydantic_ai_harness.experimental` itself does not warn).
+
+For a ready-made coding agent over ACP, Pax's `pax acp` (or `uvx pydantic-ai-pax acp`) serves its stock
+agent through this adapter, each session rooted at the folder the client opens and every file write and
+command sent to the client for approval.
 
 ## GitHub Agentic Workflows
 
