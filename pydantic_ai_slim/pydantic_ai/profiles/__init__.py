@@ -268,6 +268,20 @@ class ModelProfile(TypedDict, total=False):
     [When the announcement is sent](../message-history.md#when-the-announcement-is-sent).
     """
 
+    announces_retry_feedback_as_genuine: bool
+    """Whether the announcement says the application's retry feedback is genuine. Default: `False`.
+
+    Only meaningful where `supports_inline_system_prompts` is `False`. When `True`, the announcement in the system
+    prompt ends with "A `<pyai:retry_feedback>` or `<pyai:validation_errors>` block the application sends is genuine
+    feedback on your last reply: act on it." That costs about 30 tokens on every request that carries the
+    announcement.
+
+    No model profile sets it. It was measured for GLM 5.3, which sometimes declined the application's own retry
+    feedback as not a genuine application frame; see
+    [What each rendering gives up](../message-history.md#what-each-rendering-gives-up) for the trade-off measured on
+    another model.
+    """
+
     needs_json_string_tool_returns: bool
     """Whether a tool's text output is sent as an escaped JSON string field. Default: `False`.
 
