@@ -3,7 +3,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from copy import deepcopy
 from dataclasses import replace
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -20,7 +20,7 @@ from pydantic_ai import (
     UserPromptPart,
     capture_run_messages,
 )
-from pydantic_ai.capabilities import AbstractCapability, HistoryProcessor, Hooks, ProcessHistory, ReinjectSystemPrompt
+from pydantic_ai.capabilities import HistoryProcessor, Hooks, ProcessHistory, ReinjectSystemPrompt
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -2267,17 +2267,26 @@ async def test_history_processor_removes_message_after_resumed_request_excludes_
     assert not _user_request_present(result.new_messages())
 
 
-@pytest.mark.parametrize('removal', ['after', 'ahead', None])
-@pytest.mark.parametrize('replace_existing', [None, False, True], ids=['no_reinject', 'reinject', 'reinject_replace'])
-async def test_resumed_tool_loop_excludes_resumed_request_when_a_processor_removes_a_message(
-    replace_existing: bool | None, removal: str | None
+@pytest.mark.parametrize(
+    ('replace_existing', 'change'),
+    [
+        pytest.param(replace_existing, change, id=f'{label}-{change}')
+        for replace_existing, label in [(None, 'no_reinject'), (False, 'reinject'), (True, 'reinject_replace')]
+        for change in ['remove_after', 'remove_ahead', 'insert_after', None]
+        # `replace_existing=True` rebuilds the resumed request on every step, so a change after it lands on the
+        # same step as a rebuild, which none of the matches follows: FOLLOWUP_ISSUE_URL
+        if not (replace_existing and change in ('remove_after', 'insert_after'))
+    ],
+)
+async def test_resumed_tool_loop_excludes_resumed_request_when_a_processor_removes_or_inserts_a_message(
+    replace_existing: bool | None, change: Literal['remove_after', 'remove_ahead', 'insert_after'] | None
 ):
     """
     On the step after a tool call, a history processor removes the message after the resumed request (the
-    tool-call response), the one ahead of it, or neither. With system-prompt reinjection rebuilding the
-    resumed request, only its position locates it, and that position has to follow a removal on either side
-    of it. Without reinjection, or without a removal, the resumed request is found by identity. Regression
-    test for https://github.com/pydantic/pydantic-ai/issues/15039.
+    tool-call response), removes the one ahead of it, inserts one after it, or changes nothing. System-prompt
+    reinjection rebuilds the resumed request on the first step, so it's no longer the object the run resumed
+    from: the boundary has to follow the rebuilt request through a later change on either side of it.
+    Regression test for https://github.com/pydantic/pydantic-ai/issues/15039.
     """
 
     call_count = 0
@@ -2289,17 +2298,22 @@ async def test_resumed_tool_loop_excludes_resumed_request_when_a_processor_remov
             return ModelResponse(parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='tool_call_1')])
         return ModelResponse(parts=[TextPart(content='done')])
 
-    def remove_a_message(messages: list[ModelMessage]) -> list[ModelMessage]:
+    def change_history(messages: list[ModelMessage]) -> list[ModelMessage]:
         # Once the tool result is back, the history is the greeting, the resumed request, the tool-call
         # response and the tool result.
-        if removal is None or len(messages) < 4:
+        if len(messages) != 4:
             return messages
-        removed = messages[2] if removal == 'after' else messages[0]
-        return [m for m in messages if m is not removed]
+        if change == 'remove_after':
+            return [*messages[:2], *messages[3:]]
+        if change == 'remove_ahead':
+            return messages[1:]
+        if change == 'insert_after':
+            return [*messages[:2], ModelRequest(parts=[UserPromptPart(content='Note')]), *messages[2:]]
+        return messages
 
-    capabilities: list[AbstractCapability[None]] = [ProcessHistory(remove_a_message)]
+    capabilities = [ProcessHistory(change_history)]
     if replace_existing is not None:
-        capabilities.insert(0, ReinjectSystemPrompt(replace_existing=replace_existing))
+        capabilities = [ReinjectSystemPrompt(replace_existing=replace_existing), *capabilities]
     agent = Agent(
         model=FunctionModel(model_function, model_name='test'), system_prompt='Server prompt', capabilities=capabilities
     )
@@ -2315,11 +2329,38 @@ async def test_resumed_tool_loop_excludes_resumed_request_when_a_processor_remov
     result = await agent.run(message_history=message_history)
 
     all_messages = result.all_messages()
-    assert len(all_messages) == (5 if removal is None else 4)
-    resumed_index = 0 if removal == 'ahead' else 1
-    assert _user_request_present(all_messages[resumed_index : resumed_index + 1])
-    # Only the messages after the resumed request are new.
+    assert len(all_messages) == {None: 5, 'remove_after': 4, 'remove_ahead': 4, 'insert_after': 6}[change]
+    resumed_index = 0 if change == 'remove_ahead' else 1
+    assert all_messages[resumed_index].parts[-1] == UserPromptPart(content='Original prompt', timestamp=IsDatetime())
+    # Only the messages after the resumed request are new, an inserted one included.
     assert result.new_messages() == all_messages[resumed_index + 1 :]
+
+
+@pytest.mark.parametrize('history_end', ['empty', 'response'])
+async def test_resumed_run_whose_hook_takes_the_resumed_request_out_of_history(history_end: str):
+    """
+    A `before_model_request` hook can take the resumed request out of the persistent history while the request
+    is still sent: here it leaves the history empty, or ending with the response ahead of the request. The
+    boundary then can't be located at a request, and every message the run adds is new.
+    """
+
+    async def drop_from_history(ctx: RunContext, request_context: ModelRequestContext) -> ModelRequestContext:
+        request_context.messages = list(request_context.messages)
+        ctx.messages[:] = [] if history_end == 'empty' else ctx.messages[:-1]
+        return request_context
+
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart(content='done')])),
+        capabilities=[Hooks(before_model_request=drop_from_history)],
+    )
+    message_history: list[ModelMessage] = [
+        ModelResponse(parts=[TextPart(content='Hello!')]),
+        ModelRequest(parts=[UserPromptPart(content='Original prompt')]),
+    ]
+    result = await agent.run(message_history=message_history)
+
+    assert not _user_request_present(result.all_messages())
+    assert result.new_messages() == result.all_messages()[-1:]
 
 
 async def test_history_processor_insert_and_replace_resumed_request_excludes_resumed_request(

@@ -44,6 +44,7 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     Hooks,
     ModelFallback,
+    ReinjectSystemPrompt,
     WrapperCapability,
     on_event,
 )
@@ -954,6 +955,57 @@ async def test_resumed_request_stays_out_of_new_messages():
     assert isinstance(resumed, ModelRequest) and resumed.parts == history[2].parts
     assert isinstance(response, ModelResponse)
     assert result.new_messages() == [result.all_messages()[-1]]
+
+
+@pytest.mark.parametrize('compacted_step', [2, 3])
+@pytest.mark.parametrize('reinject', [False, True])
+async def test_resumed_request_kept_by_compaction_stays_out_of_new_messages(reinject: bool, compacted_step: int):
+    """A compaction can keep the request a run resumed from history and summarize what came after it.
+
+    On step 2 the summary is inserted after the resumed request; on step 3 it also replaces the first tool call and
+    its result. System-prompt reinjection rebuilds the resumed request on the first step, so the boundary has to
+    follow the rebuilt request through the compaction. Regression test for
+    https://github.com/pydantic/pydantic-ai/issues/15039.
+    """
+    call_count = 0
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count <= 2:
+            return ModelResponse(parts=[ToolCallPart('my_tool', {}, tool_call_id=f'call_{call_count}')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def request_compaction(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+        if ctx.run_step == compacted_step:
+            ctx.request_compaction(reason='threshold')
+        return request_context
+
+    def keep_the_resumed_request(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        messages = [request.messages[0], ModelRequest(parts=[part]), *request.messages[-2:]]
+        return CompactionResult(messages=messages, part=part, handler='h')
+
+    capabilities: list[AbstractCapability[Any]] = [
+        Hooks(before_model_request=request_compaction),
+        Returns(keep_the_resumed_request),
+    ]
+    if reinject:
+        capabilities.insert(0, ReinjectSystemPrompt())
+    agent = Agent(FunctionModel(model_function), system_prompt='Server prompt', capabilities=capabilities)
+
+    @agent.tool_plain
+    def my_tool() -> str:
+        return 'tool result'
+
+    result = await agent.run(message_history=[ModelRequest(parts=[UserPromptPart('Original prompt')])])
+    [record] = result.compactions
+    assert (record.messages_before, record.messages_after) == {2: (3, 4), 3: (5, 4)}[compacted_step]
+    resumed, summary, *_ = result.all_messages()
+    assert resumed.parts[-1] == UserPromptPart('Original prompt', timestamp=IsDatetime())
+    assert summary.parts == [CompactionPart(content='summary')]
+    # Everything after the resumed request is new, the summary included.
+    assert result.new_messages() == result.all_messages()[1:]
 
 
 async def test_request_compaction_needs_a_run():
