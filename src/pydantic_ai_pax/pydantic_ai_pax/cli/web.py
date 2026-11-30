@@ -169,7 +169,7 @@ async def _serve_web(
     port: int | None,
     token: str | None,
     restart: WebHandoff | None,
-    own_agent: bool = False,
+    own_agent: bool,
 ) -> None:
     """Run `shell`, the session Pax started with, serving the web UI until it ends; other live sessions end first."""
     reason: SessionEndReason = 'error'
