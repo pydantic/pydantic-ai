@@ -263,7 +263,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             return {}
         tools = await super().get_tools(ctx)
         if ctx.workspace.platform == 'windows':
-            # `run_command` and `persist_cwd` wrap a command in `sh` (`cd ... || exit`, `pwd`).
+            # `run_command` and `persist_cwd` wrap a command in `sh` (`cd ... || exit`, the saved-directory script).
             tools.pop('run_command', None)
             if (shell := tools.get('shell')) is not None and shell.tool_def.description is not None:
                 description = shell.tool_def.description.replace(_POSIX_JOB_HINT, _WINDOWS_JOB_HINT)
@@ -415,7 +415,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             pass
 
     async def _jobs_base(self, ctx: RunContext[AgentDepsT]) -> str:
-        """The workspace directory holding job and capture files, looked up once per workspace."""
+        """The workspace directory holding job directories and `run-state/`, looked up once per workspace."""
         if (jobs_dir := self._jobs_dirs.get(ctx.workspace)) is None:
             jobs_dir = self._jobs_dirs[ctx.workspace] = await metadata_dir(ctx.workspace, 'shell', temp_fallback=True)
         return jobs_dir
