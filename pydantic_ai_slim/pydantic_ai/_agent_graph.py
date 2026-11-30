@@ -373,22 +373,6 @@ def _interrupted_stream_response(
     return response
 
 
-def _record_model_stream_failure(stream: models.StreamedResponse) -> None:
-    """Record the error a streamed request's model stream failed with on the request's span, if one is open.
-
-    The stream fails in the task consuming it, which then cancels the task holding the span, so the error reaches the
-    span only as that cancellation, which leaves it without a status. Called before the cancellation propagates, to
-    record the error as a request that isn't streamed does. An error the consumer raises itself isn't the stream's.
-    """
-    if (
-        isinstance(stream, _ContinuationStreamedResponse)
-        and (failure := stream.iteration_error) is not None
-        and (policy := open_request_policy()) is not None
-    ):
-        record_exception(policy.span, failure, include_content=policy.include_content, escaped=False)
-        set_error_status(policy.span, failure, include_content=policy.include_content)
-
-
 NEW_CONVERSATION: Literal['new'] = 'new'
 """Sentinel value for `conversation_id` that forces a fresh conversation, ignoring any
 `conversation_id` present in `message_history`. See `resolve_conversation_id`."""
@@ -3473,7 +3457,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                         _billed_by_request(_interrupted_response, req_ctx.messages)
                     )
                     capture_model_response_span_context(req_ctx, _interrupted_response, time_to_first_chunk)
-                    _record_model_stream_failure(agent_stream_holder[0]._raw_stream_response)  # pyright: ignore[reportPrivateUsage]
+                    self._record_model_stream_failure(agent_stream_holder[0]._raw_stream_response)  # pyright: ignore[reportPrivateUsage]
                 raise
             # Streaming core errors surface in the consumer task, which cancels this wrap task;
             # `on_model_request_error` cannot recover an error after streaming has begun.
@@ -3707,6 +3691,23 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 # The event iterator is memoized on the stream, so a consumer that broke out early
                 # leaves the capability chain suspended. Close it now that the node is done with it.
                 await agent_stream_holder[0].aclose_events()
+
+    @staticmethod
+    def _record_model_stream_failure(stream: models.StreamedResponse) -> None:
+        """Record the error a streamed request's model stream failed with on the request's span, if one is open.
+
+        The stream fails in the task consuming it, which then cancels the task holding the span, so the error reaches
+        the span only as that cancellation, which leaves it without a status. Called before the cancellation propagates,
+        to record the error as a request that isn't streamed does. An error the consumer raises itself isn't the
+        stream's.
+        """
+        if (
+            isinstance(stream, _ContinuationStreamedResponse)
+            and (failure := stream.iteration_error) is not None
+            and (policy := open_request_policy()) is not None
+        ):
+            record_exception(policy.span, failure, include_content=policy.include_content, escaped=False)
+            set_error_status(policy.span, failure, include_content=policy.include_content)
 
     def _commit_interrupted_response(
         self,
