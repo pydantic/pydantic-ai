@@ -234,12 +234,15 @@ def check_result(
     if usage.stopped:
         coverage = f'Review stopped at its time budget of {check.max_minutes} minutes.'
     else:
+        text: str | None = None
         try:
-            result = ModelResult.model_validate_json(unfenced(final_text(stream)))
+            text = final_text(stream)
+            result = ModelResult.model_validate_json(unfenced(text))
         except (ValueError, ValidationError) as error:
             if not at_step_budget:
+                # Only an answer read from a well-formed stream failed the schema; anything else rejects the stream.
+                rejected = AnswerRejected if text is None else AnswerInvalid
                 # The error would repeat the answer, private report included, into the public job log.
-                rejected = AnswerInvalid if isinstance(error, ValidationError) else AnswerRejected
                 raise rejected(f'The review answer was rejected: {rejection_reason(error)}') from None
             coverage = f'Review stopped at its step budget of {check.max_steps}.'
         else:

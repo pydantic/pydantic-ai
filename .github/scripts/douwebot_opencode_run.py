@@ -155,7 +155,10 @@ class AnswerRejected(ValueError):
 
 
 class AnswerInvalid(AnswerRejected):
-    """The answer's text failed the caller's schema, which a correction turn can ask the model to fix."""
+    """The answer's text failed the caller's schema, which a correction turn can ask the model to fix.
+
+    Raise it only after reading every line of the run's stream as an event.
+    """
 
 
 @dataclass
@@ -430,13 +433,11 @@ def _report_failure(attempt: Attempt, output: Path) -> None:
 
 
 def _session_id(output: Path) -> str | None:
-    """The id of the session that wrote the stream's last event, when it is shaped like OpenCode's."""
-    try:
-        last = _EVENT.validate_json(output.read_bytes().rstrip(b'\n').rpartition(b'\n')[2])
-    except ValidationError:
-        # A validation error repeats its input, which can be model text, and job logs are public.
-        return None
-    session = last.get('sessionID')
+    """The id of the session that wrote the stream's last event, when it is shaped like OpenCode's.
+
+    `AnswerInvalid` comes only after every line of the stream read as an event.
+    """
+    session = _EVENT.validate_json(output.read_bytes().rstrip(b'\n').rpartition(b'\n')[2]).get('sessionID')
     return session if isinstance(session, str) and SESSION_ID.fullmatch(session) else None
 
 

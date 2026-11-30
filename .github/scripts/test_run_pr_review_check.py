@@ -1186,6 +1186,15 @@ def test_code_fence_inside_a_json_string_stays_in_the_answer(tmp_path: Path, fen
     assert (result.outcome, result.coverage) == ('COMPLETE', coverage)
 
 
+def test_malformed_stream_line_rejects_the_stream_without_a_correction_turn(tmp_path: Path) -> None:
+    """Only an answer read from a well-formed stream failed the schema; a correction turn cannot mend the stream."""
+    stream = _stream(tmp_path, _result('a.py'))
+    stream.write_text('not an event\n' + stream.read_text(encoding='utf-8'), encoding='utf-8')
+    with pytest.raises(AnswerRejected) as error:
+        check_result(CHECK, ['a.py'], stream, Usage(steps=1), changed=CHANGED)
+    assert type(error.value) is AnswerRejected
+
+
 def test_undecodable_stream_names_only_its_error_type(tmp_path: Path) -> None:
     """A decoding error describes the bytes it read, so only its type reaches the job log."""
     stream = tmp_path / 'review.ndjson'

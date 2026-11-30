@@ -511,10 +511,10 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
     run took, because OpenCode 2.2.5 counts each new message's steps from 1. It also gets only the rest of the time
     budget.
   - The answer the turn returns is validated again. A valid one serves the review on that link. A rejected one hands
-    the review on. So does a turn whose OpenCode process fails, whatever its error: the job log and the run's span
-    name that error as for any failed run.
-  - The turn's steps and tokens count toward its run's. Any other rejection, such as a stream that did not stop
-    normally, hands the review on without a turn. The job log says the turn started.
+    the review on. So does a turn whose OpenCode process exits non-zero: the job log and the run's span name its
+    error as for any failed run. A turn stopped at the time budget ends the review `INCOMPLETE`, as a first run does.
+  - The turn's steps and tokens count toward its run's. Any other rejection, such as a malformed stream or one that
+    did not stop normally, hands the review on without a turn. The job log says the turn started.
 
 The next link runs the whole run again from scratch, as its own `Attempt`. Each link runs a run at most once. Outside
 `PR Review Checks`, no caller passes `restart_errors`, so Go hands a run on only before its first step, and a
@@ -569,7 +569,8 @@ provider that run different models, such as two OpenCode Go links of a configure
 every kind summed as in `pr_review_checks.tokens`, as `opencode_fallback.steps` and `opencode_fallback.tokens`, a failed
 or handed-over run's included. A run that did not serve has an error status. A run whose answer `PR Review Checks`
 rejected before it handed the review on adds `opencode_fallback.rejected`. A run that took a correction turn adds
-`opencode_fallback.correction_turn`, so a served run with it served a corrected answer. When the run's process failed, the span
+`opencode_fallback.correction_turn`. A served run with it served the turn's answer, unless the review span's outcome is
+`INCOMPLETE` because the turn reached the time budget. When the run's process failed, the span
 adds the error type, status, provider code, Go usage window and retry-after the job log names, as
 `opencode_fallback.error_type`, `opencode_fallback.error_status`, `opencode_fallback.error_code`,
 `opencode_fallback.limit_name` and `opencode_fallback.retry_after_ms`, and whether the stream holds a `step_finish`, as
