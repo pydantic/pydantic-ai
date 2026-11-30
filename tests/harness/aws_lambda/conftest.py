@@ -25,7 +25,7 @@ import pytest
 pytest.importorskip('aws_durable_execution_sdk_python')
 
 from aws_durable_execution_sdk_python.config import CallbackConfig, Duration, StepConfig
-from aws_durable_execution_sdk_python.exceptions import CallbackError, SuspendExecution
+from aws_durable_execution_sdk_python.exceptions import CallbackError, NonDeterministicExecutionError, SuspendExecution
 from aws_durable_execution_sdk_python.serdes import deserialize as _deserialize, serialize as _serialize
 
 # The SDK's helpers are generic over an unbound TypeVar when no SerDes is supplied.
@@ -48,6 +48,13 @@ class Operation:
     callback_id: str | None = None
     callback_config: CallbackConfig | None = None
     wait_seconds: int | None = None
+
+
+@dataclass
+class ExecutionState:
+    """Stand-in for the SDK's `ExecutionState`, which names the execution."""
+
+    durable_execution_arn: str = _ARN
 
 
 class StepContext:
@@ -78,6 +85,7 @@ class FakeDurableContext:
     """
 
     def __init__(self, journal: list[Operation] | None = None) -> None:
+        self.state = ExecutionState()
         self.journal: list[Operation] = journal or []
         self.operations: list[Operation] = []
         self.invoked: list[str | None] = []
@@ -146,7 +154,10 @@ class FakeDurableContext:
             return None
         recorded = self.journal[index]
         if recorded.name != name:
-            raise AssertionError(f'replay divergence at operation {index}: recorded {recorded.name!r}, got {name!r}')
+            # SDK 2.0 and later check each replayed operation's name the same way.
+            raise NonDeterministicExecutionError(
+                f'replay divergence at operation {index}: recorded {recorded.name!r}, got {name!r}', step_id=str(index)
+            )
         self.operations.append(recorded)
         return recorded
 

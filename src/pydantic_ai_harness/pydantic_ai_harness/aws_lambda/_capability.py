@@ -23,7 +23,12 @@ from datetime import timedelta
 from typing import Any, ClassVar
 
 from aws_durable_execution_sdk_python.config import CallbackConfig, Duration, StepConfig
-from aws_durable_execution_sdk_python.exceptions import CallbackError, ExecutionError, SuspendExecution
+from aws_durable_execution_sdk_python.exceptions import (
+    CallbackError,
+    ExecutionError,
+    NonDeterministicExecutionError,
+    SuspendExecution,
+)
 from pydantic import JsonValue
 from pydantic_core import from_json, to_json
 
@@ -36,6 +41,7 @@ from pydantic_ai.durable_exec import (
     DurableOperationBackend,
     ExternalEventError,
     ExternalEventWaiter,
+    conversation_id_from_run_id,
     external_event_scope,
 )
 from pydantic_ai.exceptions import UserError
@@ -103,6 +109,8 @@ class AWSLambdaDurability(BaseDurabilityCapability[AgentDepsT]):
         unsupported_runtime_toolset_kinds=frozenset({'function', 'mcp', 'dynamic'}),
         tool_config_key=_TOOL_CONFIG_KEY,
         control_flow_error_types=(SuspendExecution,),
+        # Raised by SDK 2.0 and later only; SDK 1.x does not check a replayed step's identity.
+        nondeterminism_error_types=(NonDeterministicExecutionError,),
     )
 
     def __init__(
@@ -146,6 +154,13 @@ class AWSLambdaDurability(BaseDurabilityCapability[AgentDepsT]):
         # Only called in the durable context, which guarantees a bridge.
         assert bridge is not None
         await bridge.wait(f'{self.name}__sleep', Duration(seconds=max(1, math.ceil(seconds))))
+
+    def get_default_run_id(self) -> str | None:
+        bridge = current_bridge()
+        return bridge.next_run_id(self.name) if bridge is not None else None
+
+    def get_default_conversation_id(self, run_id: str) -> str | None:
+        return conversation_id_from_run_id(run_id) if self.in_durable_context else None
 
     def get_durable_operation_backend(self) -> DurableOperationBackend[StepConfig | None]:
         return AWSLambdaOperationBackend(

@@ -45,6 +45,7 @@ from pydantic_ai import (
     ModelRequest,
     ModelResponse,
     ModelResponseOrigin,
+    ModelResponseRejectedEvent,
     ModelSettings,
     PartDeltaEvent,
     PartStartEvent,
@@ -62,6 +63,7 @@ from pydantic_ai import (
 from pydantic_ai._cancel import inherited_run_deadline
 from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
+from pydantic_ai.agent import WrapperAgent
 from pydantic_ai.capabilities import (
     MCP,
     BatchModelRequests,
@@ -199,6 +201,15 @@ from ..batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
 from ..clock_utils import LONG_TIMEOUT, Clock
 from ..continuation_utils import ScriptedContinuationModel, StreamSegment, scripted_response
 from ..model_lifecycle_utils import LifecycleTrackingModel
+from ..rejected_response_utils import (
+    ANNOUNCEMENT,
+    ANSWER,
+    RejectAnnouncements,
+    RetryAnnouncements,
+    always_announce,
+    announce_then_answer,
+    reject_announcements,
+)
 from .decision_spans import ShipIt, ShipItDecisionModel, decide_span_lineage
 from .preamble_text import (
     RunAndStreamResult,
@@ -509,6 +520,42 @@ iter_handler_stream_agent = Agent(
     FunctionModel(stream_function=runtime_handler_stream_function),
     name='iter_handler_stream_agent',
     capabilities=[DBOSDurability(event_stream_handler=runtime_event_stream_handler)],
+)
+
+_rejection_events: list[AgentStreamEvent] = []
+
+
+async def _collect_rejection_events(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for event in stream:
+        _rejection_events.append(event)
+
+
+rejection_stream_agent = Agent(
+    FunctionModel(stream_function=announce_then_answer),
+    name='rejection_stream_agent',
+    capabilities=[DBOSDurability(event_stream_handler=_collect_rejection_events)],
+)
+rejection_stream_agent.output_validator(reject_announcements)
+
+_yielded_rejections: list[ModelResponseRejectedEvent] = []
+
+
+@rejection_stream_agent.on_event(ModelResponseRejectedEvent)
+async def _record_yielded_rejection(ctx: RunContext[None], event: ModelResponseRejectedEvent) -> None:
+    _yielded_rejections.append(event)
+
+
+hooked_rejection_stream_agent = Agent(
+    FunctionModel(stream_function=announce_then_answer),
+    name='hooked_rejection_stream_agent',
+    capabilities=[DBOSDurability(event_stream_handler=_collect_rejection_events), RejectAnnouncements()],
+)
+
+wrapper_rejection_stream_agent = Agent(
+    FunctionModel(stream_function=always_announce),
+    name='wrapper_rejection_stream_agent',
+    capabilities=[DBOSDurability(event_stream_handler=_collect_rejection_events), RetryAnnouncements()],
+    retries={'output': 0},
 )
 
 
@@ -932,6 +979,172 @@ async def test_dbos_agent_run_in_workflow_with_runtime_event_stream_handler(
         and isinstance((event := attributes.get('event')), str)
     ]
     assert exported_event_messages != []
+
+
+@pytest.mark.parametrize(
+    'agent',
+    [rejection_stream_agent, hooked_rejection_stream_agent],
+    ids=['output validator', 'after_model_request'],
+)
+async def test_dbos_reports_a_rejected_streamed_response_between_the_attempts(
+    allow_model_requests: None, dbos: DBOS, agent: Agent[None, str]
+) -> None:
+    """In a DBOS workflow, the rejected response's events, then `ModelResponseRejectedEvent`, then the retry's events.
+
+    An `after_model_request` verdict is waited for in the step's stream, so it holds the same order.
+    """
+    _rejection_events.clear()
+
+    @DBOS.workflow()
+    async def run_rejection_workflow() -> str:
+        return (await agent.run('When does the store open?')).output
+
+    with SetWorkflowID(str(uuid.uuid4())):
+        output = await run_rejection_workflow()
+
+    assert output == ANSWER
+    assert [event.event_kind for event in _rejection_events] == snapshot(
+        ['part_start', 'final_result', 'part_end', 'model_response_rejected', 'part_start', 'final_result', 'part_end']
+    )
+
+
+@pytest.mark.parametrize('patch', ['patched', 'recorded before the patch', 'probe interrupted'])
+async def test_dbos_rejected_event_dispatch_is_gated_by_a_patch(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patch: str
+) -> None:
+    """Only a workflow with the patch marker hands `ModelResponseRejectedEvent` to the `event_stream_handler`.
+
+    A workflow recorded before the patch has no step for the rejection, so recovering it under this code must not
+    start one. Faking `DBOS.patch_async` stands in for the code before the upgrade, which never called it, and for
+    a probe another step interrupted, which records nothing. The rejection is yielded either way.
+
+    Not a VCR test: it pins the steps DBOS records; the model is a `FunctionModel`.
+    """
+    _rejection_events.clear()
+    _yielded_rejections.clear()
+    workflow_id = str(uuid.uuid4())
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    async def interrupted(patch_name: str) -> bool:
+        raise DBOSPatchNondeterminismError(workflow_id, patch_name, 'another step started during the probe')
+
+    if patch == 'recorded before the patch':
+        monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    elif patch == 'probe interrupted':
+        monkeypatch.setattr(DBOS, 'patch_async', interrupted)
+
+    @DBOS.workflow()
+    async def run_rejection_workflow() -> str:
+        return (await rejection_stream_agent.run('When does the store open?')).output
+
+    with SetWorkflowID(workflow_id):
+        assert await run_rejection_workflow() == ANSWER
+
+    assert [event.response.text for event in _yielded_rejections] == [ANNOUNCEMENT]
+    handled = [event.event_kind for event in _rejection_events]
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    if patch == 'patched':
+        assert 'model_response_rejected' in handled
+        assert steps == snapshot(
+            [
+                'rejection_stream_agent__model.request_stream',
+                'DBOS.patch-pydantic_ai:rejected_event_dispatch',
+                'rejection_stream_agent__event_stream_handler',
+                'rejection_stream_agent__model.request_stream',
+            ]
+        )
+    else:
+        assert 'model_response_rejected' not in handled
+        assert steps == snapshot(
+            ['rejection_stream_agent__model.request_stream', 'rejection_stream_agent__model.request_stream']
+        )
+
+
+_rejection_crash_armed = threading.Event()
+
+
+@DBOS.workflow()
+async def _reject_then_crash_workflow() -> str:
+    output = (await rejection_stream_agent.run('When does the store open?')).output
+    if _rejection_crash_armed.is_set():
+        _rejection_crash_armed.clear()
+        raise _ProcessCrash
+    return output
+
+
+async def test_dbos_workflow_that_recorded_a_rejection_before_the_patch_recovers(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A workflow that rejected a response before the patch recovers without a handler step for the rejection.
+
+    Its next model request is recorded where the patched code hands the rejection to the handler, so recovery's
+    `DBOS.patch_async` finds that step there and takes the unpatched branch instead of failing on an unexpected
+    step. A workflow started with the patch recovers through its marker, replaying the handler step. Faking
+    `DBOS.patch_async` stands in for the code before the upgrade, which never called it.
+
+    Not a VCR test: it pins the steps DBOS records and replays; the model is a `FunctionModel`.
+    """
+    _rejection_events.clear()
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    async def start_and_crash() -> str:
+        workflow_id = f'rejection-recovery-{uuid.uuid4()}'
+        _rejection_crash_armed.set()
+        with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+            await _reject_then_crash_workflow()
+        return workflow_id
+
+    async def recorded_steps(workflow_id: str) -> list[str]:
+        return [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+
+    monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    unpatched_id = await start_and_crash()
+    monkeypatch.undo()
+    patched_id = await start_and_crash()
+    handled = [event.event_kind for event in _rejection_events]
+
+    for workflow_id in (unpatched_id, patched_id):
+        handle = await DBOS.resume_workflow_async(workflow_id)
+        assert await handle.get_result() == ANSWER
+
+    assert await recorded_steps(unpatched_id) == snapshot(
+        ['rejection_stream_agent__model.request_stream', 'rejection_stream_agent__model.request_stream']
+    )
+    assert await recorded_steps(patched_id) == snapshot(
+        [
+            'rejection_stream_agent__model.request_stream',
+            'DBOS.patch-pydantic_ai:rejected_event_dispatch',
+            'rejection_stream_agent__event_stream_handler',
+            'rejection_stream_agent__model.request_stream',
+        ]
+    )
+    assert handled.count('model_response_rejected') == 1
+    # Recovery replays the recorded steps, so neither workflow hands the handler anything again.
+    assert [event.event_kind for event in _rejection_events] == handled
+
+
+async def test_dbos_reports_a_rejection_that_ends_the_run_before_the_error(
+    allow_model_requests: None, dbos: DBOS
+) -> None:
+    """In a DBOS workflow, a `wrap_model_request` retry that uses up the output retry budget reaches the durable
+    `event_stream_handler` before `UnexpectedModelBehavior` fails the workflow."""
+    _rejection_events.clear()
+
+    @DBOS.workflow()
+    async def run_exhausting_workflow() -> str:
+        return (await wrapper_rejection_stream_agent.run('When does the store open?')).output
+
+    with SetWorkflowID(str(uuid.uuid4())):
+        with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(0\)'):
+            await run_exhausting_workflow()
+
+    assert [event.event_kind for event in _rejection_events] == snapshot(
+        ['part_start', 'final_result', 'part_end', 'model_response_rejected']
+    )
 
 
 async def test_dbos_agent_iter_in_workflow_fires_event_stream_handler(
@@ -8041,6 +8254,155 @@ async def test_dbos_run_compact_runs_the_compaction_as_a_step(dbos: DBOS) -> Non
     assert [step['function_name'] for step in steps] == snapshot(
         ['durability_run_compact__model.compact_messages', 'durability_run_compact__model.request']
     )
+
+
+async def test_dbos_compact_history_runs_the_compaction_as_a_step(dbos: DBOS) -> None:
+    """`compact_history()` in a workflow is a run like any other: its compaction is a DBOS step, and nothing else is."""
+
+    class CompactingModel(FunctionModel):
+        async def compact_messages(
+            self, request_context: ModelRequestContext, *, instructions: str | None = None
+        ) -> ModelResponse:
+            return ModelResponse(
+                parts=[CompactionPart(content=f'a summary of {len(request_context.messages)}, about {instructions}')]
+            )
+
+    def not_sent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise AssertionError('`compact_history` sends no model request')  # pragma: no cover
+
+    after_run: list[object] = []
+
+    async def record_after_run(ctx: RunContext[None], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        after_run.append(result.output)
+        return result
+
+    model = CompactingModel(
+        not_sent, profile=ModelProfile(supports_compaction_on_demand=True, compaction_instructions='replaces_prompt')
+    )
+    agent = Agent(
+        model,
+        name='durability_compact_history',
+        capabilities=[Hooks(after_run=record_after_run), NativeCompaction(), DBOSDurability()],
+    )
+
+    @DBOS.workflow()
+    async def compact_durably() -> tuple[list[str | None], list[str]]:
+        result = await agent.compact_history(
+            [ModelRequest(parts=[UserPromptPart('Hello DBOS')]), ModelResponse(parts=[TextPart('Hello!')])],
+            focus='the greeting',
+        )
+        summaries = [
+            part.content
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, CompactionPart)
+        ]
+        return summaries, [record.handler for record in result.compactions]
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        summaries, handlers = await compact_durably()
+    assert summaries == ['a summary of 2, about the greeting']
+    assert handlers == ['native']
+    assert after_run == [None]
+    steps = await dbos.list_workflow_steps_async(wfid)
+    assert [step['function_name'] for step in steps] == snapshot(['durability_compact_history__model.compact_messages'])
+
+
+compact_history_recovery_calls: list[str] = []
+
+
+class _RecoveryCompactingModel(FunctionModel):
+    async def compact_messages(
+        self, request_context: ModelRequestContext, *, instructions: str | None = None
+    ) -> ModelResponse:
+        compact_history_recovery_calls.append('compact_messages')
+        return ModelResponse(parts=[CompactionPart(content='a summary')])
+
+
+def _answer_after_recovery(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    # Reached only if a recovered run took itself for a regular one and continued the conversation.
+    compact_history_recovery_calls.append('model request')  # pragma: no cover
+    return ModelResponse(parts=[TextPart('answered')])  # pragma: no cover
+
+
+async def _crash_after_the_first_compaction(
+    ctx: RunContext[None], *, result: AgentRunResult[Any]
+) -> AgentRunResult[Any]:
+    if compact_history_recovery_calls.count('after_run') == 0:
+        compact_history_recovery_calls.append('after_run')
+        raise _ProcessCrash
+    compact_history_recovery_calls.append('after_run')
+    return result
+
+
+def _compact_history_recovery_agent(name: str, *capabilities: AbstractCapability[None]) -> Agent[None, str]:
+    model = _RecoveryCompactingModel(
+        _answer_after_recovery,
+        profile=ModelProfile(supports_compaction_on_demand=True, compaction_instructions='replaces_prompt'),
+    )
+    # Instructions give a run continuing the history something to send, which a regular run then would.
+    return Agent(
+        model,
+        name=name,
+        instructions='Be brief.',
+        deps_type=type(None),
+        capabilities=[Hooks[None](after_run=_crash_after_the_first_compaction), NativeCompaction(), *capabilities],
+    )
+
+
+compact_history_dbos_agent = DBOSAgent(_compact_history_recovery_agent('legacy_compact_history_recovery'))  # pyright: ignore[reportDeprecated]
+compact_history_durability_agent = _compact_history_recovery_agent('compact_history_recovery', DBOSDurability())
+COMPACT_HISTORY_RECOVERY_HISTORY: list[ModelMessage] = [
+    ModelRequest(parts=[UserPromptPart('Hello DBOS')]),
+    ModelResponse(parts=[TextPart('Hello!')]),
+]
+
+
+@DBOS.workflow()
+async def compact_history_recovery_workflow() -> list[str]:
+    result = await compact_history_durability_agent.compact_history(COMPACT_HISTORY_RECOVERY_HISTORY)
+    return [record.handler for record in result.compactions]
+
+
+@pytest.mark.parametrize('wrapper', ['DBOSAgent', 'WrapperAgent(DBOSAgent)', 'DBOSDurability'])
+async def test_dbos_compact_history_recovers_as_a_compaction(dbos: DBOS, wrapper: str) -> None:
+    """A recovered `compact_history()` workflow compacts again, replaying the step, and never continues the conversation.
+
+    `DBOSAgent` runs it in a `.compact_history` workflow of its own, whose body makes the run compaction-only: the
+    `.run` workflow's recorded arguments don't say it was, so recovering that one would continue the conversation.
+    A `WrapperAgent` around it forwards `compact_history()` to it, so it gets the same workflow. Under
+    `DBOSDurability`, recovery re-executes the caller's workflow, which calls `compact_history()` again.
+    """
+    compact_history_recovery_calls.clear()
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid), pytest.raises(_ProcessCrash):
+        if wrapper == 'DBOSAgent':
+            await compact_history_dbos_agent.compact_history(COMPACT_HISTORY_RECOVERY_HISTORY)
+        elif wrapper == 'WrapperAgent(DBOSAgent)':
+            await WrapperAgent(compact_history_dbos_agent).compact_history(COMPACT_HISTORY_RECOVERY_HISTORY)
+        else:
+            await compact_history_recovery_workflow()
+    assert compact_history_recovery_calls == ['compact_messages', 'after_run']
+
+    # Resuming the pending workflow re-executes it under the same ID, the way recovery does.
+    result = await (await DBOS.resume_workflow_async(wfid)).get_result()
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(wfid)]
+    # No model request is sent in either case: the recovered run is still a compaction.
+    if wrapper != 'DBOSDurability':
+        status = await DBOS.get_workflow_status_async(wfid)
+        assert status is not None and status.name == 'legacy_compact_history_recovery.compact_history'
+        assert result.output is None
+        assert [record.handler for record in result.compactions] == ['native']
+        # `DBOSAgent`'s model makes its requests DBOS steps, but not `compact_messages`, under `run(compact=)` too, so
+        # the recovered workflow compacts again rather than replaying it.
+        assert compact_history_recovery_calls == ['compact_messages', 'after_run', 'compact_messages', 'after_run']
+        assert steps == []
+    else:
+        assert result == ['native']
+        # The compaction replays from its step.
+        assert compact_history_recovery_calls == ['compact_messages', 'after_run', 'after_run']
+        assert steps == ['compact_history_recovery__model.compact_messages']
 
 
 class _Survey(BaseModel):
