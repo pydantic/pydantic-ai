@@ -112,7 +112,7 @@ A peer message cannot grant approval, but it can steer a running agent into any 
 
 A host that delivers peer messages itself must send each one as its own message part. Merged into a user prompt, peer text loses its provenance and reads as the user's own words.
 
-To find peer messages in history, match them by type or call [read_peer_message(part)][pydantic_ai_harness.peers.read_peer_message], which returns the `PeerMessage` a part carries rather than its displayed text.
+To find peer messages in history, match them by type or call [read_peer_message(part)][pydantic_ai_harness.peers.read_peer_message], which returns the `PeerMessage` a part carries rather than its displayed text. It also reads a message an earlier version delivered as a `UserPromptPart` marked by its metadata.
 
 ## Limits and scope
 
