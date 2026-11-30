@@ -756,6 +756,9 @@ The following capabilities are deferred and can be loaded using the `load_capabi
     )
 
 
+@pytest.mark.moves_cache_prefix(
+    reason='a loaded capability that leaves mid-run takes its tools and its reveal out of the request'
+)
 @pytest.mark.parametrize('loaded_by', ['model', 'code'])
 async def test_reveal_of_an_unloaded_capability_ends_with_the_unload(loaded_by: str) -> None:
     """A capability's unload ends the reveal its load left, so a later load reveals its tools afresh.
