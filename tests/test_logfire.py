@@ -3917,6 +3917,128 @@ def test_chat_span_ok_when_on_model_request_error_recovers(capfire: CaptureLogfi
     _assert_span_ok_without_exception(chat_span)
 
 
+class _PassModelRequestErrorOn(AbstractCapability[Any]):
+    async def on_model_request_error(
+        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception
+    ) -> ModelResponse:
+        raise error
+
+
+async def _stream_fails_as_it_opens(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    raise ModelHTTPError(503, 'model', body='overloaded')
+    yield  # pragma: no cover
+
+
+async def _stream_fails_after_first_chunk(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    yield 'partial '
+    raise ModelHTTPError(503, 'model', body='overloaded')
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('stream_function', [_stream_fails_as_it_opens, _stream_fails_after_first_chunk])
+@pytest.mark.parametrize('error_hook', [False, True])
+async def test_chat_span_records_streamed_model_error(
+    capfire: CaptureLogfire,
+    stream_function: Callable[[list[ModelMessage], AgentInfo], AsyncIterator[str]],
+    error_hook: bool,
+) -> None:
+    """A streamed request whose model stream fails marks its `chat` span as a request that isn't streamed does.
+
+    The stream's error surfaces in the task consuming it, which then cancels the task holding the span. Without an
+    `on_model_request_error` hook the stream is opened by its first pull, so a failure to open it surfaces there too;
+    with one, the stream is opened before it's handed over, and a failure to open it reaches the span directly.
+
+    This is not a VCR test: a provider can't be made to fail a stream on cue, as it opens or after its first chunk,
+    and what the spans record of the failure doesn't depend on which provider failed.
+    """
+    capabilities: list[AbstractCapability[Any]] = [Instrumentation(settings=InstrumentationSettings())]
+    if error_hook:
+        capabilities.append(_PassModelRequestErrorOn())
+    agent = Agent(FunctionModel(stream_function=stream_function), capabilities=capabilities)
+
+    with pytest.raises(ModelHTTPError, match='overloaded'):
+        async with agent.run_stream('Hello') as result:
+            async for _ in result.stream_text(debounce_by=None):
+                pass
+
+    spans = _get_spans(capfire)
+    [chat_span] = [span for span in spans if span['name'].startswith('chat ')]
+    [run_span] = [span for span in spans if span['name'].startswith('invoke_agent ')]
+    message = 'status_code: 503, model_name: model, body: overloaded'
+    _assert_span_recorded_exception(chat_span, 'pydantic_ai.exceptions.ModelHTTPError', message, escaped=False)
+    _assert_span_recorded_exception(run_span, 'pydantic_ai.exceptions.ModelHTTPError', message, escaped=False)
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('recovered', [False, True])
+async def test_chat_span_ok_when_stream_consumer_raises(capfire: CaptureLogfire, recovered: bool) -> None:
+    """An error the code consuming a healthy stream raises is the run's, not the model request's.
+
+    `recovered` streams a response an `on_model_request_error` hook recovered, replayed in place of the model's stream.
+
+    This is not a VCR test: the error is the consumer's, which a recorded provider response wouldn't change.
+    """
+
+    class RecoverModelError(AbstractCapability[Any]):
+        async def on_model_request_error(
+            self, ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception
+        ) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('recovered')])
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        if recovered:
+            raise ModelHTTPError(503, 'model', body='overloaded')
+        yield 'partial '
+        yield 'rest'  # pragma: no cover
+
+    capabilities: list[AbstractCapability[Any]] = [Instrumentation(settings=InstrumentationSettings())]
+    if recovered:
+        capabilities.append(RecoverModelError())
+    agent = Agent(FunctionModel(stream_function=stream_function), capabilities=capabilities)
+
+    with pytest.raises(RuntimeError, match='consumer failed'):
+        async with agent.run_stream('Hello') as result:
+            async for _ in result.stream_text(debounce_by=None):
+                raise RuntimeError('consumer failed')
+
+    spans = _get_spans(capfire)
+    [chat_span] = [span for span in spans if span['name'].startswith('chat ')]
+    [run_span] = [span for span in spans if span['name'].startswith('invoke_agent ')]
+    _assert_span_ok_without_exception(chat_span)
+    _assert_span_recorded_exception(run_span, 'RuntimeError', 'consumer failed', escaped=False)
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+async def test_chat_span_records_streamed_model_error_the_consumer_replaced(capfire: CaptureLogfire) -> None:
+    """The `chat` span records the model stream's error even when the consumer raises another one in its place.
+
+    This is not a VCR test: a provider can't be made to fail a stream on cue after its first chunk.
+    """
+    agent = Agent(
+        FunctionModel(stream_function=_stream_fails_after_first_chunk),
+        capabilities=[Instrumentation(settings=InstrumentationSettings())],
+    )
+
+    with pytest.raises(RuntimeError, match='consumer failed'):
+        async with agent.run_stream('Hello') as result:
+            try:
+                async for _ in result.stream_text(debounce_by=None):
+                    pass
+            except ModelHTTPError as e:
+                raise RuntimeError('consumer failed') from e
+
+    spans = _get_spans(capfire)
+    [chat_span] = [span for span in spans if span['name'].startswith('chat ')]
+    [run_span] = [span for span in spans if span['name'].startswith('invoke_agent ')]
+    _assert_span_recorded_exception(
+        chat_span,
+        'pydantic_ai.exceptions.ModelHTTPError',
+        'status_code: 503, model_name: model, body: overloaded',
+        escaped=False,
+    )
+    _assert_span_recorded_exception(run_span, 'RuntimeError', 'consumer failed', escaped=False)
+
+
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 def test_chat_span_usage_comes_from_provider_response_before_after_hook_replacement(
     capfire: CaptureLogfire,
@@ -5323,25 +5445,39 @@ async def test_root_conversation_id_ignores_incoming_baggage(capfire: CaptureLog
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('include_content', [True, False])
-def test_model_request_exception_events_honor_include_content(capfire: CaptureLogfire, include_content: bool) -> None:
+async def test_model_request_exception_events_honor_include_content(
+    capfire: CaptureLogfire, include_content: bool, stream: bool
+) -> None:
     """The model request span follows the same rule as the tool and agent run spans.
 
     A provider error carries the response body in its message -- providers echo request content
     into those, moderation and invalid-content responses in particular -- so the exception event
     and the status description on the `chat` span have to follow the setting like the rest.
+
+    This is not a VCR test: it checks what the spans keep of an error, which a recorded provider response wouldn't
+    change.
     """
 
     def fail(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
         raise ModelHTTPError(status_code=400, model_name='fn', body='invalid content: prompt-secret')
 
+    async def fail_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        fail(messages, info)
+        yield ''  # pragma: no cover
+
     agent = Agent(
-        FunctionModel(fail),
+        FunctionModel(fail, stream_function=fail_stream),
         capabilities=[Instrumentation(settings=InstrumentationSettings(include_content=include_content))],
     )
 
     with pytest.raises(ModelHTTPError):
-        agent.run_sync('Hello')
+        if stream:
+            async with agent.run_stream('Hello') as result:
+                await result.get_output()
+        else:
+            await agent.run('Hello')
 
     spans = capfire.exporter.exported_spans_as_dict()
     events = [
@@ -5351,7 +5487,7 @@ def test_model_request_exception_events_honor_include_content(capfire: CaptureLo
         if event['name'] == 'exception'
     ]
     assert [(name, attributes['exception.type'], attributes['exception.escaped']) for name, attributes in events] == [
-        ('chat function:fail:', 'pydantic_ai.exceptions.ModelHTTPError', 'False'),
+        ('chat function:fail:fail_stream', 'pydantic_ai.exceptions.ModelHTTPError', 'False'),
         ('invoke_agent agent', 'pydantic_ai.exceptions.ModelHTTPError', 'False'),
     ]
     descriptions = [span.status.description for span in capfire.exporter.exported_spans if span.status.description]
