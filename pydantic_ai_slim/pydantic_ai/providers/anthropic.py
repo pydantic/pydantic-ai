@@ -348,16 +348,17 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
     - Moves removed constraints to description field
     - Removes title and $schema fields
 
-    It keeps only `$defs`, so with `strict=True` a root draft-07 `definitions` that a `$ref` points into is moved
-    under `$defs` first.
+    It keeps only `$defs`, so with `strict=True`, once a `$ref` outside a root draft-07 `definitions` points into one
+    of its entries, every entry is moved under `$defs` first.
     """
 
     def __init__(self, schema: JsonSchema, *, strict: bool | None = None):
         # `transform_schema()` keeps only `$defs`: it moves draft-07 `definitions`, where zod v4 and `pydantic.v1` put
         # subschemas, into the description, leaving the `$ref`s into them pointing at nothing. Anthropic also rejects a
-        # strict schema that has both keys. So `definitions` that a `$ref` outside them points into go under `$defs`,
-        # and an entry whose name `$defs` already uses gets a fresh `<name>_<n>`. Unreferenced `definitions` are left
-        # to `transform_schema()`, which Anthropic accepts, while an untyped entry under `$defs` would make it raise.
+        # strict schema that has both keys. So once a `$ref` outside `definitions` points into one of its entries,
+        # every entry goes under `$defs`, as if the schema had been written with `$defs`, and an entry whose name
+        # `$defs` already uses gets a fresh `<name>_<n>`. A `definitions` that nothing outside points into is left to
+        # `transform_schema()`, which Anthropic accepts, while an untyped entry under `$defs` would make it raise.
         definitions = schema.get('definitions')
         outside = {key: value for key, value in schema.items() if key != 'definitions'}
         defs = outside.get('$defs', {})

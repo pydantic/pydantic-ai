@@ -439,8 +439,9 @@ def test_strict_true_draft07_definitions_name_collision():
     """With strict=True, a `definitions` entry named like a `$defs` entry moves under a fresh name, and its `$ref`s follow.
 
     Anthropic rejects a strict schema that has both `$defs` and `definitions`, so they can't stay apart. The fresh
-    name skips names `definitions` itself uses, and a JSON pointer `$ref` into an entry keeps its path. A `$ref` to a
-    name `definitions` doesn't have is left as written, rather than bound to the `$defs` entry of that name.
+    name skips names `definitions` itself uses, and a JSON pointer `$ref` into an entry keeps its path. Every entry
+    moves, `Spare`, which nothing points into, included. A `$ref` to a name `definitions` doesn't have is left as
+    written, rather than bound to the `$defs` entry of that name.
     """
     schema = {
         'type': 'object',
@@ -456,6 +457,7 @@ def test_strict_true_draft07_definitions_name_collision():
         'definitions': {
             'W': {'type': 'object', 'properties': {'x': {'type': 'string'}}, 'required': ['x']},
             'W_1': {'type': 'boolean'},
+            'Spare': {'type': 'null'},
         },
     }
 
@@ -472,6 +474,7 @@ def test_strict_true_draft07_definitions_name_collision():
                     'required': ['x'],
                 },
                 'W_1': {'type': 'boolean'},
+                'Spare': {'type': 'null'},
                 'V': {'type': 'number'},
             },
             'type': 'object',
