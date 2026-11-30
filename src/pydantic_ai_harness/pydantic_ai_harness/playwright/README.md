@@ -283,9 +283,8 @@ CDP endpoints can contain authentication tokens and must be kept secret.
 
 Set `cdp_context='default'` to reuse the browser's sign-ins, tabs, and in-memory
 state. Pydantic AI selects the first page or opens one if none exists. A missing
-default context or more tabs than the session keeps (see [Tools](#tools)) returns
-a tool error. This mode cannot
-be combined with `storage_state`.
+default context or more tabs than the session keeps (see [Tools](#tools))
+returns a tool error. This mode cannot be combined with `storage_state`.
 
 This is the higher-risk mode: the agent can act as every account signed in to
 that browser, and one prompt injection reaches all of them. Attach it to a
@@ -293,17 +292,17 @@ profile dedicated to the agent, never your everyday browser, and set
 `allowed_domains` when the agent reads pages you do not control.
 
 Loaded tab and frame URLs must pass the policy's navigation and subframe rules
-before each page operation; inline `srcdoc`, `data:` and `blob:` subframes are
-not checked. On refusal, close or navigate the blocked tab in the
-provider browser and retry; Pydantic AI leaves it unchanged.
+before each page operation; Chromium's error page and inline `srcdoc`, `data:`
+and `blob:` subframes are not checked. On refusal, close or navigate the blocked
+tab in the provider browser and retry; Pydantic AI leaves it unchanged.
 
 Only tabs showing an `http(s)` page, `about:blank` or Chromium's error page are
 adopted. Any other tab, such as `chrome://newtab/`, an extension page, or a
 `file:`, `data:` or `blob:` document, is left out whatever the policy, and so is
 a tab holding a non-web frame other than an inline `srcdoc`, `data:` or `blob:`
-one, such as the `chrome-extension://` frame a password manager injects. Give the agent a profile whose extensions do
-not inject frames. When an adopted tab moves to such a page or gets such a
-frame, the call that finds it returns a tool error and the agent stops using
+one, such as the `chrome-extension://` frame a password manager injects. Give
+the agent a profile whose extensions do not inject frames. When an adopted tab
+moves to such a page or gets such a frame, the call that finds it returns a tool error and the agent stops using
 that tab, which stays open in the browser. A frame that appears during a call
 can still be captured by that call's `snapshot` or screenshot.
 
