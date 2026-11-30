@@ -1685,37 +1685,67 @@ def _load_group(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     return ModelResponse(parts=[TextPart('done')])
 
 
-@pytest.mark.parametrize(
-    'placement',
-    ['wrapped', 'deferred_group', 'run_capabilities'],
-)
-async def test_a_same_id_capability_in_a_field_runs_inline_wherever_the_registered_one_is(placement: str) -> None:
+@dataclass(frozen=True)
+class SameIdCase:
+    id: str
+    place: Callable[[RegisteredEcho, HoldsEcho], tuple[list[AbstractCapability[Any]], list[AbstractCapability[Any]]]]
+    """The agent's capabilities and the run's, given the registered capability and its holder."""
+    expected_holder_seen: list[tuple[str, str]]
+    expected_units: list[str]
+    model: Callable[[], Model] = TestModel
+
+
+SAME_ID_CASES = [
+    SameIdCase(
+        id='wrapped',
+        place=lambda registered, holder: ([WrapperCapability(wrapped=CombinedCapability([registered])), holder], []),
+        expected_holder_seen=snapshot([('hook', 'nested'), ('own operation', 'nested')]),
+        expected_units=snapshot(
+            ['same_id__capability__echo.describe', 'same_id__capability__holds_echo.describe_echo']
+        ),
+    ),
+    SameIdCase(
+        id='deferred_group',
+        place=lambda registered, holder: (
+            [CombinedCapability([registered], id='group', description='Group.', defer_loading=True), holder],
+            [],
+        ),
+        model=lambda: FunctionModel(_load_group),
+        # The group's hooks run once it is loaded, from the second request on.
+        expected_holder_seen=snapshot(
+            [('hook', 'nested'), ('own operation', 'nested'), ('hook', 'nested'), ('own operation', 'nested')]
+        ),
+        expected_units=snapshot(
+            [
+                'same_id__capability__holds_echo.describe_echo',
+                'same_id__capability__echo.describe',
+                'same_id__capability__holds_echo.describe_echo',
+            ]
+        ),
+    ),
+    SameIdCase(
+        id='run_capabilities',
+        place=lambda registered, holder: ([registered], [holder]),
+        expected_holder_seen=snapshot([('hook', 'nested'), ('own operation', 'nested')]),
+        # A capability added for one run isn't bound to the agent, so the holder's own operation runs inline too.
+        expected_units=snapshot(['same_id__capability__echo.describe']),
+    ),
+]
+
+
+@pytest.mark.parametrize('case', [pytest.param(case, id=case.id) for case in SAME_ID_CASES])
+async def test_a_same_id_capability_in_a_field_runs_inline_wherever_the_registered_one_is(case: SameIdCase) -> None:
     """The registered capability still dispatches when the run reaches it through a wrapper, a group or `run()`."""
     registered = RegisteredEcho('registered')
     holder = HoldsEcho(Echo('nested'))
-    model: Model = TestModel()
-    run_capabilities: list[AbstractCapability[Any]] = []
-    if placement == 'wrapped':
-        capabilities: list[AbstractCapability[Any]] = [
-            WrapperCapability(wrapped=CombinedCapability([registered])),
-            holder,
-        ]
-    elif placement == 'deferred_group':
-        model = FunctionModel(_load_group)
-        capabilities = [
-            CombinedCapability([registered], id='group', description='Group.', defer_loading=True),
-            holder,
-        ]
-    else:
-        capabilities = [registered]
-        run_capabilities = [holder]
-    agent = Agent(model, name='same_id', capabilities=[*capabilities, RecordingDurability()])
+    capabilities, run_capabilities = case.place(registered, holder)
+    agent = Agent(case.model(), name='same_id', capabilities=[*capabilities, RecordingDurability()])
 
     await agent.run('test', capabilities=run_capabilities)
 
     assert registered.seen == ['registered']
-    assert set(holder.seen) == {('hook', 'nested'), ('own operation', 'nested')}
-    assert _capability_units(agent).count('same_id__capability__echo.describe') == 1
+    assert holder.seen == case.expected_holder_seen
+    assert _capability_units(agent) == case.expected_units
 
 
 async def test_an_operation_on_the_agents_capability_dispatches_to_its_run_copy() -> None:
