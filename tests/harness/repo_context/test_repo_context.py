@@ -1511,7 +1511,7 @@ class TestNestedTraversal:
         second = await self._read_files(tmp_path, ['sub/one.py', 'sub/two.py'], message_history=first.all_messages())
         # The note in history holds the old text, so the run's first read in `sub/` sends the new text, and only once.
         assert _repo_notes(second.new_messages()) == snapshot(
-            ['<context_file path="sub/AGENTS.md">NESTED RULE TWO</context_file>']
+            ['<pyai:data kind="repo_context.context_file" path="sub/AGENTS.md">NESTED RULE TWO</pyai:data>']
         )
 
     async def test_an_edit_after_the_runs_check_waits_for_the_next_run(self, tmp_path: Path) -> None:
@@ -1540,7 +1540,7 @@ class TestNestedTraversal:
         third = await self._read_files(tmp_path, ['sub/two.py'], message_history=second.all_messages())
         assert _repo_notes(second.new_messages()) == []
         assert _repo_notes(third.new_messages()) == snapshot(
-            ['<context_file path="sub/AGENTS.md">NESTED RULE TWO</context_file>']
+            ['<pyai:data kind="repo_context.context_file" path="sub/AGENTS.md">NESTED RULE TWO</pyai:data>']
         )
 
     async def test_a_pointer_is_not_resent_when_its_file_changes(self, tmp_path: Path) -> None:
@@ -1551,7 +1551,9 @@ class TestNestedTraversal:
         second = await self._read_files(
             tmp_path, ['sub/one.py'], nested_inject='pointer', message_history=first.all_messages()
         )
-        assert _repo_notes(first.all_messages()) == snapshot(['<context_file_path>sub/AGENTS.md</context_file_path>'])
+        assert _repo_notes(first.all_messages()) == snapshot(
+            ['<pyai:data kind="repo_context.context_file_path">sub/AGENTS.md</pyai:data>']
+        )
         # A pointer holds no contents to go stale: following it reads the file as it is now.
         assert _repo_notes(second.new_messages()) == []
 
@@ -1594,8 +1596,8 @@ class TestNestedTraversal:
         # The stale note's 10 characters and the pending note's 10 leave no room for 10 more under 25.
         assert _repo_notes(second.new_messages()) == snapshot(
             [
-                '<context_file path="one/AGENTS.md">PPPPPPPPPP</context_file>',
-                '<context_file_path>two/AGENTS.md</context_file_path>',
+                '<pyai:data kind="repo_context.context_file" path="one/AGENTS.md">PPPPPPPPPP</pyai:data>',
+                '<pyai:data kind="repo_context.context_file_path">two/AGENTS.md</pyai:data>',
             ]
         )
 

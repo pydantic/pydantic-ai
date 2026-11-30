@@ -298,7 +298,7 @@ one, or when it's registered without a trigger; as a strategy (a tier, a fallbac
 `cleared_messages`, `kept_first_request`, `kept_user_prompts`, `kept_messages`, `kept_tool_calls`); `default_reset_notice`
 is the default.
 `restate=` takes an async `RunContext -> str | CurrentStatePart | None` whose result goes in a
-`<current_state>` frame after the notice; a string is recorded as the callable's output
+`<pyai:data kind="reset_compaction.state">` frame after the notice; a string is recorded as the callable's output
 (`ToolResultSource`), and a `CurrentStatePart` keeps the source you give it. It runs as the `restate` durable operation, and
 an exception it raises fails the request. The span gets `compaction.reset.number`.
 
