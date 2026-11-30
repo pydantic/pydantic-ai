@@ -150,8 +150,8 @@ a provider's cached HTTP client stay valid between them. A run abandoned by a su
 is cancelled before the handler returns, and `run_durable` waits `cancel_timeout` seconds (5 by
 default) for it to unwind; raise that for a workload whose cleanup is slow. If the timeout expires,
 the next invocation gets a fresh loop so loop-bound resources stay isolated, while the abandoned
-cleanup keeps running on the retired loop until its grace period ends (after which any unfinished
-cleanup is abandoned). Because that cleanup can overlap the next warm invocation, do not share
+cleanup keeps running on the retired loop until its grace period ends (at its end, unfinished
+cleanup is cancelled and may not complete). Because that cleanup can overlap the next warm invocation, do not share
 mutable module-global state between the agent run and the handler, and account for external cleanup
 side effects (writing to a store, releasing a shared lock, emitting a metric) landing during a later
 invocation.
@@ -344,8 +344,8 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
 - **Changing the shape of the run breaks in-flight executions.** A resumed execution matches
   checkpoints by the order operations are reached. Adding or removing a tool or MCP server, flipping
   `metadata={'aws_lambda': False}`, or adding an `event_stream_handler` (which switches the model
-  step to `model.request_stream` and adds handler steps) changes the step sequence. Upgrading an
-  agent that uses `event_stream_handler` to a version emitting `ModelResponseRejectedEvent` also
+  step to `model.request_stream` and adds handler steps) changes the step sequence. Upgrading
+  Pydantic AI to a version that hands an `event_stream_handler` `ModelResponseRejectedEvent` also
   adds a handler step for each rejected response. On SDK 2.0+, replay checks each step's type and
   name, so those changes fail with `NonDeterministicExecutionError`. Renaming the agent, a toolset
   `id`, a tool, or a non-default model ID (a `models=` key or `model=` passed to `agent.run`, which
