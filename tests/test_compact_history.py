@@ -428,6 +428,14 @@ async def test_a_wrapper_agent_compacts_through_the_wrapped_agent():
     assert [record.handler for record in result.compactions] == ['summarize']
     assert wrapper_agent.name == 'wrapper_agent'
 
+    class MyWrapper(WrapperAgent[None, str]):
+        async def compact_history(self, message_history: list[ModelMessage]) -> CompactionRunResult:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return await super().compact_history(message_history)
+
+    my_wrapper = MyWrapper(Agent(FunctionModel(not_sent), capabilities=[Summarize()]))
+    await my_wrapper.compact_history(history())
+    assert my_wrapper.name == 'my_wrapper'
+
 
 async def test_a_later_run_is_not_compaction_only():
     """The run after `compact_history` in the same context answers as usual."""
