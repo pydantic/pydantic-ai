@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import os
 import re
 import uuid
 from collections.abc import Awaitable, Callable
-from pathlib import Path
 
 import anyio
 import anyio.to_thread
@@ -25,7 +23,6 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from pydantic_ai_harness.bedrock_agentcore_sandbox import BedrockAgentCoreSandboxBackend
-from pydantic_ai_harness.bedrock_agentcore_sandbox._backend import _PROGRAM  # pyright: ignore[reportPrivateUsage]
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .fake_agentcore import FakeAgentCore, Hold, client_error
@@ -277,19 +274,18 @@ async def test_a_command_that_replaces_its_output_file_fails_without_blocking_th
     assert (await backend.run(['echo', 'ok'])).stdout == 'ok\n'
 
 
-def test_an_overlong_exit_status_file_counts_as_replaced(tmp_path: Path) -> None:
-    """Runs the session program's `finished` directly: a run can't place the file between the command's end and the read."""
-    # A process the command left behind can swap `rc` for a large file; reading it whole would put it all in the reply.
-    (tmp_path / 'rc').write_bytes(b'0' * 6_000_000)
-    (tmp_path / 'out').write_bytes(b'')
-    (tmp_path / 'err').write_bytes(b'')
-    printed: list[str] = []
-    namespace: dict[str, Callable[..., object]] = {'print': printed.append}
-    exec(_PROGRAM, namespace)
-    namespace['_pydantic_ai_workspace'](
-        json.dumps({'operation': 'finished', 'directory': str(tmp_path), 'inline': 1024})
-    )
-    assert json.loads(printed[0]) == {'ok': {'exit_code': None, 'size': 0, 'out': None, 'err': None, 'replaced': True}}
+async def test_an_overlong_exit_status_file_counts_as_replaced(
+    fake_agentcore: FakeAgentCore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = _pin_command_directory(monkeypatch)
+    backend = BedrockAgentCoreSandboxBackend()
+    # The command leaves a 6 MB `rc` and makes `rc.tmp` a directory, so the wrapper can't replace `rc` with the real
+    # status. Read whole, it would come back as exit code 0 in a 6 MB reply.
+    script = 'head -c 6000000 /dev/zero | tr "\\0" 0 >"$1/rc"; mkdir -- "$1/rc.tmp"'
+    with pytest.raises(WorkspaceError, match='replaced an output file'):
+        await backend.run(['sh', '-c', script, 'sh', directory])
+    assert not os.path.exists(directory)
+    assert (await backend.run(['echo', 'ok'])).stdout == 'ok\n'
 
 
 async def test_a_timed_out_command_that_replaced_its_output_file_still_reports_the_rest(

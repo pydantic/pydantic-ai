@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib
 import re
 import sys
-from typing import Any
 
 import pytest
 
@@ -148,7 +147,7 @@ def test_agent_spec_schema_publishes_the_settings() -> None:
 
 
 def test_from_spec_forwards_the_settings() -> None:
-    settings: dict[str, Any] = {
+    settings: dict[str, object] = {
         'id': 'sandbox',
         'description': 'a sandbox',
         'region_name': 'eu-central-1',
@@ -159,7 +158,17 @@ def test_from_spec_forwards_the_settings() -> None:
         'authority': 'user',
         'path_authority': {'/work/vendor': 'none'},
     }
-    assert BedrockAgentCoreSandbox[None].from_spec(**settings) == BedrockAgentCoreSandbox[None](**settings)
+    assert BedrockAgentCoreSandbox[None].from_spec(**settings) == BedrockAgentCoreSandbox[None](
+        id='sandbox',
+        description='a sandbox',
+        region_name='eu-central-1',
+        code_interpreter='my-interpreter-abc',
+        session_timeout=3600,
+        working_dir='/work',
+        env={'FOO': 'bar'},
+        authority='user',
+        path_authority={'/work/vendor': 'none'},
+    )
 
 
 async def test_agent_without_workspace_use_starts_no_session(fake_agentcore: FakeAgentCore) -> None:
