@@ -58,6 +58,15 @@ def _capability_module(write_module: ModuleWriter, module_name: str, class_name:
     return write_module(module_name, _CAPABILITY_MODULE.format(name=class_name))
 
 
+def _install_entry_points(tmp_path: Path, dist: str, group: str, entries: str) -> None:
+    """Install a distribution whose metadata registers `entries` in the entry point `group`."""
+    dist_info = tmp_path / f'{dist}-0.0.0.dist-info'
+    dist_info.mkdir()
+    (dist_info / 'METADATA').write_text(f'Metadata-Version: 2.1\nName: {dist}\nVersion: 0.0.0\n')
+    (dist_info / 'entry_points.txt').write_text(f'[{group}]\n{entries}\n')
+    importlib.invalidate_caches()
+
+
 def _loaded(agent: Agent[object, str]) -> list[AbstractCapability[object]]:
     """The capabilities the spec added, without the ones every agent starts with."""
     defaults = {type(c) for c in Agent('test')._root_capability.capabilities}  # pyright: ignore[reportPrivateUsage]
@@ -84,11 +93,9 @@ def test_names_imports_only_the_capabilities_a_spec_uses(write_module: ModuleWri
 
 def test_entry_points_resolve_installed_capabilities(write_module: ModuleWriter, tmp_path: Path):
     module = _capability_module(write_module, 'ns_entry_points')
-    dist_info = tmp_path / 'ns_capabilities-0.0.0.dist-info'
-    dist_info.mkdir()
-    (dist_info / 'METADATA').write_text('Metadata-Version: 2.1\nName: ns-capabilities\nVersion: 0.0.0\n')
-    (dist_info / 'entry_points.txt').write_text(f'[pydantic_ai_tests.capabilities]\nGreeting = {module}:Greeting\n')
-    importlib.invalidate_caches()
+    _install_entry_points(
+        tmp_path, 'ns_capabilities', 'pydantic_ai_tests.capabilities', f'Greeting = {module}:Greeting'
+    )
 
     agent = Agent.from_spec(
         _spec('Greeting'), capability_namespace=CapabilityNamespace(entry_points='pydantic_ai_tests.capabilities')
@@ -100,11 +107,7 @@ def test_entry_points_resolve_installed_capabilities(write_module: ModuleWriter,
 
 def test_entry_points_ignore_extras_like_entry_point_load(write_module: ModuleWriter, tmp_path: Path):
     module = _capability_module(write_module, 'ns_ep_extras')
-    dist_info = tmp_path / 'ns_extras-0.0.0.dist-info'
-    dist_info.mkdir()
-    (dist_info / 'METADATA').write_text('Metadata-Version: 2.1\nName: ns-extras\nVersion: 0.0.0\n')
-    (dist_info / 'entry_points.txt').write_text(f'[pydantic_ai_tests.extras]\nGreeting = {module}:Greeting [fast]\n')
-    importlib.invalidate_caches()
+    _install_entry_points(tmp_path, 'ns_extras', 'pydantic_ai_tests.extras', f'Greeting = {module}:Greeting [fast]')
 
     agent = Agent.from_spec(
         _spec('Greeting'), capability_namespace=CapabilityNamespace(entry_points='pydantic_ai_tests.extras')
@@ -116,11 +119,7 @@ def test_entry_points_ignore_extras_like_entry_point_load(write_module: ModuleWr
 
 def test_an_entry_point_naming_a_bare_module_is_not_a_capability(write_module: ModuleWriter, tmp_path: Path):
     module = _capability_module(write_module, 'ns_ep_bare')
-    dist_info = tmp_path / 'ns_bare-0.0.0.dist-info'
-    dist_info.mkdir()
-    (dist_info / 'METADATA').write_text('Metadata-Version: 2.1\nName: ns-bare\nVersion: 0.0.0\n')
-    (dist_info / 'entry_points.txt').write_text(f'[pydantic_ai_tests.bare]\nGreeting = {module}\n')
-    importlib.invalidate_caches()
+    _install_entry_points(tmp_path, 'ns_bare', 'pydantic_ai_tests.bare', f'Greeting = {module}')
 
     with pytest.raises(
         ValueError,
@@ -131,14 +130,33 @@ def test_an_entry_point_naming_a_bare_module_is_not_a_capability(write_module: M
         )
 
 
+def test_an_installed_entry_point_that_fails_to_load_breaks_only_specs_that_use_it(
+    write_module: ModuleWriter, tmp_path: Path
+):
+    good = _capability_module(write_module, 'ns_ep_good')
+    broken = write_module('ns_ep_broken', 'import ns_missing_optional_extra\n')
+    _install_entry_points(
+        tmp_path, 'ns_mixed', 'pydantic_ai_tests.mixed', f'Greeting = {good}:Greeting\nBroken = {broken}:Broken'
+    )
+    mixed = CapabilityNamespace(entry_points='pydantic_ai_tests.mixed')
+
+    schema = str(AgentSpec.model_json_schema_with_capabilities(capability_namespace=mixed))
+    assert 'Greeting' in schema
+    assert 'Broken' not in schema
+    with pytest.raises(ValueError, match="Capability 'Broken' could not be loaded from `ns_ep_broken:Broken`"):
+        Agent.from_spec(_spec('Broken'), capability_namespace=mixed)
+
+    # A target the caller wrote still fails schema generation.
+    with pytest.raises(ValueError, match="Capability 'Broken' could not be loaded"):
+        AgentSpec.model_json_schema_with_capabilities(
+            capability_namespace=CapabilityNamespace(names={'Broken': f'{broken}:Broken'})
+        )
+
+
 def test_entry_points_with_two_targets_for_one_name_raise(write_module: ModuleWriter, tmp_path: Path):
     for dist, module in [('first', 'ns_ep_first'), ('second', 'ns_ep_second')]:
         _capability_module(write_module, module)
-        dist_info = tmp_path / f'ns_{dist}-0.0.0.dist-info'
-        dist_info.mkdir()
-        (dist_info / 'METADATA').write_text(f'Metadata-Version: 2.1\nName: ns-{dist}\nVersion: 0.0.0\n')
-        (dist_info / 'entry_points.txt').write_text(f'[pydantic_ai_tests.clash]\nGreeting = {module}:Greeting\n')
-    importlib.invalidate_caches()
+        _install_entry_points(tmp_path, f'ns_{dist}', 'pydantic_ai_tests.clash', f'Greeting = {module}:Greeting')
 
     # Installed packages fill this tier, so the clash breaks only a spec that uses the name.
     clashing = CapabilityNamespace(entry_points='pydantic_ai_tests.clash')
@@ -265,15 +283,6 @@ def test_modules_with_two_classes_for_one_name_raise(write_module: ModuleWriter)
 
     with pytest.raises(ValueError, match="Two different capabilities are named 'Greeting' in `modules`"):
         get_capability_registry(namespace=CapabilityNamespace(modules=[first, second]))
-
-
-def _install_entry_points(tmp_path: Path, dist: str, group: str, entries: str) -> None:
-    """Install a distribution whose metadata registers `entries` in the entry point `group`."""
-    dist_info = tmp_path / f'{dist}-0.0.0.dist-info'
-    dist_info.mkdir()
-    (dist_info / 'METADATA').write_text(f'Metadata-Version: 2.1\nName: {dist}\nVersion: 0.0.0\n')
-    (dist_info / 'entry_points.txt').write_text(f'[{group}]\n{entries}\n')
-    importlib.invalidate_caches()
 
 
 def test_higher_tiers_override_lower_ones_and_built_ins(write_module: ModuleWriter, tmp_path: Path):

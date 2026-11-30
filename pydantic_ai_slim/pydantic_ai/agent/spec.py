@@ -196,8 +196,9 @@ class AgentSpec(BaseModel):
         Returns:
             A dictionary representing the JSON schema.
         """
+        registry = get_capability_registry(custom_capability_types, capability_namespace)
         capability_schema_types = _build_capability_schema_types(
-            get_capability_registry(custom_capability_types, capability_namespace)
+            registry.loadable() if isinstance(registry, _CapabilityRegistry) else registry
         )
 
         # Build a schema-only model with the resolved capability union.
@@ -284,7 +285,8 @@ class CapabilityNamespace:
     tiers that has it, in this order: `types`, `names`, `entry_points`, `modules`, then the built-in
     capabilities. A higher tier therefore deliberately overrides a lower one, including a built-in,
     while two different classes for one name within a single tier raise an error: for
-    `entry_points`, which installed packages fill, only when a spec uses that name.
+    `entry_points`, which installed packages fill, only when a spec uses that name, as does an
+    installed entry point that fails to load. Neither appears in the generated JSON schema.
 
     `names` and `entry_points` only point at a `module:attribute` target, and nothing is imported
     until a spec actually uses that name. `modules` are imported when the namespace is used, since
@@ -326,8 +328,10 @@ class _CapabilityRegistry(Mapping[str, 'type[AbstractCapability[Any]]']):
     skip it, but looking it up raises the clash.
     """
 
-    def __init__(self, entries: dict[str, _Target]) -> None:
+    def __init__(self, entries: dict[str, _Target], installed: frozenset[str] = frozenset()) -> None:
         self._entries = entries
+        # Names whose entry comes from an installed entry point, which the caller did not write.
+        self._installed = installed
 
     def __getitem__(self, name: str) -> type[AbstractCapability[Any]]:
         entry = self._entries[name]
@@ -347,6 +351,21 @@ class _CapabilityRegistry(Mapping[str, 'type[AbstractCapability[Any]]']):
 
     def __len__(self) -> int:
         return sum(1 for _ in self)
+
+    def loadable(self) -> dict[str, type[AbstractCapability[Any]]]:
+        """Every capability, imported, for the JSON schema.
+
+        An installed entry point that fails to load is left out, like a clash: it raises only when a spec
+        uses its name. A target the caller wrote still raises here.
+        """
+        loaded: dict[str, type[AbstractCapability[Any]]] = {}
+        for name in self:
+            try:
+                loaded[name] = self[name]
+            except ValueError:
+                if name not in self._installed:
+                    raise
+        return loaded
 
 
 def _validate_capability_type(cls: object) -> type[AbstractCapability[Any]]:
@@ -448,24 +467,25 @@ def get_capability_registry(
             '`modules`',
         )
     )
+    installed: frozenset[str] = frozenset()
     if namespace.entry_points is not None:
-        entries.update(
-            _named_tier(
-                # `module:attr` without any `[extras]` suffix, which `EntryPoint.load()` ignores too.
-                [
-                    # An entry point can name a bare module, which then fails as "not a capability".
-                    # typeshed types `attr` as `str`, but it is `None` for a bare module.
-                    (ep.name, f'{ep.module}:{ep.attr}' if ep.attr else ep.module)
-                    for ep in importlib.metadata.entry_points(group=namespace.entry_points)
-                ],
-                f'the `{namespace.entry_points}` entry points',
-                # Installed packages fill this tier, not the caller, so a clash breaks only specs that use the name.
-                lazy=True,
-            )
+        entry_point_tier = _named_tier(
+            # `module:attr` without any `[extras]` suffix, which `EntryPoint.load()` ignores too.
+            [
+                # An entry point can name a bare module, which then fails as "not a capability".
+                # typeshed types `attr` as `str`, but it is `None` for a bare module.
+                (ep.name, f'{ep.module}:{ep.attr}' if ep.attr else ep.module)
+                for ep in importlib.metadata.entry_points(group=namespace.entry_points)
+            ],
+            f'the `{namespace.entry_points}` entry points',
+            # Installed packages fill this tier, not the caller, so a clash breaks only specs that use the name.
+            lazy=True,
         )
+        entries.update(entry_point_tier)
+        installed = frozenset(entry_point_tier.keys() - namespace.names.keys() - types.keys())
     entries.update(namespace.names)
     entries.update(types)
-    return _CapabilityRegistry(entries)
+    return _CapabilityRegistry(entries, installed)
 
 
 class CapabilitySpecContext:
