@@ -280,8 +280,9 @@ class DurableRunContext(RunContext[AgentDepsT]):
             return event
         raise UserError(
             'Emitting events inside a durable unit that runs outside the run is only supported from a tool call or '
-            "a capability durable operation, whose result carries them to the run, and not for an event that's "
-            'dispatched immediately. Emit events from capability hooks instead.'
+            'a capability durable operation that a durability capability runs, whose result carries them to the '
+            "run, and not for an event that's dispatched immediately or from a deprecated wrapper agent's units. "
+            'Emit events from capability hooks instead.'
         )
 
     @classmethod

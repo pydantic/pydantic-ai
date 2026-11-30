@@ -400,7 +400,8 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             payload = await _call_child_workflow(
                 call_tool_workflow, args, ctx=ctx, timeout=config.get('workflow_timeout_sec')
             )
-            return await self._recorded_tool_result(payload, ctx)
+            # The child workflow rebuilds its run context, so its tool delivered no events live here.
+            return await self._recorded_tool_result(payload, ctx, run_here=set())
 
         self._child_workflow_toolsets[toolset_id] = DurableFunctionToolset(
             toolset,

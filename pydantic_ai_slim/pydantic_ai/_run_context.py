@@ -33,6 +33,7 @@ from ._enqueue import (
     PendingMessagePriority,
     PendingMessageQueue,
     QueueChangeMethod,
+    delivers_unit_events_live,
     hand_built_capability_speech,
     recorded_unit_side_effects,
     remove_pending,
@@ -1114,7 +1115,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # Attribution is stamped on the event in place (never on a copy): listeners of an immediately dispatched
         # decision event mutate the dispatched object, and the emitter must be able to read those
         # decisions off its own reference as well as off the returned one.
-        if self._record_in_durable_unit(event, attributed=True):
+        # Inside a durable unit the event is recorded for replays, and still delivered live when the unit's body runs
+        # where its container waits, as outside durable execution.
+        if self._record_in_durable_unit(event, attributed=True) and not delivers_unit_events_live():
             return event
         await self._publish_event(event)
         return event
@@ -1124,8 +1127,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
     ) -> bool:
         """Record an event emitted through a durable unit's own context in the unit's result, returning whether it did.
 
-        The container publishes it when it gets the result, on the first run and on every replay alike, so it
-        reaches the run's event stream once per recorded result. Only the unit's own guarded context records: a
+        The container publishes it when it gets the result, unless the body ran in the container's process and
+        already delivered it live, so it reaches the run's event stream once per recorded result, on the first run and
+        on every replay alike. Only the unit's own guarded context records: a
         sub-agent run inside the unit emits into its own stream as before. An event dispatched immediately isn't
         recorded: its listeners have to decide before `emit` returns, which a recording can't wait for.
 

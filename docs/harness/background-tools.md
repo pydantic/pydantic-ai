@@ -211,8 +211,9 @@ the agent's message history.
 
 With DBOS, put durable work in an explicit DBOS step and call that step from the background tool.
 
-Do not call `ctx.enqueue()` inside a durable activity or task. Its messages cannot be restored during
-replay.
+A background tool's `ctx.enqueue()` inside its durable activity, step or task is carried in that unit's
+recorded result and queued when the tool finishes, on replay too, not while it runs. Other durable units,
+such as an `event_stream_handler`'s, still refuse it.
 
 ## API
 

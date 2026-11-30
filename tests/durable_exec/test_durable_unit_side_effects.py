@@ -7,11 +7,13 @@ or a Temporal replay does.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+import anyio
 import pytest
 
 from pydantic_ai import Agent, AgentRunResultEvent, AgentStreamEvent, RunContext
@@ -44,6 +46,8 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
+
+from .._timeouts import READINESS_WAIT_TIMEOUT
 
 
 @dataclass(kw_only=True)
@@ -189,7 +193,9 @@ async def test_replay_applies_recorded_enqueue_and_emit_like_the_first_run():
         [('tool-return', 'synced'), ('user-prompt', 'Sync finished. Summarize the diff for the user.')],
         [('text', 'summarized')],
     ]
-    # The event is attributed to the tool call, and reaches the stream before the tool's result.
+    # The event is attributed to the tool call, and reaches the stream once, before the tool's result: live, as the
+    # body ran here, and not again from the recorded result.
+    assert _event_shape(first_events).count((2, 2, 'call-1')) == 1
     progress_at = _event_shape(first_events).index((2, 2, 'call-1'))
     result_at = next(i for i, event in enumerate(first_events) if isinstance(event, FunctionToolResultEvent))
     assert progress_at < result_at
@@ -209,6 +215,49 @@ async def test_replay_applies_recorded_enqueue_and_emit_like_the_first_run():
     assert replay.requests == []
     assert _shape(replay_messages) == _shape(first_messages)
     assert _event_shape(replay_events) == _event_shape(first_events)
+
+
+async def test_unit_body_running_in_process_delivers_events_live_on_the_first_run():
+    """A unit body the engine runs in the run's process, like a DBOS step, delivers its events while it runs.
+
+    The tool waits for the stream's consumer to have seen its event before it returns, so a run that held the
+    event back until the unit completed would never finish. A replay emits the recorded event, once.
+    """
+    journal: dict[tuple[str, int], object] = {}
+    seen_live = asyncio.Event()
+    tool_runs: list[str] = []
+
+    def build() -> Agent[None, str]:
+        agent = Agent(TestModel(), name='live', capabilities=[JournalDurability(journal)])
+
+        @agent.tool
+        async def report(ctx: RunContext[None]) -> str:
+            tool_runs.append('report')
+            await ctx.emit(SyncProgress(done=1, total=1))
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await seen_live.wait()
+            return 'reported'
+
+        return agent
+
+    async def run(agent: Agent[None, str]) -> list[AgentStreamEvent]:
+        events: list[AgentStreamEvent] = []
+        async with agent.run_stream_events('Report') as stream:
+            async for event in stream:
+                if isinstance(event, SyncProgress):
+                    seen_live.set()
+                if not isinstance(event, AgentRunResultEvent):
+                    events.append(event)
+        return events
+
+    first = await run(build())
+    replayed = await run(build())
+
+    assert tool_runs == ['report']
+    assert [event for event in first if isinstance(event, SyncProgress)] == [
+        SyncProgress(done=1, total=1, tool_call_id='pyd_ai_tool_call_id__report', tool_name='report')
+    ]
+    assert _event_shape(replayed) == _event_shape(first)
 
 
 async def test_recovery_after_a_crash_keeps_the_enqueued_message_exactly_once():

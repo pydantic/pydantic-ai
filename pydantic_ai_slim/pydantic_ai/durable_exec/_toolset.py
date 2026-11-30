@@ -544,7 +544,7 @@ def tool_call_side_effects(result: CallToolResult) -> UnitSideEffects | None:
     return result.side_effects if isinstance(result, _CarriesSideEffects) else None
 
 
-async def apply_unit_side_effects(ctx: RunContext[Any], effects: UnitSideEffects | None) -> None:
+async def apply_unit_side_effects(ctx: RunContext[Any], effects: UnitSideEffects | None, *, run_here: set[str]) -> None:
     """Queue the messages and emit the events a durable unit's recorded result carries, in container code.
 
     Called with the result of every unit that records them, on the first run and on every replay alike, so
@@ -552,13 +552,19 @@ async def apply_unit_side_effects(ctx: RunContext[Any], effects: UnitSideEffects
     the order the unit made them, before the unit's result is returned or raised: a tool that enqueues and
     then raises `ModelRetry` still delivers its message, as it would outside durable execution. A message
     goes through `ctx` as the unit's own call would have, so it's held to the calling capability's
-    authority. An event the unit already checked and attributed is published as it is; one from a context
-    rebuilt outside the run is checked and attributed through `ctx` first.
+    authority.
+
+    `run_here` holds the executions of unit bodies that ran in this process during the call (see
+    `unit_bodies_run_here`). Such a body delivered its events live, so they aren't emitted again. Otherwise an
+    event the unit already checked and attributed is published as it is, and one from a context rebuilt
+    outside the run is checked and attributed through `ctx` first.
     """
     if effects is None:
         return
     for pending in effects.enqueued:
         ctx._queue_pending(pending)  # pyright: ignore[reportPrivateUsage]
+    if effects.execution_id in run_here:
+        return
     for event in effects.emitted:
         if effects.events_attributed:
             await ctx._publish_event(event)  # pyright: ignore[reportPrivateUsage]

@@ -516,8 +516,8 @@ Gotchas:
 - The run waits for pending tools; a pause or early stop cancels them. Async tools must honour
   cancellation; sync tools cannot be interrupted.
 - Delivered results skip tool-result/tool-error hooks; an unexpected tool failure shows the model only the error type.
-- Sequential tools and realtime sessions run normally. Do not call `ctx.enqueue()` inside a durable
-  activity.
+- Sequential tools and realtime sessions run normally. A tool's `ctx.enqueue()` inside its durable
+  activity, step or task is queued when the tool finishes (on replay too), not while it runs.
 
 ## See also
 

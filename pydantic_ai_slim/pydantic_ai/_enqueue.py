@@ -580,6 +580,14 @@ class UnitSideEffects:
     A unit whose context was rebuilt outside the run can't, so the container does it when it emits them.
     """
 
+    execution_id: str = field(default_factory=lambda: str(uuid7()))
+    """The execution of the unit's body that recorded these.
+
+    A body that runs in the container's own process delivers its events live, as outside durable execution, and
+    the container skips emitting them again for the execution it saw run (see `unit_bodies_run_here`). A replayed
+    result names an execution that didn't run here, so its events are emitted from the recording.
+    """
+
     def __bool__(self) -> bool:
         return bool(self.enqueued or self.emitted)
 
@@ -608,6 +616,38 @@ def recording_unit_side_effects() -> Generator[UnitSideEffects]:
 def recorded_unit_side_effects() -> UnitSideEffects | None:
     """The side effects the durable unit running now records in its result, or `None` outside such a unit."""
     return _UNIT_SIDE_EFFECTS.get()
+
+
+_UNIT_BODIES_RUN_HERE: ContextVar[set[str] | None] = ContextVar('pydantic_ai.unit_bodies_run_here', default=None)
+
+
+@contextmanager
+def unit_bodies_run_here() -> Generator[set[str]]:
+    """Collect, around a call to a durable unit, the executions of its body that ran in this process and context.
+
+    Only a body the engine runs where it can see this scope, such as a DBOS step or a Prefect task, adds itself;
+    a replayed result, a cache hit, or a body that runs on another worker, like a Temporal activity, doesn't.
+    """
+    run_here: set[str] = set()
+    token = _UNIT_BODIES_RUN_HERE.set(run_here)
+    try:
+        yield run_here
+    finally:
+        _UNIT_BODIES_RUN_HERE.reset(token)
+
+
+def delivers_unit_events_live() -> bool:
+    """Whether the durable unit body running now runs where its container waits, so it delivers its events live.
+
+    When it does, the body's execution is marked as run here, so the container doesn't emit its recorded events
+    again. Otherwise the events are only recorded, and the container emits them when it gets the result.
+    """
+    effects = _UNIT_SIDE_EFFECTS.get()
+    run_here = _UNIT_BODIES_RUN_HERE.get()
+    if effects is None or run_here is None:
+        return False
+    run_here.add(effects.execution_id)
+    return True
 
 
 class EnqueueGuard(list[PendingMessage]):

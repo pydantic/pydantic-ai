@@ -57,8 +57,9 @@ class TemporalRunContext(DurableRunContext[AgentDepsT]):
             return event
         raise UserError(
             'Emitting events inside a Temporal activity is only supported from a tool call or a capability '
-            "durable operation, whose result carries them to the workflow, and not for an event that's "
-            'dispatched immediately. Emit events from capability hooks, which run in the workflow, instead.'
+            'durable operation that `TemporalDurability` runs, whose result carries them to the workflow, and '
+            "not for an event that's dispatched immediately or from the deprecated `TemporalAgent`'s activities. "
+            'Emit events from capability hooks, which run in the workflow, instead.'
         )
 
     @classmethod
