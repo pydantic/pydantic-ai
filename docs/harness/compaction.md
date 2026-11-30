@@ -851,6 +851,8 @@ The recommended default is `TieredCompaction`; the other strategies below work s
 
 ::: pydantic_ai_harness.compaction.pin
 
+::: pydantic_ai_harness.compaction.PinnedPart
+
 ::: pydantic_ai_harness.compaction.PinSource
 
 ::: pydantic_ai_harness.compaction.is_pinned
