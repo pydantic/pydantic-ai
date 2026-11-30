@@ -3,7 +3,9 @@ from __future__ import annotations
 import warnings
 from abc import ABC
 from collections import Counter
-from collections.abc import AsyncIterable, Awaitable, Callable, Collection, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Collection, Generator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import datetime
 from itertools import chain
@@ -234,6 +236,24 @@ class _LoweredInstructionSource(Generic[AgentDepsT]):
     own: bool = True
     """Whether the block includes the capability's own `get_instructions()`, which an overriding wrapper or container
     replaces; its toolsets' instructions are always included."""
+
+
+_history_processed: ContextVar[bool] = ContextVar('pydantic_ai.capabilities.history_processed', default=False)
+"""Whether the request step's `before_model_request` phase is running after its history was already processed.
+
+Set by a step that ran `process_history` itself (a capability's own, or a container's that overrides it), so the
+default `before_model_request` of a container under it dispatches only its children's `before_model_request`, rather
+than their full steps, which would process the history a second time.
+"""
+
+
+@contextmanager
+def _history_processing(*, done: bool) -> Generator[None]:
+    token = _history_processed.set(done)
+    try:
+        yield
+    finally:
+        _history_processed.reset(token)
 
 
 _warned_replaced_instructions: set[str] = set()
@@ -1361,7 +1381,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
             ctx.messages[:] = messages
             # This capability's own `before_model_request` may still append to history the deprecated way.
             keep_mirroring(previous, request_context)
-        return await self.before_model_request(ctx, request_context)
+        with _history_processing(done=True):
+            return await self.before_model_request(ctx, request_context)
 
     async def before_model_request(
         self,

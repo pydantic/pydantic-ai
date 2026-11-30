@@ -46,6 +46,8 @@ from .abstract import (
     WrapRunHandler,
     WrapToolExecuteHandler,
     WrapToolValidateHandler,
+    _history_processed,  # pyright: ignore[reportPrivateUsage]
+    _history_processing,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
 )
@@ -514,7 +516,8 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         if type(self).process_history is WrapperCapability.process_history:
             # The wrapped capabilities' steps run where `before_model_request` delegates to them, so a wrapper that
             # overrides only `before_model_request` keeps their processing where its `super()` call is.
-            return await self.before_model_request(ctx, request_context)
+            with _history_processing(done=False):
+                return await self.before_model_request(ctx, request_context)
         # A wrapper that processes the history itself runs its own `process_history`, then `before_model_request`.
         return await super()._before_model_request_step(ctx, request_context)
 
@@ -523,7 +526,7 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
-        if type(self).process_history is WrapperCapability.process_history:
+        if type(self).process_history is WrapperCapability.process_history and not _history_processed.get():
             return await self.wrapped._before_model_request_step(ctx, request_context)
         return await self.wrapped.before_model_request(ctx, request_context)
 

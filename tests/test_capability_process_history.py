@@ -288,6 +288,53 @@ async def test_a_combination_processing_the_history_itself_runs_its_childrens_pr
     assert texts(result.all_messages()) == ['HI', 'ONE', 'done']
 
 
+@pytest.mark.parametrize('outer', ['wrapper', 'combination'])
+@pytest.mark.parametrize('inner', ['wrapper', 'combination'])
+async def test_a_container_processing_the_history_itself_runs_nested_processors_once(outer: str, inner: str):
+    """Processors under a plain container inside one that overrides `process_history` run once per step.
+
+    The outer container's `super().process_history()` already ran them, so its children's `before_model_request`
+    phase doesn't process the history again.
+    """
+    log: list[str] = []
+    nested: AbstractCapability[Any] = (
+        WrapperCapability(Logged('one', log)) if inner == 'wrapper' else CombinedCapability([Logged('one', log)])
+    )
+    capability: AbstractCapability[Any] = (
+        KeepLast(nested) if outer == 'wrapper' else WrapperCapability(Shouting([nested]))
+    )
+    await Agent(recording([]), capabilities=[capability]).run('hi')
+
+    assert [entry.split(' ')[0] for entry in log] == ['one.process_history', 'one.before_model_request']
+
+
+@dataclass
+class RunsAnAgent(AbstractCapability[Any]):
+    """Runs another agent from its `before_model_request`, which comes after its own history processing."""
+
+    agent: Agent[None, str]
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        await self.agent.run('inner')
+        return request_context
+
+
+async def test_an_agent_run_from_a_hook_processes_its_own_history():
+    """A run started from a hook, after the outer step processed its history, still processes the inner history."""
+    log: list[str] = []
+    inner = Agent(recording([]), capabilities=[WrapperCapability(Logged('inner', log))])
+    await Agent(recording([]), capabilities=[Logged('outer', log), RunsAnAgent(inner)]).run('hi')
+
+    assert [entry.split(' ')[0] for entry in log] == [
+        'outer.process_history',
+        'outer.before_model_request',
+        'inner.process_history',
+        'inner.before_model_request',
+    ]
+
+
 async def test_processed_history_is_written_back_as_returned():
     """The messages a processor returns are what's sent and what the history holds, new objects and all.
 
