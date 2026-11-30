@@ -75,7 +75,7 @@ def operation_span(operation: Operation, workspace: WorkspaceBackend) -> Abstrac
     # By identity: each run publishes a new value, so a run started inside this one is never taken for it.
     if (traced_run := ambient_traced_run()) is not None and _opened_by.get() is traced_run:
         return nullcontext(INVALID_SPAN)
-    return _span(operation, backend=workspace, missing_is_answer=operation in _LOOKUPS, id_is_content=True)
+    return _span(operation, backend=workspace, missing_is_answer=operation in _LOOKUPS)
 
 
 def acquire_span(action: Literal['create', 'attach'], backend: WorkspaceBackend) -> AbstractContextManager[Span]:
@@ -113,7 +113,7 @@ def set_command(span: Span, command: WorkspaceCommand) -> None:
 
 
 def captures_content() -> bool:
-    """Whether the calling run records content, such as a path, a command or a workspace's id."""
+    """Whether the calling run records content, such as a file path or a command."""
     return (traced_run := ambient_traced_run()) is not None and traced_run.include_content
 
 
@@ -124,13 +124,8 @@ def _span(
     attributes: Mapping[str, AttributeValue] | None = None,
     backend: WorkspaceBackend | None = None,
     missing_is_answer: bool = False,
-    id_is_content: bool = False,
 ) -> Generator[Span]:
-    """Open `workspace {name}`, naming the environment it ran in when given `backend`.
-
-    With `id_is_content`, the environment's id is recorded only when the run captures content: a
-    `Workspace` call can reach a local directory, whose path names the OS user, or an SSH destination.
-    """
+    """Open `workspace {name}`, naming the environment it ran in when given `backend`."""
     token = _opened_by.set(ambient_traced_run())
     missing: FileNotFoundError | None = None
     try:
@@ -139,7 +134,7 @@ def _span(
             traced = backend if span.is_recording() else None
             if traced is not None:
                 # Read at the start: a failed attach may drop the ref it was given.
-                span.set_attributes(_ref_attributes(traced.ref, id_is_content=id_is_content))
+                span.set_attributes(_ref_attributes(traced.ref))
             try:
                 yield span
             except FileNotFoundError as error:
@@ -151,16 +146,14 @@ def _span(
             finally:
                 if traced is not None:
                     # Read at the end too: a lazy backend creates its environment during its first operation.
-                    span.set_attributes(_ref_attributes(traced.ref, id_is_content=id_is_content))
+                    span.set_attributes(_ref_attributes(traced.ref))
     finally:
         _opened_by.reset(token)
     if missing is not None:
         raise missing
 
 
-def _ref_attributes(ref: WorkspaceRef | None, *, id_is_content: bool = False) -> dict[str, AttributeValue]:
+def _ref_attributes(ref: WorkspaceRef | None) -> dict[str, AttributeValue]:
     if ref is None:
         return {}
-    if id_is_content and not captures_content():
-        return {'pydantic_ai.workspace.provider': ref.provider}
     return {'pydantic_ai.workspace.provider': ref.provider, 'pydantic_ai.workspace.id': ref.id}

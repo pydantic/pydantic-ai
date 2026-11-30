@@ -465,9 +465,11 @@ Agent.instrument_all(instrumentation_settings)
 
 ### Excluding prompts and completions
 
-For privacy and security reasons, you may want to monitor your agent's behavior and performance without exposing sensitive user data or proprietary prompts in your observability platform. Pydantic AI allows you to exclude the actual content from telemetry while preserving the structural information needed for debugging and monitoring.
+With `include_content=False`, traces leave out the data that passes through a run: prompts, model responses, tool arguments and results, and the file paths and commands on [workspace spans](#workspace-spans). Exceptions on agent run, model request, model request attempt and tool spans keep only their type, since their message can quote that data.
 
-When `include_content=False` is set, Pydantic AI will exclude sensitive content from telemetry, including user prompts and model completions, tool call arguments and responses, and any other message content. Exceptions recorded on agent run, model request, model request attempt and tool spans keep only their type, since their message and stack trace can quote that content. It doesn't apply to [run metadata](agent.md#run-metadata), spans of your own, or request and response bodies captured by [`instrument_httpx(capture_all=True)`](#monitoring-http-requests).
+Traces still record how the run is set up, such as model and tool names, token counts and the workspace id. A workspace id can be a local directory path or an SSH destination such as `dev@build-box:/srv/app`, so it can contain a user name. To remove values like these, use [Logfire scrubbing](https://logfire.pydantic.dev/docs/how-to-guides/scrubbing/).
+
+The setting doesn't cover [run metadata](agent.md#run-metadata), spans of your own, or request and response bodies captured by [`instrument_httpx(capture_all=True)`](#monitoring-http-requests).
 
 ```python {title="excluding_sensitive_content.py"}
 from pydantic_ai import Agent
@@ -480,8 +482,6 @@ agent = Agent('{{ openai:medium }}', capabilities=[Instrumentation(settings=inst
 # or to instrument all agents:
 Agent.instrument_all(instrumentation_settings)
 ```
-
-This setting is particularly useful in production environments where compliance requirements or data sensitivity concerns make it necessary to limit what content is sent to your observability platform.
 
 ### Excluding model request parameters
 
@@ -553,7 +553,7 @@ The run's own instrumentation decides what is traced and whether content is reco
 | Attribute | Value |
 |-----------|-------|
 | `pydantic_ai.workspace.provider` | The kind of workspace the call reached, such as `local` or `docker` |
-| `pydantic_ai.workspace.id` | Which workspace it reached. On `workspace {operation}`, only with `include_content=True`: for a local or SSH workspace it is a directory path or SSH destination, which can name the OS user. The run span records the run's workspace id regardless of `include_content`, so this keeps it off the operation spans only. Always on `workspace create`, `workspace attach` and `workspace destroy`, where it is the sandbox's id; a failed `workspace create` still names the sandbox it tried to create, if the backend had named it |
+| `pydantic_ai.workspace.id` | Which workspace it reached: a sandbox's id, a local directory path or an SSH destination. Recorded with `include_content=False` too. A failed `workspace create` names the sandbox it tried to create, if the backend had named it |
 | `process.exit.code` | On `workspace run`. A non-zero exit leaves the status unset |
 | `process.command_args` or `process.command_line` | On `workspace run`, only with `include_content=True`. `env` is never recorded |
 | `pydantic_ai.workspace.command.step` | On a shell command behind a file operation: what it does, such as `stat` or `read_chunk`. Its text is never recorded, as it can carry file contents |
