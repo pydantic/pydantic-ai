@@ -1227,7 +1227,9 @@ def open_model_request_span(
             # Populating attributes inside the try keeps the capture token scoped even when
             def record_failed_request() -> None:
                 """Record the request when the response never arrives, so a refusal is readable."""
-                if prepared_request_context is None or not span.is_recording():
+                # `finish` already recorded the request alongside the response; a later hook
+                # failing must not replace the response schema with the request-only one.
+                if record_metrics is not None or prepared_request_context is None or not span.is_recording():
                     return
                 settings.handle_failed_request(
                     list(prepared_request_context.messages),
