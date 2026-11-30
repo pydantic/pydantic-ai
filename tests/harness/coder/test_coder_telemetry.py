@@ -111,37 +111,49 @@ async def test_a_coder_run_records_coder_with_its_members(tmp_path: Path) -> Non
 async def test_a_coder_run_without_content_records_only_chosen_ids(tmp_path: Path) -> None:
     capabilities = await _recorded_capabilities(tmp_path, include_content=False)
 
-    assert list(capabilities) == snapshot(
-        [
-            'pydantic_ai.capabilities.Instrumentation',
-            'pydantic_ai.capabilities.ToolSearch',
-            'pydantic_ai_harness.coder.Coder',
-            'pydantic_ai.capabilities.LocalWorkspace',
-        ]
-    )
-    assert capabilities['pydantic_ai_harness.coder.Coder'][0].get('members') == snapshot(
+    # The whole record, so a run-assigned `id` on any entry would show up here.
+    assert capabilities == snapshot(
         {
-            'pydantic_ai.capabilities.AbstractCapability': [
-                {'id': 'coder_instructions', 'defer_loading': False, 'active': True}
+            'pydantic_ai.capabilities.Instrumentation': [
+                {'id': 'instrumentation', 'defer_loading': False, 'active': True}
             ],
-            'pydantic_ai_harness.file_system.FileSystem': [
+            'pydantic_ai.capabilities.ToolSearch': [{'id': 'tool_search', 'defer_loading': False, 'active': True}],
+            'pydantic_ai_harness.coder.Coder': [
                 {
                     'defer_loading': False,
                     'active': True,
                     'members': {
-                        'pydantic_ai_harness.announce_working_directory.AnnounceWorkingDirectory': [
-                            {'id': 'announce_working_directory', 'defer_loading': False, 'active': True}
-                        ]
+                        'pydantic_ai.capabilities.AbstractCapability': [
+                            {'id': 'coder_instructions', 'defer_loading': False, 'active': True}
+                        ],
+                        'pydantic_ai_harness.file_system.FileSystem': [
+                            {
+                                'defer_loading': False,
+                                'active': True,
+                                'members': {
+                                    'pydantic_ai_harness.announce_working_directory.AnnounceWorkingDirectory': [
+                                        {'id': 'announce_working_directory', 'defer_loading': False, 'active': True}
+                                    ]
+                                },
+                            }
+                        ],
+                        'pydantic_ai_harness.shell.Shell': [{'defer_loading': False, 'active': True}],
+                        'pydantic_ai_harness.repo_context.RepoContext': [{'defer_loading': False, 'active': True}],
+                        'pydantic_ai_harness.sub_agents.SubAgents': [
+                            {'id': 'sub_agents', 'defer_loading': False, 'active': True}
+                        ],
+                        'pydantic_ai_harness.compaction.ClearToolResults': [{'defer_loading': False, 'active': True}],
+                        'pydantic_ai_harness.tool_output_limits.ToolOutputLimits': [
+                            {'id': 'coder_tool_output_limits', 'defer_loading': False, 'active': True}
+                        ],
+                        'pydantic_ai_harness.repair_tool_arguments.RepairToolArguments': [
+                            {'defer_loading': False, 'active': True}
+                        ],
                     },
                 }
             ],
-            'pydantic_ai_harness.shell.Shell': [{'defer_loading': False, 'active': True}],
-            'pydantic_ai_harness.repo_context.RepoContext': [{'defer_loading': False, 'active': True}],
-            'pydantic_ai_harness.sub_agents.SubAgents': [{'id': 'sub_agents', 'defer_loading': False, 'active': True}],
-            'pydantic_ai_harness.compaction.ClearToolResults': [{'defer_loading': False, 'active': True}],
-            'pydantic_ai_harness.tool_output_limits.ToolOutputLimits': [
-                {'id': 'coder_tool_output_limits', 'defer_loading': False, 'active': True}
+            'pydantic_ai.capabilities.LocalWorkspace': [
+                {'id': 'local_workspace', 'defer_loading': False, 'active': True}
             ],
-            'pydantic_ai_harness.repair_tool_arguments.RepairToolArguments': [{'defer_loading': False, 'active': True}],
         }
     )
