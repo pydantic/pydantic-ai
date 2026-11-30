@@ -933,7 +933,9 @@ async def test_temporal_run_cancelled_by_signal_loses_streamed_partial_by_defaul
     marker, so none is recorded, and it schedules the model activity with the same input (its parameters and deps)
     and no header, so the activity fails on the cancellation as before rather than returning what it streamed. The
     history can't show that last part: the workflow completes before the activity learns of the cancellation, from the
-    response to a heartbeat up to 24 seconds later, after which nothing is recorded.
+    response to a heartbeat up to 24 seconds later, after which nothing is recorded. The `unmarked` case of
+    `test_temporal_marked_stream_activity_keeps_partial_only_for_a_requested_cancel` runs the activity without the
+    header and pins it.
     """
     messages, history = await _run_partial_cancellation_workflow(client, by_signal=True, opted_in=False)
 
@@ -973,22 +975,26 @@ async def test_temporal_workflow_cancel_keeps_streamed_partial_response(client: 
 
 
 @pytest.mark.parametrize(
-    'details',
+    ('details', 'marked'),
     [
-        pytest.param(ActivityCancellationDetails(cancel_requested=True, timed_out=True), id='heartbeat-timeout'),
-        pytest.param(ActivityCancellationDetails(cancel_requested=True, worker_shutdown=True), id='worker-shutdown'),
-        pytest.param(ActivityCancellationDetails(cancel_requested=True, paused=True), id='paused'),
-        pytest.param(ActivityCancellationDetails(cancel_requested=True, reset=True), id='reset'),
-        pytest.param(ActivityCancellationDetails(cancel_requested=True), id='cancel-requested'),
+        pytest.param(ActivityCancellationDetails(cancel_requested=True, timed_out=True), True, id='heartbeat-timeout'),
+        pytest.param(
+            ActivityCancellationDetails(cancel_requested=True, worker_shutdown=True), True, id='worker-shutdown'
+        ),
+        pytest.param(ActivityCancellationDetails(cancel_requested=True, paused=True), True, id='paused'),
+        pytest.param(ActivityCancellationDetails(cancel_requested=True, reset=True), True, id='reset'),
+        pytest.param(ActivityCancellationDetails(cancel_requested=True), True, id='cancel-requested'),
+        pytest.param(ActivityCancellationDetails(cancel_requested=True), False, id='unmarked'),
     ],
 )
 async def test_temporal_marked_stream_activity_keeps_partial_only_for_a_requested_cancel(
-    details: ActivityCancellationDetails,
+    details: ActivityCancellationDetails, marked: bool
 ) -> None:
     """A streamed model activity marked to keep its partial returns it only for a cancellation the workflow requested.
 
     Ended by a heartbeat timeout, a worker shutting down, a pause or a reset, it still fails, so Temporal retries the
-    attempt, and the run records nothing the attempt streamed. The activity runs in an `ActivityEnvironment`, which
+    attempt, and the run records nothing the attempt streamed. Scheduled without the header, as a run that didn't opt
+    in schedules it, it fails even for a requested cancellation. The activity runs in an `ActivityEnvironment`, which
     sets the cancellation details a real worker reports: reaching a heartbeat timeout or a worker shutdown through a
     worker would take a stalled event loop or a second worker to retry on.
     """
@@ -1012,7 +1018,7 @@ async def test_temporal_marked_stream_activity_keeps_partial_only_for_a_requeste
     _partial_cancellation_activity_started = asyncio.Event()
     env = ActivityEnvironment()
     # The header the workflow schedules an opted-in stream's activity with, as the plugin's interceptor reads it.
-    token = _keeps_partial_mark.set(True)
+    token = _keeps_partial_mark.set(marked)
     try:
         run = asyncio.create_task(env.run(registration, params, None))
     finally:
@@ -1020,7 +1026,7 @@ async def test_temporal_marked_stream_activity_keeps_partial_only_for_a_requeste
     await _partial_cancellation_activity_started.wait()
     env.cancel(cancellation_details=details)
 
-    if details.timed_out or details.worker_shutdown or details.paused or details.reset:
+    if not marked or details.timed_out or details.worker_shutdown or details.paused or details.reset:
         with pytest.raises(asyncio.CancelledError):
             await run
     else:
