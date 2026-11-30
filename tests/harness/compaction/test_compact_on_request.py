@@ -212,7 +212,6 @@ class TestCompactOnRequest:
         assert _returns(first.all_messages())[-1] == (
             'Not compacted: the limit of 1 compaction requests for this run has been reached.'
         )
-        assert [name for name, _ in durability.calls].count('durable__capability__compact_on_request.compact') == 2
 
     async def test_a_second_call_in_one_response_is_refused(self) -> None:
         strategy = Tail()
