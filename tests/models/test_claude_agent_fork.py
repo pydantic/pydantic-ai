@@ -93,6 +93,28 @@ async def test_a_session_that_keeps_no_transcript_leaves_no_fork_point():
     )
 
 
+async def test_new_instructions_replay_the_history_rather_than_fork():
+    """A forked session keeps the system prompt its transcript recorded, so it would ignore the new instructions."""
+    agent, fake = claude_agent(FakeResponse([text('One.')]), FakeResponse([text('Two.')]))
+
+    first = await agent.run('Count.', instructions='Be terse.')
+    await agent.run('Again.', message_history=first.all_messages(), instructions='Be verbose.')
+
+    assert forked_from(fake.sessions[1]) == (None, None)
+    assert [session.system_prompt for session in fake.sessions] == ['Be terse.', 'Be verbose.']
+
+
+async def test_another_conversation_with_the_same_history_doesnt_fork():
+    """Only the conversation that ran a session can fork its transcript, which holds more than the history sent."""
+    agent, fake = claude_agent(FakeResponse([text('One.')]), FakeResponse([text('Two.')]))
+
+    first = await agent.run('Count.')
+    other = [replace(message, conversation_id='other-conversation') for message in first.all_messages()]
+    await agent.run('Again.', message_history=other)
+
+    assert forked_from(fake.sessions[1]) == (None, None)
+
+
 async def test_a_rewind_forks_at_the_answer_it_goes_on_from():
     agent, fake = claude_agent(
         FakeResponse([text('One.')]), FakeResponse([text('Two.')]), FakeResponse([text('Other.')])

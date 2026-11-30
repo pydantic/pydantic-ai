@@ -443,6 +443,8 @@ class _Session:
     messages: AsyncIterator[Message] = field(init=False)
     seen: list[_Message] = field(default_factory=list[_Message])
     """The history of the request the session last answered, followed by its answer once that has ended."""
+    conversation_id: str | None = None
+    """The conversation of the request the session last answered."""
     awaiting_results: list[str] = field(default_factory=list[str])
     """The tool calls of the last response, which wait for their results in the next request."""
     results: dict[str, asyncio.Future[dict[str, JsonValue]]] = field(
@@ -645,6 +647,9 @@ class _ForkPoint:
     message_uuid: str
 
 
+_ForkKey = tuple[str | None, _SessionConfig, str]
+
+
 def _answer_digests(messages: Sequence[_Message]) -> list[tuple[int, str]]:
     """Identifies each prefix of `messages` that ends with an answer, with its length, the way `continuation` compares.
 
@@ -671,25 +676,30 @@ class ClaudeCodeSessions:
     """Replaces the Claude Code process, for tests."""
     user_mcp_servers: dict[str, str] | None = None
     """The user's own MCP servers and claude.ai connectors, by their names in Claude Code's tool names, once found."""
-    fork_points: dict[str, _ForkPoint] = field(default_factory=dict[str, _ForkPoint])
-    """Where this provider's sessions ended an answer, by the digest of the history up to it, oldest first.
+    fork_points: dict[_ForkKey, _ForkPoint] = field(default_factory=dict[_ForkKey, _ForkPoint])
+    """Where this provider's sessions ended an answer, oldest first, by the conversation, the session's config and the
+    digest of the history up to it.
 
     Only sessions this provider started are forked: a fork point read from the history itself could name any of the
-    user's Claude Code sessions.
+    user's Claude Code sessions. A fork is of the same conversation, so another one that sends the same history can't
+    read what Claude Code kept beyond it, and of the same config, as a forked session keeps the system prompt its
+    transcript recorded.
     """
 
-    def remember_fork_point(self, history: Sequence[_Message], point: _ForkPoint) -> None:
-        """Remember where a session's transcript ends with `history`'s last message, an answer."""
-        [*_, (_, digest)] = _answer_digests(history)
-        self.fork_points.pop(digest, None)
-        self.fork_points[digest] = point
+    def remember_fork_point(self, session: _Session, point: _ForkPoint) -> None:
+        """Remember where a session's transcript ends with the last message it has seen, an answer."""
+        [*_, (_, digest)] = _answer_digests(session.seen)
+        key = (session.conversation_id, session.config, digest)
+        self.fork_points.pop(key, None)
+        self.fork_points[key] = point
         while len(self.fork_points) > _MAX_FORK_POINTS:
             del self.fork_points[next(iter(self.fork_points))]
 
-    def _fork_point(self, messages: Sequence[_Message]) -> tuple[_ForkPoint, int] | None:
+    def _fork_point(self, conversation_id: str | None, request: _MessagesRequest) -> tuple[_ForkPoint, int] | None:
         """The latest answer of the history one of this provider's sessions ended, and the history's length to it."""
-        for length, digest in reversed(_answer_digests(messages)):
-            if (point := self.fork_points.get(digest)) is not None:
+        config = _SessionConfig.of(request)
+        for length, digest in reversed(_answer_digests(request.messages)):
+            if (point := self.fork_points.get((conversation_id, config, digest))) is not None:
                 return point, length
         return None
 
@@ -790,9 +800,9 @@ class ClaudeCodeSessions:
         session.offered_servers = [servers[server] for server in allowed]
         return [f'{MCP_PREFIX}{server}' for server in servers if server not in allowed]
 
-    async def _start(self, request: _MessagesRequest) -> _Session:
+    async def _start(self, conversation_id: str | None, request: _MessagesRequest) -> _Session:
         """A new session that has been sent the request: forked from an earlier one's transcript when it can be."""
-        if (found := self._fork_point(request.messages)) is not None:
+        if (found := self._fork_point(conversation_id, request)) is not None:
             point, length = found
             try:
                 return await self._start_session(request, request.messages[length:], fork=point)
@@ -859,10 +869,11 @@ class ClaudeCodeSessions:
         """A session that has just been sent the request. Returns it, and whether it's kept after the response."""
         session = await self._reusable(conversation_id, request)
         if session is None:
-            session = await self._start(request)
+            session = await self._start(conversation_id, request)
         # Claimed before the session is kept, so a concurrent request of the conversation can't take it.
         session.busy = True
         session.seen = list(request.messages)
+        session.conversation_id = conversation_id
         if conversation_id is not None and self.leases and conversation_id not in self.sessions:
             await self._keep(conversation_id, session)
         return session, session in self.sessions.values()
@@ -1002,7 +1013,7 @@ class _TurnStream(httpx2.AsyncByteStream):
         ):
             # A later request that goes on from this answer can fork from it, after this session has gone: only when
             # Claude Code kept the transcript to fork.
-            self._sessions.remember_fork_point(session.seen, turn.fork_point)
+            self._sessions.remember_fork_point(session, turn.fork_point)
 
     async def aclose(self) -> None:
         # A response that didn't end leaves the session mid-turn.
