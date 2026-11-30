@@ -86,10 +86,13 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
     SpecialistCheck(
         name='ui',
         title='UI adapters and local web UI',
-        scope="the UI adapters' client/server trust boundary, Pax's local web control UI and its live-session socket",
+        scope=(
+            "the UI adapters' client/server trust boundary, Pax's local web control UI, its live-session socket "
+            'and its ACP server'
+        ),
         paths=re.compile(
             r'pydantic_ai_slim/pydantic_ai/ui/.*'
-            r'|src/pydantic_ai_pax/(web-ui/.*|pydantic_ai_pax/builtin_plugins/web/.*|pydantic_ai_pax/cli/web\.py'
+            r'|src/pydantic_ai_pax/(web-ui/.*|pydantic_ai_pax/builtin_plugins/web/.*|pydantic_ai_pax/cli/(web|acp)\.py'
             r'|pydantic_ai_pax/runtime/live_registry\.py'
             r'|clai2_web_README\.md|scripts/check_web_assets\.py)'
             r'|docs/(ui/.*|input\.md|web\.md|harness/pax\.md)'
@@ -119,7 +122,7 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
         scope='sandboxes, workspaces, shells, computer use and Code Mode execution boundaries',
         paths=re.compile(
             r'src/pydantic_ai_harness/pydantic_ai_harness/'
-            r'([^/]*_sandbox|docker_container|code_mode|ipython_code_mode|ssh_workspace|shell|computer_use)/.*'
+            r'([^/]*_sandbox|docker_container|code_mode|dynamic_workflow|ipython_code_mode|ssh_workspace|shell|computer_use)/.*'
             r'|src/pydantic_ai_harness/pydantic_ai_harness/_monty_(exec|turns)\.py'
             r'|src/pydantic_ai_harness/pydantic_ai_harness/_smolvm_cli\.py'
             r'|pydantic_ai_slim/pydantic_ai/(workspaces/windows|computer_use)\.py'
