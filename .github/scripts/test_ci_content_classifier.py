@@ -743,15 +743,22 @@ def test_ci_service_images_are_pinned_by_digest():
 
 
 def test_merge_group_cancels_the_run_once_a_job_check_needs_fails():
-    """Each job `check` needs has a companion that cancels a merge group's run once it fails or times out.
+    """Each job `check` needs, directly or not, has a companion that cancels a merge group's run once it fails.
 
-    `check` runs `if: always()`, so it then reports the failure at once instead of after the slowest job.
+    `check` runs `if: always()`, so it then reports the failure at once instead of after the slowest job. A failed
+    job's dependents end skipped, which their companions don't act on, so the jobs they need get one too.
     """
     jobs = _workflow()['jobs']
-    # `classify` gates every job, so its failure skips the rest at once; `harness-integration-changes` only lists
-    # paths; `coverage` runs last, with nothing left to cancel.
-    exempt = {'classify', 'harness-integration-changes', 'coverage'}
-    needed = set(CHECK_JOB_ADAPTER.validate_python(jobs['check'])['needs']) - exempt
+    needed: set[str] = set()
+    pending = list(CHECK_JOB_ADAPTER.validate_python(jobs['check'])['needs'])
+    while pending:
+        name = pending.pop()
+        if name not in needed:
+            needed.add(name)
+            needs = DEPENDENT_JOB_ADAPTER.validate_python(jobs[name]).get('needs', [])
+            pending.extend([needs] if isinstance(needs, str) else needs)
+    # `classify` gates every job, so its failure skips the rest at once.
+    needed.discard('classify')
     companions = {name for name in jobs if name.startswith('cancel-after-')}
     assert companions == {f'cancel-after-{name}' for name in needed}
     for name in sorted(needed):

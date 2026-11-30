@@ -2407,11 +2407,13 @@ jobs:
 
   # A merge group's `check` waits for every job it needs, so a failure would otherwise hold the queue
   # until the slowest job ends, and the queue keeps every build slot until then. Each job `check`
-  # needs has a `cancel-after-` job that cancels the run once it fails or times out in a merge group;
-  # `check` runs `if: always()`, so it then reports the failure at once and the queue rebuilds the
-  # groups behind it. Each matrix job fails fast in a merge group, so its companion acts on the
-  # first failed leg, so a second failure elsewhere shows only on a re-run. These jobs run no
-  # repository code, so they alone hold `actions: write`.
+  # needs, directly or through another job, has a `cancel-after-` job that cancels the run once it
+  # fails or times out in a merge group. `check` runs `if: always()`, so it then reports the failure
+  # at once and the queue rebuilds the groups behind it. A failed job's dependents end skipped, which
+  # their own companions don't act on, so the jobs they need get companions too. Only `classify` has
+  # none: its failure skips every other job. Each matrix job fails fast in a merge group, so its
+  # companion acts on the first failed leg, so a second failure elsewhere shows only on a re-run.
+  # These jobs run no repository code, so they alone hold `actions: write`.
   # A run that is already cancelled skips them. Pull requests skip them and run every job.
 
   cancel-after-quality:
@@ -2588,6 +2590,27 @@ jobs:
     steps: *cancel-steps
 
   # https://github.com/marketplace/actions/alls-green#why used for branch protection checks
+  cancel-after-test-durations-baseline:
+    needs: test-durations-baseline
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-durations-baseline.result == 'failure' || needs.test-durations-baseline.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-harness-integration-changes:
+    needs: harness-integration-changes
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.harness-integration-changes.result == 'failure' || needs.harness-integration-changes.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-coverage:
+    needs: coverage
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.coverage.result == 'failure' || needs.coverage.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
   check:
     if: always()
     needs:
