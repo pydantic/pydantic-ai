@@ -311,9 +311,9 @@ with workflow.unsafe.imports_passed_through():
 # at module import time (e.g. module-level construction of `TemporalAgent`).
 warnings.filterwarnings('ignore', message='`TemporalAgent` is deprecated', category=PydanticAIDeprecationWarning)
 
+# No `xdist_group`: see `temporal_env` in `conftest.py`.
 pytestmark = [
     pytest.mark.vcr,
-    pytest.mark.xdist_group(name='temporal-durability'),
     pytest.mark.filterwarnings(
         'ignore:`TemporalAgent` is deprecated:pydantic_ai._warnings.PydanticAIDeprecationWarning'
     ),
@@ -3984,6 +3984,12 @@ async def test_durability_validates_only_resolved_runtime_capability_layers():
         capabilities=[base_factory, WrapperCapability(wrapped=TemporalDurability())],
     )
 
+    # The patch replaces `in_workflow` on `temporalio.workflow` itself. A replay-safe tracer provider that an
+    # earlier test's `LogfirePlugin` left in Logfire's proxy asks Temporal's id generator for workflow
+    # randomness, which reads the patched `in_workflow` and raises outside a workflow event loop, so the run
+    # gets a tracer provider of its own.
+    from opentelemetry.sdk.trace import TracerProvider
+
     # Only `in_workflow` is faked, so keep the default-ID hook and replay telemetry off the real workflow APIs.
     with (
         patch('pydantic_ai.durable_exec.temporal._durability.workflow.in_workflow', return_value=True),
@@ -3993,7 +3999,9 @@ async def test_durability_validates_only_resolved_runtime_capability_layers():
             return_value=False,
         ),
     ):
-        result = await agent.run('hello', capabilities=[Instrumentation(InstrumentationSettings())])
+        result = await agent.run(
+            'hello', capabilities=[Instrumentation(InstrumentationSettings(tracer_provider=TracerProvider()))]
+        )
         assert result.output == 'skipped'
 
         with pytest.raises(UserError, match='Capabilities added per-run inside a Temporal workflow'):
@@ -9399,6 +9407,61 @@ async def test_durability_decide_span_in_activity(
     # Without content an answer keeps its numbers, which a yes/no's answer is all of.
     assert attributes['pydantic_ai.decision.answers'] == '{"ship":{"type":"noul","noul":0.9}}'
     assert ('instructions' in attributes['pydantic_ai.decision.questions']) is include_content
+
+
+_content_flags_seen: list[bool] = []
+
+
+def _content_flag_agent(worker_content: bool) -> Agent[object, str]:
+    agent = Agent(
+        TestModel(call_tools=['read_flag']),
+        name=f'durability_content_flag_{worker_content}',
+        capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+    )
+    agent.instrument = InstrumentationSettings(include_content=worker_content)
+
+    @agent.tool
+    async def read_flag(ctx: RunContext[object]) -> str:
+        _content_flags_seen.append(ctx.trace_include_content)
+        return 'read'
+
+    return agent
+
+
+content_flag_agents = {worker_content: _content_flag_agent(worker_content) for worker_content in (False, True)}
+
+
+@workflow.defn
+class ContentFlagWorkflow:
+    @workflow.run
+    async def run(self, worker_content: bool) -> str:
+        # This run asks for content; the worker's agent may not allow it.
+        result = await content_flag_agents[worker_content].run(
+            'go', capabilities=[Instrumentation(settings=InstrumentationSettings(include_content=True))]
+        )
+        return result.output
+
+
+@pytest.mark.parametrize('worker_content', [False, True])
+async def test_a_tool_activity_records_content_only_if_the_worker_allows_it(client: Client, worker_content: bool):
+    """The run's content flag crosses into the activity, but its spans go to the worker's tracer.
+
+    So the activity records content only if the worker's instrumentation allows it too, as model requests do.
+    """
+    _content_flags_seen.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ContentFlagWorkflow],
+        plugins=[AgentPlugin(agent) for agent in content_flag_agents.values()],
+    ):
+        await client.execute_workflow(
+            ContentFlagWorkflow.run,
+            args=[worker_content],
+            id=f'{ContentFlagWorkflow.__name__}_{worker_content}_{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+    assert _content_flags_seen == [worker_content]
 
 
 # --- Mid-run tool population changes (https://github.com/pydantic/pydantic-ai/issues/7251) ---
