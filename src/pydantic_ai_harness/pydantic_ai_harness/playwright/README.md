@@ -308,10 +308,12 @@ can still be captured by that call's `snapshot` or screenshot.
 
 While attached, the session refuses new service-worker registrations, and
 Playwright leaves the browser's download and emulation settings as they are.
-Documents loaded before attachment stay partly outside the guards until they
-navigate: connections they already opened, workers they register, and the page
-APIs the session removes under an enforced policy (see
-[Egress and SSRF](#egress-and-ssrf)).
+Documents loaded before attachment can register a service worker until they
+navigate, and keep the page APIs the session removes under an enforced policy
+(see [Egress and SSRF](#egress-and-ssrf)). Connections opened before attachment,
+and WebSockets opened later through a `WebSocket` constructor that earlier script
+kept, bypass the guards. Worker requests go through the guards unless
+`PLAYWRIGHT_DISABLE_SERVICE_WORKER_NETWORK` is set.
 
 ### Provisioning a browser per run
 

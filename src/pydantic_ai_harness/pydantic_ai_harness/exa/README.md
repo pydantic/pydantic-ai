@@ -400,8 +400,9 @@ The default client wraps an `exa_py.AsyncExa` configured from the
 `EXA_API_KEY` environment variable, and offers only the calls the capabilities
 make, not the rest of `AsyncExa`. When the variable is missing, building the
 `Agent` fails with a setup hint; the capability itself constructs without it.
-It builds a new `AsyncExa` for each new asyncio event loop, such as a second
-`asyncio.run`, since a connection pool belongs to the loop that opened it.
+It builds a new `AsyncExa` when the agent runs on a new event loop after the
+previous one has stopped, such as a second `asyncio.run`, since a connection
+pool belongs to the loop that opened it.
 
 To configure authentication or the base URL explicitly, or to substitute a fake
 in tests, pass any object satisfying the `ExaClient` protocol (the subset of
