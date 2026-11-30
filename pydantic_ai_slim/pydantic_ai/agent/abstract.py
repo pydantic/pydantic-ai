@@ -2320,11 +2320,11 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                             return
 
     def _entry_point_caller(self, function_frame: FrameType) -> FrameType | None:
-        """The frame that called the entry point running in `function_frame`, past the methods running on this agent.
+        """The caller of the entry point running in `function_frame`, past the frames that hold this agent as `self`.
 
-        A method running on this agent, like a subclass's `run` that calls `super().run()`, would name the agent
-        `self`, so the caller is the frame that called that method. An `asynccontextmanager` method runs one frame
-        below its caller, under contextlib's `__aenter__`.
+        A frame whose first parameter `self` is this agent, like a subclass's `run` that calls `super().run()` or a
+        function taking the agent as `self`, would name the agent `self`. An `asynccontextmanager` method runs one
+        frame below its caller, under contextlib's `__aenter__`.
         """
         frame = function_frame.f_back
         while (

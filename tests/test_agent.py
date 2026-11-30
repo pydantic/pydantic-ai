@@ -6365,7 +6365,10 @@ async def test_agent_name():
 
 
 async def test_agent_name_through_subclass_methods():
-    """An agent's own method that calls an entry point names the agent after its caller's variable, not `self`."""
+    """An agent's own method that calls an entry point names the agent after its caller's variable, not `self`.
+
+    Not a VCR test: the name comes from the calling frames, before any request is sent.
+    """
 
     class MyAgent(Agent[None, str]):
         async def run(self, user_prompt: str) -> AgentRunResult[str]:  # pyright: ignore[reportIncompatibleMethodOverride]
@@ -6421,7 +6424,10 @@ async def test_agent_name_through_subclass_methods():
 
 
 def test_agent_name_through_subclass_sync_method():
-    """A sync override, like a `run_sync` that calls `super().run_sync()`, names the agent after its caller's variable."""
+    """A sync override, like a `run_sync` that calls `super().run_sync()`, names the agent after its caller's variable.
+
+    Not a VCR test: the name comes from the calling frames, before any request is sent.
+    """
 
     class MyAgent(Agent[None, str]):
         def run_sync(self, user_prompt: str) -> AgentRunResult[str]:  # pyright: ignore[reportIncompatibleMethodOverride]
