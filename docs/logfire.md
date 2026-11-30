@@ -465,9 +465,11 @@ Agent.instrument_all(instrumentation_settings)
 
 ### Excluding prompts and completions
 
-For privacy and security reasons, you may want to monitor your agent's behavior and performance without exposing sensitive user data or proprietary prompts in your observability platform. Pydantic AI allows you to exclude the actual content from telemetry while preserving the structural information needed for debugging and monitoring.
+With `include_content=False`, traces leave out the data that passes through a run: prompts, model responses, tool arguments and results, and the file paths and commands on [workspace spans](#workspace-spans). Exceptions on agent run, model request, model request attempt and tool spans keep only their type, since their message can quote that data.
 
-When `include_content=False` is set, Pydantic AI will exclude sensitive content from telemetry, including user prompts and model completions, tool call arguments and responses, and any other message content. Exceptions recorded on agent run, model request, model request attempt and tool spans keep only their type, since their message and stack trace can quote that content. It doesn't apply to [run metadata](agent.md#run-metadata), spans of your own, or request and response bodies captured by [`instrument_httpx(capture_all=True)`](#monitoring-http-requests).
+Traces still record how the run is set up, such as model and tool names, token counts and the workspace id. A workspace id can be a local directory path or an SSH destination such as `dev@build-box:/srv/app`, so it can contain a user name. To remove values like these, use [Logfire scrubbing](https://logfire.pydantic.dev/docs/how-to-guides/scrubbing/).
+
+The setting doesn't cover [run metadata](agent.md#run-metadata), spans of your own, or request and response bodies captured by [`instrument_httpx(capture_all=True)`](#monitoring-http-requests).
 
 ```python {title="excluding_sensitive_content.py"}
 from pydantic_ai import Agent
@@ -480,8 +482,6 @@ agent = Agent('{{ openai:medium }}', capabilities=[Instrumentation(settings=inst
 # or to instrument all agents:
 Agent.instrument_all(instrumentation_settings)
 ```
-
-This setting is particularly useful in production environments where compliance requirements or data sensitivity concerns make it necessary to limit what content is sent to your observability platform.
 
 ### Excluding model request parameters
 
@@ -541,6 +541,26 @@ With [`include_content=False`](#excluding-prompts-and-completions), strings are 
 Question keys, route labels, and the option names a question key carries for one option of a `list` or mapping are identifiers from your schema, the names of your fields, output types, tools and options, so they're always recorded, in the keys of `pydantic_ai.decision.questions`, `pydantic_ai.decision.answers` and `pydantic_ai.decision.confidence`, and in the route attributes. That includes the options of a [`Choices`][pydantic_ai.output.Choices] set built at run time, which reach the model in the schema just as a `Literal` does.
 
 Usage is recorded under `pydantic_ai.decision.usage.*` rather than `gen_ai.usage.*`, and no metrics are recorded for `decide` spans: the model request span above them already reports the total of its `decide` spans' usage, and a backend that adds up usage across spans would count it twice.
+
+### Workspace spans
+
+An instrumented run traces each call on its [workspace](workspace.md) as a `workspace {operation}` span (`working_dir`, `run`, `read_bytes`, `write_bytes`, `stat`, `list_dir`, `make_dir`, `remove`, `exists` or `realpath`) under the tool or hook that made it, with any provider SDK spans nested under it. On a backend without native file access, such as [Docker](harness/docker-container.md) or [SSH](harness/ssh-workspace.md), each shell command behind a file operation gets a child `workspace run` span.
+
+A [sandbox](harness/index.md) backend starts its sandbox on the first call that needs it, so that call gets a child `workspace create` span, or `workspace attach` when the run reconnects to an existing one by its [`WorkspaceRef`][pydantic_ai.workspaces.WorkspaceRef]. Both can take seconds and can fail before the call itself starts. Deleting a sandbox with the capability's `destroy(ref)` gets a `workspace destroy` span when a tool or hook calls it during the run.
+
+The run's own instrumentation decides what is traced and whether content is recorded. Calls outside a run, such as on [`result.workspace`][pydantic_ai.run.AgentRunResult.workspace], are not traced.
+
+| Attribute | Value |
+|-----------|-------|
+| `pydantic_ai.workspace.provider` | The kind of workspace the call reached, such as `local` or `docker` |
+| `pydantic_ai.workspace.id` | Which workspace it reached: a sandbox's id, a local directory path or an SSH destination. Recorded with `include_content=False` too. A failed `workspace create` names the sandbox it tried to create, if the backend had named it |
+| `process.exit.code` | On `workspace run`. A non-zero exit leaves the status unset |
+| `process.command_args` or `process.command_line` | On `workspace run`, only with `include_content=True`. `env` is never recorded |
+| `pydantic_ai.workspace.command.step` | On a shell command behind a file operation: what it does, such as `stat` or `read_chunk`. Its text is never recorded, as it can carry file contents |
+| `file.path` | On file operations, only with `include_content=True` |
+| `file.size` | On `read_bytes` and `write_bytes` |
+
+An exception records an error status, except a missing file on `stat`, `read_bytes`, `list_dir`, `remove` or `realpath`, which is often an expected answer. Under [durable execution](durable_execution/overview.md), a workspace call that an engine runs in its own worker, such as a Temporal activity, a Render task or an Azure Durable Task activity, is not traced yet.
 
 ### Adding Custom Metadata
 
