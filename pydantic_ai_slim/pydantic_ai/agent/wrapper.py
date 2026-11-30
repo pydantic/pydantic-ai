@@ -1,5 +1,6 @@
 from __future__ import annotations as _annotations
 
+import inspect
 from collections.abc import AsyncGenerator, Callable, Generator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, Literal, overload
@@ -331,6 +332,9 @@ class WrapperAgent(AbstractAgent[AgentDepsT, OutputDataT]):
         Returns:
             The result of the run.
         """
+        if infer_name and self.name is None:
+            self._infer_name_from_generator(inspect.currentframe())
+
         async with self.wrapped.iter(
             user_prompt=user_prompt,
             output_type=output_type,
@@ -349,7 +353,7 @@ class WrapperAgent(AbstractAgent[AgentDepsT, OutputDataT]):
             usage=usage,
             metadata=metadata,
             retries=retries,
-            infer_name=infer_name,
+            infer_name=False,
             toolsets=toolsets,
             capabilities=capabilities,
             workspace=workspace,

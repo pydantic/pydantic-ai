@@ -6375,6 +6375,13 @@ async def test_agent_name():
             pass
     assert my_iter_agent.name == 'my_iter_agent'
 
+    my_wrapper = WrapperAgent(Agent('test'))
+
+    async with my_wrapper.iter('Hello') as agent_run:
+        async for _ in agent_run:
+            pass
+    assert my_wrapper.name == 'my_wrapper'
+
     agents = [Agent('test')]
     await agents[0].run('Hello')
     assert agents[0].name is None

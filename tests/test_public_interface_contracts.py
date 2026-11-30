@@ -293,6 +293,9 @@ _UNFORWARDED_BY_DESIGN: dict[tuple[str, str], frozenset[str] | None] = {
     # conditional is residue of the removed `output_retries` deprecation shim (`24c8cdca7`) rather
     # than a compatibility mechanism; the other nine keywords forward unconditionally.
     ('WrapperAgent', 'override'): frozenset({'retries'}),
+    # Resolved from the caller's frame before delegating, like `AbstractAgent.run` (see that note): the
+    # wrapped agent's `iter` sees only this method's frame.
+    ('WrapperAgent', 'iter'): frozenset({'infer_name'}),
 }
 
 
