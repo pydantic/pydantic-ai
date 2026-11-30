@@ -726,7 +726,8 @@ returns an agent or an (agent, deps) tuple, so a factory supplies the deps. An
 agent named on its own runs with deps=None, so if its deps_type needs deps, Pax
 refuses it at launch, before any model request, and names the type. A path
 ending in .yaml, .yml, or .json is an agent spec file instead, loaded with
-Agent.from_file (pax --agent agent.yml); a spec agent has no deps. For that
+Agent.from_file (pax --agent agent.yml; see
+https://pydantic.dev/docs/ai/core-concepts/agent-spec/); a spec agent has no deps. For that
 session only, Pax loads no plugins at all: no built-ins (so no stock
 Coder or ask_user), no saved or drop-in user plugins, and no project plugins, and
 /plugins reports that plugins are off. Nothing saved changes, so the next plain
