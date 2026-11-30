@@ -516,6 +516,8 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.run.AgentRun.new_messages',
             'pydantic_ai.run.AgentRunResult.all_messages',
             'pydantic_ai.run.AgentRunResult.new_messages',
+            'pydantic_ai.run.CompactionRunResult.all_messages',
+            'pydantic_ai.run.CompactionRunResult.new_messages',
             'pydantic_ai.ui._messages_builder.MessagesBuilder._modified_since',
             'pydantic_ai_harness.conversation_search._source.HistorySource.run_history',
             'pydantic_ai_harness.conversation_search._source.SnapshotHistorySource.run_history',
@@ -619,6 +621,13 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai_harness.step_persistence._helpers.fork_run',
         ],
         _DURABLE,
+    ),
+    **dict.fromkeys(
+        [
+            'pydantic_ai_harness.compaction._reset_compaction.ResetCompaction.compact',
+            'pydantic_ai_harness.compaction._reset_compaction.without_reset_parts',
+        ],
+        _PENDING,
     ),
     **dict.fromkeys(
         [
