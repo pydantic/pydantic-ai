@@ -142,6 +142,17 @@ async def test_session_lifecycle_through_the_shell(tmp_path: Path) -> None:
     await shell.loader.close('exit')
 
 
+async def test_loaded_mid_turn_reports_working(tmp_path: Path) -> None:
+    """`/plugins enable` runs during a turn, so the plugin can start after that turn's `turn_start`."""
+    output = _Tty()
+    shell = status_shell(tmp_path, Console(file=output))
+    shell.turning = True
+    await shell.loader.load_all()
+    await shell.loader.fire(TurnEnd(text='private prompt', outcome='completed'))
+    assert reports(output) == [WORKING, DONE]
+    await shell.loader.close('exit')
+
+
 async def test_sign_in_reports_blocked_while_its_screen_waits(tmp_path: Path) -> None:
     output = _Tty()
     shell = status_shell(tmp_path, Console(file=output))
