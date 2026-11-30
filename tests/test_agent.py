@@ -3145,8 +3145,7 @@ def test_output_type_union_new_type_member_over_alias_or_uncheckable_type(
     running the function. Either way, error recovery or a hook replacing the output with another member returns that
     member.
 
-    The `uncheckable-*` cases cover the `NewType` guard that turns the wrapped type's `TypeError` into no match. On the
-    picked path, returning the validated argument is the current behavior, not a contract.
+    The `uncheckable-*` cases cover the `NewType` guard that turns the wrapped type's `TypeError` into no match.
     """
 
     def return_text(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
