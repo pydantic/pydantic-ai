@@ -800,7 +800,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 for i in self.output_indices
             )
         ):
-            self.ctx.state.check_incomplete_tool_call(validated.call)
+            raise exceptions.IncompleteToolCall(_output.incomplete_tool_call_message(self.ctx.state.last_max_tokens))
 
     def _skip_function_call(self, call: _messages.ToolCallPart) -> Iterator[_messages.HandleResponseEvent]:
         """Record a 'not executed' stub for a call skipped because a final result was already processed.
