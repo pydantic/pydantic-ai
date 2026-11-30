@@ -983,15 +983,25 @@ class TestMCPToolsetIntegration:
         assert seen_deps == ['calling run']
 
     def test_sampling_falls_back_to_the_opening_run_when_several_runs_call_tools(self, run_context: RunContext):
-        """stdio can't tell which of several runs' tool calls sent a sampling request, so the opening run serves it."""
+        """stdio can't tell which of several runs' tool calls sent a sampling request, so the opening run serves it.
+
+        The toolset warns the first time, and only when several runs are calling tools.
+        """
         toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']))
         opening_run = replace(run_context, run_id='opening')
-        first_call = replace(run_context, run_id='first')
         toolset._session_run_context = opening_run  # pyright: ignore[reportPrivateUsage]
-        toolset._calling_run_contexts = [first_call, replace(run_context, run_id='first')]  # pyright: ignore[reportPrivateUsage]
-        assert toolset._sampling_run_context() is toolset._calling_run_contexts[-1]  # pyright: ignore[reportPrivateUsage]
-        toolset._calling_run_contexts.append(replace(run_context, run_id='second'))  # pyright: ignore[reportPrivateUsage]
-        assert toolset._sampling_run_context() is opening_run  # pyright: ignore[reportPrivateUsage]
+        calling = [replace(run_context, run_id='first'), replace(run_context, run_id='first')]
+        toolset._calling_run_contexts = calling  # pyright: ignore[reportPrivateUsage]
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            assert toolset._sampling_run_context() is calling[-1]  # pyright: ignore[reportPrivateUsage]
+
+        calling.append(replace(run_context, run_id='second'))
+        with pytest.warns(UserWarning, match='several agent runs were calling its tools over one kept-alive stdio'):
+            assert toolset._sampling_run_context() is opening_run  # pyright: ignore[reportPrivateUsage]
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            assert toolset._sampling_run_context() is opening_run  # pyright: ignore[reportPrivateUsage]
 
     @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
     async def test_entered_connection_preserves_the_current_run_context(self, run_context: RunContext):

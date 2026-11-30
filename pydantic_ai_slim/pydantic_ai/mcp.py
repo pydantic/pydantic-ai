@@ -949,6 +949,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     # The runs of the tool calls in flight, one entry per call. A kept-alive stdio session's sampling handler
     # serves a request in the run that's calling a tool when there's only one such run (see `_sampling_run_context`).
     _calling_run_contexts: list[RunContext[object]] | None = None
+    _warned_ambiguous_sampling_run: bool = False
     _client_options: _ClientOptions | None = None
     _auth_func: MCPAuthFunc[AgentDepsT] | None = None
     _headers_func: MCPHeadersFunc[AgentDepsT] | None = None
@@ -1703,12 +1704,25 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         """The run a sampling request on a kept-alive stdio session is served in.
 
         stdio doesn't link a server's sampling request to the tool call it was sent during, so this is the run
-        calling a tool when exactly one run is, and otherwise the run that opened the session.
+        calling a tool when exactly one run is, and otherwise the run that opened the session. When several runs
+        are calling tools, that may not be the run whose call sent the request, so the first time it happens the
+        toolset warns.
         """
         calling = self._calling_run_contexts or []
         # A run's tool calls each get their own `RunContext`, all with the run's `run_id`.
-        if calling and len({run_context.run_id for run_context in calling}) == 1:
+        calling_runs = {run_context.run_id for run_context in calling}
+        if len(calling_runs) == 1:
             return calling[-1]
+        if len(calling_runs) > 1 and not self._warned_ambiguous_sampling_run:
+            self._warned_ambiguous_sampling_run = True
+            warnings.warn(
+                f'{self.label} got a sampling request while several agent runs were calling its tools over one '
+                "kept-alive stdio connection, which doesn't say which tool call sent it, so it was served in the "
+                'run that opened the connection. Give each concurrent run its own stdio `MCPToolset`, or connect '
+                'over Streamable HTTP.',
+                UserWarning,
+                stacklevel=2,
+            )
         return self._session_run_context
 
     def _tool_error_in_group(
