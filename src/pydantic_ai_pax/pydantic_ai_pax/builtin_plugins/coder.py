@@ -363,8 +363,10 @@ class _ProjectSkills(WrapperCapability[DepsT]):
     """Harness `Skills` that read the project directory when the run has no workspace.
 
     Core attaches the run's workspace before `for_run`, even one a capability function supplies, so
-    `Skills` reads its catalog from the workspace the run works in. Only a run with none at all, such as
-    on a platform without a local workspace, reads the project directory instead.
+    `Skills` reads its catalog from the workspace the run works in. A run with none at all, such as an
+    agent a session tool runs with `coder`'s capabilities and no workspace source of its own, reads the
+    project directory here, but `Coder` then fails the run in `before_run`, before the model sees the
+    catalog, so an untrusted folder's skills never reach it.
 
     The `Skills` sits in a group, so core still sees it and another `Skills` on the agent combines with it.
     Core keeps the combined one where the last of them was, so one combined outside this wrapper reads

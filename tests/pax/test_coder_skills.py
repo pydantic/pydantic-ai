@@ -12,13 +12,15 @@ from prompt_toolkit.utils import Event
 from pydantic import BaseModel, JsonValue, ValidationError
 from rich.console import Console
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, RunContext, capture_run_messages
 from pydantic_ai.capabilities import (
     AgentCapability,
+    Capability,
     CombinedCapability,
     LocalWorkspace,
     WrapperCapability,
 )
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -750,6 +752,38 @@ class TestSkillCatalog:
         await session.prompt('go')
 
         assert read == ['Sandbox guide.']
+
+    async def test_an_agent_a_session_tool_runs_with_coder_and_no_workspace_fails_before_the_model(
+        self, tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Nothing supplies the inner run a workspace, so `Coder` fails it before the untrusted session folder's
+        # skill catalog can reach the model.
+        write_skill(project / '.agents' / 'skills', 'inner', description='Inner skill.')
+        monkeypatch.chdir(project)
+        inner_coder, _ = await load_coder()
+        inner_agent = Agent(TestModel(), deps_type=type(None))
+        inner_messages: list[ModelMessage] = []
+
+        async def run_inner(ctx: RunContext[None]) -> str:
+            """Run the inner agent."""
+            with capture_run_messages() as messages:
+                try:
+                    return (await inner_agent.run('inner', capabilities=[*inner_coder.capabilities])).output
+                finally:
+                    inner_messages.extend(messages)
+
+        coder, _ = await load_coder()
+        session = Session(
+            create_stock_agent(TestModel(call_tools=['run_inner'], custom_output_text='done')),
+            deps=None,
+            workspace=project,
+            plugins=[*coder.capabilities, Capability[None](tools=[run_inner])],
+        )
+        session.trust = WorkspaceTrust(scope=trust_scope(project))
+        with pytest.raises(UserError, match='`Coder` needs a workspace'):
+            await session.prompt('go')
+        # The inner run failed before its first model request.
+        assert inner_messages == []
 
     @pytest.mark.parametrize('first', ['coder', 'own'])
     async def test_another_skills_on_the_agent_combines_with_coders(self, project: Path, first: str) -> None:
