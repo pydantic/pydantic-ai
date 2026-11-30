@@ -68,8 +68,9 @@ def is_usage_limit_file(path: str) -> bool:
 def _annotationize(text: str) -> str:
     """Escape `text` for a single-line GitHub Actions error annotation.
 
-    Annotations must stay on one line: line breaks become `%0A` and percent
-    signs become `%25`, matching the workflow command's percent-escaping rules.
+    Annotations must stay on one line: line feeds become `%0A`, carriage returns
+    are dropped, and percent signs become `%25`, matching the workflow command's
+    percent-escaping rules.
     """
     return text.replace('%', '%25').replace('\r', '').replace('\n', '%0A')
 
@@ -78,10 +79,6 @@ def _stringify(value: object) -> str:
     """Render one API-error diagnostic value as annotation text."""
     if isinstance(value, str):
         return value
-    if value is True:
-        return 'true'
-    if value is False:
-        return 'false'
     return json.dumps(value)
 
 
@@ -106,7 +103,11 @@ def _no_signature_annotation(payload: object) -> str:
         parts.extend(f'{field}={_stringify(result[field])}' for field in present)
     else:
         parts.append('session failed; no API-error fields were recorded in the execution file')
-        parts.extend(f'{field}={_stringify(result[field])}' for field in ('is_error', 'num_turns') if field in result)
+        parts.extend(
+            f'{field}={_stringify(result[field])}'
+            for field in ('is_error', 'num_turns')
+            if result.get(field) is not None
+        )
     return '::error::' + _annotationize(' '.join(parts))
 
 
