@@ -2663,6 +2663,14 @@ def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
         ),
     ]
     assert key_for(stamped_history) != key_for(history)
+    # Same for an unset `complete`: the pinned digest above predates it, and a set value stays in the key.
+    incomplete_history: list[ModelMessage] = [
+        history[0],
+        ModelRequest(
+            parts=[ToolReturnPart(tool_name='get_weather', content='sunny', tool_call_id='call_1', complete=False)]
+        ),
+    ]
+    assert key_for(incomplete_history) != key_for(history)
 
 
 def test_cache_policy_normalizes_only_framework_tool_call_ids():
