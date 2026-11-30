@@ -251,99 +251,13 @@ class _RunLifecycle:
 _SHUTDOWN_EXCEPTIONS = (GeneratorExit, KeyboardInterrupt)
 
 
-@asynccontextmanager
-async def _run_lifecycle_hooks(  # noqa: C901
-    run_capability: AbstractCapability[Any],
-    run_ctx: RunContext[Any],
-    *,
-    build_result: Callable[[], AgentRunResult[Any]],
-    finalize: Callable[[AgentRunResult[Any]], Awaitable[None]],
-    extract_error: Callable[[BaseException], BaseException] | None = None,
-    result_ready: Callable[[], bool] | None = None,
-    restore_context_on: AsyncExitStack | None = None,
-) -> AsyncGenerator[_RunLifecycle]:
-    """Dispatch run hooks around a caller-owned run body.
+def _install_run_dispatch(run_capability: AbstractCapability[Any], run_ctx: RunContext[Any]) -> None:
+    """Install the run's capability dispatch and private per-run state.
 
-    `restore_context_on` hands ownership of the propagated-ContextVar restore to the caller's exit
-    stack: registered before the caller pushes later entries (like its toolset), so restore happens
-    in LIFO order after those exit — resources entered inside the propagated context (e.g. the run
-    span set by `Instrumentation.wrap_run`) also *exit* inside it. Without it, this context manager
-    restores on its own exit.
+    Before `wrap_run`, not inside the handler it wraps: a `wrap_run` implementation may call a durable operation before
+    it awaits the handler, and one that short-circuits never awaits it at all, so dispatch has to be installed by the
+    time the chain is entered.
     """
-    # wrap_run cooperative hand-off protocol:
-    #
-    # 1. _do_run() calls before_run, sets _run_ready, then awaits _run_done.
-    # 2. wrap_run wraps _do_run via the capability middleware chain.
-    # 3. We await either _run_ready (handler started) or _wrap.task completion
-    #    (short-circuit: wrap_run returned without calling handler).
-    # 4. We yield to the caller to execute the run body.
-    # 5. When the caller finishes (or an error occurs), we set _run_done.
-    # 6. _do_run resumes: returns the result (success) or re-raises the error.
-    # 7. If wrap_run catches the error and returns a recovery result, we use it.
-    #    Otherwise the original error propagates.
-    _run_ready = anyio.Event()
-    _run_done = anyio.Event()
-    _run_error: BaseException | None = None
-    _handler_errors: list[BaseException] = []
-    _wrap_context: list[tuple[ContextVar[Any], Any]] | None = None
-    _body_context: contextvars.Context | None = None
-
-    async def _do_run() -> AgentRunResult[Any]:
-        nonlocal _wrap_context
-        with set_current_run_context(run_ctx):
-            # A load from code in `before_run` takes effect on the run's first request.
-            with capability_load_window(run_ctx.pending_messages):
-                await run_capability.before_run(run_ctx)
-            current_ctx = contextvars.copy_context()
-        # Capture context vars set by wrap_run/before_run so they can be propagated to the
-        # caller's task, where the run body and any child tasks execute.
-        _wrap_context = [
-            (var, current_ctx[var])
-            for var in current_ctx
-            if var not in outer_context or outer_context[var] is not current_ctx[var]
-        ]
-        _run_ready.set()
-        await _run_done.wait()
-        # The run body executes in the caller's task. Bring its latest ContextVar values back
-        # into this wrapper task before running the post-body lifecycle, so error/after hooks and
-        # the post-handler half of `wrap_run` observe state produced while the run was active.
-        body_context = _body_context
-        if body_context is not None:
-            for var in body_context:
-                var.set(body_context[var])
-        if _run_error is not None:
-            error = extract_error(_run_error) if extract_error is not None else _run_error
-            # The `finally` below cancels this task before it resumes on these, so this only fires
-            # when `wrap_run` calls `handler()` again after that cancellation.
-            if isinstance(error, _SHUTDOWN_EXCEPTIONS):
-                raise error
-            try:
-                result = await run_capability.on_run_error(run_ctx, error=error)
-            except BaseException as exc:
-                _handler_errors.append(exc)
-                raise
-            if isinstance(error, asyncio.CancelledError):
-                # Cancellation can't be recovered, so `on_run_error` only observes it. Re-raise it
-                # here rather than return the attempted recovery, so `wrap_run` still sees the
-                # cancellation and its `except asyncio.CancelledError` cleanup runs.
-                raise error
-        elif result_ready is not None and not result_ready():  # pragma: no cover
-            # The caller finished without a result (e.g. `break` out of iteration): there is
-            # nothing to return, so park until the wrap task is cancelled below. Normally the
-            # cancellation is delivered at this task's resume point before this line runs, so
-            # it's only reached if a `wrap_run` implementation absorbed the cancellation.
-            result = await asyncio.Future[AgentRunResult[Any]]()
-        else:
-            result = build_result()
-        try:
-            return await run_capability.after_run(run_ctx, result=result)
-        except BaseException as exc:
-            _handler_errors.append(exc)
-            raise
-
-    # Before `wrap_run`, not inside the handler it wraps: a `wrap_run` implementation may call a
-    # durable operation before it awaits the handler, and one that short-circuits never awaits it at
-    # all, so dispatch has to be installed by the time the chain is entered.
     run_capabilities_by_id = {
         capability.id: capability for capability in leaf_capabilities(run_capability) if capability.id is not None
     }
@@ -357,118 +271,267 @@ async def _run_lifecycle_hooks(  # noqa: C901
         existing.update(run_capabilities_by_id)
     run_capability._prepare_run_context(run_ctx)  # pyright: ignore[reportPrivateUsage]
 
-    outer_context = contextvars.copy_context()
-    # Teardown after the run body returns, raises, or exits early waits for `wrap_run` through `ScopedTask`, so a
-    # cancellation of the caller reaches it in the form it arrived: shielded cleanup in `wrap_run` finishes under a
-    # cancelled `anyio` scope, and `on_run_error` is still reached. `_SHUTDOWN_EXCEPTIONS` cancel and drain it instead.
-    _wrap = _utils.ScopedTask(run_capability.wrap_run(run_ctx, handler=_do_run))
-    # Wait for handler to start or wrap_run to complete (short-circuit).
-    _ready_waiter = asyncio.create_task(_run_ready.wait())
+
+def _changed_context_vars(
+    outer_context: contextvars.Context, current_context: contextvars.Context
+) -> list[tuple[ContextVar[Any], Any]]:
+    """The context vars `current_context` sets to a value other than `outer_context`'s, with that value."""
+    return [
+        (var, current_context[var])
+        for var in current_context
+        if var not in outer_context or outer_context[var] is not current_context[var]
+    ]
+
+
+def _set_context_vars(
+    values: list[tuple[ContextVar[Any], Any]],
+) -> list[tuple[ContextVar[Any], contextvars.Token[Any]]]:
+    return [(var, var.set(value)) for var, value in values]
+
+
+def _reset_context_vars(context_tokens: list[tuple[ContextVar[Any], contextvars.Token[Any]]]) -> None:
+    for var, token in context_tokens:
+        var.reset(token)
+
+
+async def _cancel_wrap_run_without_result(wrap: _utils.ScopedTask[AgentRunResult[Any]]) -> None:
+    """Cancel `wrap_run` once the run body finished without a result, e.g. on a `break` out of iteration."""
+    wrap.task.cancel()
+    # `wait()` discards how `wrap_run` ended: with no result to return, a failure in its cleanup has
+    # nowhere else to go.
     try:
-        await asyncio.wait({_ready_waiter, _wrap.task}, return_when=asyncio.FIRST_COMPLETED)
-        # Inside the `try`: on Python 3.11, draining even a finished `_ready_waiter` yields to the event loop, so a
-        # cancellation can land here after `_do_run` has parked on `_run_done.wait()`, and needs the same cleanup.
-        await _utils.cancel_and_drain(_ready_waiter)
-    except BaseException as exc:
-        # Unblock `_do_run` before draining, mirroring the streaming handoff: if
-        # `before_run`'s durable step absorbed the CancelledError (e.g. Temporal's
-        # cooperative cancellation) and returned, `_do_run` is parked on
-        # `_run_done.wait()`. Set `_run_error` so the survivor re-raises this error
-        # instead of asserting on a not-yet-produced result, then set `_run_done` so
-        # it can exit and `cancel_and_drain`'s gather can complete (it discards the
-        # survivor's exception). Harmless no-op when `_wrap.task` really died
-        # cancelled — it's already unwinding. See https://github.com/pydantic/pydantic-ai/issues/6422.
-        _run_error = exc
-        _run_done.set()
-        await _utils.cancel_and_drain(_ready_waiter, _wrap.task)
-        raise
+        await wrap.wait()
+    except asyncio.CancelledError:
+        # There's no result to wait for, so leave an `anyio` cancellation to raise again at the
+        # caller's next checkpoint, and re-raise a native one, which is delivered only once. A native
+        # cancellation that lands while the caller is also in a cancelled `anyio` scope isn't re-raised
+        # here either: the scope's cancellation raises again at the next checkpoint, and the scope
+        # doesn't catch it, since the native cancel is still pending.
+        if not _utils.in_cancelled_anyio_scope():
+            raise
 
-    # Propagate context vars set by wrap_run/before_run to the caller's task.
-    context_tokens: list[tuple[ContextVar[Any], contextvars.Token[Any]]] = []
-    # Indexing instead of tuple unpacking because pyright can't resolve types through
-    # nonlocal + Optional unpacking.
-    for cv_pair in _wrap_context or ():
-        context_tokens.append((cv_pair[0], cv_pair[0].set(cv_pair[1])))
 
-    def _restore_context_vars() -> None:
-        for var, token in context_tokens:
-            var.reset(token)
+@dataclasses.dataclass
+class _WrapRunHandoff:
+    """The state `_run_lifecycle_hooks` shares with the handler it hands to `wrap_run`.
 
-    if restore_context_on is not None:
-        restore_context_on.callback(_restore_context_vars)
+    The cooperative hand-off protocol:
 
-    async def _finalize_result(result: AgentRunResult[Any]) -> None:
-        nonlocal _run_error
+    1. `do_run()` calls `before_run`, sets `run_ready`, then awaits `run_done`.
+    2. `wrap_run` wraps `do_run` via the capability middleware chain.
+    3. `_run_lifecycle_hooks` awaits either `run_ready` (handler started) or the `wrap_run` task's completion
+       (short-circuit: `wrap_run` returned without calling the handler).
+    4. It yields to the caller to execute the run body.
+    5. When the caller finishes (or an error occurs), it sets `run_done`.
+    6. `do_run` resumes: returns the result (success) or re-raises the error.
+    7. If `wrap_run` catches the error and returns a recovery result, it is used. Otherwise the original error
+       propagates.
+    """
+
+    run_capability: AbstractCapability[Any]
+    run_ctx: RunContext[Any]
+    build_result: Callable[[], AgentRunResult[Any]]
+    finalize: Callable[[AgentRunResult[Any]], Awaitable[None]]
+    extract_error: Callable[[BaseException], BaseException] | None
+    result_ready: Callable[[], bool] | None
+    outer_context: contextvars.Context
+    """The caller's context as `wrap_run` is entered, which `wrap_context` is measured against."""
+    run_ready: anyio.Event = dataclasses.field(default_factory=anyio.Event)
+    run_done: anyio.Event = dataclasses.field(default_factory=anyio.Event)
+    run_error: BaseException | None = None
+    handler_errors: list[BaseException] = dataclasses.field(default_factory=list[BaseException])
+    """Errors `on_run_error` and `after_run` raised, so the one `wrap_run` re-raises replaces the run error."""
+    wrap_context: list[tuple[ContextVar[Any], Any]] = dataclasses.field(
+        default_factory=list[tuple[ContextVar[Any], Any]]
+    )
+    """The context vars `wrap_run` and `before_run` set, to propagate to the caller's task."""
+    body_context: contextvars.Context | None = None
+    """The caller's context once the run body finished, to bring back into the `wrap_run` task."""
+
+    async def do_run(self) -> AgentRunResult[Any]:
+        with set_current_run_context(self.run_ctx):
+            # A load from code in `before_run` takes effect on the run's first request.
+            with capability_load_window(self.run_ctx.pending_messages):
+                await self.run_capability.before_run(self.run_ctx)
+            current_ctx = contextvars.copy_context()
+        # Capture context vars set by wrap_run/before_run so they can be propagated to the
+        # caller's task, where the run body and any child tasks execute.
+        self.wrap_context = _changed_context_vars(self.outer_context, current_ctx)
+        self.run_ready.set()
+        await self.run_done.wait()
+        # The run body executes in the caller's task. Bring its latest ContextVar values back
+        # into this wrapper task before running the post-body lifecycle, so error/after hooks and
+        # the post-handler half of `wrap_run` observe state produced while the run was active.
+        body_context = self.body_context
+        if body_context is not None:
+            for var in body_context:
+                var.set(body_context[var])
+        if self.run_error is not None:
+            error = self.extract(self.run_error)
+            # The `finally` in `_run_lifecycle_hooks` cancels this task before it resumes on these, so this only
+            # fires when `wrap_run` calls `handler()` again after that cancellation.
+            if isinstance(error, _SHUTDOWN_EXCEPTIONS):
+                raise error
+            try:
+                result = await self.run_capability.on_run_error(self.run_ctx, error=error)
+            except BaseException as exc:
+                self.handler_errors.append(exc)
+                raise
+            if isinstance(error, asyncio.CancelledError):
+                # Cancellation can't be recovered, so `on_run_error` only observes it. Re-raise it
+                # here rather than return the attempted recovery, so `wrap_run` still sees the
+                # cancellation and its `except asyncio.CancelledError` cleanup runs.
+                raise error
+        elif not self.result_is_ready():  # pragma: no cover
+            # The caller finished without a result (e.g. `break` out of iteration): there is
+            # nothing to return, so park until the wrap task is cancelled. Normally the
+            # cancellation is delivered at this task's resume point before this line runs, so
+            # it's only reached if a `wrap_run` implementation absorbed the cancellation.
+            result = await asyncio.Future[AgentRunResult[Any]]()
+        else:
+            result = self.build_result()
+        try:
+            return await self.run_capability.after_run(self.run_ctx, result=result)
+        except BaseException as exc:
+            self.handler_errors.append(exc)
+            raise
+
+    def extract(self, error: BaseException) -> BaseException:
+        return self.extract_error(error) if self.extract_error is not None else error
+
+    def result_is_ready(self) -> bool:
+        return self.result_ready is None or self.result_ready()
+
+    def short_circuited(self, wrap: _utils.ScopedTask[AgentRunResult[Any]]) -> bool:
+        """Whether `wrap_run` returned without calling the handler."""
+        return wrap.task.done() and not self.run_ready.is_set()
+
+    async def finalize_result(self, result: AgentRunResult[Any]) -> None:
         # Every completion path funnels through here — including `wrap_run`/`on_run_error`
         # recovering from the very `CancelledError` an external cancel delivered. If that
         # cancellation is still pending on this task, re-assert it rather than let the run
         # finalize as a success.
         _utils.raise_if_cancelling()
-        await finalize(result)
-        _run_error = None
+        await self.finalize(result)
+        self.run_error = None
 
-    short_circuited = _wrap.task.done() and not _run_ready.is_set()
+    async def recover(self, wrap: _utils.ScopedTask[AgentRunResult[Any]], run_error: BaseException) -> None:
+        """Await `wrap_run` to see if it recovers from the run error.
+
+        `do_run()` re-raises `run_error`; if `wrap_run` catches it and returns a result, recovery succeeds.
+        """
+        try:
+            await self.finalize_result(await wrap.result())
+        except BaseException as wrap_exc:
+            if self.handler_errors and wrap_exc is self.handler_errors[-1]:
+                self.run_error = wrap_exc
+            # Set any other error wrap_run raised as the run error's context, and raise the run error.
+            # Skip CancelledError: it's expected cancellation propagation.
+            elif not isinstance(wrap_exc, asyncio.CancelledError) and wrap_exc is not run_error:
+                # Reached when `wrap_run` raises its own error, e.g. one that translates the handler's.
+                run_error.__context__ = wrap_exc  # pragma: lax no cover
+
+
+@asynccontextmanager
+async def _run_lifecycle_hooks(
+    run_capability: AbstractCapability[Any],
+    run_ctx: RunContext[Any],
+    *,
+    build_result: Callable[[], AgentRunResult[Any]],
+    finalize: Callable[[AgentRunResult[Any]], Awaitable[None]],
+    extract_error: Callable[[BaseException], BaseException] | None = None,
+    result_ready: Callable[[], bool] | None = None,
+    restore_context_on: AsyncExitStack | None = None,
+) -> AsyncGenerator[_RunLifecycle]:
+    """Dispatch run hooks around a caller-owned run body.
+
+    The run body is handed off to and from the `wrap_run` chain as `_WrapRunHandoff` describes.
+
+    `restore_context_on` hands ownership of the propagated-ContextVar restore to the caller's exit
+    stack: registered before the caller pushes later entries (like its toolset), so restore happens
+    in LIFO order after those exit — resources entered inside the propagated context (e.g. the run
+    span set by `Instrumentation.wrap_run`) also *exit* inside it. Without it, this context manager
+    restores on its own exit.
+    """
+    _install_run_dispatch(run_capability, run_ctx)
+    handoff = _WrapRunHandoff(
+        run_capability,
+        run_ctx,
+        build_result=build_result,
+        finalize=finalize,
+        extract_error=extract_error,
+        result_ready=result_ready,
+        outer_context=contextvars.copy_context(),
+    )
+    # Teardown after the run body returns, raises, or exits early waits for `wrap_run` through `ScopedTask`, so a
+    # cancellation of the caller reaches it in the form it arrived: shielded cleanup in `wrap_run` finishes under a
+    # cancelled `anyio` scope, and `on_run_error` is still reached. `_SHUTDOWN_EXCEPTIONS` cancel and drain it instead.
+    wrap = _utils.ScopedTask(run_capability.wrap_run(run_ctx, handler=handoff.do_run))
+    # Wait for handler to start or wrap_run to complete (short-circuit).
+    ready_waiter = asyncio.create_task(handoff.run_ready.wait())
+    try:
+        await asyncio.wait({ready_waiter, wrap.task}, return_when=asyncio.FIRST_COMPLETED)
+        # Inside the `try`: on Python 3.11, draining even a finished `ready_waiter` yields to the event loop, so a
+        # cancellation can land here after `do_run` has parked on `run_done.wait()`, and needs the same cleanup.
+        await _utils.cancel_and_drain(ready_waiter)
+    except BaseException as exc:
+        # Unblock `do_run` before draining, mirroring the streaming handoff: if
+        # `before_run`'s durable step absorbed the CancelledError (e.g. Temporal's
+        # cooperative cancellation) and returned, `do_run` is parked on
+        # `run_done.wait()`. Set `run_error` so the survivor re-raises this error
+        # instead of asserting on a not-yet-produced result, then set `run_done` so
+        # it can exit and `cancel_and_drain`'s gather can complete (it discards the
+        # survivor's exception). Harmless no-op when `wrap.task` really died
+        # cancelled — it's already unwinding. See https://github.com/pydantic/pydantic-ai/issues/6422.
+        handoff.run_error = exc
+        handoff.run_done.set()
+        await _utils.cancel_and_drain(ready_waiter, wrap.task)
+        raise
+
+    # Propagate context vars set by wrap_run/before_run to the caller's task.
+    context_tokens = _set_context_vars(handoff.wrap_context)
+    if restore_context_on is not None:
+        restore_context_on.callback(_reset_context_vars, context_tokens)
+
+    short_circuited = handoff.short_circuited(wrap)
     if short_circuited:
-        await _finalize_result(_wrap.task.result())
+        await handoff.finalize_result(wrap.task.result())
 
     try:
         try:
             yield _RunLifecycle(short_circuited=short_circuited)
         except BaseException as exc:
-            _run_error = extract_error(exc) if extract_error is not None else exc
+            handoff.run_error = handoff.extract(exc)
             # Don't attempt recovery for GeneratorExit/KeyboardInterrupt: the `finally` below cancels
             # `wrap_run` instead.
-            if isinstance(_run_error, _SHUTDOWN_EXCEPTIONS):
+            if isinstance(handoff.run_error, _SHUTDOWN_EXCEPTIONS):
                 raise
             # Don't re-raise yet — give wrap_run a chance to recover. If wrap_run catches
             # the error from handler() and returns a recovery result, it is suppressed.
         finally:
             if not short_circuited:
-                _body_context = contextvars.copy_context()
-                _run_done.set()
-                if isinstance(_run_error, _SHUTDOWN_EXCEPTIONS):
-                    # Cancel `wrap_run` like a `break` instead of letting `_do_run` re-raise the exception in
-                    # `_wrap.task`: asyncio resumes a coroutine awaiting a task that failed with `GeneratorExit`
+                handoff.body_context = contextvars.copy_context()
+                handoff.run_done.set()
+                if isinstance(handoff.run_error, _SHUTDOWN_EXCEPTIONS):
+                    # Cancel `wrap_run` like a `break` instead of letting `do_run` re-raise the exception in
+                    # `wrap.task`: asyncio resumes a coroutine awaiting a task that failed with `GeneratorExit`
                     # through `throw()`, which closes its whole await chain (`coroutine ignored GeneratorExit`),
                     # and a task that fails with `KeyboardInterrupt` re-raises it out of the event loop.
-                    await _utils.cancel_and_drain(_wrap.task)
-                elif _run_error is None and (result_ready is None or result_ready()):
-                    await _finalize_result(await _wrap.result())
-                elif _run_error is not None:
-                    # Error path: await wrap_run to see if it recovers. `_do_run()` re-raises
-                    # `_run_error`; if wrap_run catches it and returns a result, recovery succeeds.
-                    try:
-                        await _finalize_result(await _wrap.result())
-                    except BaseException as wrap_exc:
-                        if _handler_errors and wrap_exc is _handler_errors[-1]:
-                            _run_error = wrap_exc
-                        # Set any other error wrap_run raised as the run error's context, and raise the run error.
-                        # Skip CancelledError: it's expected cancellation propagation.
-                        elif not isinstance(wrap_exc, asyncio.CancelledError) and wrap_exc is not _run_error:
-                            # Reached when `wrap_run` raises its own error, e.g. one that translates the handler's.
-                            _run_error.__context__ = wrap_exc  # pragma: lax no cover
+                    await _utils.cancel_and_drain(wrap.task)
+                elif handoff.run_error is None and handoff.result_is_ready():
+                    await handoff.finalize_result(await wrap.result())
+                elif handoff.run_error is not None:
+                    await handoff.recover(wrap, handoff.run_error)
                 else:
-                    _wrap.task.cancel()
-                    # `wait()` discards how `wrap_run` ended: with no result to return, a failure in its cleanup has
-                    # nowhere else to go.
-                    try:
-                        await _wrap.wait()
-                    except asyncio.CancelledError:
-                        # There's no result to wait for, so leave an `anyio` cancellation to raise again at the
-                        # caller's next checkpoint, and re-raise a native one, which is delivered only once. A native
-                        # cancellation that lands while the caller is also in a cancelled `anyio` scope isn't re-raised
-                        # here either: the scope's cancellation raises again at the next checkpoint, and the scope
-                        # doesn't catch it, since the native cancel is still pending.
-                        if not _utils.in_cancelled_anyio_scope():
-                            raise
+                    await _cancel_wrap_run_without_result(wrap)
 
         # If neither on_run_error nor wrap_run recovered, re-raise. In an
         # @asynccontextmanager, not re-raising suppresses the exception.
-        if _run_error is not None:
-            raise _run_error
+        if handoff.run_error is not None:
+            raise handoff.run_error
     finally:
         if restore_context_on is None:
-            _restore_context_vars()
+            _reset_context_vars(context_tokens)
 
 
 def _is_model(value: object) -> TypeIs[models.Model[Any]]:
@@ -4203,7 +4266,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         return schema
 
     @asynccontextmanager
-    async def _resolve_realtime_session(  # noqa: C901
+    async def _resolve_realtime_session(
         self,
         model: RealtimeModel | KnownRealtimeModelName | str,
         *,
@@ -4349,24 +4412,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # session — unlike a classic run, where this is re-stamped before each model request.
         run_context.model_settings = effective_model_settings
 
-        # Native (provider built-in) tools, e.g. via `capabilities=[NativeTool(WebSearchTool())]`. Dynamic
-        # native-tool functions are resolved once against the connect-time context — like dynamic
-        # instructions, since a session's tool list is fixed from the moment the connection opens. The
-        # auto-injected optional `ToolSearchTool` is dropped (mirroring the graph's corpus-empty drop):
-        # there's no tool-search corpus and realtime providers don't support it. The helper already
-        # folded in `override(native_tools=...)` and any per-call capability native tools.
-        # KEEP IN SYNC with the graph's resolution in `_prepare_request_parameters`.
-        native_tools: list[AbstractNativeTool] = []
-        for native_tool in resolved_caps.native_tools:
-            if not isinstance(native_tool, AbstractNativeTool):
-                resolved_native = native_tool(run_context)
-                if inspect.isawaitable(resolved_native):
-                    resolved_native = await resolved_native
-                if resolved_native is None:
-                    continue
-                native_tool = resolved_native
-            if not (isinstance(native_tool, ToolSearchTool) and native_tool.optional):
-                native_tools.append(native_tool)
+        # Native (provider built-in) tools, e.g. via `capabilities=[NativeTool(WebSearchTool())]`. The helper
+        # already folded in `override(native_tools=...)` and any per-call capability native tools.
+        native_tools = await _resolve_realtime_native_tools(resolved_caps.native_tools, run_context)
 
         toolset = self._get_toolset(
             output_toolset=None,
@@ -4380,51 +4428,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # will — so the session and the result standing in for it are handed back through this holder.
         lifecycle_state = _RealtimeSessionLifecycle() if run_lifecycle else None
 
-        def _build_session_result() -> AgentRunResult[Any]:
-            assert lifecycle_state is not None and lifecycle_state.session is not None
-            return lifecycle_state.session._build_run_result(result_state)  # pyright: ignore[reportPrivateUsage]
-
-        async def _finalize_session_result(result: AgentRunResult[Any]) -> None:
-            assert lifecycle_state is not None
-            if cancellation is not None and cancellation.cancel_requested:
-                raise asyncio.CancelledError('pydantic-ai: re-asserting a requested run cancellation')
-            if lifecycle_state.session is None:
-                lifecycle_state.short_result = result
-            else:
-                lifecycle_state.session._result = result  # pyright: ignore[reportPrivateUsage]
-
-        @asynccontextmanager
-        async def _translate_cancellation() -> AsyncGenerator[None]:
-            assert cancellation is not None and lifecycle_state is not None
-
-            def _run_cancelled(message: str) -> exceptions.RunCancelled:
-                assert lifecycle_state is not None
-                session = lifecycle_state.session
-                return exceptions.RunCancelled(
-                    message,
-                    messages=session.all_messages() if session is not None else message_history or (),
-                    new_message_index=len(message_history or ()),
-                    usage=run_context.usage,
-                    metadata=run_context.metadata,
-                    run_id=run_id,
-                    conversation_id=conversation_id,
-                )
-
-            try:
-                yield
-            except exceptions.RunCancelled as exc:
-                # Match classic runs: a nested run carries its own history, but this session's
-                # caller must receive the outer conversation it can actually resume.
-                raise _run_cancelled('The agent run was cancelled by a nested run.') from exc
-            except asyncio.CancelledError as exc:
-                cancelled = _run_cancelled('The agent run was cancelled.')
-                if cancellation.resolve():
-                    raise cancelled from exc
-                cancelled._attach_to(exc)  # pyright: ignore[reportPrivateUsage]
-                raise
-            finally:
-                cancellation.release_issued()
-
         yielded = False
         async with AsyncExitStack() as session_stack:
             if lifecycle_state is not None:
@@ -4434,15 +4437,24 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 # Setup-time `for_run` callbacks have the same context contract as a classic run:
                 # cancellation becomes available only once the run lifecycle has an owning task.
                 run_context._cancellation = cancellation  # pyright: ignore[reportPrivateUsage]
-                await session_stack.enter_async_context(_translate_cancellation())
+                run_edge = _RealtimeRunEdge(
+                    cancellation,
+                    lifecycle_state,
+                    result_state,
+                    run_context,
+                    message_history=message_history,
+                    run_id=run_id,
+                    conversation_id=conversation_id,
+                )
+                await session_stack.enter_async_context(run_edge.translate_cancellation())
                 cancellation.bind()
                 session_stack.callback(cancellation.finish)
                 lifecycle = await session_stack.enter_async_context(
                     _run_lifecycle_hooks(
                         run_capability,
                         run_context,
-                        build_result=_build_session_result,
-                        finalize=_finalize_session_result,
+                        build_result=run_edge.build_result,
+                        finalize=run_edge.finalize,
                     )
                 )
                 if lifecycle.short_circuited:
@@ -4490,24 +4502,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             # operator authority, which must never reach a session as instructions.
             # KEEP IN SYNC with the graph's `_get_loaded_instructions`.
             loaded_capability_ids = _session_loaded_capability_ids(message_history, run_context, run_capability)
-
-            async def resolve_instruction_parts(
-                ctx: RunContext[AgentDepsT], toolset: AbstractToolset[AgentDepsT]
-            ) -> list[_messages.InstructionPart]:
-                """Resolve the session's instructions, at connect and again before each model turn.
-
-                Built from `InstructionPart`s (static parts first, then dynamic functions, then dynamic toolset
-                instructions) with the same per-source `id`s as the graph run, every block that can change appending
-                its changes: see `session_instruction_parts`.
-                KEEP IN SYNC with the graph's `_get_instructions` / `ModelRequestNode`.
-                """
-                parts = await _instructions.resolve_sourced_instructions(sourced_instructions, ctx)
-                parts.extend(await collect_toolset_instructions(toolset, ctx))
-                loaded_parts: list[_messages.InstructionPart] = []
-                for capability_id in loaded_capability_ids:
-                    loaded_parts.extend(await resolve_loaded_capability_instructions(capability_id, toolset, ctx))
-                return _instructions.session_instruction_parts(parts, loaded_parts)
-
+            resolve_instruction_parts = functools.partial(
+                _resolve_session_instruction_parts, sourced_instructions, loaded_capability_ids
+            )
             instruction_parts = await resolve_instruction_parts(run_context, tool_manager.toolset)
             resolved_instructions = _messages.InstructionPart.join(instruction_parts)
             # As in a standard run (`UserPromptNode`), the agent's system prompts open a fresh conversation,
@@ -4559,22 +4556,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 function_tools=model_request_parameters.declared_function_tools,
             )
 
-            wrap_event_stream: (
-                Callable[
-                    [AsyncIterable[_messages.AgentStreamEvent]],
-                    AsyncIterable[_messages.AgentStreamEvent],
-                ]
-                | None
-            ) = (
-                (
-                    lambda stream: run_capability.wrap_run_event_stream(
-                        run_context, stream=dispatch_event_stream(run_context, stream)
-                    )
-                )
-                if run_capability.has_wrap_run_event_stream or run_capability.has_on_event
-                else None
-            )
-
             resolution = _RealtimeSessionResolution(
                 model=model,
                 run_context=run_context,
@@ -4590,7 +4571,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 instrumentation_settings=session_instrumentation_settings,
                 conversation_id=conversation_id,
                 run_id=run_id,
-                wrap_event_stream=wrap_event_stream,
+                wrap_event_stream=_realtime_event_stream_wrapper(run_capability, run_context),
                 lifecycle=lifecycle_state,
                 resolve_instructions=resolve_instruction_parts,
                 appending_system_prompts={
@@ -5060,24 +5041,92 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
         dict[str, Any] | None,
     ]
 
+    def _refresh_workspace_ref(self) -> None:
+        state = self.state
+        message = next(
+            (message for message in reversed(state.message_history) if isinstance(message, _messages.ModelResponse)),
+            None,
+        )
+        # By `run_id`, not identity: a history processor may copy a prior run's response, and its
+        # ref must stay; this run's `run_id` never appears in the history it was given.
+        if message is not None and (message.run_id == state.run_id or message is self.graph_deps.adopted_response):
+            message.workspace_ref = self.graph_deps.workspace_ref
+
+    def _run_cancelled(self, message: str, *, timed_out: bool = False) -> exceptions.RunCancelled:
+        cancelled = _agent_graph.run_cancelled_snapshot(message, self.state, self.graph_deps, timed_out=timed_out)
+        cancelled._pydantic_ai_conversation = failed_run_conversation(self.state, self.graph_deps)  # pyright: ignore[reportPrivateUsage]
+        return cancelled
+
+    @asynccontextmanager
+    async def _translate_cancellation(self) -> AsyncGenerator[None]:
+        try:
+            yield
+        except exceptions.RunCancelled as exc:
+            # A `RunCancelled` reaching this run's outer edge from below — e.g. a delegate tool
+            # awaited a sub-agent run that cancelled itself via `cancel()` — carries the
+            # *nested* run's history, not this run's. Presenting it to this run's caller
+            # unchanged would make `RunCancelled.all_messages()` (and a resume from it) silently
+            # use the wrong conversation. Re-stamp it with this run's state, keeping the nested
+            # cancellation as the cause. Whether a nested cancellation should terminate this run
+            # at all, or be isolated as a tool failure, is a separate semantics question tracked
+            # in https://github.com/pydantic/pydantic-ai/issues/7199.
+            if isinstance(exc, exceptions.RunTimedOut):
+                raise self._run_cancelled('The agent run timed out in a nested run.', timed_out=True) from exc
+            raise self._run_cancelled('The agent run was cancelled by a nested run.') from exc
+        except asyncio.CancelledError as exc:
+            first_party = self.graph_deps.cancellation.resolve()
+            if first_party:
+                if self.graph_deps.cancellation.timed_out:
+                    raise self._run_cancelled('The agent run timed out.', timed_out=True) from exc
+                raise self._run_cancelled('The agent run was cancelled.') from exc
+            # An external cancellation must keep propagating as `CancelledError`, but the run
+            # state rides along on the exception instance for `RunCancelled.from_cancellation()`.
+            # Nested runs attach to the same propagating exception; the outermost run attaches
+            # last and wins, giving its awaiter the outer run's history.
+            self._run_cancelled('The agent run was cancelled by an external asyncio cancellation.')._attach_to(exc)  # pyright: ignore[reportPrivateUsage]
+            raise
+        except KeyboardInterrupt as exc:
+            # Ctrl-C reaching the run itself (e.g. through a sync stream's teardown) is an external
+            # cancellation too: it keeps propagating, with the run state attached the same way.
+            self._run_cancelled('The agent run was interrupted.')._attach_to(exc)  # pyright: ignore[reportPrivateUsage]
+            raise
+        except BaseException as exc:
+            # A durable execution engine can cancel the run from outside with its own exception rather
+            # than a `CancelledError` (DBOS raises `DBOSWorkflowCancelledError`). It's an external
+            # cancellation all the same: it keeps propagating, with the run state attached the same way.
+            if isinstance(exc, _cancellation_error_types(self.run_capability)):
+                self._run_cancelled('The agent run was cancelled by its durable execution engine.')._attach_to(exc)  # pyright: ignore[reportPrivateUsage]
+            raise
+        finally:
+            # On every exit path — translation above, a clean exit after user code swallowed a
+            # requested cancellation, a superseded driving task, or a non-cancellation error
+            # overtaking a requested cancel — an issued-but-unresolved cancellation must not
+            # leak an elevated `Task.cancelling()` count past the run: it would spuriously
+            # cancel unrelated later work on the task that drove the run.
+            self.graph_deps.cancellation.release_issued()
+
+    def _holds_limiter_slot(self, task_id: int) -> bool:
+        """Whether the task already holds a slot of this run's agent concurrency limiter, from a run it started."""
+        return isinstance(self.concurrency_limiter, _concurrency.ConcurrencyLimiter) and any(
+            active_task_id == task_id and limiter is self.concurrency_limiter
+            for active_task_id, limiter in _ACTIVE_AGENT_LIMITERS.get()
+        )
+
+    async def _enter_run_models(self) -> None:
+        if self.capability_owns_current_model:
+            if self.graph_deps.model_selected_for_step == 1:
+                # The run's model selector already chose the model for the first step.
+                await self.model_resources.enter_selected_model(self.model)
+            else:
+                await self.model_resources.enter_model(self.model)
+        # Including one the run's capabilities replaced, which would otherwise never be closed.
+        for built_model in self.run_built_models:
+            await self.model_resources.enter_model(built_model)
+
     @asynccontextmanager
     async def open(self) -> AsyncGenerator[AgentRun[_PreparedDepsT, _PreparedOutputT]]:  # noqa: C901
         graph_deps = self.graph_deps
         state = self.state
-
-        def refresh_workspace_ref() -> None:
-            message = next(
-                (
-                    message
-                    for message in reversed(state.message_history)
-                    if isinstance(message, _messages.ModelResponse)
-                ),
-                None,
-            )
-            # By `run_id`, not identity: a history processor may copy a prior run's response, and its
-            # ref must stay; this run's `run_id` never appears in the history it was given.
-            if message is not None and (message.run_id == state.run_id or message is graph_deps.adopted_response):
-                message.workspace_ref = graph_deps.workspace_ref
 
         pending_message_queue = state.pending_messages
         assert isinstance(pending_message_queue, _enqueue.PendingMessageQueue)
@@ -5085,67 +5134,14 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
         _failed_conversation = functools.partial(failed_run_conversation, state, graph_deps)
         capture_conversation_of(_failed_conversation)
 
-        @asynccontextmanager
-        async def _translate_cancellation() -> AsyncGenerator[None]:
-            def _run_cancelled(message: str, *, timed_out: bool = False) -> exceptions.RunCancelled:
-                cancelled = _agent_graph.run_cancelled_snapshot(message, state, graph_deps, timed_out=timed_out)
-                cancelled._pydantic_ai_conversation = _failed_conversation()  # pyright: ignore[reportPrivateUsage]
-                return cancelled
-
-            try:
-                yield
-            except exceptions.RunCancelled as exc:
-                # A `RunCancelled` reaching this run's outer edge from below — e.g. a delegate tool
-                # awaited a sub-agent run that cancelled itself via `cancel()` — carries the
-                # *nested* run's history, not this run's. Presenting it to this run's caller
-                # unchanged would make `RunCancelled.all_messages()` (and a resume from it) silently
-                # use the wrong conversation. Re-stamp it with this run's state, keeping the nested
-                # cancellation as the cause. Whether a nested cancellation should terminate this run
-                # at all, or be isolated as a tool failure, is a separate semantics question tracked
-                # in https://github.com/pydantic/pydantic-ai/issues/7199.
-                if isinstance(exc, exceptions.RunTimedOut):
-                    raise _run_cancelled('The agent run timed out in a nested run.', timed_out=True) from exc
-                raise _run_cancelled('The agent run was cancelled by a nested run.') from exc
-            except asyncio.CancelledError as exc:
-                first_party = graph_deps.cancellation.resolve()
-                if first_party:
-                    if graph_deps.cancellation.timed_out:
-                        raise _run_cancelled('The agent run timed out.', timed_out=True) from exc
-                    raise _run_cancelled('The agent run was cancelled.') from exc
-                # An external cancellation must keep propagating as `CancelledError`, but the run
-                # state rides along on the exception instance for `RunCancelled.from_cancellation()`.
-                # Nested runs attach to the same propagating exception; the outermost run attaches
-                # last and wins, giving its awaiter the outer run's history.
-                _run_cancelled('The agent run was cancelled by an external asyncio cancellation.')._attach_to(exc)  # pyright: ignore[reportPrivateUsage]
-                raise
-            except KeyboardInterrupt as exc:
-                # Ctrl-C reaching the run itself (e.g. through a sync stream's teardown) is an external
-                # cancellation too: it keeps propagating, with the run state attached the same way.
-                _run_cancelled('The agent run was interrupted.')._attach_to(exc)  # pyright: ignore[reportPrivateUsage]
-                raise
-            except BaseException as exc:
-                # A durable execution engine can cancel the run from outside with its own exception rather
-                # than a `CancelledError` (DBOS raises `DBOSWorkflowCancelledError`). It's an external
-                # cancellation all the same: it keeps propagating, with the run state attached the same way.
-                if isinstance(exc, _cancellation_error_types(self.run_capability)):
-                    _run_cancelled('The agent run was cancelled by its durable execution engine.')._attach_to(exc)  # pyright: ignore[reportPrivateUsage]
-                raise
-            finally:
-                # On every exit path — translation above, a clean exit after user code swallowed a
-                # requested cancellation, a superseded driving task, or a non-cancellation error
-                # overtaking a requested cancel — an issued-but-unresolved cancellation must not
-                # leak an elevated `Task.cancelling()` count past the run: it would spuriously
-                # cancel unrelated later work on the task that drove the run.
-                graph_deps.cancellation.release_issued()
-
         async with AsyncExitStack() as stack:
             # Keep errors replayable through recovery and teardown, then break their traceback cycles last.
             stack.callback(graph_deps.release_tool_error_caches)
             # Enter first so cancellation is classified only after every other context has torn down.
-            await stack.enter_async_context(_translate_cancellation())
+            await stack.enter_async_context(self._translate_cancellation())
             stack.enter_context(_carrying_conversation(_failed_conversation))
             stack.callback(lambda: graph_deps.tool_manager._release_context())  # pyright: ignore[reportPrivateUsage]
-            stack.callback(refresh_workspace_ref)
+            stack.callback(self._refresh_workspace_ref)
             # This run's usage is credited to no span until one of its own is opened (by
             # `Instrumentation.wrap_run`), so an uninstrumented run started from inside an
             # instrumented one doesn't report its usage on the caller's span.
@@ -5183,10 +5179,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                     stack.callback(timer.cancel)
 
             task_id = anyio.get_current_task().id
-            if isinstance(self.concurrency_limiter, _concurrency.ConcurrencyLimiter) and any(
-                active_task_id == task_id and limiter is self.concurrency_limiter
-                for active_task_id, limiter in _ACTIVE_AGENT_LIMITERS.get()
-            ):
+            if self._holds_limiter_slot(task_id):
                 raise RuntimeError(
                     'This task already holds a slot for this agent concurrency limiter. '
                     'Use a separate limiter for the nested run.'
@@ -5202,15 +5195,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             # On a stack of their own, so a model selected later in the run, whose exit is registered then, is still
             # exited after the run's pending response is settled below.
             self.model_resources.bind_stack(await stack.enter_async_context(AsyncExitStack()))
-            if self.capability_owns_current_model:
-                if self.graph_deps.model_selected_for_step == 1:
-                    # The run's model selector already chose the model for the first step.
-                    await self.model_resources.enter_selected_model(self.model)
-                else:
-                    await self.model_resources.enter_model(self.model)
-            # Including one the run's capabilities replaced, which would otherwise never be closed.
-            for built_model in self.run_built_models:
-                await self.model_resources.enter_model(built_model)
+            await self._enter_run_models()
 
             agent_run: AgentRun[_PreparedDepsT, _PreparedOutputT] | None = None
 
@@ -5357,6 +5342,125 @@ _AUTO_INJECT_CAPABILITY_TYPES: tuple[type[AbstractCapability[Any]], ...] = (
     PendingMessageDrainCapability,
 )
 """Infrastructure capabilities auto-injected when not already present."""
+
+
+async def _resolve_realtime_native_tools(
+    native_tools: Sequence[AgentNativeTool[Any]], run_context: RunContext[Any]
+) -> list[AbstractNativeTool]:
+    """A session's native tools, resolved once against the connect-time context.
+
+    Dynamic native-tool functions are resolved once — like dynamic instructions, since a session's tool list is fixed
+    from the moment the connection opens. The auto-injected optional `ToolSearchTool` is dropped (mirroring the graph's
+    corpus-empty drop): there's no tool-search corpus and realtime providers don't support it.
+    KEEP IN SYNC with the graph's resolution in `_prepare_request_parameters`.
+    """
+    resolved: list[AbstractNativeTool] = []
+    for native_tool in native_tools:
+        if not isinstance(native_tool, AbstractNativeTool):
+            resolved_native = native_tool(run_context)
+            if inspect.isawaitable(resolved_native):
+                resolved_native = await resolved_native
+            if resolved_native is None:
+                continue
+            native_tool = resolved_native
+        if not (isinstance(native_tool, ToolSearchTool) and native_tool.optional):
+            resolved.append(native_tool)
+    return resolved
+
+
+async def _resolve_session_instruction_parts(
+    sourced_instructions: list[_instructions.SourcedInstruction[AgentDepsT]],
+    loaded_capability_ids: list[str],
+    ctx: RunContext[AgentDepsT],
+    toolset: AbstractToolset[AgentDepsT],
+) -> list[_messages.InstructionPart]:
+    """Resolve a session's instructions, at connect and again before each model turn.
+
+    Built from `InstructionPart`s (static parts first, then dynamic functions, then dynamic toolset
+    instructions) with the same per-source `id`s as the graph run, every block that can change appending
+    its changes: see `session_instruction_parts`.
+    KEEP IN SYNC with the graph's `_get_instructions` / `ModelRequestNode`.
+    """
+    parts = await _instructions.resolve_sourced_instructions(sourced_instructions, ctx)
+    parts.extend(await collect_toolset_instructions(toolset, ctx))
+    loaded_parts: list[_messages.InstructionPart] = []
+    for capability_id in loaded_capability_ids:
+        loaded_parts.extend(await resolve_loaded_capability_instructions(capability_id, toolset, ctx))
+    return _instructions.session_instruction_parts(parts, loaded_parts)
+
+
+def _realtime_event_stream_wrapper(
+    run_capability: AbstractCapability[Any], run_context: RunContext[Any]
+) -> Callable[[AsyncIterable[_messages.AgentStreamEvent]], AsyncIterable[_messages.AgentStreamEvent]] | None:
+    """Hand a session's events through the run's capabilities, or `None` when none of them reads events."""
+    return (
+        (
+            lambda stream: run_capability.wrap_run_event_stream(
+                run_context, stream=dispatch_event_stream(run_context, stream)
+            )
+        )
+        if run_capability.has_wrap_run_event_stream or run_capability.has_on_event
+        else None
+    )
+
+
+@dataclasses.dataclass
+class _RealtimeRunEdge:
+    """The outer edge of a realtime session's run.
+
+    It builds and finalizes the result the session's run-lifecycle hooks hand back, and translates a cancellation that
+    reaches the session. The hooks are entered before the session exists, so the session is read off
+    `lifecycle_state` at each call.
+    """
+
+    cancellation: RunCancellation
+    lifecycle_state: _RealtimeSessionLifecycle
+    result_state: _agent_graph.GraphAgentState
+    run_context: RunContext[Any]
+    message_history: Sequence[_messages.ModelMessage] | None
+    run_id: str
+    conversation_id: str
+
+    def build_result(self) -> AgentRunResult[Any]:
+        assert self.lifecycle_state.session is not None
+        return self.lifecycle_state.session._build_run_result(self.result_state)  # pyright: ignore[reportPrivateUsage]
+
+    async def finalize(self, result: AgentRunResult[Any]) -> None:
+        if self.cancellation.cancel_requested:
+            raise asyncio.CancelledError('pydantic-ai: re-asserting a requested run cancellation')
+        if self.lifecycle_state.session is None:
+            self.lifecycle_state.short_result = result
+        else:
+            self.lifecycle_state.session._result = result  # pyright: ignore[reportPrivateUsage]
+
+    def _run_cancelled(self, message: str) -> exceptions.RunCancelled:
+        session = self.lifecycle_state.session
+        return exceptions.RunCancelled(
+            message,
+            messages=session.all_messages() if session is not None else self.message_history or (),
+            new_message_index=len(self.message_history or ()),
+            usage=self.run_context.usage,
+            metadata=self.run_context.metadata,
+            run_id=self.run_id,
+            conversation_id=self.conversation_id,
+        )
+
+    @asynccontextmanager
+    async def translate_cancellation(self) -> AsyncGenerator[None]:
+        try:
+            yield
+        except exceptions.RunCancelled as exc:
+            # Match classic runs: a nested run carries its own history, but this session's
+            # caller must receive the outer conversation it can actually resume.
+            raise self._run_cancelled('The agent run was cancelled by a nested run.') from exc
+        except asyncio.CancelledError as exc:
+            cancelled = self._run_cancelled('The agent run was cancelled.')
+            if self.cancellation.resolve():
+                raise cancelled from exc
+            cancelled._attach_to(exc)  # pyright: ignore[reportPrivateUsage]
+            raise
+        finally:
+            self.cancellation.release_issued()
 
 
 def _realtime_deferred_capability_ids(run_context: RunContext[Any], model: RealtimeModel) -> set[str]:
