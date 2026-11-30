@@ -795,29 +795,29 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     async def _before_model_request_step(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        if (
-            type(self).process_history is not CombinedCapability.process_history
-            or type(self).before_model_request is not CombinedCapability.before_model_request
-        ):
-            # A subclass that overrides either hook runs its own, each dispatching to the children as it chooses.
+        if type(self).process_history is not CombinedCapability.process_history:
+            # A combination that processes the history itself runs its own `process_history`, then
+            # `before_model_request`.
             return await super()._before_model_request_step(ctx, request_context)
-        # Each child's `process_history` runs at its own position in the chain, right before its `before_model_request`.
-        for capability in self._dispatch:
-            if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                messages = request_context.messages
-                request_context = await capability._before_model_request_step(cap_ctx, request_context)
-                keep_mirroring(messages, request_context)
-        return request_context
+        # The children's steps run where `before_model_request` dispatches to them, so a subclass that overrides only
+        # `before_model_request` keeps their processing where its `super()` call is.
+        return await self.before_model_request(ctx, request_context)
 
     async def before_model_request(
         self,
         ctx: RunContext[AgentDepsT],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
+        # Unless this combination processes the history itself, each child's `process_history` runs at its own
+        # position in the chain, right before its `before_model_request`.
+        with_processing = type(self).process_history is CombinedCapability.process_history
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 messages = request_context.messages
-                request_context = await capability.before_model_request(cap_ctx, request_context)
+                if with_processing:
+                    request_context = await capability._before_model_request_step(cap_ctx, request_context)
+                else:
+                    request_context = await capability.before_model_request(cap_ctx, request_context)
                 keep_mirroring(messages, request_context)
         return request_context
 

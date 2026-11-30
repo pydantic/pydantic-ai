@@ -191,35 +191,41 @@ class LoggingCombination(CombinedCapability[Any]):
 
 
 @pytest.mark.parametrize('container', ['wrapper', 'combination'])
-async def test_a_container_with_its_own_before_model_request_processes_first(container: str):
-    """A wrapper or combination that overrides one of the two hooks runs its children's processors, then its own hook.
+async def test_a_container_with_its_own_before_model_request_keeps_its_children_in_order(container: str):
+    """A wrapper or combination that overrides only `before_model_request` runs its children's steps at its `super()`.
 
-    The combination is wrapped, since an agent dispatches to the children of a combination it's given directly.
+    Each child still processes the history right before its own `before_model_request`, so a later child's processor
+    sees what an earlier child's hook added, as `ProcessHistory` did when it was a `before_model_request` hook. The
+    combination is wrapped, since an agent dispatches to the children of a combination it's given directly.
     """
     log: list[str] = []
+    seen: list[list[ModelMessage]] = []
 
     # The deferred child isn't loaded, so neither of its hooks runs.
     async def never(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
         raise AssertionError('a deferred capability that was never loaded ran')  # pragma: no cover
 
     later = Hooks[Any](before_model_request=never, id='later', description='Later.', defer_loading=True)
-    children: list[AbstractCapability[Any]] = [Logged('one', log), OnlyBefore('two', log), later]
+    children: list[AbstractCapability[Any]] = [Logged('one', log), OnlyBefore('two', log), Logged('three', log), later]
     capability = (
         LoggingWrapper(CombinedCapability(children), log=log)
         if container == 'wrapper'
         else WrapperCapability(LoggingCombination(children, log=log))
     )
-    result = await Agent(recording([]), capabilities=[capability]).run('hi')
+    result = await Agent(recording(seen), capabilities=[capability]).run('hi')
 
     assert log == snapshot(
         [
-            "one.process_history ['hi']",
             'container.before_model_request',
+            "one.process_history ['hi']",
             "one.before_model_request ['hi', 'one']",
             "two.before_model_request ['hi', 'one']",
+            "three.process_history ['hi', 'one', 'note']",
+            "three.before_model_request ['hi', 'one', 'note', 'three']",
         ]
     )
-    assert texts(result.all_messages()) == ['hi', 'one', 'done']
+    assert texts(seen[0]) == ['hi', 'one', 'note', 'three']
+    assert texts(result.all_messages()) == ['hi', 'one', 'note', 'three', 'done']
 
 
 @dataclass

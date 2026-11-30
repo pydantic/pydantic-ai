@@ -511,13 +511,11 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     async def _before_model_request_step(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        if (
-            type(self).process_history is WrapperCapability.process_history
-            and type(self).before_model_request is WrapperCapability.before_model_request
-        ):
-            # A transparent wrapper keeps the wrapped capabilities' own order of the two hooks.
-            return await self.wrapped._before_model_request_step(ctx, request_context)
-        # A wrapper that overrides either hook runs its own, each delegating to `wrapped` as it chooses.
+        if type(self).process_history is WrapperCapability.process_history:
+            # The wrapped capabilities' steps run where `before_model_request` delegates to them, so a wrapper that
+            # overrides only `before_model_request` keeps their processing where its `super()` call is.
+            return await self.before_model_request(ctx, request_context)
+        # A wrapper that processes the history itself runs its own `process_history`, then `before_model_request`.
         return await super()._before_model_request_step(ctx, request_context)
 
     async def before_model_request(
@@ -525,6 +523,8 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
+        if type(self).process_history is WrapperCapability.process_history:
+            return await self.wrapped._before_model_request_step(ctx, request_context)
         return await self.wrapped.before_model_request(ctx, request_context)
 
     async def prepare_model_request(
