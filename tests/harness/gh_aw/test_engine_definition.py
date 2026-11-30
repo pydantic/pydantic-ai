@@ -359,6 +359,7 @@ def _run_preinstall(
             'INSTALL_LOG': str(log),
             'FETCH_EXIT': str(fetch_exit),
             'GITHUB_TOKEN': 'workflow-token',
+            'GITHUB_SERVER_URL': 'https://github.com',
             **env,
         },
         capture_output=True,
@@ -482,6 +483,37 @@ def test_the_lock_request_goes_unauthenticated_without_a_token(monkeypatch: pyte
     requests, _ = _fetch_lock(monkeypatch, tmp_path, response=_LockResponse(200, b'pins'), token=None)
     (request,) = requests
     assert request.unredirected_hdrs == {}
+
+
+@pytest.mark.parametrize(
+    ('server_url', 'header'),
+    [
+        ('https://github.com', {'Authorization': 'Bearer workflow-token'}),
+        ('https://ghes.example.com', {}),
+        ('https://octo.ghe.com', {}),
+        ('', {}),
+    ],
+    ids=['github-com', 'ghes', 'ghe-com', 'empty'],
+)
+def test_the_lock_request_sends_the_token_only_on_github_com(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, server_url: str, header: dict[str, str]
+):
+    """`github.token` belongs to the host the run is on, so only a run on github.com sends it to api.github.com.
+
+    The step runs with a recorder for `python3`, then the lock request runs here with the token the recorder saw.
+    """
+    completed, calls = _run_preinstall(
+        tmp_path, {'GH_AW_ENGINE_VERSION': _preinstall_value('lock_version'), 'GITHUB_SERVER_URL': server_url}
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    (token, arguments), *installs = calls
+    assert arguments[:2] == ['-P', '-']
+    assert {token for token, _ in installs} == {'unset'}
+    requests, _ = _fetch_lock(
+        monkeypatch, tmp_path, response=_LockResponse(200, b'pins'), token=None if token == 'unset' else token
+    )
+    (request,) = requests
+    assert request.unredirected_hdrs == header
 
 
 @pytest.mark.parametrize(

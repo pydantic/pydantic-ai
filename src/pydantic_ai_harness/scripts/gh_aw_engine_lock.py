@@ -10,8 +10,9 @@ fetches it, and installs it with `--require-hashes`, so a workflow that imports 
 the definition installs fixed bytes.
 
 `check` fails when the lock does not pin `pydantic-ai-harness` and `pydantic-ai-pax` at
-`engine.version`, when the step names anything but the committed lock, or when a pin falls outside the
-root project's `constraint-dependencies` or `override-dependencies`. The lint job runs it.
+`engine.version`, when the step names anything but the committed lock, when the lock is not ASCII or
+declares an encoding, when a lock line is anything but a comment, a pin or a hash, or when a pin falls
+outside the root project's `constraint-dependencies` or `override-dependencies`. The lint job runs it.
 
 `compile <version>` pins both packages at `<version>`, recompiles the lock, and rewrites
 `engine.version` and the step's values. The release run calls it for a pin bump. It applies the root
@@ -42,6 +43,17 @@ COMPILE_COMMAND = 'uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_
 PINNED_PACKAGES = ('pydantic-ai-harness', 'pydantic-ai-pax')
 # The shell assignments in the preinstall step that name the lock.
 STEP_VALUES = {'lock_version': r'\S+', 'lock_blob': '[0-9a-f]{40}', 'lock_sha256': '[0-9a-f]{64}'}
+# The lines `uv pip compile --generate-hashes` writes: a comment, a pin with an optional environment
+# marker, or a hash. pip reads anything else in the file as an option or a direct reference.
+LOCK_LINE = re.compile(
+    r' *#.*'
+    r"|[a-z0-9][a-z0-9._-]*==[0-9][0-9a-z.+!]*(?: ; [A-Za-z0-9_ '=!<>().]+)?(?: \\)?"
+    r'|    --hash=sha256:[0-9a-f]{64}(?: \\)?'
+)
+# pip decodes a requirements file by a byte order mark, or by a PEP 263 coding comment in its first
+# two lines, before it splits the lines (`_decode_req_file` in pip's `req/req_file.py`). An ASCII lock
+# with no such comment decodes to the text `check` reads.
+PIP_CODING = re.compile(r'coding[:=]\s*[-\w.]+')
 
 
 class _Version(BaseModel):
@@ -124,9 +136,10 @@ def _step_values(version: str, requirements: bytes) -> dict[str, str]:
 def problems(definition: str, requirements_in: str, requirements: bytes) -> list[str]:
     """Return how the definition, `requirements.in` and `requirements.txt` disagree."""
     version = _frontmatter(definition).engine.version
+    lock = requirements.decode('ascii', errors='replace')
     found: list[str] = []
     for package in PINNED_PACKAGES:
-        for name, text in (('requirements.in', requirements_in), ('requirements.txt', requirements.decode())):
+        for name, text in (('requirements.in', requirements_in), ('requirements.txt', lock)):
             pins = re.findall(rf'^{package}(?:\[[a-z,]+\])?==(\S+)', text, re.M)
             if pins != [version]:
                 found.append(f'{name} pins {package} at {pins}, not at engine.version {version}.')
@@ -134,13 +147,21 @@ def problems(definition: str, requirements_in: str, requirements: bytes) -> list
         named = re.findall(rf'^ *{name}=({STEP_VALUES[name]})$', definition, re.M)
         if named != [value]:
             found.append(f'The preinstall step sets {name} to {named}, but the committed lock needs {value}.')
+    if not requirements.isascii():
+        found.append('requirements.txt is not ASCII.')
+    for number, line in enumerate(lock.splitlines(), 1):
+        if PIP_CODING.search(line):
+            found.append(f'requirements.txt line {number} declares an encoding: {line!r}.')
+        elif not LOCK_LINE.fullmatch(line):
+            found.append(f'requirements.txt line {number} is not a comment, a pin or a hash: {line!r}.')
     return found
 
 
 def outside_root_requirements(root_project: str, requirements: bytes) -> list[str]:
     """Return each pin outside the root project's `constraint-dependencies` or `override-dependencies`."""
     uv = _RootProject.model_validate(tomllib.loads(root_project)).tool.uv
-    pins = {match[1]: match[2] for match in re.finditer(r'^([a-z0-9][a-z0-9._-]*)==(\S+)', requirements.decode(), re.M)}
+    lock = requirements.decode('ascii', errors='replace')
+    pins = {match[1]: match[2] for match in re.finditer(r'^([a-z0-9][a-z0-9._-]*)==(\S+)', lock, re.M)}
     found: list[str] = []
     for requirement in map(Requirement, dict.fromkeys([*uv.constraint_dependencies, *uv.override_dependencies])):
         pin = pins.get(canonicalize_name(requirement.name))

@@ -51,13 +51,12 @@ harness and `pydantic-ai-pax` at `engine.version`.
 A workflow's own `engine: version:` overrides the package version the definition pins,
 because gh-aw applies the imported definition's version only when the workflow left it empty
 (`applyEngineImportDefaults` in `pkg/workflow/compiler_orchestrator_engine.go`). When the
-override differs from the version `requirements.txt` pins, the engine installs the runtime by
-name instead: `pydantic-ai-harness[coder]` and `pydantic-ai-pax` at the override,
+override differs from the version `requirements.txt` pins, the step logs a warning and installs
+the runtime by name instead: `pydantic-ai-harness[coder]` and `pydantic-ai-pax` at the override,
 `pydantic-ai-slim[anthropic,openai,mcp,spec]>=2.59.0` and `cryptography>=48.0.1` alongside them,
 and their dependencies resolved at run time. `pydantic-ai-pax` brings in Logfire on every run, and
-the step adds the `logfire>=4.39.0` floor when gh-aw supplies an OTLP endpoint. The step logs a
-warning. The override has to be 0.73.0 or newer: 0.73.0 is the first
-release of `pydantic-ai-pax`.
+the step adds the `logfire>=4.39.0` floor when gh-aw supplies an OTLP endpoint. The override has
+to be 0.73.0 or newer: 0.73.0 is the first release of `pydantic-ai-pax`.
 
 `model` is required and must be `provider/model`. gh-aw accepts `copilot`,
 `anthropic`, `openai` and `codex` as the provider segment; it selects which backend

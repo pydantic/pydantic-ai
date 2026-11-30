@@ -6,6 +6,7 @@ pre-agent-steps:
   - name: Preinstall Pydantic AI coder agent
     env:
       GITHUB_TOKEN: ${{ github.token }}
+      GITHUB_SERVER_URL: ${{ github.server_url }}
     run: |
       # This step runs on the host runner with the checkout as its working
       # directory, before the AWF sandbox exists. -P keeps that directory off
@@ -20,12 +21,19 @@ pre-agent-steps:
       lock_version=0.77.0
       lock_blob=365f769e14ac7aca853190d357c815a2c4b3b924
       lock_sha256=7955d8ab1192793b5e0a16e8c2d3e4b4cfe710e24c3a5d85bfeb9b40c2899a65
-      # Only the lock request reads the token.
-      lock_token="${GITHUB_TOKEN:-}"
+      # Only the lock request reads the token, and only on github.com: on another
+      # host, such as GitHub Enterprise Server, `github.token` is that host's.
+      lock_token=""
+      if [ "${GITHUB_SERVER_URL:-}" = "https://github.com" ]; then
+        lock_token="${GITHUB_TOKEN:-}"
+      fi
       unset GITHUB_TOKEN
       if [ -z "${GH_AW_ENGINE_VERSION:-}" ] || [ "${GH_AW_ENGINE_VERSION}" = "$lock_version" ]; then
         lock="${RUNNER_TEMP}/pydantic-ai-engine-requirements.txt"
-        GITHUB_TOKEN="$lock_token" python3 -P - "$lock" "$lock_blob" "$lock_sha256" <<'PYTHON'
+        if [ -n "$lock_token" ]; then
+          export GITHUB_TOKEN="$lock_token"
+        fi
+        python3 -P - "$lock" "$lock_blob" "$lock_sha256" <<'PYTHON'
       import hashlib
       import os
       import sys
@@ -60,7 +68,7 @@ pre-agent-steps:
       with open(path, 'wb') as file:
           file.write(body)
       PYTHON
-        unset lock_token
+        unset GITHUB_TOKEN lock_token
         python3 -P -m pip install --quiet --user --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r "$lock"
       else
         # A workflow's own `engine: version:` takes precedence over this file's.

@@ -39,6 +39,13 @@ def engine_lock(monkeypatch: pytest.MonkeyPatch) -> _EngineLockModule:
     return module
 
 
+# A compiled lock's shape: each pin ends in a continuation and its hashes follow.
+_BUMPED_LOCK = (
+    f'pydantic-ai-harness==9.9.9 \\\n    --hash=sha256:{"a" * 64}\n'
+    f'pydantic-ai-pax==9.9.9 \\\n    --hash=sha256:{"b" * 64}\n'
+).encode()
+
+
 def test_blob_id_is_the_git_object_id(engine_lock: _EngineLockModule) -> None:
     # `git hash-object` of an empty file.
     assert engine_lock.blob_id(b'') == 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391'
@@ -68,9 +75,62 @@ def test_problems_names_each_disagreement(engine_lock: _EngineLockModule) -> Non
     ]
 
 
+@pytest.mark.parametrize(
+    'line',
+    [
+        '--index-url https://packages.example.com/simple',
+        '--extra-index-url https://packages.example.com/simple',
+        '--find-links https://packages.example.com/wheels',
+        'example @ https://packages.example.com/example-1.0-py3-none-any.whl \\',
+        '-r other-requirements.txt',
+        "example==1.0 ; sys_platform == 'linux' --config-settings x=y \\",
+        "example==1.0 ; sys_platform == '${PLATFORM}' \\",
+        '',
+    ],
+    ids=[
+        *('index-url', 'extra-index-url', 'find-links', 'direct-reference', 'nested-requirements'),
+        *('option-after-marker', 'variable-in-marker', 'blank'),
+    ],
+)
+def test_problems_names_a_lock_line_the_compile_does_not_write(engine_lock: _EngineLockModule, line: str) -> None:
+    """The compile writes only comments, pins and hashes; pip can read any other line as an option."""
+    definition = (ENGINE / 'pydantic.md').read_text()
+    requirements = (ENGINE / 'requirements.txt').read_bytes()
+    edited = requirements + line.encode() + b'\n'
+
+    found = engine_lock.problems(definition, (ENGINE / 'requirements.in').read_text(), edited)
+
+    number = len(requirements.splitlines()) + 1
+    assert found[-1] == f'requirements.txt line {number} is not a comment, a pin or a hash: {line!r}.'
+
+
+@pytest.mark.parametrize(
+    ('prefix', 'suffix', 'message'),
+    [
+        (b'', b'# \xe9\n', 'requirements.txt is not ASCII.'),
+        (
+            b'# -*- coding: latin-1 -*-\n',
+            b'',
+            "requirements.txt line 1 declares an encoding: '# -*- coding: latin-1 -*-'.",
+        ),
+    ],
+    ids=['non-ascii', 'coding-comment'],
+)
+def test_problems_names_a_lock_pip_decodes_by_its_own_rules(
+    engine_lock: _EngineLockModule, prefix: bytes, suffix: bytes, message: str
+) -> None:
+    """pip picks the lock's encoding from a byte order mark or a coding comment, so the lock is ASCII without one."""
+    definition = (ENGINE / 'pydantic.md').read_text()
+    edited = prefix + (ENGINE / 'requirements.txt').read_bytes() + suffix
+
+    found = engine_lock.problems(definition, (ENGINE / 'requirements.in').read_text(), edited)
+
+    assert found[-1] == message
+
+
 def test_pinned_points_the_definition_at_a_new_lock(engine_lock: _EngineLockModule) -> None:
     definition = (ENGINE / 'pydantic.md').read_text()
-    requirements = b'pydantic-ai-harness==9.9.9\npydantic-ai-pax==9.9.9\n'
+    requirements = _BUMPED_LOCK
 
     bumped = engine_lock.pinned(definition, '9.9.9', requirements)
 
@@ -109,7 +169,7 @@ def test_compile_pins_the_runtime_and_points_the_definition_at_the_new_lock(
     def run(arguments: list[str], *, cwd: Path, check: bool) -> None:
         assert cwd == tmp_path and check
         calls.append(arguments)
-        (tmp_path / 'requirements.txt').write_bytes(b'pydantic-ai-harness==9.9.9\npydantic-ai-pax==9.9.9\n')
+        (tmp_path / 'requirements.txt').write_bytes(_BUMPED_LOCK)
 
     monkeypatch.setattr(engine_lock, 'ENGINE', tmp_path)
     monkeypatch.setattr(subprocess, 'run', run)
