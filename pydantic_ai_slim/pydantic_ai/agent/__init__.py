@@ -2927,7 +2927,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # Apply spec values as defaults where explicit params are not set
         if resolved is not None:
             name = self._spec_default(name, resolved.name)
-            model = self._spec_default(model, resolved.model)
+            # Pyright takes `T` from this annotation. Taken from `model`'s type instead, `T` would hold every
+            # `KnownModelName` literal, which adds seconds to each type check of this module.
+            spec_model: models.Model | str | _utils.Unset = self._spec_default(model, resolved.model)
+            model = spec_model
             instructions = self._spec_default(instructions, resolved.instructions or None)
             model_settings = self._spec_default(model_settings, resolved.model_settings)
             metadata = self._spec_default(metadata, resolved.metadata)
