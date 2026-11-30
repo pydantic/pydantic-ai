@@ -312,7 +312,7 @@ Creating the tables needs `CREATE` on the schema, and workers starting together 
 
 As with Redis, amounts are integer billionths with the same range. One transaction applies every window of a response with its dedup markers, so any failure rolls back the whole response. The store sets the `READ COMMITTED` isolation level for its writes itself. A connection dropped after the commit was sent leaves the outcome unknown, and nothing retries it.
 
-Windows roll over on the server's clock, so every worker agrees on when a window ends. Every `sweep_every` entries it writes (256 by default), a store instance deletes expired counters and markers. A process that writes fewer entries never sweeps, so lower `sweep_every`, or delete rows past `expires_at` on your own schedule. `dedup_retain`, and an entry's `ttl` when you drive the store yourself, must be positive or `None`.
+Windows roll over on the server's clock, so every worker agrees on when a window ends. Every `sweep_every` entries it writes (256 by default), a store instance deletes expired counters and markers; a sweep that fails is logged as a warning, not raised. A process that writes fewer entries never sweeps, so lower `sweep_every`, or delete rows past `expires_at` on your own schedule. `dedup_retain`, and an entry's `ttl` when you drive the store yourself, must be positive or `None`.
 
 The default store is built per capability, so two `SpendLimits` share a counter only if given the same store object. `InMemorySpendStore` loses its counters and deduplication markers with its worker, so durable workflows that can recover on another worker need a shared store.
 
