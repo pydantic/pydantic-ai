@@ -100,7 +100,7 @@ def permissions_command(context: CommandContext, args: list[str]) -> str:
     return f'Permissions: {MODES[context.settings.permissions]}\n{choices}'
 
 
-def protected_paths(store: SettingsStore) -> tuple[str, ...]:
+def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
     """Globs for Pax's own settings, which the agent may not change without asking outside `full`.
 
     The user's Pax folder (its settings database, credential files, and plugins folder) under its name and its
@@ -109,13 +109,16 @@ def protected_paths(store: SettingsStore) -> tuple[str, ...]:
     and resolved.
     """
     folder = config_dir()
-    directories = [folder, folder.with_name(LEGACY_DIRECTORY_NAME), store.plugins_dir]
+    directories = [folder, folder.with_name(LEGACY_DIRECTORY_NAME)]
+    if store is not None:
+        directories.append(store.plugins_dir)
     patterns: list[str] = []
     for directory in directories:
         for form in _spellings(directory):
             patterns += [form, f'{form}/*']
-    # The database's `-wal`, `-shm`, and `-journal` files too.
-    patterns += [f'{form}*' for form in _spellings(store.path)]
+    if store is not None:
+        # The database's `-wal`, `-shm`, and `-journal` files too.
+        patterns += [f'{form}*' for form in _spellings(store.path)]
     for name in (PROJECT_DIR.name, LEGACY_PROJECT_DIR.name, '.git/hooks'):
         patterns += [name, f'{name}/*']
     # `core.hooksPath` in a repository's config can point its hooks at any folder, around `.git/hooks/`.
@@ -129,7 +132,7 @@ def _spellings(path: Path) -> list[str]:
 
 
 def session_permissions(
-    mode: Callable[[], PermissionMode], *, store: SettingsStore
+    mode: Callable[[], PermissionMode], *, store: SettingsStore | None = None
 ) -> 'tuple[Permissions[AgentDepsT], DenyUnanswered[AgentDepsT], KeepDelegatesChecked[AgentDepsT]]':
     """What a session binds: `Permissions` reading `mode` on each call, and its two backstops.
 
