@@ -37,6 +37,7 @@ from pydantic_ai import (
     ImageUrl,
     InstructionBaselinePart,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
@@ -8510,6 +8511,117 @@ def test_multimodal_roundtrip_preserves_file_url_force_download(
     loaded = AGUIAdapter.load_messages(ag_ui_msgs)
     _sync_load_bookkeeping(messages, loaded)
     assert loaded == messages
+
+
+@requires_ag_ui('0.1.15')
+@pytest.mark.parametrize(
+    'item,expected_metadata',
+    [
+        pytest.param(
+            BinaryContent(data=b'abc', media_type='application/pdf', identifier='custom'),
+            {'identifier': 'custom'},
+            id='binary',
+        ),
+        pytest.param(
+            BinaryImage(data=b'abc', media_type='image/png', identifier='custom', vendor_metadata={'detail': 'low'}),
+            {'vendor_metadata': {'detail': 'low'}, 'identifier': 'custom'},
+            id='binary-image-vendor-metadata',
+        ),
+        pytest.param(
+            ImageUrl(url='https://example.com/x.png', identifier='custom'),
+            {'identifier': 'custom'},
+            id='image-url',
+        ),
+        pytest.param(
+            DocumentUrl(url='https://example.com/x.pdf', identifier='custom', force_download=True),
+            {'force_download': True, 'identifier': 'custom'},
+            id='document-url-force-download',
+        ),
+    ],
+)
+def test_multimodal_roundtrip_preserves_custom_file_identifier(
+    item: BinaryContent | ImageUrl | DocumentUrl, expected_metadata: dict[str, object]
+) -> None:
+    """A custom `identifier` survives an AG-UI multimodal dump -> load round trip, next to the part's other `metadata`."""
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content=[item])])]
+
+    ag_ui_msgs = AGUIAdapter.dump_messages(messages, ag_ui_version='0.1.15')
+    user_msg = ag_ui_msgs[0]
+    assert isinstance(user_msg, UserMessage)
+    assert isinstance(user_msg.content, list)
+    dumped_content = user_msg.content[0]
+    assert isinstance(dumped_content, ImageInputContent | DocumentInputContent)
+    assert dumped_content.metadata == expected_metadata
+
+    loaded = message_part(AGUIAdapter.load_messages(ag_ui_msgs), UserPromptPart)
+    assert isinstance(loaded.content, list)
+    loaded_item = loaded.content[0]
+    assert isinstance(loaded_item, BinaryContent | ImageUrl | DocumentUrl)
+    assert loaded_item.identifier == 'custom'
+    assert loaded_item.vendor_metadata == item.vendor_metadata
+
+    # A second round trip keeps writing the same key.
+    redumped = AGUIAdapter.dump_messages([ModelRequest(parts=[loaded])], ag_ui_version='0.1.15')[0]
+    assert isinstance(redumped, UserMessage)
+    assert redumped.content == user_msg.content
+
+
+@requires_ag_ui('0.1.15')
+@pytest.mark.parametrize(
+    'item',
+    [
+        pytest.param(BinaryContent(data=b'abc', media_type='application/pdf'), id='binary'),
+        pytest.param(BinaryContent.from_data_uri('data:image/png;base64,YWJj'), id='narrowed-image'),
+        pytest.param(BinaryContent(data=b'abc', media_type='application/pdf', identifier=''), id='empty'),
+        pytest.param(ImageUrl(url='https://example.com/x.png'), id='image-url'),
+    ],
+)
+@pytest.mark.parametrize('reload_from_json', [False, True])
+def test_multimodal_computed_file_identifier_is_not_dumped(item: BinaryContent | ImageUrl, reload_from_json: bool):
+    """A computed identifier stays out of `metadata`, even where `narrow_type` or a JSON reload stored it in `_identifier`."""
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content=[item])])]
+    if reload_from_json:
+        messages = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages))
+    user_msg = AGUIAdapter.dump_messages(messages, ag_ui_version='0.1.15')[0]
+    assert isinstance(user_msg, UserMessage)
+    assert isinstance(user_msg.content, list)
+    dumped_content = user_msg.content[0]
+    assert isinstance(dumped_content, ImageInputContent | DocumentInputContent)
+    assert dumped_content.metadata is None
+
+
+@requires_ag_ui('0.1.15')
+@pytest.mark.parametrize(
+    'file',
+    [
+        pytest.param(BinaryContent(data=b'abc', media_type='application/pdf'), id='binary'),
+        pytest.param(DocumentUrl(url='https://example.com/x.pdf', media_type='application/pdf'), id='url'),
+    ],
+)
+@pytest.mark.parametrize(
+    'identifier,expected',
+    [
+        pytest.param('custom', 'custom', id='string'),
+        pytest.param({'not': 'a string'}, None, id='non-string'),
+        pytest.param('', None, id='empty'),
+    ],
+)
+def test_multimodal_load_file_identifier_from_client_metadata(
+    file: BinaryContent | DocumentUrl, identifier: object, expected: str | None
+) -> None:
+    """`metadata` is client-supplied, so only a non-empty string identifier is restored; anything else gives way to the computed one."""
+    source = (
+        InputContentDataSource(type='data', value=file.base64, mime_type=file.media_type)
+        if isinstance(file, BinaryContent)
+        else InputContentUrlSource(type='url', value=file.url, mime_type=file.media_type)
+    )
+    content = DocumentInputContent(source=source, metadata={'identifier': identifier, 'unrelated': 'client data'})
+    loaded = message_part(AGUIAdapter.load_messages([UserMessage(id='msg-1', content=[content])]), UserPromptPart)
+    assert isinstance(loaded.content, list)
+    loaded_item = loaded.content[0]
+    assert isinstance(loaded_item, BinaryContent | DocumentUrl)
+    assert loaded_item.identifier == (expected or file.identifier)
+    assert loaded_item.vendor_metadata is None
 
 
 @skip_if_ag_ui_1_0
