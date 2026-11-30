@@ -847,8 +847,9 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
           instead. Provider adapters emit compaction parts outside call/return pairs, so this only
           affects hand-constructed histories.
         - `CachePoint` and `UploadedFile` content items are dropped (unless `preserve_file_data=True`).
-        - `FileUrl.force_download` is dropped when `ag_ui_version < '0.1.15'` (before typed
-          multimodal content gained a metadata carrier) on an installed `ag-ui-protocol < 1.0`.
+        - `FileUrl.force_download` and a custom `identifier` on a `FileUrl` or `BinaryContent` are dropped
+          when `ag_ui_version < '0.1.15'` (before typed multimodal content gained a metadata carrier) on an
+          installed `ag-ui-protocol < 1.0`; the file then reloads with its computed identifier.
         - `ThinkingPart` is dropped when `ag_ui_version='0.1.10'`.
         - `FilePart` is silently dropped unless `preserve_file_data=True`.
         - `UploadedFile` in a multi-item `UserPromptPart` is split into a separate activity message
