@@ -87,7 +87,9 @@ def _no_signature_annotation(payload: object) -> str:
         present = [field for field in ('is_error', 'num_turns') if result.get(field) is not None]
     for field in present:
         value = result[field]
-        parts.append(f'`{field}`={value if isinstance(value, str) else json.dumps(value)}')
+        rendered = value if isinstance(value, str) else json.dumps(value)
+        # `result` is prose; every other value is an SDK value, so it is quoted as code.
+        parts.append(f'`{field}`={rendered}' if field == 'result' else f'`{field}`=`{rendered}`')
     # A workflow command is one line: escape `%` and line feeds, and drop carriage returns.
     return '::error::' + ' '.join(parts).replace('%', '%25').replace('\r', '').replace('\n', '%0A')
 
