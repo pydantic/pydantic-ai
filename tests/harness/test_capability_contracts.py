@@ -483,6 +483,30 @@ async def test_a_nested_run_on_a_durable_case_model_is_answered_and_counted() ->
         REQUESTS.clear()
 
 
+@pytest.mark.parametrize(
+    'name',
+    [
+        pytest.param(name, marks=pytest.mark.moves_cache_prefix(reason=reason))
+        if (reason := case.calls.moves_cache_prefix)
+        else pytest.param(name)
+        for name, case in sorted(CASES.items())
+        if name in PUBLIC and case.calls is not None
+    ],
+)
+async def test_follow_ups_counts_the_requests_past_the_calls(
+    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run that makes a case's calls one per response sends one request per call, one per follow-up and one to
+    answer, which is what `journal_breaks` expects of a durable run: checked here without an engine installed."""
+    case = CASES[name]
+    for key, value in case.env.items():
+        monkeypatch.setenv(key, value)
+    result = await _run_calls(case, tmp_path / 'run')
+    assert case.calls is not None
+    responses = sum(isinstance(message, ModelResponse) for message in result.all_messages())
+    assert responses == len(case.calls.made) + case.calls.follow_ups + 1
+
+
 def test_a_drifted_journal_breaks_the_durable_contracts() -> None:
     """A unit renamed, added or dropped breaks them, and so does a model request too many or too few."""
     expected = ('capability__memory.write_memory',)
@@ -494,6 +518,20 @@ def test_a_drifted_journal_breaks_the_durable_contracts() -> None:
         )
 
     assert read(recorded) == []
+    # A follow-up adds a request: one per call, one per follow-up and one to answer.
+    follow_up = journal_breaks(
+        [*recorded, 'a__model.request'],
+        prefix='a__',
+        model_request='model.request',
+        calls=1,
+        follow_ups=1,
+        expected=expected,
+        engine='dbos',
+    )
+    assert follow_up == []
+    assert journal_breaks(
+        recorded, prefix='a__', model_request='model.request', calls=1, follow_ups=1, expected=expected, engine='dbos'
+    ) == ['the run recorded 2 `model.request` units, not one per call, one per follow-up and one to answer']
     renamed = ['a__model.request', 'a__capability__memory.write', 'a__model.request']
     assert len(read(renamed)) == 1
     assert len(read(['a__model.request', 'a__model.request'])) == 1, 'a dropped unit breaks them'
