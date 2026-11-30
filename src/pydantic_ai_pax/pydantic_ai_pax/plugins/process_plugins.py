@@ -285,13 +285,22 @@ class LiveRuntime:
     def changed(self) -> None:
         """Tell this session's listeners, then those of the process's live sessions, that its state may have changed."""
         for listener in list(self._listeners):
-            listener()
+            try:
+                listener()
+            except Exception:
+                # Called inside a run, a sign-in, or a command, which a plugin's listener must not end.
+                _LOGGER.exception('A live session listener failed')
         self._changed()
 
     def listen(self, listener: Callable[[], None]) -> Callable[[], None]:
-        """Call `listener` whenever `changed` is called, until the returned function is called, once."""
+        """Call `listener` whenever `changed` is called, until the returned function is called."""
         self._listeners.append(listener)
-        return lambda: self._listeners.remove(listener)
+
+        def unlisten() -> None:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+
+        return unlisten
 
     def send_input(self, text: str, /, *, images: Sequence[BinaryContent] = ()) -> None:
         """Enter `text` at the session's prompt, with `images` attached."""

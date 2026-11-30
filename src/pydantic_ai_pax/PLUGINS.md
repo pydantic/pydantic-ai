@@ -3694,7 +3694,9 @@ menu or a command, and runs use only what is already stored.
   without one, it shows in the terminal. In the terminal, each URL in that text is a
   clickable link, and a line that holds one is folded at the pane's width, so put the
   URL on its own line. URLs over 2,048 characters, or with control characters, stay
-  plain text.
+  plain text. While the screen is open, the session being handled reports the
+  user wait `SIGNING_IN` (`'a sign-in'`), so its `LiveSession.waiting_for` reads
+  that value and the web UI and live registry show it as waiting.
 - `sign_in_command('NAME', method)` is `/NAME [login | logout | status]`.
   `run_subcommand(method, args)` handles the same words inside a command that has
   more of its own.
