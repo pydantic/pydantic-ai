@@ -1980,7 +1980,7 @@ jobs:
           (( ${#other[@]} )) || { echo '::error::No MCP test module matched.'; exit 1; }
           printf '%s\n' "${other[@]}" "${durable[@]}"
           "${run[@]}" "${other[@]}"
-          if (( ${#durable[@]} )); then BLOCKBUSTER_ENABLED=false "${run[@]}" "${durable[@]}"; fi
+          if (( ${#durable[@]} )); then BLOCKBUSTER_ENABLED=false "${run[@]}" -v --durations=0 "${durable[@]}"; fi
         env:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.fastmcp-3-${{ matrix.fastmcp.name }}
           HARNESS_ONLY: ${{ needs.classify.outputs.harness_only }}
