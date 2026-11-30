@@ -693,16 +693,25 @@ class _JsonSchemaTestData:
             if key in required:
                 data[key] = self._gen_any(value)
 
+        property_names = schema.get('propertyNames')
         max_properties = self._finite_bound(schema, 'maxProperties')
-        if (addition_props := schema.get('additionalProperties')) and (
-            max_properties is None or max_properties > len(data)
+        if (
+            (addition_props := schema.get('additionalProperties'))
+            and property_names is not False
+            and (max_properties is None or max_properties > len(data))
         ):
-            add_prop_key = 'additionalProperty'
-            while add_prop_key in data:
-                add_prop_key += '_'
-            data[add_prop_key] = self._gen_any(addition_props)
+            if _utils.is_str_dict(property_names):
+                if (add_prop_key := self._next_property_name(property_names, data, properties)) is not None:
+                    data[add_prop_key] = self._gen_any(addition_props)
+            else:
+                add_prop_key = 'additionalProperty'
+                while add_prop_key in data:
+                    add_prop_key += '_'
+                data[add_prop_key] = self._gen_any(addition_props)
 
-        self._add_min_properties(data, properties, addition_props, self._finite_bound(schema, 'minProperties') or 0)
+        self._add_min_properties(
+            data, properties, addition_props, property_names, self._finite_bound(schema, 'minProperties') or 0
+        )
         return data
 
     def _add_min_properties(
@@ -710,6 +719,7 @@ class _JsonSchemaTestData:
         data: dict[str, Any],
         properties: dict[str, Any],
         addition_props: dict[str, Any] | bool | None,
+        property_names: Any,
         min_properties: float,
     ) -> None:
         """Add optional properties, then additional ones where the schema allows them, until `minProperties` holds.
@@ -724,12 +734,61 @@ class _JsonSchemaTestData:
         while len(data) < min_properties:
             if (key := next(optional, None)) is not None:
                 data[key] = self._gen_any(properties[key])
-            elif addition_props is False:
+            elif addition_props is False or property_names is False:
                 return
+            elif _utils.is_str_dict(property_names):
+                if (key := self._next_property_name(property_names, data, properties)) is None:
+                    return
+                data[key] = self._gen_any(addition_props or {})
             else:
                 while (key := f'additionalProperty_{next(numbers)}') in data or key in properties:
                     pass
                 data[key] = self._gen_any(addition_props or {})
+
+    def _next_property_name(
+        self, property_names: dict[str, Any], data: dict[str, Any], properties: dict[str, Any]
+    ) -> str | None:
+        """Generate a property name matching `property_names` that is not yet in `data` or `properties`."""
+        original_seed = self.seed
+        max_attempts = len(data) + len(properties) + 16
+        try:
+            for attempt in range(max_attempts):
+                self.seed = original_seed + attempt
+                key = self._gen_property_name(property_names)
+                if key not in data and key not in properties:
+                    return key
+        finally:
+            self.seed = original_seed
+        return None
+
+    def _gen_property_name(self, schema: dict[str, Any], seen: set[str] | None = None) -> str:
+        """Generate a string property name from a `propertyNames` subschema."""
+        if (
+            'const' in schema
+            or schema.get('enum')
+            or schema.get('examples')
+            or (_utils.is_list(schema.get('allOf')) and schema.get('allOf'))
+        ):
+            value = self._gen_any(schema if 'type' in schema else {'type': 'string', **schema})
+            return value if isinstance(value, str) else str(value)
+        if ref := schema.get('$ref'):
+            if not isinstance(ref, str) or (seen is not None and ref in seen):
+                return 'additionalProperty'
+            next_seen = {*seen, ref} if seen else {ref}
+            try:
+                target = self._resolve_ref(ref)
+            except (KeyError, TypeError):
+                return 'additionalProperty'
+            return self._gen_property_name(target, next_seen) if _utils.is_str_dict(target) else 'additionalProperty'
+        if (any_of := schema.get('anyOf')) and _utils.is_list(any_of) and any_of:
+            member = any_of[self.seed % len(any_of)]
+            return self._gen_property_name(member, seen) if _utils.is_str_dict(member) else self._char()
+        if (one_of := schema.get('oneOf')) and 'type' not in schema and _utils.is_list(one_of) and one_of:
+            member = one_of[self.seed % len(one_of)]
+            return self._gen_property_name(member, seen) if _utils.is_str_dict(member) else self._char()
+        # Property names are always JSON strings, even when Pydantic omits `'type': 'string'` (e.g. `format: uuid`).
+        value = self._gen_any(schema if 'type' in schema else {'type': 'string', **schema})
+        return value if isinstance(value, str) else str(value)
 
     def _str_gen(self, schema: dict[str, Any]) -> str:
         """Generate a string from a JSON Schema string."""

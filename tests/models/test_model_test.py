@@ -9,7 +9,7 @@ import re
 from collections.abc import Callable, Iterator
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
-from enum import Enum
+from enum import Enum, StrEnum
 from ipaddress import IPv4Address, IPv6Address
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -1260,6 +1260,11 @@ class _Color(Enum):
     BLUE = 'b'
 
 
+class _StrColor(StrEnum):
+    RED = 'red'
+    BLUE = 'blue'
+
+
 TEST_MODEL_TYPES: dict[str, TypeForm[object]] = {
     'int': int,
     'int_multiple_of': Annotated[int, Field(multiple_of=7)],
@@ -1283,6 +1288,14 @@ TEST_MODEL_TYPES: dict[str, TypeForm[object]] = {
     'secret': SecretStr,
     'dict_min_length': Annotated[dict[str, int], Field(min_length=2)],
     'dict_max_length_0': Annotated[dict[str, int], Field(max_length=0)],
+    'dict_enum_keys': dict[_Color, int],
+    'dict_str_enum_keys': dict[_StrColor, int],
+    'dict_literal_keys': dict[Literal['a', 'b'], int],
+    'dict_literal_keys_min_length': Annotated[dict[Literal['a', 'b'], int], Field(min_length=2)],
+    'dict_uuid_keys': dict[UUID, int],
+    'dict_str_length_keys': dict[Annotated[str, MinLen(2), MaxLen(4)], int],
+    'dict_email_keys': dict[EmailStr, int],
+    'dict_date_keys': dict[date, int],
     'list_length': Annotated[list[int], Field(min_length=2, max_length=3)],
     'set': set[int],
     'frozenset_min_length': Annotated[frozenset[int], Field(min_length=2)],
@@ -1338,6 +1351,23 @@ TEST_MODEL_SCHEMAS: dict[str, JsonSchema] = {
     'multipleOf-fractional-number': {'type': 'number', 'multipleOf': 0.5, 'minimum': 0.3},
     'format-longer-than-maxLength': {'type': 'string', 'format': 'uri', 'maxLength': 3},
     'not': {'type': 'string', 'not': {'const': 'a'}},
+    'propertyNames-format-without-type': {
+        'type': 'object',
+        'additionalProperties': {'type': 'integer'},
+        'propertyNames': {'format': 'uuid'},
+    },
+    'propertyNames-allOf': {
+        'type': 'object',
+        'additionalProperties': {'type': 'integer'},
+        'propertyNames': {'allOf': [{'$ref': '#/$defs/TwoCharacters'}, {'maxLength': 4}]},
+    },
+    'propertyNames-anyOf': {
+        'type': 'object',
+        'additionalProperties': {'type': 'integer'},
+        'propertyNames': {'anyOf': [{'const': 'x'}, {'format': 'uuid'}]},
+    },
+    'propertyNames-minProperties': {'type': 'object', 'propertyNames': {'enum': ['a', 'b']}, 'minProperties': 2},
+    'propertyNames-false': {'type': 'object', 'additionalProperties': {'type': 'integer'}, 'propertyNames': False},
 }
 """Hand-written schemas Pydantic doesn't generate, for the keywords `TestModel` handles."""
 
@@ -1475,6 +1505,44 @@ def test_test_model_arguments_validate(name: str, schema: JsonSchema, adapter: T
             ),
             id='minProperties-recursive',
         ),
+        pytest.param(
+            _arguments_schema({'type': 'object', 'additionalProperties': {'type': 'integer'}, 'propertyNames': 5}, {}),
+            id='propertyNames-not-a-dict',
+        ),
+        pytest.param(
+            _arguments_schema(
+                {
+                    'type': 'object',
+                    'additionalProperties': {'type': 'integer'},
+                    'propertyNames': {'$ref': '#/$defs/Missing'},
+                },
+                {},
+            ),
+            id='propertyNames-missing-ref',
+        ),
+        pytest.param(
+            _arguments_schema(
+                {
+                    'type': 'object',
+                    'additionalProperties': {'type': 'integer'},
+                    'propertyNames': {'$ref': '#/$defs/Loop'},
+                },
+                {'Loop': {'$ref': '#/$defs/Loop'}},
+            ),
+            id='propertyNames-cycle',
+        ),
+        pytest.param(
+            _arguments_schema(
+                {
+                    'type': 'object',
+                    'additionalProperties': {'type': 'integer'},
+                    'propertyNames': {'const': 'only'},
+                    'minProperties': 2,
+                },
+                {},
+            ),
+            id='propertyNames-const-minProperties',
+        ),
     ],
 )
 def test_test_model_generates_for_schemas_it_cant_satisfy(schema: JsonSchema):
@@ -1499,3 +1567,20 @@ def test_test_model_generates_a_format_for_any_seed(fmt: str, seed: int, expecte
     """
     schema = _arguments_schema({'type': 'string', 'format': fmt}, {})
     assert _JsonSchemaTestData(schema, seed=seed).generate() == {'field': expected}
+
+
+def test_test_model_property_names_output_and_tool_args():
+    """`TestModel` generates valid keys for output types and tool args whose schemas use `propertyNames`."""
+    output_agent = Agent(TestModel(), output_type=dict[_StrColor, int])
+    assert output_agent.run_sync('hi').output == {_StrColor.RED: 0}
+
+    tool_agent = Agent(TestModel())
+    seen: list[dict[_StrColor, int]] = []
+
+    @tool_agent.tool_plain
+    def paint(counts: dict[_StrColor, int]) -> str:
+        seen.append(counts)
+        return 'ok'
+
+    tool_agent.run_sync('paint')
+    assert seen == [{_StrColor.RED: 0}]
