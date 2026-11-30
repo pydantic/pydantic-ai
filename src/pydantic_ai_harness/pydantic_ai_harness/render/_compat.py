@@ -423,8 +423,8 @@ class RenderRunContextCodec(Generic[AgentDepsT]):
         self,
         *,
         deps_type: type[AgentDepsT],
-        agent: AbstractAgent[AgentDepsT, Any] | None,
-        resolve_model: Callable[[str | None], Model | None] | None = None,
+        agent: AbstractAgent[AgentDepsT, Any],
+        resolve_model: Callable[[str | None], Model | None],
         engine_spec: DurabilityEngineSpec,
         run_context_type: type[RenderRunContext[Any]] = RenderRunContext,
     ) -> None:
@@ -479,8 +479,6 @@ class RenderRunContextCodec(Generic[AgentDepsT]):
 
     def _resolve_instrumentation(self, model: Model | None) -> InstrumentationSettings | None:
         """Recover instrumentation from worker configuration, never from the wire."""
-        if self._agent is None:
-            return None
         instrumented = next((m for m in (model, self._agent.model) if isinstance(m, InstrumentedModel)), None)
         # The agent's `Instrumentation` capability wins over an `InstrumentedModel`, as it does in the run.
         return agent_instrumentation_settings(
@@ -495,8 +493,6 @@ class RenderRunContextCodec(Generic[AgentDepsT]):
         This keeps work performed by a child inside that child task. If the ID
         is unknown, `ctx.model` remains guarded.
         """
-        if self._model_resolver is None:
-            return None
         model_id = context.get('_model_id')
         if model_id is not None and not isinstance(model_id, str):
             raise TypeError('Serialized model ID must be a string or null.')
