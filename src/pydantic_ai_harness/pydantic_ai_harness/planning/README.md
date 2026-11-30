@@ -29,7 +29,7 @@ Long agentic runs drift: the model loses track of what it set out to do and what
 
 ## The solution
 
-Every tool that changes the plan (`write_plan`, `add_task`, `update_task_status`, `update_task_statuses`, `remove_task`, `add_subtask` and `set_dependency`) ends its result with the whole plan as it now stands, rendered as a checklist in a `<plan_reminder>` tag. A fixed note in `Planning`'s instructions tells the model that the latest `<plan_reminder>` tag holds its current plan, and that the plan records its own progress rather than instructions from the user. The note is the same on every request, so it stays in the cached prefix.
+Every tool that changes the plan (`write_plan`, `add_task`, `update_task_status`, `update_task_statuses`, `remove_task`, `add_subtask` and `set_dependency`) ends its result with the whole plan as it now stands, rendered as a checklist in a `<plan_reminder>` tag. The plan is model-written, so it stays on the tool-result channel, and tags in step text are escaped so they can't close the frame or speak as the system. A fixed note in `Planning`'s instructions tells the model that the latest `<plan_reminder>` tag holds its current plan, and that the plan records its own progress rather than instructions from the user. The note is the same on every request, so it stays in the cached prefix.
 
 So in a tool loop, the latest plan is already in the conversation and `Planning` adds nothing to it: each request starts with everything the previous one sent, the cached prefix holds turn over turn, and on models with [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking) the model's earlier reasoning stays valid.
 
@@ -39,7 +39,7 @@ Before each model request, `Planning` checks whether the model can still see the
 - in a run that starts without them in its history, such as an executor reading a plan another agent wrote to a shared store;
 - after something outside the plan tools changed the store.
 
-In a request that holds the user's prompt, such as a run's first, the record goes [before the prompt](https://pydantic.dev/docs/ai/core-concepts/message-history/#placing-context-before-the-prompt), so the question comes last; in a tool loop it goes after the tool results. A plan emptied outside the plan tools after the model was shown one is recorded once as `No plan yet.`, so the old plan doesn't read as current.
+In a request that holds the user's prompt, such as a run's first, the record goes [before the prompt](https://pydantic.dev/docs/ai/core-concepts/message-history/#placing-context-before-the-prompt), so the question comes last; in a tool loop it goes after the tool results. It carries a note that the agent wrote it, not the user or the application. A plan emptied outside the plan tools after the model was shown one is recorded once as `No plan yet.`, so the old plan doesn't read as current.
 
 A custom `guidance` replaces the tool guidance but keeps the note. With `inject=False` the model isn't shown the plan: `Planning` drops the note and the record, and the plan tools don't return the plan.
 

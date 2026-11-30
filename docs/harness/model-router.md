@@ -14,12 +14,12 @@ Choose the model for an agent run from a named menu, using another Pydantic AI m
 ```mermaid
 flowchart TB
     accTitle: Model Router: pick a model for a run or step
-    accDescr: Before a model request, ModelRouter sends the message history and the choice descriptions to router_model, which answers with a choice key. ModelRouter uses that choice's model for the request. When the router request fails or its pick is below probability_threshold, the pick is rejected and ModelRouter falls back to the default choice.
+    accDescr: Before a model request, ModelRouter sends the message history and the choice descriptions to router_model, which answers with a choice key. ModelRouter uses that choice's model for the request. When the router request fails, other than with a UserError, or its pick is below probability_threshold, the pick is rejected and ModelRouter falls back to the default choice.
     step["model request<br/>once per run or per step"]
     router["ModelRouter<br/>named menu"]:::capability
     rmodel["router_model"]:::external
     pick["chosen model<br/>runs the request"]
-    rejected["router error or<br/>low probability"]:::blocked
+    rejected["router request fails<br/>or low probability"]:::blocked
     fallback["default choice"]
     step --> router
     router -->|"history and<br/>choice descriptions"| rmodel
