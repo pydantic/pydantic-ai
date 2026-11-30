@@ -985,6 +985,9 @@ class TestMCPToolsetIntegration:
         with pytest.raises((ToolError, UsageLimitExceeded)):
             await agent.run('Hello', usage_limits=UsageLimits(request_limit=1))
 
+        result = await agent.run('Hello', usage_limits=UsageLimits(request_limit=3))
+        assert result.usage.requests == 3
+
     @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
     async def test_entered_connection_preserves_the_current_run_context(self, run_context: RunContext):
         """Connecting a kept-alive stdio transport without the run context gives the caller's back afterwards."""

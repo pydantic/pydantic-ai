@@ -2172,19 +2172,23 @@ def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Mod
         run_context = live_run_context
         if run_context is None and (current_toolset := toolset_ref()) is not None:
             run_context = current_toolset._session_run_context  # pyright: ignore[reportPrivateUsage]
-        if live_run_context is not None:
-            live_run_context.usage_limits.check_before_request(live_run_context.usage + RunUsage(requests=1))
+        if live_run_context is not None:  # pragma: no branch
+            usage_limits = live_run_context.usage_limits
+            if usage_limits is not None:  # pragma: no branch
+                usage_limits.check_before_request(live_run_context.usage + RunUsage(requests=1))
         # The server chose these `stop_sequences`, not the user, so a sampling model that ignores them doesn't warn.
         with (
             set_current_run_context(run_context),
             suppress_unsupported_setting_warnings(['stop_sequences'] if stop_sequences is not None else []),
         ):
             model_response = await model_request(sampling_model, pai_messages, model_settings=model_settings)
-        if live_run_context is not None:
-            _usage_attribution.record_request(live_run_context.usage)
-            _usage_attribution.record_usage(live_run_context.usage, model_response.usage)
-            live_run_context.usage_limits.check_tokens(live_run_context.usage)
-            live_run_context.usage_limits.check_cost(live_run_context.usage, warn_if_cost_unavailable=False)
+        if live_run_context is not None:  # pragma: no branch
+            usage_limits = live_run_context.usage_limits
+            if usage_limits is not None:  # pragma: no branch
+                _usage_attribution.record_request(live_run_context.usage)
+                _usage_attribution.record_usage(live_run_context.usage, model_response.usage)
+                usage_limits.check_tokens(live_run_context.usage)
+                usage_limits.check_cost(live_run_context.usage, warn_if_cost_unavailable=False)
         return mcp_types.CreateMessageResult(
             role='assistant',
             content=_mcp.map_from_model_response(model_response),
