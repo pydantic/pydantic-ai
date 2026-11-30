@@ -8542,7 +8542,10 @@ def test_multimodal_roundtrip_preserves_file_url_force_download(
 def test_multimodal_roundtrip_preserves_custom_file_identifier(
     item: BinaryContent | ImageUrl | DocumentUrl, expected_metadata: dict[str, object]
 ) -> None:
-    """A custom `identifier` survives an AG-UI multimodal dump -> load round trip, next to the part's other `metadata`."""
+    """A custom `identifier` survives an AG-UI multimodal dump -> load round trip.
+
+    It rides in the part's `metadata`, next to `vendor_metadata` and `force_download`.
+    """
     messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content=[item])])]
 
     ag_ui_msgs = AGUIAdapter.dump_messages(messages, ag_ui_version='0.1.15')
@@ -8580,7 +8583,10 @@ def test_multimodal_roundtrip_preserves_custom_file_identifier(
 def test_multimodal_computed_file_identifier_is_not_dumped(
     item: BinaryContent | ImageUrl, reload_from_json: bool
 ) -> None:
-    """A computed identifier stays out of `metadata`, even where `narrow_type` or a JSON reload stored it in `_identifier`."""
+    """A computed identifier stays out of `metadata`.
+
+    That holds even where `narrow_type` or a JSON reload stored it in `_identifier`.
+    """
     messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content=[item])])]
     if reload_from_json:
         messages = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages))
@@ -8611,7 +8617,10 @@ def test_multimodal_computed_file_identifier_is_not_dumped(
 def test_multimodal_load_file_identifier_from_client_metadata(
     file: BinaryContent | DocumentUrl, identifier: object, expected: str | None
 ) -> None:
-    """`metadata` is client-supplied, so only a non-empty string identifier is restored; anything else gives way to the computed one."""
+    """Only a non-empty string identifier is restored from the client-supplied `metadata`.
+
+    Anything else gives way to the computed identifier.
+    """
     source = (
         InputContentDataSource(type='data', value=file.base64, mime_type=file.media_type)
         if isinstance(file, BinaryContent)
@@ -8651,6 +8660,46 @@ def test_multimodal_roundtrip_drops_file_url_force_download_before_0_1_15() -> N
     loaded_content = user_part.content[0]
     assert isinstance(loaded_content, ImageUrl)
     assert loaded_content.force_download is False
+
+
+@skip_if_ag_ui_1_0
+@pytest.mark.parametrize(
+    'item,computed_identifier',
+    [
+        pytest.param(
+            BinaryContent(data=b'abc', media_type='application/pdf', identifier='custom'),
+            BinaryContent(data=b'abc', media_type='application/pdf').identifier,
+            id='binary',
+        ),
+        pytest.param(
+            DocumentUrl(url='https://example.com/x.pdf', identifier='custom'),
+            DocumentUrl(url='https://example.com/x.pdf').identifier,
+            id='document-url',
+        ),
+    ],
+)
+def test_multimodal_roundtrip_drops_custom_file_identifier_before_0_1_15(
+    item: BinaryContent | DocumentUrl, computed_identifier: str
+) -> None:
+    """A custom `identifier` is dropped when dumping to AG-UI versions before `0.1.15`.
+
+    Legacy `BinaryInputContent` has no `metadata` carrier, so the file reloads with its computed identifier.
+    """
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content=[item])])]
+
+    ag_ui_msgs = AGUIAdapter.dump_messages(messages, ag_ui_version='0.1.14')
+    user_msg = ag_ui_msgs[0]
+    assert isinstance(user_msg, UserMessage)
+    assert isinstance(user_msg.content, list)
+    dumped_content = user_msg.content[0]
+    assert isinstance(dumped_content, BinaryInputContent)
+    assert not hasattr(dumped_content, 'metadata')
+
+    loaded = message_part(AGUIAdapter.load_messages(ag_ui_msgs), UserPromptPart)
+    assert isinstance(loaded.content, list)
+    loaded_item = loaded.content[0]
+    assert isinstance(loaded_item, BinaryContent | DocumentUrl)
+    assert loaded_item.identifier == computed_identifier
 
 
 @requires_ag_ui('0.1.15')
