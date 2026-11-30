@@ -102,6 +102,9 @@ async def test_new_instructions_replay_the_history_rather_than_fork():
 
     assert forked_from(fake.sessions[1]) == (None, None)
     assert [session.system_prompt for session in fake.sessions] == ['Be terse.', 'Be verbose.']
+    assert frame_shape(fake.sessions[1]) == snapshot(
+        [('user', ['text'], False), ('assistant', ['text'], True), ('user', ['text'], True)]
+    )
 
 
 async def test_another_conversation_with_the_same_history_doesnt_fork():
@@ -242,6 +245,15 @@ async def test_a_fork_that_exits_falls_back_to_the_replay():
 
     assert second.output == 'Two.'
     assert [forked_from(session) for session in fake.sessions[1:]] == [('session-0', 'session-0/0'), (None, None)]
+    assert frame_shape(fake.sessions[2]) == snapshot(
+        [
+            ('user', ['text'], False),
+            ('assistant', ['text'], True),
+            ('user', ['text'], False),
+            ('assistant', ['text'], True),
+            ('user', ['text'], True),
+        ]
+    )
     # Only a missing transcript forgets the fork point.
     assert ('session-0', 'session-0/0') in fork_points(agent)
 

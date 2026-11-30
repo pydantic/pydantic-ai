@@ -175,10 +175,9 @@ class FakeSession(Transport):
             assert options.fork_session
             # A fork starts its transcript with the one it forked, up to the message it forked at.
             forked = kept[: kept.index(options.resume_session_at) + 1]
-            if self.keeps_transcript:
-                self.script.transcripts[self.session_id] = forked
-            else:
-                self.unkept = forked
+            # Pydantic AI only forks a session that kept its transcript, into one with the same config.
+            assert self.keeps_transcript
+            self.script.transcripts[self.session_id] = forked
 
     def is_ready(self) -> bool:  # pragma: no cover
         return not self.closed
