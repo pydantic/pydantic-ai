@@ -1,15 +1,16 @@
 """Tests for `SqliteConversationStore` and `PostgresConversationStore`.
 
 Both run the shared `ConversationStoreContract`. `PostgresConversationStore` runs against
-`SqlitePool`, the in-memory SQLite stand-in for a pool; what only a real server shows is covered
-by `pydantic_ai_harness/integration_tests/postgres`.
+`SqlitePool`, the in-memory SQLite stand-in for a pool, and against one of its connections as a
+caller-owned one; what only a real server shows is covered by
+`pydantic_ai_harness/integration_tests/postgres`.
 """
 
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import AsyncIterator, Callable, Iterator
-from contextlib import closing
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractAsyncContextManager, closing
 from pathlib import Path
 
 import anyio
@@ -19,7 +20,7 @@ from pydantic_ai import BinaryImage, Conversation, ModelRequest, UserPromptPart
 from pydantic_ai.conversation_store import ConversationConflict, ConversationEntry, ConversationRecord
 from pydantic_ai_harness.conversation_store import PostgresConversationStore, SqliteConversationStore
 from pydantic_ai_harness.media import PostgresConnection
-from tests.harness._postgres_sqlite import SqlitePool
+from tests.harness._postgres_sqlite import SqliteConnection, SqlitePool
 from tests.harness.conversation_store._contract import Backend, ConversationStoreContract
 
 
@@ -91,35 +92,46 @@ async def test_sqlite_creates_its_tables_again_after_a_caller_rolls_them_back() 
         assert await store.load(conversation.conversation_id) == conversation
 
 
+def _postgres_backend(store: PostgresConversationStore, pool: SqlitePool) -> Backend:
+    async def count(sql: str) -> int:
+        async with pool.acquire() as connection:
+            value = await connection.fetchval(sql)
+        return int(value) if isinstance(value, int) else 0
+
+    async def count_entries() -> int:
+        return await pool.count_rows('app_conv_entries')
+
+    async def count_messages() -> int:
+        return await pool.count_rows('app_conv_messages')
+
+    async def delete_entry(entry_id: str) -> None:
+        async with pool.acquire() as connection:
+            await connection.execute('DELETE FROM app_conv_entries WHERE id = $1', entry_id)
+
+    async def delete_messages() -> None:
+        async with pool.acquire() as connection:
+            await connection.execute('DELETE FROM app_conv_messages')
+
+    async def stored_message_bytes() -> int:
+        return await count('SELECT sum(length(message)) FROM app_conv_messages')
+
+    return Backend(store, count_entries, count_messages, delete_entry, delete_messages, stored_message_bytes)
+
+
 class TestPostgresConversationStore(ConversationStoreContract):
     @pytest.fixture
-    async def backend(self) -> AsyncIterator[Backend]:
+    def backend(self) -> Iterator[Backend]:
         pool = SqlitePool()
-        store = PostgresConversationStore(pool, table='app')
+        yield _postgres_backend(PostgresConversationStore(pool, table='app'), pool)
+        pool.close()
 
-        async def count(sql: str) -> int:
-            async with pool.acquire() as connection:
-                value = await connection.fetchval(sql)
-            return int(value) if isinstance(value, int) else 0
 
-        async def count_entries() -> int:
-            return await pool.count_rows('app_conv_entries')
-
-        async def count_messages() -> int:
-            return await pool.count_rows('app_conv_messages')
-
-        async def delete_entry(entry_id: str) -> None:
-            async with pool.acquire() as connection:
-                await connection.execute('DELETE FROM app_conv_entries WHERE id = $1', entry_id)
-
-        async def delete_messages() -> None:
-            async with pool.acquire() as connection:
-                await connection.execute('DELETE FROM app_conv_messages')
-
-        async def stored_message_bytes() -> int:
-            return await count('SELECT sum(length(message)) FROM app_conv_messages')
-
-        yield Backend(store, count_entries, count_messages, delete_entry, delete_messages, stored_message_bytes)
+class TestPostgresConversationStoreOnACallerConnection(ConversationStoreContract):
+    @pytest.fixture
+    def backend(self) -> Iterator[Backend]:
+        pool = SqlitePool()
+        connection = SqliteConnection(pool.db, pool.statements)
+        yield _postgres_backend(PostgresConversationStore(connection=connection, table='app'), pool)
         pool.close()
 
 
@@ -154,6 +166,15 @@ def test_sqlite_store_needs_exactly_one_of_database_or_connection(tmp_path: Path
         SqliteConversationStore()
     with closing(sqlite3.connect(':memory:')) as connection, pytest.raises(ValueError, match='exactly one'):
         SqliteConversationStore(database=tmp_path / 'a.db', connection=connection)
+
+
+def test_postgres_store_needs_exactly_one_of_pool_or_connection() -> None:
+    pool = SqlitePool()
+    with pytest.raises(ValueError, match='exactly one'):
+        PostgresConversationStore()
+    with pytest.raises(ValueError, match='exactly one'):
+        PostgresConversationStore(pool, connection=SqliteConnection(pool.db, pool.statements))
+    pool.close()
 
 
 def test_postgres_store_rejects_an_invalid_table_name() -> None:
@@ -295,3 +316,134 @@ async def test_first_use_of_a_caller_connection_leaves_its_open_transaction_to_t
         connection.execute('ROLLBACK')
 
         assert connection.execute('SELECT count(*) FROM app').fetchone() == (0,)
+
+
+class _RollBack(Exception):
+    """Raised inside a transaction block to roll it back."""
+
+
+def _image_prompt(text: str) -> ModelRequest:
+    """A prompt with an image past the default threshold, so a save externalizes it."""
+    return ModelRequest(
+        parts=[UserPromptPart([text, BinaryImage(data=text.encode() * 100_000, media_type='image/png')])]
+    )
+
+
+async def test_postgres_on_a_caller_connection_commits_and_rolls_back_with_its_transaction() -> None:
+    """A save, the tables it creates and its media join the caller's transaction, and are created again after a rollback."""
+    pool = SqlitePool()
+    connection = SqliteConnection(pool.db, pool.statements)
+    store = PostgresConversationStore(connection=connection)
+    rolled_back = Conversation(messages=[_image_prompt('a')])
+    with pytest.raises(_RollBack):
+        async with connection.transaction():
+            await store.save(rolled_back)
+            assert await store.load(rolled_back.conversation_id) == rolled_back
+            raise _RollBack
+    assert pool.db.execute("SELECT count(*) FROM sqlite_master WHERE type = 'table'").fetchone() == (0,)
+
+    committed = Conversation(messages=[_image_prompt('b')])
+    async with connection.transaction():
+        await store.save(committed)
+
+    on_the_pool = PostgresConversationStore(pool)
+    assert await on_the_pool.load(committed.conversation_id) == committed
+    assert await on_the_pool.load(rolled_back.conversation_id) is None
+    assert await pool.count_rows('step_persistence_media') == 1
+    pool.close()
+
+
+async def test_postgres_a_conflicting_save_leaves_the_caller_transaction_usable() -> None:
+    """A save runs in a savepoint, so a conflict undoes only its own writes."""
+    pool = SqlitePool()
+    connection = SqliteConnection(pool.db, pool.statements)
+    store = PostgresConversationStore(connection=connection, media_store=None)
+    conversation = Conversation(messages=[_prompt('one')])
+    [stored] = await store.save(conversation)
+    lost = ConversationEntry(parent_id=stored.id, message=_prompt('lost'))
+    other = Conversation(messages=[_prompt('other')])
+
+    async with connection.transaction():
+        conversation.messages.append(_prompt('two'))
+        await store.save(conversation)
+        with pytest.raises(ConversationConflict):
+            await store.write_record(
+                ConversationRecord(conversation_id=conversation.conversation_id, head_id=lost.id),
+                new_entries=[lost],
+                expected_revision='stale',
+            )
+        await store.save(other)
+
+    on_the_pool = PostgresConversationStore(pool, media_store=None)
+    assert await on_the_pool.load(conversation.conversation_id) == conversation
+    assert await on_the_pool.load(other.conversation_id) == other
+    assert await pool.count_rows('step_persistence_conv_entries') == 3
+    pool.close()
+
+
+class _OneStatementAtATime:
+    """A connection that, like asyncpg's, refuses a statement or transaction while another is running."""
+
+    def __init__(self, connection: PostgresConnection) -> None:
+        self._connection = connection
+        self._busy = False
+
+    def transaction(self) -> AbstractAsyncContextManager[object]:
+        return self._connection.transaction()
+
+    async def execute(self, query: str, *args: object) -> object:
+        await self.fetch(query, *args)
+        return None
+
+    async def fetchval(self, query: str, *args: object) -> object:
+        row = await self.fetchrow(query, *args)
+        return None if row is None else row[0]
+
+    async def fetchrow(self, query: str, *args: object) -> Sequence[object] | None:
+        rows = await self.fetch(query, *args)
+        return rows[0] if rows else None
+
+    async def fetch(self, query: str, *args: object) -> Sequence[Sequence[object]]:
+        assert not self._busy, 'another operation is in progress'
+        self._busy = True
+        try:
+            return await self._connection.fetch(query, *args)
+        finally:
+            self._busy = False
+
+
+async def test_postgres_concurrent_calls_on_a_caller_connection_take_turns() -> None:
+    """Saves share the connection with each other, the loads and the media they store, so each call waits its turn."""
+    pool = SqlitePool()
+    connection = _OneStatementAtATime(SqliteConnection(pool.db, pool.statements))
+    store = PostgresConversationStore(connection=connection)
+    conversations = [Conversation(messages=[_image_prompt(str(i))]) for i in range(5)]
+
+    async with anyio.create_task_group() as tg:
+        for conversation in conversations:
+            tg.start_soon(store.save, conversation)
+            tg.start_soon(store.load, conversation.conversation_id)
+
+    assert [await store.load(c.conversation_id) for c in conversations] == conversations
+    pool.close()
+
+
+async def test_postgres_on_a_caller_connection_keeps_looking_for_tables_it_created() -> None:
+    """Nothing tells the store when the transaction it created its tables in ended, or how."""
+    pool = SqlitePool()
+    connection = SqliteConnection(pool.db, pool.statements)
+
+    def lookups() -> int:
+        return sum('to_regclass' in statement for statement in pool.statements)
+
+    created = PostgresConversationStore(connection=connection, media_store=None)
+    await created.read_record('unknown')
+    await created.read_record('unknown')
+    await created.read_record('unknown')
+    assert lookups() == 3
+
+    found = PostgresConversationStore(connection=connection, media_store=None)
+    await found.read_record('unknown')
+    await found.read_record('unknown')
+    assert lookups() == 4
+    pool.close()

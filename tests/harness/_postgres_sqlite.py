@@ -90,6 +90,17 @@ class SqliteConnection:
 
     @asynccontextmanager
     async def _transaction(self) -> AsyncGenerator[object]:
+        if self._db.in_transaction:
+            # Inside a transaction asyncpg opens a savepoint, which an error rolls back to.
+            self._db.execute('SAVEPOINT nested')
+            try:
+                yield None
+            except BaseException:
+                self._db.execute('ROLLBACK TO nested')
+                raise
+            finally:
+                self._db.execute('RELEASE nested')
+            return
         self._db.execute('BEGIN')
         # The connection's context manager commits on success and rolls back on error.
         with self._db:
