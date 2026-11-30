@@ -327,6 +327,12 @@ with extra steps; deploy under a new published version and let in-flight executi
 previous one. Without `ModelFallback`, a hook that raises `RetryModelRequest`, or an overflow, a
 step makes one attempt and compacts once, as before.
 
+A run started without `run_id=` gets a default built from a hash of the durable execution ARN, the
+agent's `name`, and how many runs that agent has started in the invocation so far, across all its
+`run_durable` calls. Its default `conversation_id` follows from it, so a resumed execution gives each
+run the IDs it had before. Runs are numbered in the order they start, so pass `run_id=` to runs of one
+agent that start concurrently. A run started inside a parallel branch gets a random ID.
+
 ## Constraints
 
 - **Steps are at least once, and retried by default.** A step is checkpointed after it runs, so an
@@ -366,8 +372,10 @@ step makes one attempt and compacts once, as before.
 - **Changing the shape of the run breaks in-flight executions.** A resumed execution matches
   checkpoints by the order operations are reached, so anything that changes the number or order of
   steps breaks executions started under the old code: adding or removing a tool or MCP server,
-  flipping a `metadata={'aws_lambda': False}` opt-out, or adding an `event_stream_handler` (which
-  switches the model step to `model.request_stream` and adds handler steps). SDK 2.0 and later
+  flipping a `metadata={'aws_lambda': False}` opt-out, adding an `event_stream_handler` (which
+  switches the model step to `model.request_stream` and adds handler steps), or upgrading an agent with
+  an `event_stream_handler` to a version that hands it `ModelResponseRejectedEvent`, which adds a
+  handler step for each rejected response. SDK 2.0 and later
   compare each step's type and name on replay, so these changes, and renaming the agent, a toolset
   `id` or a tool, or changing the id a non-default model runs under (a `models=` key or the `model=`
   passed to `agent.run`), which is [part of its step names](#what-gets-checkpointed), fail the
