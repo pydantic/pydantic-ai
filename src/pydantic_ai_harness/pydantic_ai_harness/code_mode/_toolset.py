@@ -190,11 +190,36 @@ def as_os_handler(os_access: CodeModeOS | None) -> AbstractOS | OsHandler | None
     return handler
 
 
+def _active_durability(ctx: RunContext[object]) -> list[BaseDurabilityCapability[object]]:
+    """The run's durability capabilities whose durable container is executing this code."""
+    return [
+        capability
+        for capability in ctx.capabilities.values()
+        if isinstance(capability, BaseDurabilityCapability) and capability.in_durable_context
+    ]
+
+
 def in_durable_execution(ctx: RunContext[object]) -> bool:
     """Whether a durable executor is active, where streamed execution tiers must stay disabled."""
-    return any(
-        isinstance(capability, BaseDurabilityCapability) and capability.in_durable_context
-        for capability in ctx.capabilities.values()
+    return bool(_active_durability(ctx))
+
+
+def _replay_safe_limits(configured: ResourceLimits, *, replayed: bool) -> ResourceLimits:
+    """`configured` without the elapsed-time limit when `run_code` executes in code a durable engine replays.
+
+    An elapsed timer may make the original run and replay take different branches, so they call tools in
+    another order. Inside a Temporal workflow `replayed` also covers the deprecated `TemporalAgent`, which
+    has no durability capability.
+    """
+    return configured | {'max_feed_duration_secs': None} if replayed else configured
+
+
+def _nondeterminism_error_types(ctx: RunContext[object]) -> tuple[type[BaseException], ...]:
+    """The errors the run's durable engine fails a diverged replay with, which must not reach the sandbox."""
+    return tuple(
+        error_type
+        for capability in _active_durability(ctx)
+        for error_type in capability.engine_spec.nondeterminism_error_types
     )
 
 
@@ -1514,6 +1539,10 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             completed = await executor.run(start)
         except MontyStoresNoSessions:
             raise
+        except executor.reraise:
+            # The durable engine fails the run with it, as it does for a direct tool call.
+            await run_state.reset()
+            raise
         except BaseException as exc:
             retry = await self._feed_failure_retry(exc, run_state, execution, fresh_repl=fresh_repl)
             if retry is None:
@@ -1612,9 +1641,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
         in_workflow = in_temporal_workflow()
         configured = _resolve_resource_limits(self.resource_limits)
-        # `run_code` executes in workflow code and Temporal replays it. An elapsed timer may make the
-        # original run and replay take different branches, which Temporal cannot record.
-        limits = configured | {'max_feed_duration_secs': None} if in_workflow else configured
+        limits = _replay_safe_limits(configured, replayed=in_workflow or in_durable_execution(ctx))
+        reraise = _nondeterminism_error_types(ctx)
         if repl is not None and await repl.restore(run_state, limits=limits, in_temporal_workflow=in_workflow):
             # The type checker would reject the names the restored state defines.
             fresh_repl = type_check = False
@@ -1624,13 +1652,14 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             valid_names=callable_defs,
             sequential_names=sequential_tools,
             global_sequential=global_sequential,
-            # The configured limit, kept inside a Temporal workflow too: Monty's elapsed-time
+            # The configured limit, kept under durable execution too: Monty's elapsed-time
             # check is dropped there for replay, but sleeps are charged what they request.
             max_sleep_seconds=configured.get('max_feed_duration_secs'),
             # Already converted in `__post_init__`; this narrows the field's type.
             os_handler=as_os_handler(self.os_access),
             module_functions=self._module_functions,
             module_call_guard=partial(self._module_call_guard, ctx, execution),
+            reraise=reraise,
         )
 
         async def run_feed() -> MontyComplete | TurnComplete:
