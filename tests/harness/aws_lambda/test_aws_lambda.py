@@ -158,7 +158,7 @@ class TestDurableRun:
                     _ = ctx.in_flight
                 errors.append(str(exc_info.value))
 
-        agent = Agent(TestModel(), name='a', capabilities=[StartsWork(), AWSLambdaDurability()])
+        agent = Agent(TestModel(), name='a', deps_type=type(None), capabilities=[StartsWork(), AWSLambdaDurability()])
 
         run_durable(lambda: agent.run('go'), context=FakeDurableContext())
 

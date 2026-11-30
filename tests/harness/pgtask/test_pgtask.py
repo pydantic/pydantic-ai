@@ -1046,6 +1046,7 @@ async def test_in_flight_is_refused(
     agent = Agent(
         FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
         name='in_flight',
+        deps_type=type(None),
         capabilities=[StartsWork(), PGTaskDurability(parallel_execution_mode=mode)],
     )
 

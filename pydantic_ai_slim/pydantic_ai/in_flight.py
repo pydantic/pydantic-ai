@@ -6,7 +6,7 @@ See [Work that outlives a step](../capabilities/custom.md#in-flight-work).
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -292,7 +292,7 @@ def external_waits_apply_on_end(registry: InFlightRegistry | None) -> Generator[
 
 
 @asynccontextmanager
-async def durable_wait_scope() -> AsyncIterator[None]:
+async def durable_wait_scope() -> AsyncGenerator[None]:
     """Apply the `on_end` of the waiting run's work around a wait for an external event that a durable engine records."""
     registry = _waiting_registry.get()
     if registry is None:
@@ -618,7 +618,7 @@ class InFlightRegistry:
         return result
 
     @asynccontextmanager
-    async def _durable_wait(self) -> AsyncIterator[None]:
+    async def _durable_wait(self) -> AsyncGenerator[None]:
         """Cancel `'cancel'` work before a durable wait, and wait for `'drain'` work after it.
 
         The engine keeps the run's tasks running while it waits, so `'drain'` work goes on alongside the wait,

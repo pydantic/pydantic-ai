@@ -234,6 +234,7 @@ class _StartsWork(AbstractCapability[None]):
 in_flight_agent = Agent(
     TestModel(call_tools=[]),
     name='dbos_in_flight_workspace',
+    deps_type=type(None),
     capabilities=[provider.capability(), _StartsWork(), DBOSDurability()],
 )
 
