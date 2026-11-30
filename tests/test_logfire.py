@@ -5630,6 +5630,15 @@ def copy_messages(messages: list[ModelMessage]) -> list[ModelMessage]:
     return copy.deepcopy(messages)
 
 
+fails_before_run = Hooks()
+
+
+@fails_before_run.on.before_run
+async def _fail_before_run(ctx: RunContext[None]) -> None:
+    if ctx.prompt == 'fail':
+        raise RuntimeError('before_run failed')
+
+
 @dataclass(frozen=True)
 class RunSpanIndexCase:
     id: str
@@ -5783,6 +5792,15 @@ RUN_SPAN_INDEX_CASES = [
         expected_index=3,
         failed_run_tail=[],
         marks=(pytest.mark.moves_cache_prefix(reason=HOOK_REWRITES_REQUEST),),
+    ),
+    RunSpanIndexCase(
+        # The run fails before its first request, so only the history it was given is recorded.
+        id='system-prompt-second-run-fails-before-first-request',
+        prompts=('question 1', 'fail'),
+        system_prompt='Be brief.',
+        capabilities=(fails_before_run,),
+        expected_index=3,
+        failed_run_tail=[],
     ),
 ]
 
