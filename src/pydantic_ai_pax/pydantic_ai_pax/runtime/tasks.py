@@ -224,9 +224,9 @@ class TaskRouter:
         async with self._lock:
             if not self._users:
                 await self._stack.enter_async_context(self.owner.opened())
-                # Loading the saved tasks parsed each one's full history and then dropped it, and glibc keeps
-                # that freed memory for reuse instead of returning it: hundreds of megabytes for a large task
-                # directory. Other C libraries either return it themselves or have no `malloc_trim`.
+                # Loading the saved tasks parsed the full history of each one not in the directory's index, such
+                # as all of them the first time, and then dropped it, and glibc keeps that freed memory for reuse
+                # instead of returning it: hundreds of megabytes for a large task directory. Other C libraries either return it themselves or have no `malloc_trim`.
                 if sys.platform == 'linux':
                     with suppress(AttributeError):
                         ctypes.CDLL(None).malloc_trim(0)
