@@ -248,7 +248,7 @@ def _launch_page(url: str) -> Path:
 class _OfferedQuestions(WrapperCapability[None]):
     """`AskUser`, whose `ask_user_question` tool and its instructions the agent gets only while `offered()` says so."""
 
-    offered: Callable[[], bool] = lambda: True
+    offered: Callable[[], bool]
 
     def get_toolset(self) -> AgentToolset[None] | None:
         return super().get_toolset() if self.offered() else None
