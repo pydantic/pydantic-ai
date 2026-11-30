@@ -7371,7 +7371,8 @@ def _first_new_message_index(
 
     1. Object identity (`is`) — survives reordering, insertion, and removal of *other* messages.
     2. Value match (`_is_same_request`) — survives loss of identity (e.g. a deep-copying
-       processor) as long as the request's fields are unchanged.
+       processor) as long as its parts, timestamp, instructions and caller metadata match;
+       framework metadata is ignored.
     3. Position (`resumed_request_index`, pinned while preparing the request) — survives an
        in-place rebuild that changes the request's fields (e.g. system-prompt reinjection),
        which defeats both matches above.
@@ -7406,9 +7407,13 @@ def _is_same_request(message: _messages.ModelMessage, request: _messages.ModelRe
         return True
     # Intentionally excludes `run_id`: the resumed request may not have `run_id` set yet when
     # this comparison is performed.
+    # Capabilities can add framework metadata to a copy after the request was tracked. Retain
+    # caller metadata as an equality constraint, but ignore the framework-owned namespace.
+    message_metadata = {key: value for key, value in (message.metadata or {}).items() if key != '__pydantic_ai__'}
+    request_metadata = {key: value for key, value in (request.metadata or {}).items() if key != '__pydantic_ai__'}
     return (
         message.parts == request.parts
         and message.timestamp == request.timestamp
         and message.instructions == request.instructions
-        and message.metadata == request.metadata
+        and message_metadata == request_metadata
     )
