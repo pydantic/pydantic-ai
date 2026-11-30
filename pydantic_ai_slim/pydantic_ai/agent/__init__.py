@@ -1971,7 +1971,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
 
         if infer_name and self.name is None:
-            self._infer_name(inspect.currentframe())
+            self._infer_name_from_generator(inspect.currentframe())
 
         # Claimed before any user-supplied code runs in this context, for the run's whole lifetime: a run a hook or
         # tool starts inside it isn't compaction-only. See `AbstractAgent.compact_history`.

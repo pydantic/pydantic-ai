@@ -6363,6 +6363,22 @@ async def test_agent_name():
     await my_agent.run('Hello')
     assert my_agent.name == 'my_agent'
 
+    my_iter_agent = Agent('test')
+
+    async with my_iter_agent.iter('Hello', infer_name=False) as agent_run:
+        async for _ in agent_run:
+            pass
+    assert my_iter_agent.name is None
+
+    async with my_iter_agent.iter('Hello') as agent_run:
+        async for _ in agent_run:
+            pass
+    assert my_iter_agent.name == 'my_iter_agent'
+
+    agents = [Agent('test')]
+    await agents[0].run('Hello')
+    assert agents[0].name is None
+
 
 def test_agent_name_inferred_from_realtime():
     # `realtime()` infers the agent name from the calling frame like `run`/`iter`, so an unnamed agent's

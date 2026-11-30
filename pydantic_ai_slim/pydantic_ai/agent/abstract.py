@@ -709,6 +709,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 workspace=workspace,
                 compact=compact,
                 spec=spec,
+                infer_name=False,
             ) as agent_run:
                 # Drive via next() so capability hooks fire for each node. `next()` already streams a
                 # node when a capability's `wrap_run_event_stream` needs its events; a `run()`-level
