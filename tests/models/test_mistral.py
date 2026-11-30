@@ -1089,10 +1089,19 @@ async def test_stream_structured_output_tool_call(allow_model_requests: None):
             (
                 PartStartEvent(
                     index=0,
-                    part=ToolCallPart(tool_name='final_result', args='{"city": "Paris", "coun', tool_call_id='c1'),
+                    part=ToolCallPart(
+                        tool_name='final_result', args='{"city": "Paris", "coun', tool_call_id='c1', tool_kind='output'
+                    ),
                 ),
                 ModelResponse(
-                    parts=[ToolCallPart(tool_name='final_result', args='{"city": "Paris", "coun', tool_call_id='c1')],
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"city": "Paris", "coun',
+                            tool_call_id='c1',
+                            tool_kind='output',
+                        )
+                    ],
                     usage=RequestUsage(output_tokens=1, input_tokens=1),
                     model_name='gpt-4',
                     model_id='mistral:mistral-large-latest',
@@ -1107,7 +1116,14 @@ async def test_stream_structured_output_tool_call(allow_model_requests: None):
             (
                 FinalResultEvent(tool_name='final_result', tool_call_id='c1'),
                 ModelResponse(
-                    parts=[ToolCallPart(tool_name='final_result', args='{"city": "Paris", "coun', tool_call_id='c1')],
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"city": "Paris", "coun',
+                            tool_call_id='c1',
+                            tool_kind='output',
+                        )
+                    ],
                     usage=RequestUsage(output_tokens=1, input_tokens=1),
                     model_name='gpt-4',
                     model_id='mistral:mistral-large-latest',
@@ -1124,7 +1140,10 @@ async def test_stream_structured_output_tool_call(allow_model_requests: None):
                 ModelResponse(
                     parts=[
                         ToolCallPart(
-                            tool_name='final_result', args='{"city": "Paris", "country": "Fr', tool_call_id='c1'
+                            tool_name='final_result',
+                            args='{"city": "Paris", "country": "Fr',
+                            tool_call_id='c1',
+                            tool_kind='output',
                         )
                     ],
                     usage=RequestUsage(output_tokens=2, input_tokens=2),
@@ -1143,7 +1162,10 @@ async def test_stream_structured_output_tool_call(allow_model_requests: None):
                 ModelResponse(
                     parts=[
                         ToolCallPart(
-                            tool_name='final_result', args='{"city": "Paris", "country": "France"}', tool_call_id='c1'
+                            tool_name='final_result',
+                            args='{"city": "Paris", "country": "France"}',
+                            tool_call_id='c1',
+                            tool_kind='output',
                         )
                     ],
                     usage=RequestUsage(output_tokens=3, input_tokens=3),
@@ -1162,13 +1184,19 @@ async def test_stream_structured_output_tool_call(allow_model_requests: None):
                 PartEndEvent(
                     index=0,
                     part=ToolCallPart(
-                        tool_name='final_result', args='{"city": "Paris", "country": "France"}', tool_call_id='c1'
+                        tool_name='final_result',
+                        args='{"city": "Paris", "country": "France"}',
+                        tool_call_id='c1',
+                        tool_kind='output',
                     ),
                 ),
                 ModelResponse(
                     parts=[
                         ToolCallPart(
-                            tool_name='final_result', args='{"city": "Paris", "country": "France"}', tool_call_id='c1'
+                            tool_name='final_result',
+                            args='{"city": "Paris", "country": "France"}',
+                            tool_call_id='c1',
+                            tool_kind='output',
                         )
                     ],
                     usage=RequestUsage(output_tokens=3, input_tokens=3),
@@ -1186,7 +1214,14 @@ async def test_stream_structured_output_tool_call(allow_model_requests: None):
         ]
     )
     assert run.result.response.parts == snapshot(
-        [ToolCallPart(tool_name='final_result', args='{"city": "Paris", "country": "France"}', tool_call_id='c1')]
+        [
+            ToolCallPart(
+                tool_name='final_result',
+                args='{"city": "Paris", "country": "France"}',
+                tool_call_id='c1',
+                tool_kind='output',
+            )
+        ]
     )
 
 
