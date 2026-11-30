@@ -13,7 +13,6 @@ from temporalio import workflow
 from temporalio.client import Client, WorkflowHandle
 from temporalio.workflow import ActivityCancellationType, ActivityConfig, LocalActivityConfig
 
-from pydantic_ai._agent_graph import set_agent_graph_sleep
 from pydantic_ai._cancel import provide_run_deadline
 from pydantic_ai._durable_replay import replay_scope
 from pydantic_ai._run_context import dispatch_event_ahead
@@ -25,6 +24,7 @@ from pydantic_ai.capabilities.retry_on_model_errors import RetryOnModelErrors
 from pydantic_ai.capabilities.wrapper import WrapperCapability
 from pydantic_ai.durable_exec._base import (
     MODEL_RESPONSE_STREAM_EVENT_TYPES,
+    REJECTED_EVENT_DISPATCH_PATCH,
     BaseDurabilityCapability,
     capability_selects_child_workflow,
     conversation_id_from_run_id,
@@ -46,7 +46,7 @@ from pydantic_ai.exceptions import (
     UserError,
 )
 from pydantic_ai.external_events import external_event_scope
-from pydantic_ai.messages import AgentStreamEvent, ModelResponse
+from pydantic_ai.messages import AgentStreamEvent, ModelResponse, ModelResponseRejectedEvent
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters, infer_model
 from pydantic_ai.output import OutputDataT
 from pydantic_ai.run import AgentRunResult
@@ -277,8 +277,9 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
                 own class. Defaults to the errors another attempt can't fix:
                 [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError] (which covers
                 [`ModelContextWindowExceededError`][pydantic_ai.exceptions.ModelContextWindowExceededError],
-                [`ModelAuthenticationError`][pydantic_ai.exceptions.ModelAuthenticationError] and
-                [`ModelNotFoundError`][pydantic_ai.exceptions.ModelNotFoundError]),
+                [`ModelAuthenticationError`][pydantic_ai.exceptions.ModelAuthenticationError],
+                [`ModelNotFoundError`][pydantic_ai.exceptions.ModelNotFoundError] and
+                [`ModelSchemaTooComplexError`][pydantic_ai.exceptions.ModelSchemaTooComplexError]),
                 [`ModelQuotaExceededError`][pydantic_ai.exceptions.ModelQuotaExceededError] and
                 [`ModelRequestTimeout`][pydantic_ai.exceptions.ModelRequestTimeout]. A list you pass replaces
                 the default, and `()` lets the retry policy retry every model error. When the agent is built
@@ -650,6 +651,10 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         # `workflow.now()` is replay-safe: a replayed run computes the same deadline and timer.
         return workflow.now if self.in_durable_context else None
 
+    async def durable_sleep(self, seconds: float) -> None:
+        """Wait with a durable Temporal timer, which holds no worker slot and survives replays."""
+        await workflow.sleep(seconds)
+
     async def wrap_run(
         self,
         ctx: RunContext[AgentDepsT],
@@ -674,7 +679,6 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         assert waiter is not None
         with (
             disable_threads(),
-            set_agent_graph_sleep(workflow.sleep),
             replay_scope(is_replaying=_replaying_history),
             external_event_scope(waiter),
         ):
@@ -697,6 +701,11 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         # A topic on its own is a reason to stream, even without an `event_stream_handler`. Outside a
         # workflow there is nothing to publish to, so it isn't a reason to stream there.
         return super().has_wrap_run_event_stream or (self._event_stream_topic is not None and self.in_durable_context)
+
+    async def _dispatch_event_stream_event(self, ctx: RunContext[AgentDepsT], event: AgentStreamEvent) -> None:
+        if isinstance(event, ModelResponseRejectedEvent) and not workflow.patched(REJECTED_EVENT_DISPATCH_PATCH):
+            return
+        await super()._dispatch_event_stream_event(ctx, event)
 
     def _model_stream_event_handler(self) -> EventStreamHandler[AgentDepsT] | None:
         """Publish the live model stream to the topic from inside the model-request activity.
