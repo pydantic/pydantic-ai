@@ -1,3 +1,7 @@
+---
+description: "A Pydantic AI realtime camera example that streams mic audio and webcam frames to Gemini Live or OpenAI Realtime, with web search and spoken, captioned answers."
+---
+
 This camera agent streams microphone audio and one camera frame per second into a
 [realtime session](../realtime/overview.md), then plays and captions the spoken response. Point it at
 objects to ask about them, enable *Watch* for proactive narration, or show it a sketch to redraw.
@@ -22,7 +26,7 @@ Add credentials for a picker model to the repository-root `.env`, for example:
 GOOGLE_API_KEY=your-google-api-key
 ```
 
-The sketch-redraw tool delegates to a separate drawing agent — `google:gemini-3.5-flash` by
+The sketch-redraw tool delegates to a separate drawing agent — `google:gemini-4-hydrogen` by
 default, which reuses the same `GOOGLE_API_KEY`. Set `CAMERA_DRAW_MODEL` to any other
 `provider:model` your credentials cover, or `CAMERA_DRAW=false` to disable drawing; the rest of the
 assistant works either way.
