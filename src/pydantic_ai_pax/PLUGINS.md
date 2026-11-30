@@ -1418,6 +1418,10 @@ workspace and its default filenames: one instruction file per directory,
 | `nested_traversal` | `true` | when the agent reads, lists, writes or edits in a directory, tell it about the instruction files of that directory and of every directory between it and the workspace |
 | `nested_inject` | `"contents"` | what nested traversal adds: `"contents"` (the file itself) or `"pointer"` (one line naming the file) |
 
+After a turn that sent the model a changed instruction file, `repo_context` adds
+`AGENTS.md updated` to the status row's `plugins` group until the next prompt; see
+[Status line](docs/reference.md#status-line).
+
 Under home, the walk-up reads every directory up to and including `~`, not just
 the repository. Add a root to `repo_context.walk_up_roots` to stop it elsewhere;
 avoid a root that other users can write to, such as `/tmp`, whose `AGENTS.md`
