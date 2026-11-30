@@ -5314,7 +5314,8 @@
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_ToolContentResult._content_field",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_ToolReturn._content_field",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_ToolReturnWithRawContent._content_field"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_ToolReturnWithRawContent._content_field",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_ToolReturnWithRawContentResult._content_field"
       ]
     },
     "_USER_CONTENT_TYPES": {

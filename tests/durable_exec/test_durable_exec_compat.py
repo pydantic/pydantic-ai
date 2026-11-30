@@ -1565,6 +1565,24 @@ async def test_tool_return_with_non_user_content_payload_golden() -> None:
         JSON_CODEC.load(earlier_call_tool_result, payload)
 
 
+async def test_tool_return_with_raw_content_rebuilds_only_files_its_return_value_held() -> None:
+    """A mapping in `return_value` shaped like a file in `content` or `metadata` loads as the mapping, as on `ToolReturn`.
+
+    Not a VCR test: the recorded `CallToolResult` is internal to the durable journal and never reaches a
+    provider request, so no cassette could catch a change to it.
+    """
+    file = UploadedFile(file_id='file-abc', provider_name='openai', media_type='image/png')
+    file_shaped = JSON_CODEC.dump(UploadedFile, file)
+    returned = ToolReturn(file_shaped, content=[file, cast(Any, {'x': 1})], metadata={'file': file})
+
+    payload = JSON_CODEC.dump(CallToolResult, await wrap_tool_call_result(_async_value(returned)))
+
+    assert payload['kind'] == 'tool_return_with_raw_content'
+    assert unwrap_recorded_tool_call_result(JSON_CODEC.load(CallToolResult, payload)) == ToolReturn(
+        file_shaped, content=[file, cast(Any, {'x': 1})], metadata={'file': file_shaped}
+    )
+
+
 async def _async_value(value: Any) -> Any:
     return value
 

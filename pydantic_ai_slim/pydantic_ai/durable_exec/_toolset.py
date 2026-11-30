@@ -498,8 +498,12 @@ _ContentItem = Annotated[
 
 
 @dataclass
-class _ToolReturnWithRawContentResult:
+class _ToolReturnWithRawContentResult(_RecordsContentFiles):
     """The fields of a `ToolReturn` whose `content` holds items that aren't `UserContent`."""
+
+    # As on `ToolReturn`: only files in `return_value` may rebuild a file-shaped mapping there, not ones in
+    # `content` or `metadata`.
+    _content_field: ClassVar[str] = 'return_value'
 
     return_value: ToolReturnContent
     _: KW_ONLY
