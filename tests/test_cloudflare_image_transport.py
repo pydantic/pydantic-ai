@@ -179,7 +179,8 @@ async def test_flux1_steps_sent_as_steps():
             '@cf/black-forest-labs/flux-1-schnell',
             provider=CloudflareProvider(api_key='token', account_id='account', http_client=client),
         )
-        await model.generate('A circle', settings={'cloudflare_steps': 8})
+        settings: CloudflareImageGenerationSettings = {'cloudflare_steps': 8}
+        await model.generate('A circle', settings=settings)
 
     body = json.loads(requests[0].content)
     assert body['steps'] == 8

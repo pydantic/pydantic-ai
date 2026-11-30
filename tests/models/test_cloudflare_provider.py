@@ -27,7 +27,7 @@ async def test_discover_caps_pagination():
     provider = CloudflareProvider(api_key='token', account_id='account', http_client=client)
 
     with pytest.raises(UnexpectedModelBehavior) as exc_info:
-        await provider.discover('Text Generation')
+        await provider.discover(task='Text Generation')
 
     assert len(requests) == 20
     assert 'did not complete within 20 pages' in str(exc_info.value)
