@@ -3,8 +3,7 @@
 The pinned SDK emits rate_limit_event messages for Claude subscription users.
 Only rejected five-hour or seven-day limits trigger the fallback; missing or
 unknown signals fail closed. The no-signature failure annotation names the
-API-error fields the pinned SDK recorded on the file's result message, when
-it recorded any.
+API-error fields the pinned SDK recorded on the file's last result message.
 """
 
 from __future__ import annotations
@@ -16,7 +15,6 @@ from pathlib import Path
 from typing import TypeGuard
 
 _SUBSCRIPTION_WINDOWS = {'five_hour', 'seven_day', 'seven_day_opus', 'seven_day_sonnet'}
-_API_ERROR_FIELDS = ('api_error_status', 'api_error', 'terminal_reason')
 
 
 def _is_container(value: object) -> TypeGuard[list[object] | dict[object, object]]:
@@ -84,27 +82,26 @@ def _stringify(value: object) -> str:
         return 'true'
     if value is False:
         return 'false'
-    if value is None:
-        return 'null'
     return json.dumps(value)
 
 
 def _no_signature_annotation(payload: object) -> str:
     """Build the no-signature error annotation, including API details when present.
 
-    The SDK result message records API errors in `api_error_status`, `api_error`,
-    and `terminal_reason`. It does not always record them: the failure that
-    motivated this script surfaced no diagnostic fields, so that shape reports
-    the always-present result fields instead of an API error that was never
-    captured.
+    A turn that ended on an API error sets `api_error_status` or `api_error` on the result
+    message and carries the API error text in `result`. On every other turn `result` is text
+    Claude wrote, so it stays out of the log.
     """
     result: dict[object, object] = {}
     if _is_container(payload) and isinstance(payload, list):
         for message in payload:
             if _is_container(message) and isinstance(message, dict) and message.get('type') == 'result':
                 result = message
+    fields = ['api_error_status', 'api_error', 'terminal_reason']
+    if result.get('api_error_status') is not None or result.get('api_error') is not None:
+        fields += ['api_error_type', 'result']
     parts = ['Claude Code failed without the subscription-limit signature; not falling back to OpenCode.']
-    present = [field for field in _API_ERROR_FIELDS if field in result]
+    present = [field for field in fields if result.get(field) is not None]
     if present:
         parts.extend(f'{field}={_stringify(result[field])}' for field in present)
     else:

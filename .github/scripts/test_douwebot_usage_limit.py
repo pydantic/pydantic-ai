@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -96,61 +94,81 @@ def test_main_fails_closed_without_github_output(tmp_path: Path, monkeypatch: py
     assert raised.value.code == 1
 
 
-_SCRIPT = Path(__file__).parent / 'douwebot_usage_limit.py'
+_NO_SIGNATURE = '::error::Claude Code failed without the subscription-limit signature; not falling back to OpenCode.'
 
 
-def _run_script(execution_path: Path, output_path: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, str(_SCRIPT)],
-        env={**os.environ, 'EXECUTION_FILE': str(execution_path), 'GITHUB_OUTPUT': str(output_path)},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-
-def test_no_signature_zero_field_api_failure_enriches_error_line_fail_closed(tmp_path: Path) -> None:
-    result_message: dict[str, object] = {'type': 'result', 'is_error': True, 'num_turns': 1}
+# Result-message shapes the pinned Claude Code (2.1.330) writes: `api_error` is an error category,
+# `terminal_reason` a short name, and an API-error turn's `result` the API error text.
+@pytest.mark.parametrize(
+    ('result_message', 'annotation'),
+    [
+        pytest.param(
+            {'type': 'result', 'subtype': 'error_during_execution', 'is_error': True, 'num_turns': 1, 'errors': []},
+            f'{_NO_SIGNATURE} session failed; no API-error fields were recorded in the execution file'
+            ' is_error=true num_turns=1',
+            id='no-api-error-fields',
+        ),
+        pytest.param(
+            {
+                'type': 'result',
+                'subtype': 'success',
+                'is_error': True,
+                'num_turns': 1,
+                'result': 'Failed to authenticate. API Error: 401\n100% of requests rejected: invalid x-api-key',
+                'api_error_status': 401,
+                'api_error_type': 'authentication_error',
+                'terminal_reason': 'api_error',
+            },
+            f'{_NO_SIGNATURE} api_error_status=401 terminal_reason=api_error api_error_type=authentication_error'
+            ' result=Failed to authenticate. API Error: 401%0A100%25 of requests rejected: invalid x-api-key',
+            id='api-error-status',
+        ),
+        pytest.param(
+            {
+                'type': 'result',
+                'subtype': 'success',
+                'is_error': True,
+                'num_turns': 1,
+                'result': 'API Error: Unable to connect to API (ECONNREFUSED)',
+                'api_error_status': None,
+                'api_error': 'connection_failed',
+                'terminal_reason': 'api_error',
+            },
+            f'{_NO_SIGNATURE} api_error=connection_failed terminal_reason=api_error'
+            ' result=API Error: Unable to connect to API (ECONNREFUSED)',
+            id='api-error-without-status',
+        ),
+        pytest.param(
+            {
+                'type': 'result',
+                'subtype': 'success',
+                'is_error': True,
+                'num_turns': 12,
+                'result': 'Claude-authored review text',
+                'api_error_status': None,
+                'terminal_reason': 'completed',
+            },
+            f'{_NO_SIGNATURE} terminal_reason=completed',
+            id='claude-authored-result',
+        ),
+    ],
+)
+def test_main_no_signature_annotation_fails_closed(
+    result_message: dict[str, object],
+    annotation: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     execution = tmp_path / 'claude-execution-output.json'
     execution.write_text(json.dumps([result_message]), encoding='utf-8')
     output = tmp_path / 'github-output.txt'
+    monkeypatch.setenv('EXECUTION_FILE', str(execution))
+    monkeypatch.setenv('GITHUB_OUTPUT', str(output))
 
-    completed = _run_script(execution, output)
+    with pytest.raises(SystemExit) as raised:
+        main()
 
-    assert completed.returncode == 1
-    assert completed.stderr.startswith(
-        '::error::Claude Code failed without the subscription-limit signature; not falling back to OpenCode.'
-    )
-    assert 'session failed; no API-error fields were recorded in the execution file' in completed.stderr
-    assert 'is_error=true' in completed.stderr
-    assert 'num_turns=1' in completed.stderr
-    assert '\n' not in completed.stderr.rstrip('\n')
-    assert not output.exists()  # fail closed: the script exits before writing GITHUB_OUTPUT
-
-
-def test_no_signature_api_error_fields_surfaced_in_error_line_fail_closed(tmp_path: Path) -> None:
-    result_message: dict[str, object] = {
-        'type': 'result',
-        'is_error': True,
-        'num_turns': 1,
-        'api_error_status': 401,
-        'api_error': 'Invalid API key provided\n%invalid-key%',
-        'terminal_reason': 'Unrecoverable API error',
-    }
-    execution = tmp_path / 'claude-execution-output.json'
-    execution.write_text(json.dumps([result_message]), encoding='utf-8')
-    output = tmp_path / 'github-output.txt'
-
-    completed = _run_script(execution, output)
-
-    assert completed.returncode == 1
-    annotation = completed.stderr.rstrip('\n')
-    assert annotation.startswith(
-        '::error::Claude Code failed without the subscription-limit signature; not falling back to OpenCode.'
-    )
-    assert 'api_error_status=401' in annotation
-    assert 'api_error=Invalid API key provided%0A%25invalid-key%25' in annotation
-    assert 'terminal_reason=Unrecoverable API error' in annotation
-    assert annotation.count('::error::') == 1
-    assert '\n' not in annotation
-    assert not output.exists()  # fail closed: the script exits before writing GITHUB_OUTPUT
+    assert raised.value.code == 1
+    assert capsys.readouterr().err == f'{annotation}\n'
+    assert not output.exists()
