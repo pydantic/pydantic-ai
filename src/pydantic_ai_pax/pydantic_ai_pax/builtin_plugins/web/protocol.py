@@ -152,6 +152,8 @@ class ApprovalInfo:
     """Why the session's permission mode asks."""
     diff: Diff | None = None
     """The change a file write would make, from its arguments."""
+    person_only: bool = False
+    """Only a person may approve it, one call at a time: the card offers no approval for the session."""
 
 
 @dataclass(kw_only=True)

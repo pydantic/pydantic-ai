@@ -191,6 +191,7 @@ class BrowserAnswerer:
             subject=request.subject,
             reason=approval_reason(request),
             diff=None if (diff := proposed_diff(request)) is None else Diff(path=request.subject, diff=diff),
+            person_only=request.person_only,
         )
         terminal = None if self._terminal_approval is None else partial(self._terminal_approval, request)
         return decision(await self._ask(approval_question(request), approval=approval, terminal=terminal))

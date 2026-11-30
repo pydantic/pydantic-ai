@@ -638,4 +638,6 @@ async def test_a_change_to_paxs_settings_offers_no_approval_for_the_session(
         assert [option.label for option in questions.questions[0].options] == choices
         assert questions.approval is not None
         assert (questions.approval.reason == PROTECTED) is held.person_only
+        # The card picks its buttons from this, not from how many options the question has.
+        assert questions.approval.person_only is held.person_only
         answerer.reply(questions.id, None)
