@@ -3917,7 +3917,12 @@ def test_dump_load_roundtrip_multiple_thinking_parts() -> None:
 
 
 def test_dump_load_roundtrip_binary_content() -> None:
-    """Test round-trip for binary content in user prompts (images, documents, etc.)."""
+    """Test round-trip for binary content in user prompts (images, documents, etc.).
+
+    A plain image `BinaryContent` comes back as a `BinaryImage`, as `ModelMessagesTypeAdapter` loads it;
+    everything else comes back unchanged.
+    """
+    image = BinaryContent(data=b'raw image data', media_type='image/jpeg')
     original: list[ModelMessage] = [
         ModelRequest(
             parts=[
@@ -3925,7 +3930,7 @@ def test_dump_load_roundtrip_binary_content() -> None:
                     content=[
                         'Describe this image',
                         ImageUrl(url='https://example.com/image.png', media_type='image/png'),
-                        BinaryContent(data=b'raw image data', media_type='image/jpeg'),
+                        image,
                     ]
                 ),
             ]
@@ -3937,6 +3942,10 @@ def test_dump_load_roundtrip_binary_content() -> None:
     reloaded = AGUIAdapter.load_messages(ag_ui_msgs)
     _sync_load_bookkeeping(original, reloaded)
 
+    reloaded_prompt = message_part(reloaded, UserPromptPart)
+    assert isinstance(reloaded_prompt.content, list)
+    assert reloaded_prompt.content[2] == BinaryImage(data=image.data, media_type=image.media_type)
+    reloaded_prompt.content[2] = image
     assert reloaded == original
 
 
@@ -8166,7 +8175,7 @@ def test_load_multimodal_url_sources(
 
 @requires_ag_ui('0.1.15')
 def test_load_multimodal_data_source() -> None:
-    """Test that multimodal data source input content is converted to BinaryContent."""
+    """Test that an image's multimodal data source input content is converted to `BinaryImage`."""
     messages = AGUIAdapter.load_messages(
         [
             UserMessage(
@@ -8184,7 +8193,7 @@ def test_load_multimodal_data_source() -> None:
             ModelRequest(
                 parts=[
                     UserPromptPart(
-                        content=[BinaryContent(data=b'hello', media_type='image/png')], timestamp=IsDatetime()
+                        content=[BinaryImage(data=b'hello', media_type='image/png')], timestamp=IsDatetime()
                     ),
                 ],
                 metadata={'__pydantic_ai__': {'ui_message_id': 'msg-1'}},
@@ -8560,6 +8569,7 @@ def test_multimodal_roundtrip_preserves_custom_file_identifier(
     assert isinstance(loaded.content, list)
     loaded_item = loaded.content[0]
     assert isinstance(loaded_item, BinaryContent | ImageUrl | DocumentUrl)
+    assert type(loaded_item) is type(item)
     assert loaded_item.identifier == 'custom'
     assert loaded_item.vendor_metadata == item.vendor_metadata
 
@@ -8633,6 +8643,34 @@ def test_multimodal_load_file_identifier_from_client_metadata(
     assert isinstance(loaded_item, BinaryContent | DocumentUrl)
     assert loaded_item.identifier == (expected or file.identifier)
     assert loaded_item.vendor_metadata is None
+
+
+@pytest.mark.parametrize(
+    'ag_ui_version',
+    [
+        pytest.param('0.1.15', marks=requires_ag_ui('0.1.15'), id='multimodal'),
+        pytest.param('0.1.14', marks=skip_if_ag_ui_1_0, id='legacy-binary'),
+    ],
+)
+def test_roundtrip_loads_binary_image(ag_ui_version: str) -> None:
+    """An inline image comes back from an AG-UI round trip as a `BinaryImage`, as it does from Vercel AI.
+
+    Before `0.1.15` it travels as the retired `binary` part, with its bytes in `data`.
+
+    Unit test rather than VCR: it checks the adapter's local AG-UI conversion, which makes no provider request.
+    """
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[UserPromptPart(content=['Describe this', BinaryImage(data=b'abc', media_type='image/png')])]
+        )
+    ]
+
+    loaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(messages, ag_ui_version=ag_ui_version))
+    user_part = message_part(loaded, UserPromptPart)
+    assert isinstance(user_part.content, list)
+    assert isinstance(user_part.content[1], BinaryImage)
+    _sync_load_bookkeeping(messages, loaded)
+    assert loaded == messages
 
 
 @skip_if_ag_ui_1_0

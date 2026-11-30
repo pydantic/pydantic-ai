@@ -289,7 +289,7 @@ def _binary_input_to_user_content(
             constructor = media_type_constructors.get(part.mime_type.split('/', 1)[0], DocumentUrl)
             return constructor(url=part.url, media_type=part.mime_type)
     if part.data:
-        return BinaryContent(data=b64decode(part.data), media_type=part.mime_type)
+        return BinaryContent.narrow_type(BinaryContent(data=b64decode(part.data), media_type=part.mime_type))
     raise ValueError('BinaryInputContent must have either a `url` or `data` field.')
 
 
