@@ -7,10 +7,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 
 import anyio
 
-from pydantic_ai._agent_graph import (
-    _agent_graph_sleep,  # pyright: ignore[reportPrivateUsage]
-    _unwrap_model,  # pyright: ignore[reportPrivateUsage]
-)
+from pydantic_ai._agent_graph import _agent_graph_sleep  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._fallback import (
     FallbackOn,
     FallbackPredicates,
@@ -32,6 +29,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models import Model
+from pydantic_ai.models._unwrap import unwrap_model
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import AgentDepsT, RunContext
 
@@ -55,9 +53,9 @@ retries by default.
 [`ModelRateLimitError`][pydantic_ai.exceptions.ModelRateLimitError],
 [`ModelUnavailableError`][pydantic_ai.exceptions.ModelUnavailableError] (including an overloaded model),
 [`ModelServerError`][pydantic_ai.exceptions.ModelServerError] and
-[`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError] (including a transport timeout). Extend it
-to retry another error too, as in `retry_on=(*TRANSIENT_MODEL_ERRORS, MyError)`, or check an error against it with
-`isinstance(error, TRANSIENT_MODEL_ERRORS)`.
+[`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError] (including a transport timeout or an HTTP
+408). Extend it to retry another error too, as in `retry_on=(*TRANSIENT_MODEL_ERRORS, MyError)`, or check an error
+against it with `isinstance(error, TRANSIENT_MODEL_ERRORS)`.
 """
 # `TRANSIENT_MODEL_ERRORS` by name, for the spec schema.
 _DEFAULT_SPEC_RETRY_ON: tuple[SpecModelError, ...] = (
@@ -76,7 +74,8 @@ class RetryOnModelErrors(AbstractCapability[AgentDepsT]):
     [`ModelRateLimitError`][pydantic_ai.exceptions.ModelRateLimitError], a
     [`ModelUnavailableError`][pydantic_ai.exceptions.ModelUnavailableError] (including an overloaded model), a
     [`ModelServerError`][pydantic_ai.exceptions.ModelServerError], or a
-    [`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError] (including a transport timeout):
+    [`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError] (including a transport timeout or an
+    HTTP 408):
 
     ```python
     from pydantic_ai import Agent
@@ -209,7 +208,7 @@ class RetryOnModelErrors(AbstractCapability[AgentDepsT]):
         deadline covers the retries and the waits between them.
         """
         # The model may be wrapped by now, e.g. by a durable-execution capability, and wasn't on the previous attempt.
-        model = _unwrap_model(request_context.model)
+        model = unwrap_model(request_context.model)
         settings: ModelSettings = merge_model_settings(model.settings, request_context.model_settings) or {}
         updates: ModelSettings = {}
         if self._step == ctx.run_step and model is self._model:

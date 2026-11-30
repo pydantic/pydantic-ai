@@ -4,18 +4,19 @@ import re
 import sys
 from collections import defaultdict
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Iterator, Sequence
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, Self, TypeVar, Union
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Annotated, Any, Final, Generic, Literal, NewType, Optional, Self, TypeVar, Union
 
 import anyio
 import pytest
 from dirty_equals import IsJson
-from pydantic import AliasChoices, AliasPath, BaseModel, Field, TypeAdapter, field_validator
+from pydantic import AliasChoices, AliasPath, BaseModel, Field, TypeAdapter, ValidationError, field_validator
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import ErrorDetails, to_json
-from typing_extensions import TypedDict
+from typing_extensions import TypeAliasType, TypedDict
 
 from pydantic_ai import (
     AbstractToolset,
@@ -98,14 +99,15 @@ from pydantic_ai.native_tools import (
     WebSearchTool,
     WebSearchUserLocation,
 )
-from pydantic_ai.output import OutputObjectDefinition, StructuredDict, ToolOutput
+from pydantic_ai.output import OutputContext, OutputObjectDefinition, StructuredDict, ToolOutput
 from pydantic_ai.providers import Provider
 from pydantic_ai.realtime import RealtimeModelSettings
-from pydantic_ai.result import RunUsage
+from pydantic_ai.result import RunUsage, StreamedRunResult
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolDenied
 from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_graph import End
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 if TYPE_CHECKING:
@@ -219,11 +221,6 @@ requires_google = pytest.mark.skipif(GoogleProvider is None, reason='google-gena
 requires_groq = pytest.mark.skipif(GroqProvider is None, reason='groq not installed')  # pyright: ignore[reportUnnecessaryComparison]
 requires_litellm = pytest.mark.skipif(LiteLLMProvider is None, reason='litellm not installed')  # pyright: ignore[reportUnnecessaryComparison]
 requires_mistral = pytest.mark.skipif(MistralProvider is None, reason='mistral not installed')  # pyright: ignore[reportUnnecessaryComparison]
-
-# Wall-clock guard for the readiness `Event.wait()`s in the cancellation tests below. The events are set
-# near-instantly; the timeout only exists to fail fast on a genuine hang, since no global pytest timeout is
-# configured. `timeout=1` was too tight under heavy xdist load and flaked (#5399), so allow generous headroom.
-READINESS_WAIT_TIMEOUT = 10
 
 
 def test_run_sync_replaces_closed_event_loop(closed_event_loop: asyncio.AbstractEventLoop):
@@ -2795,6 +2792,641 @@ def test_output_type_union_text_fallback():
     assert result.output == snapshot(Apple(color='red'))
 
 
+@pytest.mark.parametrize(
+    'output_type',
+    [
+        pytest.param(NativeOutput([Literal['red', 'green'], Banana]), id='native'),
+        pytest.param(PromptedOutput([Literal['red', 'green'], Banana]), id='prompted'),
+        pytest.param([Literal['red', 'green'], Banana], id='tool-text-fallback'),
+    ],
+)
+def test_output_type_union_literal_member(output_type: OutputSpec[Literal['red', 'green'] | Banana]):
+    """A union output picking its `Literal` member returns the value instead of raising `TypeError`
+    from `isinstance`, which can't check a `Literal`.
+    """
+
+    def return_literal(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        text = '{"result": {"kind": "Literal", "data": {"response": "green"}}}'
+        return ModelResponse(parts=[TextPart(content=text)])
+
+    agent = Agent(FunctionModel(return_literal), output_type=output_type)
+    result = agent.run_sync('What color is it?')
+    assert result.output == 'green'
+
+
+# The union output tests below use `FunctionModel`: union resolution runs on the response after it's parsed, so a
+# recorded provider response would exercise nothing more.
+class UnionPoint(TypedDict):
+    x: int
+    y: int
+
+
+UnionUserId = NewType('UnionUserId', int)
+
+
+def union_point_to_str(point: UnionPoint) -> str:
+    return f'point {point["x"]},{point["y"]}'
+
+
+def union_user_id_to_str(user_id: UnionUserId) -> str:
+    return f'user {user_id}'
+
+
+def union_counts_to_str(counts: dict[str, int]) -> str:
+    return f'counts {len(counts)}'
+
+
+def union_int_to_str(number: int) -> str:
+    return f'int {number}'
+
+
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'reversed_order',
+    [
+        pytest.param(False, id='as-listed'),
+        pytest.param(True, id='reversed'),
+    ],
+)
+@pytest.mark.parametrize(
+    'output_functions,picks',
+    [
+        pytest.param(
+            [union_point_to_str, union_counts_to_str],
+            [
+                ('UnionPoint', {'x': 1, 'y': 2}, 'point 1,2'),
+                ('union_counts_to_str', {'counts': {'x': 1, 'y': 2}}, 'counts 2'),
+            ],
+            id='typed-dict-arg-next-to-dict-arg',
+        ),
+        pytest.param(
+            [union_user_id_to_str, union_int_to_str],
+            [
+                ('union_user_id_to_str', {'user_id': 5}, 'user 5'),
+                ('union_int_to_str', {'number': 5}, 'int 5'),
+            ],
+            id='new-type-arg-next-to-wrapped-type-arg',
+        ),
+    ],
+)
+def test_output_type_union_function_member_next_to_same_runtime_type_member(
+    output_type_factory: Callable[[Any], Any],
+    output_functions: list[Callable[..., str]],
+    picks: list[tuple[str, dict[str, Any], str]],
+    reversed_order: bool,
+):
+    """A `TypedDict` or `NewType` argument's function runs when the model picks it, and a sibling function whose
+    argument takes the same runtime value (a plain `dict`, the type the `NewType` wraps) runs when the model picks that,
+    in either union order.
+    """
+    responses = iter(json.dumps({'result': {'kind': kind, 'data': data}}) for kind, data, _ in picks)
+
+    def return_next_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content=next(responses))])
+
+    members = output_functions[::-1] if reversed_order else output_functions
+    agent = Agent(FunctionModel(return_next_member), output_type=output_type_factory(members))
+    assert [agent.run_sync('Hello').output for _ in picks] == [expected for _, _, expected in picks]
+
+
+class UnionGenericPoint(TypedDict, Generic[T]):
+    x: T
+
+
+def union_generic_point_to_str(point: UnionGenericPoint[int]) -> str:
+    return f'generic point {point["x"]}'
+
+
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'member,kind,data,expected',
+    [
+        pytest.param(UnionGenericPoint[int], 'UnionGenericPoint', {'response': {'x': 1}}, {'x': 1}, id='type'),
+        pytest.param(
+            union_generic_point_to_str,
+            'union_generic_point_to_str',
+            {'point': {'x': 1}},
+            'generic point 1',
+            id='function-arg',
+        ),
+    ],
+)
+def test_output_type_union_generic_typed_dict_member(
+    output_type_factory: Callable[[Any], Any],
+    member: Any,
+    kind: str,
+    data: dict[str, Any],
+    expected: Any,
+):
+    """A union picking a parametrized generic `TypedDict` member, or an output function whose argument is one,
+    returns the dict or runs the function, instead of raising `TypeError` because `isinstance` can't check a
+    `TypedDict`.
+    """
+
+    def return_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content=json.dumps({'result': {'kind': kind, 'data': data}}))])
+
+    agent = Agent(FunctionModel(return_member), output_type=output_type_factory([member, Banana]))
+    assert agent.run_sync('Hello').output == expected
+
+
+def replace_output_with_union_point(
+    ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any
+) -> UnionPoint:
+    return {'x': 1, 'y': 2}
+
+
+def replace_output_with_banana(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any) -> Banana:
+    return Banana(length=1)
+
+
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'kind,data,capabilities,expected',
+    [
+        pytest.param('UnionPoint', {'x': 1, 'y': 2}, [], {'x': 1, 'y': 2}, id='picked'),
+        pytest.param(
+            'Banana',
+            {'length': 1.0},
+            [Hooks(before_output_process=replace_output_with_union_point)],
+            {'x': 1, 'y': 2},
+            id='replaced-by-hook',
+        ),
+        pytest.param(
+            'UnionPoint',
+            {'x': 1, 'y': 2},
+            [Hooks(before_output_process=replace_output_with_banana)],
+            Banana(length=1),
+            id='replaced-by-hook-with-other-member',
+        ),
+    ],
+)
+def test_output_type_union_typed_dict_member_next_to_dict_arg_function(
+    output_type_factory: Callable[[Any], Any],
+    kind: str,
+    data: dict[str, Any],
+    capabilities: list[AbstractCapability[Any]],
+    expected: Any,
+):
+    """A union's `TypedDict` member returns its dict instead of a sibling output function, whose argument is a plain
+    `dict`, running on it. That holds when the model picks the member, and when a hook replaces the output with a
+    dict: resolving a value takes the first member in union order whose type matches it, as it does for a
+    `dict[str, int]` member. A value that isn't a dict goes past the `TypedDict` member to the member it matches.
+    """
+
+    def return_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content=json.dumps({'result': {'kind': kind, 'data': data}}))])
+
+    agent = Agent(
+        FunctionModel(return_member),
+        output_type=output_type_factory([UnionPoint, union_counts_to_str, Banana]),
+        capabilities=capabilities,
+    )
+    assert agent.run_sync('Hello').output == expected
+
+
+UnionIntsAlias = TypeAliasType('UnionIntsAlias', list[T], type_params=(T,))
+UnionAliasedIds = NewType('UnionAliasedIds', UnionIntsAlias[int])
+
+
+def union_aliased_ids_to_str(ids: UnionAliasedIds) -> str:
+    return f'ids {ids}'
+
+
+UnionFinalId = NewType('UnionFinalId', Final[int])
+
+
+def union_final_id_to_str(final_id: UnionFinalId) -> str:
+    # The union never runs this function: its argument's type matches no value.
+    return f'final id {final_id}'  # pragma: no cover
+
+
+def recover_output_with_banana(
+    ctx: RunContext[Any],
+    /,
+    *,
+    output_context: OutputContext,
+    output: str | dict[str, Any],
+    error: ValidationError | ModelRetry,
+) -> Banana:
+    return Banana(length=1)
+
+
+UNION_ALIASED_IDS_PICKED = json.dumps({'result': {'kind': 'union_aliased_ids_to_str', 'data': {'ids': [1, 2]}}})
+UNION_FINAL_ID_PICKED = json.dumps({'result': {'kind': 'union_final_id_to_str', 'data': {'final_id': 5}}})
+
+
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'output_function,text,capabilities,expected',
+    [
+        pytest.param(union_aliased_ids_to_str, UNION_ALIASED_IDS_PICKED, [], 'ids [1, 2]', id='generic-alias-picked'),
+        pytest.param(
+            union_aliased_ids_to_str,
+            'not json',
+            [Hooks(output_validate_error=recover_output_with_banana)],
+            Banana(length=1),
+            id='generic-alias-recovered',
+        ),
+        pytest.param(
+            union_aliased_ids_to_str,
+            UNION_ALIASED_IDS_PICKED,
+            [Hooks(before_output_process=replace_output_with_banana)],
+            Banana(length=1),
+            id='generic-alias-replaced-by-hook',
+        ),
+        pytest.param(union_final_id_to_str, UNION_FINAL_ID_PICKED, [], 5, id='uncheckable-picked'),
+        pytest.param(
+            union_final_id_to_str,
+            'not json',
+            [Hooks(output_validate_error=recover_output_with_banana)],
+            Banana(length=1),
+            id='uncheckable-recovered',
+        ),
+        pytest.param(
+            union_final_id_to_str,
+            UNION_FINAL_ID_PICKED,
+            [Hooks(before_output_process=replace_output_with_banana)],
+            Banana(length=1),
+            id='uncheckable-replaced-by-hook',
+        ),
+    ],
+)
+def test_output_type_union_new_type_member_over_alias_or_uncheckable_type(
+    output_type_factory: Callable[[Any], Any],
+    output_function: Callable[..., str],
+    text: str,
+    capabilities: list[AbstractCapability[Any]],
+    expected: Any,
+):
+    """A union member whose `NewType` argument wraps a generic type alias matches the values of the type it aliases:
+    picking it runs the function. One that wraps a type neither `isinstance` nor its origin can check, such as
+    `Final[int]`, matches no value instead of raising `TypeError`: picking it returns the validated argument without
+    running the function. Either way, error recovery or a hook replacing the output with another member returns that
+    member.
+
+    The `uncheckable-*` cases cover the `NewType` guard that turns the wrapped type's `TypeError` into no match.
+    """
+
+    def return_text(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content=text)])
+
+    agent = Agent(
+        FunctionModel(return_text),
+        output_type=output_type_factory([output_function, Banana]),
+        capabilities=capabilities,
+    )
+    assert agent.run_sync('Hello').output == expected
+
+
+UnionGenericPointAlias = TypeAliasType('UnionGenericPointAlias', UnionGenericPoint[T], type_params=(T,))
+UnionPointAlias = TypeAliasType('UnionPointAlias', UnionPoint)
+UnionMaybe = TypeAliasType('UnionMaybe', T | None, type_params=(T,))
+
+
+class UnionGenericBox(BaseModel, Generic[T]):
+    value: T
+
+
+UnionGenericBoxAlias = TypeAliasType('UnionGenericBoxAlias', UnionGenericBox[T], type_params=(T,))
+
+
+def union_optional_point_to_str(point: Optional[UnionPoint]) -> str:  # noqa: UP045
+    return f'optional point {point}'
+
+
+def union_point_or_none_to_str(point: UnionPoint | None) -> str:
+    return f'point or none {point}'
+
+
+def union_optional_ints_to_str(ints: Optional[list[int]]) -> str:  # noqa: UP045
+    return f'optional ints {ints}'
+
+
+def union_optional_color_to_str(color: Optional[Literal['red', 'green']]) -> str:  # noqa: UP045
+    return f'optional color {color}'
+
+
+def union_optional_user_id_to_str(user_id: Optional[UnionUserId]) -> str:  # noqa: UP045
+    return f'optional user {user_id}'
+
+
+def union_generic_point_alias_to_str(point: UnionGenericPointAlias[int]) -> str:
+    return f'generic point alias {point}'
+
+
+def union_ints_alias_to_str(ids: UnionIntsAlias[int]) -> str:
+    return f'ints alias {ids}'
+
+
+def union_generic_box_alias_to_str(box: UnionGenericBoxAlias[int]) -> str:
+    return f'generic box alias {box}'
+
+
+def union_maybe_to_str(number: UnionMaybe[int]) -> str:
+    return f'maybe {number}'
+
+
+def union_point_alias_to_str(point: UnionPointAlias) -> str:
+    return f'point alias {point}'
+
+
+@pytest.mark.parametrize(
+    'replaced_by_hook',
+    [
+        pytest.param(False, id='picked'),
+        pytest.param(True, id='replaced-by-hook'),
+    ],
+)
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'output_function,kind,data,argument,expected',
+    [
+        pytest.param(
+            union_point_to_str, 'UnionPoint', {'x': 1, 'y': 2}, {'x': 1, 'y': 2}, 'point 1,2', id='typed-dict-arg'
+        ),
+        pytest.param(union_user_id_to_str, 'union_user_id_to_str', {'user_id': 5}, 5, 'user 5', id='new-type-arg'),
+        pytest.param(
+            union_optional_point_to_str,
+            'union_optional_point_to_str',
+            {'point': {'x': 1, 'y': 2}},
+            {'x': 1, 'y': 2},
+            "optional point {'x': 1, 'y': 2}",
+            id='optional-typed-dict-arg',
+        ),
+        pytest.param(
+            union_point_or_none_to_str,
+            'union_point_or_none_to_str',
+            {'point': {'x': 1, 'y': 2}},
+            {'x': 1, 'y': 2},
+            "point or none {'x': 1, 'y': 2}",
+            id='typed-dict-or-none-arg',
+        ),
+        pytest.param(
+            union_point_or_none_to_str,
+            'union_point_or_none_to_str',
+            {'point': None},
+            None,
+            'point or none None',
+            id='typed-dict-or-none-arg-none',
+        ),
+        pytest.param(
+            union_optional_ints_to_str,
+            'union_optional_ints_to_str',
+            {'ints': [1, 2]},
+            [1, 2],
+            'optional ints [1, 2]',
+            id='optional-list-arg',
+        ),
+        pytest.param(
+            union_optional_color_to_str,
+            'union_optional_color_to_str',
+            {'color': 'red'},
+            'red',
+            'optional color red',
+            id='optional-literal-arg',
+        ),
+        pytest.param(
+            union_optional_user_id_to_str,
+            'union_optional_user_id_to_str',
+            {'user_id': 5},
+            5,
+            'optional user 5',
+            id='optional-new-type-arg',
+        ),
+        pytest.param(
+            union_generic_point_alias_to_str,
+            'union_generic_point_alias_to_str',
+            {'point': {'x': 1}},
+            {'x': 1},
+            "generic point alias {'x': 1}",
+            id='generic-typed-dict-alias-arg',
+        ),
+        pytest.param(
+            union_ints_alias_to_str,
+            'union_ints_alias_to_str',
+            {'ids': [1, 2]},
+            [1, 2],
+            'ints alias [1, 2]',
+            id='generic-list-alias-arg',
+        ),
+        pytest.param(
+            union_generic_box_alias_to_str,
+            'union_generic_box_alias_to_str',
+            {'box': {'value': 1}},
+            UnionGenericBox[int](value=1),
+            'generic box alias value=1',
+            id='generic-model-alias-arg',
+        ),
+        pytest.param(
+            union_maybe_to_str, 'union_maybe_to_str', {'number': 5}, 5, 'maybe 5', id='generic-optional-alias-arg'
+        ),
+        pytest.param(
+            union_point_alias_to_str,
+            'union_point_alias_to_str',
+            {'point': {'x': 1, 'y': 2}},
+            {'x': 1, 'y': 2},
+            "point alias {'x': 1, 'y': 2}",
+            id='alias-arg',
+        ),
+    ],
+)
+def test_output_type_union_function_member_runtime_uncheckable_arg(
+    output_type_factory: Callable[[Any], Any],
+    output_function: Callable[..., str],
+    kind: str,
+    data: dict[str, object],
+    argument: object,
+    expected: str,
+    replaced_by_hook: bool,
+):
+    """A union output picking an output function whose argument is a `TypedDict`, a `NewType`, optional
+    (`Optional[X]` or `X | None`) or a type alias, generic or not, runs the function, instead of returning its validated
+    argument or raising `TypeError` because `isinstance` can't check those types.
+
+    The function also runs when the model picks another member and a hook replaces that output with the function's
+    argument, which makes the union resolve the member by value.
+    """
+
+    def replace_output_with_argument(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any) -> object:
+        return argument
+
+    sent_kind, sent_data = ('Banana', {'length': 1.0}) if replaced_by_hook else (kind, data)
+
+    def return_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        text = json.dumps({'result': {'kind': sent_kind, 'data': sent_data}})
+        return ModelResponse(parts=[TextPart(content=text)])
+
+    agent = Agent(
+        FunctionModel(return_member),
+        output_type=output_type_factory([output_function, Banana]),
+        capabilities=[Hooks(before_output_process=replace_output_with_argument)] if replaced_by_hook else [],
+    )
+    result = agent.run_sync('Hello')
+    assert result.output == expected
+
+
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'output_function,data,expected',
+    [
+        pytest.param(
+            union_point_or_none_to_str,
+            {'point': {'x': 1, 'y': 2}},
+            "point or none {'x': 1, 'y': 2}",
+            id='typed-dict-or-none-arg',
+        ),
+        pytest.param(union_ints_alias_to_str, {'ids': [1, 2]}, 'ints alias [1, 2]', id='generic-list-alias-arg'),
+    ],
+)
+async def test_output_type_union_function_member_optional_or_alias_arg_streamed(
+    output_type_factory: Callable[[Any], Any],
+    output_function: Callable[..., str],
+    data: dict[str, object],
+    expected: str,
+):
+    """When streaming, a union output function whose argument is optional or a type alias runs on every partial
+    output and on the final one, instead of the partial argument passing through or `TypeError` being raised.
+    """
+    text = json.dumps({'result': {'kind': output_function.__name__, 'data': data}})
+
+    async def stream_member(_: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        for start in range(0, len(text), 8):
+            yield text[start : start + 8]
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_member), output_type=output_type_factory([output_function, Banana])
+    )
+    async with agent.run_stream('Hello') as result:
+        outputs = [output async for output in result.stream_output(debounce_by=None)]
+    assert outputs[-1] == expected
+    assert all(isinstance(output, str) for output in outputs)
+
+
+UnionIntsListAlias = TypeAliasType('UnionIntsListAlias', list[int])
+UnionFinalAlias = TypeAliasType('UnionFinalAlias', Final[int])
+
+
+def union_ints_to_str(ids: list[int]) -> str:
+    return f'ints {ids}'
+
+
+def union_final_alias_to_str(final_id: UnionFinalAlias) -> str:
+    # The union never runs this function: its argument's type matches no value.
+    return f'final alias {final_id}'  # pragma: no cover
+
+
+def replace_output_with_ints(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any) -> list[int]:
+    return [1, 2]
+
+
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'members,kind,data,capabilities,expected',
+    [
+        pytest.param(
+            [UnionIntsAlias[int], Banana], 'UnionIntsAlias', {'response': [1, 2]}, [], [1, 2], id='generic-alias-picked'
+        ),
+        pytest.param(
+            [UnionIntsListAlias, union_ints_to_str, Banana],
+            'Banana',
+            {'length': 1.0},
+            [Hooks(before_output_process=replace_output_with_ints)],
+            [1, 2],
+            id='alias-before-function-replaced-by-hook',
+        ),
+        pytest.param(
+            [union_ints_to_str, UnionIntsListAlias, Banana],
+            'Banana',
+            {'length': 1.0},
+            [Hooks(before_output_process=replace_output_with_ints)],
+            'ints [1, 2]',
+            id='function-before-alias-replaced-by-hook',
+        ),
+        pytest.param(
+            [union_point_or_none_to_str, Banana],
+            'union_point_or_none_to_str',
+            {'point': {'x': 1, 'y': 2}},
+            [Hooks(before_output_process=replace_output_with_banana)],
+            Banana(length=1),
+            id='optional-function-replaced-by-other-member',
+        ),
+        pytest.param(
+            [union_final_alias_to_str, Banana],
+            'union_final_alias_to_str',
+            {'final_id': 5},
+            [],
+            5,
+            id='uncheckable-alias',
+        ),
+    ],
+)
+def test_output_type_union_alias_or_optional_member(
+    output_type_factory: Callable[[Any], Any],
+    members: list[object],
+    kind: str,
+    data: dict[str, object],
+    capabilities: list[AbstractCapability[Any]],
+    expected: object,
+):
+    """A union's type alias member matches what the type it aliases matches. Picking a generic alias member returns
+    its value instead of raising `TypeError`, and a value a hook returns goes to the first member in union order that
+    matches it, an alias member included, as it would for the type the alias stands for. An optional argument's
+    function doesn't take a value of another member's type.
+
+    An alias over a type neither `isinstance` nor its origin can check, such as `Final[int]`, matches no value instead
+    of raising `TypeError`: picking its function returns the validated argument, as for a `NewType` over such a type.
+    """
+
+    def return_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content=json.dumps({'result': {'kind': kind, 'data': data}}))])
+
+    agent = Agent(FunctionModel(return_member), output_type=output_type_factory(members), capabilities=capabilities)
+    assert agent.run_sync('Hello').output == expected
+
+
 def test_output_type_union_text_fallback_invalid_data_retries():
     """When the union envelope text has the right `kind` but `data` that doesn't match that
     member's schema, validation fails and the model is re-prompted with the validation error.
@@ -2997,6 +3629,447 @@ def test_output_type_union_text_fallback_invalid_kind_exhausts_retries():
     # means the bad `kind` was routed through retry exhaustion, not the old crash path.
     with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(1\)'):
         agent.run_sync('What fruit is it?')
+
+
+def test_output_type_structured_dict_validates_against_schema():
+    """Output that doesn't match the `StructuredDict` schema is sent back to the model, which can then fix it.
+
+    No provider can be made to send output that breaks the schema on demand, so this is a unit test, not a VCR test.
+    """
+    Verdict = StructuredDict(
+        {
+            'type': 'object',
+            'properties': {
+                'verdict': {'enum': ['pass', 'fail']},
+                'findings': {'type': 'array', 'items': {'type': 'object', 'properties': {'line': {'type': 'integer'}}}},
+            },
+            'required': ['verdict'],
+            'additionalProperties': False,
+        },
+        validate=True,
+    )
+    retry_messages: list[str] = []
+
+    def call_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert info.output_tools is not None
+        if len(messages) == 1:
+            args = {'totally': 'wrong', 'findings': [{'line': '7'}]}
+        else:
+            retry = messages[-1].parts[-1]
+            assert isinstance(retry, ToolReturnPart)
+            retry_messages.append(retry.model_response_str())
+            args = {'verdict': 'pass', 'findings': [{'line': 7}]}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+
+    agent = Agent(FunctionModel(call_tool), output_type=Verdict)
+    result = agent.run_sync('Review this')
+
+    assert result.output == snapshot({'verdict': 'pass', 'findings': [{'line': 7}]})
+    assert retry_messages == snapshot(
+        [
+            '{"error":[{"type":"json_schema_mismatch","loc":[],"msg":"Output does not match the JSON schema: \'verdict\' is a required property; Additional properties are not allowed (\'totally\' was unexpected); at `findings.0.line`: \'7\' is not of type \'integer\'","input":{"totally":"wrong","findings":[{"line":"7"}]}}]}'
+        ]
+    )
+
+
+def test_output_type_structured_dict_does_not_convert_values():
+    """`StructuredDict` returns the JSON the model sent, so a string where the schema wants an integer is an error.
+
+    No provider can be made to send output that breaks the schema on demand, so this is a unit test, not a VCR test.
+    """
+    Count = StructuredDict(
+        {'type': 'object', 'properties': {'count': {'type': 'integer'}}, 'required': ['count']}, validate=True
+    )
+    agent = Agent(TestModel(custom_output_args={'count': '42'}), output_type=Count, retries=0)
+
+    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+        agent.run_sync('Count')
+
+
+def test_output_type_structured_dict_is_not_validated_by_default():
+    """Without `validate=True`, `StructuredDict` accepts any object, as it always has.
+
+    No provider can be made to send output that breaks the schema on demand, so this is a unit test, not a VCR test.
+    """
+    Count = StructuredDict({'type': 'object', 'properties': {'count': {'type': 'integer'}}, 'required': ['count']})
+    agent = Agent(TestModel(custom_output_args={'total': 'many'}), output_type=Count)
+
+    assert agent.run_sync('Count').output == snapshot({'total': 'many'})
+
+
+def test_structured_dict_validate_requires_jsonschema(monkeypatch: pytest.MonkeyPatch):
+    """`validate=True` without the `jsonschema` extra names the extra to install.
+
+    It simulates a missing optional dependency, which a recorded request can't, so this is a unit test.
+    """
+    monkeypatch.setitem(sys.modules, 'jsonschema.validators', None)
+
+    with pytest.raises(UserError, match=r'requires the `jsonschema` package'):
+        StructuredDict({'type': 'object'}, validate=True)
+
+
+def test_output_type_structured_dict_validates_ref_siblings():
+    """A `$ref`'s sibling keywords still apply when validating, though the schema sent to the model inlines `$defs`.
+
+    No provider can be made to send output that breaks the schema on demand, so this is a unit test, not a VCR test.
+    """
+    Payment = StructuredDict(
+        {
+            'type': 'object',
+            '$defs': {'Limit': {'type': 'integer', 'maximum': 100}},
+            'properties': {'amount': {'$ref': '#/$defs/Limit', 'maximum': 10}},
+            'required': ['amount'],
+        },
+        validate=True,
+    )
+    agent = Agent(TestModel(custom_output_args={'amount': 50}), output_type=Payment, retries=0)
+
+    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+        agent.run_sync('Pay')
+
+
+def test_output_type_structured_dict_refuses_non_finite_numbers():
+    """NaN passes `minimum` and `maximum` checks, so `validate=True` refuses non-finite numbers itself.
+
+    No provider can be made to send output that breaks the schema on demand, so this is a unit test, not a VCR test.
+    """
+    Score = StructuredDict(
+        {'type': 'object', 'properties': {'score': {'type': 'number', 'minimum': 0, 'maximum': 1}}}, validate=True
+    )
+    retry_messages: list[str] = []
+
+    def call_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert info.output_tools is not None
+        if len(messages) == 1:
+            args = {'score': float('nan')}
+        else:
+            retry = messages[-1].parts[-1]
+            assert isinstance(retry, ToolReturnPart)
+            retry_messages.append(retry.model_response_str())
+            args = {'score': 0.5}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+
+    result = Agent(FunctionModel(call_tool), output_type=Score).run_sync('Score')
+
+    assert result.output == snapshot({'score': 0.5})
+    assert retry_messages == snapshot(
+        [
+            '{"error":[{"type":"json_schema_mismatch","loc":[],"msg":"Output does not match the JSON schema: at `score`: nan is not a finite number","input":{"score":null}}]}'
+        ]
+    )
+
+
+def test_structured_dict_validate_checks_patterns_in_linear_time(monkeypatch: pytest.MonkeyPatch):
+    """Pattern keywords never reach Python's backtracking `re`, so crafted output can't stall the run.
+
+    `jsonschema` calls `re.search` for `pattern`, `patternProperties` and `additionalProperties`; with that replaced by
+    a function that fails the test, the output is still checked, and refused. It feeds deliberately crafted output,
+    which no provider sends on demand, so this is a unit test.
+    """
+
+    def backtracking_search(pattern: str, string: str) -> None:  # pragma: no cover
+        raise AssertionError(f'`jsonschema` matched {pattern!r} with Python `re`')
+
+    for module in ('jsonschema._keywords', 'jsonschema._utils'):
+        monkeypatch.setattr(f'{module}.re', SimpleNamespace(search=backtracking_search))
+
+    Code = StructuredDict(
+        {
+            'type': 'object',
+            'properties': {'code': {'type': 'string', 'pattern': '^(a+)+$'}, 'default': {'pattern': '^(b+)+$'}},
+            'patternProperties': {'^(x+)+$': {'type': 'integer'}},
+            'additionalProperties': False,
+        },
+        validate=True,
+    )
+    retry_messages: list[str] = []
+
+    def call_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert info.output_tools is not None
+        if len(messages) == 1:
+            args = {'code': 'aaa!', 'default': 'bbb!', 'xxx!': 1}
+        else:
+            retry = messages[-1].parts[-1]
+            assert isinstance(retry, ToolReturnPart)
+            retry_messages.append(retry.model_response_str())
+            args = {'code': 'aaa', 'default': 'bbb', 'xxx': 1}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+
+    result = Agent(FunctionModel(call_tool), output_type=Code).run_sync('Code')
+
+    assert result.output == snapshot({'code': 'aaa', 'default': 'bbb', 'xxx': 1})
+    assert retry_messages == snapshot(
+        [
+            '{"error":[{"type":"json_schema_mismatch","loc":[],"msg":"Output does not match the JSON schema: Additional properties are not allowed (\'xxx!\' was unexpected); at `code`: \'aaa!\' does not match \'^(a+)+$\'; at `default`: \'bbb!\' does not match \'^(b+)+$\'","input":{"code":"aaa!","default":"bbb!","xxx!":1}}]}'
+        ]
+    )
+
+
+def test_output_type_structured_dict_accepts_output_matching_patterns():
+    """Pattern keywords pass values they don't apply to, and descend into the subschemas of matching keys.
+
+    It feeds output shaped to reach each keyword's branches, which no provider sends on demand, so this is a unit test.
+    """
+    Record = StructuredDict(
+        {
+            'type': 'object',
+            'properties': {
+                'count': {'pattern': '^a'},
+                'labels': {
+                    'patternProperties': {'^a': {'type': 'integer'}},
+                    'additionalProperties': {'type': 'string'},
+                },
+                'items': {'patternProperties': {'^a': True}, 'additionalProperties': False},
+            },
+        },
+        validate=True,
+    )
+    output = {'count': 5, 'labels': {'ab': 1, 'z': 'ok'}, 'items': [1]}
+    agent = Agent(TestModel(custom_output_args=output), output_type=Record)
+
+    assert agent.run_sync('Record').output == output
+
+
+def test_output_type_structured_dict_checks_patterns_with_unevaluated_properties():
+    """A plain `pattern` with `unevaluatedProperties` is allowed and still checked; only `patternProperties` is refused.
+
+    It feeds deliberately invalid output, which no provider sends on demand, so this is a unit test.
+    """
+    Code = StructuredDict(
+        {
+            'type': 'object',
+            'properties': {'code': {'type': 'string', 'pattern': '^[A-Z]+$'}},
+            'unevaluatedProperties': False,
+        },
+        validate=True,
+    )
+    agent = Agent(TestModel(custom_output_args={'code': 'abc'}), output_type=Code, retries=0)
+
+    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+        agent.run_sync('Code')
+
+
+@pytest.mark.parametrize(
+    ('schema', 'match'),
+    [
+        pytest.param(
+            {'type': 'object', 'properties': {'code': {'type': 'string', 'pattern': '(?=a)a'}}},
+            r"does not support the pattern '\(\?=a\)a'",
+            id='lookaround',
+        ),
+        pytest.param(
+            {'type': 'object', 'patternProperties': {'^x+$': True}, 'unevaluatedProperties': False},
+            'does not support `unevaluatedProperties` together with `patternProperties`',
+            id='unevaluated-properties-with-patterns',
+        ),
+        pytest.param(
+            {'type': 'object', 'properties': {'a': {'type': 'strng'}}},
+            'got an invalid JSON schema',
+            id='invalid-schema',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {
+                    'tags': {
+                        '$schema': 'https://json-schema.org/draft/2019-09/schema',
+                        'patternProperties': {'^(a+)+$': True},
+                    }
+                },
+            },
+            'supports `\\$schema` only at the top level',
+            id='nested-dialect',
+        ),
+    ],
+)
+def test_structured_dict_validate_refuses_schemas_it_cannot_check_safely(schema: dict[str, Any], match: str):
+    """Schemas that `validate=True` can't check correctly, or in linear time, are refused when it's created.
+
+    A lookaround can't be compiled by the linear-time engine; `jsonschema` matches `patternProperties` with Python's
+    `re` for `unevaluatedProperties`, and switches to its stock validator for a nested `$schema`. Each is a
+    configuration error raised before any request, so this is a unit test.
+    """
+    with pytest.raises(UserError, match=match):
+        StructuredDict(schema, validate=True)
+
+
+@pytest.mark.parametrize(
+    'schema',
+    [
+        pytest.param(
+            {
+                '$schema': 'http://json-schema.org/draft-07/schema#',
+                'type': 'object',
+                'dependencies': {'$schema': {'required': ['version']}},
+            },
+            id='draft-7-dependencies',
+        ),
+        pytest.param({'type': 'object', 'dependentRequired': {'$schema': ['other']}}, id='dependent-required'),
+    ],
+)
+def test_structured_dict_validate_allows_property_names_that_look_like_keywords(schema: dict[str, Any]):
+    """Property-name maps like `dependencies` and `dependentRequired` aren't mistaken for nested dialects.
+
+    It checks configurations that must not raise, before any request, so this is a unit test.
+    """
+    StructuredDict(schema, validate=True)
+
+
+def test_output_type_structured_dict_explains_any_of_mismatches():
+    """For an `anyOf` mismatch, the retry message names the closest branch's error, so the model can fix it.
+
+    It feeds deliberately invalid output, which no provider sends on demand, so this is a unit test.
+    """
+    Contact = StructuredDict(
+        {
+            'type': 'object',
+            'properties': {
+                'contact': {
+                    'anyOf': [
+                        {'type': 'object', 'properties': {'email': {'type': 'string'}}, 'required': ['email']},
+                        {'type': 'string', 'pattern': '^[0-9]+$'},
+                    ]
+                }
+            },
+        },
+        validate=True,
+    )
+    retry_messages: list[str] = []
+
+    def call_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert info.output_tools is not None
+        if len(messages) == 1:
+            args: dict[str, Any] = {'contact': {'mail': 'a@b.c'}}
+        else:
+            retry = messages[-1].parts[-1]
+            assert isinstance(retry, ToolReturnPart)
+            retry_messages.append(retry.model_response_str())
+            args = {'contact': {'email': 'a@b.c'}}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+
+    Agent(FunctionModel(call_tool), output_type=Contact).run_sync('Contact')
+
+    assert len(retry_messages) == 1
+    assert 'is not valid under any of the given schemas (closest: at `contact`:' in retry_messages[0]
+
+
+def test_output_type_structured_dict_refuses_nan_under_multiple_of():
+    """NaN is refused before keywords like `multipleOf`, which would raise on it, are evaluated.
+
+    It feeds deliberately invalid output, which no provider sends on demand, so this is a unit test.
+    """
+    Step = StructuredDict({'type': 'object', 'properties': {'step': {'multipleOf': 0.5}}}, validate=True)
+    retry_messages: list[str] = []
+
+    def call_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert info.output_tools is not None
+        if len(messages) == 1:
+            step = float('nan')
+        else:
+            retry = messages[-1].parts[-1]
+            assert isinstance(retry, ToolReturnPart)
+            retry_messages.append(retry.model_response_str())
+            step = 1.5
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'step': step})])
+
+    result = Agent(FunctionModel(call_tool), output_type=Step).run_sync('Step')
+
+    assert result.output == snapshot({'step': 1.5})
+    assert len(retry_messages) == 1
+    assert 'nan is not a finite number' in retry_messages[0]
+
+
+def test_output_type_structured_dict_refuses_numbers_too_large_to_check():
+    """An integer beyond the float range under `multipleOf` is reported back to the model instead of crashing the run.
+
+    It feeds deliberately invalid output, which no provider sends on demand, so this is a unit test.
+    """
+    Step = StructuredDict({'type': 'object', 'properties': {'step': {'multipleOf': 0.5}}}, validate=True)
+    retry_messages: list[str] = []
+
+    def call_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert info.output_tools is not None
+        if len(messages) == 1:
+            step = 10**400
+        else:
+            retry = messages[-1].parts[-1]
+            assert isinstance(retry, ToolReturnPart)
+            retry_messages.append(retry.model_response_str())
+            step = 2
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'step': step})])
+
+    result = Agent(FunctionModel(call_tool), output_type=Step).run_sync('Step')
+
+    assert result.output == snapshot({'step': 2})
+    assert len(retry_messages) == 1
+    assert 'a number is too large to check against the schema' in retry_messages[0]
+
+
+async def test_structured_dict_validate_streams_partial_output():
+    """Partial outputs aren't schema-checked, so `stream_output()` yields them; the final output still is.
+
+    It streams deliberately incomplete output, which no provider sends on demand, so this is a unit test.
+    """
+    Person = StructuredDict(
+        {
+            'type': 'object',
+            'properties': {'name': {'type': 'string'}, 'age': {'type': 'integer'}},
+            'required': ['name', 'age'],
+        },
+        validate=True,
+    )
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        assert info.output_tools is not None
+        yield {0: DeltaToolCall(name=info.output_tools[0].name, json_args='{"name": "Ada"')}
+        yield {0: DeltaToolCall(json_args=', "age": 36}')}
+
+    agent = Agent(FunctionModel(stream_function=stream_function), output_type=Person)
+    async with agent.run_stream('Who?') as result:
+        outputs = [output async for output in result.stream_output(debounce_by=None)]
+
+    assert outputs[0] == snapshot({'name': 'Ada'})
+    assert outputs[-1] == snapshot({'name': 'Ada', 'age': 36})
+
+
+async def test_structured_dict_validate_still_checks_the_final_streamed_output():
+    """After partials skip the schema check, the complete streamed output is still checked.
+
+    It streams deliberately invalid output, which no provider sends on demand, so this is a unit test.
+    """
+    Person = StructuredDict(
+        {
+            'type': 'object',
+            'properties': {'name': {'type': 'string'}, 'age': {'type': 'integer'}},
+            'required': ['name', 'age'],
+        },
+        validate=True,
+    )
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        assert info.output_tools is not None
+        yield {0: DeltaToolCall(name=info.output_tools[0].name, json_args='{"name": "Ada"')}
+        yield {0: DeltaToolCall(json_args=', "age": "36"}')}
+
+    agent = Agent(FunctionModel(stream_function=stream_function), output_type=Person)
+    with pytest.raises(UnexpectedModelBehavior, match='Output validation failed during streaming'):
+        async with agent.run_stream('Who?') as result:
+            async for _ in result.stream_output(debounce_by=None):
+                pass
+
+
+def test_structured_dict_validate_does_not_fetch_remote_refs():
+    """A reference to a remote schema is never fetched; validating against one is a configuration error.
+
+    It checks that no request is made, which a recorded request can't show, so this is a unit test.
+    """
+    Remote = StructuredDict(
+        {'type': 'object', 'properties': {'item': {'$ref': 'http://127.0.0.1:9/private.json'}}}, validate=True
+    )
+    agent = Agent(TestModel(custom_output_args={'item': {}}), output_type=Remote)
+
+    with pytest.raises(UserError, match='can only resolve references inside the schema'):
+        agent.run_sync('Fetch')
 
 
 def test_output_type_structured_dict_nested():
@@ -4497,8 +5570,14 @@ async def test_agent_run_id_stamped_on_request_before_hooks() -> None:
 
     agent = Agent(TestModel(custom_output_text='ok'), capabilities=[Hooks(before_model_request=capture)])
     await agent.run('hi', run_id='run-pre-hook')
+    # A trailing request from `message_history`, as UI adapters send it, is stamped before hooks too.
+    result = await agent.run(message_history=[ModelRequest(parts=[UserPromptPart('hi')])], run_id='run-from-history')
+    # It is still prior context, not a new message.
+    assert [type(message) for message in result.new_messages()] == [ModelResponse]
+    # One that already has a `run_id` keeps it.
+    await agent.run(message_history=[ModelRequest(parts=[UserPromptPart('hi')], run_id='run-earlier')])
 
-    assert seen == ['run-pre-hook']
+    assert seen == ['run-pre-hook', 'run-from-history', 'run-earlier']
 
 
 def test_agent_run_id_duplicate_on_model_response_raises() -> None:
@@ -5116,6 +6195,58 @@ def test_unknown_tool_per_tool_retries_exceeded():
         agent.run_sync('Hello')
 
 
+@pytest.mark.parametrize('external', [pytest.param(True, id='external'), pytest.param(False, id='requires_approval')])
+def test_deferred_tool_cutoff_raises_incomplete_tool_call(external: bool):
+    """A deferred tool call cut off by the token limit raises `IncompleteToolCall`, as a function tool call does.
+
+    `FunctionModel` scripts the cut-off response: what's under test is how the agent graph handles it,
+    not how a provider reports a `'length'` finish reason.
+    """
+    requests = 0
+
+    def model_function(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal requests
+        requests += 1
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name='deferred_tool', args='{"value":', tool_call_id='call-1')],
+            finish_reason='length',
+        )
+
+    toolset: AbstractToolset[object]
+    if external:
+        toolset = ExternalToolset(
+            [
+                ToolDefinition(
+                    name='deferred_tool',
+                    parameters_json_schema={
+                        'type': 'object',
+                        'properties': {'value': {'type': 'string'}},
+                        'required': ['value'],
+                    },
+                )
+            ]
+        )
+    else:
+        toolset = FunctionToolset()
+
+        @toolset.tool_plain(requires_approval=True)
+        def deferred_tool(value: str) -> str:
+            assert False
+
+    agent = Agent(FunctionModel(model_function), output_type=[str, DeferredToolRequests], toolsets=[toolset])
+
+    with pytest.raises(IncompleteToolCall) as exc_info:
+        agent.run_sync('test')
+
+    assert str(exc_info.value) == (
+        'Model token limit (provider default) exceeded while generating a tool call, '
+        'resulting in incomplete arguments. Increase the `max_tokens` model setting, or simplify the prompt '
+        'to result in a shorter response that will fit within the limit.'
+    )
+    # An external tool gets no retries; an approval-required tool gets the default one retry first.
+    assert requests == (1 if external else 2)
+
+
 def test_tool_exceeds_token_limit_error():
     def return_incomplete_tool(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         resp = ModelResponse(parts=[ToolCallPart('dummy_tool', args='{"foo": "bar",')])
@@ -5136,6 +6267,34 @@ def test_tool_exceeds_token_limit_error():
         match=r'Model token limit \(provider default\) exceeded while generating a tool call, resulting in incomplete arguments\.',
     ):
         agent.run_sync('Hello')
+
+
+def test_tool_exceeds_token_limit_with_empty_args():
+    """A function tool call with no arguments at the token limit was cut off: Anthropic sends `{}` for one.
+
+    `FunctionModel` scripts the cut-off response: what's under test is how the agent graph handles a function tool
+    call like that, while `test_anthropic_tool_output_cut_off_by_max_tokens` records what Anthropic sends.
+    """
+    requests = 0
+
+    def return_empty_args(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal requests
+        requests += 1
+        return ModelResponse(parts=[ToolCallPart('dummy_tool', args={})], finish_reason='length')
+
+    agent = Agent(FunctionModel(return_empty_args), output_type=str)
+
+    @agent.tool_plain
+    def dummy_tool(foo: str) -> str:
+        return 'tool-ok'  # pragma: no cover
+
+    with pytest.raises(
+        IncompleteToolCall,
+        match=r'Model token limit \(provider default\) exceeded while generating a tool call, resulting in incomplete arguments\.',
+    ):
+        agent.run_sync('Hello')
+    # A function tool call keeps its retry, as for arguments that don't parse.
+    assert requests == 2
 
 
 def test_tool_exceeds_token_limit_but_complete_args():
@@ -5308,16 +6467,20 @@ def test_text_output_function_validation_error_with_finish_reason_length_is_retr
 
 
 @pytest.mark.parametrize('mode', ['run', 'iter'])
-async def test_truncated_output_tool_call_raises_without_retry(mode: str):
+@pytest.mark.parametrize(
+    'args',
+    ['{"name": "Paris", "popu', {}, ''],
+    # Anthropic sends `{}` for a tool call it cut off, and no input when streamed.
+    ids=['partial_json', 'empty_dict', 'empty_str'],
+)
+async def test_truncated_output_tool_call_raises_without_retry(mode: str, args: str | dict[str, str]):
     """Output tool arguments the token limit cut off would be cut off again on a retry with the same limit."""
     calls = 0
 
     def truncated(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal calls
         calls += 1
-        return ModelResponse(
-            parts=[ToolCallPart(info.output_tools[0].name, '{"name": "Paris", "popu')], finish_reason='length'
-        )
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)], finish_reason='length')
 
     agent = Agent(FunctionModel(truncated), output_type=ToolOutput(_City), retries=3)
     settings = ModelSettings(max_tokens=10)
@@ -5337,10 +6500,12 @@ async def test_truncated_output_tool_call_raises_without_retry(mode: str):
 
 @pytest.mark.parametrize(
     'first',
-    ['{"name": "Paris"}', '["Paris", 2]', '{"name": "Paris", "population": 2}'],
-    ids=['schema', 'non_object', 'output_validator'],
+    ['{"name": "Paris"}', {'name': 'Paris'}, '["Paris", 2]', '{"name": "Paris", "population": 2}'],
+    ids=['schema', 'schema_dict', 'non_object', 'output_validator'],
 )
-def test_output_tool_args_that_parse_but_are_rejected_with_finish_reason_length_are_retried(first: str):
+def test_output_tool_args_that_parse_but_are_rejected_with_finish_reason_length_are_retried(
+    first: str | dict[str, str],
+):
     """Only arguments cut off before they're complete are blamed on the token limit: arguments that parse are retried."""
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -5358,6 +6523,48 @@ def test_output_tool_args_that_parse_but_are_rejected_with_finish_reason_length_
         return output
 
     assert agent.run_sync('Hello').output == _City(name='Paris', population=3)
+
+
+class _LengthFunctionModel(FunctionModel):
+    """A `FunctionModel` whose streamed responses end at the token limit, which a stream function can't say."""
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        async with super().request_stream(messages, model_settings, model_request_parameters, run_context) as response:
+            response.finish_reason = 'length'
+            yield response
+
+
+@pytest.mark.parametrize('last', [True, False], ids=['last', 'not_last'])
+async def test_streamed_output_tool_call_with_empty_args_is_cut_off_only_when_last(last: bool):
+    """In `run_stream()`, as in `run()`, only the tool call the response ended on can have been cut off by the token limit.
+
+    Not a VCR test: no provider reliably ends a response at `max_tokens` with an empty-args output tool call followed by
+    another part, so the stream is scripted; `test_anthropic_tool_output_cut_off_by_max_tokens` records the last-part case.
+    """
+
+    async def stream(_: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        yield {0: DeltaToolCall(name=info.output_tools[0].name, json_args='')}
+        if not last:
+            yield {1: DeltaToolCall(name='other_tool', json_args='{"a": ')}
+
+    agent = Agent(_LengthFunctionModel(stream_function=stream), output_type=ToolOutput(_City))
+
+    with pytest.raises(UnexpectedModelBehavior) as exc_info:
+        async with agent.run_stream('Hello') as result:
+            await result.get_output()
+    if last:
+        assert isinstance(exc_info.value, IncompleteToolCall)
+    else:
+        assert str(exc_info.value) == snapshot(
+            'Output validation failed during streaming, and retries are not supported in `run_stream()`'
+        )
 
 
 def test_truncated_output_tool_call_does_not_override_valid_output_in_same_response():
@@ -5451,6 +6658,80 @@ async def test_agent_name():
     assert my_agent.name is None
 
     await my_agent.run('Hello')
+    assert my_agent.name == 'my_agent'
+
+
+async def test_agent_name_through_subclass_methods():
+    """An agent's own method that calls an entry point names the agent after its caller's variable, not `self`.
+
+    Not a VCR test: the name comes from the calling frames, before any request is sent.
+    """
+
+    class MyAgent(Agent[None, str]):
+        async def run(self, user_prompt: str) -> AgentRunResult[str]:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return await super().run(user_prompt)
+
+        @asynccontextmanager
+        async def run_stream(self, user_prompt: str) -> AsyncGenerator[StreamedRunResult[None, str]]:  # pyright: ignore[reportIncompatibleMethodOverride]
+            async with super().run_stream(user_prompt) as result:
+                yield result
+
+    class MySubAgent(MyAgent):
+        async def run(self, user_prompt: str) -> AgentRunResult[str]:
+            return await super().run(user_prompt)
+
+    class MyHelperAgent(Agent[None, str]):
+        async def ask(self, user_prompt: str) -> str:
+            result = await self.run(user_prompt)
+            return result.output
+
+    class MyWrapper(WrapperAgent[None, str]):
+        async def run(self, user_prompt: str) -> AgentRunResult[str]:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return await super().run(user_prompt)
+
+    @dataclass
+    class Holder:
+        agent: MyAgent
+
+    my_agent = MyAgent('test', deps_type=type(None))
+    await my_agent.run('Hello')
+    assert my_agent.name == 'my_agent'
+
+    my_stream_agent = MyAgent('test', deps_type=type(None))
+    async with my_stream_agent.run_stream('Hello') as result:
+        await result.get_output()
+    assert my_stream_agent.name == 'my_stream_agent'
+
+    my_sub_agent = MySubAgent('test', deps_type=type(None))
+    await my_sub_agent.run('Hello')
+    assert my_sub_agent.name == 'my_sub_agent'
+
+    my_helper_agent = MyHelperAgent('test', deps_type=type(None))
+    await my_helper_agent.ask('Hello')
+    assert my_helper_agent.name == 'my_helper_agent'
+
+    my_wrapper = MyWrapper(Agent('test'))
+    await my_wrapper.run('Hello')
+    assert my_wrapper.name == 'my_wrapper'
+
+    # The caller binds the agent to no variable, as with a plain `Agent`.
+    holder = Holder(MyAgent('test', deps_type=type(None)))
+    await holder.agent.run('Hello')
+    assert holder.agent.name is None
+
+
+def test_agent_name_through_subclass_sync_method():
+    """A sync override, like a `run_sync` that calls `super().run_sync()`, names the agent after its caller's variable.
+
+    Not a VCR test: the name comes from the calling frames, before any request is sent.
+    """
+
+    class MyAgent(Agent[None, str]):
+        def run_sync(self, user_prompt: str) -> AgentRunResult[str]:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return super().run_sync(user_prompt)
+
+    my_agent = MyAgent('test', deps_type=type(None))
+    my_agent.run_sync('Hello')
     assert my_agent.name == 'my_agent'
 
 
@@ -10094,6 +11375,7 @@ def test_tool_call_with_validation_value_error_serializable():
                     'tool_name': 'foo_tool',
                     'tool_call_id': IsStr(),
                     'tool_kind': None,
+                    'ui_visibility': None,
                     'metadata': None,
                     'timestamp': IsStr(),
                     'outcome': 'retried',
@@ -12592,6 +13874,31 @@ def test_override_reset_after_context():
     req_orig = message(messages_orig, ModelRequest)
     assert req_new.instructions == 'NEW'
     assert req_orig.instructions == 'ORIG'
+
+
+RAISING_OVERRIDES: list[tuple[Callable[[Agent[str, str]], AbstractContextManager[None]], type[Exception]]] = [
+    (lambda agent: agent.override(name='leaked', deps='leaked-deps', model='no-such-provider:model'), UserError),
+    (lambda agent: agent.override(name='leaked', deps='leaked-deps', instructions=1), TypeError),  # pyright: ignore[reportArgumentType]
+]
+
+
+@pytest.mark.parametrize(('raising_override', 'error'), RAISING_OVERRIDES, ids=['model', 'instructions'])
+def test_override_that_raises_sets_no_override(
+    raising_override: Callable[[Agent[str, str]], AbstractContextManager[None]], error: type[Exception]
+):
+    """An `override` that raises before it yields leaves none of its overrides in force."""
+    agent = Agent(TestModel(), name='original', deps_type=str)
+
+    @agent.tool
+    def run_deps(ctx: RunContext[str]) -> str:
+        return ctx.deps
+
+    with pytest.raises(error):
+        with raising_override(agent):
+            pass  # pragma: no cover
+
+    assert agent.name == 'original'
+    assert agent.run_sync('Hi', deps='run-deps').output == snapshot('{"run_deps":"run-deps"}')
 
 
 def test_override_none_clears_instructions():
@@ -15141,6 +16448,13 @@ TOOL_RETRY_BUDGET_CASES = [
         id='override-spec-honored',
         init={'retries': {'tools': 1}},
         override={'spec': {'retries': {'tools': 2}}},
+        run={},
+        expected_budget=2,
+    ),
+    ToolRetryBudgetCase(
+        id='override-dict-beats-override-spec',
+        init={'retries': {'tools': 1}},
+        override={'retries': {'tools': 2}, 'spec': {'retries': {'tools': 5}}},
         run={},
         expected_budget=2,
     ),

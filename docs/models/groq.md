@@ -104,7 +104,7 @@ The unified field maps as follows for Groq:
 
 - `'auto'`: passed through as `'auto'`, so Groq picks the best tier available to you.
 - `'default'`: maps to `'on_demand'`, Groq's standard tier.
-- `'flex'`: passed through as `'flex'`. Flex requests [fail fast with a 498 error](https://console.groq.com/docs/flex-processing) when flex capacity is unavailable.
+- `'flex'`: passed through as `'flex'`. Flex requests [fail fast with a 498 error](https://console.groq.com/docs/flex-processing) when flex capacity is unavailable, which raises a [`ModelUnavailableError`][pydantic_ai.exceptions.ModelUnavailableError] that [`ModelFallback`](../capabilities/model-fallback.md) and [`RetryOnModelErrors`](../capabilities/retry-on-model-errors.md) act on.
 - `'priority'`: not part of Groq's tier model and silently ignored.
 
 Groq's enterprise `'performance'` tier is only reachable through `groq_service_tier`.
@@ -121,6 +121,10 @@ agent = Agent(
 ```
 
 The tier that served a non-streamed request is stored in [`ModelResponse.provider_details`][pydantic_ai.messages.ModelResponse.provider_details] `['service_tier']`.
+
+## Mid-conversation system prompts
+
+A [mid-conversation system prompt](../message-history.md#mid-conversation-system-prompts) goes to Groq as a `system` message at its position in the conversation, except on `openai/gpt-oss-*`. There it goes as `<system>` text in a user turn, because Groq doesn't keep a later `system` message in place on gpt-oss: a request that adds one reads the [cached prefix](https://console.groq.com/docs/prompt-caching) only up to the instructions and tools, while the `<system>` text keeps the whole conversation before it cached.
 
 ## SDK retries {#sdk-retries}
 

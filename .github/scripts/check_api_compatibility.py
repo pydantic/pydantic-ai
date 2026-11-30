@@ -18,13 +18,13 @@ PACKAGES = {
     'pydantic_evals': 'pydantic_evals',
     'clai': 'clai',
     'pydantic_ai_harness': 'src/pydantic_ai_harness',
-    'pydantic_clai2': 'src/pydantic_clai2',
+    'pydantic_ai_pax': 'src/pydantic_ai_pax',
 }
 # The `clai2` web UI and the `workspaces` plugin behind it are application code, not an SDK for others to build on,
 # so their changes need no compatibility waiver. Each excludes every module in the package.
 EXCLUDED_PACKAGES = (
-    'pydantic_clai2.builtin_plugins.web',
-    'pydantic_clai2.builtin_plugins.workspaces',
+    'pydantic_ai_pax.builtin_plugins.web',
+    'pydantic_ai_pax.builtin_plugins.workspaces',
 )
 # Run from its own tool environment: `griffe` 1.x, which `prefect` accepts, installs over `griffelib`'s `griffe`
 # module, and `griffecli` crashes against it. A bump of either package can reword or add findings, which changes
@@ -45,7 +45,7 @@ class Waiver(BaseModel):
 
     model_config = ConfigDict(extra='forbid', frozen=True)
 
-    against: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    against: Annotated[str, StringConstraints(strip_whitespace=True, pattern=r'^v\d+\.\d+\.\d+$')]
     reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     pull_request: Annotated[str, StringConstraints(pattern=r'^https://github\.com/pydantic/pydantic-ai/pull/\d+$')]
 
@@ -67,10 +67,10 @@ class ModelNameLiteral(BaseModel):
 
 
 class GrowingCollection(BaseModel):
-    """A public `dict` or `set` constant that registers entries, such as CLAI's settings, which can gain entries without a waiver.
+    """A public `dict` or `set` constant that registers entries, such as Pax's settings, which can gain entries without a waiver.
 
     The constant can also be a comprehension over a tuple or list of names, such as the capability types registry,
-    or `tuple()` of a generator expression over one, such as CLAI's Codex model menu. It then gains entries when a
+    or `tuple()` of a generator expression over one, such as Pax's Codex model menu. It then gains entries when a
     name is added to that sequence.
 
     Removing an entry or changing an entry's value still needs a waiver.
@@ -162,9 +162,17 @@ def main() -> None:
                 emit_annotation('notice', finding, message)
                 continue
             waiver = waivers.get(finding.fingerprint)
-            if waiver is None or waiver.against != args.against:
+            path = args.waivers / f'{finding.fingerprint}.json'
+            # A waiver against an older release that the `--against` release doesn't hold is new since that release, as
+            # when its PR waited in the merge queue across it. One the release holds shipped with its change, so the
+            # finding firing again is a new change that needs a new waiver.
+            unreleased = (
+                waiver is not None
+                and release_version(waiver.against) < release_version(args.against)
+                and not is_released(args.against, path)
+            )
+            if waiver is None or (waiver.against != args.against and not unreleased):
                 failed = True
-                path = f'{args.waivers / finding.fingerprint}.json'
                 message = (
                     f'{finding.message} [fingerprint: {finding.fingerprint}]. '
                     'Preserve compatibility or follow the allowed compatibility-impact process, '
@@ -191,6 +199,25 @@ def main() -> None:
 
     if failed:
         raise SystemExit(1)
+
+
+def is_released(against: str, path: PurePath) -> bool:
+    """Whether the tree of the `against` release holds `path`.
+
+    `ls-tree` reads only the release's trees, so a checkout without the release's file contents still answers. A
+    release Git can't read fails the check, so it never reads as a release without `path`.
+    """
+    result = subprocess.run(
+        ['git', 'ls-tree', '--name-only', against, '--', path.as_posix()], check=False, capture_output=True, text=True
+    )
+    if result.returncode != 0:
+        raise SystemExit(f'`git ls-tree {against}` failed: {result.stderr.strip()}')
+    return bool(result.stdout)
+
+
+def release_version(tag: str) -> tuple[int, ...]:
+    """The version numbers of a `vX.Y.Z` release tag, compared as CI picks the latest release."""
+    return tuple(int(number) for number in tag.removeprefix('v').split('.'))
 
 
 def is_excluded(finding: Finding, search_path: str) -> bool:
@@ -375,6 +402,11 @@ def _field_without_description(value: str) -> str | None:
 
 
 def run_griffe(package: str, search_path: str, against: str) -> list[Finding]:
+    # A package new since `against`, such as `pydantic_ai_pax` until its first release, has no released API to stay
+    # compatible with. One missing here too still fails.
+    module = Path(search_path, package)
+    if module.is_dir() and not is_released(against, module):
+        return []
     result = subprocess.run(
         [
             'uvx',

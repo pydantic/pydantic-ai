@@ -17,7 +17,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime as _datetime
 from types import AsyncGeneratorType, NoneType, TracebackType
 from typing import Any, Literal, cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import anyio
 import httpx2
@@ -74,6 +74,8 @@ from pydantic_ai import (
 )
 from pydantic_ai._agent_graph import GraphAgentState
 from pydantic_ai._output import TextOutputProcessor, TextOutputSchema
+from pydantic_ai._parts_manager import ModelResponsePartsManager
+from pydantic_ai._special_tokens import StreamRestorer
 from pydantic_ai._sync_stream import (
     SyncStreamBridge,
     _finalize_loop,  # pyright: ignore[reportPrivateUsage]
@@ -88,6 +90,7 @@ from pydantic_ai.capabilities import (
     HandleDeferredToolCalls,
     WrapModelRequestHandler,
 )
+from pydantic_ai.direct import model_request_stream
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry
 from pydantic_ai.models import CompletedStreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -98,6 +101,7 @@ from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import DeferredToolResults, ToolApproved, ToolDefinition, ToolDenied
 from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_graph import End
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ._inline_snapshot import snapshot
 from .canonical_system_utils import PROVIDER_NAME, StampedModel
@@ -111,9 +115,6 @@ from .conftest import (
     message_part,
 )
 from .realtime.simulation._loop import SimulatedLoop
-
-READINESS_WAIT_TIMEOUT = 5
-"""Seconds to wait for something that should happen promptly: only a hang should exceed it on a loaded runner."""
 
 
 class Foo(BaseModel):
@@ -2676,6 +2677,46 @@ class TestStreamingCachedOutput:
         assert output1 == Foo(a=999, b='MUTATED')
         # Second output should be the original cached value (not mutated)
         assert output2 == Foo(a=42, b='FOO')
+
+    @pytest.mark.parametrize(
+        'reads',
+        [
+            pytest.param(('get_output',), id='get_output'),
+            pytest.param(('get_output', 'get_output'), id='get_output_twice'),
+            pytest.param(('stream_output',), id='stream_output'),
+            pytest.param(('stream_output', 'stream_output'), id='stream_output_twice'),
+            pytest.param(('stream_output', 'get_output'), id='stream_output_then_get_output'),
+            pytest.param(('get_output', 'stream_output'), id='get_output_then_stream_output'),
+        ],
+    )
+    async def test_none_output_validated_once(self, reads: tuple[Literal['get_output', 'stream_output'], ...]):
+        """A final output of `None` runs the output function and each validator once, however it is read.
+
+        Not a VCR test: how often they run is local and provider-independent, and a cassette records none of it.
+        """
+        final_calls: list[str] = []
+
+        def lookup(ctx: RunContext, key: int) -> int | None:
+            if not ctx.partial_output:
+                final_calls.append('function')
+            return None
+
+        agent: Agent[None, int | None] = Agent(TestModel(), output_type=lookup)
+
+        @agent.output_validator
+        def check(ctx: RunContext, value: int | None) -> int | None:
+            if not ctx.partial_output:
+                final_calls.append('validator')
+            return value
+
+        async with agent.run_stream('test') as result:
+            for read in reads:
+                if read == 'get_output':
+                    assert await result.get_output() is None
+                else:
+                    assert [output async for output in result.stream_output(debounce_by=None)][-1] is None
+
+        assert final_calls == ['function', 'validator']
 
 
 class OutputType(BaseModel):
@@ -7957,3 +7998,77 @@ async def test_completed_streamed_response_replays_canonical_system():
             ('part_end', 1, None),
         ]
     )
+
+
+@pytest.mark.parametrize('special_tokens', [False, True])
+async def test_part_ends_after_a_tool_call_that_never_got_a_name(special_tokens: bool):
+    """A tool call that never gets a name, as an OpenAI-compatible gateway can stream, isn't a part yet.
+
+    Its index still counts, so each later part's end carries the part its start announced.
+    """
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='get_location', json_args='{}', tool_call_id='call_0')}
+        yield {1: DeltaToolCall(json_args='{"city"')}
+        yield 'Hello there'
+        yield {3: DeltaToolCall(name='noop', json_args='{}', tool_call_id='call_3')}
+
+    model = FunctionModel(
+        stream_function=stream_function, profile={'may_tokenize_special_tokens_in_content': special_tokens}
+    )
+    async with model_request_stream(model, [ModelRequest.user_text_prompt('Hi')]) as stream:
+        events = [
+            (event.event_kind, event.index, event.part)
+            async for event in stream
+            if isinstance(event, PartStartEvent | PartEndEvent)
+        ]
+
+    assert events == snapshot(
+        [
+            ('part_start', 0, ToolCallPart(tool_name='get_location', args='{}', tool_call_id='call_0')),
+            ('part_end', 0, ToolCallPart(tool_name='get_location', args='{}', tool_call_id='call_0')),
+            ('part_start', 2, TextPart(content='Hello there')),
+            ('part_end', 2, TextPart(content='Hello there')),
+            ('part_start', 3, ToolCallPart(tool_name='noop', args='{}', tool_call_id='call_3')),
+            ('part_end', 3, ToolCallPart(tool_name='noop', args='{}', tool_call_id='call_3')),
+        ]
+    )
+
+
+PART_END_RESTORE_CALLS: dict[tuple[int, bool], int] = {
+    (50, False): 0,
+    (50, True): 50,
+    (100, False): 0,
+    (100, True): 100,
+}
+"""`restore_part_so_far` calls by `(tool_calls, special_tokens)`: one per part end with the restorer, none without."""
+
+
+@pytest.mark.parametrize('special_tokens', [False, True])
+@pytest.mark.parametrize('tool_calls', [50, 100])
+async def test_part_ends_read_only_the_part_that_ended(tool_calls: int, special_tokens: bool):
+    """`get_parts()` builds every part, and restores each one on a route with special tokens.
+
+    Calling it for each part end made a stream of many parts quadratic.
+    """
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        for index in range(tool_calls):
+            yield {index: DeltaToolCall(name='noop', json_args='{}', tool_call_id=f'call_{index}')}
+
+    model = FunctionModel(
+        stream_function=stream_function, profile={'may_tokenize_special_tokens_in_content': special_tokens}
+    )
+    parts_manager, restorer = ModelResponsePartsManager, StreamRestorer
+    with (
+        patch.object(parts_manager, 'get_parts', autospec=True, side_effect=parts_manager.get_parts) as get_parts,
+        patch.object(
+            restorer, 'restore_part_so_far', autospec=True, side_effect=restorer.restore_part_so_far
+        ) as restore_part_so_far,
+    ):
+        async with model_request_stream(model, [ModelRequest.user_text_prompt('Hi')]) as stream:
+            async for _ in stream:
+                pass
+
+    assert get_parts.call_count == 0
+    assert restore_part_so_far.call_count == PART_END_RESTORE_CALLS[(tool_calls, special_tokens)]

@@ -17,7 +17,7 @@ from aws_durable_execution_sdk_python import (
     durable_execution,  # pyright: ignore[reportUnknownVariableType]
 )
 from aws_durable_execution_sdk_python.config import Duration, StepConfig, StepSemantics
-from aws_durable_execution_sdk_python.exceptions import ExecutionError, SerDesError
+from aws_durable_execution_sdk_python.exceptions import ExecutionError, NonDeterministicExecutionError, SerDesError
 from aws_durable_execution_sdk_python.retries import RetryDecision, RetryPresets
 from aws_durable_execution_sdk_python.serdes import DEFAULT_JSON_SERDES
 from inline_snapshot import snapshot
@@ -52,6 +52,7 @@ from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets.external import ExternalToolset
+from pydantic_ai_harness import CodeMode
 from pydantic_ai_harness.aws_lambda import (
     AWSLambdaDurability,
     _bridge,  # pyright: ignore[reportPrivateUsage]
@@ -59,11 +60,10 @@ from pydantic_ai_harness.aws_lambda import (
     durable_agent_handler,
     run_durable,
 )
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .conftest import FakeDurableContext
 from .test_aws_lambda_mcp import FakeMCPToolset
-
-_READINESS_WAIT_TIMEOUT = 5.0
 
 
 def tool_then_text(tool_name: str = 'act', args: dict[str, Any] | None = None) -> FunctionModel:
@@ -414,6 +414,30 @@ class TestToolResultSerialization:
 
 
 class TestCrashMidRunRetry:
+    def test_run_identity_is_stable_across_resume(self) -> None:
+        seen: list[tuple[str | None, str | None]] = []
+        agent = Agent(tool_then_text(), name='a', capabilities=[AWSLambdaDurability()])
+
+        @agent.tool
+        def act(ctx: RunContext[object]) -> str:
+            seen.append((ctx.run_id, ctx.conversation_id))
+            return 'sunny'
+
+        def invoke(context: FakeDurableContext) -> list[tuple[str, str]]:
+            # Two `run_durable` calls in one invocation, as a synchronous handler makes them.
+            results = [run_durable(lambda: agent.run('go'), context=context) for _ in range(2)]
+            return [(result.run_id, result.conversation_id) for result in results]
+
+        first = FakeDurableContext()
+        before = invoke(first)
+        # Resume after the first run's tool step: it replays, so only the steps after it run again.
+        resumed = FakeDurableContext(journal=first.operations[:2])
+        after = invoke(resumed)
+
+        assert after == before
+        assert seen == [before[0], before[1], after[1]]
+        assert before[0] != before[1]
+
     def test_completed_model_step_is_reused_while_the_failed_tool_reruns(self) -> None:
         tool_calls: list[int] = []
 
@@ -931,7 +955,7 @@ def shutdown(loop: asyncio.AbstractEventLoop, owner: threading.Thread | None = N
         except RuntimeError:
             assert loop.is_closed()
     if owner is not None:
-        owner.join(timeout=_READINESS_WAIT_TIMEOUT)
+        owner.join(timeout=READINESS_WAIT_TIMEOUT)
         assert not owner.is_alive()
     if not loop.is_closed():
         loop.close()
@@ -953,7 +977,7 @@ def hold_cancel_until_unwinding(
 
     def hold(callback: Callable[..., object], *args: Any) -> asyncio.Handle:
         if callback.__name__ == 'cancel_and_notify':
-            assert unwinding.wait(timeout=_READINESS_WAIT_TIMEOUT)
+            assert unwinding.wait(timeout=READINESS_WAIT_TIMEOUT)
             held.set()
         return schedule(callback, *args)
 
@@ -982,12 +1006,12 @@ class TestBridgeFailureModes:
             if close_first:
                 close()
             closing.set()
-            assert release_close.wait(timeout=_READINESS_WAIT_TIMEOUT)
+            assert release_close.wait(timeout=READINESS_WAIT_TIMEOUT)
             if not close_first:
                 close()
 
         def join_after_close_starts(timeout: float | None = None) -> None:
-            assert closing.wait(timeout=_READINESS_WAIT_TIMEOUT)
+            assert closing.wait(timeout=READINESS_WAIT_TIMEOUT)
             release_close.set()
             join(timeout=timeout)
 
@@ -995,13 +1019,13 @@ class TestBridgeFailureModes:
         monkeypatch.setattr(thread, 'join', join_after_close_starts)
         try:
             loop.call_soon_threadsafe(loop.stop)
-            assert closing.wait(timeout=_READINESS_WAIT_TIMEOUT)
+            assert closing.wait(timeout=READINESS_WAIT_TIMEOUT)
             shutdown(loop, owner=thread)
             assert not thread.is_alive()
             assert loop.is_closed()
         finally:
             release_close.set()
-            join(timeout=_READINESS_WAIT_TIMEOUT)
+            join(timeout=READINESS_WAIT_TIMEOUT)
 
     def test_shutdown_handles_the_owner_closing_before_the_stop_request(self, monkeypatch: pytest.MonkeyPatch) -> None:
         loops = _bridge._AgentLoop()  # pyright: ignore[reportPrivateUsage]
@@ -1012,7 +1036,7 @@ class TestBridgeFailureModes:
 
         def request_stop_after_close(callback: Callable[[], None]) -> asyncio.Handle:
             request_stop(loop.stop)
-            thread.join(timeout=_READINESS_WAIT_TIMEOUT)
+            thread.join(timeout=READINESS_WAIT_TIMEOUT)
             assert not thread.is_alive()
             assert loop.is_closed()
             return request_stop(callback)
@@ -1202,7 +1226,7 @@ class TestBridgeFailureModes:
             # it: a loop thread descheduled for longer than the grace would stop the loop before the
             # run's `finally` starts. Retire once the cleanup is running, as a handler thread that
             # lags the loop does.
-            assert cleanup_reached.wait(timeout=_READINESS_WAIT_TIMEOUT)
+            assert cleanup_reached.wait(timeout=READINESS_WAIT_TIMEOUT)
             retire(loop, task)
 
         monkeypatch.setattr(loops, 'retire', retire_once_cleaning_up)
@@ -1218,7 +1242,7 @@ class TestBridgeFailureModes:
         assert replacement is not abandoned
 
         # The thread closes the loop and then exits, so wait for the exit rather than the close.
-        abandoned_thread.join(timeout=_READINESS_WAIT_TIMEOUT)
+        abandoned_thread.join(timeout=READINESS_WAIT_TIMEOUT)
         assert not abandoned_thread.is_alive()
         assert abandoned.is_closed()
         # The cleanup was still refusing to finish, so the grace deadline is what stopped the loop.
@@ -1280,7 +1304,7 @@ class TestBridgeFailureModes:
             run_durable(run_with_slow_cleanup, context=SuspendingContext(), cancel_timeout=0.01)
 
         assert cancel_held.is_set()
-        thread.join(timeout=_READINESS_WAIT_TIMEOUT)
+        thread.join(timeout=READINESS_WAIT_TIMEOUT)
         assert not thread.is_alive()
         assert retired.is_closed()
         assert cleanup_threads == [thread]
@@ -1322,10 +1346,10 @@ class TestBridgeFailureModes:
         cancel_held = hold_cancel_until_unwinding(warm, unwinding, monkeypatch)
 
         with pytest.raises(Suspend):
-            run_durable(run_with_quick_cleanup, context=SuspendingContext(), cancel_timeout=_READINESS_WAIT_TIMEOUT)
+            run_durable(run_with_quick_cleanup, context=SuspendingContext(), cancel_timeout=READINESS_WAIT_TIMEOUT)
 
         assert cancel_held.is_set()
-        assert cleanup_finished.wait(timeout=_READINESS_WAIT_TIMEOUT)
+        assert cleanup_finished.wait(timeout=READINESS_WAIT_TIMEOUT)
         # The unwind beat the budget, so the loop is still the one the next invocation gets.
         assert loops.get() is warm
         assert not warm.is_closed()
@@ -1384,8 +1408,8 @@ class TestBridgeFailureModes:
             run_durable(abandoned_run, context=SuspendingContext(), cancel_timeout=0.01)
 
         assert cancel_held.is_set()
-        assert cleanup_finished.wait(timeout=_READINESS_WAIT_TIMEOUT)
-        thread.join(timeout=_READINESS_WAIT_TIMEOUT)
+        assert cleanup_finished.wait(timeout=READINESS_WAIT_TIMEOUT)
+        thread.join(timeout=READINESS_WAIT_TIMEOUT)
         assert retired.is_closed()
         assert not thread.is_alive()
 
@@ -1409,11 +1433,11 @@ class TestBridgeFailureModes:
         # nothing else references can be garbage-collected, running its `finally`, before the
         # retirement gets to cancel it.
         loop.call_soon_threadsafe(lambda: tasks.append(loop.create_task(pending_work())))
-        assert task_started.wait(timeout=_READINESS_WAIT_TIMEOUT)
+        assert task_started.wait(timeout=READINESS_WAIT_TIMEOUT)
 
         loops.retire(loop, None)
 
-        thread.join(timeout=_READINESS_WAIT_TIMEOUT)
+        thread.join(timeout=READINESS_WAIT_TIMEOUT)
         assert task_cancelled.is_set()
         assert tasks[0].cancelled()
         assert loop.is_closed()
@@ -1516,7 +1540,7 @@ class TestBridgeFailureModes:
             cancelled_others.append(len(others))
 
         loop.call_soon_threadsafe(lambda: task_holder.append(loop.create_task(cancel_every_other_task())))
-        assert task_started.wait(timeout=_READINESS_WAIT_TIMEOUT)
+        assert task_started.wait(timeout=READINESS_WAIT_TIMEOUT)
         schedule = loop.call_soon_threadsafe
 
         def release_after(callback: Callable[..., object], *args: Any) -> asyncio.Handle:
@@ -1530,7 +1554,7 @@ class TestBridgeFailureModes:
 
         loops.retire(loop, task_holder[0])
 
-        thread.join(timeout=_READINESS_WAIT_TIMEOUT)
+        thread.join(timeout=READINESS_WAIT_TIMEOUT)
         assert cancelled_others == [1]
         assert task_holder[0].done()
         assert loop.is_closed()
@@ -1724,8 +1748,41 @@ class TestReplayFidelity:
         other.tool_plain(act)
         resumed = FakeDurableContext(journal=first.operations)
 
-        with pytest.raises(AssertionError, match='replay divergence'):
+        with pytest.raises(NonDeterministicExecutionError, match='replay divergence'):
             run_durable(lambda: other.run('go'), context=resumed)
+
+    def test_a_diverging_step_inside_run_code_fails_the_execution(self) -> None:
+        """A snippet's `try/except` must not hide the divergence, as for a direct tool call (#12539)."""
+        picks = iter(['first', 'second'])
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                return ModelResponse(parts=[TextPart('done')])
+            code = "try:\n    r = await first() if await pick() == 'first' else await second()\nexcept Exception:\n    r = 'caught'\nr"
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': code})])
+
+        def pick() -> str:
+            return next(picks)
+
+        def first() -> str:
+            return 'first'
+
+        # The replay fails before running this step.
+        def second() -> str:  # pragma: no cover
+            return 'second'
+
+        toolset = FunctionToolset(id='lookups')
+        toolset.add_function(pick, metadata={'aws_lambda': False})
+        toolset.add_function(first)
+        toolset.add_function(second)
+        agent = Agent(
+            FunctionModel(model_fn), name='a', toolsets=[toolset], capabilities=[CodeMode(), AWSLambdaDurability()]
+        )
+        first_run = FakeDurableContext()
+        run_durable(lambda: agent.run('go'), context=first_run)
+
+        with pytest.raises(NonDeterministicExecutionError, match='replay divergence'):
+            run_durable(lambda: agent.run('go'), context=FakeDurableContext(journal=first_run.operations))
 
     def test_a_recorded_step_failure_is_raised_again_on_resume(self) -> None:
         # Once a step's retries are exhausted the failure is checkpointed, and resuming the

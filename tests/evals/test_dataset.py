@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from functools import partial, wraps
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import anyio
 import pytest
@@ -18,10 +18,15 @@ import yaml
 from dirty_equals import HasRepr, IsNumber, IsOneOf
 from pydantic import BaseModel, TypeAdapter
 
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+
 from .._inline_snapshot import snapshot
 from ..clock_utils import LONG_TIMEOUT, Clock
 from ..conftest import IsStr, try_import
 from .utils import render_table
+
+if TYPE_CHECKING:
+    from decimal import Decimal
 
 with try_import() as imports_successful:
     from rich.table import Table
@@ -1878,6 +1883,172 @@ def test_add_invalid_evaluator():
     assert str(exc_info.value).startswith('All custom evaluator classes must be decorated with `@dataclass`')
 
 
+def test_evaluator_schema_with_type_checking_only_hint():
+    """A parameter whose hint resolves only under `TYPE_CHECKING` is left out of the schema.
+
+    Schema generation makes no model request, so there is nothing to record.
+    """
+
+    @dataclass
+    class PricedEvaluator(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        threshold: int = 1
+        rate: Decimal | None = None
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([PricedEvaluator])
+    assert {key: schema['$defs'][key] for key in schema['$defs'] if key.endswith('_PricedEvaluator')} == snapshot(
+        {
+            'short_spec_PricedEvaluator': {
+                'additionalProperties': False,
+                'properties': {'PricedEvaluator': {'title': 'Pricedevaluator', 'type': 'integer'}},
+                'required': ['PricedEvaluator'],
+                'title': 'short_spec_PricedEvaluator',
+                'type': 'object',
+            },
+            'spec_PricedEvaluator': {
+                'additionalProperties': False,
+                'properties': {'PricedEvaluator': {'$ref': '#/$defs/spec_params_PricedEvaluator'}},
+                'required': ['PricedEvaluator'],
+                'title': 'spec_PricedEvaluator',
+                'type': 'object',
+            },
+            'spec_params_PricedEvaluator': {
+                'additionalProperties': False,
+                'properties': {'threshold': {'title': 'Threshold', 'type': 'integer'}},
+                'title': 'spec_params_PricedEvaluator',
+                'type': 'object',
+            },
+        }
+    )
+
+
+def test_evaluator_schema_with_type_checking_only_hint_and_hand_written_init():
+    """An evaluator whose `__init__` `@dataclass` didn't generate has its hints resolved together, which raises here.
+
+    Its `__init__` may take parameters its signature doesn't show. Schema generation makes no model request, so there is
+    nothing to record.
+    """
+
+    @dataclass(init=False)
+    class PricedHandInitEvaluator(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        threshold: int = 1
+        rate: Decimal | None = None
+
+        def __init__(self, threshold: int = 1, rate: Decimal | None = None) -> None: ...  # pragma: no cover
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    with pytest.raises(NameError, match="name 'Decimal' is not defined"):
+        Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([PricedHandInitEvaluator])
+
+
+def test_evaluator_schema_with_type_checking_only_hint_and_no_spec_form():
+    """An evaluator with a required `Callable` and a hint that doesn't resolve gets no spec form, and the schema builds.
+
+    Schema generation makes no model request, so there is nothing to record.
+    """
+
+    @dataclass
+    class PricedHookEvaluator(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        hook: Callable[[], None]
+        rate: Decimal | None = None
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([PricedHookEvaluator])
+    assert [key for key in schema['$defs'] if key.endswith('_PricedHookEvaluator')] == []
+
+
+def test_evaluator_schema_with_type_checking_only_hint_before_other_parameter():
+    """An evaluator whose first parameter's hint doesn't resolve publishes the keyword form for the rest, not a short form.
+
+    The short form's positional value would load into the left-out parameter. Schema generation makes no model request,
+    so there is nothing to record.
+    """
+
+    @dataclass
+    class ScaleEvaluator(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        rate: Decimal | None = None
+        n: int = 0
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([ScaleEvaluator])
+    assert sorted(key for key in schema['$defs'] if key.endswith('_ScaleEvaluator')) == snapshot(
+        ['spec_ScaleEvaluator', 'spec_params_ScaleEvaluator']
+    )
+    assert list(schema['$defs']['spec_params_ScaleEvaluator']['properties']) == ['n']
+    doc = {'name': 'scaled', 'cases': [], 'evaluators': [{'ScaleEvaluator': {'n': 5}}]}
+    [evaluator] = (
+        Dataset[TaskInput, TaskOutput, TaskMetadata].from_dict(doc, custom_evaluator_types=[ScaleEvaluator]).evaluators
+    )
+    assert evaluator == ScaleEvaluator(n=5)
+
+
+def test_evaluator_schema_with_type_checking_only_hint_short_and_keyword_forms():
+    """An evaluator on the per-parameter path gets a short form only for its first parameter, and a keyword form.
+
+    `Scored`'s short form would load into `scorer`, which has no JSON form. Schema generation makes no model request, so
+    there is nothing to record.
+    """
+
+    def score(output: str) -> float:  # pragma: no cover
+        return 0.0
+
+    @dataclass
+    class Scored(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        scorer: Callable[[str], float] = score
+        n: int = 0
+        rate: Decimal | None = None
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([Scored])
+    assert sorted(key for key in schema['$defs'] if key.endswith('_Scored')) == snapshot(
+        ['spec_Scored', 'spec_params_Scored']
+    )
+    assert list(schema['$defs']['spec_params_Scored']['properties']) == ['n']
+
+
+def test_evaluator_schema_with_type_checking_only_hint_and_self_and_cls_fields():
+    """Fields named `self` and `cls` are spec parameters like any other when the hints are resolved one at a time.
+
+    Schema generation makes no model request, so there is nothing to record.
+    """
+
+    @dataclass
+    class EvSelf(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        self: int
+        rate: Decimal | None = None
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    @dataclass
+    class EvCls(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        cls: int
+        rate: Decimal | None = None
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([EvSelf, EvCls])
+    assert {name: list(schema['$defs'][f'spec_params_{name}']['properties']) for name in ('EvSelf', 'EvCls')} == (
+        snapshot({'EvSelf': ['self'], 'EvCls': ['cls']})
+    )
+    doc = {'name': 'fields', 'cases': [], 'evaluators': [{'EvSelf': 5}, {'EvSelf': {'self': 5}}, {'EvCls': {'cls': 5}}]}
+    evaluators = (
+        Dataset[TaskInput, TaskOutput, TaskMetadata].from_dict(doc, custom_evaluator_types=[EvSelf, EvCls]).evaluators
+    )
+    assert evaluators == [EvSelf(self=5), EvSelf(self=5), EvCls(cls=5)]
+
+
 def test_import_generate_dataset():
     # This function is tough to test in an interesting way outside an example...
     # This at least ensures importing it doesn't fail.
@@ -2670,10 +2841,6 @@ async def test_lifecycle_via_partial(example_dataset: Dataset[TaskInput, TaskOut
 
     lifecycle = partial(ConfigurableLifecycle, my_config=123)
     await example_dataset.evaluate(task, lifecycle=lifecycle)
-
-
-# How long a test waits for a background thread it controls; never reached unless the code under test hangs.
-READINESS_WAIT_TIMEOUT = 10
 
 
 async def test_task_timeout_fails_only_the_slow_case():

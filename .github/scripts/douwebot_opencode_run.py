@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import time
 import urllib.request
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -26,7 +27,7 @@ _EVENT = TypeAdapter(dict[str, object])
 _TOKENS = TypeAdapter(dict[str, float | dict[str, float]])
 # The shape of every error type OpenCode 2.2.5 sets, such as `provider.auth` or `unknown`.
 ERROR_TYPE = re.compile(r'[a-z][a-z.-]*')
-# The shape of a provider's own error code, such as Z.AI's `1302` request-rate limit or `1305` overload.
+# The shape of a provider's own error code, such as Z.AI's `1302` request-rate limit or Mistral's `2304` Vibe budget.
 PROVIDER_CODE = re.compile(r'[0-9]{1,6}')
 # The shape of an OpenCode Go usage window's name, such as `5 hour`, `weekly` or `monthly`.
 GO_LIMIT_NAME = re.compile(r'(?:[0-9]{1,3} )?[a-z]{1,10}')
@@ -50,6 +51,8 @@ class Provider:
     """OpenCode error types that hand a run this provider refused to the next provider in the chain."""
     restart_on_rate_limit: bool = False
     """Whether a `provider.rate-limit` after the run finished a step hands the run to the next provider anew."""
+    restart_on_failure: bool = False
+    """Whether an error in the caller's `restart_errors` hands the run to the next provider anew, after steps or not."""
     declares_model: bool = False
     """Whether the run's config declares `model`, so OpenCode 2.2.5 runs a model its bundled catalog lacks."""
 
@@ -67,31 +70,34 @@ OPENCODE_GO = Provider(
     'OpenCode Go',
     'opencode',
     frozenset({'provider.go-limit', 'provider.quota'}),
+    restart_on_failure=True,
 )
-# Each Coding Plan account hands a run its quota or rate limit refused to the other account. A rate limit after the
-# run took steps restarts the run on the other account too.
-CODING_PLAN_HANDOVER_ERRORS = frozenset({'provider.quota', 'provider.rate-limit'})
-# The GLM Coding Plan, on its own coding endpoint. OpenCode 2.2.5 reads its key from `ZHIPU_API_KEY` only.
+# The GLM Coding Plan, on its own coding endpoint. OpenCode 2.2.5 reads its key from `ZHIPU_API_KEY` only. A configured
+# chain's next link takes a run the Coding Plan's quota or rate limit refused, and restarts a run it rate-limited after
+# steps.
 ZAI = Provider(
     'zai-coding-plan',
-    'zai-coding-plan/glm-5.3-flash',
+    'zai-coding-plan/glm-5.4',
     'ZHIPU_API_KEY',
     'ZAI_API_KEY',
-    'the primary Coding Plan',
+    'the Coding Plan',
     'opencode-zai',
-    CODING_PLAN_HANDOVER_ERRORS,
+    frozenset({'provider.quota', 'provider.rate-limit'}),
     restart_on_rate_limit=True,
+    declares_model=True,
 )
-ZAI_BACKUP = Provider(
-    'zai-coding-plan',
-    'zai-coding-plan/glm-5.3-flash',
-    'ZHIPU_API_KEY',
-    'ZAI_BACKUP_API_KEY',
-    'the backup Coding Plan',
-    'opencode-zai',
-    CODING_PLAN_HANDOVER_ERRORS,
-    restart_on_rate_limit=True,
-)
+# The entry a run's config declares for a model, when its provider declares the model. OpenCode 2.2.5's bundled catalog
+# lacks GLM-5.4 and gives a declared model it lacks a 200,000-token context and a 32,000-token output limit, so this
+# entry restores the limits https://models.dev/api.json lists for `zai-coding-plan/glm-5.4`. Its settings are the ones
+# OpenCode 2.2.5 spells for the `low` variant of a Coding Plan model (`zaiChat` in packages/core/src/variant.ts), which
+# send Z.AI `reasoning_effort: "low"`. Set on the model rather than chosen as a variant, they also reach the agents
+# that title, compact and summarize the run.
+MODEL_DECLARATIONS: dict[str, dict[str, object]] = {
+    'zai-coding-plan/glm-5.4': {
+        'limit': {'context': 1_000_000, 'output': 131_072},
+        'settings': {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoningEffort': 'low'},
+    },
+}
 # OpenCode Zen's free models, with no key: OpenCode 2.2.5 then sends Zen the key `public`. Zen reports a spent free
 # allowance as `FreeUsageLimitError`, which OpenCode 2.2.5 types `provider.free-limit`: `toSessionError` in
 # https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/to-session-error.ts
@@ -104,13 +110,29 @@ OPENCODE_ZEN_FREE = Provider(
     'opencode',
     frozenset({'provider.free-limit', 'provider.quota', 'provider.rate-limit'}),
 )
+# Mistral's API with the key the `MISTRAL_API_KEY` secret holds, the Mistral Vibe subscription's. OpenCode 2.2.5 reads
+# the key from `MISTRAL_API_KEY`. It types every Mistral 402, such as a spent Vibe budget (`2304`) or spending limit
+# (`2300`), `provider.quota`. It retries every Mistral 429, a `1300` rate limit or a `3505` lack of capacity, and types
+# one that outlasts its retries `provider.rate-limit`: `classifyProviderFailure` in
+# https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts, for the codes in
+# https://docs.mistral.ai/resources/error-glossary
+MISTRAL = Provider(
+    'mistral',
+    'mistral/deepseek-v4-1-flash-1017',
+    'MISTRAL_API_KEY',
+    'MISTRAL_API_KEY',
+    'Mistral Vibe',
+    'opencode',
+    frozenset({'provider.quota', 'provider.rate-limit'}),
+    restart_on_rate_limit=True,
+    restart_on_failure=True,
+)
 # The links a `PR_REVIEW_MODEL_CHAIN` entry can name, by provider and the secret the entry names. An entry changes
 # only the model, so it can hand a key only to the provider that key belongs to, and only Zen runs without a key.
 # douwebot passes no configured chain, so no douwebot receipt names a link's `review_engine`. Give each served model
 # its own `ReviewEngine` before douwebot runs a configured chain.
 CHAIN_LINKS = {
-    (provider.name, provider.secret_variable): provider
-    for provider in (OPENCODE_GO, ZAI, ZAI_BACKUP, OPENCODE_ZEN_FREE)
+    (provider.name, provider.secret_variable): provider for provider in (OPENCODE_GO, ZAI, OPENCODE_ZEN_FREE, MISTRAL)
 }
 
 
@@ -124,6 +146,10 @@ class ChainEntry(BaseModel):
 
 
 _CHAIN = TypeAdapter(Annotated[list[ChainEntry], Field(min_length=1)])
+
+
+class AnswerRejected(ValueError):
+    """A caller's `validate` rejected the answer a run served; its message names why without repeating the answer."""
 
 
 @dataclass
@@ -142,17 +168,19 @@ class Attempt:
     error_type: str | None = None
     status: int | None = None
     code: str | None = None
-    """The provider's own error code from the response body, such as Z.AI's `1302`."""
+    """The provider's own error code from the response body, such as Z.AI's `1302` or Mistral's `1300`."""
     limit_name: str | None = None
     """The OpenCode Go usage window that refused the run with `provider.go-limit`, such as `5 hour`."""
     retry_after_ms: int | None = None
     """The milliseconds OpenCode Go's `Retry-After` asked a `provider.go-limit` refusal to wait, from `retryAfterMs`."""
     finished: bool | None = None
     """Whether the failed run's stream holds a `step_finish` event; `None` while the run has not failed."""
+    rejected: bool = False
+    """Whether the caller's `validate` rejected the answer the run served."""
 
 
-def step_tokens(line: str) -> int | None:
-    """Return the tokens a `step_finish` event reports, or None for any other event."""
+def step_tokens(line: str) -> Counter[str] | None:
+    """Return the tokens a `step_finish` event reports by kind, such as `input` or `cache.read`, or None otherwise."""
     try:
         event = _EVENT.validate_json(line)
         if event.get('type') != 'step_finish':
@@ -162,10 +190,13 @@ def step_tokens(line: str) -> int | None:
     except ValidationError:
         # A validation error repeats its input, a stream line can hold model text, and job logs are public.
         raise ValueError('OpenCode wrote an invalid stream event') from None
-    total = 0.0
-    for value in tokens.values():
-        total += sum(value.values()) if isinstance(value, dict) else value
-    return int(total)
+    kinds: Counter[str] = Counter()
+    for kind, value in tokens.items():
+        if isinstance(value, dict):
+            kinds.update({f'{kind}.{name}': int(count) for name, count in value.items()})
+        else:
+            kinds[kind] += int(value)
+    return kinds
 
 
 def logfire_endpoint() -> str:
@@ -282,7 +313,8 @@ def read_only_config(*, agent: str, provider: Provider, steps: int | None = None
     }
     if provider.declares_model:
         # An empty entry leaves a model the catalog already has as it is.
-        config['providers'] = {provider.name: {'models': {provider.model.partition('/')[2]: {}}}}
+        declaration = MODEL_DECLARATIONS.get(provider.model, {})
+        config['providers'] = {provider.name: {'models': {provider.model.partition('/')[2]: declaration}}}
     return config
 
 
@@ -296,14 +328,14 @@ def _stream_usage(output: Path) -> tuple[int, int]:
             continue
         if step is not None:
             steps += 1
-            tokens += step
+            tokens += step.total()
     return steps, tokens
 
 
 def _export_run(
     token: str, attempt: Attempt, resource: Mapping[str, str], *, trace_id: str, parent_id: str | None, served: bool
 ) -> None:
-    """Export the `OpenCode run` span of one ended run, with its provider, usage and how it failed, if `token` is set."""
+    """Export the `OpenCode run` span of one ended run, with its model, usage and how it failed, if `token` is set."""
     if not token:
         return
     fields = {
@@ -315,10 +347,12 @@ def _export_run(
         'limit_name': attempt.limit_name,
         'retry_after_ms': attempt.retry_after_ms,
         'step_finish': attempt.finished,
+        'rejected': attempt.rejected or None,
     }
     values = {
         **resource,
         'opencode_fallback.provider': attempt.provider.name,
+        'opencode_fallback.model': attempt.provider.model,
         **{f'opencode_fallback.{key}': value for key, value in fields.items() if value is not None},
     }
     span = otlp_span(
@@ -354,7 +388,8 @@ def _report_failure(attempt: Attempt, output: Path) -> None:
         # Z.AI's response body is `{"error": {"code": "1302", "message": ...}}`.
         code = str(_EVENT.validate_python(body.get('error')).get('code'))
     except ValidationError:
-        code = ''
+        # Mistral's is `{"code": "1300", "message": ..., ...}`.
+        code = str(body.get('code', ''))
     # Job logs are public, and the error's message and response body can repeat the provider's response.
     # OpenCode names its own error types; print only a value shaped like one, and only a code of one to six digits.
     kind, status = error.get('type'), error.get('status')
@@ -390,6 +425,21 @@ def _has_key(provider: Provider) -> bool:
     return provider.secret_variable is None or bool(os.environ.get(provider.secret_variable))
 
 
+def _handover(attempt: Attempt, restart_errors: frozenset[str]) -> str | None:
+    """Why the chain hands a run whose process failed to the next link, or `None` when the failure ends the chain."""
+    provider = attempt.provider
+    # OpenCode 2.2.5 does not retry a quota rejection. It writes `step_start`, then an `error` event whose type
+    # `toSessionError` sets, and no `step_finish`:
+    # https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/to-session-error.ts
+    if not attempt.finished and attempt.error_type in provider.handover_errors:
+        return f'{provider.model} refused the run before its first step; retrying'
+    if attempt.finished and provider.restart_on_rate_limit and attempt.error_type == 'provider.rate-limit':
+        return f'{provider.model} rate-limited the run after it took steps; restarting the run'
+    if provider.restart_on_failure and attempt.error_type in restart_errors:
+        return f'{provider.model} failed the run with {attempt.error_type}; restarting the run'
+    return None
+
+
 def run_with_fallback(
     launch: Callable[[list[str], dict[str, str], TextIO], T],
     *,
@@ -402,23 +452,27 @@ def run_with_fallback(
     trace_id: str | None = None,
     parent_id: str | None = None,
     configured_chain: str = '',
+    restart_errors: frozenset[str] = frozenset(),
+    validate: Callable[[T], object] = lambda result: None,
 ) -> tuple[T, Provider]:
-    """Launch OpenCode on Go, then on one Z.AI Coding Plan account, then on the other, while each refuses the run.
+    """Launch OpenCode on Go, then on the Z.AI Coding Plan, while Go refuses the run.
 
     `configured_chain`, a `PR_REVIEW_MODEL_CHAIN` value, replaces that chain with its own links, each one of
     `CHAIN_LINKS` running its entry's model. A link whose secret is empty is left out. A value that is invalid, or
     leaves no link, warns and leaves the chain as it is. A provider hands the run to the next link only when it refused
     the run with one of its `handover_errors` before the run finished a step, or, with `restart_on_rate_limit`,
-    rate-limited it after. The next link runs it from scratch, and each link runs it at most once. The workflow's run
-    number plus `matrix_index`, the run's place in its job matrix, rotates each run of consecutive links on one model,
-    so the Coding Plan account tried first is the primary when the sum is even and the backup when it is odd. `launch`
-    runs the command in the environment it is given and writes the event stream to the stream it is given, which
-    `output` holds after each run. Each run gets a config that allows only its provider, and an environment whose only
-    provider key is that account's. A run whose process fails prints its model, OpenCode error type, status and provider
-    code, and for a `provider.go-limit` the Go usage window and its retry-after. Each run appends an `Attempt` to
-    `attempts`, so a caller can report a chain that raised. The returned result and `output` come from the run that
-    served, so a run the chain moved past shows only as its `Attempt` and its span, which count that run's own steps and
-    tokens.
+    rate-limited it after. A link with `restart_on_failure`, OpenCode Go's or Mistral's, also hands it on after an error
+    in `restart_errors`, whether or not the run finished a step. Every link but the last passes the result it served to
+    `validate`, which raises `AnswerRejected` to hand the run on too; the caller checks the last link's result itself.
+    The next link runs the run from scratch, and each link runs it at most once. The workflow's run number plus
+    `matrix_index`, the run's place in its job matrix, rotates each run of consecutive links on one model, so such links
+    take turns being tried first. `launch` runs the command in the environment it is given and writes the event stream
+    to the stream it is given, which `output` holds after each run. Each run gets a config that allows only its
+    provider, and an environment whose only provider key is that account's. A run whose process fails prints its model,
+    OpenCode error type, status and provider code, and for a `provider.go-limit` the Go usage window and its
+    retry-after. Each run appends an `Attempt` to `attempts`, so a caller can report a chain that raised. The returned
+    result and `output` come from the run that served, so a run the chain moved past shows only as its `Attempt` and its
+    span, which count that run's own steps and tokens.
 
     With `LOGFIRE_TOKEN` set, OpenCode exports its spans and logs to Logfire over OTLP/HTTP. Their resource attributes
     name the repository, the workflow run, its attempt and job, then `attributes`, then the run's plan and its place in
@@ -430,7 +484,7 @@ def run_with_fallback(
     attempts = [] if attempts is None else attempts
     trace_id = trace_id or secrets.token_hex(16)
 
-    def run_on(provider: Provider) -> tuple[T, Provider]:
+    def run_on(provider: Provider, check: Callable[[T], object]) -> tuple[T, Provider]:
         attempt = Attempt(provider)
         attempts.append(attempt)
         resource = (
@@ -491,13 +545,17 @@ def run_with_fallback(
                 ]
                 try:
                     result = launch(command, env, stream)
-                    served = True
                 finally:
                     # The next run overwrites the stream, and a failed run's usage is recorded nowhere else.
                     stream.flush()
                     attempt.steps, attempt.tokens = _stream_usage(output)
+                check(result)
+                served = True
         except subprocess.CalledProcessError:
             _report_failure(attempt, output)
+            raise
+        except AnswerRejected:
+            attempt.rejected = True
             raise
         finally:
             attempt.ended = time.time_ns()
@@ -529,8 +587,8 @@ def run_with_fallback(
         # Every workflow that runs the default chain passes Go's key, so an empty one is a broken secret binding.
         if not _has_key(OPENCODE_GO):
             raise ValueError(f'{OPENCODE_GO.secret_variable} is empty')
-        keyed = [link for link in (OPENCODE_GO, ZAI, ZAI_BACKUP) if _has_key(link)]
-    # Run numbers count up within a workflow, so a burst of runs, and the checks of one matrix, alternate accounts.
+        keyed = [link for link in (OPENCODE_GO, ZAI) if _has_key(link)]
+    # Run numbers count up within a workflow, so a burst of runs, and the checks of one matrix, take turns.
     turn = int(os.environ['GITHUB_RUN_NUMBER']) + matrix_index
     chain: list[Provider] = []
     for _, group in itertools.groupby(keyed, key=lambda link: link.model):
@@ -539,25 +597,14 @@ def run_with_fallback(
         chain += pool[start:] + pool[:start]
     for provider, successor in zip(chain, chain[1:]):
         try:
-            return run_on(provider)
+            return run_on(provider, validate)
+        except AnswerRejected as rejection:
+            print(f'{rejection}, from {provider.model}; restarting the run on {successor.model} on {successor.plan}.')
         except subprocess.CalledProcessError:
-            attempt = attempts[-1]
-            # OpenCode 2.2.5 does not retry a quota rejection. It writes `step_start`, then an `error` event whose
-            # type `toSessionError` sets, and no `step_finish`:
-            # https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/to-session-error.ts
-            if not attempt.finished and attempt.error_type in provider.handover_errors:
-                print(
-                    f'{provider.model} refused the run before its first step; '
-                    f'retrying on {successor.model} on {successor.plan}.'
-                )
-            elif attempt.finished and provider.restart_on_rate_limit and attempt.error_type == 'provider.rate-limit':
-                print(
-                    f'{provider.model} rate-limited the run after it took steps; '
-                    f'restarting the run on {successor.model} on {successor.plan}.'
-                )
-            else:
+            if (handover := _handover(attempts[-1], restart_errors)) is None:
                 raise
-    return run_on(chain[-1])
+            print(f'{handover} on {successor.model} on {successor.plan}.')
+    return run_on(chain[-1], lambda result: None)
 
 
 def run_read_only(
