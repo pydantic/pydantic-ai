@@ -40,7 +40,8 @@ result = agent.run_sync('hello')
     needs to reason about what a tool _does_ — read-only vs. mutating, destructive, open-world — read the
     tool's [behavior annotations](../tools.md#behavior-annotations) via
     [`ToolDefinition.annotations`][pydantic_ai.tools.ToolDefinition.annotations] instead. Tool authors declare
-    these hints once (and MCP tools carry them automatically), so `td.annotations and td.annotations.read_only`
-    is both more robust and more portable than matching on names.
+    these once, and tools from an MCP server carry whatever the server declares, so
+    `td.annotations and td.annotations.read_only` is more robust and more portable than matching on names. Only
+    rely on an MCP server's annotations if you trust that server.
 
 For more complex tool preparation logic, see [Tool preparation](custom.md#tool-preparation) under lifecycle hooks.
