@@ -2305,7 +2305,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
 
         RunUsage should be `self._infer_name(inspect.currentframe())`.
         """
-        assert self.name is None, 'Name already set'
+        # Another thread's run can name the agent between the caller's `name` check and here.
+        if self.name is not None:
+            return
         if function_frame is None or not (parent_frame := self._entry_point_caller(function_frame)):
             # Defensive: a frame is `None` only on an interpreter without stack frames, and `_entry_point_caller`
             # returns `None` only when no Python frame outside the agent called the entry point.
