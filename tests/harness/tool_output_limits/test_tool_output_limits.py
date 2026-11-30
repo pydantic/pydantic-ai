@@ -1215,7 +1215,7 @@ def _code_mode_fetch_agent(cap: ToolOutputLimits[None], page: str) -> tuple[Agen
         seen.extend(part.content for part in messages[-1].parts if isinstance(part, UserPromptPart))
         return ModelResponse(parts=[TextPart('done')])
 
-    agent = Agent(FunctionModel(respond), capabilities=[CodeMode[None](), cap])
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[CodeMode[None](), cap])
 
     @agent.tool_plain
     def fetch() -> ToolReturn:
