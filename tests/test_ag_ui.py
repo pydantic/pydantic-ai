@@ -8577,7 +8577,9 @@ def test_multimodal_roundtrip_preserves_custom_file_identifier(
     ],
 )
 @pytest.mark.parametrize('reload_from_json', [False, True])
-def test_multimodal_computed_file_identifier_is_not_dumped(item: BinaryContent | ImageUrl, reload_from_json: bool):
+def test_multimodal_computed_file_identifier_is_not_dumped(
+    item: BinaryContent | ImageUrl, reload_from_json: bool
+) -> None:
     """A computed identifier stays out of `metadata`, even where `narrow_type` or a JSON reload stored it in `_identifier`."""
     messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content=[item])])]
     if reload_from_json:
