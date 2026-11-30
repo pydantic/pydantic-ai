@@ -15,20 +15,20 @@ capability does not register orchestrators or activities with Azure Functions.
 ```mermaid
 flowchart TB
     accTitle: Azure Durable Task: replay completed activities after a worker restart
-    accDescr: In run 1, the orchestrator calls run_durable and AzureDurableTaskDurability runs a model request and tool call as activities whose results are saved in Azure Durable Task Scheduler orchestration history. The worker then restarts during the next model request before its result is recorded. On replay, completed activities return their results from history without re-running, and the next model request runs as an activity.
+    accDescr: In the initial orchestration run, a model request and tool call run as activities whose results are recorded in Azure Durable Task Scheduler orchestration history, and the worker restarts during the next model request before its result is recorded. The scheduler replays the orchestrator: AzureDurableTaskDurability schedules model requests and tool calls as activities, completed results return from history without re-running, and the next model request runs as an activity.
     subgraph run1["Orchestration, initial run"]
         done["model request, tool call<br/>run as activities"]
         restart["next model request<br/>worker restarts before<br/>result is recorded"]:::blocked
     end
     history[("Azure Durable Task Scheduler<br/>orchestration history")]:::external
     subgraph replay["Orchestrator replay"]
-        dur["AzureDurableTaskDurability()<br/>replays recorded results,<br/>skips finished activities"]:::capability
+        dur["AzureDurableTaskDurability()<br/>schedules model requests<br/>and tool calls as activities"]:::capability
         live["next model request<br/>runs as an activity"]
     end
     done -.-x restart
     done -->|"activity results"| history
     restart -.->|"scheduler replays<br/>orchestrator"| dur
-    history -->|"completed results"| dur
+    history -->|"completed results,<br/>not re-run"| dur
     dur --> live
     classDef capability stroke:#E520E9,stroke-width:2px
     classDef external stroke:#0E9C86,stroke-width:2px
@@ -141,6 +141,9 @@ completed results from history. This shapes how you write agents for it:
   of each model request runs as an activity.
 - **Rejected responses reach the handler in an activity.** With an `event_stream_handler`, each
   `ModelResponseRejectedEvent` is delivered to the handler in an activity.
+- **Upgrades can change the activity sequence.** A release can move work between orchestrator code
+  and activities (for example, token counting or `ModelResponseRejectedEvent` delivery), so let
+  running orchestrations finish before you upgrade workers.
 - **Replay cost grows with run length.** Each replay re-runs the agent up to its latest step, so
   orchestrator CPU grows with the square of the number of model and tool steps. Keep very long
   conversations in separate orchestrations.
@@ -205,9 +208,9 @@ key emitted during serialization is not accepted by validation.
 
 Two cases need explicit configuration:
 
-- **Aliased `TypedDict` or standard-library dataclass** (outside a Pydantic model or Pydantic
-  dataclass): these serialize by Python attribute name, but the activity validates by alias. Enable
-  `validate_by_name=True` on the type (the same decorator works on standard-library dataclasses):
+**Aliased `TypedDict` or standard-library dataclass** (outside a Pydantic model or Pydantic
+dataclass): these serialize by Python attribute name, but the activity validates by alias. Enable
+`validate_by_name=True` on the type (the same decorator works on standard-library dataclasses):
 
 ```python
 from typing import Annotated
@@ -221,10 +224,10 @@ class Venue(TypedDict):
     room: Annotated[str, Field(alias='roomName')]
 ```
 
-- **Asymmetric serialization aliases**: a field with `serialization_alias`, a differing
-  `validation_alias`, a serialization-only `alias_generator`, or `validate_by_alias=False` serializes
-  under a key that validation ignores. Keep `validate_by_alias` enabled and include the serialization
-  alias in `validation_alias` via `AliasChoices`:
+**Asymmetric serialization aliases**: a field with `serialization_alias`, a differing
+`validation_alias`, a serialization-only `alias_generator`, or `validate_by_alias=False` serializes
+under a key that validation ignores. Keep `validate_by_alias` enabled and include the serialization
+alias in `validation_alias` via `AliasChoices`:
 
 ```python
 from pydantic import AliasChoices, BaseModel, Field
@@ -334,7 +337,9 @@ When `model_options` allows retries and a model error includes a `retry_after` d
 provider's `Retry-After` header), the orchestration waits on a durable timer for that duration
 instead of using the policy's backoff. The wait is capped at `max_retry_interval` (or, if unset, the
 greater of the policy's backoff for that attempt and one minute). Once attempts are exhausted, the
-orchestration raises `TaskFailedError` with the model error's type, message, and cause. Set
+orchestration raises `TaskFailedError` with the model error's type, message, and cause. In
+orchestration history, those attempts appear as completed activities followed by a timer, and the
+error does not include properties from a worker's `exception_properties_provider`. Set
 `model_settings={'max_retries': 0}` on the agent so the provider SDK does not also retry inside the
 activity.
 
