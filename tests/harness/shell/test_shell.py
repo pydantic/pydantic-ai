@@ -461,6 +461,24 @@ class TestCwdCapture:
         with pytest.raises(ModelRetry, match='saved working directory was lost'):
             await persist_toolset.start_command(ctx, 'pwd')
 
+    @pytest.mark.skipif(os.geteuid() == 0, reason='root ignores directory permissions')
+    async def test_a_cd_that_could_not_be_saved_is_not_reported_lost(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path
+    ) -> None:
+        # If the wrapper can't write the state file, the run still succeeds, and the next background command
+        # starts in the workspace directory, as before any `cd`, instead of raising that a saved directory was lost.
+        ctx = _ctx(shell_dir)
+        ctx.run_id = 'unwritable-state-run'
+        state_dir = shell_dir / '.pydantic-ai-harness/shell/run-state'
+        state_dir.mkdir(parents=True)
+        state_dir.chmod(0o500)
+        try:
+            await persist_toolset.run_command(ctx, 'cd subdir')
+            command_id = _parse_command_id(await persist_toolset.start_command(ctx, 'pwd'))
+        finally:
+            state_dir.chmod(0o700)
+        assert str(shell_dir) in await _check_until(persist_toolset, shell_dir, command_id, str(shell_dir))
+
     async def test_output_cannot_spoof_cwd(self, persist_toolset: ShellToolset[None], shell_dir: Path) -> None:
         # The wrapper's own reports carry a random per-call marker, so output shaped like one is just output.
         ctx = _ctx(shell_dir)
