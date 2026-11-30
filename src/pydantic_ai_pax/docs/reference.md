@@ -3038,7 +3038,8 @@ The browser follows Code Puppy's project/session design:
   **TODAY**, **YESTERDAY**, **LAST 7 DAYS**, **LAST 30 DAYS**, then one per month,
   each older card showing its date.
 - `f` cycles which sessions are listed: all of them, Pax's own, or those from
-  Claude Code or Codex. The header names the source while one is chosen.
+  Claude Code or Codex (not with `sessions.import_external` off). The header
+  names the source while one is chosen.
 - Enter opens a project or resumes a session. Right opens a scrollable transcript,
   with newer messages first. Left returns to projects.
 - `/` searches across projects, including saved user/assistant text. `s` cycles

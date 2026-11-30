@@ -81,7 +81,7 @@ from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.sessions import Sessions
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
 from pydantic_ai_pax.runtime.worktrees import Worktree
-from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
+from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser, SourceFilter
 
 AT = '2026-10-01T12:00:00Z'
 CLAUDE_ID = '1f6c7d2e-0b4a-4c1e-9d3f-5a2b8c9e7f10'
@@ -1358,15 +1358,22 @@ async def test_resume_browser_leaves_imports_out_when_turned_off(
     claude_session(tmp_path)
     seen: list[list[tuple[str, ...]]] = []
 
+    sources: list[SourceFilter] = []
+
     def own_only(browser: SessionBrowser) -> str:
         seen.append([entry.tags for entry in browser.entries])
         browser.reload()
         seen.append([entry.tags for entry in browser.entries])
+        # `f` cycles through every session and Pax's own, never to an empty `claude` or `codex` view.
+        for _ in range(2):
+            browser.handle_key('f')
+            sources.append(browser.source)
         return ''
 
     monkeypatch.setattr(SessionBrowser, 'run', own_only)
     assert await service.command([]) == ''
     assert seen == [[()], [()]]
+    assert sources == ['clai', None]
 
     def claude_only(browser: SessionBrowser) -> str:
         return next(entry.id for entry in browser.entries if entry.tags == ('claude',))

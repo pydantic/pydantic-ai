@@ -405,6 +405,8 @@ class Sessions(Generic[DepsT, OutputT]):
                 archive=lambda source, archived: apply(archive(source, archived)),
                 # Saved sessions have a revision; one that is not yet imported has none.
                 importing=lambda entry: not entry.revision,
+                # With `sessions.import_external` off, `f` skips the views the catalog has nothing for.
+                sources=IMPORT_SOURCES if source else self._import_sources(),
             ).run()
 
         selected = await run_worker(browse)
