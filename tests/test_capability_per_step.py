@@ -689,7 +689,7 @@ The following capabilities are deferred and can be loaded using the `load_capabi
             ),
             ModelResponse(
                 parts=[LoadCapabilityCallPart(args={'id': 'refunds'}, tool_call_id='load-3')],
-                usage=RequestUsage(input_tokens=168, output_tokens=17),
+                usage=RequestUsage(input_tokens=161, output_tokens=17),
                 model_name='function:model_fn:',
                 model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
@@ -703,6 +703,7 @@ The following capabilities are deferred and can be loaded using the `load_capabi
                         tool_call_id='load-3',
                         timestamp=IsDatetime(),
                     ),
+                    ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='load-3'),
                     InstructionDeltaPart(
                         id=InstructionId(source=CapabilityInstructionSource(id='refunds')),
                         content='Confirm the order ID first.',
@@ -753,6 +754,77 @@ The following capabilities are deferred and can be loaded using the `load_capabi
             ),
         ]
     )
+
+
+@pytest.mark.parametrize('loaded_by', ['model', 'code'])
+async def test_reveal_of_an_unloaded_capability_ends_with_the_unload(loaded_by: str) -> None:
+    """A capability's unload ends the reveal its load left, so a later load reveals its tools afresh.
+
+    While it's back in the catalog but not loaded, the model isn't told its tools are available, and once it's loaded
+    again the model is told so where that load happened, in the same words as the first time.
+    """
+    seen = Seen()
+    announcements: list[list[str]] = []
+
+    refunds = make_refunds()
+
+    def capability_for_step(ctx: RunContext[object]) -> Capability[object] | None:
+        return None if ctx.run_step == 3 else refunds
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.record(messages, info)
+        announcements.append(
+            [
+                part.content
+                for message in messages
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if isinstance(part, UserPromptPart)
+                and isinstance(part.content, str)
+                and 'are now available' in part.content
+            ]
+        )
+        step = responses(messages)
+        if step in (0, 3):
+            if loaded_by == 'model':
+                call = ToolCallPart('load_capability', {'id': 'refunds'}, tool_call_id=f'load-{step}')
+            else:
+                call = ToolCallPart('load_refunds', {}, tool_call_id=f'load-{step}')
+            return ModelResponse(parts=[call])
+        if step in (1, 4):
+            return ModelResponse(
+                parts=[ToolCallPart('refund_status', {'order_id': 'A1'}, tool_call_id=f'status-{step}')]
+            )
+        if step == 2:
+            return ModelResponse(parts=[ToolCallPart('ping', {}, tool_call_id='ping')])
+        return make_text_response('done')
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[DynamicCapability(capability_for_step, per_run_step=True)])
+
+    @agent.tool_plain
+    def ping() -> str:
+        return 'pong'
+
+    @agent.tool
+    def load_refunds(ctx: RunContext[object]) -> str:
+        assert ctx.load_capability('refunds')
+        return 'loading'
+
+    result = await agent.run('Refund order A1')
+
+    # Gone on the third request, back but not loaded on the fourth, loaded again on the fifth.
+    assert [('refund_status' in tools) for tools in seen.tools] == snapshot([False, True, False, False, True, True])
+    reveal = '<system>The following tool(s) are now available: `refund_status`</system>'
+    assert announcements == [[], [reveal], [], [], [reveal], [reveal]]
+    # The first load's reveal stays in history as recorded, and the reload records a fresh one.
+    reveals = [
+        part
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert [part.tools_added for part in reveals] == [['refund_status'], ['refund_status']]
 
 
 async def test_unloaded_capability_leaving_mid_run_leaves_the_catalog() -> None:
