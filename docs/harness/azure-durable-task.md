@@ -200,8 +200,9 @@ Inside activities, live run fields such as `ctx.messages` and `ctx.prompt` are u
 ## Tool arguments
 
 Function tool arguments are serialized to JSON to enter the activity, then validated again inside the
-activity against the tool's schema. That round-trip fails or drops optional fields whenever the JSON
-key emitted during serialization is not accepted by validation.
+activity against the tool's schema. Whenever the JSON key emitted during serialization is not
+accepted by validation, a required field fails validation and an optional one is left out or takes
+its default.
 
 Two cases need explicit configuration:
 
@@ -352,16 +353,14 @@ the same tool wins over it.
 
 ## Configuration
 
+In addition to the retry and inline-tool options in [Retries and inline tools](#retries-and-inline-tools),
+`AzureDurableTaskDurability` accepts:
+
 | Parameter | Default | Description |
 |---|---|---|
 | `name` | `None` | Stable prefix for generated activity names. Defaults to the agent's `name`. |
 | `models` | `None` | Extra models keyed by model ID for `agent.run(model=...)`. |
 | `event_stream_handler` | `None` | Handler for agent stream events, run as activities. |
-| `model_options` | `None` | Native `RetryPolicy` for model activities. |
-| `tool_options` | `None` | Native `RetryPolicy` for tool activities, including discovery. |
-| `event_options` | `None` | Native `RetryPolicy` for event handler activities. |
-| `capability_options` | `None` | Native `RetryPolicy` for other capabilities' `@durable_operation` methods. |
-| `resolve_tool_options` | `None` | Callback returning a `RetryPolicy`, `None` (keep `tool_options`), or `False` (run inline) per tool. |
 
 ## API reference
 
