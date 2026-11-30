@@ -85,17 +85,16 @@ The engine creates a generated module with a private wrapper around either the h
 JSON/YAML spec once, retaining import tracebacks. Pax runs the wrapper with `-a`,
 `engine.model` as `-m <provider:model>`, and the prompt with `-p`. The engine starts Pax
 with `PYTHON_DOTENV_DISABLED=1`, so a `.env` file in the checkout is not loaded; set the
-run's variables with `engine.env`. The engine installs its
-runtime from `requirements.txt` in this directory, at the versions and hashes it pins:
-`pydantic-ai-pax` and `pydantic-ai-harness` at `engine.version`, plus
-`pydantic-ai-slim[anthropic,openai,mcp,spec]`, whose explicit provider extras keep Anthropic and
-OpenAI model support available. It installs them with `--no-deps`, wheels only, after the
-workflow's `steps:`, so a package a step installed that the file also pins ends at the file's
-version. The workflow's own `pre-agent-steps:` run after this install. Gateway MCP tools are attached
-through Pydantic AI's public dynamic toolset interface, preserving the agent's existing
-tools. gh-aw writes the MCP server configuration outside the checkout and mounts it
-read-only inside the sandbox; repository-controlled files cannot select an MCP server
-that runs with the gateway's credentials.
+run's variables with `engine.env`. The engine installs its runtime from `requirements.txt` in
+this directory, at the versions and hashes it pins: `pydantic-ai-pax` and `pydantic-ai-harness`
+at `engine.version`, plus `pydantic-ai-slim[anthropic,openai,mcp,spec]`, whose explicit
+provider extras keep Anthropic and OpenAI model support available. It installs them with
+`--no-deps`, wheels only, after the workflow's `steps:`, so a package a step installed that the
+file also pins ends at the file's version. The workflow's own `pre-agent-steps:` run after this
+install. Gateway MCP tools are attached through Pydantic AI's public dynamic toolset interface,
+preserving the agent's existing tools. gh-aw writes the MCP server configuration outside the
+checkout and mounts it read-only inside the sandbox; repository-controlled files cannot select
+an MCP server that runs with the gateway's credentials.
 
 The engine records assistant messages, reasoning, tool calls and results, and usage
 from a host-protected capture. Ordinary terminal output and files written by agent tools

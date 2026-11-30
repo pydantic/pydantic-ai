@@ -56,6 +56,65 @@ def test_check_accepts_the_committed_lock(engine_lock: _EngineLockModule, monkey
     assert engine_lock.main() == 0
 
 
+_IDNA_FLOOR_ROOT_PROJECT = """
+[tool.uv]
+exclude-newer = "7 days"
+exclude-newer-package = {}
+constraint-dependencies = ["idna>=99"]
+override-dependencies = []
+
+[tool.uv.workspace]
+members = []
+"""
+
+
+@pytest.mark.parametrize(
+    ('lock', 'root_project', 'first', 'hint'),
+    [
+        (
+            _BUMPED_LOCK,
+            (ROOT / 'pyproject.toml').read_text(),
+            "requirements.txt pins pydantic-ai-harness at ['9.9.9'], not at engine.version ",
+            'Regenerate the lock with '
+            '`uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py compile <version>`.',
+        ),
+        (
+            (ENGINE / 'requirements.txt').read_bytes(),
+            _IDNA_FLOOR_ROOT_PROJECT,
+            'requirements.txt pins idna==',
+            'A package in the closure keeps the pin outside the root specifier: raise that package, '
+            'or add an exclude-newer-package entry for the release the specifier needs, then recompile.',
+        ),
+    ],
+    ids=['stale-lock', 'outside-root-specifier'],
+)
+def test_check_fails_and_says_how_to_clear_the_problem(
+    engine_lock: _EngineLockModule,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    lock: bytes,
+    root_project: str,
+    first: str,
+    hint: str,
+) -> None:
+    engine = tmp_path / 'gh-aw'
+    engine.mkdir()
+    for name in ('pydantic.md', 'requirements.in'):
+        shutil.copy(ENGINE / name, engine / name)
+    (engine / 'requirements.txt').write_bytes(lock)
+    (tmp_path / 'pyproject.toml').write_text(root_project)
+    monkeypatch.setattr(engine_lock, 'ENGINE', engine)
+    monkeypatch.setattr(engine_lock, 'ROOT', tmp_path)
+    monkeypatch.setattr(sys, 'argv', ['gh_aw_engine_lock.py', 'check'])
+
+    assert engine_lock.main() == 1
+
+    errors = capsys.readouterr().err.splitlines()
+    assert errors[0].startswith(first)
+    assert errors[-1] == hint
+
+
 def test_problems_names_each_disagreement(engine_lock: _EngineLockModule) -> None:
     definition = (ENGINE / 'pydantic.md').read_text()
     requirements_in = (ENGINE / 'requirements.in').read_text()
@@ -73,6 +132,18 @@ def test_problems_names_each_disagreement(engine_lock: _EngineLockModule) -> Non
         f"The preinstall step sets lock_sha256 to ['{hashlib.sha256(requirements).hexdigest()}'], "
         f'but the committed lock needs {hashlib.sha256(stale).hexdigest()}.',
     ]
+
+
+def test_problems_names_a_stale_requirements_in_pin(engine_lock: _EngineLockModule) -> None:
+    definition = (ENGINE / 'pydantic.md').read_text()
+    version = re.search(r'^ *lock_version=(\S+)$', definition, re.M)
+    assert version is not None
+    requirements_in = (ENGINE / 'requirements.in').read_text()
+    stale = requirements_in.replace(f'pydantic-ai-pax=={version.group(1)}\n', 'pydantic-ai-pax==0.1.0\n')
+
+    found = engine_lock.problems(definition, stale, (ENGINE / 'requirements.txt').read_bytes())
+
+    assert found == [f"requirements.in pins pydantic-ai-pax at ['0.1.0'], not at engine.version {version.group(1)}."]
 
 
 @pytest.mark.parametrize(
@@ -178,10 +249,11 @@ def test_compile_pins_the_runtime_and_points_the_definition_at_the_new_lock(
     assert engine_lock.main() == 0
 
     (arguments,) = calls
-    assert arguments[:13] == [
+    assert arguments[:12] == [
         *('uv', 'pip', 'compile', '--no-config', '--quiet', '--upgrade', '--universal'),
-        *('--python-version', '3.12', '--only-binary', ':all:', '--generate-hashes', '--exclude-newer'),
+        *('--python-version', '3.12', '--only-binary', ':all:', '--generate-hashes'),
     ]
+    assert arguments[12:-5] == engine_lock.exclude_newer_arguments((ROOT / 'pyproject.toml').read_text())
     assert arguments[-5:] == [
         '--custom-compile-command',
         'uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py compile <version>',
