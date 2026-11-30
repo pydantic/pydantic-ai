@@ -2,8 +2,10 @@
 
 import base64
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
+
+from rich.console import Console
 
 from pydantic_ai import AgentRunResult, RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRunHandler, on_event
@@ -44,28 +46,56 @@ _AT_REST: dict[TurnOutcome, str] = {
 
 
 @dataclass
+class _Status:
+    """The session's open turns and questions, and the report they add up to."""
+
+    console: Console
+    turns: int = 0
+    questions: dict[str | None, set[str]] = field(default_factory=dict[str | None, set[str]])
+    """The open questions of each run, by run ID."""
+    at_rest: str = _IDLE
+    """What to report once no turn is open: `idle`, or how the last turn ended."""
+
+    def report(self) -> None:
+        if any(self.questions.values()):
+            self.write(_BLOCKED)
+        elif self.turns:
+            self.write(_WORKING)
+        else:
+            self.write(self.at_rest)
+
+    def write(self, report: str) -> None:
+        # Redirected output, and terminals that would print an escape sequence as text, get none.
+        # A session the terminal does not show prints nowhere.
+        console = self.console
+        if console.is_terminal and not console.is_dumb_terminal and not console.legacy_windows:
+            console.file.write(report)
+            console.file.flush()
+
+
+@dataclass
 class _Questions(AbstractCapability[None]):
     """Track each run's open `ask_user` questions."""
 
-    plugin: 'TerminalStatusPlugin'
+    status: _Status
 
     async def wrap_run(self, ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[object]:
         try:
             return await handler()
         finally:
             # A cancelled run's open questions get no answered event.
-            if self.plugin.questions.pop(ctx.run_id, None):
-                self.plugin.report()
+            if self.status.questions.pop(ctx.run_id, None):
+                self.status.report()
 
     @on_event(AskUserRequestedEvent)
     async def _asked(self, ctx: RunContext[None], event: AskUserRequestedEvent) -> None:
-        self.plugin.questions.setdefault(ctx.run_id, set()).add(event.request.id)
-        self.plugin.report()
+        self.status.questions.setdefault(ctx.run_id, set()).add(event.request.id)
+        self.status.report()
 
     @on_event(AskUserAnsweredEvent)
     async def _answered(self, ctx: RunContext[None], event: AskUserAnsweredEvent) -> None:
-        self.plugin.questions.get(ctx.run_id, set()).discard(event.request_id)
-        self.plugin.report()
+        self.status.questions.get(ctx.run_id, set()).discard(event.request_id)
+        self.status.report()
 
 
 class TerminalStatusPlugin(Plugin):
@@ -77,44 +107,24 @@ class TerminalStatusPlugin(Plugin):
 
     def __init__(self, host: PluginHost[None], settings: NoSettings) -> None:
         super().__init__(host, settings)
-        self.turns = 0
-        self.questions: dict[str | None, set[str]] = {}
-        """The open questions of each run, by run ID."""
-        self.at_rest = _IDLE
-        """What to report once no turn is open: `idle`, or how the last turn ended."""
-
-    def report(self) -> None:
-        """Report the session's current state."""
-        if any(self.questions.values()):
-            self._write(_BLOCKED)
-        elif self.turns:
-            self._write(_WORKING)
-        else:
-            self._write(self.at_rest)
-
-    def _write(self, report: str) -> None:
-        # Redirected output, and terminals that would print an escape sequence as text, get none.
-        # A session the terminal does not show prints nowhere.
-        console = self.host.console
-        if console.is_terminal and not console.is_dumb_terminal and not console.legacy_windows:
-            console.file.write(report)
-            console.file.flush()
+        self._status = _Status(console=host.console)
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
-        return (_Questions(self),)
+        return (_Questions(self._status),)
 
     async def on_session_start(self, event: SessionStart) -> None:
-        self.report()
+        self._status.report()
 
     async def on_turn_start(self, event: TurnStart) -> None:
-        self.turns += 1
-        self.report()
+        self._status.turns += 1
+        self._status.report()
 
     async def on_turn_end(self, event: TurnEnd) -> None:
-        self.turns = max(self.turns - 1, 0)
-        if not self.turns:
-            self.at_rest = _AT_REST[event.outcome]
-        self.report()
+        status = self._status
+        status.turns = max(status.turns - 1, 0)
+        if not status.turns:
+            status.at_rest = _AT_REST[event.outcome]
+        status.report()
 
     async def on_session_end(self, event: SessionEnd) -> None:
-        self._write(_status_report('clear'))
+        self._status.write(_status_report('clear'))

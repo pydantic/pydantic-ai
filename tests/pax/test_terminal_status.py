@@ -6,6 +6,7 @@ import json
 import re
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Literal
 
 import anyio
 import pytest
@@ -75,7 +76,9 @@ async def test_turn_outcomes(outcome: TurnOutcome, expected: dict[str, str]) -> 
 
 
 @pytest.mark.parametrize('where', ['redirected', 'dumb', 'legacy_windows'])
-async def test_no_reports_where_they_would_show_as_text(where: str, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_no_reports_where_they_would_show_as_text(
+    where: Literal['redirected', 'dumb', 'legacy_windows'], monkeypatch: pytest.MonkeyPatch
+) -> None:
     if where == 'dumb':
         monkeypatch.setenv('TERM', 'dumb')
     output = io.StringIO()
