@@ -489,7 +489,9 @@ A repository can pin settings for everyone who runs Pax inside it. Put a
 `.pax/settings.json` next to the code; Pax looks for one in the launch
 directory and each parent, stopping at the first directory that contains
 `.git`, and uses the nearest file it finds. Nothing is loaded from above the
-repository.
+repository. Pax still reads a `.clai/` folder, the folder's earlier name, in a
+directory without `.pax/`; after moving `mcp_servers.json` into `.pax/`, accept
+it again with `/mcp trust accept`.
 
 ```json
 {

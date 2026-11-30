@@ -467,10 +467,11 @@ BAD_PROJECT_FILES: list[dict[str, JsonValue]] = [
 ]
 
 
+@pytest.mark.parametrize('file', [PROJECT_FILE, Path('.clai') / 'settings.json'])
 @pytest.mark.parametrize('content', BAD_PROJECT_FILES)
-def test_bad_project_tables_fail_startup(tmp_path: Path, content: dict[str, JsonValue]) -> None:
-    (tmp_path / '.pax').mkdir()
-    (tmp_path / PROJECT_FILE).write_text(json.dumps(content))
+def test_bad_project_tables_fail_startup(tmp_path: Path, content: dict[str, JsonValue], file: Path) -> None:
+    (tmp_path / file).parent.mkdir()
+    (tmp_path / file).write_text(json.dumps(content))
     with pytest.raises(ValueError, match=r'settings\.json'):
         load_project_settings(tmp_path)
 
