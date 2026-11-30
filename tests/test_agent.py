@@ -6651,6 +6651,7 @@ def test_run_without_model():
 
 
 async def test_agent_name():
+    """Not a VCR test: the name comes from the calling frames, before any request is sent."""
     my_agent = Agent('test')
 
     assert my_agent.name is None
