@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import ClassVar, Literal
 
@@ -15,13 +16,19 @@ from ..providers import Provider
 from ..providers._cloudflare_http import send_request
 from ..providers.cloudflare import CloudflareProvider
 from ..settings import ModelSettings
-from . import _system_one
+from ..usage import RequestUsage
 from .decision import (
     DecisionModel,
     DecisionModelSettings,
+    DecisionQuestion,
     DecisionRequest,
     DecisionResponse,
+    _answer_fits,  # pyright: ignore[reportPrivateUsage]
     _wire,  # pyright: ignore[reportPrivateUsage]
+)
+from .system_one import (
+    _questions_adapter,  # pyright: ignore[reportPrivateUsage]
+    _SystemOneResponse,  # pyright: ignore[reportPrivateUsage]
 )
 
 __all__ = ('CloudflareClefModel', 'CloudflareClefModelName')
@@ -120,7 +127,7 @@ class CloudflareClefModel(DecisionModel[httpx2.AsyncClient]):
                 overrides = _extra_body_adapter.validate_python(extra_body)
                 body.update(overrides)
                 if 'questions' in overrides:
-                    questions = _system_one.questions_adapter.validate_python(body['questions'])
+                    questions = _questions_adapter.validate_python(body['questions'])
                 if 'images' in overrides:
                     image_count = len(_images_adapter.validate_python(body['images']))
             except (ValidationError, TypeError) as e:
@@ -153,21 +160,38 @@ class CloudflareClefModel(DecisionModel[httpx2.AsyncClient]):
             parsed = _response_adapter.validate_json(response.content)
         except ValidationError as e:
             raise UnexpectedModelBehavior(f'Invalid response from Cloudflare Workers AI: {e}', response.text) from e
-        result = _system_one.validate_response(
-            parsed.result,
-            questions,
-            api_name='Cloudflare Workers AI',
-            response_text=response.text,
-            provider_response_id=response.headers.get('cf-ai-req-id'),
+        return _decision_response(parsed.result, questions, question_names, response)
+
+
+def _decision_response(
+    result: _SystemOneResponse,
+    questions: Mapping[str, DecisionQuestion],
+    question_names: Mapping[str, str],
+    response: httpx2.Response,
+) -> DecisionResponse:
+    """Check each answer against the question it was asked as, then restore the caller's question names."""
+    if result.answers.keys() != questions.keys():
+        raise UnexpectedModelBehavior(
+            'Invalid response from Cloudflare Workers AI: answer names do not match the questions', response.text
         )
-        if question_names:
-            result.answers = {question_names[name]: answer for name, answer in result.answers.items()}
-        return result
+    for name, question in questions.items():
+        answer = result.answers[name]
+        if not _answer_fits(question, answer):
+            raise UnexpectedModelBehavior(
+                f'Invalid response from Cloudflare Workers AI: answer {name!r} does not match its question: {answer!r}',
+                response.text,
+            )
+    return DecisionResponse(
+        answers={question_names.get(name, name): answer for name, answer in result.answers.items()},
+        model_name=result.model,
+        usage=RequestUsage(input_tokens=result.usage.input_tokens, output_tokens=result.usage.output_tokens),
+        provider_response_id=response.headers.get('cf-ai-req-id'),
+    )
 
 
 @dataclass(kw_only=True)
 class _CloudflareResponse:
-    result: _system_one.Response
+    result: _SystemOneResponse
 
 
 _response_adapter = TypeAdapter(_CloudflareResponse)

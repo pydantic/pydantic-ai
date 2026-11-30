@@ -2,6 +2,7 @@ import os
 import re
 import warnings
 from copy import deepcopy
+from dataclasses import dataclass
 from importlib import import_module
 from unittest.mock import patch
 
@@ -35,6 +36,7 @@ from pydantic_ai.models import (
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.settings import ModelSettings
 
 from .._inline_snapshot import snapshot
 from ..conftest import legacy_retry_prompt_part, try_import
@@ -315,33 +317,33 @@ def test_infer_model_with_provider():
     [
         pytest.param('foobar', 'Unknown model: foobar', id='unqualified'),
         pytest.param(
-            'claude:sonnet-5',
-            "Unknown model: claude:sonnet-5. Did you mean 'anthropic:claude-sonnet-5'?",
+            'claude:sonnet-5-5',
+            "Unknown model: claude:sonnet-5-5. Did you mean 'anthropic:claude-sonnet-5-5'?",
             id='close-match',
         ),
         pytest.param(
-            'claude:potato-5',
-            "Unknown model: claude:potato-5. Did you mean 'anthropic:claude-sonnet-5'?",
+            'claude:potato-5-5',
+            "Unknown model: claude:potato-5-5. Did you mean 'anthropic:claude-sonnet-5-5'?",
             id='loose-match',
         ),
         pytest.param(
-            'anthropicc:claude-sonnet-5',
-            "Unknown model: anthropicc:claude-sonnet-5. Did you mean 'anthropic:claude-sonnet-5'?",
+            'anthropicc:claude-sonnet-5-5',
+            "Unknown model: anthropicc:claude-sonnet-5-5. Did you mean 'anthropic:claude-sonnet-5-5'?",
             id='provider-typo',
         ),
         pytest.param(
-            'unknown:claude-sonnet-5',
-            "Unknown model: unknown:claude-sonnet-5. Did you mean 'anthropic:claude-sonnet-5'?",
+            'unknown:claude-sonnet-5-5',
+            "Unknown model: unknown:claude-sonnet-5-5. Did you mean 'anthropic:claude-sonnet-5-5'?",
             id='known-model-name',
         ),
         pytest.param(
-            'anthropic-claude-sonnet-5',
-            "Unknown model: anthropic-claude-sonnet-5. Did you mean 'anthropic:claude-sonnet-5'?",
+            'anthropic-claude-sonnet-5-5',
+            "Unknown model: anthropic-claude-sonnet-5-5. Did you mean 'anthropic:claude-sonnet-5-5'?",
             id='missing-colon',
         ),
         pytest.param(
-            'openia:gpt-5.2',
-            "Unknown model: openia:gpt-5.2. Did you mean 'openai:gpt-5.2'?",
+            'openia:gpt-5.6-sol',
+            "Unknown model: openia:gpt-5.6-sol. Did you mean 'openai:gpt-5.6-sol'?",
             id='prefer-direct-provider',
         ),
         pytest.param('unknown:potato', 'Unknown model: unknown:potato', id='no-match'),
@@ -353,8 +355,8 @@ def test_infer_str_unknown(model_name: str, message: str):
 
 
 def test_agent_suggests_known_model_name():
-    with pytest.raises(UserError, match="Did you mean 'anthropic:claude-sonnet-5'"):
-        Agent('claude:sonnet-5')
+    with pytest.raises(UserError, match="Did you mean 'anthropic:claude-sonnet-5-5'"):
+        Agent('claude:sonnet-5-5')
 
 
 def test_infer_model_allows_unknown_name_for_known_provider():
@@ -548,6 +550,9 @@ def _request_parts(messages: list[ModelMessage]) -> list[list[tuple[str, object]
     ]
 
 
+HI_REF = 'pydantic-ai'
+
+
 @pytest.mark.parametrize(
     'supports_inline,messages,expected',
     [
@@ -648,7 +653,7 @@ def test_prepare_messages_system_prompt_wrapping(
 
 
 def test_prepare_messages_orders_tool_results_by_call():
-    """Results answering the preceding response's calls go out in call order; every other part keeps its slot."""
+    """Tool results go out first, those answering the preceding response's calls in call order; other parts follow."""
     messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content='go')]),
         ModelResponse(
@@ -674,14 +679,14 @@ def test_prepare_messages_orders_tool_results_by_call():
 
     assert _request_parts(prepared)[1] == [
         ('ToolReturnPart', 'A'),
-        (
-            'UserPromptPart',
-            "Your previous response failed the application's validation (this is automated feedback, not a message "
-            'from the user):\n<retry_feedback>\noutput invalid\n</retry_feedback>',
-        ),
         ('ToolReturnPart', 'bad args'),
         ('ToolReturnPart', 'Z'),
         ('ToolReturnPart', 'C'),
+        (
+            'UserPromptPart',
+            "Your previous response failed the application's validation (this is automated feedback, not a message "
+            'from the user):\n<pyai:retry_feedback>\noutput invalid\n</pyai:retry_feedback>',
+        ),
         ('UserPromptPart', 'file from c'),
     ]
     # Only the outgoing copy is reordered; the history keeps the order it was stored in.
@@ -907,3 +912,107 @@ def test_wrapper_model_deepcopy():
     assert copied.wrapped is not model.wrapped
     assert copied.model_name == 'test'
     assert copied.custom_output_text == 'wrapped'
+
+
+@dataclass(init=False)
+class _DataclassTestModel(TestModel):
+    """A user's dataclass subclass, which would generate its own `__eq__` and `__repr__` from its fields."""
+
+
+class _PlainModel(Model):
+    """A subclass that isn't a dataclass, so it has no fields to compare."""
+
+    async def request(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        raise NotImplementedError
+
+    @property
+    def model_name(self) -> str:
+        return 'plain'
+
+    @property
+    def system(self) -> str:
+        raise NotImplementedError
+
+
+@dataclass(eq=False)
+class _IdentityDataclassModel(_PlainModel):
+    """A `@dataclass(eq=False)` subclass, which keeps identity hashing."""
+
+    tag: str = 'model'
+
+
+class _OwnMethodsModel(_PlainModel):
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _OwnMethodsModel)
+
+    def __repr__(self) -> str:
+        return 'own repr'
+
+
+def test_models_that_differ_only_in_settings_or_profile_are_not_equal():
+    """`settings` and `profile` live on the `Model` base, outside the fields a dataclass subclass compares.
+
+    Not a VCR test: equality makes no request.
+    """
+    assert TestModel(settings={'temperature': 0.0}) != TestModel(settings={'temperature': 1.0})
+    assert TestModel(profile=ModelProfile(supports_tools=True)) != TestModel(profile=ModelProfile(supports_tools=False))
+    assert WrapperModel(TestModel(settings={'temperature': 0.0})) != WrapperModel(
+        TestModel(settings={'temperature': 1.0})
+    )
+    assert _DataclassTestModel(settings={'temperature': 0.0}) != _DataclassTestModel(settings={'temperature': 1.0})
+    assert TestModel(settings={'temperature': 0.0}) == TestModel(settings={'temperature': 0.0})
+    assert TestModel() != object()
+
+
+def test_a_model_without_dataclass_fields_compares_by_identity():
+    """Not a VCR test: equality and hashing make no request."""
+    model = _PlainModel()
+
+    assert model == model
+    assert model != _PlainModel()
+    assert {model: 'kept'}[model] == 'kept'
+
+    identity_dataclass = _IdentityDataclassModel()
+    assert identity_dataclass == identity_dataclass
+    assert identity_dataclass != _IdentityDataclassModel(), 'equal models must hash equal, and these hash by identity'
+
+
+def test_a_model_subclass_keeps_its_own_eq_and_repr():
+    """Not a VCR test: equality and `repr` make no request."""
+    assert _OwnMethodsModel() == _OwnMethodsModel()
+    assert repr(_OwnMethodsModel()) == 'own repr'
+
+
+def test_model_repr_shows_its_name_settings_and_profile():
+    """A provider adapter keeps its name and provider out of its dataclass fields' repr.
+
+    Not a VCR test: `repr` makes no request.
+    """
+    model = OpenAIChatModel('gpt-5', provider=openai.OpenAIProvider(api_key='x'), settings={'temperature': 1.0})
+
+    assert repr(model) == "OpenAIChatModel(model_name='gpt-5', settings={'temperature': 1.0})"
+    assert repr(TestModel(seed=1, profile=ModelProfile(supports_tools=False))) == (
+        "TestModel(model_name='test', call_tools='all', custom_output_text=None, custom_output_args=None, seed=1, "
+        "last_model_request_parameters=None, profile={'supports_tools': False})"
+    )
+    assert repr(_PlainModel()) == "_PlainModel(model_name='plain')"
+
+
+@dataclass(init=False)
+class _SelfReferencingModel(TestModel):
+    """A model whose field reaches back to it, as a routing model holding an agent built on it would."""
+
+    itself: Model | None = None
+
+
+def test_a_self_referencing_model_repr_does_not_recurse():
+    """Not a VCR test: `repr` makes no request."""
+    model = _SelfReferencingModel()
+    model.itself = model
+
+    assert repr(model).endswith('itself=...)')

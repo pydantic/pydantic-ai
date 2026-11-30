@@ -8,12 +8,23 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 import yaml
+from category_classify_opencode import TOOL_GUIDANCE, Classification
+from douwebot_opencode_run import OPENCODE_GO, ZAI
+from publish_douwebot_review import (
+    EARLIER_REVIEW_ATTRIBUTIONS,
+    REVIEW_ENGINES,
+    Finding,
+    ReviewEngine,
+    ReviewResult,
+    publication,
+)
 
 WORKFLOW = Path(__file__).parent.parent / 'workflows' / 'bots.yml'
+SETUP_TOOLS = Path(__file__).parent.parent / 'actions' / 'setup-douwebot-tools'
 APPROVAL_LABEL = 'douwebot:review-agent-config'
 REPOSITORY = 'pydantic/pydantic-ai'
 PR_NUMBER = '1234'
@@ -27,10 +38,19 @@ import sys
 
 args = sys.argv[1:]
 
+if args[:2] in (['pr', 'view'], ['pr', 'diff']):
+    with open(os.environ['FAKE_CALLS_OUT'], 'a') as handle:
+        handle.write(' '.join(args) + '\\n')
+    if args[1] == 'view':
+        sys.stdout.write(os.environ['FAKE_PR_VIEW'])
+    else:
+        sys.stdout.write(os.environ['FAKE_PR_FILES' if '--name-only' in args else 'FAKE_PR_DIFF'])
+    sys.exit(0)
+
 if args[:1] != ['api']:
     sys.exit('stub gh: unhandled command ' + repr(args))
 
-endpoint = args[1]
+endpoint = next(arg for arg in args[1:] if not arg.startswith('-'))
 with open(os.environ['FAKE_CALLS_OUT'], 'a') as handle:
     handle.write(endpoint + '\\n')
 
@@ -38,6 +58,10 @@ if '/collaborators/' in endpoint:
     if os.environ.get('FAKE_PERMISSION_ERROR') == '1':
         sys.exit('stub gh: permission API error')
     payload = json.dumps({'permission': os.environ['FAKE_PERMISSION']})
+elif '/reviews' in endpoint:
+    payload = os.environ['FAKE_REVIEWS']
+elif '/comments' in endpoint:
+    payload = os.environ['FAKE_COMMENTS']
 elif '/pulls/' in endpoint:
     if os.environ.get('FAKE_PULL_ERROR') == '1':
         sys.exit('stub gh: pull request API error')
@@ -139,6 +163,69 @@ def test_ordinary_douwebot_keeps_config_denial_and_author_exemption(tmp_path: Pa
     assert 'skipping agent-config guard' in exempt.stdout
 
 
+def _at_claude_fork_guard() -> dict[str, Any]:
+    workflow = yaml.safe_load(WORKFLOW.with_name('at-claude.yml').read_text(encoding='utf-8'))
+    steps = workflow['jobs']['at-claude-fork']['steps']
+    return next(step for step in steps if step.get('name') == 'Check for modified config files')
+
+
+def _path_matcher(step: dict[str, Any]) -> str:
+    match = re.search(r"grep -qiE '([^']+)'", step['run'])
+    assert match is not None
+    return match.group(1)
+
+
+def test_fork_at_claude_guard_matches_douwebot_guard():
+    """The `@claude` fork job and douwebot guard the same agent config paths."""
+    assert _path_matcher(_at_claude_fork_guard()) == _path_matcher(_step('Check for modified config files'))
+
+
+@pytest.mark.parametrize(
+    ('path', 'denied'),
+    [
+        ('pydantic_ai_slim/pydantic_ai/AGENTS.md', True),
+        ('CLAUDE.md', True),
+        ('CLAUDE.local.md', True),
+        ('.mcp.json', True),
+        ('.claude/settings.json', True),
+        ('.agents/skills/review/SKILL.md', True),
+        ('agent_docs/index.md', True),
+        ('pydantic_ai_slim/pydantic_ai/agent/__init__.py', False),
+    ],
+)
+def test_fork_at_claude_guard_denies_agent_config(tmp_path: Path, path: str, denied: bool):
+    """A fork author without write access cannot hand `@claude` a change to agent config."""
+    result, _ = _run_step(
+        _at_claude_fork_guard(),
+        tmp_path,
+        {'AUTHOR_PERMISSION': 'read', 'FAKE_DIFF': f'diff --git a/{path} b/{path}\n'},
+    )
+    assert result.returncode == (1 if denied else 0), f'stdout:\n{result.stdout}\nstderr:\n{result.stderr}'
+
+
+@pytest.mark.skipif(shutil.which('jq') is None, reason='the gh stub filters payloads with jq')
+@pytest.mark.parametrize(
+    ('overrides', 'allowed'),
+    [
+        ({'FAKE_PERMISSION': 'write'}, True),
+        ({'FAKE_PERMISSION': 'admin'}, True),
+        ({'FAKE_PERMISSION': 'read'}, False),
+        ({'FAKE_PERMISSION': 'write', 'SENDER_TYPE': 'Bot'}, False),
+        ({'FAKE_PERMISSION_ERROR': '1'}, False),
+    ],
+    ids=['write', 'admin', 'triage-or-read', 'app', 'api-error'],
+)
+def test_only_a_write_user_can_request_an_ordinary_review(
+    tmp_path: Path, overrides: dict[str, str], allowed: bool
+) -> None:
+    """Triage can add labels too, so the `douwebot` label counts only from a write user."""
+    guard = _step('Verify a maintainer requested the review')
+    assert guard['if'] == "github.event.label.name == 'douwebot'"
+    assert _workflow()['jobs']['douwebot-opencode']['steps'][0] == guard
+    result, _ = _run_step(guard, tmp_path, {'SENDER': 'maintainer', 'SENDER_TYPE': 'User', **overrides})
+    assert (result.returncode == 0) is allowed
+
+
 @pytest.mark.skipif(shutil.which('jq') is None, reason='the gh stub filters payloads with jq')
 @pytest.mark.parametrize('permission', ['write', 'admin'])
 def test_first_attempt_user_with_permission_can_review_current_labeled_head(tmp_path: Path, permission: str):
@@ -191,29 +278,56 @@ def test_invalid_approval_events_fail_closed(tmp_path: Path, overrides: dict[str
 def test_workflow_routes_events_and_cancellation_without_relying_on_label_presence():
     """Review, cancellation, cleanup, and label jobs follow their intended events."""
     workflow = _workflow()
-    trigger = workflow[True]['pull_request_target']
-    assert trigger['types'] == ['opened', 'synchronize', 'labeled', 'unlabeled']
+    trigger = workflow[True]['pull_request']
+    assert trigger['types'] == ['opened', 'synchronize', 'edited', 'labeled', 'unlabeled']
+    assert 'pull_request_target' not in workflow[True]
 
     jobs = workflow['jobs']
     review = jobs['review']
-    assert review['if'] == (
+    review_requested = (
         "github.event.action == 'labeled' && (github.event.label.name == 'douwebot' "
         "|| github.event.label.name == 'douwebot:review-agent-config')"
     )
-    assert jobs['size-label']['if'] == "github.event.action == 'opened' || github.event.action == 'synchronize'"
-    assert jobs['category-classify']['if'] == "github.event.action == 'opened' || github.event.action == 'synchronize'"
+    same_repository = 'github.event.pull_request.head.repo.full_name == github.repository'
+    assert jobs['prior-findings']['if'] == f'{same_repository} && {review_requested}'
+    assert review['needs'] == 'prior-findings'
+    assert review['if'] == (
+        f"!cancelled() && needs.prior-findings.outputs.review_url == '' && {same_repository} && {review_requested}"
+    )
+    assert jobs['trust']['if'] == (
+        f"{same_repository} && github.actor != 'dependabot[bot]' "
+        "&& (github.event.action == 'opened' || github.event.action == 'synchronize' "
+        "|| github.event.action == 'edited' "
+        "|| (github.event.action == 'labeled' && github.event.label.name == 'trusted:ci-run'))"
+    )
+    assert jobs['size-label']['needs'] == 'trust'
+    assert jobs['size-label']['if'] == "needs.trust.outputs.trusted == 'true'"
+    for name in ('category-classify', 'durable-exec-label'):
+        assert jobs[name]['needs'] == 'trust'
+        assert jobs[name]['if'] == "needs.trust.outputs.trusted == 'true' && github.event.action != 'edited'"
     assert workflow['concurrency']['group'] == (
-        "pr-bots-${{ github.event.pull_request.number }}${{ github.event.action == 'unlabeled' "
-        "&& github.event.label.name != 'douwebot:review-agent-config' "
+        "pr-bots-${{ github.event.pull_request.number }}${{ github.event.action == 'edited' && '-size' "
+        "|| ((github.event.action == 'labeled' "
+        "&& github.event.label.name != 'douwebot' && github.event.label.name != 'douwebot:review-agent-config') "
+        "|| (github.event.action == 'unlabeled' && github.event.label.name != 'douwebot:review-agent-config')) "
         "&& format('-noop-{0}', github.run_id) || '' }}"
     )
     assert "github.event.action == 'unlabeled'" in workflow['concurrency']['cancel-in-progress']
     assert APPROVAL_LABEL in workflow['concurrency']['cancel-in-progress']
 
     steps = review['steps']
-    cleanup = next(step for step in steps if step.get('name') == 'Remove douwebot label')
+    publish_review = jobs['publish-review']
+    assert review['permissions']['pull-requests'] == 'read'
+    assert publish_review['needs'] == ['prior-findings', 'review', 'douwebot-opencode']
+    assert publish_review['if'] == (
+        "always() && (needs.review.result != 'skipped' || needs.prior-findings.outputs.review_url != '')"
+    )
+    skipped = next(step for step in publish_review['steps'] if step.get('name') == 'Report skipped review')
+    assert skipped['if'] == "needs.prior-findings.outputs.review_url != ''"
+    assert publish_review['permissions']['pull-requests'] == 'write'
+    cleanup = next(step for step in publish_review['steps'] if step.get('name') == 'Remove douwebot label')
     assert cleanup['if'] == "always() && github.event.action == 'labeled' && github.event.label.name == 'douwebot'"
-    assert all(APPROVAL_LABEL not in step.get('run', '') for step in steps if step is cleanup)
+    assert APPROVAL_LABEL not in cleanup['run']
 
     claude_index = next(
         index for index, step in enumerate(steps) if step.get('uses', '').startswith('anthropics/claude-code-action@')
@@ -239,3 +353,375 @@ def test_reapplication_is_a_new_first_attempt_request(tmp_path: Path):
     assert first.returncode == 0
     assert reapplied.returncode == 0
     assert replayed.returncode == 1
+
+
+def test_workflow_only_publishes_the_successful_review() -> None:
+    """A fallback failure cannot publish the primary's missing result as an approval."""
+    jobs = _workflow()['jobs']
+    review = jobs['review']
+    fallback = jobs['douwebot-opencode']
+    publish = jobs['publish-review']
+    detector = next(step for step in review['steps'] if step.get('id') == 'usage-limit')
+    assert detector['if'] == "steps.review.outcome == 'failure'"
+    assert 'contents/.github/scripts/douwebot_usage_limit.py?ref=${TRUSTED_REF}' in detector['run']
+    assert 'pip install' not in detector['run']
+    assert 'python3 -I "$RUNNER_TEMP/douwebot_usage_limit.py"' in detector['run']
+    assert detector['env']['TRUSTED_REF'] == '${{ github.event.repository.default_branch }}'
+    assert fallback['needs'] == 'review'
+    assert fallback['if'] == "needs.review.result == 'success' && needs.review.outputs.fallback == 'true'"
+    assert 'douwebot-opencode' in publish['needs']
+    publish_step = next(step for step in publish['steps'] if step.get('id') == 'publish')
+    assert "needs.douwebot-opencode.result == 'success'" in publish_step['if']
+    assert 'needs.douwebot-opencode.outputs.result' in publish_step['env']['REVIEW_RESULT']
+    assert (
+        publish_step['env']['REVIEW_ENGINE']
+        == "${{ needs.review.outputs.fallback != 'true' && 'claude' || needs.douwebot-opencode.outputs.engine }}"
+    )
+    assert fallback['outputs']['engine'] == '${{ steps.opencode.outputs.engine }}'
+    opencode = next(step for step in fallback['steps'] if step.get('id') == 'opencode')
+    assert opencode['run'].endswith('python3 .github/scripts/douwebot_opencode_run.py\n')
+    claude = next(step for step in review['steps'] if step.get('id') == 'review')
+    assert '--model claude-opus-5-5[1m]' in claude['with']['claude_args']
+    assert 'claude-opus-5-5' in REVIEW_ENGINES['claude']
+    assert 'DEEPINFRA_API_KEY' not in opencode['env']
+    for provider in (OPENCODE_GO, ZAI):
+        assert opencode['env'][provider.secret_variable] == f'${{{{ secrets.{provider.secret_variable} }}}}'
+        assert REVIEW_ENGINES[provider.review_engine] == f'Reviewer: OpenCode ({provider.model})'
+
+
+def test_category_classify_falls_back_to_opencode_only_on_a_usage_limit() -> None:
+    """Only a subscription-limit rejection reruns the classification, and either job's category is applied."""
+    jobs = _workflow()['jobs']
+    classify = jobs['category-classify']
+    fallback = jobs['category-classify-opencode']
+    apply = jobs['category-apply']
+    steps = {step.get('id'): step for step in classify['steps']}
+    review_detector = next(step for step in jobs['review']['steps'] if step.get('id') == 'usage-limit')
+    assert steps['classify']['continue-on-error'] is True
+    assert steps['usage-limit']['if'] == "steps.classify.outcome == 'failure'"
+    assert steps['usage-limit']['run'] == review_detector['run']
+    assert steps['usage-limit']['env'] == {
+        **review_detector['env'],
+        'EXECUTION_FILE': '${{ steps.classify.outputs.execution_file }}',
+    }
+    assert steps['extract']['if'] == "steps.classify.outcome == 'success'"
+    assert classify['outputs']['fallback'] == '${{ steps.usage-limit.outputs.fallback }}'
+
+    assert fallback['needs'] == 'category-classify'
+    assert fallback['if'] == (
+        "needs.category-classify.result == 'success' && needs.category-classify.outputs.fallback == 'true'"
+    )
+    assert fallback['permissions'] == {'contents': 'read', 'pull-requests': 'read'}
+    assert fallback['outputs']['category'] == '${{ steps.classify.outputs.category }}'
+    opencode = next(step for step in fallback['steps'] if step.get('id') == 'classify')
+    assert opencode['run'].endswith('python3 .github/scripts/category_classify_opencode.py\n')
+    assert opencode['env']['CLASSIFY_PROMPT'] == steps['classify']['with']['prompt']
+    assert 'GH_TOKEN' not in opencode['env']
+    assert 'DEEPINFRA_API_KEY' not in opencode['env']
+    for provider in (OPENCODE_GO, ZAI):
+        assert opencode['env'][provider.secret_variable] == f'${{{{ secrets.{provider.secret_variable} }}}}'
+
+    assert apply['needs'] == ['category-classify', 'category-classify-opencode']
+    assert apply['if'].startswith('!cancelled() && ')
+    [apply_step] = apply['steps']
+    assert apply_step['env']['CLASSIFIED_CATEGORY'] == (
+        '${{ needs.category-classify.outputs.category || needs.category-classify-opencode.outputs.category }}'
+    )
+    allowed = re.search(r'ALLOWED="([^"]*)"', apply_step['run'])
+    assert allowed is not None
+    assert tuple(allowed[1].split()) == get_args(Classification.model_fields['category'].annotation)
+
+
+@pytest.mark.parametrize(
+    ('labels', 'has_label'),
+    [
+        pytest.param('size: S\nbug:unreleased\n', 'true', id='bug-unreleased'),
+        pytest.param('bug\n', 'true', id='bug'),
+        pytest.param('size: S\npkg:core\n', 'false', id='no-category'),
+    ],
+)
+def test_category_classify_skips_only_a_pr_that_has_a_category(tmp_path: Path, labels: str, has_label: str):
+    """A PR that already has a category, `bug:unreleased` included, is not classified, so `bug` never joins it."""
+    step = next(step for step in _workflow()['jobs']['category-classify']['steps'] if step.get('id') == 'check-label')
+    step = {**step, 'run': step['run'].replace('${{ github.event.pull_request.number }}', PR_NUMBER)}
+    output = tmp_path / 'github-output'
+    result, calls = _run_step(step, tmp_path / 'step', {'GITHUB_OUTPUT': str(output), 'FAKE_PR_VIEW': labels})
+    assert result.returncode == 0, result.stderr
+    assert calls == [f'pr view {PR_NUMBER} --repo {REPOSITORY} --json labels --jq .labels[].name']
+    assert output.read_text(encoding='utf-8') == f'has_label={has_label}\n'
+
+
+def test_bug_unreleased_is_left_out_of_release_notes_and_classifier_choices():
+    """Release notes skip `bug:unreleased`, and the classifier, which cannot see which release shipped a defect, never picks it."""
+    release = yaml.safe_load((WORKFLOW.parent.parent / 'release.yml').read_text(encoding='utf-8'))
+    assert 'bug:unreleased' in release['changelog']['exclude']['labels']
+    assert 'bug:unreleased' not in get_args(Classification.model_fields['category'].annotation)
+    steps = {step.get('id'): step for step in _workflow()['jobs']['category-classify']['steps']}
+    assert 'unreleased' not in steps['classify']['with']['prompt']
+    allowed = re.search(r'ALLOWED="([^"]*)"', steps['extract']['run'])
+    assert allowed is not None
+    assert tuple(allowed[1].split()) == get_args(Classification.model_fields['category'].annotation)
+
+
+@pytest.mark.parametrize(
+    ('changed', 'fetches_diff'),
+    [
+        pytest.param('README.md\n', False, id='no-pyproject'),
+        pytest.param('README.md\npydantic_ai_slim/pyproject.toml\n', True, id='pyproject'),
+    ],
+)
+def test_category_prefetch_saves_the_files_the_classifier_reads(tmp_path: Path, changed: str, fetches_diff: bool):
+    """The prefetch writes each `gh` command's output under the name the OpenCode prompt gives it."""
+    step = next(
+        step
+        for step in _workflow()['jobs']['category-classify-opencode']['steps']
+        if step['name'] == 'Prefetch PR context'
+    )
+    runner_temp = tmp_path / 'runner-temp'
+    runner_temp.mkdir()
+    diff = 'diff --git a/pydantic_ai_slim/pyproject.toml b/pydantic_ai_slim/pyproject.toml\n'
+    result, calls = _run_step(
+        step,
+        tmp_path / 'step',
+        {
+            'RUNNER_TEMP': str(runner_temp),
+            'REPO': REPOSITORY,
+            'FAKE_PR_VIEW': 'title:\tFix a crash\n',
+            'FAKE_PR_FILES': changed,
+            'FAKE_PR_DIFF': diff,
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    expected = {'pr-view.txt': 'title:\tFix a crash\n', 'changed-files.txt': changed}
+    if fetches_diff:
+        expected['pr.diff'] = diff
+    context = runner_temp / 'category-context'
+    assert {path.name: path.read_text(encoding='utf-8') for path in context.iterdir()} == expected
+    for name in [*expected, 'pr.diff']:
+        assert f'`{name}`' in TOOL_GUIDANCE
+    assert calls == [
+        f'pr view {PR_NUMBER} --repo {REPOSITORY}',
+        f'pr diff {PR_NUMBER} --repo {REPOSITORY} --name-only',
+        *([f'pr diff {PR_NUMBER} --repo {REPOSITORY}'] if fetches_diff else []),
+    ]
+
+
+REVIEWED_HEAD = 'a' * 40
+FINDING = Finding(path='a.py', line=1, side='RIGHT', body='Rename this.')
+
+
+def _douwebot_review(
+    review_id: int,
+    state: str,
+    result: ReviewResult,
+    *,
+    head: str = REVIEWED_HEAD,
+    inline: bool = True,
+    engine: ReviewEngine | None = None,
+) -> dict[str, Any]:
+    """A review as the trusted publisher posts it, so the skip filter follows the publisher's wording."""
+    return {
+        'id': review_id,
+        'user': {'login': 'github-actions[bot]', 'type': 'Bot'},
+        'commit_id': REVIEWED_HEAD,
+        'state': state,
+        'html_url': f'review-{review_id}',
+        'body': json.loads(publication(result, head, 7, inline=inline, engine=engine))['body'],
+    }
+
+
+@pytest.mark.skipif(shutil.which('jq') is None, reason='the prior-findings step filters reviews with jq')
+@pytest.mark.parametrize(
+    ('review', 'commented', 'expected'),
+    [
+        pytest.param(
+            _douwebot_review(1, 'APPROVED', ReviewResult(verdict='APPROVE', comments=[], discussion='')),
+            False,
+            '',
+            id='clean-approval',
+        ),
+        pytest.param(
+            _douwebot_review(
+                10, 'APPROVED', ReviewResult(verdict='APPROVE', comments=[], discussion=''), engine='claude'
+            ),
+            False,
+            '',
+            id='clean-claude',
+        ),
+        pytest.param(
+            _douwebot_review(
+                11, 'APPROVED', ReviewResult(verdict='APPROVE', comments=[], discussion=''), engine='opencode'
+            ),
+            False,
+            '',
+            id='clean-opencode',
+        ),
+        pytest.param(
+            _douwebot_review(
+                14, 'APPROVED', ReviewResult(verdict='APPROVE', comments=[], discussion=''), engine='opencode-deepinfra'
+            ),
+            False,
+            '',
+            id='clean-opencode-deepinfra',
+        ),
+        pytest.param(
+            _douwebot_review(
+                15, 'APPROVED', ReviewResult(verdict='APPROVE', comments=[], discussion=''), engine='opencode-zai'
+            ),
+            False,
+            '',
+            id='clean-opencode-zai',
+        ),
+        pytest.param(
+            (
+                zai := _douwebot_review(
+                    16, 'APPROVED', ReviewResult(verdict='APPROVE', comments=[], discussion=''), engine='opencode-zai'
+                )
+            )
+            | {
+                'body': zai['body'].replace(
+                    REVIEW_ENGINES['opencode-zai'], EARLIER_REVIEW_ATTRIBUTIONS['opencode-zai'][0]
+                )
+            },
+            False,
+            '',
+            id='clean-opencode-zai-on-an-earlier-model',
+        ),
+        pytest.param(
+            _douwebot_review(
+                12,
+                'APPROVED',
+                ReviewResult(verdict='APPROVE', comments=[], discussion='Reviewer: Claude Code (claude-opus-5-5)'),
+            ),
+            False,
+            'review-12',
+            id='legacy-discussion-is-not-attribution',
+        ),
+        pytest.param(
+            _douwebot_review(
+                13,
+                'APPROVED',
+                ReviewResult(verdict='APPROVE', comments=[], discussion='Reviewer: Claude Code (claude-opus-5-5)'),
+                engine='claude',
+            ),
+            False,
+            'review-13',
+            id='engine-line-in-discussion-is-still-a-finding',
+        ),
+        pytest.param(
+            _douwebot_review(2, 'APPROVED', ReviewResult(verdict='APPROVE', comments=[FINDING], discussion='')),
+            True,
+            'review-2',
+            id='optional-inline',
+        ),
+        pytest.param(
+            _douwebot_review(3, 'APPROVED', ReviewResult(verdict='APPROVE', comments=[], discussion='Consider X.')),
+            False,
+            'review-3',
+            id='discussion',
+        ),
+        pytest.param(
+            _douwebot_review(
+                4, 'CHANGES_REQUESTED', ReviewResult(verdict='REQUEST_CHANGES', comments=[], discussion='')
+            ),
+            False,
+            '',
+            id='request-changes-without-findings-on-head',
+        ),
+        pytest.param(
+            _douwebot_review(
+                5, 'COMMENTED', ReviewResult(verdict='INCOMPLETE', comments=[FINDING], discussion='Could not read X.')
+            ),
+            True,
+            '',
+            id='incomplete',
+        ),
+        pytest.param(
+            _douwebot_review(
+                6, 'DISMISSED', ReviewResult(verdict='REQUEST_CHANGES', comments=[FINDING], discussion='')
+            ),
+            True,
+            'review-6',
+            id='dismissed',
+        ),
+        pytest.param(
+            _douwebot_review(
+                7,
+                'CHANGES_REQUESTED',
+                ReviewResult(verdict='REQUEST_CHANGES', comments=[FINDING], discussion=''),
+                inline=False,
+            ),
+            False,
+            'review-7',
+            id='body-findings-after-422',
+        ),
+        pytest.param(
+            _douwebot_review(
+                8,
+                'CHANGES_REQUESTED',
+                ReviewResult(verdict='REQUEST_CHANGES', comments=[FINDING], discussion=''),
+                head='b' * 40,
+            ),
+            True,
+            '',
+            id='another-head',
+        ),
+        pytest.param(
+            {
+                'id': 9,
+                'user': {'login': 'maintainer', 'type': 'User'},
+                'commit_id': REVIEWED_HEAD,
+                'state': 'CHANGES_REQUESTED',
+                'html_url': 'review-9',
+                'body': 'Please rename this.',
+            },
+            True,
+            '',
+            id='human-review',
+        ),
+    ],
+)
+def test_prior_findings_skip_only_heads_that_already_have_douwebot_findings(
+    tmp_path: Path, review: dict[str, Any], commented: bool, expected: str
+):
+    """A head with douwebot findings cannot pass the gate, so only those heads skip a re-review."""
+    step = _workflow()['jobs']['prior-findings']['steps'][0]
+    comments = [{'pull_request_review_id': review['id']}] if commented else []
+    output = tmp_path / 'github-output'
+
+    result, _ = _run_step(
+        step,
+        tmp_path,
+        {
+            'FAKE_REVIEWS': json.dumps([[review]]),
+            'FAKE_COMMENTS': json.dumps([comments]),
+            'HEAD_SHA': REVIEWED_HEAD,
+            'REPO': REPOSITORY,
+            'RUNNER_TEMP': str(tmp_path),
+            'GITHUB_OUTPUT': str(output),
+        },
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert output.read_text(encoding='utf-8') == f'review_url={expected}\n'
+
+
+def test_setup_douwebot_tools_installs_opencode_from_its_lockfile():
+    """Every install gets the OpenCode build that `package-lock.json` pins, and a lockfile change misses the cache."""
+    steps = {step['name']: step for step in yaml.safe_load((SETUP_TOOLS / 'action.yml').read_text())['runs']['steps']}
+    install = steps['Install fallback tools on cache miss']['run']
+    assert not any(line.lstrip().startswith('npm install') for line in install.splitlines())
+    assert 'cp "$GITHUB_ACTION_PATH/package.json" "$GITHUB_ACTION_PATH/package-lock.json" "$tools/opencode/"' in install
+    assert 'npm ci --prefix "$tools/opencode" --ignore-scripts' in install
+    assert 'ln -f "$opencode/cli-linux-x64/bin/opencode" "$opencode/cli/bin/opencode.exe"' in install
+    assert "'.github/actions/setup-douwebot-tools/package-lock.json'" in steps['Restore fallback tools']['with']['key']
+
+    manifest = json.loads((SETUP_TOOLS / 'package.json').read_text())
+    lock = json.loads((SETUP_TOOLS / 'package-lock.json').read_text())
+    assert lock['packages']['']['dependencies'] == manifest['dependencies']
+    locked = {path: entry for path, entry in lock['packages'].items() if path}
+    for path, entry in locked.items():
+        assert entry['resolved'].startswith('https://registry.npmjs.org/'), path
+        assert entry['integrity'].startswith('sha512-'), path
+    version = manifest['dependencies']['@opencode/cli']
+    assert locked['node_modules/@opencode/cli']['version'] == locked['node_modules/@opencode/cli-linux-x64']['version'] == version

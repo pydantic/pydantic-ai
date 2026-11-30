@@ -60,6 +60,7 @@ Skip `CLAUDE.local.md` entirely; it is per-worktree state with no policy-base co
 - `agent_docs/pydantic-ai-slim.md` (**Ownership** section) and `pydantic_ai_slim/pydantic_ai/native_tools/AGENTS.md` for the affected feature group
 - `pydantic_ai_slim/pydantic_ai/{profiles,providers,models}/AGENTS.md`, `pydantic_ai_slim/pydantic_ai/AGENTS.md`, and the **Design Rules** section of `agent_docs/pydantic-ai-slim.md` for layer ownership
 - the root `CLAUDE.md` / `AGENTS.md` ethos ("channel your inner Samuel Colvin") and `agent_docs/index.md` for review tells
+- [pushing-commits-to-the-repo](../pushing-commits-to-the-repo/SKILL.md) for the PR lifecycle after implementation
 
 On a contribution you did not author, read the repository instructions above — `CLAUDE.md` /
 `AGENTS.md`, every directory `AGENTS.md`, and everything under `agent_docs/` — from a policy-base
@@ -76,10 +77,16 @@ BASE_REF_NAME=$(gh pr view "$PR_NUMBER" --json baseRefName -q .baseRefName)
 [ -n "$BASE_REF_NAME" ] || { echo "no base ref; stop"; exit 1; }
 git fetch upstream "$BASE_REF_NAME" || git fetch origin "$BASE_REF_NAME"
 POLICY_BASE_DIR="$(mktemp -d)/policy-base"
-git worktree add --detach "$POLICY_BASE_DIR" "$(git rev-parse FETCH_HEAD)"
+slimtree new --detach "$(git rev-parse FETCH_HEAD)" --path "$POLICY_BASE_DIR"
 # ... complete the workflow below, launching subagents from "$POLICY_BASE_DIR" ...
-git worktree remove --force "$POLICY_BASE_DIR"
+slimtree rm --force --no-archive "$POLICY_BASE_DIR"
 ```
+
+Use [slimtree](https://pypi.org/project/slimtree/) 0.4.0 or later when it is installed: it checks
+out the commit without a second copy of the files. slimtree is optional. Without it, or when
+`slimtree new` fails, run `git worktree add --detach "$POLICY_BASE_DIR" "$(git rev-parse FETCH_HEAD)"`,
+and remove the policy base with `git worktree remove --force "$POLICY_BASE_DIR"`. Remove the policy
+base with the tool that made it.
 
 The branch-context files and `CLAUDE.local.md` have no policy-base version — they are per-worktree
 state that lives on no branch. Read the branch-context files as the local notes they are, and do not
@@ -100,7 +107,7 @@ If the investigation spans multiple surfaces or subagents, create a short workin
 Use `gh` for GitHub context.
 
 ```bash
-gh pr view <PR> --json number,title,url,state,body,author,headRepository,headRepositoryOwner,headRefName,maintainerCanModify,baseRefName,comments,reviews,closingIssuesReferences
+gh pr view <PR> --json number,title,url,state,body,author,headRepository,headRepositoryOwner,headRefName,baseRefName,comments,reviews,closingIssuesReferences
 ```
 
 Read linked issues, PR comments, review threads, and CI context. If the work item is an issue with no PR, inspect the linked branch or proposed patch if one exists.
@@ -109,10 +116,9 @@ For fork PRs, record:
 
 - `headRepository.nameWithOwner`
 - `headRefName`
-- `maintainerCanModify`
 - whether a plain `git push` targets the actual PR branch
 
-Never force push. If updating a contributor PR and `maintainerCanModify` allows it, push to the contributor's PR branch. If not, create a separate branch and report the limitation.
+For contributor PRs, follow [adopt-pr](../adopt-pr/SKILL.md) for push targeting and access failures.
 
 ### 3. Reconstruct The Pain Point
 
@@ -202,8 +208,6 @@ PYRIGHT_PYTHON_IGNORE_WARNINGS=1 uv run pyright <changed-file.py>
 
 Escalate to broader checks only when the blast radius warrants it.
 
-After code changes, run `/review-branch` unless the change is documentation-only or the user explicitly asks for a narrower pass.
-
 ### 9. Communicate And Push
 
 Before pushing, verify the remote target:
@@ -213,6 +217,9 @@ git remote -v
 git branch -vv
 git status --short --branch
 ```
+
+Follow [pushing-commits-to-the-repo](../pushing-commits-to-the-repo/SKILL.md) through review,
+push, current-head checks, feedback, and final metadata. That skill owns review selection.
 
 If posting a GitHub comment, summarize:
 

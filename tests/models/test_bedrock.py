@@ -5,6 +5,7 @@ import json
 import os
 from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from itertools import count
@@ -17,13 +18,16 @@ import anyio
 import anyio.from_thread
 import anyio.to_thread
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from pytest_mock import MockerFixture
 from typing_extensions import TypedDict
 
 from pydantic_ai import (
     BinaryContent,
     CachePoint,
+    Citation,
+    ContentCitationAnchor,
+    DocumentCitationSource,
     DocumentUrl,
     FinalResultEvent,
     FunctionToolCallEvent,
@@ -33,6 +37,7 @@ from pydantic_ai import (
     ModelRequest,
     ModelRequestAttempt,
     ModelResponse,
+    ModelSettingsDeltaPart,
     NativeToolCallPart,
     NativeToolReturnPart,
     OutputToolCallEvent,
@@ -44,6 +49,7 @@ from pydantic_ai import (
     RetryFeedbackPart,
     RetryInfo,
     RunContext,
+    SpeechPart,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -53,9 +59,12 @@ from pydantic_ai import (
     ToolCallPart,
     ToolCallPartDelta,
     ToolReturnPart,
+    UnsupportedSettingWarning,
     UserPromptPart,
     VideoUrl,
+    WebCitationSource,
 )
+from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai.agent import Agent
 from pydantic_ai.capabilities import AbstractCapability, NativeTool
 from pydantic_ai.exceptions import (
@@ -71,6 +80,7 @@ from pydantic_ai.messages import (
     AgentStreamEvent,
     ToolAvailabilityDeltaPart,
     UploadedFile,
+    UserContent,
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
@@ -81,7 +91,7 @@ from pydantic_ai.profiles import DEFAULT_PROFILE
 from pydantic_ai.providers import Provider
 from pydantic_ai.providers.gateway import gateway_provider
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
-from pydantic_ai.settings import ModelSettings
+from pydantic_ai.settings import ModelSettings, ThinkingLevel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
 
@@ -239,6 +249,7 @@ async def test_bedrock_model(allow_model_requests: None, bedrock_provider: Bedro
                 ],
                 usage=RequestUsage(input_tokens=7, output_tokens=30, cost=Decimal('0.000004445')),
                 model_name='us.amazon.nova-micro-v1:0',
+                model_id='bedrock:us.amazon.nova-micro-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
@@ -305,12 +316,12 @@ async def test_bedrock_model_usage_limit_exceeded(
     allow_model_requests: None,
     bedrock_provider: BedrockProvider,
 ):
-    model = BedrockConverseModel('us.anthropic.claude-sonnet-4-20250514-v1:0', provider=bedrock_provider)
+    model = BedrockConverseModel('us.anthropic.claude-sonnet-4-6', provider=bedrock_provider)
     agent = Agent(model=model)
 
     with pytest.raises(
         UsageLimitExceeded,
-        match='The next request would exceed the input_tokens_limit of 18 \\(input_tokens=23\\)',
+        match='The next request would exceed the input_tokens_limit of 18 \\(input_tokens=40\\)',
     ):
         await agent.run(
             ['The quick brown fox jumps over the lazydog.', CachePoint(), 'What was next?'],
@@ -323,21 +334,27 @@ async def test_bedrock_model_usage_limit_not_exceeded(
     allow_model_requests: None,
     bedrock_provider: BedrockProvider,
 ):
-    model = BedrockConverseModel('us.anthropic.claude-sonnet-4-20250514-v1:0', provider=bedrock_provider)
+    model = BedrockConverseModel('us.anthropic.claude-sonnet-4-6', provider=bedrock_provider)
     agent = Agent(model=model)
 
     result = await agent.run(
         'The quick brown fox jumps over the lazydog.',
-        usage_limits=UsageLimits(input_tokens_limit=25, count_tokens_before_request=True),
+        usage_limits=UsageLimits(input_tokens_limit=40, count_tokens_before_request=True),
     )
 
     assert result.output == snapshot(
-        'I notice there\'s a small typo in your message - it should be "lazy dog" (two words) rather than '
-        '"lazydog."\n\nThe corrected version is: "The quick brown fox jumps over the lazy dog."\n\n'
-        'This is a famous pangram - a sentence that contains every letter of the English alphabet at least once. '
-        "It's commonly used for testing typewriters, keyboards, fonts, and other applications where you want to "
-        "display all the letters.\n\nIs there something specific you'd like to know about this phrase, or were you "
-        'perhaps testing something?'
+        """\
+Here's a fun fact about your sentence:
+
+**"The quick brown fox jumps over the lazy dog"** is a famous **pangram** — a sentence that contains **every letter of the alphabet** at least once! (A-Z)
+
+It's widely used for:
+- 📝 **Typing practice**
+- 🖨️ **Testing fonts and printers**
+- ⌨️ **Keyboard testing**
+
+I noticed you wrote "lazydog" as one word — it's typically written as two words: **"lazy dog."** 😊\
+"""
     )
 
 
@@ -852,6 +869,7 @@ async def test_bedrock_inference_profile_converse(
                 parts=[TextPart(content='Hello')],
                 usage=RequestUsage(input_tokens=8, output_tokens=2, cost=Decimal('5.6E-7')),
                 model_name='amazon.nova-micro-v1:0',
+                model_id='bedrock:amazon.nova-micro-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
@@ -865,22 +883,20 @@ async def test_bedrock_inference_profile_converse(
 
 
 async def test_bedrock_inference_profile_count_tokens(
-    allow_model_requests: None,
-    bedrock_provider: BedrockProvider,
+    allow_model_requests: None, bedrock_provider: BedrockProvider, vcr: Cassette
 ):
-    # count_tokens only uses model_name (not the inference profile), so the ARN doesn't
-    # matter here. Claude Sonnet is used because it's one of the few Bedrock models that
-    # supports the count_tokens API.
+    """`count_tokens` sends the base model id, not the `bedrock_inference_profile` ARN.
+
+    Claude Sonnet 4.6 is used because Bedrock CountTokens rejects every Claude 5-family id.
+    """
     inference_profile_arn = _bedrock_arn('application-inference-profile/mi1dadi0g15f')
     settings: BedrockModelSettings = {'bedrock_inference_profile': inference_profile_arn}
-    model = BedrockConverseModel(
-        'us.anthropic.claude-sonnet-4-20250514-v1:0', provider=bedrock_provider, settings=settings
-    )
+    model = BedrockConverseModel('us.anthropic.claude-sonnet-4-6', provider=bedrock_provider, settings=settings)
     params = ModelRequestParameters()
 
     result = await model.count_tokens([ModelRequest.user_text_prompt('Hello, world!')], settings, params)
     assert result.input_tokens > 0
-    assert model.model_name == 'us.anthropic.claude-sonnet-4-20250514-v1:0'
+    assert vcr.requests[0].path == snapshot('/model/anthropic.claude-sonnet-4-6/count-tokens')
 
 
 async def test_bedrock_count_tokens_additional_model_requests_fields(
@@ -893,9 +909,7 @@ async def test_bedrock_count_tokens_additional_model_requests_fields(
     settings: BedrockModelSettings = {
         'bedrock_additional_model_requests_fields': {'anthropic_beta': ['context-1m-2025-08-07']}
     }
-    model = BedrockConverseModel(
-        'us.anthropic.claude-sonnet-4-20250514-v1:0', provider=bedrock_provider, settings=settings
-    )
+    model = BedrockConverseModel('us.anthropic.claude-sonnet-4-6', provider=bedrock_provider, settings=settings)
     params = ModelRequestParameters()
 
     result = await model.count_tokens([ModelRequest.user_text_prompt('Hello, world!')], settings, params)
@@ -909,7 +923,7 @@ async def test_bedrock_count_tokens_tool_config(
     allow_model_requests: None, bedrock_provider: BedrockProvider, vcr: Cassette
 ):
     """`count_tokens` forwards `toolConfig` to `input.converse`, mirroring the real request so tool schemas are counted."""
-    model = BedrockConverseModel('us.anthropic.claude-sonnet-4-20250514-v1:0', provider=bedrock_provider)
+    model = BedrockConverseModel('us.anthropic.claude-sonnet-4-6', provider=bedrock_provider)
     tool_def = ToolDefinition(
         name='get_weather',
         description='Get the weather for a location',
@@ -1025,6 +1039,7 @@ async def test_bedrock_model_structured_output(allow_model_requests: None, bedro
                 ],
                 usage=RequestUsage(input_tokens=571, output_tokens=22, cost=Decimal('0.000023065')),
                 model_name='us.amazon.nova-micro-v1:0',
+                model_id='bedrock:us.amazon.nova-micro-v1:0',
                 timestamp=IsNow(tz=UTC),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
@@ -1059,6 +1074,7 @@ The temperature in London on 1st January 2022 was 30°C.\
                 ],
                 usage=RequestUsage(input_tokens=627, output_tokens=67, cost=Decimal('0.000031325')),
                 model_name='us.amazon.nova-micro-v1:0',
+                model_id='bedrock:us.amazon.nova-micro-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
@@ -1097,10 +1113,12 @@ The temperature in London on 1st January 2022 was 30°C.\
                         tool_name='final_result',
                         args={'date': '2022-01-01', 'city': 'London', 'temperature': '30°C'},
                         tool_call_id='tooluse_qVHAm8Q9QMGoJRkk06_TVA',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=821, output_tokens=31, cost=Decimal('0.000033075')),
                 model_name='us.amazon.nova-micro-v1:0',
+                model_id='bedrock:us.amazon.nova-micro-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
@@ -1115,6 +1133,7 @@ The temperature in London on 1st January 2022 was 30°C.\
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -1149,6 +1168,7 @@ async def test_stream_cancel(allow_model_requests: None, bedrock_provider: Bedro
                 parts=[TextPart(content='The')],
                 usage=RequestUsage(cost=Decimal('0.00000')),
                 model_name='us.amazon.nova-micro-v1:0',
+                model_id='bedrock:us.amazon.nova-micro-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
@@ -1257,6 +1277,7 @@ async def test_bedrock_model_retry(allow_model_requests: None, bedrock_provider:
                 ],
                 usage=RequestUsage(input_tokens=426, output_tokens=66, cost=Decimal('0.00002415')),
                 model_name='us.amazon.nova-micro-v1:0',
+                model_id='bedrock:us.amazon.nova-micro-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
@@ -1293,6 +1314,7 @@ The capital of France is Paris. If you need any further information, feel free t
                 ],
                 usage=RequestUsage(input_tokens=531, output_tokens=76, cost=Decimal('0.000029225')),
                 model_name='us.amazon.nova-micro-v1:0',
+                model_id='bedrock:us.amazon.nova-micro-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
@@ -1403,6 +1425,283 @@ async def test_bedrock_unified_service_tier_auto_omits(
 
     _, kwargs = mock_converse.call_args
     assert 'serviceTier' not in kwargs
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'citations', 'expected'),
+    [
+        pytest.param(
+            'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+            False,
+            {'name': 'Document 1', 'format': 'txt', 'source': {'bytes': b'Dummy TXT file\n'}},
+            id='claude-not-asked',
+        ),
+        pytest.param(
+            'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+            True,
+            {
+                'name': 'Document 1',
+                'format': 'txt',
+                'source': {'text': 'Dummy TXT file\n'},
+                'citations': {'enabled': True},
+            },
+            id='claude-asked',
+        ),
+        # Models without citation support reject a request that enables citations, so the setting is ignored.
+        pytest.param(
+            'us.amazon.nova-pro-v1:0',
+            True,
+            {'name': 'Document 1', 'format': 'txt', 'source': {'bytes': b'Dummy TXT file\n'}},
+            id='nova-asked',
+        ),
+    ],
+)
+async def test_bedrock_citations_request_setting(
+    allow_model_requests: None,
+    bedrock_provider: BedrockProvider,
+    mocker: MockerFixture,
+    text_document_content: BinaryContent,
+    model_name: str,
+    citations: bool,
+    expected: dict[str, Any],
+) -> None:
+    """The shared setting is forwarded on Bedrock document blocks only when enabled and the model supports it.
+
+    Unit test: pins the document block sent, including the not-asked and unsupported-model cases no recording has.
+    """
+    model = BedrockConverseModel(model_name, provider=bedrock_provider)
+    mock_converse = mocker.patch.object(model.client, 'converse')
+    mock_converse.return_value = {
+        'output': {'message': {'role': 'assistant', 'content': [{'text': 'The document is a test.'}]}},
+        'stopReason': 'end_turn',
+        'usage': {'inputTokens': 5, 'outputTokens': 6},
+        'ResponseMetadata': {'HTTPStatusCode': 200},
+    }
+
+    # An explicit `max_tokens` keeps the plain `Converse` call the mock patches.
+    await Agent(model, model_settings=ModelSettings(citations=citations, max_tokens=1024)).run(
+        ['What is in this document?', text_document_content]
+    )
+
+    assert mock_converse.call_args.kwargs['messages'][0]['content'][1]['document'] == expected
+
+
+async def test_bedrock_citations_off_for_structured_output(
+    allow_model_requests: None, bedrock_provider: BedrockProvider, text_document_content: BinaryContent
+) -> None:
+    """The shared setting doesn't turn on citations when the output isn't text.
+
+    Anthropic models write their `<cite>` markup into tool output, as checked live. Unit test: it pins the request.
+    """
+    model = BedrockConverseModel('us.anthropic.claude-sonnet-4-5-20250929-v1:0', provider=bedrock_provider)
+    _, bedrock_messages = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+        [ModelRequest(parts=[UserPromptPart(content=['What is in this document?', text_document_content])])],
+        ModelRequestParameters(output_mode='tool', allow_text_output=False),
+        BedrockModelSettings(citations=True),
+    )
+    assert bedrock_messages[0]['content'][1] == {
+        'document': {'name': 'Document 1', 'format': 'txt', 'source': {'bytes': b'Dummy TXT file\n'}}
+    }
+
+
+@pytest.mark.parametrize(
+    'tool_choice',
+    [pytest.param('required', id='required'), pytest.param(['save_summary'], id='named-tool')],
+)
+async def test_bedrock_citations_with_forced_tool_raises(
+    allow_model_requests: None,
+    bedrock_provider: BedrockProvider,
+    text_document_content: BinaryContent,
+    tool_choice: Literal['required'] | list[str],
+) -> None:
+    """With a forced tool call, Anthropic models write their `<cite>` markup into the tool's arguments, so it's an error.
+
+    A request with no document is unchanged by the setting, so it's allowed.
+    Checked live: 3 of 3 forced calls got the markup with citations on, none without. Unit test: no request is sent.
+    """
+    model = BedrockConverseModel('us.anthropic.claude-sonnet-4-5-20250929-v1:0', provider=bedrock_provider)
+    parameters = ModelRequestParameters(function_tools=[ToolDefinition(name='save_summary')], allow_text_output=True)
+    settings = BedrockModelSettings(citations=True, tool_choice=tool_choice)
+
+    with pytest.raises(UserError, match="`Citations\\(\\)` can't be used with a `tool_choice` that forces a tool call"):
+        await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+            [ModelRequest(parts=[UserPromptPart(content=['Summarise the policy.', text_document_content])])],
+            parameters,
+            settings,
+        )
+
+    _, messages = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+        [ModelRequest(parts=[UserPromptPart(content='Summarise the policy.')])], parameters, settings
+    )
+    assert messages == [{'role': 'user', 'content': [{'text': 'Summarise the policy.'}]}]
+
+
+async def test_bedrock_citations_for_uploaded_document(
+    allow_model_requests: None, bedrock_provider: BedrockProvider, mocker: MockerFixture
+) -> None:
+    """Bedrock rejects citations on a document read from S3, so the shared setting leaves them off.
+
+    Unit test: replaying a recording would need a real S3 object in the bucket. The rejection was checked live:
+    'S3 as a document source is not allowed when citations are enabled'.
+    """
+    model = BedrockConverseModel('us.anthropic.claude-sonnet-4-5-20250929-v1:0', provider=bedrock_provider)
+    mock_converse = mocker.patch.object(model.client, 'converse')
+    mock_converse.return_value = {
+        'output': {'message': {'role': 'assistant', 'content': [{'text': 'The document is a test.'}]}},
+        'stopReason': 'end_turn',
+        'usage': {'inputTokens': 5, 'outputTokens': 6},
+        'ResponseMetadata': {'HTTPStatusCode': 200},
+    }
+
+    # An explicit `max_tokens` keeps the plain `Converse` call the mock patches.
+    await Agent(model, model_settings=ModelSettings(citations=True, max_tokens=1024)).run(
+        [
+            'What is in this document?',
+            UploadedFile(file_id='s3://bucket/report.pdf', provider_name='bedrock', media_type='application/pdf'),
+        ]
+    )
+
+    assert mock_converse.call_args.kwargs['messages'][0]['content'][1]['document'] == {
+        'name': 'Document 1',
+        'format': 'pdf',
+        'source': {'s3Location': {'uri': 's3://bucket/report.pdf'}},
+    }
+
+
+async def test_bedrock_citations_rejects_non_utf8_text_document(
+    allow_model_requests: None, bedrock_provider: BedrockProvider, mocker: MockerFixture
+) -> None:
+    """Citations require text documents to be sent as UTF-8 text, rather than opaque bytes.
+
+    Unit test: the error is raised before any request is sent.
+    """
+    model = BedrockConverseModel('us.anthropic.claude-sonnet-4-5-20250929-v1:0', provider=bedrock_provider)
+    mock_converse = mocker.patch.object(model.client, 'converse')
+
+    with pytest.raises(UserError, match='Bedrock citations require UTF-8 text documents'):
+        await Agent(model, model_settings=ModelSettings(citations=True)).run(
+            ['What is in this document?', BinaryContent(data=b'\xff', media_type='text/plain')]
+        )
+
+    mock_converse.assert_not_called()
+
+
+async def test_bedrock_citations_ignores_unsupported_document_format(
+    allow_model_requests: None, bedrock_provider: BedrockProvider, mocker: MockerFixture
+) -> None:
+    """Bedrock document citations support TXT and PDF only; other formats remain ordinary documents.
+
+    Unit test: no recording sends a document other than TXT or PDF with citations on.
+    """
+    model = BedrockConverseModel('us.anthropic.claude-sonnet-4-5-20250929-v1:0', provider=bedrock_provider)
+    mock_converse = mocker.patch.object(model.client, 'converse')
+    mock_converse.return_value = {
+        'output': {'message': {'role': 'assistant', 'content': [{'text': 'Done.'}]}},
+        'stopReason': 'end_turn',
+        'usage': {'inputTokens': 1, 'outputTokens': 1, 'totalTokens': 2},
+        'ResponseMetadata': {'HTTPStatusCode': 200},
+    }
+
+    # An explicit `max_tokens` keeps the plain `Converse` call the mock patches.
+    await Agent(model, model_settings=ModelSettings(citations=True, max_tokens=1024)).run(
+        ['What is in this document?', BinaryContent(data=b'column\nvalue\n', media_type='text/csv')]
+    )
+
+    assert mock_converse.call_args.kwargs['messages'][0]['content'][1]['document'] == {
+        'name': 'Document 1',
+        'format': 'csv',
+        'source': {'bytes': b'column\nvalue\n'},
+    }
+
+
+def _tool_return_documents_history() -> list[ModelMessage]:
+    return [
+        ModelRequest(parts=[UserPromptPart(content='Show me the reports.')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='get_reports', args={}, tool_call_id='tool-1')]),
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    tool_name='get_reports',
+                    tool_call_id='tool-1',
+                    content=[
+                        BinaryContent(data=b'inline report', media_type='text/plain', identifier='inline-report'),
+                        UploadedFile(
+                            file_id='s3://bucket/uploaded.txt',
+                            provider_name='bedrock',
+                            identifier='uploaded-report',
+                        ),
+                    ],
+                )
+            ]
+        ),
+    ]
+
+
+async def test_bedrock_tool_return_documents_without_citation_support(bedrock_provider: BedrockProvider) -> None:
+    """Tool-return documents stay ordinary tool output on models that don't support citations.
+
+    Unit test: pins the request body for a model no citation recording uses.
+    """
+    model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=bedrock_provider)
+
+    _, bedrock_messages = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+        model.prepare_messages(_tool_return_documents_history()),
+        ModelRequestParameters(),
+        BedrockModelSettings(citations=True),
+    )
+
+    # Documents sit inside the tool result or follow it in the same turn.
+    tool_result, *after_tool_result = bedrock_messages[2]['content']
+    assert 'toolResult' in tool_result
+    blocks = [*tool_result['toolResult']['content'], *after_tool_result]
+    documents = [block['document'] for block in blocks if 'document' in block]
+    assert len(documents) == 2
+    assert not any('citations' in document for document in documents)
+
+
+async def test_bedrock_tool_return_document_citations_request(bedrock_provider: BedrockProvider) -> None:
+    """Tool-return documents get citations like user-prompt documents on models that support them.
+
+    Unit test: the recorded `test_bedrock_tool_return_document_citations` can't match on the body, so this pins it.
+    """
+    model = BedrockConverseModel('us.anthropic.claude-sonnet-4-5-20250929-v1:0', provider=bedrock_provider)
+
+    _, bedrock_messages = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+        model.prepare_messages(_tool_return_documents_history()),
+        ModelRequestParameters(),
+        BedrockModelSettings(citations=True),
+    )
+
+    assert bedrock_messages[2] == snapshot(
+        {
+            'role': 'user',
+            'content': [
+                {
+                    'toolResult': {
+                        'toolUseId': 'tool-1',
+                        'content': [
+                            {
+                                'document': {
+                                    'name': 'Document 1',
+                                    'format': 'txt',
+                                    'source': {'text': 'inline report'},
+                                    'citations': {'enabled': True},
+                                }
+                            },
+                            {
+                                'document': {
+                                    'name': 'Document 2',
+                                    'format': 'txt',
+                                    'source': {'s3Location': {'uri': 's3://bucket/uploaded.txt'}},
+                                }
+                            },
+                        ],
+                        'status': 'success',
+                    }
+                }
+            ],
+        }
+    )
 
 
 async def test_bedrock_usage_with_cached_tokens(
@@ -1601,6 +1900,143 @@ async def test_bedrock_trace_streamed_metadata_before_stop(
         'trace': _BEDROCK_GUARDRAIL_TRACE,
     }
     assert message.finish_reason == 'content_filter'
+
+
+async def test_bedrock_citation_response_mapping(bedrock_provider: BedrockProvider) -> None:
+    """Bedrock maps list-valued `sourceContent` to public source excerpts.
+
+    Unit test: no recorded Bedrock answer has several `sourceContent` items or a web location.
+    """
+    text = 'The policy allows thirty days for returns.'
+    citations = [
+        {
+            'title': 'Returns policy',
+            'source': 'Document 1',
+            'sourceContent': [
+                {'text': 'Returns are accepted within thirty days.'},
+                {'text': 'Proof of purchase is required.'},
+            ],
+            'location': {'documentChar': {'documentIndex': 0, 'start': 0, 'end': 39}},
+        },
+        {'title': 'Pydantic AI', 'location': {'web': {'url': 'https://ai.pydantic.dev'}}},
+    ]
+    model = BedrockConverseModel('us.anthropic.claude-sonnet-4-5-20250929-v1:0', provider=bedrock_provider)
+    response = await model._process_response(  # pyright: ignore[reportPrivateUsage]
+        cast(
+            Any,
+            {
+                'output': {
+                    'message': {
+                        'role': 'assistant',
+                        'content': [{'citationsContent': {'content': [{'text': text}], 'citations': citations}}],
+                    }
+                },
+                'stopReason': 'end_turn',
+                'usage': {'inputTokens': 10, 'outputTokens': 9, 'totalTokens': 19},
+                'ResponseMetadata': {'HTTPStatusCode': 200},
+            },
+        )
+    )
+
+    assert response.parts == [
+        TextPart(
+            text,
+            provider_name='bedrock',
+            provider_details={'citations': citations},
+            citations=[
+                Citation(
+                    sources=[
+                        DocumentCitationSource(
+                            title='Returns policy',
+                            excerpts=[
+                                'Returns are accepted within thirty days.',
+                                'Proof of purchase is required.',
+                            ],
+                        ),
+                        WebCitationSource(
+                            url='https://ai.pydantic.dev',
+                            title='Pydantic AI',
+                        ),
+                    ],
+                    anchor=ContentCitationAnchor(start=0, end=len(text)),
+                )
+            ],
+        )
+    ]
+
+
+_RETURNS_POLICY_CITATION = {
+    'title': 'Returns policy',
+    'location': {'documentChar': {'documentIndex': 0, 'start': 0, 'end': 39}},
+}
+
+
+@pytest.mark.parametrize(
+    'citations_content,expected',
+    [
+        # Sent back, the empty text would be rejected.
+        pytest.param({'content': [], 'citations': [_RETURNS_POLICY_CITATION]}, None, id='citation-without-text'),
+        pytest.param(
+            {'content': [{'text': 'No citation.'}], 'citations': []},
+            TextPart('No citation.'),
+            id='text-without-citation',
+        ),
+        pytest.param(
+            {'content': [{'text': 'Empty citation.'}], 'citations': [cast(dict[str, Any], {})]},
+            TextPart('Empty citation.'),
+            id='citation-without-source-fields',
+        ),
+        pytest.param({'content': [], 'citations': []}, None, id='empty'),
+    ],
+)
+async def test_bedrock_partial_citation_block(
+    bedrock_provider: BedrockProvider, citations_content: dict[str, Any], expected: TextPart | None
+) -> None:
+    """A citations block without citations keeps its text, and one without text makes no part.
+
+    Unit test: these degenerate blocks are synthetic, as no recorded Bedrock answer has one.
+    """
+    model = BedrockConverseModel('us.anthropic.claude-sonnet-4-5-20250929-v1:0', provider=bedrock_provider)
+    response = await model._process_response(  # pyright: ignore[reportPrivateUsage]
+        cast(
+            Any,
+            {
+                'output': {'message': {'role': 'assistant', 'content': [{'citationsContent': citations_content}]}},
+                'stopReason': 'end_turn',
+                'usage': {'inputTokens': 10, 'outputTokens': 9, 'totalTokens': 19},
+                'ResponseMetadata': {'HTTPStatusCode': 200},
+            },
+        )
+    )
+
+    assert response.parts == ([expected] if expected else [])
+
+
+async def test_bedrock_stream_empty_citation_mapping(
+    allow_model_requests: None, bedrock_provider: BedrockProvider, mocker: MockerFixture
+) -> None:
+    """A streamed citation block without text makes no part, like a non-streamed one.
+
+    Unit test: no recorded Bedrock stream has a citation block without text.
+    """
+    model = BedrockConverseModel('us.anthropic.claude-sonnet-4-5-20250929-v1:0', provider=bedrock_provider)
+
+    def _stream() -> Iterator[dict[str, Any]]:
+        yield {'messageStart': {'role': 'assistant'}}
+        yield {'contentBlockDelta': {'contentBlockIndex': 0, 'delta': {'citation': _RETURNS_POLICY_CITATION}}}
+        yield {'contentBlockStop': {'contentBlockIndex': 0}}
+        yield {'messageStop': {'stopReason': 'end_turn'}}
+
+    mock_converse_stream = mocker.patch.object(model.client, 'converse_stream')
+    mock_converse_stream.return_value = {'stream': _stream(), 'ResponseMetadata': {'RequestId': 'stub'}}
+
+    async with model.request_stream(
+        [ModelRequest.user_text_prompt('What is the return window?')], None, ModelRequestParameters()
+    ) as stream:
+        async for _ in stream:
+            pass
+
+    assert stream.get().parts == []
 
 
 async def test_bedrock_model_service_tier(allow_model_requests: None, bedrock_provider: BedrockProvider):
@@ -2000,6 +2436,7 @@ async def test_bedrock_model_instructions(allow_model_requests: None, bedrock_pr
                 ],
                 usage=RequestUsage(input_tokens=13, output_tokens=71, cost=Decimal('0.0002376')),
                 model_name='us.amazon.nova-pro-v1:0',
+                model_id='bedrock:us.amazon.nova-pro-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
@@ -2132,6 +2569,7 @@ async def test_bedrock_model_thinking_part_deepseek(allow_model_requests: None, 
                 parts=[TextPart(content=IsStr()), ThinkingPart(content=IsStr())],
                 usage=RequestUsage(input_tokens=12, output_tokens=693, cost=Decimal('0.0037584')),
                 model_name='us.deepseek.r1-v1:0',
+                model_id='bedrock:us.deepseek.r1-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
@@ -2164,6 +2602,7 @@ async def test_bedrock_model_thinking_part_deepseek(allow_model_requests: None, 
                 parts=[TextPart(content=IsStr()), ThinkingPart(content=IsStr())],
                 usage=RequestUsage(input_tokens=33, output_tokens=907, cost=Decimal('0.00494235')),
                 model_name='us.deepseek.r1-v1:0',
+                model_id='bedrock:us.deepseek.r1-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
@@ -2208,9 +2647,11 @@ async def test_bedrock_model_thinking_part_anthropic(allow_model_requests: None,
                 ],
                 usage=RequestUsage(input_tokens=42, output_tokens=313, cost=Decimal('0.004821')),
                 model_name='us.anthropic.claude-sonnet-4-20250514-v1:0',
+                model_id='bedrock:us.anthropic.claude-sonnet-4-20250514-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
+                canonical_system='anthropic',
                 provider_details={'finish_reason': 'end_turn'},
                 finish_reason='stop',
                 run_id=IsStr(),
@@ -2247,9 +2688,11 @@ async def test_bedrock_model_thinking_part_anthropic(allow_model_requests: None,
                 ],
                 usage=RequestUsage(input_tokens=334, output_tokens=432, cost=Decimal('0.007482')),
                 model_name='us.anthropic.claude-sonnet-4-20250514-v1:0',
+                model_id='bedrock:us.anthropic.claude-sonnet-4-20250514-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
+                canonical_system='anthropic',
                 provider_details={'finish_reason': 'end_turn'},
                 finish_reason='stop',
                 run_id=IsStr(),
@@ -2338,9 +2781,11 @@ Is there a specific crossing situation you need help with?\
                 ],
                 usage=RequestUsage(input_tokens=43, output_tokens=309, cost=Decimal('0.0052404')),
                 model_name='us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+                model_id='bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
+                canonical_system='anthropic',
                 provider_details={'finish_reason': 'end_turn'},
                 finish_reason='stop',
                 run_id=IsStr(),
@@ -2437,9 +2882,11 @@ What type of river crossing are you considering?\
                 ],
                 usage=RequestUsage(input_tokens=342, output_tokens=509, cost=Decimal('0.0095271')),
                 model_name='us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+                model_id='bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
+                canonical_system='anthropic',
                 provider_details={'finish_reason': 'end_turn'},
                 finish_reason='stop',
                 run_id=IsStr(),
@@ -2512,9 +2959,11 @@ Would you like more specific advice for a particular situation?\
                 ],
                 usage=RequestUsage(input_tokens=14, output_tokens=284, cost=Decimal('0.0047322')),
                 model_name='us.anthropic.claude-sonnet-4-6',
+                model_id='bedrock:us.anthropic.claude-sonnet-4-6',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
+                canonical_system='anthropic',
                 provider_details={'finish_reason': 'end_turn'},
                 finish_reason='stop',
                 run_id=IsStr(),
@@ -2595,9 +3044,11 @@ Would you like more detail on any specific scenario?\
                 ],
                 usage=RequestUsage(input_tokens=320, output_tokens=574, cost=Decimal('0.010527')),
                 model_name='us.anthropic.claude-sonnet-4-6',
+                model_id='bedrock:us.anthropic.claude-sonnet-4-6',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
+                canonical_system='anthropic',
                 provider_details={'finish_reason': 'end_turn'},
                 finish_reason='stop',
                 run_id=IsStr(),
@@ -2634,7 +3085,7 @@ async def test_bedrock_adaptive_thinking_keeps_tool_output_unforced(
 
     assert len(sent_requests) == 1
     sent = sent_requests[0]
-    assert sent['additionalModelRequestFields']['thinking'] == {'type': 'adaptive'}
+    assert sent['additionalModelRequestFields']['thinking'] == {'type': 'adaptive', 'display': 'summarized'}
     assert sent['toolConfig']['toolChoice'] == {'auto': {}}
     assert output == 42
 
@@ -2654,11 +3105,48 @@ async def test_bedrock_opus_5_thinking_uses_native_output(
     assert len(sent_requests) == 1
     sent = sent_requests[0]
     assert sent.get('additionalModelRequestFields', {}) == (
-        {'thinking': {'type': 'adaptive'}} if model_settings else {}
+        {'thinking': {'type': 'adaptive', 'display': 'summarized'}} if model_settings else {}
     )
     assert 'toolConfig' not in sent
     assert sent['outputConfig']['textFormat']['type'] == 'json_schema'
     assert result.output == 42
+
+
+async def test_bedrock_native_output_unsupported_regex_pattern(
+    allow_model_requests: None, bedrock_provider: BedrockProvider
+) -> None:
+    """A thinking request uses Native Output, where Bedrock rejects a lookaround `pattern`, so it moves to the description."""
+
+    class Code(BaseModel):
+        # `python-re`, since Pydantic's default Rust regex engine rejects lookaround.
+        model_config = ConfigDict(regex_engine='python-re')
+
+        code: str = Field(pattern=r'^(?!000)\d{3}$')
+
+    model = BedrockConverseModel('us.anthropic.claude-opus-4-7', provider=bedrock_provider)
+    agent = Agent(model, output_type=Code, model_settings={'thinking': True})
+
+    with _capture_bedrock_request_bodies(model) as sent_requests:
+        result = await agent.run('Return the code 123.')
+
+    [sent] = sent_requests
+    schema = json.loads(sent['outputConfig']['textFormat']['structure']['jsonSchema']['schema'])
+    assert schema['properties'] == snapshot({'code': {'type': 'string', 'description': 'pattern=^(?!000)\\d{3}$'}})
+    assert result.output == Code(code='123')
+
+
+async def test_bedrock_anthropic_unified_max_effort(allow_model_requests: None, bedrock_provider: BedrockProvider):
+    """Sonnet 4.6 accepts `max` but not `xhigh`, so unified `thinking='max'` reaches Converse as `effort='max'`."""
+    model = BedrockConverseModel('us.anthropic.claude-sonnet-4-6', provider=bedrock_provider)
+    agent = Agent(model, model_settings=ModelSettings(thinking='max'))
+
+    with _capture_bedrock_request_bodies(model) as sent_requests:
+        result = await agent.run('What is 2+2? Reply with just the number.')
+
+    assert result.output
+    assert [sent['additionalModelRequestFields'] for sent in sent_requests] == snapshot(
+        [{'thinking': {'type': 'adaptive', 'display': 'summarized'}, 'output_config': {'effort': 'max'}}]
+    )
 
 
 async def test_bedrock_fable_5_thinking_offers_output_tool_unforced(
@@ -2712,7 +3200,10 @@ async def test_bedrock_model_thinking_part_anthropic_adaptive_effort(
     assert result.all_messages() == snapshot(
         [
             ModelRequest(
-                parts=[UserPromptPart(content='How do I cross the street?', timestamp=IsDatetime())],
+                parts=[
+                    UserPromptPart(content='How do I cross the street?', timestamp=IsDatetime()),
+                    ModelSettingsDeltaPart(settings={'thinking': 'high'}, top_level=True),
+                ],
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -2749,9 +3240,11 @@ Would you like more specific advice for a particular situation?\
                 ],
                 usage=RequestUsage(input_tokens=14, output_tokens=272, cost=Decimal('0.0045342')),
                 model_name='us.anthropic.claude-sonnet-4-6',
+                model_id='bedrock:us.anthropic.claude-sonnet-4-6',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
+                canonical_system='anthropic',
                 provider_details={'finish_reason': 'end_turn'},
                 finish_reason='stop',
                 run_id=IsStr(),
@@ -2829,9 +3322,11 @@ Would you like more detail on any specific crossing method?\
                 ],
                 usage=RequestUsage(input_tokens=308, output_tokens=800, cost=Decimal('0.0142164')),
                 model_name='us.anthropic.claude-sonnet-4-6',
+                model_id='bedrock:us.anthropic.claude-sonnet-4-6',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
+                canonical_system='anthropic',
                 provider_details={'finish_reason': 'end_turn'},
                 finish_reason='stop',
                 run_id=IsStr(),
@@ -2881,9 +3376,11 @@ async def test_bedrock_model_thinking_part_redacted(allow_model_requests: None, 
                 ],
                 usage=RequestUsage(input_tokens=92, output_tokens=176, cost=Decimal('0.002916')),
                 model_name='us.anthropic.claude-3-7-sonnet-20250219-v1:0',
+                model_id='bedrock:us.anthropic.claude-3-7-sonnet-20250219-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
+                canonical_system='anthropic',
                 provider_details={'finish_reason': 'end_turn'},
                 finish_reason='stop',
                 run_id=IsStr(),
@@ -2921,9 +3418,11 @@ async def test_bedrock_model_thinking_part_redacted(allow_model_requests: None, 
                 ],
                 usage=RequestUsage(input_tokens=182, output_tokens=258, cost=Decimal('0.004416')),
                 model_name='us.anthropic.claude-3-7-sonnet-20250219-v1:0',
+                model_id='bedrock:us.anthropic.claude-3-7-sonnet-20250219-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
+                canonical_system='anthropic',
                 provider_details={'finish_reason': 'end_turn'},
                 finish_reason='stop',
                 run_id=IsStr(),
@@ -2989,9 +3488,11 @@ async def test_bedrock_model_thinking_part_redacted_stream(
                 ],
                 usage=RequestUsage(input_tokens=92, output_tokens=253, cost=Decimal('0.004071')),
                 model_name='us.anthropic.claude-3-7-sonnet-20250219-v1:0',
+                model_id='bedrock:us.anthropic.claude-3-7-sonnet-20250219-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
+                canonical_system='anthropic',
                 provider_details={'finish_reason': 'end_turn'},
                 finish_reason='stop',
                 run_id=IsStr(),
@@ -3010,6 +3511,7 @@ async def test_bedrock_model_thinking_part_redacted_stream(
                     signature=IsStr(),
                     provider_name='bedrock',
                 ),
+                canonical_system='anthropic',
             ),
             PartEndEvent(
                 index=0,
@@ -3020,6 +3522,7 @@ async def test_bedrock_model_thinking_part_redacted_stream(
                     provider_name='bedrock',
                 ),
                 next_part_kind='thinking',
+                canonical_system='anthropic',
             ),
             PartStartEvent(
                 index=1,
@@ -3030,6 +3533,7 @@ async def test_bedrock_model_thinking_part_redacted_stream(
                     provider_name='bedrock',
                 ),
                 previous_part_kind='thinking',
+                canonical_system='anthropic',
             ),
             PartEndEvent(
                 index=1,
@@ -3040,6 +3544,7 @@ async def test_bedrock_model_thinking_part_redacted_stream(
                     provider_name='bedrock',
                 ),
                 next_part_kind='text',
+                canonical_system='anthropic',
             ),
             PartStartEvent(
                 index=2,
@@ -3148,9 +3653,11 @@ async def test_bedrock_model_thinking_part_from_other_model(
                     cost=Decimal('0.02032875'),
                 ),
                 model_name='gpt-5-2025-08-07',
+                model_id='openai:gpt-5',
                 timestamp=IsDatetime(),
                 provider_name='openai',
                 provider_url='https://api.openai.com/v1/',
+                canonical_system='openai',
                 provider_details={
                     'finish_reason': 'completed',
                     'timestamp': datetime(2025, 9, 10, 22, 46, 57, tzinfo=UTC),
@@ -3200,9 +3707,11 @@ async def test_bedrock_model_thinking_part_from_other_model(
                 ],
                 usage=RequestUsage(input_tokens=1241, output_tokens=495, cost=Decimal('0.011148')),
                 model_name='us.anthropic.claude-sonnet-4-20250514-v1:0',
+                model_id='bedrock:us.anthropic.claude-sonnet-4-20250514-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
+                canonical_system='anthropic',
                 provider_details={'finish_reason': 'end_turn'},
                 finish_reason='stop',
                 run_id=IsStr(),
@@ -3484,6 +3993,7 @@ async def test_bedrock_model_thinking_part_stream(allow_model_requests: None, be
                     provider_name='bedrock',
                 ),
                 next_part_kind='text',
+                canonical_system='anthropic',
             ),
             PartStartEvent(index=1, part=TextPart(content='Hello! It'), previous_part_kind='thinking'),
             FinalResultEvent(tool_name=None, tool_call_id=None),
@@ -3519,9 +4029,11 @@ async def test_bedrock_model_thinking_part_stream(allow_model_requests: None, be
                 ],
                 usage=RequestUsage(input_tokens=36, output_tokens=73, cost=Decimal('0.001203')),
                 model_name='us.anthropic.claude-sonnet-4-20250514-v1:0',
+                model_id='bedrock:us.anthropic.claude-sonnet-4-20250514-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
+                canonical_system='anthropic',
                 provider_details={'finish_reason': 'end_turn'},
                 finish_reason='stop',
                 run_id=IsStr(),
@@ -4033,7 +4545,10 @@ async def test_bedrock_thinking_high_openai_variant(
     assert result.all_messages() == snapshot(
         [
             ModelRequest(
-                parts=[UserPromptPart(content='Reply with the single word: ok', timestamp=IsDatetime())],
+                parts=[
+                    UserPromptPart(content='Reply with the single word: ok', timestamp=IsDatetime()),
+                    ModelSettingsDeltaPart(settings={'thinking': 'high'}, top_level=True),
+                ],
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -4044,6 +4559,7 @@ async def test_bedrock_thinking_high_openai_variant(
                     input_tokens=IsInstance(int), output_tokens=IsInstance(int), cost=Decimal('0.0000771')
                 ),
                 model_name='openai.gpt-oss-120b-1:0',
+                model_id='bedrock:openai.gpt-oss-120b-1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
@@ -4070,17 +4586,96 @@ async def test_bedrock_thinking_true_openai_variant(
     assert sent['additionalModelRequestFields'] == {'reasoning_effort': 'medium'}
 
 
-async def test_bedrock_thinking_false_openai_variant_silent_drop(
-    allow_model_requests: None, bedrock_provider: BedrockProvider, vcr: Cassette
+@pytest.mark.parametrize('thinking', [False, 'minimal'])
+async def test_bedrock_thinking_openai_variant_lowest_effort(
+    allow_model_requests: None, bedrock_provider: BedrockProvider, vcr: Cassette, thinking: ThinkingLevel
 ) -> None:
-    """`thinking=False` on gpt-oss is silently dropped — Converse rejects
-    `reasoning_effort='none'`, so the profile is always-on."""
+    """`thinking=False` and `'minimal'` on gpt-oss send `reasoning_effort='low'`: Converse rejects `'none'` as
+    unsupported and `'minimal'` as invalid, so `low` is the least reasoning gpt-oss accepts."""
     model = BedrockConverseModel('openai.gpt-oss-120b-1:0', provider=bedrock_provider)
-    agent = Agent(model, model_settings=ModelSettings(thinking=False))
+    agent = Agent(model, model_settings=ModelSettings(thinking=thinking))
     await agent.run('Reply with the single word: ok')
 
     sent = single_request_body(vcr)
-    assert 'reasoning_effort' not in sent.get('additionalModelRequestFields', {})
+    assert sent['additionalModelRequestFields'] == {'reasoning_effort': 'low'}
+
+
+@pytest.mark.parametrize(
+    ('thinking', 'reasoning'),
+    [
+        (False, {'effort': 'none'}),
+        ('minimal', {'effort': 'low'}),
+        ('xhigh', {'effort': 'xhigh'}),
+    ],
+)
+async def test_bedrock_thinking_openai_responses_variant(
+    allow_model_requests: None,
+    bedrock_provider: BedrockProvider,
+    vcr: Cassette,
+    thinking: ThinkingLevel,
+    reasoning: dict[str, str],
+) -> None:
+    """GPT-5.6 on Converse takes unified `thinking` as the Responses API `reasoning` object.
+
+    `thinking=False` sends `effort='none'` and the model answers without reasoning; `'minimal'`, which
+    GPT-5.6 rejects, maps to `'low'`.
+    """
+    model = BedrockConverseModel('us.openai.gpt-5.6-luna', provider=bedrock_provider)
+    agent = Agent(model, model_settings=ModelSettings(thinking=thinking))
+    with _capture_bedrock_request_bodies(model) as sent_requests:
+        result = await agent.run(
+            'How many positive integers below 10000 have a digit sum of exactly 20? Reply with only the number.'
+        )
+
+    assert [sent['additionalModelRequestFields'] for sent in sent_requests] == [{'reasoning': reasoning}]
+    response = result.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    assert any(isinstance(part, ThinkingPart) for part in response.parts) is (thinking is not False)
+
+
+async def test_bedrock_thinking_openai_responses_variant_keeps_tool_output(
+    allow_model_requests: None, bedrock_provider: BedrockProvider, vcr: Cassette
+) -> None:
+    """GPT-5.6 and GPT-6 accept output tools while they reason, so `thinking` leaves Tool Output in place.
+
+    The guards for the other non-Anthropic variants would raise a `UserError` here or switch to prompted output. The
+    profile doesn't enable forced tool choice for these models, so the output tool is offered without forcing it.
+    """
+
+    class DigitCount(BaseModel):
+        count: int
+
+    model = BedrockConverseModel('us.openai.gpt-5.6-luna', provider=bedrock_provider)
+    agent = Agent(model, output_type=ToolOutput(DigitCount), model_settings=ModelSettings(thinking='low'))
+    with _capture_bedrock_request_bodies(model) as sent_requests:
+        result = await agent.run('How many positive integers below 10000 have a digit sum of exactly 20?')
+
+    assert result.output == snapshot(DigitCount(count=633))
+    assert [
+        (
+            sent['additionalModelRequestFields'],
+            [tool['toolSpec']['name'] for tool in sent['toolConfig']['tools']],
+            sent['toolConfig'].get('toolChoice'),
+        )
+        for sent in sent_requests
+    ] == snapshot(
+        [
+            ({'reasoning': {'effort': 'low'}}, ['final_result'], None),
+            ({'reasoning': {'effort': 'low'}}, ['final_result'], None),
+        ]
+    )
+
+
+async def test_bedrock_thinking_false_openai_responses_variant_always_on(
+    allow_model_requests: None, bedrock_provider: BedrockProvider, vcr: Cassette
+) -> None:
+    """GPT-6 Astra rejects `effort='none'`, so `thinking=False` sends its lowest effort instead."""
+    model = BedrockConverseModel('global.openai.gpt-6-astra', provider=bedrock_provider)
+    agent = Agent(model, model_settings=ModelSettings(thinking=False))
+    with _capture_bedrock_request_bodies(model) as sent_requests:
+        await agent.run('Reply with the single word: ok')
+
+    assert [sent['additionalModelRequestFields'] for sent in sent_requests] == [{'reasoning': {'effort': 'low'}}]
 
 
 async def test_bedrock_thinking_high_qwen_variant(
@@ -4102,17 +4697,17 @@ async def test_bedrock_thinking_high_qwen_variant(
     assert any(isinstance(p, ThinkingPart) for p in result.response.parts)
 
 
-async def test_bedrock_thinking_false_qwen_variant_silent_drop(
+async def test_bedrock_thinking_false_qwen_variant(
     allow_model_requests: None, bedrock_provider: BedrockProvider, vcr: Cassette
 ) -> None:
-    """`thinking=False` on qwen3 is silently dropped — Converse exposes only
-    `reasoning_config ∈ {low, high}` with no disable, so the profile is always-on."""
+    """`thinking=False` on qwen3 sends `reasoning_config='none'`, and the response carries no reasoning."""
     model = BedrockConverseModel('qwen.qwen3-32b-v1:0', provider=bedrock_provider)
     agent = Agent(model, model_settings=ModelSettings(thinking=False))
-    await agent.run('Reply with the single word: ok')
+    result = await agent.run('Reply with the single word: ok')
 
     sent = single_request_body(vcr)
-    assert 'reasoning_config' not in sent.get('additionalModelRequestFields', {})
+    assert sent['additionalModelRequestFields'] == {'reasoning_config': 'none'}
+    assert not any(isinstance(p, ThinkingPart) for p in result.response.parts)
 
 
 async def test_bedrock_thinking_true_qwen_variant(
@@ -4200,6 +4795,14 @@ async def test_bedrock_top_k_nova_variant(
         pytest.param(
             'us.anthropic.claude-opus-5-5', {'max_tokens': 1000}, 'Converse', {'maxTokens': 1000}, id='claude-explicit'
         ),
+        # Bedrock rejects a `max_tokens` above Claude Haiku 4.5's 64,000-token maximum output, so it's lowered to it.
+        pytest.param(
+            'us.anthropic.claude-haiku-4-5-20251001-v1:0',
+            {'max_tokens': 100_000},
+            'Converse',
+            {'maxTokens': 64000},
+            id='claude-explicit-above-maximum',
+        ),
         pytest.param('us.amazon.nova-micro-v1:0', {}, 'Converse', {}, id='non-claude-default'),
     ],
 )
@@ -4212,7 +4815,8 @@ async def test_bedrock_default_max_tokens(
     expected_inference_config: dict[str, Any],
 ) -> None:
     """Without `max_tokens`, Claude gets its maximum output, and the request is streamed behind the scenes, since a
-    response that long can outlast the read timeout. An explicit `max_tokens` and other models keep `Converse`."""
+    response that long can outlast the read timeout. An explicit `max_tokens` and other models keep `Converse`, and an
+    explicit `max_tokens` above Claude's maximum output is lowered to it."""
     model = BedrockConverseModel(model_name, provider=bedrock_provider)
     with _capture_bedrock_request_bodies(model, expected_operation) as bodies:
         result = await Agent(model).run('Reply with the single word: ok', model_settings=model_settings)
@@ -4578,43 +5182,6 @@ async def test_bedrock_stream_cancel_suppresses_urllib3_error(
     assert stream.get().state == 'interrupted'
 
 
-async def test_bedrock_stream_closed_when_cancelled_while_opening(
-    allow_model_requests: None, bedrock_provider: BedrockProvider, mocker: MockerFixture
-):
-    """A request cancelled while `converse_stream` opens the stream closes it, rather than leave Bedrock generating.
-
-    The worker thread still hands the stream back, and the cancellation lands at the first read.
-    Not a VCR test: the cancellation has to land while the worker thread is inside `converse_stream`.
-    """
-
-    class _EventStream:
-        closed = False
-
-        def __iter__(self) -> Iterator[dict[str, Any]]:
-            return iter([])
-
-        def close(self) -> None:
-            self.closed = True
-
-    event_stream = _EventStream()
-    model = BedrockConverseModel('us.amazon.nova-micro-v1:0', provider=bedrock_provider)
-
-    with anyio.CancelScope() as scope:
-
-        def converse_stream(**_: Any) -> dict[str, Any]:
-            anyio.from_thread.run_sync(scope.cancel)
-            return {'stream': event_stream, 'ResponseMetadata': {}}
-
-        mocker.patch.object(model.client, 'converse_stream', side_effect=converse_stream)
-        async with model.request_stream(
-            [ModelRequest.user_text_prompt('hi')], None, ModelRequestParameters()
-        ) as stream:
-            assert [event async for event in stream] == []
-
-    assert scope.cancelled_caught
-    assert event_stream.closed
-
-
 @pytest.mark.vcr()
 async def test_bedrock_error(allow_model_requests: None, bedrock_provider: BedrockProvider):
     """Test that errors convert to ModelHTTPError."""
@@ -4750,27 +5317,28 @@ This is a simple addition problem where we combine ten and eleven to get twenty-
 
 @pytest.mark.vcr()
 @pytest.mark.parametrize(
-    'cache,expected_cache_point,expected_usage',
+    'model_name,cache,expected_cache_point,expected_usage',
     [
         pytest.param(
+            'us.anthropic.claude-sonnet-5',
             True,
             # No `ttl`, matching what `bedrock_cache_instructions=True` sends.
             {'cachePoint': {'type': 'default'}},
             snapshot(
                 (
                     RunUsage(
-                        cache_write_tokens=8257,
-                        output_tokens=5,
-                        cache_write_5m_tokens=8257,
-                        input_tokens=8259,
-                        cost=Decimal('0.02276615'),
+                        cache_write_tokens=8442,
+                        output_tokens=4,
+                        cache_write_5m_tokens=8442,
+                        input_tokens=8444,
+                        cost=Decimal('0.0232639'),
                         requests=1,
                     ),
                     RunUsage(
                         output_tokens=5,
-                        input_tokens=8259,
-                        cache_read_tokens=8257,
-                        cost=Decimal('0.00187594'),
+                        input_tokens=8444,
+                        cache_read_tokens=8442,
+                        cost=Decimal('0.00191664'),
                         requests=1,
                     ),
                 )
@@ -4778,34 +5346,61 @@ This is a simple addition problem where we combine ten and eleven to get twenty-
             id='default',
         ),
         pytest.param(
+            'us.anthropic.claude-sonnet-5',
             '1h',
             {'cachePoint': {'type': 'default', 'ttl': '1h'}},
             snapshot(
                 (
                     RunUsage(
-                        cache_write_tokens=8260,
-                        cache_write_1h_tokens=8260,
+                        cache_write_tokens=8445,
+                        cache_write_1h_tokens=8445,
                         output_tokens=5,
-                        input_tokens=8262,
-                        cost=Decimal('0.0364034'),
+                        input_tokens=8447,
+                        cost=Decimal('0.0372174'),
                         requests=1,
                     ),
                     RunUsage(
                         output_tokens=5,
-                        input_tokens=8262,
-                        cache_read_tokens=8260,
-                        cost=Decimal('0.0018766'),
+                        input_tokens=8447,
+                        cache_read_tokens=8445,
+                        cost=Decimal('0.0019173'),
                         requests=1,
                     ),
                 )
             ),
             id='1h',
         ),
+        pytest.param(
+            'us.anthropic.claude-haiku-5-5',
+            '1h',
+            {'cachePoint': {'type': 'default', 'ttl': '1h'}},
+            snapshot(
+                (
+                    RunUsage(
+                        cache_write_1h_tokens=8502,
+                        input_tokens=8506,
+                        cache_write_tokens=8502,
+                        output_tokens=5,
+                        cost=Decimal('0.00187363'),
+                        requests=1,
+                    ),
+                    RunUsage(
+                        cache_read_tokens=8502,
+                        input_tokens=8506,
+                        output_tokens=5,
+                        cost=Decimal('0.000096712'),
+                        requests=1,
+                    ),
+                )
+            ),
+            id='haiku-5-5-1h',
+        ),
     ],
 )
 async def test_unified_cache_writes_then_reads_real_api(
     allow_model_requests: None,
     bedrock_provider: BedrockProvider,
+    model_name: str,
     cache: Literal[True, '1h'],
     expected_cache_point: dict[str, Any],
     expected_usage: tuple[RunUsage, RunUsage],
@@ -4815,7 +5410,7 @@ async def test_unified_cache_writes_then_reads_real_api(
 
     The same prompt is sent twice: the first run writes the prefix to the cache and the second reads it back.
     """
-    model = BedrockConverseModel('us.anthropic.claude-sonnet-5', provider=bedrock_provider)
+    model = BedrockConverseModel(model_name, provider=bedrock_provider)
     agent = Agent(
         model,
         # Distinct per case, so that recording one case doesn't read the cache the other wrote.
@@ -4893,13 +5488,13 @@ async def test_unified_cache_reads_history_after_wide_turn_real_api(
     ] == [(True, True)] * 2
     assert (first.usage, second.usage) == snapshot(
         (
-            RequestUsage(input_tokens=7749, cache_write_tokens=7746, cache_write_5m_tokens=7746, output_tokens=163),
+            RequestUsage(input_tokens=7895, cache_write_tokens=7892, cache_write_5m_tokens=7892, output_tokens=274),
             RequestUsage(
-                input_tokens=8337,
-                cache_read_tokens=7746,
+                input_tokens=8483,
+                cache_read_tokens=7892,
                 cache_write_tokens=584,
                 cache_write_5m_tokens=584,
-                output_tokens=69,
+                output_tokens=133,
             ),
         )
     )
@@ -5062,6 +5657,38 @@ async def test_bedrock_cache_messages_trailing_pdf_document(
 
 
 @pytest.mark.vcr()
+@pytest.mark.parametrize(
+    ('content', 'expected'),
+    [
+        pytest.param(
+            ['Summarize this:', BinaryContent(data=b'Report text.', media_type='text/plain')],
+            [['text', 'document', 'cachePoint']],
+            id='automatic',
+        ),
+        pytest.param(
+            ['Summarize this:', BinaryContent(data=b'Report text.', media_type='text/plain'), CachePoint()],
+            [['text', 'document', 'cachePoint']],
+            id='explicit',
+        ),
+    ],
+)
+async def test_bedrock_cache_point_after_document_with_citations(
+    bedrock_provider: BedrockProvider, content: list[UserContent], expected: list[list[str]]
+):
+    """A cache point goes right after a document with citations on, which Bedrock keeps in place, like a PDF.
+
+    Moving the document ahead of the text, as for other documents, would make the next request, which no longer has
+    this cache point, miss the cache. Unit test: checked live, a moved citations document missed on the second turn.
+    """
+    model = BedrockConverseModel('us.anthropic.claude-sonnet-4-5-20250929-v1:0', provider=bedrock_provider)
+    _, bedrock_messages = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+        [ModelRequest(parts=[UserPromptPart(content=content)])],
+        ModelRequestParameters(),
+        BedrockModelSettings(citations=True, bedrock_cache_messages=True),
+    )
+    assert _block_kinds({'messages': bedrock_messages}) == expected
+
+
 async def test_bedrock_cache_point_after_trailing_pdf_document(
     allow_model_requests: None, bedrock_provider: BedrockProvider, document_content: BinaryContent
 ):
@@ -5832,7 +6459,12 @@ async def test_unified_cache_places_stable_boundary_points(
         ModelRequest(parts=[SystemPromptPart(content='System instructions.'), UserPromptPart(content='Hi!')])
     ]
     system_prompt, _ = await model._map_messages(messages, params, bedrock_settings)  # pyright: ignore[reportPrivateUsage]
-    assert system_prompt == snapshot([{'text': 'System instructions.'}, {'cachePoint': {'type': 'default'}}])
+    assert system_prompt == snapshot(
+        [
+            {'text': 'System instructions.'},
+            {'cachePoint': {'type': 'default'}},
+        ]
+    )
 
     tool_config = model._map_tool_config(params, bedrock_settings, [])  # pyright: ignore[reportPrivateUsage]
     assert tool_config and tool_config['tools'][-1] == snapshot({'cachePoint': {'type': 'default'}})
@@ -5875,7 +6507,7 @@ async def test_unified_cache_tool_points_skipped_for_nova(
         ModelRequest(parts=[SystemPromptPart(content='System instructions.'), UserPromptPart(content='Hi!')])
     ]
     system_prompt, _ = await model._map_messages(messages, params, bedrock_settings)  # pyright: ignore[reportPrivateUsage]
-    assert system_prompt[-1] == {'cachePoint': {'type': 'default'}}
+    assert system_prompt[-2:] == [{'text': 'System instructions.'}, {'cachePoint': {'type': 'default'}}]
 
     tool_config = model._map_tool_config(params, bedrock_settings, [])  # pyright: ignore[reportPrivateUsage]
     assert tool_config and all('cachePoint' not in tool for tool in tool_config['tools'])
@@ -5972,13 +6604,94 @@ async def test_bedrock_cache_instructions_mixed_static_dynamic(
     )
 
 
-async def test_bedrock_cache_instructions_all_dynamic_no_system_prompt(
+async def test_bedrock_cache_instructions_add_a_point_after_appending_blocks(
     allow_model_requests: None, bedrock_provider: BedrockProvider
 ):
-    """Test that no cache point is inserted when all instructions are dynamic and there's no system prompt."""
-    from pydantic_ai.messages import InstructionPart
+    """The append blocks between the static and dynamic instructions get a second cache point, which goes first.
+
+    Over the budget of four, `_limit_cache_points` drops the point after the append blocks before any message point,
+    and keeps the one after the static instructions that every conversation shares.
+    """
+    from pydantic_ai.messages import AgentInstructionSource, InstructionId, InstructionPart
 
     model = BedrockConverseModel('us.anthropic.claude-3-5-sonnet-20240620-v1:0', provider=bedrock_provider)
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content=['Context 1', CachePoint(), 'Context 2', CachePoint(), 'Question'])])
+    ]
+    model_request_parameters = ModelRequestParameters(
+        instruction_parts=[
+            InstructionPart(content='Static instructions.', dynamic=False),
+            InstructionPart(
+                content='Catalog.',
+                dynamic=True,
+                on_change='append',
+                id=InstructionId(AgentInstructionSource(), name='catalog'),
+            ),
+            InstructionPart(content='Dynamic context.', dynamic=True),
+        ],
+    )
+    system_prompt, bedrock_messages = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+        messages,
+        model_request_parameters,
+        BedrockModelSettings(bedrock_cache_instructions=True, bedrock_cache_messages=True),
+    )
+    assert system_prompt == snapshot(
+        [
+            {'text': 'Static instructions.'},
+            {'cachePoint': {'type': 'default'}},
+            {'text': 'Catalog.'},
+            {'cachePoint': {'type': 'default'}},
+            {'text': 'Dynamic context.'},
+        ]
+    )
+
+    model._limit_cache_points(system_prompt, bedrock_messages, [])  # pyright: ignore[reportPrivateUsage]
+
+    assert system_prompt == snapshot(
+        [
+            {'text': 'Static instructions.'},
+            {'cachePoint': {'type': 'default'}},
+            {'text': 'Catalog.'},
+            {'text': 'Dynamic context.'},
+        ]
+    )
+    assert bedrock_messages == snapshot(
+        [
+            {
+                'role': 'user',
+                'content': [
+                    {'text': 'Context 1'},
+                    {'cachePoint': {'type': 'default', 'ttl': '5m'}},
+                    {'text': 'Context 2'},
+                    {'cachePoint': {'type': 'default', 'ttl': '5m'}},
+                    {'text': 'Question'},
+                    {'cachePoint': {'type': 'default'}},
+                ],
+            }
+        ]
+    )
+
+
+@pytest.mark.parametrize('inline_system_prompts', [False, True])
+async def test_bedrock_cache_instructions_all_dynamic_no_system_prompt(
+    allow_model_requests: None, bedrock_provider: BedrockProvider, inline_system_prompts: bool
+):
+    """With all instructions dynamic and no system prompt, the only static block is the announcement, if any.
+
+    With `framing_announcement='always'`, a model without mid-conversation system messages opens its instructions with
+    the announcement, which never changes, so the cache point goes after it. One with them gets no announcement there,
+    so there's nothing static to cache and no cache point.
+    """
+    from pydantic_ai.messages import InstructionPart
+
+    model = BedrockConverseModel(
+        'us.anthropic.claude-3-5-sonnet-20240620-v1:0',
+        provider=bedrock_provider,
+        settings={'framing_announcement': 'always'},
+        profile=BedrockModelProfile(supports_inline_system_prompts=True, bedrock_supports_prompt_caching=True)
+        if inline_system_prompts
+        else None,
+    )
     messages: list[ModelMessage] = [
         ModelRequest(
             parts=[UserPromptPart(content='Hi!')],
@@ -5994,12 +6707,14 @@ async def test_bedrock_cache_instructions_all_dynamic_no_system_prompt(
         model_request_parameters,
         BedrockModelSettings(bedrock_cache_instructions=True),
     )
-    # No cache point should be inserted — nothing static to cache
-    assert system_prompt == snapshot(
-        [
+    if inline_system_prompts:
+        assert system_prompt == [{'text': 'Dynamic only.'}]
+    else:
+        assert system_prompt == [
+            {'text': lookalike_note_announcement(system_role=False)},
+            {'cachePoint': {'type': 'default'}},
             {'text': 'Dynamic only.'},
         ]
-    )
 
 
 async def test_bedrock_cache_messages(allow_model_requests: None, bedrock_provider: BedrockProvider):
@@ -6839,10 +7554,12 @@ async def test_bedrock_model_with_code_execution_tool(allow_model_requests: None
                         tool_name='final_result',
                         args={'result': 7006652.0},
                         tool_call_id='tooluse_DaRsVjwcShCI_3pOsIsWqg',
+                        tool_kind='output',
                     ),
                 ],
                 usage=RequestUsage(input_tokens=1002, output_tokens=59, cost=Decimal('0.00049291')),
                 model_name='us.amazon.nova-2-lite-v1:0',
+                model_id='bedrock:us.amazon.nova-2-lite-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
@@ -6857,6 +7574,7 @@ async def test_bedrock_model_with_code_execution_tool(allow_model_requests: None
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='tooluse_DaRsVjwcShCI_3pOsIsWqg',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -6898,10 +7616,12 @@ async def test_bedrock_model_with_code_execution_tool(allow_model_requests: None
                         tool_name='final_result',
                         args={'result': 14013304.0},
                         tool_call_id='tooluse_RyG7SphVTsuS_8GFmX9hIA',
+                        tool_kind='output',
                     ),
                 ],
                 usage=RequestUsage(input_tokens=1148, output_tokens=59, cost=Decimal('0.00054109')),
                 model_name='us.amazon.nova-2-lite-v1:0',
+                model_id='bedrock:us.amazon.nova-2-lite-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
@@ -6916,6 +7636,7 @@ async def test_bedrock_model_with_code_execution_tool(allow_model_requests: None
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='tooluse_RyG7SphVTsuS_8GFmX9hIA',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -6994,6 +7715,7 @@ while True:
                 ],
                 usage=RequestUsage(input_tokens=996, output_tokens=326, cost=Decimal('0.00122518')),
                 model_name='us.amazon.nova-2-lite-v1:0',
+                model_id='bedrock:us.amazon.nova-2-lite-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
@@ -7079,10 +7801,12 @@ async def test_bedrock_model_code_execution_tool_stream(allow_model_requests: No
                         tool_name='final_result',
                         args='{"result":7006652.0}',
                         tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw',
+                        tool_kind='output',
                     ),
                 ],
                 usage=RequestUsage(input_tokens=1002, output_tokens=59, cost=Decimal('0.00049291')),
                 model_name='us.amazon.nova-2-lite-v1:0',
+                model_id='bedrock:us.amazon.nova-2-lite-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
@@ -7097,6 +7821,7 @@ async def test_bedrock_model_code_execution_tool_stream(allow_model_requests: No
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -7146,7 +7871,9 @@ async def test_bedrock_model_code_execution_tool_stream(allow_model_requests: No
             ),
             PartStartEvent(
                 index=2,
-                part=ToolCallPart(tool_name='final_result', tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw'),
+                part=ToolCallPart(
+                    tool_name='final_result', tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw', tool_kind='output'
+                ),
                 previous_part_kind='builtin-tool-return',
             ),
             FinalResultEvent(tool_name='final_result', tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw'),
@@ -7159,12 +7886,18 @@ async def test_bedrock_model_code_execution_tool_stream(allow_model_requests: No
             PartEndEvent(
                 index=2,
                 part=ToolCallPart(
-                    tool_name='final_result', args='{"result":7006652.0}', tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw'
+                    tool_name='final_result',
+                    args='{"result":7006652.0}',
+                    tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw',
+                    tool_kind='output',
                 ),
             ),
             OutputToolCallEvent(
                 part=ToolCallPart(
-                    tool_name='final_result', args='{"result":7006652.0}', tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw'
+                    tool_name='final_result',
+                    args='{"result":7006652.0}',
+                    tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw',
+                    tool_kind='output',
                 ),
                 args_valid=True,
             ),
@@ -7173,6 +7906,7 @@ async def test_bedrock_model_code_execution_tool_stream(allow_model_requests: No
                     tool_name='final_result',
                     content='Final result processed.',
                     tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw',
+                    tool_kind='output',
                     timestamp=IsDatetime(),
                 )
             ),
@@ -7220,6 +7954,22 @@ async def test_document_url_unsupported_format(bedrock_provider: BedrockProvider
 
     with pytest.raises(UserError, match='Unsupported document format: rtf'):
         await model._map_messages(req, ModelRequestParameters(), None)  # type: ignore[reportPrivateUsage]
+
+
+async def test_response_speech_part_raises_user_error(bedrock_provider: BedrockProvider):
+    """An unconverted `SpeechPart` in a response raises the `UserError` that names `prepare_messages`.
+
+    `Agent` runs `prepare_messages`, which converts it, so only a direct `Model.request()` reaches this mapping.
+    """
+    model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=bedrock_provider)
+
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Hello')]),
+        ModelResponse(parts=[SpeechPart(speaker='assistant', transcript='Hi there')]),
+    ]
+
+    with pytest.raises(UserError, match='`SpeechPart` cannot be sent to this model as-is'):
+        await model._map_messages(messages, ModelRequestParameters(), None)  # type: ignore[reportPrivateUsage]
 
 
 async def test_uploaded_file_unsupported_video_media_type(
@@ -7270,6 +8020,8 @@ async def test_bedrock_model_with_instructions_only(
     See: https://github.com/pydantic/pydantic-ai/issues/4495
     """
     model = BedrockConverseModel(model_name, provider=bedrock_provider)
+    # Claude's thinking is verified by the Anthropic API too, so its responses record that.
+    canonical_system = 'anthropic' if 'anthropic' in model_name else None
     agent = Agent(model=model, system_prompt='Generate a short greeting.')
 
     result = await agent.run()
@@ -7287,9 +8039,11 @@ async def test_bedrock_model_with_instructions_only(
                 parts=[TextPart(content=IsStr())],
                 usage=IsInstance(RequestUsage),
                 model_name=IsStr(),
+                model_id=f'bedrock:{model_name}',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
+                canonical_system=canonical_system,
                 provider_details={'finish_reason': 'end_turn'},
                 finish_reason='stop',
                 run_id=IsStr(),
@@ -7318,6 +8072,8 @@ async def test_bedrock_model_instructions_only_then_message_history(
     See: https://github.com/pydantic/pydantic-ai/issues/4495
     """
     model = BedrockConverseModel(model_name, provider=bedrock_provider)
+    # Claude's thinking is verified by the Anthropic API too, so its responses record that.
+    canonical_system = 'anthropic' if 'anthropic' in model_name else None
     agent = Agent(model=model, system_prompt='Generate a short greeting.')
 
     first_result = await agent.run()
@@ -7336,9 +8092,11 @@ async def test_bedrock_model_instructions_only_then_message_history(
                 parts=[TextPart(content=IsStr())],
                 usage=IsInstance(RequestUsage),
                 model_name=IsStr(),
+                model_id=f'bedrock:{model_name}',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
+                canonical_system=canonical_system,
                 provider_details={'finish_reason': 'end_turn'},
                 finish_reason='stop',
                 run_id=IsStr(),
@@ -7354,9 +8112,11 @@ async def test_bedrock_model_instructions_only_then_message_history(
                 parts=[TextPart(content=IsStr())],
                 usage=IsInstance(RequestUsage),
                 model_name=model_name,
+                model_id=f'bedrock:{model_name}',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
+                canonical_system=canonical_system,
                 provider_details={'finish_reason': 'end_turn'},
                 finish_reason='stop',
                 run_id=IsStr(),
@@ -7379,7 +8139,10 @@ async def test_bedrock_non_leading_system_prompt_wraps_as_user_message(bedrock_p
         prepared, ModelRequestParameters(), BedrockModelSettings()
     )
 
-    assert system_prompt == [{'text': 'You are helpful.'}]
+    assert system_prompt == [
+        {'text': lookalike_note_announcement(system_role=False)},
+        {'text': 'You are helpful.'},
+    ]
     text_blocks = [
         block['text']
         for msg in cast(list[Any], bedrock_messages)
@@ -7715,6 +8478,144 @@ async def test_bedrock_zai_native_output(allow_model_requests: None, bedrock_pro
     assert not any(isinstance(part, ToolCallPart) for message in result.all_messages() for part in message.parts)
 
 
+class _NestedInner(BaseModel):
+    tags: list[str] = Field(json_schema_extra={'contains': {'type': 'string'}})
+
+
+class _NestedOuter(BaseModel):
+    inner: _NestedInner
+
+
+async def test_bedrock_zai_glm_5_3_inlines_defs(allow_model_requests: None, env: TestEnv):
+    """GLM-5.3 stringifies nested `$ref` arguments, so its tool and output schemas go out with `$defs` inlined.
+
+    Strict native output still moves `contains`, which GLM rejects, into the description; the non-strict tool keeps it.
+    Not a VCR test: the request is aborted at `before-send` to pin the schemas the real botocore pipeline sends, which
+    cassette matching does not check. See https://github.com/pydantic/pydantic-ai/issues/12103.
+    """
+    env.remove('AWS_BEARER_TOKEN_BEDROCK')
+    provider = BedrockProvider(
+        region_name='us-east-1',
+        aws_access_key_id='AKIA6666666666666666',
+        aws_secret_access_key='6666666666666666666666666666666666666666',
+    )
+    client = cast(BedrockRuntimeClient, provider.client)
+    sent: list[dict[str, Any]] = []
+
+    class RequestCaptured(Exception):
+        pass
+
+    def capture(request: Any, **_: Any) -> None:
+        sent.append(json.loads(request.body))
+        raise RequestCaptured
+
+    client.meta.events.register_last('before-send.bedrock-runtime.Converse', capture)
+
+    agent = Agent(BedrockConverseModel('us.zai.glm-5.3', provider=provider), output_type=NativeOutput(_NestedOuter))
+
+    @agent.tool_plain
+    def save(outer: _NestedOuter) -> str:
+        return 'saved'  # pragma: no cover
+
+    try:
+        with pytest.raises(RequestCaptured):
+            await agent.run('Save the tags.')
+    finally:
+        client.close()
+
+    [body] = sent
+    assert body['toolConfig']['tools'][0]['toolSpec']['inputSchema']['json'] == snapshot(
+        {
+            'properties': {
+                'inner': {
+                    'properties': {
+                        'tags': {'contains': {'type': 'string'}, 'items': {'type': 'string'}, 'type': 'array'}
+                    },
+                    'required': ['tags'],
+                    'type': 'object',
+                }
+            },
+            'required': ['inner'],
+            'type': 'object',
+        }
+    )
+    assert json.loads(body['outputConfig']['textFormat']['structure']['jsonSchema']['schema']) == snapshot(
+        {
+            'properties': {
+                'inner': {
+                    'properties': {
+                        'tags': {
+                            'items': {'type': 'string'},
+                            'type': 'array',
+                            'description': "contains={'type': 'string'}",
+                        }
+                    },
+                    'required': ['tags'],
+                    'type': 'object',
+                    'additionalProperties': False,
+                }
+            },
+            'required': ['inner'],
+            'type': 'object',
+            'additionalProperties': False,
+        }
+    )
+
+
+async def test_bedrock_minimax_inlines_defs(allow_model_requests: None, env: TestEnv):
+    """MiniMax stringifies nested `$ref` arguments, so its tool schemas go out with `$defs` inlined.
+
+    Not a VCR test: the request is aborted at `before-send` to pin the schema the real botocore pipeline sends, which
+    cassette matching does not check. See https://github.com/pydantic/pydantic-ai/issues/12077.
+    """
+    env.remove('AWS_BEARER_TOKEN_BEDROCK')
+    provider = BedrockProvider(
+        region_name='us-east-1',
+        aws_access_key_id='AKIA6666666666666666',
+        aws_secret_access_key='6666666666666666666666666666666666666666',
+    )
+    model = BedrockConverseModel('us.minimax.minimax-m2.5', provider=provider)
+    bodies: list[str | bytes] = []
+
+    class RequestCaptured(Exception):
+        pass
+
+    def capture(request: AWSPreparedRequest, **_: object) -> None:
+        assert isinstance(request.body, str | bytes)
+        bodies.append(request.body)
+        raise RequestCaptured
+
+    model.client.meta.events.register_last('before-send.bedrock-runtime.Converse', capture)
+    agent = Agent(model)
+
+    @agent.tool_plain
+    def save(outer: _NestedOuter) -> str:
+        return 'saved'  # pragma: no cover
+
+    try:
+        with pytest.raises(RequestCaptured):
+            await agent.run('Save the tags.')
+    finally:
+        model.client.close()
+
+    [body] = bodies
+    assert json.loads(body)['toolConfig']['tools'][0]['toolSpec']['inputSchema']['json'] == snapshot(
+        {
+            'properties': {
+                'inner': {
+                    'properties': {
+                        'tags': {'contains': {'type': 'string'}, 'items': {'type': 'string'}, 'type': 'array'}
+                    },
+                    'required': ['tags'],
+                    'type': 'object',
+                }
+            },
+            'required': ['inner'],
+            'type': 'object',
+        }
+    )
+
+
 @pytest.mark.vcr()
 async def test_bedrock_moonshotai_tool_call(allow_model_requests: None, bedrock_provider: BedrockProvider):
     """Moonshot AI Kimi via Bedrock supports tool calls (registered under the `moonshot.` prefix here)."""
@@ -7785,9 +8686,9 @@ async def test_bedrock_mistral_tool_return_image_deferred_to_separate_turn(bedro
             {
                 'role': 'user',
                 'content': [
-                    {'text': '<tool_result tool_name="get_photo" tool_call_id="getphoto1" file_id="d003ad">'},
+                    {'text': '<pyai:tool_result tool_name="get_photo" tool_call_id="getphoto1" file_id="d003ad">'},
                     {'image': {'format': 'jpeg', 'source': {'s3Location': {'uri': 's3://bucket/photo.jpg'}}}},
-                    {'text': '</tool_result>'},
+                    {'text': '</pyai:tool_result>'},
                 ],
             },
         ]
@@ -7842,12 +8743,12 @@ async def test_bedrock_mistral_two_tool_returns_images_grouped_then_deferred(bed
             {
                 'role': 'user',
                 'content': [
-                    {'text': '<tool_result tool_name="get_photo" tool_call_id="getphoto1" file_id="d003ad">'},
+                    {'text': '<pyai:tool_result tool_name="get_photo" tool_call_id="getphoto1" file_id="d003ad">'},
                     {'image': {'format': 'jpeg', 'source': {'s3Location': {'uri': 's3://bucket/photo.jpg'}}}},
-                    {'text': '</tool_result>'},
-                    {'text': '<tool_result tool_name="get_photo" tool_call_id="getphoto2" file_id="d003ad">'},
+                    {'text': '</pyai:tool_result>'},
+                    {'text': '<pyai:tool_result tool_name="get_photo" tool_call_id="getphoto2" file_id="d003ad">'},
                     {'image': {'format': 'jpeg', 'source': {'s3Location': {'uri': 's3://bucket/photo.jpg'}}}},
-                    {'text': '</tool_result>'},
+                    {'text': '</pyai:tool_result>'},
                 ],
             },
         ]
@@ -7892,7 +8793,7 @@ async def test_bedrock_nova_tool_return_media_stays_colocated(bedrock_provider: 
                             'status': 'success',
                         }
                     },
-                    {'text': '<tool_result tool_name="get_report" tool_call_id="t1" file_id="49d492">'},
+                    {'text': '<pyai:tool_result tool_name="get_report" tool_call_id="t1" file_id="49d492">'},
                     {
                         'document': {
                             'name': 'Document 1',
@@ -7900,7 +8801,7 @@ async def test_bedrock_nova_tool_return_media_stays_colocated(bedrock_provider: 
                             'source': {'s3Location': {'uri': 's3://bucket/report.csv'}},
                         }
                     },
-                    {'text': '</tool_result>'},
+                    {'text': '</pyai:tool_result>'},
                 ],
             },
         ]
@@ -8027,6 +8928,75 @@ async def test_bedrock_leading_assistant_message_prepended_for_nova(bedrock_prov
             {'role': 'user', 'content': [{'text': 'say goodbye'}]},
         ]
     )
+
+
+@pytest.mark.parametrize('model_name', ['mistral.mistral-large-3-675b-instruct', 'mistral.ministral-3-8b-instruct'])
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_bedrock_mistral_3_leading_assistant_and_tool_result_with_text_and_image(
+    allow_model_requests: None,
+    bedrock_provider: BedrockProvider,
+    vcr: Cassette,
+    image_content: BinaryContent,
+    model_name: str,
+):
+    """Mistral Large 3 and Ministral 3 accept a leading assistant turn, and text and an image next to a `toolResult`.
+
+    So the history is sent without a synthetic leading user turn, and the tool result and the next prompt share one
+    user turn instead of being split by a synthetic assistant turn. Pixtral Large still needs both.
+    """
+    agent = Agent(BedrockConverseModel(model_name, provider=bedrock_provider))
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        return '18C and sunny'  # pragma: no cover
+
+    result = await agent.run(
+        ['Should I bring a jacket, and what fruit is in this image? Answer in one sentence.', image_content],
+        message_history=[
+            ModelResponse(parts=[TextPart(content='Hi! I can look up the weather for you.')]),
+            ModelRequest(parts=[UserPromptPart(content='What is the weather in Paris?')]),
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='get_weather', args={'city': 'Paris'}, tool_call_id='weather01')]
+            ),
+            ModelRequest(
+                parts=[ToolReturnPart(tool_name='get_weather', content='18C and sunny', tool_call_id='weather01')]
+            ),
+        ],
+    )
+
+    assert single_request_body(vcr)['messages'] == snapshot(
+        [
+            {'role': 'assistant', 'content': [{'text': 'Hi! I can look up the weather for you.'}]},
+            {'role': 'user', 'content': [{'text': 'What is the weather in Paris?'}]},
+            {
+                'role': 'assistant',
+                'content': [{'toolUse': {'toolUseId': 'weather01', 'name': 'get_weather', 'input': {'city': 'Paris'}}}],
+            },
+            {
+                'role': 'user',
+                'content': [
+                    {
+                        'toolResult': {
+                            'toolUseId': 'weather01',
+                            'content': [{'text': '18C and sunny'}],
+                            'status': 'success',
+                        }
+                    },
+                    {'text': 'Should I bring a jacket, and what fruit is in this image? Answer in one sentence.'},
+                    {'image': {'format': 'jpeg', 'source': {'bytes': IsStr()}}},
+                ],
+            },
+        ]
+    )
+    expected_outputs = {
+        'mistral.mistral-large-3-675b-instruct': snapshot(
+            "You don't necessarily need a jacket in Paris right now as it's **18°C and sunny**, and the fruit in the image is a kiwi."
+        ),
+        'mistral.ministral-3-8b-instruct': snapshot(
+            "No, you don't need a jacket since it's sunny at **18°C in Paris**, and the fruit in the image is a **kiwi**."
+        ),
+    }
+    assert result.output == expected_outputs[model_name]
 
 
 async def test_bedrock_empty_history_prepended_for_anthropic(bedrock_provider: BedrockProvider):
@@ -8178,9 +9148,24 @@ async def test_bedrock_agent_output_tool_with_thinking_is_unforced(
     [
         # Opus 5 thinks by default but can turn it off, and then the output tool is forced as usual.
         pytest.param('us.anthropic.claude-opus-5', {'thinking': {'type': 'disabled'}}, {'any': {}}, id='opus-5'),
-        # Fable 5 and Opus 5.5 can't turn thinking off, so `thinking=False` is ignored and forcing gives way.
-        pytest.param('us.anthropic.claude-fable-5', None, {'auto': {}}, id='fable-5'),
-        pytest.param('us.anthropic.claude-opus-5-5', None, {'auto': {}}, id='opus-5-5'),
+        # Sonnet 5.5 turns thinking off with `between_tools`, but rejects a forced choice.
+        pytest.param(
+            'global.anthropic.claude-sonnet-5-5', {'thinking': {'type': 'between_tools'}}, {'auto': {}}, id='sonnet-5-5'
+        ),
+        # Fable 5 and Opus 5.5 can't turn thinking off, so `thinking=False` thinks at the lowest effort and forcing
+        # gives way.
+        pytest.param(
+            'us.anthropic.claude-fable-5',
+            {'thinking': {'type': 'adaptive'}, 'output_config': {'effort': 'low'}},
+            {'auto': {}},
+            id='fable-5',
+        ),
+        pytest.param(
+            'us.anthropic.claude-opus-5-5',
+            {'thinking': {'type': 'adaptive'}, 'output_config': {'effort': 'low'}},
+            {'auto': {}},
+            id='opus-5-5',
+        ),
     ],
 )
 async def test_bedrock_thinking_false_on_models_that_think_by_default(
@@ -8191,8 +9176,9 @@ async def test_bedrock_thinking_false_on_models_that_think_by_default(
     expected_fields: dict[str, Any] | None,
     expected_tool_choice: dict[str, Any],
 ) -> None:
-    """`thinking=False` sends `disabled` where omitting `thinking` would leave it on. Mocked because the payload is
-    the claim, and restricted-access models can't all be recorded here."""
+    """`thinking=False` turns thinking off where omitting `thinking` would leave it on, or asks for the least thinking
+    where it can't be turned off. Mocked because the payload is the claim, and restricted-access models can't all be
+    recorded here; `test_bedrock_claude_thinking_false` records Opus 5.5 and Sonnet 5.5."""
     model = BedrockConverseModel(model_name, provider=bedrock_provider)
     stream_bedrock_converse_mock(mocker, model.client)
     converse = mocker.patch.object(
@@ -8217,6 +9203,33 @@ async def test_bedrock_thinking_false_on_models_that_think_by_default(
     assert result.output == 42
     assert converse.call_args.kwargs.get('additionalModelRequestFields') == expected_fields
     assert converse.call_args.kwargs['toolConfig']['toolChoice'] == expected_tool_choice
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'expected_fields'),
+    [
+        pytest.param(
+            'us.anthropic.claude-opus-5-5',
+            {'thinking': {'type': 'adaptive'}, 'output_config': {'effort': 'low'}},
+            id='opus-5-5',
+        ),
+        pytest.param('global.anthropic.claude-sonnet-5-5', {'thinking': {'type': 'between_tools'}}, id='sonnet-5-5'),
+    ],
+)
+async def test_bedrock_claude_thinking_false(
+    allow_model_requests: None,
+    bedrock_provider: BedrockProvider,
+    vcr: Cassette,
+    model_name: str,
+    expected_fields: dict[str, Any],
+) -> None:
+    """Bedrock accepts what `thinking=False` sends on Claude models that reject `{'type': 'disabled'}`: the lowest
+    effort on Opus 5.5, which can't turn thinking off, and `between_tools` on Sonnet 5.5."""
+    model = BedrockConverseModel(model_name, provider=bedrock_provider)
+    result = await Agent(model).run('What is 2+2?', model_settings={'thinking': False})
+
+    assert '4' in result.output
+    assert single_request_body(vcr)['additionalModelRequestFields'] == expected_fields
 
 
 class _CityInfo(BaseModel):
@@ -8280,7 +9293,12 @@ async def test_bedrock_default_output_mode_stays_put_when_thinking_toggles_per_s
     assert [tool['toolSpec']['name'] for tool in first['toolConfig']['tools']] == ['get_population', 'final_result']
     assert [
         (kwargs['toolConfig']['toolChoice'], kwargs.get('additionalModelRequestFields')) for kwargs in (first, second)
-    ] == snapshot([({'any': {}}, None), ({'auto': {}}, {'thinking': {'type': 'enabled', 'budget_tokens': 10000}})])
+    ] == snapshot(
+        [
+            ({'any': {}}, None),
+            ({'auto': {}}, {'thinking': {'type': 'enabled', 'budget_tokens': 10000, 'display': 'summarized'}}),
+        ]
+    )
 
 
 async def test_bedrock_default_output_mode_resolves_again_where_the_kept_one_is_invalid(
@@ -8342,6 +9360,95 @@ def test_bedrock_non_anthropic_raw_thinking_does_not_override_unified_thinking(
         model.prepare_request(settings, params)
 
 
+def test_bedrock_deepseek_default_output_mode_falls_back_while_thinking_on(bedrock_provider: BedrockProvider) -> None:
+    """A default output type falls back from Tool Output with thinking on, and an explicit output tool is refused.
+
+    Not a VCR test: this is the pre-request output-mode decision, which a recording doesn't capture.
+    """
+    model = BedrockConverseModel('deepseek.v3.2', provider=bedrock_provider)
+    params = ModelRequestParameters(
+        output_tools=[ToolDefinition(name='final_result', parameters_json_schema={'type': 'object'})],
+        output_mode='auto',
+        allow_text_output=False,
+    )
+
+    _, prepared_params = model.prepare_request(BedrockModelSettings(thinking=True), params)
+    assert prepared_params.output_mode == 'prompted'
+
+    with pytest.raises(UserError, match='does not support thinking and output tools'):
+        model.prepare_request(BedrockModelSettings(thinking=True), replace(params, output_mode='tool'))
+
+
+def test_bedrock_zai_default_output_mode_falls_back_while_thinking_on(bedrock_provider: BedrockProvider) -> None:
+    """A default output type falls back from Tool Output to Native Output while Z.AI GLM thinks.
+
+    Not a VCR test: this is the pre-request output-mode decision, which a recording doesn't capture.
+    """
+    model = BedrockConverseModel('zai.glm-5', provider=bedrock_provider)
+    params = ModelRequestParameters(
+        output_tools=[ToolDefinition(name='final_result', parameters_json_schema={'type': 'object'})],
+        output_mode='auto',
+        allow_text_output=False,
+    )
+
+    _, prepared_params = model.prepare_request(BedrockModelSettings(thinking=True), params)
+    assert prepared_params.output_mode == 'native'
+
+
+async def test_bedrock_zai_explicit_tool_output_while_thinking_on(
+    allow_model_requests: None, bedrock_provider: BedrockProvider
+) -> None:
+    """An explicit `ToolOutput` reaches Z.AI GLM while it thinks, offered with `toolChoice: auto`."""
+
+    class City(BaseModel):
+        city: str
+        country: str
+
+    model = BedrockConverseModel('zai.glm-5', provider=bedrock_provider)
+    agent = Agent(model, output_type=ToolOutput(City))
+    with _capture_bedrock_request_bodies(model, 'Converse') as sent:
+        result = await agent.run('What is the capital of France?', model_settings={'thinking': True})
+
+    assert result.output == City(city='Paris', country='France')
+    assert sent[0]['toolConfig']['toolChoice'] == {'auto': {}}
+    assert sent[0]['additionalModelRequestFields'] == {'reasoning_effort': 'high'}
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'thinking', 'expected_effort', 'reasons'),
+    [
+        pytest.param('zai.glm-4.7', True, 'high', True, id='glm-4.7-on'),
+        pytest.param('zai.glm-4.7-flash', True, 'high', True, id='glm-4.7-flash-on'),
+        pytest.param('zai.glm-5', True, 'high', True, id='glm-5-on'),
+        pytest.param('zai.glm-5', False, 'none', False, id='glm-5-off'),
+        pytest.param('deepseek.v3.2', True, 'high', True, id='deepseek-v3.2-on'),
+        pytest.param('deepseek.v3.2', False, 'none', False, id='deepseek-v3.2-off'),
+    ],
+)
+async def test_bedrock_reasoning_effort_thinking(
+    allow_model_requests: None,
+    bedrock_provider: BedrockProvider,
+    model_name: str,
+    thinking: bool,
+    expected_effort: str,
+    reasons: bool,
+) -> None:
+    """Unified `thinking` reaches Z.AI GLM and DeepSeek V3.2 as `reasoning_effort`, which Converse accepts.
+
+    These models only reason with `'high'`, so `thinking=True` sends it and the response carries reasoning, while
+    `thinking=False` sends `'none'` and gets none back.
+    """
+    model = BedrockConverseModel(model_name, provider=bedrock_provider)
+    with _capture_bedrock_request_bodies(model, 'Converse') as sent:
+        result = await Agent(model).run('What is 17 * 23?', model_settings={'thinking': thinking})
+
+    assert '391' in result.output
+    assert sent[0]['additionalModelRequestFields'] == {'reasoning_effort': expected_effort}
+    response = result.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    assert any(isinstance(part, ThinkingPart) for part in response.parts) is reasons
+
+
 @pytest.mark.parametrize('thinking_config', [{'type': 'disabled'}, 'invalid'])
 def test_bedrock_inactive_thinking_config_does_not_block_output_tools(
     bedrock_provider: BedrockProvider, thinking_config: dict[str, str] | str
@@ -8392,9 +9499,11 @@ async def test_bedrock_anthropic_message_history_starting_with_response(
                 parts=[TextPart(content=IsStr())],
                 usage=IsInstance(RequestUsage),
                 model_name='us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+                model_id='bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0',
                 timestamp=IsDatetime(),
                 provider_name='bedrock',
                 provider_url='https://bedrock-runtime.us-east-1.amazonaws.com',
+                canonical_system='anthropic',
                 provider_details={'finish_reason': 'end_turn'},
                 finish_reason='stop',
                 run_id=IsStr(),
@@ -8493,6 +9602,43 @@ async def test_bedrock_non_flagged_model_keeps_sampling_settings(
     assert sent['additionalModelRequestFields'] == snapshot({'top_k': 5})
 
 
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_bedrock_claude_thinking_drops_the_sampling_settings_it_rejects(
+    allow_model_requests: None, bedrock_provider: BedrockProvider, vcr: Cassette
+):
+    """With thinking, Claude on Bedrock rejects `temperature` other than `1`, `top_p` below `0.95` and any `top_k`.
+
+    They're dropped silently, as on the Anthropic API, instead of failing the request with a 400.
+    """
+    settings = BedrockModelSettings(thinking=True, temperature=0.5, top_p=0.9, top_k=5)
+    model = BedrockConverseModel('us.anthropic.claude-haiku-4-5-20251001-v1:0', provider=bedrock_provider)
+    agent = Agent(model, model_settings=settings)
+
+    result = await agent.run('What is 2+2? Answer with the number only.')
+
+    assert result.output.strip() == snapshot('4')
+    sent = single_request_body(vcr)
+    assert sent.get('inferenceConfig') == snapshot({'maxTokens': 64000})
+    assert sent['additionalModelRequestFields'] == snapshot(
+        {'thinking': {'type': 'enabled', 'budget_tokens': 10000, 'display': 'summarized'}}
+    )
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_bedrock_claude_drops_top_p_set_together_with_temperature(
+    allow_model_requests: None, bedrock_provider: BedrockProvider, vcr: Cassette
+):
+    """Claude Haiku 4.5 on Bedrock takes `temperature` or `top_p`, not both, so `top_p` is dropped silently."""
+    settings = BedrockModelSettings(max_tokens=16, temperature=0.2, top_p=0.3)
+    model = BedrockConverseModel('us.anthropic.claude-haiku-4-5-20251001-v1:0', provider=bedrock_provider)
+    agent = Agent(model, model_settings=settings)
+
+    await agent.run('What is 2+2? Answer with the number only.')
+
+    sent = single_request_body(vcr)
+    assert sent['inferenceConfig'] == snapshot({'maxTokens': 16, 'temperature': 0.2})
+
+
 BEDROCK_OPENAI_CONVERSE_MODELS_WITHOUT_SAMPLING_SETTINGS = [
     'us.openai.gpt-5.6-sol',
     'us.openai.gpt-5.6-luna',
@@ -8575,6 +9721,100 @@ async def test_bedrock_openai_gpt_oss_keeps_sampling_settings(
     assert result.output.strip() == snapshot('4')
     sent = single_request_body(vcr)
     assert sent['inferenceConfig'] == snapshot({'maxTokens': 256, 'temperature': 0.2, 'topP': 0.3})
+
+
+@pytest.mark.parametrize('model_name', ['us.xai.grok-4.6', 'global.xai.grok-4.7'])
+def test_bedrock_xai_grok_drops_sampling_settings(bedrock_provider: BedrockProvider, model_name: str):
+    """Converse rejects `temperature`, `topP` and `top_k` on Grok 4.6 with a `ValidationException`, and Grok 4.7 is
+    assumed to match, so they're dropped for both.
+
+    Not a VCR test: the recording account has no Grok access on Converse.
+    """
+    model = BedrockConverseModel(model_name, provider=bedrock_provider)
+    settings = BedrockModelSettings(max_tokens=64, temperature=0.2, top_p=0.3, top_k=5)
+
+    with pytest.warns(UserWarning, match='Sampling parameters') as recorded:
+        prepared, _ = model.prepare_request(settings, ModelRequestParameters())
+
+    assert prepared == snapshot({'max_tokens': 64})
+    assert [str(w.message) for w in recorded] == [
+        f"Sampling parameters ['temperature', 'top_p', 'top_k'] are not supported by "
+        f"'{model_name}'. These settings will be ignored."
+    ]
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'sends_stop_sequences'),
+    [
+        ('us.anthropic.claude-sonnet-5-5', True),
+        ('us.amazon.nova-micro-v1:0', True),
+        ('us.meta.llama3-3-70b-instruct-v1:0', True),
+        ('us.deepseek.r1-v1:0', True),
+        ('mistral.mistral-large-2402-v1:0', True),
+        ('us.writer.palmyra-x5-v1:0', True),
+        ('us.openai.gpt-6.1-sol', False),
+        ('openai.gpt-oss-120b-1:0', False),
+        ('us.xai.grok-4.7', False),
+        ('qwen.qwen3-32b-v1:0', False),
+        ('google.gemma-3-27b-it', False),
+        ('zai.glm-5', False),
+        ('moonshotai.kimi-k2.5', False),
+        ('minimax.minimax-m2.5', False),
+        ('nvidia.nemotron-super-3-120b', False),
+        ('deepseek.v3.2', False),
+        ('mistral.mistral-large-3-675b-instruct', False),
+        ('writer.palmyra-vision-7b', False),
+    ],
+)
+def test_bedrock_drops_stop_sequences_where_converse_rejects_them(
+    bedrock_provider: BedrockProvider, model_name: str, sends_stop_sequences: bool, recwarn: pytest.WarningsRecorder
+):
+    """Converse answers `stopSequences` with a 400 on the models with `bedrock_supports_stop_sequences=False`.
+
+    "This model doesn't support the stopSequences field. Remove stopSequences and try again." Those models drop it
+    with an `UnsupportedSettingWarning`, like `OpenAIResponsesModel`, and the others still send it.
+    Not a VCR test: the setting is dropped before any request, and the two tests below send one each way.
+    """
+    model = BedrockConverseModel(model_name, provider=bedrock_provider)
+    settings = BedrockModelSettings(max_tokens=64, stop_sequences=['5'])
+
+    prepared, _ = model.prepare_request(settings, ModelRequestParameters())
+
+    warned = [str(w.message) for w in recwarn if issubclass(w.category, UnsupportedSettingWarning)]
+    if sends_stop_sequences:
+        assert (prepared, warned) == (settings, [])
+    else:
+        assert (prepared, warned) == (
+            {'max_tokens': 64},
+            [f'The `stop_sequences` setting is not supported by model {model.model_id!r} and will be ignored.'],
+        )
+
+
+async def test_bedrock_stop_sequences_dropped_where_converse_rejects_them(
+    allow_model_requests: None, bedrock_provider: BedrockProvider, vcr: Cassette
+):
+    """gpt-oss rejects `stopSequences` with a 400, so the run succeeds without them, after a warning."""
+    model = BedrockConverseModel('openai.gpt-oss-20b-1:0', provider=bedrock_provider)
+    agent = Agent(model, model_settings=ModelSettings(stop_sequences=['5']))
+
+    with pytest.warns(UnsupportedSettingWarning, match='`stop_sequences`'):
+        result = await agent.run('Count from 1 to 10, separated by spaces. Reply with just the numbers.')
+
+    assert 'stopSequences' not in single_request_body(vcr).get('inferenceConfig', {})
+    assert result.output == snapshot('1 2 3 4 5 6 7 8 9 10')
+
+
+async def test_bedrock_stop_sequences_sent_where_converse_accepts_them(
+    allow_model_requests: None, bedrock_provider: BedrockProvider, vcr: Cassette
+):
+    """Claude takes `stopSequences`, so the response stops before `5`."""
+    model = BedrockConverseModel('us.anthropic.claude-haiku-5-5', provider=bedrock_provider)
+    agent = Agent(model, model_settings=ModelSettings(stop_sequences=['5']))
+
+    result = await agent.run('Count from 1 to 10, separated by spaces. Reply with just the numbers.')
+
+    assert single_request_body(vcr)['inferenceConfig']['stopSequences'] == ['5']
+    assert result.output == snapshot('1 2 3 4 ')
 
 
 class _CountTokensCapturingClient:

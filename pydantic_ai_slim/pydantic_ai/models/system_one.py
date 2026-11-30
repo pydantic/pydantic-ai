@@ -2,24 +2,27 @@ from __future__ import annotations as _annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import ClassVar, Literal, cast
+from typing import Annotated, ClassVar, Literal, cast
 
 import httpx2
-from pydantic import ValidationError
+from pydantic import Field, TypeAdapter, ValidationError
 
-from .. import _model_errors, _utils
+from .. import _model_errors
 from .._http import to_httpx2_timeout
 from ..exceptions import ModelHTTPError, UnexpectedModelBehavior, UserError
 from ..profiles import ModelProfileSpec
 from ..providers import Provider
 from ..providers.system_one import SystemOneProvider
 from ..settings import ModelSettings
-from . import _system_one
+from ..usage import RequestUsage
 from .decision import (
+    DecisionAnswer,
     DecisionModel,
     DecisionModelSettings,
+    DecisionQuestion,
     DecisionRequest,
     DecisionResponse,
+    _answer_fits,  # pyright: ignore[reportPrivateUsage]
     _wire,  # pyright: ignore[reportPrivateUsage]
 )
 
@@ -126,6 +129,49 @@ class SystemOneModel(DecisionModel[httpx2.AsyncClient]):
         """Send one request to the `/v1/systemone` endpoint."""
         if request.images:
             raise UserError('System One does not support image input.')
+        body, questions = self._request_body(request, model_settings)
+        http_request = self._build_request(body, model_settings)
+        try:
+            response = await self.client.send(http_request)
+        except httpx2.TransportError as e:
+            raise _model_errors.connection_error(
+                self._model_name, f'{type(e).__name__}: {e}', e, timeout=isinstance(e, httpx2.TimeoutException)
+            ) from e
+
+        if response.is_error:
+            error_body = _error_body(response)
+            raise ModelHTTPError.for_category(
+                _model_errors.http_status_category(response.status_code, str(error_body)),
+                status_code=response.status_code,
+                model_name=self._model_name,
+                body=error_body,
+                headers=dict(response.headers),
+            )
+        try:
+            parsed = _response_adapter.validate_json(response.content)
+        except ValidationError as e:
+            raise UnexpectedModelBehavior(f'Invalid response from the System One API: {e}', response.text) from e
+        if parsed.answers.keys() != questions.keys():
+            raise UnexpectedModelBehavior(
+                'Invalid response from the System One API: answer names do not match the questions', response.text
+            )
+        for name, question in questions.items():
+            answer = parsed.answers[name]
+            if not _answer_fits(question, answer):
+                raise UnexpectedModelBehavior(
+                    f'Invalid response from the System One API: answer {name!r} does not match its question: {answer!r}',
+                    response.text,
+                )
+        return DecisionResponse(
+            answers=parsed.answers,
+            model_name=parsed.model,
+            usage=RequestUsage(input_tokens=parsed.usage.input_tokens, output_tokens=parsed.usage.output_tokens),
+        )
+
+    def _request_body(
+        self, request: DecisionRequest, model_settings: DecisionModelSettings
+    ) -> tuple[dict[str, object], dict[str, DecisionQuestion]]:
+        """The JSON body to send, and the questions it asks, which an `extra_body` can override."""
         body: dict[str, object] = {
             'state': request.state,
             'model': self._model_name,
@@ -140,17 +186,19 @@ class SystemOneModel(DecisionModel[httpx2.AsyncClient]):
         questions = request.questions
         if extra_body is not None and 'questions' in extra_body:
             try:
-                questions = _system_one.questions_adapter.validate_python(body['questions'])
+                questions = _questions_adapter.validate_python(body['questions'])
             except ValidationError as e:
                 raise UserError(f'Cannot validate the `extra_body.questions` override: {e}') from e
+        return body, questions
 
+    def _build_request(self, body: dict[str, object], model_settings: DecisionModelSettings) -> httpx2.Request:
         timeout = model_settings.get('timeout')
         url = f'{self.base_url}/systemone' if self.base_url.endswith('/v1') else f'{self.base_url}/v1/systemone'
         try:
             headers = httpx2.Headers(model_settings.get('extra_headers') or {})
             if self._api_key is not None and 'Authorization' not in headers:
                 headers['Authorization'] = f'Bearer {self._api_key}'
-            http_request = self.client.build_request(
+            return self.client.build_request(
                 'POST',
                 url,
                 json=body,
@@ -160,29 +208,29 @@ class SystemOneModel(DecisionModel[httpx2.AsyncClient]):
         except (TypeError, ValueError) as e:
             # An `extra_body` that will not encode as JSON is the caller's to fix, not the model's.
             raise UserError(f'Could not send this request to the System One API: {e}') from e
-        try:
-            response = await self.client.send(http_request)
-        except httpx2.TransportError as e:
-            raise _model_errors.connection_error(
-                self._model_name, f'{type(e).__name__}: {e}', e, timeout=isinstance(e, httpx2.TimeoutException)
-            ) from e
 
-        if response.is_error:
-            error_body = _utils.error_body(response)
-            raise ModelHTTPError.for_category(
-                _model_errors.http_status_category(response.status_code, str(error_body)),
-                status_code=response.status_code,
-                model_name=self._model_name,
-                body=error_body,
-                headers=dict(response.headers),
-            )
-        try:
-            parsed = _system_one.response_adapter.validate_json(response.content)
-        except ValidationError as e:
-            raise UnexpectedModelBehavior(f'Invalid response from the System One API: {e}', response.text) from e
-        return _system_one.validate_response(
-            parsed,
-            questions,
-            api_name='System One API',
-            response_text=response.text,
-        )
+
+@dataclass(kw_only=True)
+class _Usage:
+    input_tokens: Annotated[int, Field(ge=0)] = 0
+    output_tokens: Annotated[int, Field(ge=0)] = 0
+
+
+@dataclass(kw_only=True)
+class _SystemOneResponse:
+    """The body the API answers `/v1/systemone` with."""
+
+    model: str
+    answers: dict[str, Annotated[DecisionAnswer, Field(discriminator='type')]]
+    usage: _Usage
+
+
+_response_adapter = TypeAdapter(_SystemOneResponse)
+_questions_adapter = TypeAdapter(dict[str, Annotated[DecisionQuestion, Field(discriminator='type')]])
+
+
+def _error_body(response: httpx2.Response) -> object:
+    try:
+        return response.json()
+    except ValueError:
+        return response.text

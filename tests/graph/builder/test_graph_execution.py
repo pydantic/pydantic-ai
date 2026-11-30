@@ -7,16 +7,16 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
 import anyio
+import anyio.lowlevel
 import pytest
-from anyio import Event, create_task_group, fail_after
+from anyio import CancelScope, Event, create_task_group, fail_after
 
 from pydantic_graph import GraphBuilder, StepContext
 from pydantic_graph.graph_builder import EndMarker, GraphTask, _GraphIterator  # pyright: ignore[reportPrivateUsage]
 from pydantic_graph.id_types import ForkID, JoinID, NodeRunID, TaskID
 from pydantic_graph.join import ReduceFirstValue, reduce_list_append, reduce_list_extend
 from pydantic_graph.node import Fork
-
-READINESS_WAIT_TIMEOUT = 5
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 
 @dataclass
@@ -49,21 +49,40 @@ def test_run_sync_replaces_closed_event_loop(closed_event_loop: asyncio.Abstract
     assert not asyncio.all_tasks(replacement_loop)
 
 
-async def test_map_to_end_node_cancels_pending():
-    """Test that mapping directly to end_node cancels pending tasks"""
+@pytest.mark.parametrize('cancel_outer', [False, True], ids=['run-cancel', 'outer-cancel'])
+async def test_map_to_end_node_cancels_pending(cancel_outer: bool):
+    """Mapping directly to the end node ends the run with the first item to arrive, and cancels the items still running.
+
+    Cancelling them does not cancel the caller's code inside `graph.iter()`, while a cancellation from an enclosing scope
+    still propagates past the run.
+    """
     g = GraphBuilder(state_type=ExecutionState, output_type=int)
+
+    pending = [2, 3, 4, 5]
+    waiting: list[int] = []
+    cancelled: list[int] = []
+    all_pending_waiting = Event()
+    release = Event()
 
     @g.step
     async def generate(ctx: StepContext[ExecutionState, None, None]) -> list[int]:
-        return [1, 2, 3, 4, 5]
+        return [1, *pending]
 
     @g.step
     async def early_exit(ctx: StepContext[ExecutionState, None, int]) -> int:
-        # First item returns immediately
         if ctx.inputs == 1:
+            # Reach the end node only once every other item is waiting, so each one is still running then.
+            with fail_after(READINESS_WAIT_TIMEOUT):
+                await all_pending_waiting.wait()
             return ctx.inputs
-        # Others would take longer
-        await asyncio.sleep(1)
+        waiting.append(ctx.inputs)
+        if len(waiting) == len(pending):
+            all_pending_waiting.set()
+        try:
+            await release.wait()
+        except anyio.get_cancelled_exc_class():
+            cancelled.append(ctx.inputs)
+            raise
         return ctx.inputs  # pragma: no cover
 
     g.add(
@@ -73,9 +92,82 @@ async def test_map_to_end_node_cancels_pending():
     )
 
     graph = g.build()
-    result = await graph.run(state=ExecutionState())
-    # Should complete quickly with the first result
-    assert result in [1, 2, 3, 4, 5]
+    resumed_after_end = False
+    with CancelScope() as outer:
+        async with graph.iter(state=ExecutionState()) as run:
+            async for _ in run:
+                pass
+            # An item the end left running would wait for this forever, so leaving one running fails the asserts below
+            # instead of hanging the run's exit.
+            release.set()
+            assert run.output == 1
+            if cancel_outer:
+                outer.cancel()
+            # Only the enclosing scope's cancellation may interrupt the caller here. The flag is asserted after the exit,
+            # so the test fails whether the end's cancellation escapes the run or the exit absorbs it.
+            await anyio.lowlevel.checkpoint()
+            resumed_after_end = True
+
+    assert resumed_after_end is not cancel_outer
+    assert outer.cancelled_caught == cancel_outer
+    assert sorted(cancelled) == pending
+
+
+async def test_end_sent_for_a_join_output_cancels_a_task_started_after_it():
+    """Sending an `EndMarker` in place of a join's output ends the run and cancels the task an earlier join started.
+
+    Both joins finalize in the same pass, so that task is only scheduled, not yet running, when the end arrives: it has
+    to cancel itself once it starts. The caller's code inside `graph.iter()` keeps running after the end.
+    """
+    g = GraphBuilder(output_type=str)
+    release = Event()
+    cancelled: list[list[int]] = []
+
+    @g.step
+    async def items(ctx: StepContext[None, None, None]) -> list[int]:
+        return [1]
+
+    # Each join's parent fork is its own map, so neither join's last item can finalize the other: both finalize
+    # together once the run is idle. The farthest parent fork, the default, is the start node for both, which would
+    # finalize the first join without yielding its output.
+    left = g.join(reduce_list_append, initial_factory=list[int], node_id='left', preferred_parent_fork='closest')
+    right = g.join(reduce_list_append, initial_factory=list[int], node_id='right', preferred_parent_fork='closest')
+
+    @g.step
+    async def tail(ctx: StepContext[None, None, list[int]]) -> str:
+        try:
+            await release.wait()
+        except anyio.get_cancelled_exc_class():
+            cancelled.append(ctx.inputs)
+            raise
+        return 'tail'  # pragma: no cover
+
+    g.add(
+        g.edge_from(g.start_node).to(items),
+        g.edge_from(items).map().to(left),
+        g.edge_from(items).map().to(right),
+        g.edge_from(left, right).to(tail),
+        g.edge_from(tail).to(g.end_node),
+    )
+
+    join_outputs = 0
+    resumed_after_end = False
+    with fail_after(READINESS_WAIT_TIMEOUT):
+        async with g.build().iter() as run:
+            async for batch in run:
+                if isinstance(batch, EndMarker) or not any(task.node_id == tail.id for task in batch):
+                    continue
+                join_outputs += 1
+                if join_outputs == 2:
+                    run.override_next(EndMarker('ended'))
+            # A `tail` the end left running would finish once released, failing the asserts below.
+            release.set()
+            await anyio.lowlevel.checkpoint()
+            resumed_after_end = True
+
+    assert run.output == 'ended'
+    assert resumed_after_end
+    assert cancelled == [[1]]
 
 
 async def test_map_non_iterable_raises_error():
@@ -396,10 +488,12 @@ async def test_multiple_sequential_joins():
     collect = g.join(reduce_list_extend, initial_factory=list[int], parent_fork_id='source_fork', node_id='collect')
     mediator = g.join(reduce_list_extend, initial_factory=list[int], node_id='mediator')
 
-    # Broadcasting: send the value from source to all three steps
+    # Broadcasting: send the value from source to all three steps.
+    # `add_three` goes first so `collect` has an active reducer before its intermediate join `mediator` does,
+    # and `collect` must wait for `mediator` to be finalized first.
     g.add(
         g.edge_from(g.start_node).to(source),
-        g.edge_from(source).to(add_one, add_two, add_three, fork_id='source_fork'),
+        g.edge_from(source).to(add_three, add_one, add_two, fork_id='source_fork'),
         g.edge_from(add_one, add_two).to(mediator),
         g.edge_from(mediator).to(collect),
         g.edge_from(add_three).to(collect),
@@ -412,19 +506,25 @@ async def test_multiple_sequential_joins():
 
 
 @pytest.mark.parametrize(
-    'include_plain_producer, skip_fan_result, expected',
+    'include_plain_producer, plain_result_first, skip_fan_result, expected',
     [
-        pytest.param(False, False, [[10, 20, 30]], id='fan-only'),
-        pytest.param(True, False, [[-1], [10, 20, 30]], id='mixed-producers'),
-        pytest.param(True, True, [[-1]], id='discarded-fan-tail'),
+        pytest.param(False, False, False, [[10, 20, 30]], id='fan-only'),
+        pytest.param(True, False, False, [[-1], [10, 20, 30]], id='mixed-producers'),
+        pytest.param(True, False, True, [[-1]], id='discarded-fan-tail'),
+        pytest.param(True, True, True, [[-1]], id='discarded-fan-tail-after-plain-result'),
     ],
 )
 async def test_join_with_fanned_producer(
-    include_plain_producer: bool, skip_fan_result: bool, expected: list[list[int]]
+    include_plain_producer: bool, plain_result_first: bool, skip_fan_result: bool, expected: list[list[int]]
 ):
-    """A join waits for the fanned producer's tail, unless the caller discards it."""
+    """A join waits for the fanned producer's tail, unless the caller discards it.
+
+    With `plain_result_first`, the join receives the plain producer's result before the fan starts, so its
+    reducer opens before the fan join's.
+    """
     g = GraphBuilder(input_type=str, output_type=list[list[int]])
     fan_started = Event()
+    merge_received = Event()
     execution_order: list[str] = []
 
     @g.step
@@ -433,6 +533,9 @@ async def test_join_with_fanned_producer(
 
     @g.step
     async def fan_prepare(ctx: StepContext[None, None, str]) -> list[int]:
+        if plain_result_first:
+            with fail_after(READINESS_WAIT_TIMEOUT):
+                await merge_received.wait()
         fan_started.set()
         return [1, 2, 3]
 
@@ -447,7 +550,11 @@ async def test_join_with_fanned_producer(
         execution_order.append('fan_result')
         return sorted(ctx.inputs)
 
-    merge = g.join(reduce_list_append, initial_factory=list[list[int]], node_id='merge')
+    def collect(current: list[list[int]], inputs: list[int]) -> list[list[int]]:
+        merge_received.set()
+        return reduce_list_append(current, inputs)
+
+    merge = g.join(collect, initial_factory=list[list[int]], node_id='merge')
 
     @g.step
     async def downstream(ctx: StepContext[None, None, list[list[int]]]) -> list[list[int]]:
@@ -460,8 +567,9 @@ async def test_join_with_fanned_producer(
 
         @g.step
         async def plain_producer(ctx: StepContext[None, None, str]) -> list[int]:
-            with fail_after(READINESS_WAIT_TIMEOUT):
-                await fan_started.wait()
+            if not plain_result_first:
+                with fail_after(READINESS_WAIT_TIMEOUT):
+                    await fan_started.wait()
             return [-1]
 
         g.add_edge(root, plain_producer)

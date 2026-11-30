@@ -1,19 +1,24 @@
-"""Tool kinds, the typed tool parts registered for them, and how parts with undefined kinds behave."""
+"""Tool kinds, the typed tool parts registered for them, and how parts with undefined kinds behave.
+
+Kinds are registered and parts validated locally, before or after any provider request, so these are unit tests:
+no recording can reach that.
+"""
 
 from __future__ import annotations
 
 import pickle
 import sys
 import textwrap
+import warnings
 from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import KW_ONLY, dataclass, replace
 from typing import Any, ClassVar, Generic, Literal, NotRequired, TypeVar
 
 import pytest
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 from typing_extensions import TypedDict
 
-from pydantic_ai import Agent, RunContext, Tool, ToolKind, tools
+from pydantic_ai import Agent, AgentRunResultEvent, ModelRetry, RunContext, Tool, ToolKind, ToolOutput, tools
 from pydantic_ai._event_registry import set_replay_isolation_guard
 from pydantic_ai._tool_search import TOOL_SEARCH_KIND
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -22,6 +27,7 @@ from pydantic_ai.capabilities import (
     Capability,
     HandleDeferredToolCalls,
     ValidatedToolArgs,
+    WrapModelRequestHandler,
     WrapToolExecuteHandler,
 )
 from pydantic_ai.exceptions import ToolFailed, UserError
@@ -36,6 +42,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     NativeToolCallPart,
     NativeToolReturnPart,
+    RetryPromptPart,  # pyright: ignore[reportDeprecated]
     SpeechPart,
     TextPart,
     ToolCallPart,
@@ -43,12 +50,15 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     ToolSearchCallPart,
     ToolSearchReturnPart,
+    UserPromptPart,
     narrow_message_parts,
     parse_tool_kind,
     sanitize_messages,
 )
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.output import DEFAULT_OUTPUT_TOOL_NAME, is_output_tool_part
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolDenied
 from pydantic_ai.toolsets import FunctionToolset
@@ -186,6 +196,40 @@ def test_typed_content_validates_successful_content_only() -> None:
     assert ToolReturnPart('t', 'plain').typed_content == 'plain'
     assert ToolReturnPart('t', 'boom', outcome='denied').typed_content is None
     assert AuditReturnPart('audit', 'plain').typed_content == 'plain'
+
+
+class LookupMetadata(TypedDict):
+    warehouse: str
+
+
+metadata_kind = ToolKind('test', 'with-metadata', content=LookupResult, metadata=LookupMetadata)
+
+
+class WithMetadataReturnPart(ToolReturnPart[LookupResult, LookupMetadata], kind=metadata_kind):
+    pass
+
+
+def test_a_kind_can_declare_the_shape_of_its_metadata() -> None:
+    assert metadata_kind.metadata is LookupMetadata
+    assert repr(metadata_kind) == "ToolKind('test', 'with-metadata', content=LookupResult, metadata=LookupMetadata)"
+    part = WithMetadataReturnPart('lookup', {'in_stock': True}, metadata={'warehouse': 'north'})
+    assert part.typed_metadata == {'warehouse': 'north'}
+    assert WithMetadataReturnPart('lookup', {'in_stock': True}, metadata={'other': 1}).typed_metadata is None
+    # Without a declared shape, the metadata is read as it is.
+    assert LookupReturnPart('lookup', {'in_stock': True}, metadata=[1]).typed_metadata == [1]
+    assert ToolReturnPart('t', 'plain', metadata={'any': 1}).typed_metadata == {'any': 1}
+    # The metadata shape is part of the kind, like its argument and content shapes.
+    with pytest.raises(UserError, match=r"Tool kind 'test\.with-metadata' is already defined as "):
+        ToolKind('test', 'with-metadata', content=LookupResult, metadata=LookupResult)
+
+
+def test_metadata_that_does_not_fit_does_not_stop_promotion() -> None:
+    request = ModelRequest(
+        parts=[ToolReturnPart('lookup', {'in_stock': True}, metadata=None, tool_kind='test.with-metadata')]
+    )
+    part = request.parts[0]
+    assert isinstance(part, WithMetadataReturnPart)
+    assert part.typed_metadata is None
 
 
 def test_a_registered_kind_is_promoted_and_survives_a_round_trip() -> None:
@@ -417,6 +461,7 @@ def test_a_kind_registered_twice_is_an_error() -> None:
 
 
 _T = TypeVar('_T')
+_U = TypeVar('_U')
 
 
 def test_the_parameterized_base_must_match_the_kind() -> None:
@@ -436,6 +481,22 @@ def test_the_parameterized_base_must_match_the_kind() -> None:
         class ShapelessReturnPart(ToolReturnPart[LookupResult], kind=audit_kind):  # pyright: ignore[reportUnusedClass]
             pass
 
+    with pytest.raises(
+        UserError,
+        match=r"WrongMetadataReturnPart parameterizes ToolReturnPart with ImageResult, but its kind 'test\.with-metadata' declares `metadata=LookupMetadata`",
+    ):
+
+        class WrongMetadataReturnPart(ToolReturnPart[LookupResult, ImageResult], kind=metadata_kind):  # pyright: ignore[reportUnusedClass,reportGeneralTypeIssues,reportArgumentType]
+            pass
+
+    with pytest.raises(
+        UserError,
+        match=r"NoMetadataReturnPart parameterizes ToolReturnPart with Any, but its kind 'test\.with-metadata' declares `metadata=LookupMetadata`",
+    ):
+
+        class NoMetadataReturnPart(ToolReturnPart[LookupResult], kind=metadata_kind):  # pyright: ignore[reportUnusedClass]
+            pass
+
     class AnyCallPart(ToolCallPart[Any], kind=ToolKind('test', 'any-shape')):
         pass
 
@@ -448,9 +509,31 @@ def test_the_parameterized_base_must_match_the_kind() -> None:
     class OpenCallPart(ToolCallPart[_T], Generic[_T], kind=ToolKind('test', 'open', args=LookupArgs)):
         pass
 
+    # An intermediate generic subclass's arguments are its own, not the base's content and metadata.
+    class PairReturnPart(ToolReturnPart[tuple[_T, _U]], Generic[_T, _U]):
+        pass
+
+    class IntStrReturnPart(PairReturnPart[int, str], kind=ToolKind('test', 'pair', content=tuple[int, str])):
+        pass
+
+    assert IntStrReturnPart('t', (1, 'one')).typed_content == (1, 'one')
     assert AnyCallPart('t').tool_kind == 'test.any-shape'
     assert ViaGenericCallPart('t', {'sku': 'A-1'}).typed_args == {'sku': 'A-1'}
     assert OpenCallPart('t').tool_kind == 'test.open'
+
+
+def test_a_shape_set_through_a_generic_subclass_must_match_the_kind() -> None:
+    class GenericCallPart(ToolCallPart[_T], Generic[_T]):
+        pass
+
+    mismatched = ToolKind('test', 'via-generic-mismatch', args=LookupArgs)
+    with pytest.raises(
+        UserError,
+        match=r"ViaGenericMismatch parameterizes ToolCallPart with ImageResult, but its kind 'test\.via-generic-mismatch' declares `args=LookupArgs`",
+    ):
+
+        class ViaGenericMismatch(GenericCallPart[ImageResult], kind=mismatched):  # pyright: ignore[reportUnusedClass,reportGeneralTypeIssues,reportArgumentType]
+            pass
 
 
 def test_redefining_the_same_class_replaces_its_registration() -> None:
@@ -1068,3 +1151,203 @@ async def test_failed_denied_and_non_fitting_calls_keep_the_tool_kind() -> None:
         'd1': (ToolReturnPart, 'test.lookup', 'denied'),
         'b1': (ToolReturnPart, 'test.lookup', 'retried'),
     }
+
+
+# --- Output tool parts --------------------------------------------------------------------------------------------
+# Output tools have no `ToolKind`, but their call and return parts carry the unregistered kind `'output'`, so code can
+# tell them from function tools' without their name.
+
+
+class Report(BaseModel):
+    title: str
+
+
+def tool_parts(messages: list[ModelMessage]) -> list[tuple[str, str, str | None, str]]:
+    """Each tool call and return part as `(part_kind, tool_name, tool_kind, outcome)`."""
+    return [
+        (part.part_kind, part.tool_name, part.tool_kind, part.outcome if isinstance(part, ToolReturnPart) else '')
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolCallPart | ToolReturnPart)
+    ]
+
+
+@pytest.mark.parametrize('route', ['run', 'run_stream'])
+@pytest.mark.parametrize('output_tool_name', [None, 'submit_report'])
+async def test_output_tool_parts_are_marked(route: Literal['run', 'run_stream'], output_tool_name: str | None):
+    output_type = ToolOutput(Report, name=output_tool_name) if output_tool_name else Report
+    agent = Agent(TestModel(), output_type=output_type)
+
+    @agent.tool_plain
+    def get_answer() -> str:
+        return '42'
+
+    if route == 'run':
+        messages = (await agent.run('Write the report.')).all_messages()
+    else:
+        async with agent.run_stream('Write the report.') as result:
+            await result.get_output()
+        messages = result.all_messages()
+
+    name = output_tool_name or DEFAULT_OUTPUT_TOOL_NAME
+    assert tool_parts(messages) == [
+        ('tool-call', 'get_answer', None, ''),
+        ('tool-return', 'get_answer', None, 'success'),
+        ('tool-call', name, 'output', ''),
+        ('tool-return', name, 'output', 'success'),
+    ]
+    assert [part.part_kind for message in messages for part in message.parts if is_output_tool_part(part)] == [
+        'tool-call',
+        'tool-return',
+    ]
+
+
+async def test_output_tool_parts_survive_serialization():
+    result = await Agent(TestModel(), output_type=ToolOutput(Report, name='submit_report')).run('Write the report.')
+    messages = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
+    assert tool_parts(messages) == [
+        ('tool-call', 'submit_report', 'output', ''),
+        ('tool-return', 'submit_report', 'output', 'success'),
+    ]
+
+
+async def test_output_tool_retries_are_marked():
+    """A retry for invalid arguments and one an output validator asks for both carry the output kind."""
+    calls = 0
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        args = [{'wrong': 'field'}, {'title': 'draft'}, {'title': 'final'}][calls - 1]
+        return ModelResponse(parts=[ToolCallPart('submit_report', args, tool_call_id=f'call_{calls}')])
+
+    agent = Agent(FunctionModel(model), output_type=ToolOutput(Report, name='submit_report'), retries={'output': 2})
+
+    @agent.output_validator
+    def not_a_draft(output: Report) -> Report:
+        if output.title == 'draft':
+            raise ModelRetry('Not a draft, please.')
+        return output
+
+    result = await agent.run('Write the report.')
+    assert tool_parts(result.all_messages()) == [
+        ('tool-call', 'submit_report', 'output', ''),
+        ('tool-return', 'submit_report', 'output', 'retried'),
+        ('tool-call', 'submit_report', 'output', ''),
+        ('tool-return', 'submit_report', 'output', 'retried'),
+        ('tool-call', 'submit_report', 'output', ''),
+        ('tool-return', 'submit_report', 'output', 'success'),
+    ]
+
+
+async def test_skipped_output_tool_call_is_marked():
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart('submit_report', {'title': 'first'}, tool_call_id='call_1'),
+                ToolCallPart('submit_report', {'title': 'second'}, tool_call_id='call_2'),
+            ]
+        )
+
+    agent = Agent(FunctionModel(model), output_type=ToolOutput(Report, name='submit_report'))
+    result = await agent.run('Write the report.')
+    assert result.output == Report(title='first')
+    assert tool_parts(result.all_messages()) == [
+        ('tool-call', 'submit_report', 'output', ''),
+        ('tool-call', 'submit_report', 'output', ''),
+        ('tool-return', 'submit_report', 'output', 'success'),
+        ('tool-return', 'submit_report', 'output', 'success'),
+    ]
+
+
+async def test_streamed_output_tool_call_is_marked_from_its_first_event():
+    async def stream_model(messages: list[ModelMessage], info: AgentInfo):
+        yield {0: DeltaToolCall(name='submit_report', json_args='{"title": ', tool_call_id='call_1')}
+        yield {0: DeltaToolCall(json_args='"done"}')}
+
+    agent = Agent(FunctionModel(stream_function=stream_model), output_type=ToolOutput(Report, name='submit_report'))
+    async with agent.run_stream('Write the report.') as result:
+        responses = [response async for response in result.stream_response(debounce_by=None)]
+    first_call = next(part for response in responses for part in response.parts if isinstance(part, ToolCallPart))
+    assert first_call.tool_kind == 'output'
+
+
+def test_is_output_tool_part_falls_back_to_the_default_name_for_unmarked_parts():
+    """Histories stored before output tool parts were marked are recognized by the default output tool name."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        legacy_retry = RetryPromptPart('Fix it.', tool_name=DEFAULT_OUTPUT_TOOL_NAME, tool_call_id='call_1')  # pyright: ignore[reportDeprecated]
+    assert is_output_tool_part(ToolCallPart(DEFAULT_OUTPUT_TOOL_NAME, {'title': 'x'}, 'call_1'))
+    assert is_output_tool_part(ToolReturnPart(DEFAULT_OUTPUT_TOOL_NAME, 'Final result processed.', 'call_1'))
+    assert is_output_tool_part(legacy_retry)
+    # An unmarked part of a custom-named output tool can't be told from a function tool's.
+    assert not is_output_tool_part(ToolCallPart('submit_report', {'title': 'x'}, 'call_1'))
+    # A marked part goes by its kind, not its name.
+    assert not is_output_tool_part(ToolCallPart(DEFAULT_OUTPUT_TOOL_NAME, {}, 'call_1', tool_kind='inventory.lookup'))
+    assert is_output_tool_part(ToolCallPart('submit_report', {}, 'call_1', tool_kind='output'))
+    assert not is_output_tool_part(TextPart('final_result'))
+    assert not is_output_tool_part(UserPromptPart('final_result'))
+
+
+def test_is_output_tool_part_matches_a_function_tool_named_like_the_default_output_tool():
+    """The name fallback can't tell an unmarked function tool named `final_result` from an output tool's part."""
+    agent = Agent(TestModel())
+
+    @agent.tool_plain
+    def final_result() -> str:
+        return 'not the output'
+
+    messages = agent.run_sync('Go.').all_messages()
+    assert tool_parts(messages) == [
+        ('tool-call', 'final_result', None, ''),
+        ('tool-return', 'final_result', None, 'success'),
+    ]
+    # `is_output_tool_part` narrows, so the filtered parts' tool fields can be read directly.
+    assert [part.tool_name for message in messages for part in message.parts if is_output_tool_part(part)] == [
+        'final_result',
+        'final_result',
+    ]
+
+
+async def test_streamed_function_call_named_after_an_output_tool_prefix_is_not_marked():
+    """A function call whose streamed name first matches an output tool's loses the output kind once the name grows."""
+
+    async def stream_model(messages: list[ModelMessage], info: AgentInfo):
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name='submit_report', tool_call_id='call_1')}
+            yield {0: DeltaToolCall(name='_draft', json_args='{}')}
+        else:
+            yield {0: DeltaToolCall(name='submit_report', json_args='{"title": "done"}', tool_call_id='call_2')}
+
+    agent = Agent(FunctionModel(stream_function=stream_model), output_type=ToolOutput(Report, name='submit_report'))
+
+    @agent.tool_plain
+    def submit_report_draft() -> str:
+        return 'drafted'
+
+    async with agent.run_stream_events('Write the report.') as events:
+        run_result = [event async for event in events if isinstance(event, AgentRunResultEvent)][0].result
+    assert tool_parts(run_result.all_messages()) == [
+        ('tool-call', 'submit_report_draft', None, ''),
+        ('tool-return', 'submit_report_draft', None, 'success'),
+        ('tool-call', 'submit_report', 'output', ''),
+        ('tool-return', 'submit_report', 'output', 'success'),
+    ]
+
+
+async def test_output_tool_call_from_a_capability_supplied_response_is_marked():
+    """An output call in a response a `wrap_model_request` capability returns instead of the model's is marked too."""
+
+    @dataclass
+    class AnswerItself(AbstractCapability[object]):
+        async def wrap_model_request(
+            self, ctx: RunContext[object], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('submit_report', {'title': 'done'}, 'call_1')])
+
+    agent = Agent(TestModel(), output_type=ToolOutput(Report, name='submit_report'), capabilities=[AnswerItself()])
+    result = await agent.run('Write the report.')
+    assert tool_parts(result.all_messages()) == [
+        ('tool-call', 'submit_report', 'output', ''),
+        ('tool-return', 'submit_report', 'output', 'success'),
+    ]
