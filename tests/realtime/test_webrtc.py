@@ -13,7 +13,6 @@ import asyncio
 import json
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -24,7 +23,7 @@ from cassetter import RawRequest, RawResponse
 
 from pydantic_ai import Agent
 from pydantic_ai.agent import WrapperAgent
-from pydantic_ai.capabilities import Hooks, ProcessHistory
+from pydantic_ai.capabilities import ProcessHistory
 from pydantic_ai.exceptions import (
     ModelConnectionError,
     ModelHTTPError,
@@ -37,7 +36,6 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.realtime import (
     RealtimeClientSecret,
-    RealtimeConnectContext,
     RealtimeModel,
     RealtimeModelSettings,
     RealtimeProviderSession,
@@ -211,7 +209,7 @@ async def test_agent_realtime_offer_carries_the_bound_history() -> None:
 
 
 async def test_agent_realtime_offer_carries_the_processed_history() -> None:
-    """The offer seeds the history the `before_realtime_connect` hooks leave, as a session does.
+    """The offer seeds the history the history processors leave, as a session does.
 
     Otherwise a redaction `ProcessHistory` applies to a session's seed would be skipped for a call whose offer seeds
     the history.
@@ -227,16 +225,10 @@ async def test_agent_realtime_offer_carries_the_processed_history() -> None:
     await agent.realtime(model, message_history=history).answer_webrtc_offer(SAMPLE_SDP_OFFER)
     assert model.message_history == redacted
 
-    # History the hooks add to a call bound without any reaches the offer too.
+    # With nothing bound, there's nothing to process, and the offer seeds nothing.
     model = _SignalingModel()
     await agent.realtime(model).answer_webrtc_offer(SAMPLE_SDP_OFFER)
     assert model.message_history is None
-
-    def add(ctx: RunContext[None], connect_context: RealtimeConnectContext) -> RealtimeConnectContext:
-        return replace(connect_context, messages=list[ModelMessage](history))
-
-    await Agent(capabilities=[Hooks(before_realtime_connect=add)]).realtime(model).answer_webrtc_offer(SAMPLE_SDP_OFFER)
-    assert model.message_history == history
 
 
 async def test_agent_realtime_signaling_resolves_bound_run_identity() -> None:

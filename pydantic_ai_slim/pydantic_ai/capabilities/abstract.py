@@ -64,7 +64,6 @@ if TYPE_CHECKING:
         ModelSelectionContext,
     )
     from pydantic_ai.output import OutputContext
-    from pydantic_ai.realtime import RealtimeConnectContext
     from pydantic_ai.result import FinalResult
     from pydantic_ai.run import AgentRunResult
     from pydantic_graph import End
@@ -158,7 +157,6 @@ _REALTIME_UNCALLED_HOOKS: tuple[str, ...] = (
     'after_node_run',
     'wrap_node_run',
     'on_node_run_error',
-    'process_history',
     'before_model_request',
     'prepare_model_request',
     'after_model_request',
@@ -1332,29 +1330,6 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         finally:
             await _utils.aclose_if_supported(stream)
 
-    # --- Realtime session hooks ---
-
-    async def before_realtime_connect(
-        self,
-        ctx: RunContext[AgentDepsT],
-        connect_context: RealtimeConnectContext,
-    ) -> RealtimeConnectContext:
-        """Called once before a [realtime session](../realtime/capabilities.md) connects, the realtime counterpart of `before_model_request`.
-
-        Can change the history the session is seeded with, `connect_context.messages`: what the hooks leave there
-        is what the provider is seeded with, what the session records as its history's start, and what a reconnect
-        replays. The model, settings and request parameters are read-only.
-
-        In a session, it runs inside `wrap_run`, after `before_run` and after the seeded history's dynamic system
-        prompts are re-evaluated, in capability order, and also when there's no history to seed. An exception stops
-        the session from connecting and goes through `on_run_error`. It doesn't run on reconnect, or in a standard
-        run. WebRTC signaling resolves the configuration a session connects with, so it also runs there, outside any
-        run: there's no `wrap_run` or `on_run_error` around it then.
-        [`ctx.realtime_session`][pydantic_ai.tools.RunContext.realtime_session] is `None`, since the session
-        doesn't exist yet.
-        """
-        return connect_context
-
     # --- Model request lifecycle hooks ---
 
     async def process_history(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -1373,6 +1348,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         so it gets the messages the capabilities ahead of it left, and the capabilities after it get its result.
         Every attempt of the step, such as each model [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] tries,
         is sent the same processed history, and the next step processes the history again, as it then stands.
+        A [realtime session](../realtime/capabilities.md#processing-seeded-history), which has no request steps, runs
+        it once over the history it's seeded with, before it connects.
 
         Compaction has a hook of its own,
         [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history], which runs per attempt,

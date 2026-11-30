@@ -77,7 +77,6 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import AbstractNativeTool, WebSearchTool
 from pydantic_ai.output import OutputContext
 from pydantic_ai.realtime import (
-    RealtimeConnectContext,
     RealtimeEvent,
     RealtimeModel,
     RealtimeModelProfile,
@@ -768,16 +767,14 @@ async def test_cancelled_session_new_messages_follow_processed_history() -> None
     assert new_messages == sessions[0].new_messages() != []
 
 
-_CONNECT_AMBIENT: contextvars.ContextVar[str] = contextvars.ContextVar(
-    'before_realtime_connect_ambient', default='unset'
-)
+_CONNECT_AMBIENT: contextvars.ContextVar[str] = contextvars.ContextVar('process_history_ambient', default='unset')
 
 
-async def test_before_realtime_connect_changes_the_seed() -> None:
-    """`before_realtime_connect` runs once, inside `wrap_run` and after `before_run`, and its `messages` are the seed.
+async def test_process_history_hook_changes_the_seed() -> None:
+    """A `process_history` hook runs once over the seed, inside `wrap_run` and after `before_run`.
 
-    It sees what the session connects with, and what it leaves is what the provider is seeded with, what the session
-    records as its history's start, and what a reconnect replays.
+    What it returns is what the provider is seeded with, what the session records as its history's start, and what a
+    reconnect replays.
     """
     calls: list[str] = []
     hooks = Hooks[None]()
@@ -795,70 +792,33 @@ async def test_before_realtime_connect_changes_the_seed() -> None:
     async def before_run(ctx: RunContext[None]) -> None:
         calls.append('before_run')
 
-    @hooks.on.before_realtime_connect
-    async def trim(ctx: RunContext[None], connect_context: RealtimeConnectContext) -> RealtimeConnectContext:
-        calls.append(f'before_realtime_connect: {_CONNECT_AMBIENT.get()}')
+    @hooks.on.process_history
+    async def trim(ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+        calls.append(f'process_history: {_CONNECT_AMBIENT.get()}')
         assert ctx.realtime_session is None
-        assert connect_context.model is model
-        assert connect_context.model_settings == RealtimeModelSettings(max_tokens=100)
-        assert [tool.name for tool in connect_context.model_request_parameters.function_tools] == ['lookup']
-        assert connect_context.messages == _SECRET_HISTORY
-        return replace(connect_context, messages=trimmed)
+        assert ctx.model is model
+        assert messages == _SECRET_HISTORY
+        return messages[1:]
 
-    agent = Agent(capabilities=[hooks], deps_type=type(None))
+    model = _RecordingModel()
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        async with (
+            Agent(capabilities=[hooks], deps_type=type(None))
+            .realtime(model, message_history=_SECRET_HISTORY)
+            .session() as session
+        ):
+            async for _ in session:
+                pass
+            replayed = session._replayable_messages()  # pyright: ignore[reportPrivateUsage]
 
-    @agent.tool_plain
-    async def lookup() -> str:
-        return 'found'  # pragma: no cover
-
-    model = _RecordingModel(settings=RealtimeModelSettings(max_tokens=100))
-    async with agent.realtime(model, message_history=_SECRET_HISTORY).session() as session:
-        async for _ in session:
-            pass
-        replayed = session._replayable_messages()  # pyright: ignore[reportPrivateUsage]
-
-    assert calls == ['before_run', 'before_realtime_connect: in wrap_run']
+    assert calls == ['before_run', 'process_history: in wrap_run']
     assert model.messages is not None
     assert model.messages[:1] == trimmed
     assert 'secret' not in str(model.messages)
     assert session.all_messages()[:1] == trimmed
     assert session.new_messages() == session.all_messages()[1:]
     assert replayed[:1] == trimmed
-
-
-async def test_before_realtime_connect_runs_without_a_seed() -> None:
-    """The hook runs once even with no history to seed, and never in a standard run."""
-    seen: list[list[ModelMessage]] = []
-
-    def record(ctx: RunContext[None], connect_context: RealtimeConnectContext) -> RealtimeConnectContext:
-        seen.append(list(connect_context.messages))
-        return connect_context
-
-    agent = Agent(capabilities=[Hooks[None](before_realtime_connect=record)], deps_type=type(None))
-    await _drain(agent, _RecordingModel())
-    assert seen == [[]]
-
-    await agent.run('Hello.', model=TestModel())
-    assert seen == [[]]
-
-
-async def test_before_realtime_connect_decorator_registration() -> None:
-    """`hooks.on.before_realtime_connect` registers the hook, bare or with a timeout."""
-    calls: list[str] = []
-    hooks = Hooks[None]()
-
-    @hooks.on.before_realtime_connect
-    def bare(ctx: RunContext[None], connect_context: RealtimeConnectContext) -> RealtimeConnectContext:
-        calls.append('bare')
-        return connect_context
-
-    @hooks.on.before_realtime_connect(timeout=5)
-    def with_timeout(ctx: RunContext[None], connect_context: RealtimeConnectContext) -> RealtimeConnectContext:
-        calls.append('with_timeout')
-        return connect_context
-
-    await _drain(Agent(capabilities=[hooks], deps_type=type(None)), _RecordingModel())
-    assert calls == ['bare', 'with_timeout']
 
 
 class _NonSeedingModel(_RecordingModel):
@@ -870,7 +830,7 @@ class _NonSeedingModel(_RecordingModel):
 
 
 async def test_seeding_support_is_checked_against_the_processed_seed() -> None:
-    """A model that can't be seeded is refused the history the hooks leave, not the history the session got."""
+    """A model that can't be seeded is refused the history the processors leave, not the history the session got."""
 
     def drop_all(messages: list[ModelMessage]) -> list[ModelMessage]:
         return []
@@ -881,49 +841,21 @@ async def test_seeding_support_is_checked_against_the_processed_seed() -> None:
     assert model.messages is not None
     assert 'secret' not in str(model.messages)
 
-    def add_history(ctx: RunContext[None], connect_context: RealtimeConnectContext) -> RealtimeConnectContext:
-        return replace(connect_context, messages=list(_SECRET_HISTORY))
+    def keep(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return messages
 
-    agent = Agent(capabilities=[Hooks[None](before_realtime_connect=add_history)], deps_type=type(None))
+    agent = Agent(capabilities=[ProcessHistory(keep)], deps_type=type(None))
     with pytest.raises(UserError, match='does not support seeding a session'):
-        await _drain(agent, _NonSeedingModel())
+        await _drain(agent, _NonSeedingModel(), message_history=_SECRET_HISTORY)
 
 
-def _replace_model(connect_context: RealtimeConnectContext) -> RealtimeConnectContext:
-    return replace(connect_context, model=_RecordingModel())
-
-
-def _assign_model_settings(connect_context: RealtimeConnectContext) -> RealtimeConnectContext:
-    connect_context.model_settings = RealtimeModelSettings(max_tokens=100)
-    return connect_context
-
-
-def _replace_model_request_parameters(connect_context: RealtimeConnectContext) -> RealtimeConnectContext:
-    return replace(connect_context, model_request_parameters=ModelRequestParameters())
-
-
-@pytest.mark.parametrize('modify', [_replace_model, _assign_model_settings, _replace_model_request_parameters])
-async def test_before_realtime_connect_read_only_fields(
-    modify: Callable[[RealtimeConnectContext], RealtimeConnectContext],
-) -> None:
-    """Replacing a read-only field, on a copy or by reassigning it, raises rather than being silently ignored."""
-
-    def change(ctx: RunContext[None], connect_context: RealtimeConnectContext) -> RealtimeConnectContext:
-        return modify(connect_context)
-
-    model = _RecordingModel()
-    with pytest.raises(UserError, match='`before_realtime_connect` can only change `messages`'):
-        await _drain(Agent(capabilities=[Hooks[None](before_realtime_connect=change)], deps_type=type(None)), model)
-    assert model.messages is None
-
-
-async def test_before_realtime_connect_error_goes_through_on_run_error() -> None:
-    """A raising hook stops the session from connecting, and the error reaches `on_run_error`."""
+async def test_process_history_error_goes_through_on_run_error() -> None:
+    """A raising processor stops the session from connecting, and the error reaches `on_run_error`."""
     errors: list[BaseException] = []
     hooks = Hooks[None]()
 
-    @hooks.on.before_realtime_connect
-    async def fail(ctx: RunContext[None], connect_context: RealtimeConnectContext) -> RealtimeConnectContext:
+    @hooks.on.process_history
+    async def fail(ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
         raise RuntimeError('seed rejected')
 
     @hooks.on.run_error
@@ -2327,21 +2259,6 @@ async def test_compact_hook_warns() -> None:
     with pytest.warns(UserWarning) as record:
         await _drain(Agent[None, str](capabilities=[_Compacts()], deps_type=type(None)), _RecordingModel())
     assert [str(warning.message) for warning in record] == [_uncalled_hooks_warning('`_Compacts`', '`compact_history`')]
-
-
-def _unchanged(messages: list[ModelMessage]) -> list[ModelMessage]:
-    return messages  # pragma: no cover
-
-
-async def test_process_history_hook_warns() -> None:
-    """A session doesn't process its history yet, so a history processor never runs."""
-    with pytest.warns(UserWarning) as record:
-        await _drain(
-            Agent[None, str](capabilities=[ProcessHistory(_unchanged)], deps_type=type(None)), _RecordingModel()
-        )
-    assert [str(warning.message) for warning in record] == [
-        _uncalled_hooks_warning('`ProcessHistory`', '`process_history`')
-    ]
 
 
 async def test_batching_warns_that_a_session_sends_no_model_requests() -> None:

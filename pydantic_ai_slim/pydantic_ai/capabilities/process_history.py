@@ -26,7 +26,9 @@ class ProcessHistory(AbstractCapability[AgentDepsT]):
 
     It runs its history processor as its
     [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] hook, once per request step: the
-    processed messages are sent, and replace the run's message history.
+    processed messages are sent, and replace the run's message history. A
+    [realtime session](../realtime/capabilities.md#processing-seeded-history) runs it once over the history it's
+    seeded with, before it connects.
     """
 
     processor: HistoryProcessorFunc[AgentDepsT]
@@ -35,23 +37,6 @@ class ProcessHistory(AbstractCapability[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT], messages: list[_messages.ModelMessage]
     ) -> list[_messages.ModelMessage]:
         return await _run_history_processor(self.processor, ctx, messages)
-
-    async def before_realtime_connect(
-        self,
-        ctx: RunContext[AgentDepsT],
-        connect_context: RealtimeConnectContext,
-    ) -> RealtimeConnectContext:
-        # A realtime session can't rewrite the provider's conversation before each response, so the processor runs
-        # once, over the history the session is seeded with. With nothing to seed, there's nothing to process.
-        if connect_context.messages:
-            messages = await _run_history_processor(self.processor, ctx, list(connect_context.messages))
-            connect_context.messages = messages.copy()
-            ctx.messages[:] = messages
-        return connect_context
-
-    def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
-        # A realtime session runs the processor once over the history it's seeded with, in `before_realtime_connect`.
-        return self._realtime_uncalled_hooks_overriding(ProcessHistory)
 
     @classmethod
     def get_serialization_name(cls) -> str | None:

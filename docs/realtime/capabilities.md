@@ -16,10 +16,10 @@ load exactly the same way as in a regular run; nothing realtime-specific is requ
 | `for_agent`, `for_run`, `get_instructions` | Runs during setup; instructions are resolved at connect and [again before each model turn](#instructions-that-change). |
 | `get_toolset`, `get_wrapper_toolset`, `prepare_tools` | Contributes, wraps, and prepares local tools before connecting. |
 | `get_native_tools` | Contributes native tools before connecting; a dynamic native-tool function is resolved once against the connect-time context. |
-| `before_realtime_connect` | Runs once before connecting and can change the seeded history; see [processing seeded history](#processing-seeded-history). |
+| `process_history` | Runs once over the seeded history before connecting; see [processing seeded history](#processing-seeded-history). |
 | Tool validation/execution hooks | Runs around each local function-tool call. |
 | `handle_deferred_tool_calls` | Resolves deferred requests inline; see [deferred and approval-required tools](tools.md#deferred-and-approval-required-tools). |
-| Graph node, model-request, `process_history`, `get_wrapper_model`, `compact_history`, and output-processing hooks | Do not run; no agent graph, model request, or output-processing stage exists. |
+| Graph node, other model-request, `get_wrapper_model`, `compact_history`, and output-processing hooks | Do not run; no agent graph, model request, or output-processing stage exists. |
 
 All regular [tool validation](../hooks.md#tool-validation-hooks) and
 [tool execution](../hooks.md#tool-execution-hooks) hooks — `before`, `after`, `wrap`, and `on_error`
@@ -35,8 +35,7 @@ naming the capability and its hooks, since what it does there won't happen in th
 example, [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt] works through
 `before_model_request`. A [`Hooks`][pydantic_ai.capabilities.Hooks] capability warns only for the
 hooks it registers. Built-ins whose behavior the session provides another way, such as
-[`Instrumentation`][pydantic_ai.capabilities.Instrumentation] and
-[`ProcessHistory`](#processing-seeded-history), don't warn.
+[`Instrumentation`][pydantic_ai.capabilities.Instrumentation], don't warn.
 
 ## Run hooks
 
@@ -151,27 +150,20 @@ differences:
 
 ## Processing seeded history
 
-A session has no per-request boundary, so instead of `before_model_request`, it calls
-[`before_realtime_connect`][pydantic_ai.capabilities.AbstractCapability.before_realtime_connect] once,
-before it connects. The hook receives a [`RealtimeConnectContext`][pydantic_ai.realtime.RealtimeConnectContext],
-the realtime counterpart of [`ModelRequestContext`][pydantic_ai.models.ModelRequestContext], and can change the
-`messages` the session is [seeded](history.md#seeding-a-session) with. Its `model`, `model_settings` and
-`model_request_parameters` are read-only. [`ProcessHistory`][pydantic_ai.capabilities.ProcessHistory] implements
-it, so a filter or redaction that a standard run applies before each model request also applies to what the
-provider is seeded with. Register a hook of your own with
-[`hooks.on.before_realtime_connect`](../hooks.md#realtime-session-hooks) for a change that only a session needs:
+[History processors](../message-history.md#processing-message-history) run over the history a session is
+[seeded](history.md#seeding-a-session) with: [`ProcessHistory`][pydantic_ai.capabilities.ProcessHistory], and any
+capability's [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] hook, run once, before
+the session connects. So a filter or redaction that a standard run applies before each model request also applies to
+what the provider is seeded with:
 
 ```python {title="realtime_seeded_history.py"}
 import re
 from dataclasses import replace
 
-from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, RunContext, TextPart, UserPromptPart
-from pydantic_ai.capabilities import Hooks
-from pydantic_ai.realtime import RealtimeConnectContext
+from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.capabilities import ProcessHistory
 
 CARD_NUMBER = re.compile(r'\b(?:\d[ -]?){13,16}\b')
-
-hooks = Hooks()
 
 
 def redact(message: ModelMessage) -> ModelMessage:
@@ -186,13 +178,11 @@ def redact(message: ModelMessage) -> ModelMessage:
     return replace(message, parts=parts)
 
 
-@hooks.on.before_realtime_connect
-async def redact_card_numbers(ctx: RunContext[None], connect_context: RealtimeConnectContext) -> RealtimeConnectContext:
-    connect_context.messages = [redact(message) for message in connect_context.messages]
-    return connect_context
+def redact_card_numbers(messages: list[ModelMessage]) -> list[ModelMessage]:
+    return [redact(message) for message in messages]
 
 
-agent = Agent(instructions='You are a helpful voice assistant.', capabilities=[hooks])
+agent = Agent(instructions='You are a helpful voice assistant.', capabilities=[ProcessHistory(redact_card_numbers)])
 
 
 async def main():
@@ -205,20 +195,25 @@ async def main():
         await session.wait_for_reply()
 ```
 
-The hooks run in capability order, inside `wrap_run`, after `before_run` and after the history's dynamic system
-prompts are re-evaluated, so they see and can redact the current content. As in a standard run, what `for_run` and `before_run`
-hooks change in [`ctx.messages`][pydantic_ai.tools.RunContext.messages] is what the session is seeded with. They run even when there's no history to
-seed, but not on a [reconnect](lifecycle.md#reconnecting), which replays the history they left. If one raises, the session
-doesn't connect, and the error goes through `on_run_error`. [WebRTC signaling](deployment.md#browser-webrtc-server-sideband)
-resolves the same configuration a session connects with, so the hooks also run, outside any run, when
-[`answer_webrtc_offer()`][pydantic_ai.agent.AgentRealtime.answer_webrtc_offer] seeds the call with the history
-they leave, and again when the sideband session opens. Keep them deterministic: on
-[GPT-Live](openai.md), which takes its history when the offer starts the call, a sideband whose seed differs from the
-offer's raises [`UserError`][pydantic_ai.exceptions.UserError], so a processor that summarizes with a model or depends
-on the time can't be used there. What they leave is what the session records: it's the
-start of [`all_messages()`][pydantic_ai.realtime.RealtimeSession.all_messages], and the instructions of the
-capabilities it [loaded](#deferred-capability-loading) are resolved from it. A session can't rewrite the provider's
-conversation before each response, so the messages it records after connecting aren't processed.
+The processors run in capability order, inside `wrap_run`, after `before_run` and after the history's dynamic system
+prompts are re-evaluated, so they see and can redact the current content. As in a standard run, what `for_run` and
+`before_run` hooks change in [`ctx.messages`][pydantic_ai.tools.RunContext.messages] is what the processors get, and
+a [deferred](#deferred-capability-loading) processor runs once the seeded history has loaded it. With no history to
+seed, they don't run. If one raises, the session doesn't connect, and the error goes through `on_run_error`.
+
+What they return is the session's seed: what the provider is seeded with, the start of
+[`all_messages()`][pydantic_ai.realtime.RealtimeSession.all_messages], and what a
+[reconnect](lifecycle.md#reconnecting) replays without running them again. The instructions of the capabilities the
+seed [loaded](#deferred-capability-loading) are resolved from it. A session can't rewrite the provider's conversation
+before each response, so the messages it records after connecting aren't processed.
+
+[WebRTC signaling](deployment.md#browser-webrtc-server-sideband) resolves the same configuration a session connects
+with, so the processors also run, outside any run, when
+[`answer_webrtc_offer()`][pydantic_ai.agent.AgentRealtime.answer_webrtc_offer] seeds the call with the history they
+return, and again when the sideband session opens with the same history. Keep them deterministic: on
+[GPT-Live](openai.md), which takes its history when the offer starts the call, a sideband whose processed seed
+differs from the offer's raises [`UserError`][pydantic_ai.exceptions.UserError], so a processor that summarizes with a
+model or depends on the time can't be used there.
 
 ## Deferred capability loading
 

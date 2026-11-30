@@ -58,7 +58,6 @@ from .abstract import (
 if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
     from pydantic_ai.output import OutputContext
-    from pydantic_ai.realtime import RealtimeConnectContext
     from pydantic_ai.run import AgentRunResult
 
 _FuncT = TypeVar('_FuncT', bound=Callable[..., Any])
@@ -469,19 +468,6 @@ class _HookRegistration(Generic[AgentDepsT]):
 
         return decorator
 
-    # --- Realtime session ---
-
-    @overload
-    def before_realtime_connect(self, func: BeforeRealtimeConnectHookFunc, /) -> BeforeRealtimeConnectHookFunc: ...
-    @overload
-    def before_realtime_connect(
-        self, *, timeout: float | None = None
-    ) -> Callable[[BeforeRealtimeConnectHookFunc], BeforeRealtimeConnectHookFunc]: ...
-    def before_realtime_connect(
-        self, func: BeforeRealtimeConnectHookFunc | None = None, *, timeout: float | None = None
-    ) -> Any:
-        return _bare_or_parameterized(self._r, 'before_realtime_connect', func, timeout=timeout)
-
     # --- Model request ---
 
     @overload
@@ -851,8 +837,6 @@ class Hooks(AbstractCapability[AgentDepsT]):
         # Event stream
         run_event_stream: WrapRunEventStreamHookFunc | None = None,
         event: OnEventHookFunc[AgentStreamEvent] | None = None,
-        # Realtime session
-        before_realtime_connect: BeforeRealtimeConnectHookFunc | None = None,
         # Model request
         process_history: ProcessHistoryHookFunc | None = None,
         before_model_request: BeforeModelRequestHookFunc | None = None,

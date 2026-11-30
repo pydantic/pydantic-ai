@@ -191,7 +191,6 @@ if TYPE_CHECKING:
     from ..realtime import (
         AudioRetention,
         KnownRealtimeModelName,
-        RealtimeConnectContext,
         RealtimeModel,
         RealtimeModelSettings,
         RealtimeProviderSession,
@@ -4569,7 +4568,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         asks for that: signaling only reads back the instructions and tools a session would advertise,
         and is not itself a run.
         """
-        from ..realtime import RealtimeConnectContext, RealtimeModel, infer_realtime_model
+        from ..realtime import RealtimeModel, infer_realtime_model
         from ..realtime._utils import resolve_realtime_request_tools, session_instructions
 
         if not isinstance(model, RealtimeModel):
@@ -4833,24 +4832,14 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 function_tools=model_request_parameters.declared_function_tools,
             )
 
-            # As `before_model_request` does before a standard run's request, the `before_realtime_connect` hooks
-            # see what the session is about to connect with and can change the history it's seeded with. They
-            # run once, after `before_run` and the re-evaluated system prompts, and before the history is folded
-            # into the session's instructions and replayed to the provider.
-            # What the hooks leave is the session's seed: what the provider is seeded with, what the session records
-            # as its history's start, and what a reconnect replays.
-            seeded_history = await _apply_before_realtime_connect(
-                run_capability,
-                run_context,
-                RealtimeConnectContext(
-                    model=model,
-                    messages=seeded_history,
-                    model_settings=effective_model_settings,
-                    model_request_parameters=model_request_parameters,
-                ),
-            )
-            # The instructions of the capabilities the seed loaded follow what it now loads: a hook that drops the
-            # turn which loaded one drops its instructions too, as the model in a standard run wouldn't see them.
+            # As before a standard run's request, the history processors (`process_history` hooks) run over the
+            # history the session is seeded with: once, after `before_run` and the re-evaluated system prompts, and
+            # before the history is folded into the session's instructions and replayed to the provider. What they
+            # leave is the session's seed: what the provider is seeded with, what the session records as its
+            # history's start, and what a reconnect replays.
+            seeded_history = await _process_realtime_seed(run_capability, run_context, seeded_history)
+            # The instructions of the capabilities the seed loaded follow what it now loads: a processor that drops
+            # the turn which loaded one drops its instructions too, as the model in a standard run wouldn't see them.
             instruction_parts = await _refold_loaded_instructions(
                 instruction_parts,
                 loaded_capability_ids,
@@ -5775,27 +5764,19 @@ class _RealtimeRunEdge:
             self.cancellation.release_issued()
 
 
-async def _apply_before_realtime_connect(
-    run_capability: AbstractCapability[Any], run_context: RunContext[Any], connect_context: RealtimeConnectContext
+async def _process_realtime_seed(
+    run_capability: AbstractCapability[Any], run_context: RunContext[Any], seeded_history: list[_messages.ModelMessage]
 ) -> list[_messages.ModelMessage]:
-    """Run the `before_realtime_connect` hooks and return the history they leave, the session's seed."""
-    # Captured first: a hook can assign to the context it was given as well as return a copy.
-    model, model_settings, params = (
-        connect_context.model,
-        connect_context.model_settings,
-        connect_context.model_request_parameters,
-    )
-    processed = await run_capability.before_realtime_connect(run_context, connect_context)
-    if (
-        processed.model is not model
-        or processed.model_settings is not model_settings
-        or processed.model_request_parameters is not params
-    ):
-        raise exceptions.UserError(
-            '`before_realtime_connect` can only change `messages`: the `model`, `model_settings` and '
-            '`model_request_parameters` a session connects with are read-only.'
-        )
-    return list(processed.messages)
+    """Run the `process_history` hooks over a realtime session's seed, and return what they leave.
+
+    With nothing to seed, there's nothing to process. As in a standard run, the result is written back to the run's
+    history.
+    """
+    if not seeded_history:
+        return seeded_history
+    processed = await run_capability.process_history(run_context, list(seeded_history))
+    run_context.messages[:] = processed
+    return list(processed)
 
 
 async def _refold_loaded_instructions(
@@ -5804,10 +5785,10 @@ async def _refold_loaded_instructions(
     processed_ids: list[str],
     resolve_instruction_parts: Callable[[], Awaitable[list[_messages.InstructionPart]]],
 ) -> list[_messages.InstructionPart]:
-    """Re-resolve a session's instructions if the `before_realtime_connect` hooks changed what its seed loads.
+    """Re-resolve a session's instructions if its history processors changed what its seed loads.
 
-    `loaded_capability_ids` are the on-demand capabilities the seed loaded before the hooks, and `processed_ids` those
-    it loads after them. The list is updated in place, since the session resolves its instructions from it again
+    `loaded_capability_ids` are the on-demand capabilities the seed loaded before processing, and `processed_ids` those
+    it loads after it. The list is updated in place, since the session resolves its instructions from it again
     before each model turn.
     """
     if processed_ids == loaded_capability_ids:
