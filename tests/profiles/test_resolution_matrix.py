@@ -80,7 +80,6 @@ with try_import() as bedrock_imports:
         _BedrockJsonSchemaTransformerWithoutContains,  # pyright: ignore[reportPrivateUsage]
         _BedrockMiniMaxJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
     )
-    from pydantic_ai.providers.bedrock_mantle import BedrockMantleProvider
 
 with try_import() as cohere_imports:
     from pydantic_ai.providers.cohere import CohereProvider
@@ -115,6 +114,7 @@ with try_import() as openai_imports:
         AzureProvider,
         _AzureGrokJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
     )
+    from pydantic_ai.providers.bedrock_mantle import BedrockMantleProvider
     from pydantic_ai.providers.cerebras import CerebrasProvider
     from pydantic_ai.providers.crusoe import CrusoeProvider
     from pydantic_ai.providers.deepseek import DeepSeekProvider
@@ -747,7 +747,7 @@ def test_openrouter_gpt_6_2(model_name: str):
     assert profile.get('supports_mid_conversation_effort') is not model_name.endswith('-pro')
 
 
-@pytest.mark.skipif(not openai_imports() or not bedrock_imports(), reason='openai or bedrock not installed')
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 @pytest.mark.parametrize(
     ('provider', 'model_name'),
     [
