@@ -233,9 +233,8 @@ def text_tool_calls_hint(text: str, *, forced_tool_choice: bool) -> str | None:
     hint = "The model wrote tool calls as text, so the host may not parse this model's tool-call format."
     if forced_tool_choice:
         hint += (
-            " Text output isn't allowed, so the tool choice is forced unless the model profile sets "
-            '`supports_forced_tool_choice=False`, which may help if the host only parses tool calls without a '
-            'forced choice.'
+            " Text output isn't allowed, so the request forced a tool call. Some hosts only parse tool calls "
+            'when none is forced: setting `supports_forced_tool_choice=False` on the model profile stops forcing it.'
         )
     return hint
 

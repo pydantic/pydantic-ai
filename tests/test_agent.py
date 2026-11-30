@@ -3660,7 +3660,7 @@ async def test_output_retries_error_says_when_the_model_wrote_tool_calls_as_text
             await agent.run('What is the weather in Paris?')
 
     assert str(exc_info.value) == snapshot(
-        "Exceeded maximum output retries (1). The model wrote tool calls as text, so the host may not parse this model's tool-call format. Text output isn't allowed, so the tool choice is forced unless the model profile sets `supports_forced_tool_choice=False`, which may help if the host only parses tool calls without a forced choice."
+        "Exceeded maximum output retries (1). The model wrote tool calls as text, so the host may not parse this model's tool-call format. Text output isn't allowed, so the request forced a tool call. Some hosts only parse tool calls when none is forced: setting `supports_forced_tool_choice=False` on the model profile stops forcing it."
     )
 
 
