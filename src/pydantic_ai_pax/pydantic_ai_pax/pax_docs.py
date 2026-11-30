@@ -71,6 +71,7 @@ _HARNESS_DOCS = (
     'shell',
     'skills',
     'slack',
+    'smart_search',
     'smol_sandbox',
     'sprites_sandbox',
     'step_persistence',

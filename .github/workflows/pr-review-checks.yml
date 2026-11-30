@@ -46,9 +46,10 @@ jobs:
             .github/scripts/publish_pr_review_checks.py
             .github/scripts/pr_gates.py
             .github/scripts/check_api_compatibility.py
+            .github/scripts/requirements.txt
           sparse-checkout-cone-mode: false
       - name: Install pinned script dependencies
-        run: python3 -m pip install --quiet 'pydantic==2.13.4'
+        run: python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt
       - name: Decide whether this event reviews the head
         id: gate
         run: python3 .github/scripts/publish_pr_review_checks.py gate
@@ -237,9 +238,10 @@ jobs:
             .github/scripts/publish_pr_review_checks.py
             .github/scripts/pr_gates.py
             .github/scripts/check_api_compatibility.py
+            .github/scripts/requirements.txt
           sparse-checkout-cone-mode: false
       - name: Install pinned script dependencies
-        run: python3 -m pip install --quiet 'pydantic==2.13.4'
+        run: python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt
       - name: Publish findings and the final status
         run: python3 .github/scripts/publish_pr_review_checks.py publish
         env:
