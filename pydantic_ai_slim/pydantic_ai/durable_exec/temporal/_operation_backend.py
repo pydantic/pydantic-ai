@@ -8,6 +8,7 @@ from temporalio import activity, workflow
 from temporalio.exceptions import ApplicationError, TemporalError
 from temporalio.workflow import ActivityConfig
 
+from pydantic_ai.durable_exec._non_retryable import NON_RETRYABLE_ERRORS
 from pydantic_ai.durable_exec._operation import (
     CapabilityOperationId,
     DurableOperation,
@@ -38,7 +39,6 @@ from ._model_errors import (
 )
 from ._operation_names import TemporalOperationNamer
 from ._toolset import (
-    NON_RETRYABLE_ERRORS,
     ChildWorkflowOperationConfig,
     heartbeating,
     model_response_payload_errors,
