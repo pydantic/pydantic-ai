@@ -55,8 +55,17 @@ class TranscriptHandleProvider(Protocol):
 
 
 def discover_transcript_handle(ctx: RunContext[AgentDepsT]) -> str | None:
-    """Return a transcript handle from the first provider, else `None`."""
+    """Return a transcript handle from the first provider, else `None`.
+
+    Only a provider with `'operator'` authority counts: the receipt speaks in the application's voice, so a
+    capability whose [`authority`][pydantic_ai.capabilities.AbstractCapability.authority] is lowered can't supply
+    text for it.
+    """
     for capability in ctx.capabilities.values():
+        if (
+            isinstance(capability, AbstractCapability) and capability._effective_authority != 'operator'  # pyright: ignore[reportPrivateUsage]
+        ):
+            continue
         if isinstance(capability, TranscriptHandleProvider):
             handle = capability.compaction_transcript_handle()
             if handle:

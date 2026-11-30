@@ -1137,7 +1137,8 @@ SlidingWindowCompaction(max_messages=80, keep_messages=40, receipts=True)
   `keep_messages=1` keeps the receipt and the newest message.
 - **Transcript handle.** Attach a capability exposing `compaction_transcript_handle() -> str | None`
   (the `TranscriptHandleProvider` protocol), such as `StepPersistence`, which returns its `run_id`,
-  and the receipt gains a `Persisted run handle: <handle>` line, for an identifier-shaped handle (letters,
+  and the receipt gains a `Persisted run handle: <handle>` line, from a provider with `'operator'` authority
+  and for an identifier-shaped handle (letters,
   digits and `._:/-`, up to 200 characters) only: the receipt is in the application's voice, so any other
   handle is left out of its text and only recorded on the span event. The handle points to the persisted
   *run*, not a pristine transcript: compaction's edits persist, so the run's latest snapshot holds
