@@ -561,9 +561,10 @@ class UnitSideEffects:
     """What code inside a durable unit enqueued and emitted, carried in the unit's recorded result.
 
     A durable unit's recorded result is replayed on recovery (DBOS), cache hit (Prefect), or across the
-    activity boundary (Temporal) without re-running its code. So messages and events can't reach the run
-    while the unit runs: they're recorded here, and the container queues and emits them when it gets the
-    result, on the first run and on every replay alike.
+    activity boundary (Temporal) without re-running its code. So messages can't reach the run while the unit
+    runs: they're recorded here, and the container queues them when it gets the result, on the first run and on
+    every replay alike. Events are recorded too, and the container emits them when it gets the result, except
+    those of a body that ran in the container's process, which delivered them live (see `execution_id`).
     """
 
     enqueued: list[PendingMessage] = field(default_factory=list[PendingMessage])
@@ -580,7 +581,7 @@ class UnitSideEffects:
     A unit whose context was rebuilt outside the run can't, so the container does it when it emits them.
     """
 
-    execution_id: str = field(default_factory=lambda: str(uuid7()))
+    execution_id: str = field(default_factory=lambda: str(uuid7()), compare=False)
     """The execution of the unit's body that recorded these.
 
     A body that runs in the container's own process delivers its events live, as outside durable execution, and
