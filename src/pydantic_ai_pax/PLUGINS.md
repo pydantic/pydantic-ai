@@ -277,7 +277,9 @@ An exception that a plugin's tool or an MCP tool raises does not end the turn. P
 agent sends the model a failed tool result that names the tool and the exception type,
 such as "`crash` raised RuntimeError", and the model decides whether to call it again
 or try another way. The exception's message is left out, since it can carry file paths,
-hostnames, or connection strings. To tell the model something, raise `ModelRetry` (try
+hostnames, or connection strings, and the terminal shows the same failed result, so the
+message is hidden from you too: to debug a tool, log the exception from inside it or call it
+outside Pax. To tell the model something, raise `ModelRetry` (try
 again, within the tool's retries) or `ToolFailed` (this call failed for good) with the
 message. `CallDeferred`, `ApprovalRequired`, `SkipToolExecution`, `UsageLimitExceeded`,
 `UserError`, and cancelling the turn keep their usual meaning. A `tool_execute_error` hook
