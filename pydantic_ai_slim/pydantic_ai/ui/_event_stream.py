@@ -729,6 +729,8 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         - [`OutputToolResultEvent`][pydantic_ai.messages.OutputToolResultEvent] -> `handle_output_tool_result`
         - [`DeferredToolRequestsEvent`][pydantic_ai.messages.DeferredToolRequestsEvent] -> `handle_deferred_tool_requests`
         - [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent] -> `handle_deferred_tool_results`
+        - [`ModelResponseStartEvent`][pydantic_ai.messages.ModelResponseStartEvent] -> `handle_model_response_start`
+        - [`ModelResponseEndEvent`][pydantic_ai.messages.ModelResponseEndEvent] -> `handle_model_response_end`
         - [`ModelResponseRejectedEvent`][pydantic_ai.messages.ModelResponseRejectedEvent] -> `handle_model_response_rejected`
         - [`CustomEvent`][pydantic_ai.messages.CustomEvent] -> `handle_custom_event`
         - [`CapabilityEvent`][pydantic_ai.messages.CapabilityEvent] -> `handle_capability_event`
@@ -863,9 +865,12 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
                 return self.handle_capability_event(event)
             case AgentRunResultEvent():
                 return self.handle_run_result(event)
-            case ModelResponseStartEvent() | ModelResponseEndEvent():
-                # The turn hooks and the closing of a response that didn't complete cover them: see `_before_handle_event`.
-                pass
+            case ModelResponseStartEvent():
+                # After the turn hooks it implies: see `_before_handle_event`.
+                return self.handle_model_response_start(event)
+            case ModelResponseEndEvent():
+                # After the closing of a response that didn't complete: see `_before_handle_event`.
+                return self.handle_model_response_end(event)
             case (
                 RealtimeTurnCompleteEvent()
                 | RealtimeInputSpeechStartEvent()
@@ -1337,6 +1342,32 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
 
         Args:
             event: The deferred tool results event.
+        """
+        return
+        yield  # Make this an async generator
+
+    async def handle_model_response_start(self, event: ModelResponseStartEvent) -> AsyncIterator[EventT]:
+        """Handle a `ModelResponseStartEvent`, sent before the first event of each streamed model response.
+
+        It comes once the stream has opened the response's turn. By default no protocol events are emitted.
+        Override this to tell the frontend a new response starts, like one whose start
+        [`replaces`][pydantic_ai.messages.ModelResponseStartEvent.replaces] an earlier attempt.
+
+        Args:
+            event: The model response start event.
+        """
+        return
+        yield  # Make this an async generator
+
+    async def handle_model_response_end(self, event: ModelResponseEndEvent) -> AsyncIterator[EventT]:
+        """Handle a `ModelResponseEndEvent`, sent after the last event of each streamed model response.
+
+        It comes once the stream has closed what a response that didn't complete left open: its open part, and the
+        tool calls the run won't execute. By default no protocol events are emitted. Override this to tell the
+        frontend how the response ended, like a `'superseded'` one that a durable re-execution streams again.
+
+        Args:
+            event: The model response end event.
         """
         return
         yield  # Make this an async generator

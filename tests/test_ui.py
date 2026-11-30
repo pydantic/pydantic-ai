@@ -36,7 +36,10 @@ from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    ModelResponseEndEvent,
+    ModelResponseOrigin,
     ModelResponseRejectedEvent,
+    ModelResponseStartEvent,
     NativeToolCallPart,
     NativeToolReturnPart,
     OutputToolCallEvent,
@@ -950,6 +953,52 @@ async def test_event_stream_enqueued_messages_hook():
         [
             '<stream>',
             "<enqueued-messages id='enqueue_1' count=1 />",
+            '</stream>',
+        ]
+    )
+
+
+class ResponseBoundaryAwareUIEventStream(DummyUIEventStream[AgentDepsT, OutputDataT]):
+    async def handle_model_response_start(self, event: ModelResponseStartEvent) -> AsyncIterator[str]:
+        yield f'<response-start model={event.model_name!r} />'
+
+    async def handle_model_response_end(self, event: ModelResponseEndEvent) -> AsyncIterator[str]:
+        yield f'<response-end status={event.status!r} />'
+
+
+async def test_event_stream_response_boundary_hooks():
+    """`ModelResponseStartEvent` and `ModelResponseEndEvent` dispatch to no-op hooks that subclasses can override.
+
+    The end comes after the stream closed what the response left open, here its interrupted text part.
+    """
+    origin = ModelResponseOrigin(run_id='run', run_step=1)
+
+    def event_generator():
+        async def generate():
+            yield ModelResponseStartEvent(origin=origin, model_name='a', provider_name=None)
+            yield PartStartEvent(index=0, part=TextPart(content='Hel'))
+            yield ModelResponseEndEvent(origin=origin, status='interrupted', response=None)
+
+        return generate()
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hi')])
+
+    base_events = [event async for event in DummyUIEventStream(run_input=request).transform_stream(event_generator())]
+    assert '<response-start' not in ''.join(base_events)
+
+    events = [
+        event
+        async for event in ResponseBoundaryAwareUIEventStream(run_input=request).transform_stream(event_generator())
+    ]
+    assert events == snapshot(
+        [
+            '<stream>',
+            '<response>',
+            "<response-start model='a' />",
+            '<text follows_text=False>Hel',
+            '</text followed_by_text=False>',
+            "<response-end status='interrupted' />",
+            '</response>',
             '</stream>',
         ]
     )
