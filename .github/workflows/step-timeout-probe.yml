@@ -1,0 +1,21 @@
+name: step timeout probe
+on:
+  push:
+    branches: [ci-step-timeout-probe]
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: stalls past its timeout
+        id: stall
+        continue-on-error: true
+        timeout-minutes: 1
+        run: sleep 120
+      - name: runs when the stalled step did not succeed
+        if: ${{ !cancelled() && steps.stall.outcome != 'success' }}
+        env:
+          OUTCOME: ${{ steps.stall.outcome }}
+          CONCLUSION: ${{ steps.stall.conclusion }}
+        run: echo "outcome=$OUTCOME conclusion=$CONCLUSION"
