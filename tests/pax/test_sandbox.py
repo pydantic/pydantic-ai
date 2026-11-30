@@ -890,7 +890,7 @@ async def test_runs_use_the_sandbox(checkout: Path, provider: FakeProvider) -> N
 @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
 async def test_stale_file_notices_check_the_sandbox(checkout: Path, provider: FakeProvider) -> None:
     """`coder`'s `report_stale_files` reads a sandboxed conversation's files in the sandbox, not the checkout."""
-    from tests.pax.test_coder_stale_files import coder_capabilities, notices, reads_then_answers
+    from tests.pax.test_coder_plugin import coder_capabilities, notices, reads_then_answers
 
     loaded = load(checkout)
     agent = Agent(reads_then_answers(ToolCallPart('read_file', {'path': 'README.md'})), deps_type=type(None))
