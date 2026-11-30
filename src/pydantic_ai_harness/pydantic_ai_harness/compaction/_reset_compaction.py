@@ -16,6 +16,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
+    NativeToolReturnPart,
     OperatorSource,
     OperatorText,
     ToolResultSource,
@@ -116,6 +117,11 @@ class ResetNotice:
     kept_tool_calls: int
     """Tool calls kept with their results among those messages."""
 
+    unlogged_tool_calls: int = 0
+    """Tool calls this reset cleared that the work log holds no entry for, such as calls in history passed to the
+    run that the log never recorded, or a result passed in through `DeferredToolResults`. `0` when the log holds
+    every one."""
+
 
 def default_reset_notice(notice: ResetNotice) -> str:
     """The default text of the notice a reset leaves: that the conversation was cleared, and where the earlier work is.
@@ -123,7 +129,8 @@ def default_reset_notice(notice: ResetNotice) -> str:
     It says the task continues and how many times the conversation has been cleared, names the work log and the tools
     that search and read it, with a first move: list the newest entries or search, then read only the entries needed.
     It asks the model to read a file again before editing it, since an entry shows the file as it was, and says what
-    the reset kept. It leaves out the model's replies when the work log doesn't record them.
+    the reset kept. It leaves out the model's replies when the work log doesn't record them. When the log lacks some
+    of the cleared tool calls, it says so, and that a call missing from the log may still have run.
     """
     cleared = 'once' if notice.number == 1 else f'{notice.number} times'
     log = 'the work log' if notice.work_log is None else f'the work log `{notice.work_log}`'
@@ -146,9 +153,14 @@ def default_reset_notice(notice: ResetNotice) -> str:
         kept = f' Your {calls} are still in this conversation.'
     else:
         kept = ''
+    unlogged = (
+        " Some of the cleared tool calls are not in it, so a call you can't find there may still have run."
+        if notice.unlogged_tool_calls
+        else ''
+    )
     return (
         'The conversation before this point was cleared to free context; you are continuing the same task '
-        f'(cleared {cleared} in this conversation). {work} in {log}. To pick up where you left off, call '
+        f'(cleared {cleared} in this conversation). {work} in {log}.{unlogged} To pick up where you left off, call '
         f'`{notice.search_tool}` with no query to list your most recent entries, or with keywords to find one, then '
         f'read only the entries you need in full with `{notice.read_tool}`; both work as tools and from code. The '
         f'log shows files as they were when read: read a file again before you edit it.{kept}'
@@ -286,7 +298,8 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
     async def compact(self, messages: list[ModelMessage], ctx: RunContext[AgentDepsT]) -> list[ModelMessage]:
         """Clear all but the first request, the notice, pins, loaded state, the user's later turns and the tail.
 
-        The notice is built here, not enqueued, so a use as a strategy gets it too.
+        The notice is built here, not enqueued, so a use as a strategy gets it too. It counts the cleared tool calls
+        the work log holds no entry for, so it doesn't promise the model results the log lacks.
         """
         cutoff = find_safe_cutoff(messages, self.keep_messages)
         if cutoff <= 0:
@@ -307,17 +320,20 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
         log_id = ctx.conversation_id or next(
             (message.conversation_id for message in reversed(messages) if message.conversation_id), None
         )
+        search_tool, read_tool = work_log_tool_names(ctx)
+        unlogged = await self._unlogged_tool_calls(ctx, messages[:cutoff], log_id, (search_tool, read_tool))
         facts = ResetNotice(
             number=reset_count(messages) + 1,
             work_log=None if log_id is None else self.work_log.store.locate(log_id),
-            search_tool=ctx.tool_name_for_kind(WORK_LOG_SEARCH_KIND) or 'search_work_log',
-            read_tool=ctx.tool_name_for_kind(WORK_LOG_READ_KIND) or 'read_work_log',
+            search_tool=search_tool,
+            read_tool=read_tool,
             replies_logged=self.work_log.record_text,
             cleared_messages=cutoff - len(head) - len(kept_turns),
             kept_first_request=first is not None,
             kept_user_prompts=len(kept_prompts),
             kept_messages=len(tail),
             kept_tool_calls=len(iter_tool_pairs(tail)),
+            unlogged_tool_calls=unlogged,
         )
         record_span_attributes({'compaction.reset.number': facts.number})
         kept_responses = sum(isinstance(message, ModelResponse) for message in tail)
@@ -350,6 +366,32 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
             deferred_ids=deferred_capability_ids(ctx),
             preserve=self.preserve_loaded_capabilities,
         )
+
+    async def _unlogged_tool_calls(
+        self, ctx: RunContext[AgentDepsT], cleared: list[ModelMessage], log_id: str | None, own_tools: tuple[str, str]
+    ) -> int:
+        """How many tool calls with their results in *cleared* the work log holds no entry for.
+
+        Each is matched as `WorkLog` records it: under the run its result arrived in, since a deferred call's result
+        comes in a later run than the call. The work log's own calls, *own_tools*, are never recorded. Without a
+        conversation id the log can't be read, so every call counts.
+        """
+        calls = [
+            (cleared[pair.return_position[0]].run_id, pair.tool_call_id, pair.tool_name)
+            for pair in iter_tool_pairs(cleared)
+            if pair.tool_name not in own_tools
+        ]
+        # A native tool's result is in the response that made the call.
+        calls.extend(
+            (message.run_id, part.tool_call_id, part.tool_name)
+            for message in cleared
+            if isinstance(message, ModelResponse)
+            for part in message.parts
+            if isinstance(part, NativeToolReturnPart)
+        )
+        if not calls or log_id is None:
+            return len(calls)
+        return await self.work_log._count_unlogged(ctx, log_id, calls)  # pyright: ignore[reportPrivateUsage]
 
     @durable_operation('restate')
     async def _restate(self, ctx: RunContext[AgentDepsT]) -> str | CurrentStatePart | None:
@@ -394,6 +436,14 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
             estimate_token_count(compacted, self.tokenizer),
         )
         return replace(request_context, messages=compacted)
+
+
+def work_log_tool_names(ctx: RunContext[AgentDepsT]) -> tuple[str, str]:
+    """The names the model sees for `search_work_log` and `read_work_log`, or those names when the run has no tools."""
+    return (
+        ctx.tool_name_for_kind(WORK_LOG_SEARCH_KIND) or 'search_work_log',
+        ctx.tool_name_for_kind(WORK_LOG_READ_KIND) or 'read_work_log',
+    )
 
 
 def is_reset_part(part: ModelRequestPart) -> bool:

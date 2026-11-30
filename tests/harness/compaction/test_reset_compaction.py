@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import pytest
 from inline_snapshot import snapshot
+from pydantic import BaseModel
 from typing_extensions import TypedDict
 
 import pydantic_ai_harness
@@ -15,13 +16,15 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import CallDeferred, UserError
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     InstructionBaselinePart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    NativeToolCallPart,
+    NativeToolReturnPart,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -34,7 +37,9 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness import Planning, WorkLog
 from pydantic_ai_harness.compaction import (
     CompactOnRequest,
@@ -50,7 +55,7 @@ from pydantic_ai_harness.compaction import (
 )
 from pydantic_ai_harness.planning import PlanReminderPart
 from pydantic_ai_harness.step_persistence import InMemoryStepStore, StepPersistence, continue_run
-from pydantic_ai_harness.work_log import FileWorkLogStore, InMemoryWorkLogStore
+from pydantic_ai_harness.work_log import FileWorkLogStore, InMemoryWorkLogStore, WorkspaceWorkLogStore
 from tests.conftest import try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
@@ -200,6 +205,127 @@ class _Trigger(TypedDict, total=False):
     fallback_context_window: int
 
 
+_FULL_COVERAGE = (
+    'The conversation before this point was cleared to free context; you are continuing the same task (cleared once '
+    'in this conversation). Your earlier tool calls with full results, including calls made inside code, and your '
+    'earlier replies are in the work log. To pick up where you left off, call `search_work_log` with no query to list '
+    'your most recent entries, or with keywords to find one, then read only the entries you need in full with '
+    '`read_work_log`; both work as tools and from code. The log shows files as they were when read: read a file '
+    "again before you edit it. The user's requests and your latest tool call and its result are still in this "
+    'conversation.'
+)
+"""The default notice when the log holds every cleared call: the wording measured live, which must not move."""
+
+_PARTIAL_COVERAGE = _FULL_COVERAGE.replace(
+    'are in the work log.',
+    "are in the work log. Some of the cleared tool calls are not in it, so a call you can't find there may still "
+    'have run.',
+)
+"""The same notice when the log lacks some of the cleared calls."""
+
+
+def _native_response(text: str) -> ModelResponse:
+    """A response with a provider-executed web search and its result, then text."""
+    return ModelResponse(
+        parts=[
+            NativeToolCallPart('web_search', {'query': 'paris weather'}, tool_call_id='n1', provider_name='function'),
+            NativeToolReturnPart('web_search', 'Paris: 31C', tool_call_id='n1', provider_name='function'),
+            TextPart(text),
+        ]
+    )
+
+
+class _Plan(BaseModel):
+    city: str
+
+
+def fetch_invoice(invoice: str) -> str:
+    """An external tool: the application runs it and passes its result back."""
+    raise CallDeferred
+
+
+async def _recorded(work_log: WorkLog[None]) -> list[ModelMessage]:
+    """An earlier run on the same store made the lookup, and a `search_work_log` call that is never logged."""
+    search = ModelResponse(parts=[ToolCallPart('search_work_log', {}, tool_call_id='s1')])
+    script = Script([search, _call('Paris', 'c1'), ModelResponse(parts=[TextPart('Paris is sunny.')])])
+    result = await _agent(script, work_log=work_log).run('Plan the trip.', conversation_id=_CONVERSATION)
+    return result.all_messages()
+
+
+async def _imported(work_log: WorkLog[None]) -> list[ModelMessage]:
+    """History the store never saw."""
+    return _history()
+
+
+async def _store_lacks_the_call(work_log: WorkLog[None]) -> list[ModelMessage]:
+    """The store holds an earlier run's lookup, but not the one in the history passed on."""
+    script = Script([_call('Lyon', 'c9'), ModelResponse(parts=[TextPart('Lyon is sunny.')])])
+    await _agent(script, work_log=work_log).run('Plan the trip.', conversation_id=_CONVERSATION)
+    return _history()
+
+
+async def _native_recorded(work_log: WorkLog[None]) -> list[ModelMessage]:
+    """An earlier run on the same store got a native tool's result."""
+    script = Script([_native_response('Paris is hot.')])
+    result = await _agent(script, work_log=work_log).run('Plan the trip.', conversation_id=_CONVERSATION)
+    return result.all_messages()
+
+
+async def _native_imported(work_log: WorkLog[None]) -> list[ModelMessage]:
+    """A native tool's result in history the store never saw."""
+    return [ModelRequest(parts=[UserPromptPart('Plan the trip.')]), _native_response('Paris is hot.')]
+
+
+async def _external(work_log: WorkLog[None]) -> list[ModelMessage]:
+    """An external tool's result, passed in through `DeferredToolResults`, on the same store."""
+    script = Script(
+        [
+            ModelResponse(parts=[ToolCallPart('fetch_invoice', {'invoice': 'INV-7'}, tool_call_id='e1')]),
+            ModelResponse(parts=[TextPart('INV-7 is paid.')]),
+        ]
+    )
+    agent = Agent(
+        script.model(),
+        deps_type=type(None),
+        tools=[fetch_invoice],
+        output_type=[str, DeferredToolRequests],
+        capabilities=[work_log],
+    )
+    paused = await agent.run('Fetch INV-7.', conversation_id=_CONVERSATION)
+    resumed = await agent.run(
+        message_history=paused.all_messages(), deferred_tool_results=DeferredToolResults(calls={'e1': 'Paid.'})
+    )
+    return resumed.all_messages()
+
+
+async def _output_tool(work_log: WorkLog[None]) -> list[ModelMessage]:
+    """An earlier run on the same store ended with an output tool call."""
+    script = Script([ModelResponse(parts=[ToolCallPart('final_result', {'city': 'Paris'}, tool_call_id='o1')])])
+    agent = Agent(script.model(), deps_type=type(None), output_type=_Plan, capabilities=[work_log])
+    result = await agent.run('Plan the trip.', conversation_id=_CONVERSATION)
+    return result.all_messages()
+
+
+@dataclass(frozen=True)
+class _CoverageCase:
+    id: str
+    history: Callable[[WorkLog[None]], Awaitable[list[ModelMessage]]]
+    """Prepares the store, then returns the history the reset run continues."""
+    logged: bool
+    """Whether the log holds every call the reset clears."""
+
+
+_COVERAGE_CASES = [
+    _CoverageCase('recorded', _recorded, logged=True),
+    _CoverageCase('imported', _imported, logged=False),
+    _CoverageCase('store-lacks-the-call', _store_lacks_the_call, logged=False),
+    _CoverageCase('native-recorded', _native_recorded, logged=True),
+    _CoverageCase('native-imported', _native_imported, logged=False),
+    _CoverageCase('external-result', _external, logged=False),
+    _CoverageCase('output-tool', _output_tool, logged=True),
+]
+
+
 class TestResetCompaction:
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_a_reset_keeps_the_first_request_the_notice_pins_the_latest_prompt_and_the_tail(self) -> None:
@@ -240,10 +366,74 @@ class TestResetCompaction:
             [
                 (
                     1,
-                    "The conversation before this point was cleared to free context; you are continuing the same task (cleared once in this conversation). Your earlier tool calls with full results, including calls made inside code, and your earlier replies are in the work log. To pick up where you left off, call `search_work_log` with no query to list your most recent entries, or with keywords to find one, then read only the entries you need in full with `read_work_log`; both work as tools and from code. The log shows files as they were when read: read a file again before you edit it. The user's requests and your latest tool call and its result are still in this conversation.",
+                    "The conversation before this point was cleared to free context; you are continuing the same task (cleared once in this conversation). Your earlier tool calls with full results, including calls made inside code, and your earlier replies are in the work log. Some of the cleared tool calls are not in it, so a call you can't find there may still have run. To pick up where you left off, call `search_work_log` with no query to list your most recent entries, or with keywords to find one, then read only the entries you need in full with `read_work_log`; both work as tools and from code. The log shows files as they were when read: read a file again before you edit it. The user's requests and your latest tool call and its result are still in this conversation.",
                 )
             ]
         )
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    @pytest.mark.parametrize('case', [pytest.param(case, id=case.id) for case in _COVERAGE_CASES])
+    async def test_the_notice_says_when_the_log_lacks_a_cleared_call(self, case: _CoverageCase) -> None:
+        """Each case continues a finished turn with two lookups, and the reset clears that turn and the first lookup.
+
+        The log holds the run's own lookup either way, so the case decides whether the log holds every cleared call.
+        """
+        work_log = WorkLog[None](InMemoryWorkLogStore())
+        history = await case.history(work_log)
+        script = Script([_call('Rome', 'c2'), _call('Milan', 'c3')])
+        # The third request is the first over the trigger, whatever the history's length, and also when the history
+        # ends in a request that the run's prompt is merged into.
+        reset = ResetCompaction(work_log, max_messages=len(history) + 3)
+
+        result = await _agent(script, reset, work_log=work_log).run(
+            'Now Rome and Milan.', message_history=history, conversation_id=_CONVERSATION
+        )
+
+        assert [text for _, text in _notices(result.all_messages())] == [
+            _FULL_COVERAGE if case.logged else _PARTIAL_COVERAGE
+        ]
+
+    async def test_a_reset_that_clears_no_call_keeps_the_probed_text(self) -> None:
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('Plan the trip.')]),
+            ModelResponse(parts=[TextPart('Where to?')]),
+            ModelRequest(parts=[UserPromptPart('Paris.')]),
+            ModelResponse(parts=[TextPart('Paris is sunny.')]),
+        ]
+        reset = ResetCompaction(WorkLog[None](InMemoryWorkLogStore()))
+
+        compacted = await compact_now(reset, history, model=Script().model(), conversation_id=_CONVERSATION)
+
+        assert _notices(compacted) == snapshot(
+            [
+                (
+                    1,
+                    "The conversation before this point was cleared to free context; you are continuing the same task (cleared once in this conversation). Your earlier tool calls with full results, including calls made inside code, and your earlier replies are in the work log. To pick up where you left off, call `search_work_log` with no query to list your most recent entries, or with keywords to find one, then read only the entries you need in full with `read_work_log`; both work as tools and from code. The log shows files as they were when read: read a file again before you edit it. The user's original request is still in this conversation.",
+                )
+            ]
+        )
+
+    @pytest.mark.parametrize('own_workspace', [False, True])
+    async def test_a_log_kept_in_a_workspace_is_read_only_through_one(
+        self, own_workspace: bool, tmp_path: Path
+    ) -> None:
+        """Outside a run there is no run workspace, so only a store with a workspace of its own confirms a call."""
+        store = WorkspaceWorkLogStore(LocalWorkspaceBackend(tmp_path) if own_workspace else None)
+        work_log = WorkLog[None](store)
+        if own_workspace:
+            history = await _recorded(work_log)
+        else:
+            history = await _recorded(WorkLog[None](InMemoryWorkLogStore()))
+        received: list[ResetNotice] = []
+
+        def notice(facts: ResetNotice) -> str:
+            received.append(facts)
+            return 'Cleared.'
+
+        reset = ResetCompaction(work_log, keep_messages=1, notice=notice)
+        await compact_now(reset, history, model=Script().model(), conversation_id=_CONVERSATION)
+
+        assert [facts.unlogged_tool_calls for facts in received] == [0 if own_workspace else 1]
 
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_a_second_reset_replaces_the_notice_and_numbers_it_after_the_first(self) -> None:
@@ -832,7 +1022,10 @@ class TestResetCompaction:
 
         await agent.run('Go on.', message_history=_history(), conversation_id=_CONVERSATION)
 
-        assert 'agent__capability__reset_compaction.restate' in [name for name, _ in durability.calls]
+        names = [name for name, _ in durability.calls]
+        assert 'agent__capability__reset_compaction.restate' in names
+        # The reset reads the log through `WorkLog`'s own operation, to check it holds the cleared calls.
+        assert 'agent__capability__work_log.count_unlogged' in names
 
     def test_the_default_notice_states_only_what_was_kept(self) -> None:
         facts = ResetNotice(
@@ -856,6 +1049,9 @@ class TestResetCompaction:
         )
         assert default_reset_notice(replace(facts, kept_first_request=False)) == snapshot(
             'The conversation before this point was cleared to free context; you are continuing the same task (cleared once in this conversation). Your earlier tool calls with full results, including calls made inside code, and your earlier replies are in the work log `logs/conv.jsonl`. To pick up where you left off, call `search_work_log` with no query to list your most recent entries, or with keywords to find one, then read only the entries you need in full with `read_work_log`; both work as tools and from code. The log shows files as they were when read: read a file again before you edit it. Your latest tool call and its result are still in this conversation.'
+        )
+        assert default_reset_notice(replace(facts, unlogged_tool_calls=2)) == snapshot(
+            "The conversation before this point was cleared to free context; you are continuing the same task (cleared once in this conversation). Your earlier tool calls with full results, including calls made inside code, and your earlier replies are in the work log `logs/conv.jsonl`. Some of the cleared tool calls are not in it, so a call you can't find there may still have run. To pick up where you left off, call `search_work_log` with no query to list your most recent entries, or with keywords to find one, then read only the entries you need in full with `read_work_log`; both work as tools and from code. The log shows files as they were when read: read a file again before you edit it. The user's original request and your latest tool call and its result are still in this conversation."
         )
         # A work log that doesn't record the model's text has no replies to point at.
         assert 'and your earlier replies' not in default_reset_notice(replace(facts, replies_logged=False))
@@ -889,6 +1085,7 @@ class TestResetCompaction:
                     kept_user_prompts=0,
                     kept_messages=1,
                     kept_tool_calls=0,
+                    unlogged_tool_calls=1,
                 )
             ]
         )

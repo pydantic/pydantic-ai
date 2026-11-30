@@ -295,8 +295,12 @@ back from the work log. Pass the `WorkLog` instance that is on the agent: `Agent
 one, or when it's registered without a trigger; as a strategy (a tier, a fallback entry,
 `CompactOnRequest`'s strategy, `compact_now`) it needs none. `notice=` takes a
 `ResetNotice -> str` callable (`number`, `work_log`, `search_tool`, `read_tool`, `replies_logged`,
-`cleared_messages`, `kept_first_request`, `kept_user_prompts`, `kept_messages`, `kept_tool_calls`); `default_reset_notice`
-is the default.
+`cleared_messages`, `kept_first_request`, `kept_user_prompts`, `kept_messages`, `kept_tool_calls`,
+`unlogged_tool_calls`); `default_reset_notice` is the default. Before clearing, the reset checks the log
+for each cleared tool call (by run, call id and tool name, through `WorkLog`'s `count_unlogged` durable
+operation); calls the log never recorded, such as imported history or `DeferredToolResults` external
+results, count toward `unlogged_tool_calls`, and the default notice then says a call missing from the
+log may still have run.
 `restate=` takes an async `RunContext -> str | CurrentStatePart | None` whose result goes in a
 `<current_state>` frame after the notice; a string is recorded as the callable's output
 (`ToolResultSource`), and a `CurrentStatePart` keeps the source you give it. It runs as the `restate` durable operation, and
