@@ -26,6 +26,7 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.compaction import (
     ClearToolResults,
@@ -91,6 +92,21 @@ def _summarizer(
 
     settings: dict[str, Any] = {'max_messages': 1, 'keep_messages': 1, 'preserve_first_user_message': False, **kwargs}
     return SummarizingCompaction(model=FunctionModel(summarize), **settings)
+
+
+def _all_candidates_down(label: str) -> SummarizingCompaction[None]:
+    """A summarizer whose `FallbackModel` candidates all fail, so it raises a `FallbackExceptionGroup`."""
+
+    def down(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        _summary_calls.append(label)
+        raise ModelHTTPError(503, label, 'unavailable')
+
+    return SummarizingCompaction(
+        model=FallbackModel(FunctionModel(down), FunctionModel(down)),
+        max_messages=1,
+        keep_messages=1,
+        preserve_first_user_message=False,
+    )
 
 
 def _respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -171,6 +187,13 @@ _local_error = _workflow(
             max_tokens=1,
             id='chain',
         ),
+    ),
+)
+_group_error = _workflow(
+    'group_error_fallback',
+    _agent(
+        'group_error_fallback',
+        FallbackCompaction([_all_candidates_down('group'), _summarizer('next')], max_tokens=1, id='chain'),
     ),
 )
 _anonymous = _workflow(
@@ -266,26 +289,10 @@ async def test_anonymous_composite_holding_a_summarizer_asks_for_an_id(dbos: DBO
     assert _summary_calls == []
 
 
-def test_strategy_failure_restores_the_original_exception_class():
-    """A failure recorded in a durable operation is raised again as the class the strategy raised.
+async def test_fallback_matches_an_exception_group_after_crossing_the_step(dbos: DBOS) -> None:
+    """A summarizer's `FallbackExceptionGroup` crosses the step as data and is matched by `fallback_on` again."""
+    summaries, operations = await _run_twice(dbos, _group_error)
 
-    A unit test because the round trip through an engine's codec only reaches the plain-exception case.
-    """
-    from pydantic_ai.exceptions import FallbackExceptionGroup, ModelHTTPError
-    from pydantic_ai_harness.compaction._nested import StrategyFailure
-
-    group = FallbackExceptionGroup('all failed', [ModelHTTPError(503, 'a', 'down'), ValueError('bad')])
-    restored = StrategyFailure.record(group).restore()
-    assert isinstance(restored, FallbackExceptionGroup)
-    assert restored.message == 'all failed'
-    assert [type(error) for error in restored.exceptions] == [ModelHTTPError, ValueError]
-    assert isinstance(http := restored.exceptions[0], ModelHTTPError) and http.status_code == 503
-
-    missing = StrategyFailure(
-        error_types=['tests.nowhere:Missing', 'builtins:ValueError'],
-        args=['bad'],
-        attributes={},
-        exceptions=[],
-        message='',
-    )
-    assert repr(missing.restore()) == "ValueError('bad')"
+    assert summaries == ['next summary']
+    assert _summary_calls == ['group', 'group', 'next']
+    assert operations == ['group_error_fallback__capability__chain.compact_strategy'] * 2

@@ -3080,7 +3080,7 @@ class TestTieredCompaction:
 
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_summarizer_tier_runs_beside_a_top_level_summarizer(self):
-        """A top-level `SummarizingCompaction` shares the tier's default `id`, and neither replaces the other."""
+        """A top-level `SummarizingCompaction` beside a summarizer tier leaves the tier in place, so the tier still summarizes."""
         calls: list[str] = []
 
         def summarizer(label: str) -> FunctionModel:
