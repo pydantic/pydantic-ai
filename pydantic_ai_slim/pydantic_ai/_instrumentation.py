@@ -400,12 +400,14 @@ def _replace_binary_content(
 ) -> object:
     from pydantic_ai._deferred import DeferredToolRequests
     from pydantic_ai._mcp_apps import redact_mcp_app_binary
-    from pydantic_ai.messages import BinaryContent, ToolReturn, is_multi_modal_content
+    from pydantic_ai.messages import BaseToolReturnPart, BinaryContent, ToolReturn, is_multi_modal_content
 
     if media_part is not None and is_multi_modal_content(value):
         return media_part(value)
     identity = id(value)
-    if not isinstance(value, (BinaryContent, ToolReturn, DeferredToolRequests, Mapping, list, tuple)):
+    if not isinstance(
+        value, (BinaryContent, BaseToolReturnPart, ToolReturn, DeferredToolRequests, Mapping, list, tuple)
+    ):
         return value
     if identity in active:
         return CIRCULAR_REFERENCE_PLACEHOLDER
@@ -434,6 +436,12 @@ def _replace_binary_content(
                 'tools': value.tools,
                 'kind': value.kind,
             }
+        if isinstance(value, BaseToolReturnPart):
+            return replace(  # pyright: ignore[reportUnknownVariableType]
+                value,  # pyright: ignore[reportUnknownArgumentType]
+                content=walk(value.content),
+                metadata=walk(value.metadata),
+            )
         if isinstance(value, DeferredToolRequests):
             # Carries the metadata a deferring tool attached, so the run's own output has to drop
             # the same binary the tool's span already did.

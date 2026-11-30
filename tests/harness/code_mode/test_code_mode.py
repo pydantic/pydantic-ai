@@ -3421,6 +3421,52 @@ class TestCodeMode:
         assert add_span['attributes']['gen_ai.tool.name'] == 'add'
         assert 'gen_ai.tool.call.id' in add_span['attributes']
 
+    @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+    async def test_run_code_span_redacts_nested_tool_return_binary_content(self, capfire: CaptureLogfire) -> None:
+        """`include_binary_content=False` redacts the image a nested tool return part carries in metadata."""
+
+        image_bytes = b'\x89PNG nested'
+        call_count = 0
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': 'await gen_image()'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent: Agent[object, str] = Agent(
+            FunctionModel(model_fn),
+            capabilities=[
+                CodeMode[object](),
+                Instrumentation(settings=InstrumentationSettings(include_binary_content=False)),
+            ],
+        )
+
+        @agent.tool_plain
+        def gen_image() -> ToolReturnMsg:
+            """Generate an image."""
+            return ToolReturnMsg(
+                return_value=BinaryContent(data=image_bytes, media_type='image/png'), metadata={'src': 'test'}
+            )
+
+        result = await agent.run('test')
+        assert result.output == 'done'
+
+        spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+        run_code_span = next(s for s in spans if s['attributes'].get('gen_ai.tool.name') == 'run_code')
+        result_attr = run_code_span['attributes']['gen_ai.tool.call.result']
+        # The wrapper's own return value is redacted to its media metadata.
+        assert result_attr['return_value']['mime_type'] == 'image/png'
+        assert 'data' not in result_attr['return_value']
+        # The nested part recorded in `metadata['tool_returns']` is redacted too, keeping its metadata.
+        tool_returns = result_attr['metadata']['tool_returns']
+        assert len(tool_returns) == 1
+        part = next(iter(tool_returns.values()))
+        assert part['metadata'] == {'src': 'test'}
+        assert part['content']['mime_type'] == 'image/png'
+        assert 'data' not in part['content']
+
     # ---------------------------------------------------------------------------
     # Error handling improvements
     # ---------------------------------------------------------------------------

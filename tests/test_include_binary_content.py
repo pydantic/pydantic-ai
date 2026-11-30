@@ -128,6 +128,24 @@ def tool_return_agent(settings: InstrumentationSettings) -> Agent[None, str]:
     return agent
 
 
+def tool_return_part_agent(settings: InstrumentationSettings) -> Agent[None, str]:
+    """An agent whose tool reports the image inside a `ToolReturnPart` nested in `ToolReturn.metadata`."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('gen_image', {})])
+        return ModelResponse(parts=[TextPart('a kiwi')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[Instrumentation(settings=settings)], name='agent')
+
+    @agent.tool_plain
+    def gen_image() -> ToolReturn:
+        part = ToolReturnPart(content=IMAGE, tool_call_id='nested', tool_name='gen_image')
+        return ToolReturn(return_value='stored', content=None, metadata={'part': part})
+
+    return agent
+
+
 def image_output_agent(settings: InstrumentationSettings) -> Agent[None, BinaryImage]:
     """An agent whose own output is an image."""
 
@@ -482,6 +500,29 @@ async def test_binary_content_omitted_from_span_attribute(case: Case, capfire: C
     assert IMAGE.base64 in json.dumps(included)
 
     assert await run_and_read_attribute(case, capfire, include_binary_content=False) == case.redacted
+
+
+async def test_include_binary_content_false_redacts_tool_return_part_nested_in_tool_return_metadata(
+    capfire: CaptureLogfire,
+) -> None:
+    """A `ToolReturnPart` stored inside `ToolReturn.metadata`, as CodeMode does, is redacted too."""
+    case = Case(
+        id='tool_return_part_in_tool_return_metadata',
+        build=tool_return_part_agent,
+        span_name='execute_tool gen_image',
+        attribute='gen_ai.tool.call.result',
+        redacted=None,
+    )
+    included = await run_and_read_attribute(case, capfire, include_binary_content=True)
+    assert IMAGE.base64 in json.dumps(included)
+
+    redacted = await run_and_read_attribute(case, capfire, include_binary_content=False)
+    assert IMAGE.base64 not in json.dumps(redacted)
+    # The walk reaches the nested part, redacting its media while keeping its metadata.
+    part = redacted['metadata']['part']
+    assert part['content'] == REDACTED_IMAGE_PART
+    assert part['tool_call_id'] == 'nested'
+    assert part['tool_name'] == 'gen_image'
 
 
 def output_agent(output: Callable[[], Any]) -> Agent[None, Any]:
