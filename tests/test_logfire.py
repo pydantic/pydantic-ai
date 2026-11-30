@@ -3947,6 +3947,9 @@ async def test_chat_span_records_streamed_model_error(
     The stream's error surfaces in the task consuming it, which then cancels the task holding the span. Without an
     `on_model_request_error` hook the stream is opened by its first pull, so a failure to open it surfaces there too;
     with one, the stream is opened before it's handed over, and a failure to open it reaches the span directly.
+
+    This is not a VCR test: a provider can't be made to fail a stream on cue, as it opens or after its first chunk,
+    and what the spans record of the failure doesn't depend on which provider failed.
     """
     capabilities: list[AbstractCapability[Any]] = [Instrumentation(settings=InstrumentationSettings())]
     if error_hook:
@@ -3972,6 +3975,8 @@ async def test_chat_span_ok_when_stream_consumer_raises(capfire: CaptureLogfire,
     """An error the code consuming a healthy stream raises is the run's, not the model request's.
 
     `recovered` streams a response an `on_model_request_error` hook recovered, replayed in place of the model's stream.
+
+    This is not a VCR test: the error is the consumer's, which a recorded provider response wouldn't change.
     """
 
     class RecoverModelError(AbstractCapability[Any]):
@@ -4005,7 +4010,10 @@ async def test_chat_span_ok_when_stream_consumer_raises(capfire: CaptureLogfire,
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 async def test_chat_span_records_streamed_model_error_the_consumer_replaced(capfire: CaptureLogfire) -> None:
-    """The `chat` span records the model stream's error even when the consumer raises another one in its place."""
+    """The `chat` span records the model stream's error even when the consumer raises another one in its place.
+
+    This is not a VCR test: a provider can't be made to fail a stream on cue after its first chunk.
+    """
     agent = Agent(
         FunctionModel(stream_function=_stream_fails_after_first_chunk),
         capabilities=[Instrumentation(settings=InstrumentationSettings())],
@@ -5447,6 +5455,9 @@ async def test_model_request_exception_events_honor_include_content(
     A provider error carries the response body in its message -- providers echo request content
     into those, moderation and invalid-content responses in particular -- so the exception event
     and the status description on the `chat` span have to follow the setting like the rest.
+
+    This is not a VCR test: it checks what the spans keep of an error, which a recorded provider response wouldn't
+    change.
     """
 
     def fail(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:

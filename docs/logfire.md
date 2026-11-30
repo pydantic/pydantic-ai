@@ -33,7 +33,7 @@ Here's an example showing details of running the [Weather Agent](examples/weathe
 
 ![Weather Agent Logfire](img/logfire-weather-agent.png)
 
-A trace is generated for the agent run, and spans are emitted for each model request and tool call.
+A trace is generated for the agent run, and spans are emitted for each model request and tool call. When a model request fails, streamed or not, its span records an exception event and its status is set to ERROR. An error your own code raises while it consumes a stream isn't the request's, so the request's span doesn't record it.
 
 ## Using Logfire
 
