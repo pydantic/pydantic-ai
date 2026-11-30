@@ -287,7 +287,6 @@ class MistralModel(Model[Mistral]):
     _unsupported_file_inputs = frozenset({'audio', 'video'})
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
     _relocates_tool_files = True
-    _inlines_text_files = True
     _supported_media_types = {'document': frozenset({'application/pdf', *TEXT_DOCUMENT_MEDIA_TYPES})}
 
     _model_name: MistralModelName = field(repr=False)
@@ -891,6 +890,9 @@ class MistralModel(Model[Mistral]):
         if metadata := item.vendor_metadata:
             image_url.detail = metadata.get('detail', 'auto')
         return MistralImageURLChunk(image_url=image_url, type='image_url')
+
+    def _inlines_text_file(self, item: BinaryContent | DocumentUrl) -> bool:
+        return True
 
     def _map_binary_content(self, item: BinaryContent) -> MistralContentChunk:
         # An `image/*+yaml` type is an image, and keeps its image chunk.

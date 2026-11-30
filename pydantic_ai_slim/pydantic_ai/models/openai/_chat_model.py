@@ -265,7 +265,6 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
     _supported_media_types = {'audio': frozenset({'audio/wav', 'audio/mpeg'})}
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
     _relocates_tool_files = True
-    _inlines_text_files = True
 
     unsupported_settings = frozenset({'top_k'})
 
@@ -1536,12 +1535,21 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         audio = InputAudio(data=downloaded_item['data'], format=audio_format)
         return ChatCompletionContentPartInputAudioParam(input_audio=audio, type='input_audio')
 
+    def _sends_file_url(self, item: DocumentUrl) -> bool:
+        """Whether `item` goes out as its URL rather than downloaded.
+
+        OpenAI Chat API's FileFile only supports base64-encoded data, not URLs. Some providers (e.g., OpenRouter)
+        support URLs via the profile flag.
+        """
+        return not item.force_download and self.profile.get('openai_chat_supports_file_urls', False)
+
+    def _inlines_text_file(self, item: BinaryContent | DocumentUrl) -> bool:
+        return isinstance(item, BinaryContent) or not self._sends_file_url(item)
+
     async def _map_document_url_item(self, item: DocumentUrl) -> ChatCompletionContentPartParam:
         """Map a DocumentUrl to a chat completion content part."""
         profile = self.profile
-        # OpenAI Chat API's FileFile only supports base64-encoded data, not URLs.
-        # Some providers (e.g., OpenRouter) support URLs via the profile flag.
-        if not item.force_download and profile.get('openai_chat_supports_file_urls', False):
+        if self._sends_file_url(item):
             return File(
                 file=FileFile(
                     file_data=item.url,
