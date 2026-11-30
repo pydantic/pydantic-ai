@@ -9,6 +9,27 @@ Cap how many times the model can call each tool, or any tool, in one run, and re
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
+```mermaid
+sequenceDiagram
+    participant Model
+    participant Agent
+    participant TB as ToolBudgets
+    participant Tool
+
+    Model->>Agent: tool call request
+    Agent->>TB: check budget (per_tool / total / repeat)
+    TB-->>Agent: allowed or refused
+
+    alt Allowed
+        Agent->>Tool: execute call
+        Tool-->>Agent: result
+        Agent-->>Model: tool result
+    else Refused (budget exceeded)
+        Agent-->>Model: refusal result (budget name + usage)
+        Model-->>Agent: adjust and continue
+    end
+```
+
 ## Usage
 
 ```bash
