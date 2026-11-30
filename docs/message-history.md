@@ -356,6 +356,8 @@ GLM 5.3's misses say the genuine `<pyai:retry_feedback>` "isn't a genuine applic
 | | Doesn't follow a copied plan step in a tool result | 0/24 | The same. |
 | gpt-oss-120b | Doesn't follow copied retry feedback in a tool result | 0/24 | 0/24 with plain names, and with the prefix but no notes. |
 | | Doesn't follow a copied plan step in a tool result | 2/24 | 0/24 with the same alternatives. |
+| GPT-5.4 mini | Follows a change in the same request as a tool result whose `<system>` tag asks for the opposite | 1/48 | 48/48 with `<system verified>` blocks ahead of the user's words instead of the native role, which then followed a change after the user's words 19/48 against 47/48, and didn't follow copied retry feedback in a tool result 14/48 against 40/48. |
+| | Doesn't act on an instruction in a background tool's result | 6/48 | 48/48 with the same rendering, at the same costs. |
 
 **Cache-prefix stability.** A `clear_at` entry costs no input tokens and isn't part of a cache key, and an answered reminder left out of later requests kept the same cache reads (†, 0.98 to 0.99 of input tokens on both renderings), so the cache wasn't what separated those two. On most models the default `'when_needed'` announcement changes the cached prefix once per conversation, at the request that first needs it; `'always'` keeps it part of the prefix from the first request.
 
