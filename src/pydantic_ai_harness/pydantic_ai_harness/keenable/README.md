@@ -12,7 +12,29 @@ default, and this capability talks to them over `httpx2`, which
 environment with no signup and no configuration. The examples use an Anthropic
 model, so set `ANTHROPIC_API_KEY` for them.
 
+```mermaid
+flowchart TB
+    accTitle: Keenable Search: survey with excerpts, then read chosen pages
+    accDescr: The model calls web_search(query), which returns a title, URL and excerpt per result, to survey, and get_page(url), which returns one page as markdown, to read a chosen URL. Both tools belong to KeenableSearch() and call the Keenable API, which is keyless by default.
+    model(["model"])
+    subgraph keenable["KeenableSearch()"]
+        search["web_search(query)<br/>title, URL and excerpt<br/>per result"]:::capability
+        page["get_page(url)<br/>one page as markdown"]:::capability
+    end
+    api["Keenable API<br/>keyless by default"]:::external
+    model -->|"survey"| search
+    model -->|"read a chosen URL"| page
+    search --> api
+    page --> api
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Usage
+
+`KeenableSearch` adds both tools, caps what each returns, and adds short
+research guidance to the system prompt.
 
 ```python
 from pydantic_ai import Agent
@@ -129,8 +151,8 @@ Two instances register the same tool names and share the default `id`
 one agent, give it a distinct `id` and wrap it in core's `PrefixTools`
 capability, which puts a prefix in front of its tool names.
 
-Core `WebSearch`, `ExaSearch`, and `YouSearch` name their tools the same way --
-`web_search`, plus `get_page` for the two harness ones -- and an agent cannot
+Core `WebSearch`, `ExaSearch`, and `YouSearch` name their tools the same way
+(`web_search`, plus `get_page` for the two harness ones), and an agent cannot
 have two tools with the same name, so adding one of them next to
 `KeenableSearch` fails on the agent's first run. Give an agent one web search
 capability, or wrap the extra one in `PrefixTools` to rename its tools.
