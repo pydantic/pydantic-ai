@@ -13,7 +13,12 @@ from weakref import WeakKeyDictionary
 import anyio
 from dbos import DBOS, SetWorkflowID, SetWorkflowTimeout
 from dbos._context import DBOSContext, get_local_dbos_context
-from dbos._error import DBOSWorkflowCancelledError, DBOSWorkflowConflictIDError
+from dbos._error import (
+    DBOSPatchNondeterminismError,
+    DBOSUnexpectedStepError,
+    DBOSWorkflowCancelledError,
+    DBOSWorkflowConflictIDError,
+)
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai._cancel import provide_run_deadline
@@ -23,6 +28,7 @@ from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import SetToolMetadata
 from pydantic_ai.capabilities.abstract import AbstractCapability, WrapRunHandler
 from pydantic_ai.durable_exec._base import (
+    REJECTED_EVENT_DISPATCH_PATCH,
     BaseDurabilityCapability,
     capability_selects_child_workflow,
     conversation_id_from_run_id,
@@ -42,7 +48,7 @@ from pydantic_ai.durable_exec._toolset import (
 from pydantic_ai.durable_exec._workspace import DurableWorkspace
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.external_events import external_event_scope
-from pydantic_ai.messages import AgentStreamEvent
+from pydantic_ai.messages import AgentStreamEvent, ModelResponseRejectedEvent
 from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, matches_tool_selector
@@ -122,6 +128,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         # aborted), and, since dbos 3.2, `DBOSWorkflowConflictIDError` when a step that was running as
         # the workflow was cancelled tries to record its result after the cancel handed ownership off.
         cancellation_error_types=(DBOSWorkflowCancelledError, DBOSWorkflowConflictIDError),
+        nondeterminism_error_types=(DBOSUnexpectedStepError,),
     )
     # No `tool_config_key`: DBOS takes no per-tool step config, and tool metadata other than
     # `{'dbos': {'child_workflow': ...}}` is ignored (as it was before this capability existed). It
@@ -455,6 +462,15 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             assert handler is not None
             await handler(ctx, self._single_event_stream(event))
             return
+        if isinstance(event, ModelResponseRejectedEvent):
+            try:
+                patched = await DBOS.patch_async(REJECTED_EVENT_DISPATCH_PATCH)
+            except DBOSPatchNondeterminismError:
+                # Another step in the workflow started during the probe, which recorded nothing. Recovery's probe
+                # finds that step at this position, so it takes the same branch.
+                patched = False
+            if not patched:
+                return
         reservations = self._event_step_reservations.get((DBOS.workflow_id, ctx.run_id))
         if reservations is not None and (pending := reservations.get(id(event))):
             reservation = pending.popleft()
