@@ -167,7 +167,8 @@ Gemini 2.5. To use the new models' features, change the model name.
       `thinking='minimal'` send to each.
     - **Prompt tokens include a fixed overhead.** For the same content, Google counts about 33 more prompt tokens per
       request and about 4 more per message on Gemini 4 than on Gemini 3 (measured on `gemini-4-neon` and
-      `gemini-4-hydrogen`, 2026-11). These tokens are billed, and `usage.input_tokens` reports them as Google does.
+      `gemini-4-hydrogen`, 2026-11). These tokens are billed, and
+      [`RunUsage.input_tokens`][pydantic_ai.usage.RunUsage.input_tokens] reports them as Google does.
     - **Implicit caching needs a warm-up.** Gemini caches prompts implicitly, with nothing to configure. A long prefix
       sent again a few seconds after its first request may not be read from the cache yet; later requests that repeat
       it are.
