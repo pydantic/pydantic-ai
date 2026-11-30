@@ -1,6 +1,8 @@
-"""Desktop notifications stay optional and do not expose conversation content."""
+"""Desktop notifications and terminal status reports stay optional and do not expose conversation content."""
 
+import base64
 import io
+import re
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
@@ -17,8 +19,30 @@ from pydantic_ai_pax.app import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins import notifications
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import PluginHost, TurnEnd, TurnOutcome, TurnStart, load_plugin
+from pydantic_ai_pax.plugins import PluginHost, SessionEnd, TurnEnd, TurnOutcome, TurnStart, load_plugin
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+
+_REPORT = re.compile(r'\x1b\]7501;([^\x07\x1b]*)(?:\x1b\\|\x07)')
+_PAIR = re.compile(r'[a-z]+=[A-Za-z0-9_.,+/=-]+')
+
+
+def reports(output: io.StringIO) -> list[dict[str, str]]:
+    """The OSC 7501 reports written to `output`, each checked for well-formed pairs, with `msg` decoded."""
+    text = output.getvalue()
+    assert text.count('\x1b]7501;') == len(_REPORT.findall(text))
+    found: list[dict[str, str]] = []
+    for payload in _REPORT.findall(text):
+        pairs = payload.split(':')
+        assert all(_PAIR.fullmatch(pair) for pair in pairs), payload
+        report = dict(pair.split('=', 1) for pair in pairs)
+        if 'msg' in report:
+            report['msg'] = base64.b64decode(report['msg']).decode()
+        found.append(report)
+    return found
+
+
+QUESTION = {'state': 'blocked', 'app': 'pax', 'kind': 'question', 'msg': 'Your input is needed.'}
+WORKING = {'state': 'working', 'app': 'pax'}
 
 
 @pytest.fixture
@@ -34,8 +58,9 @@ def sent(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return messages
 
 
-def host(*, terminal: bool = True) -> PluginHost[None]:
-    return PluginHost(name='notifications', console=Console(file=io.StringIO(), force_terminal=terminal), settings={})
+def host(*, terminal: bool = True, output: io.StringIO | None = None) -> PluginHost[None]:
+    console = Console(file=output or io.StringIO(), force_terminal=terminal)
+    return PluginHost(name='notifications', console=console, settings={})
 
 
 @pytest.mark.parametrize(
@@ -58,10 +83,85 @@ async def test_nonlocal_or_noninteractive_is_quiet(
 ) -> None:
     if environment != 'pipe':
         monkeypatch.setenv(environment, 'remote')
-    plugin = load_plugin(notifications.NotificationsPlugin, host(terminal=environment != 'pipe'))
-    assert plugin.capabilities == ()
+    output = io.StringIO()
+    plugin = load_plugin(notifications.NotificationsPlugin, host(terminal=environment != 'pipe', output=output))
+    assert (plugin.capabilities == ()) == (environment == 'pipe')
     await plugin.dispatch(TurnEnd(text='secret prompt', outcome='completed'))
     assert sent == []
+    # Status reports travel through the terminal, so they reach it over SSH too.
+    expected = [] if environment == 'pipe' else [{'state': 'done', 'app': 'pax', 'msg': 'Task finished.'}]
+    assert reports(output) == expected
+
+
+@pytest.mark.parametrize(
+    ('outcome', 'expected'),
+    [
+        ('completed', {'state': 'done', 'app': 'pax', 'msg': 'Task finished.'}),
+        ('failed', {'state': 'error', 'app': 'pax', 'msg': 'Task failed. Check the terminal for details.'}),
+        ('cancelled', {'state': 'idle', 'app': 'pax'}),
+    ],
+)
+async def test_status_report_turn_outcomes(outcome: TurnOutcome, expected: dict[str, str], sent: list[str]) -> None:
+    output = io.StringIO()
+    plugin = load_plugin(notifications.NotificationsPlugin, host(output=output))
+    await plugin.dispatch(TurnStart(text='secret prompt'))
+    await plugin.dispatch(TurnEnd(text='secret prompt', outcome=outcome, error=ValueError('secret error')))
+    assert reports(output) == [WORKING, expected]
+    assert 'secret' not in output.getvalue()
+
+
+async def test_status_report_session_lifecycle(tmp_path: Path, sent: list[str]) -> None:
+    output = io.StringIO()
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        settings=None,
+        project=ProjectSettings(),
+        console=Console(file=output, force_terminal=True),
+        store=SettingsStore(tmp_path / 'settings.db'),
+        builtin_plugins=[plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'notifications'],
+    )
+    await shell.loader.load_all()
+    assert reports(output) == [{'state': 'idle', 'app': 'pax'}]
+    await shell.loader.fire(await shell.run_turn(TurnStart(text='private prompt'), headless=True))
+    assert reports(output)[1:] == [WORKING, {'state': 'done', 'app': 'pax', 'msg': 'Task finished.'}]
+    await shell.loader.close('exit')
+    assert reports(output)[3:] == [{'state': 'clear', 'app': 'pax'}]
+
+
+async def test_status_report_unload_clears(sent: list[str]) -> None:
+    output = io.StringIO()
+    plugin = load_plugin(notifications.NotificationsPlugin, host(output=output))
+    await plugin.dispatch(SessionEnd(reason='exit'))
+    assert reports(output) == [{'state': 'clear', 'app': 'pax'}]
+
+
+async def test_question_reports_blocked_until_answered(sent: list[str]) -> None:
+    output = io.StringIO()
+    plugin = load_plugin(notifications.NotificationsPlugin, host(output=output))
+
+    async def answer(request: AskUserRequest) -> AskUserResponse:
+        assert reports(output) == [QUESTION]
+        return AskUserResponse(cancelled=True)
+
+    class QuestionModel(TestModel):
+        def gen_tool_args(self, tool_def: ToolDefinition) -> JsonValue:
+            return {
+                'questions': [
+                    {'question': 'secret question', 'header': 'Secret', 'options': [{'label': 'Yes'}, {'label': 'No'}]}
+                ]
+            }
+
+    agent = Agent(
+        QuestionModel(call_tools=['ask_user_question']),
+        deps_type=type(None),
+        capabilities=[AskUser(answerer=answer), *plugin.capabilities],
+    )
+    await agent.run('private prompt')
+    assert reports(output) == [QUESTION, WORKING]
+    assert 'secret' not in output.getvalue()
 
 
 async def test_question_notifies_before_answerer(sent: list[str]) -> None:
