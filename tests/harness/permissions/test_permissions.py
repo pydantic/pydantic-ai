@@ -877,7 +877,7 @@ class TestPermissionRules:
         )
 
 
-PROTECTED = ('.pax', '.pax/*', '.git/hooks/*')
+PROTECTED = ('.pax', '.git/hooks')
 
 
 class _Denier:
@@ -938,6 +938,13 @@ class TestProtectedPaths:
         assert asked.person_only and asked.action == 'write' and asked.subject == path
         assert asked.reason == 'This file write changes a protected path, so only a person can approve it.'
         assert not (tmp_path / path).exists()
+
+    @pytest.mark.parametrize(
+        ('path', 'held'), [('.pax/plugins/deep/x.py', True), ('sub/.git/hooks/pre-push', True), ('.paxx/x', False)]
+    )
+    async def test_a_folder_glob_covers_everything_in_the_folder(self, tmp_path: Path, path: str, held: bool) -> None:
+        person = await _protected_run(tmp_path, ('write_file', {'path': path, 'content': 'x'}))
+        assert bool(person.asked) is held
 
     async def test_a_link_into_a_protected_path_asks(self, tmp_path: Path) -> None:
         (tmp_path / '.pax').mkdir()
@@ -1367,7 +1374,7 @@ async def _held(
 class TestDurableRunsDoNotExpandFromTheProcess:
     """A replay may run on a worker whose environment differs, so a durable run never expands `~` or a variable."""
 
-    CONFIG = ('/home/me/.config/pydantic-ai-pax', '/home/me/.config/pydantic-ai-pax/*')
+    CONFIG = ('/home/me/.config/pydantic-ai-pax',)
 
     @pytest.mark.parametrize(
         'command',

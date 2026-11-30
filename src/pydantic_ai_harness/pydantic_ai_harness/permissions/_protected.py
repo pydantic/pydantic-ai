@@ -97,7 +97,7 @@ class _Char(NamedTuple):
 
 
 def matches(location: str, globs: Sequence[str], *, posix: bool, pattern: bool = False) -> bool:
-    """Whether `location` matches one of `globs`, or a relative glob matches its end.
+    """Whether `location`, or a folder it is in, matches one of `globs`, or a relative glob matches its end.
 
     Paths are compared case-insensitively, as macOS and Windows file systems do by default, and on Windows with
     `/` for separators. This only adds asks: on a case-sensitive file system, `.PAX/x` asks like `.pax/x`.
@@ -113,8 +113,11 @@ def matches(location: str, globs: Sequence[str], *, posix: bool, pattern: bool =
         return True
     wildcards = shell if any(part.char is None for part in shell) else []
     folded = [(glob if posix else glob.replace('\\', '/')).lower() for glob in globs]
+    # `*` crosses `/` in a glob, so `{glob}/*` covers everything in a matching folder, as `.gitignore` does.
     return any(
-        _matches_glob(location, wildcards, glob) or _matches_glob(location, wildcards, f'*/{glob}') for glob in folded
+        _matches_glob(location, wildcards, form)
+        for glob in folded
+        for form in (glob, f'{glob}/*', f'*/{glob}', f'*/{glob}/*')
     )
 
 

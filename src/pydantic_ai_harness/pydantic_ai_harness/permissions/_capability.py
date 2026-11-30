@@ -224,8 +224,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
     allow does not let either run, a rule's deny still refuses it, and an `ApprovalReviewer` leaves it to the
     person, who approves each such call on its own: `PermissionDecision(remember=True)` is ignored for it. A glob
     is matched against the path resolved against the working directory, and a relative glob also
-    against its end, so `'.git/hooks/*'` covers every repository's hooks. A folder's glob covers only the folder,
-    so list `'dir/*'` too for what is in it. Case is ignored. Commands are checked best effort, by their words,
+    against its end, so `'.git/hooks'` covers every repository's hooks. A glob that matches a folder also covers
+    everything in it, as in `.gitignore`. Case is ignored. Commands are checked best effort, by their words,
     split as the shell would: a path a command builds at run time, such as with `cd` first, is not seen.
 
     A command that can't be checked asks: one over 64 KiB, one nesting `-c` or `eval` scripts more than three deep,
