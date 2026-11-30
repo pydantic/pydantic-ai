@@ -194,8 +194,8 @@ def merge_responses(existing: ModelResponse, new: ModelResponse) -> ModelRespons
     snapshot. Otherwise accumulate parts and usage, and use other fields from the new response.
 
     Either way, `provider_details` and `metadata` accumulate across the turn's segments (latest-wins)
-    so turn-scoped data a later segment omits isn't lost — see below — and `failed_attempts` are
-    concatenated.
+    so turn-scoped data a later segment omits isn't lost — see below — `failed_attempts` are
+    concatenated, and the `duration`s are added up.
     """
     mode = merge_mode(existing, new)
     if mode == 'replace-same-id':
@@ -233,6 +233,12 @@ def merge_responses(existing: ModelResponse, new: ModelResponse) -> ModelRespons
     # before the one that suspended) belong to the turn as a whole, so they are kept in order.
     if existing.failed_attempts:
         merged = replace(merged, failed_attempts=[*existing.failed_attempts, *(merged.failed_attempts or [])])
+    # The turn took the model as long as its requests did together, also when a later one replaced the content.
+    # Unknown when a segment's duration is, like one recorded before responses carried it.
+    merged = replace(
+        merged,
+        duration=None if existing.duration is None or new.duration is None else existing.duration + new.duration,
+    )
 
     # Pop the transient `replace_previous_response` marker now that it's been honored above, so it
     # doesn't persist into history where it would wrongly force a later legitimate `pause_turn`
