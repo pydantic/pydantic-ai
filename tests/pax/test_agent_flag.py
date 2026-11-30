@@ -225,6 +225,7 @@ def test_import_agent_accepts_an_agent_whose_deps_may_be_none_without_deps(attr:
         ['--agent', 'no_colon'],
         ['-a', f'{_MODULE}:number'],
         ['-a', f'{_MODULE}:make_without_key'],
+        ['-a', 'missing.yml'],
         ['--agent', f'{_MODULE}:agent', 'config'],
     ],
 )
@@ -403,3 +404,48 @@ def test_cli_terminal_runs_factory_agent_with_deps(fixture_module: Path, run_cli
     )
     assert result.returncode == 0, result.stderr
     assert 'key is secret' in result.stdout
+
+
+@pytest.mark.parametrize(
+    ('name', 'text'),
+    [
+        ('agent.yml', 'model: test\ninstructions: Answer briefly.\n'),
+        ('agent.yaml', 'model: test\n'),
+        ('agent.json', '{"model": "test"}'),
+    ],
+)
+def test_cli_prompt_runs_an_agent_spec_file(tmp_path: Path, run_cli: CliRunner, name: str, text: str) -> None:
+    """`--agent` takes a YAML or JSON agent spec, as `clai --agent` does."""
+    (tmp_path / name).write_text(text, encoding='utf-8')
+    result = run_cli('--database', str(tmp_path / 'config.db'), '--agent', name, '-p', 'hi', cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == 'success (no tool calls)\n'
+
+
+@pytest.mark.parametrize(
+    ('name', 'text', 'error', 'message'),
+    [
+        ('missing.yml', None, FileNotFoundError, r'^--agent missing\.yml: no such agent spec file$'),
+        ('broken.yml', 'model: [test\n', ValueError, r'^--agent broken\.yml: not a valid agent spec: '),
+        (
+            'typed.json',
+            '{"model": 3}',
+            ValueError,
+            r'^--agent typed\.json: not a valid agent spec: 1 validation error for AgentSpec\nmodel',
+        ),
+        (
+            'unknown.yaml',
+            'model: test\ncapabilities:\n  - NoSuchCapability\n',
+            ValueError,
+            r"^--agent unknown\.yaml: not a valid agent spec: Capability 'NoSuchCapability'",
+        ),
+    ],
+)
+def test_import_agent_reports_a_bad_spec_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, text: str | None, error: type[Exception], message: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    if text is not None:
+        (tmp_path / name).write_text(text, encoding='utf-8')
+    with pytest.raises(error, match=message):
+        import_agent(name)

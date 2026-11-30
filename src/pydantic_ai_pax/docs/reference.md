@@ -72,7 +72,7 @@ Plugins add their own commands, such as `/notion login` or `/google_workspace`. 
 |---|---|
 | `-m`, `--model MODEL` | Use this model for this run, without saving it |
 | `-p`, `--prompt TEXT` | Run one prompt without interaction and print only the answer; see [Headless mode](#headless-mode) |
-| `-a`, `--agent MODULE:ATTR` | Chat with your own Pydantic AI agent, or the agent and deps a factory returns; see [Your own agent](#your-own-agent) |
+| `-a`, `--agent MODULE:ATTR` | Chat with your own Pydantic AI agent, the agent and deps a factory returns, or an agent spec file such as `agent.yml`; see [Your own agent](#your-own-agent) |
 | `-x`, `--plugin NAME` | Load this plugin for this launch only, even if disabled, without saving it; repeatable; see [Plugins for one launch](#plugins-for-one-launch) |
 | `--resume [SESSION-ID]` | Restore a saved session; no ID opens the browser |
 | `-c`, `--continue` | Restore the most recent saved session in this directory; see [Saved sessions](#saved-sessions-and-resume) |
@@ -4061,6 +4061,7 @@ See [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for attribution.
 ```bash
 pax --agent pydantic_ai.main:my_cool_agent
 pax -a my_agents:reviewer -p "Review the staged diff"
+pax --agent agent.yml
 ```
 
 `--agent MODULE:ATTR` (short form `-a`) chats with an existing Pydantic AI `Agent`
@@ -4098,7 +4099,19 @@ def make_reviewer() -> tuple[Agent[Deps], Deps]:
 
 With that in `my_agents.py`, `pax --agent my_agents:make_reviewer` runs the agent with
 those deps. An agent named on its own runs with `deps=None`, so if its `deps_type` needs deps,
-Pax refuses it at launch, before any model request, and names the type. For that session
+Pax refuses it at launch, before any model request, and names the type.
+
+A path ending in `.yaml`, `.yml`, or `.json` is an
+[agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/) instead, loaded with
+`Agent.from_file`, as `clai --agent` loads one. A spec agent has no deps. Pax names the file
+in the error when it is missing or not a valid spec:
+
+```yaml
+model: anthropic:claude-sonnet-4-6
+instructions: Review code changes for bugs and unclear names.
+```
+
+For that session
 only, no plugins load: no built-ins (including the stock coder tools), no saved or
 drop-in user plugins, and no project plugins, and `/plugins` reports that they are
 off. Nothing saved changes, so plain `pax` loads plugins as before. The agent

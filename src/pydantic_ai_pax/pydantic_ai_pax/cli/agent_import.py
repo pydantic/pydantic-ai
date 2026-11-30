@@ -1,4 +1,4 @@
-"""Resolve `--agent MODULE:ATTR` to a Pydantic AI agent instance and the deps it runs with."""
+"""Resolve `--agent MODULE:ATTR`, or an agent spec file, to a Pydantic AI agent instance and the deps it runs with."""
 
 import importlib
 import inspect
@@ -10,6 +10,10 @@ from pathlib import Path
 from types import NoneType, UnionType
 from typing import Any, Union, get_args, get_origin
 
+import yaml
+from pydantic import ValidationError
+
+from pydantic_ai import Agent
 from pydantic_ai.agent import AbstractAgent
 
 
@@ -21,8 +25,15 @@ class ImportedAgent:
     deps: object = None
 
 
+SPEC_SUFFIXES = ('.yaml', '.yml', '.json')
+"""File extensions `--agent` reads as an [agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/)."""
+
+
 def import_agent(path: str) -> ImportedAgent:
-    """Import `MODULE:ATTR` and return the agent it names, with its deps.
+    """Import `MODULE:ATTR`, or load an agent spec file, and return the agent it names, with its deps.
+
+    A path ending in `.yaml`, `.yml`, or `.json` is an agent spec, built with `Agent.from_file`; such an agent
+    has no deps.
 
     `ATTR` is an agent instance, or a zero-argument callable returning an agent or an `(agent, deps)` tuple.
     An agent without deps runs with `deps=None`, so one whose `deps_type` needs deps is refused here,
@@ -34,9 +45,19 @@ def import_agent(path: str) -> ImportedAgent:
     against the installed package instead, so it usually fails with "module not found".
     (`python -m pydantic_ai_pax` already puts it first, as for any script.)
     """
+    if Path(path).suffix.lower() in SPEC_SUFFIXES:
+        return _without_deps(path, _from_spec_file(path))
+    return _from_module(path)
+
+
+def _from_module(path: str) -> ImportedAgent:
+    """The agent `MODULE:ATTR` names, built by a factory with its deps when `ATTR` is one."""
     module_name, _, attr = path.partition(':')
     if not module_name or not attr:
-        raise ValueError(f'--agent expects MODULE:ATTR, for example pydantic_ai.main:my_cool_agent; got {path!r}')
+        raise ValueError(
+            '--agent expects MODULE:ATTR, for example pydantic_ai.main:my_cool_agent, '
+            f'or a YAML or JSON agent spec file; got {path!r}'
+        )
     top_level = module_name.partition('.')[0]
     cwd = str(Path.cwd())
     if top_level not in sys.modules and find_spec(top_level) is None and cwd not in sys.path:
@@ -68,6 +89,16 @@ def import_agent(path: str) -> ImportedAgent:
     raise TypeError(
         f'--agent {path}: expected {attr!r} to return an Agent or an (agent, deps) tuple, got {type(result).__name__}'
     )
+
+
+def _from_spec_file(path: str) -> AbstractAgent[object, object]:
+    """The agent the spec file at `path` describes, naming the file in any error."""
+    if not Path(path).is_file():
+        raise FileNotFoundError(f'--agent {path}: no such agent spec file')
+    try:
+        return Agent.from_file(path)
+    except (ValidationError, ValueError, yaml.YAMLError) as exc:
+        raise ValueError(f'--agent {path}: not a valid agent spec: {exc}') from exc
 
 
 def _call_factory(path: str, attr: str, factory: Callable[[], object]) -> object:

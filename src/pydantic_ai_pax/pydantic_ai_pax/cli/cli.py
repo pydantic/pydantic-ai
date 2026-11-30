@@ -99,8 +99,9 @@ def run(*, splash: Splash | None = None) -> None:
         '--agent',
         metavar='MODULE:ATTR',
         help=(
-            'Chat with an existing Pydantic AI Agent instance, e.g. pydantic_ai.main:my_cool_agent, or with the '
-            'agent and deps a zero-argument function returns as (agent, deps); '
+            'Chat with an existing Pydantic AI Agent instance, e.g. pydantic_ai.main:my_cool_agent, with the '
+            'agent and deps a zero-argument function returns as (agent, deps), or with a YAML or JSON agent spec '
+            'file such as agent.yml; '
             "loads no plugins for this session and keeps the agent's model unless -m is given"
         ),
     )
