@@ -44,7 +44,6 @@ from pydantic_ai import (
     TextPartDelta,
     ThinkingPart,
     ThinkingPartDelta,
-    ToolCallPart,
 )
 from pydantic_ai_pax.config import ToolCallDisplay
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent, SandboxCallOrder
@@ -52,15 +51,14 @@ from pydantic_ai_pax.ui.prompt.prompt_selection import trim_url
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import DROP, PREVIEW, MarkdownBlock
 from pydantic_ai_pax.ui.rendering import theme
-from pydantic_ai_pax.ui.rendering.explored_group import GATHERING_TOOLS, ExploredGroup
-from pydantic_ai_pax.ui.rendering.grep_output import GrepOutput, grep_argument
+from pydantic_ai_pax.ui.rendering.explored_group import ExploredGroup
+from pydantic_ai_pax.ui.rendering.grep_output import GrepOutput
 from pydantic_ai_pax.ui.rendering.markdown_table import table_lines
 from pydantic_ai_pax.ui.rendering.tool_group import ToolCallGroup
 from pydantic_ai_pax.ui.rendering.tool_output import (
     ColorSystemName,
     ToolOutput,
     color_system,
-    inspection_argument,
     terminal_text,
     tool_arguments_text,
 )
@@ -458,7 +456,7 @@ class StreamRenderer:
         )
         self._grep_output = GrepOutput(self._tool_output, lines=grep_lines, show_output=show_tool_output)
         self._group = ToolCallGroup(console, colors=color_system(console)) if tool_calls == 'grouped' else None
-        self._explored = ExploredGroup(console)
+        self._explored = ExploredGroup(self._tool_output)
         self._delegations: set[str] = set()
         """Delegation calls in flight, whose outcome the task row already shows."""
         self.smooth_seconds = smooth_seconds
@@ -581,7 +579,7 @@ class StreamRenderer:
                 return
             # A count would repeat the header its diff prints under.
             self._group.close()
-        elif self._explore(event.part):
+        elif self._explored.add(event.part, grep_shown=self._grep_output.show_output, arg_chars=self.tool_arg_chars):
             return
         self._explored.close()
         if self._grep_output.render(event):
@@ -590,22 +588,6 @@ class StreamRenderer:
             name = ''.join(char if char.isprintable() else ' ' for char in event.part.tool_name)
             arguments = tool_arguments_text(event.part.args_as_dict(), max_chars=self.tool_arg_chars)
             self._tool_output.header(event.part.tool_call_id, name=name, argument=arguments)
-
-    def _explore(self, part: ToolCallPart) -> bool:
-        """Add a context-gathering call to the explored group; `False` when it gets its own header.
-
-        A `grep` whose results are shown keeps its header above them.
-        """
-        if part.tool_name not in GATHERING_TOOLS or (part.tool_name == 'grep' and self._grep_output.show_output):
-            return False
-        argument = grep_argument(part) or inspection_argument(part)
-        if argument is None:
-            argument = tool_arguments_text(part.args_as_dict(), max_chars=self.tool_arg_chars).plain
-        self._tool_output.separate()
-        if not self._explored.add(part.tool_name, argument):
-            return False
-        self._tool_output.name_call(part.tool_call_id, f'{part.tool_name} {argument}'.rstrip())
-        return True
 
     async def _render_with_plugins(self, event: AgentStreamEvent) -> bool:
         for renderer in self._renderers:

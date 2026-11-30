@@ -9,10 +9,20 @@ from functools import partial
 from rich.console import Console
 from rich.text import Text
 
+from pydantic_ai import ToolCallPart
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock
 from pydantic_ai_pax.ui.rendering import theme
-from pydantic_ai_pax.ui.rendering.tool_output import EXPAND_HINT, ColorSystemName, color_system, terminal_text
+from pydantic_ai_pax.ui.rendering.grep_output import grep_argument
+from pydantic_ai_pax.ui.rendering.tool_output import (
+    EXPAND_HINT,
+    ColorSystemName,
+    ToolOutput,
+    color_system,
+    inspection_argument,
+    terminal_text,
+    tool_arguments_text,
+)
 
 _FILE, _LISTING, _SEARCH = ('file', 'files'), ('listing', 'listings'), ('search', 'searches')
 _NOUNS: dict[str, tuple[str, str]] = {
@@ -74,17 +84,28 @@ class ExploredGroup:
     Elsewhere nothing could expand it, so `add` declines and each call keeps its own header.
     """
 
-    def __init__(self, console: Console) -> None:
-        """Group calls printed to `console`."""
-        self.console = console
+    def __init__(self, tool_output: ToolOutput) -> None:
+        """Group calls printed to `tool_output`'s console, which pays a header's blank line and names failed calls."""
+        self.tool_output = tool_output
+        self.console = tool_output.console
         self._block: MarkdownBlock | None = None
         self._surface: PromptSurface | None = None
 
-    def add(self, name: str, argument: str) -> bool:
-        """Add a call to the open group, or start one; `False` when the console is not the live prompt."""
+    def add(self, part: ToolCallPart, *, grep_shown: bool, arg_chars: int) -> bool:
+        """Add a gathering call to the open group, or start one; `False` when the call keeps its own header.
+
+        A `grep` whose results are shown (`grep_shown`) keeps its header above them. Arguments that do not
+        validate are listed as `tool_arguments_text` would, values clipped to `arg_chars`.
+        """
         surface = self.console.file
-        if not (self.console.is_terminal and isinstance(surface, PromptSurface)):
+        gathering = part.tool_name in GATHERING_TOOLS and not (part.tool_name == 'grep' and grep_shown)
+        if not (gathering and self.console.is_terminal and isinstance(surface, PromptSurface)):
             return False
+        argument = grep_argument(part) or inspection_argument(part)
+        if argument is None:
+            argument = tool_arguments_text(part.args_as_dict(), max_chars=arg_chars).plain
+        self.tool_output.separate()
+        self.tool_output.name_call(part.tool_call_id, f'{part.tool_name} {argument}'.rstrip())
         if surface is not self._surface:
             # The terminal shows another session now; the group stays in the transcript it started in.
             self.close()
@@ -96,7 +117,7 @@ class ExploredGroup:
                 expanded=partial(render, expanded=True),
             )
             self._surface = surface
-        self._block.extend(call_source(name, argument))
+        self._block.extend(call_source(part.tool_name, argument))
         return True
 
     def close(self) -> None:
