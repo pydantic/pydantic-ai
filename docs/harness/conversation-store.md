@@ -128,8 +128,8 @@ On a connection:
 - A save or delete runs in a savepoint, so a [`ConversationConflict`][pydantic_ai.conversation_store.ConversationConflict] undoes only what that call wrote and your transaction stays
   usable. With asyncpg, open the transaction with `connection.transaction()`: it refuses to open a savepoint in one
   started with a `BEGIN` statement.
-- Calls on the connection take turns, since it runs one statement at a time. Don't use it yourself while a call is
-  running.
+- A store's calls take turns on the connection, since it runs one statement at a time. Don't use the connection
+  yourself, or through a second store, while a call is running.
 - `PostgresConversationStore` holds the locks on the histories a save or delete touches until your transaction
   ends, and other saves of those conversations wait for them, so keep the transaction short.
 - Tables created on first use belong to your transaction too: they are rolled back with it, and until it ends
