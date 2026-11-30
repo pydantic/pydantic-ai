@@ -313,7 +313,7 @@ Guard exceptions propagate as-is: raise `InputBlocked`, `OutputBlocked`, `ToolBl
 
 ## Tool calls
 
-`InputGuardrail` screens only the user prompt, so tool arguments and results pass unchecked without a `ToolGuardrail`. Its `guard` sees the validated arguments before the tool runs; `result_guard` sees the return value before the model does.
+`InputGuardrail` screens only the user prompt, on a run's first model request, so tool arguments and results pass unchecked without a `ToolGuardrail`. A `ToolGuardrail`'s `guard` sees the validated arguments before the tool runs; `result_guard` sees the return value before the model does.
 
 `result_guard` also screens the message of a `ModelRetry` or `ToolFailed` raised while the tool runs, including inside `CodeMode`, since that text reaches the model; a screened failure stays a failure. A `ToolGuardrail` `retry` verdict is the guard's own instruction and is not screened.
 

@@ -313,10 +313,11 @@ While attached, the session refuses new service-worker registrations, and
 Playwright leaves the browser's download and emulation settings as they are.
 Documents loaded before attachment can register a service worker until they
 navigate, and keep the page APIs the session removes under an enforced policy
-(see [Egress and SSRF](#egress-and-ssrf)). Connections opened before attachment,
-and WebSockets opened later through a `WebSocket` constructor that earlier script
-kept, bypass the guards. Worker requests go through the guards unless
-`PLAYWRIGHT_DISABLE_SERVICE_WORKER_NETWORK` is set.
+(see [Egress and SSRF](#egress-and-ssrf)). Workers registered before attachment
+stay usable; their requests go through the guards only while Playwright routes
+service-worker traffic, which `PLAYWRIGHT_DISABLE_SERVICE_WORKER_NETWORK` turns
+off. Connections opened before attachment, and WebSockets opened later through a
+`WebSocket` constructor that earlier script kept, bypass the guards.
 
 ### Provisioning a browser per run
 
