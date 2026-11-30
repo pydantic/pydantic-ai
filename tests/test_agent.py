@@ -6756,7 +6756,7 @@ async def test_agent_name_already_set():
     assert my_agent.name == 'fig_tree'
 
 
-def test_agent_name_set_by_another_thread():
+def test_infer_name_keeps_name_already_set():
     """`_infer_name` keeps a name another thread's run set after this run's entry point found the agent unnamed.
 
     Naming the agent at construction stands in for the other thread. Not a public-API test: the race needs
