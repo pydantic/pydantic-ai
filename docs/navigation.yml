@@ -651,7 +651,6 @@ navigation:
         slug: "guides/extensibility"
         aliases:
           - "extensibility"
-
   - section: "Tools & Toolsets"
     slug: ""
     contents:
@@ -695,7 +694,6 @@ navigation:
         slug: "tools-toolsets/third-party-tools"
         aliases:
           - "third-party-tools"
-
   - section: "Harness SDK"
     slug: ""
     contents:
@@ -710,7 +708,6 @@ navigation:
       - page: "Researcher"
         path: "harness/researcher.md"
         slug: "harness/researcher"
-
   - section: "Pax TUI"
     slug: ""
     contents:
@@ -724,7 +721,6 @@ navigation:
         slug: "integrations/cli"
         aliases:
           - "cli"
-
   - section: "Interfaces"
     slug: ""
     contents:
@@ -759,7 +755,6 @@ navigation:
       - page: "ACP"
         path: "harness/acp.md"
         slug: "harness/acp"
-
   - section: "Realtime (speech-to-speech)"
     slug: ""
     contents:
@@ -813,7 +808,6 @@ navigation:
       - page: "ElevenLabs"
         path: "realtime/elevenlabs.md"
         slug: "realtime/elevenlabs"
-
   - section: "MCP"
     slug: ""
     contents:
@@ -828,7 +822,6 @@ navigation:
       - page: "Server"
         path: "mcp/server.md"
         slug: "mcp/server"
-
   - section: "Production"
     slug: ""
     contents:
@@ -906,7 +899,6 @@ navigation:
           - page: "Building a Backend"
             path: "durable_execution/backends.md"
             slug: "capabilities/durable_execution/backends"
-
   - section: "Pydantic Evals SDK"
     slug: ""
     contents:
@@ -993,7 +985,6 @@ navigation:
       - page: "Simple Validation"
         path: "evals/examples/simple-validation.md"
         slug: "evals/examples/simple-validation"
-
   - section: "Pydantic Graph SDK"
     slug: ""
     contents:
@@ -1026,7 +1017,6 @@ navigation:
           - page: "Parallel Execution"
             path: "graph/builder/parallel.md"
             slug: "graph/builder/parallel"
-
   - section: "Examples"
     slug: ""
     contents:
