@@ -63,6 +63,12 @@ model to rerun the original tool: a `[truncated: ...]` marker ends with
 `[summary of N chars of output; rerun the original tool for the full output]`. A capped query says
 where to continue ([Querying a spill](#querying-a-spill)).
 
+`Truncate` and `Summarize`, and a `Spill` that falls back to one of them, also set
+[`complete=False`](../tools-advanced.md#partial-tool-results) on the result, so the
+`ToolReturnPart` in history records that data was left out and the model sees the standard
+incomplete-result note after the marker. A spill that succeeds keeps all the data, so it leaves
+`complete` as the tool set it.
+
 ## Usage
 
 Construct an `Agent` with `ToolOutputLimits()` in its `capabilities`. With no arguments it

@@ -1529,6 +1529,17 @@ class ToolReturn(_RecordsContentFiles, Generic[_ToolReturnValueT]):
     metadata: Any = None
     """Additional data accessible by the application but not sent to the LLM."""
 
+    complete: bool | None = None
+    """Whether `return_value` holds all the data the tool could return, when the tool knows.
+
+    Set it to `False` when the tool knowingly returns partial data, like a capped number of rows, one page of
+    several, or what it had when it timed out. The model is then told, with a short fixed note after the
+    result, that the result is incomplete. `None`, the default, means the tool doesn't say, and `True` that
+    the data is all there; neither adds anything to what the model sees.
+
+    Copied to [`ToolReturnPart.complete`][pydantic_ai.messages.ToolReturnPart.complete].
+    """
+
     tools: list[str] | None = None
     """Names of deferred tools made available by this tool call.
 
@@ -2458,6 +2469,27 @@ def _tool_result_provenance_tags(tool_name: str, tool_call_id: str, file_identif
     return frame_tags(TOOL_RESULT_TAG, tool_name=tool_name, tool_call_id=tool_call_id, file_id=file_identifier)
 
 
+_INCOMPLETE_RESULT_NOTE: Final = "[This result is incomplete: it doesn't contain all the data the tool could return.]"
+"""What the model sees after a tool result whose `complete` is `False`. Fixed text, so the request stays cache-stable."""
+
+
+def _incomplete_note(part: BaseToolReturnPart[Any, Any]) -> str | None:
+    """The note to show the model after `part`'s result, or `None`: only a successful result the tool said is partial gets one.
+
+    An errored result is about the failure, not the data, so it gets none.
+    """
+    if isinstance(part, ToolReturnPart) and part.complete is False and part.outcome not in ERROR_OUTCOMES:
+        return _INCOMPLETE_RESULT_NOTE
+    return None
+
+
+def _with_incomplete_note(part: BaseToolReturnPart[Any, Any], text: str) -> str:
+    """`text` with `part`'s incomplete note after it, if it has one."""
+    if (note := _incomplete_note(part)) is None:
+        return text
+    return f'{text}\n\n{note}' if text else note
+
+
 @dataclass(repr=False)
 class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co]):
     """Base class for tool return parts.
@@ -2663,7 +2695,10 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
                 else tool_return_ta.dump_python(items, mode='json', by_alias=True)
             ]
 
-        return self._serialize_content_items(items, mode)
+        serialized = self._serialize_content_items(items, mode)
+        if (note := _incomplete_note(self)) is not None:
+            serialized.append(note)
+        return serialized
 
     @staticmethod
     def _serialize_content_items(
@@ -2705,7 +2740,7 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
 
         if wrap_if_error and self.outcome in ERROR_OUTCOMES:
             return tool_return_ta.dump_json({'error': self._error_value(value, response)}).decode()
-        return response
+        return _with_incomplete_note(self, response)
 
     def _error_value(self, value: Any, response: str) -> Any:
         """What the `{"error": ...}` wrapper holds: the rendered text, or a retry's structured data as is.
@@ -2733,9 +2768,13 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
         if wrap_if_error and self.outcome in ERROR_OUTCOMES:
             return {'error': self._error_value(value, self.model_response_str(wrap_if_error=False))}
 
+        note = _incomplete_note(self)
         if value is None:
-            return {}
+            return {} if note is None else {'note': note}
         json_content = tool_return_ta.dump_python(value, mode='json', by_alias=True)
+        if note is not None:
+            # The note goes beside the result rather than into it, so it can't clash with the tool's own keys.
+            return {RETURN_VALUE_KEY: json_content, 'note': note}
         if _utils.is_str_dict(json_content):
             return json_content
         else:
@@ -2801,11 +2840,11 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
             file_references = [f'See file {file.identifier}.' for file in files]
             return tool_return_ta.dump_json([error, *file_references]).decode(), file_content
         if was_list:
-            return _tool_return_items_json(tool_content_parts), file_content
+            return _with_incomplete_note(self, _tool_return_items_json(tool_content_parts)), file_content
         # Content that isn't a list but has a file is that one file, so its 'See file ...' reference is the whole text.
         [reference] = tool_content_parts
         assert isinstance(reference, str)
-        return reference, file_content
+        return _with_incomplete_note(self, reference), file_content
 
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         part = _otel_messages.ToolCallResponsePart(
@@ -2844,6 +2883,18 @@ class ToolReturnPart(BaseToolReturnPart[ContentT_co, MetadataT_co]):
 
     Metadata for your code only: it is never sent to the model, so it doesn't change the request or
     the provider's prompt cache.
+    """
+
+    complete: bool | None = None
+    """Whether `content` holds all the data the tool could return: `False` when the tool said it returned
+    partial data, `True` when it said the data is all there, and `None` when it didn't say.
+
+    When it's `False` and the call succeeded, the model sees a short fixed note after the result saying the
+    result is incomplete, the same on every provider. `None` and `True` add nothing. Not to be confused with
+    a [`ModelResponse.state`][pydantic_ai.messages.ModelResponse.state] of `'incomplete'`, which is about a
+    response still streaming, not about the data in a tool result.
+
+    Set from [`ToolReturn.complete`][pydantic_ai.messages.ToolReturn.complete].
     """
 
     part_kind: Literal['tool-return'] = 'tool-return'

@@ -136,6 +136,15 @@ class _Unit:
     suffix: str
 
 
+def _dropped_data(replacement: object | None, handle: str | None) -> bool:
+    """Whether a reduction dropped data the model can't read back, which makes the result incomplete.
+
+    A replacement without a spill handle came from `Truncate` or `Summarize` (or a fallback to them);
+    a spill keeps all the data behind its handle.
+    """
+    return replacement is not None and handle is None
+
+
 @dataclass
 class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     """Reduce oversized tool returns when they are produced, persisting the reduction.
@@ -401,15 +410,18 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             return original
 
         metadata: object
+        complete: bool | None
         if isinstance(result, ToolReturn):
             return_value: ToolReturnContent = result.return_value
             content = result.content
             metadata = result.metadata
+            complete = result.complete
             wrapped = True
         else:
             return_value = result
             content = None
             metadata = None
+            complete = None
             wrapped = False
 
         if isinstance(return_value, BaseException):
@@ -428,11 +440,15 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         if new_value is None and content_text is None:
             return original
 
+        if _dropped_data(new_value, value_handle) or _dropped_data(content_text, content_handle):
+            complete = False
+
         return self._assemble(
             wrapped=wrapped,
             return_value=return_value,
             content=content,
             metadata=metadata,
+            complete=complete,
             new_value=new_value,
             value_handle=value_handle,
             value_bytes=value_bytes,
@@ -472,6 +488,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         return_value: ToolReturnContent,
         content: str | Sequence[UserContent] | None,
         metadata: object,
+        complete: bool | None,
         new_value: object | None,
         value_handle: str | None,
         value_bytes: int,
@@ -487,6 +504,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
                 return_value=new_value if new_value is not None else return_value,
                 content=content_text if content_text is not None else content,
                 metadata=new_metadata,
+                complete=complete,
             )
             return wrapped_out
 
@@ -496,7 +514,9 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
                 return_value=new_value, metadata=_with_handles(None, value_handle, value_bytes)
             )
             return spilled_out
-        return new_value
+        # Without a spill, a plain result was truncated or summarized.
+        reduced_out: ToolReturn[object] = ToolReturn(return_value=new_value, complete=complete)
+        return reduced_out
 
     def _make_unit(self, value: ToolReturnContent, *, tool_name: str, suffix: str) -> _Unit:
         """Pre-render a value into the text / bytes the reduction pipeline needs."""

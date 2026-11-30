@@ -415,6 +415,32 @@ async def test_tool_return_files_follow_profile(
     )
 
 
+async def test_incomplete_tool_return_with_fallback_files_gets_one_note(
+    mock_model: GoogleInteractionsModel, mock_google: MockGoogle, allow_model_requests: None
+):
+    """A partial result whose files go out of band gets the incomplete note once, not again on its file references."""
+    provider = mock_model.provider
+    assert provider is not None
+    model = GoogleInteractionsModel(
+        mock_model.model_name,
+        provider=provider,
+        profile=GoogleModelProfile(google_supported_mime_types_in_tool_returns=('image/jpeg',)),
+    )
+    pdf = BinaryContent(b'pdf', media_type='application/pdf')
+    part = ToolReturnPart('get_file', ['found', pdf], tool_call_id='call', complete=False)
+    await model_request(model, [ModelRequest(parts=[part])])
+    assert mock_google.requests[-1]['input'][0]['result'] == snapshot(
+        [
+            {'type': 'text', 'text': 'found'},
+            {
+                'type': 'text',
+                'text': "[This result is incomplete: it doesn't contain all the data the tool could return.]",
+            },
+            {'type': 'text', 'text': '["See file ce9f44."]'},
+        ]
+    )
+
+
 async def test_history_edits_are_sent(
     mock_model: GoogleInteractionsModel, mock_google: MockGoogle, allow_model_requests: None
 ):
