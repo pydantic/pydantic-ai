@@ -47,7 +47,7 @@ from pydantic_ai import (
     UserError,
     UserPromptPart,
 )
-from pydantic_ai.capabilities import HandleDeferredToolCalls, IncludeToolReturnSchemas, PrepareTools
+from pydantic_ai.capabilities import Capability, HandleDeferredToolCalls, IncludeToolReturnSchemas, PrepareTools
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -5779,6 +5779,26 @@ def test_tool_annotations_via_function_toolset_decorators():
     )
 
 
+def test_tool_annotations_via_capability_decorators():
+    """`annotations` on `Capability.tool` / `.tool_plain` reaches the `ToolDefinition`.
+
+    Capability decorators forward to their own `FunctionToolset`, so they need their own coverage too.
+    """
+    capability = Capability[None]()
+
+    @capability.tool(annotations=ToolAnnotations(read_only=True))
+    def ctx_tool(ctx: RunContext[None], x: int) -> int:
+        return x  # pragma: no cover
+
+    @capability.tool_plain(annotations=ToolAnnotations(long_running=True))
+    def plain_tool(x: int) -> int:
+        return x  # pragma: no cover
+
+    tools = capability._function_toolset.tools
+    assert tools['ctx_tool'].tool_def.annotations == ToolAnnotations(read_only=True)
+    assert tools['plain_tool'].tool_def.annotations == ToolAnnotations(long_running=True)
+
+
 def test_tool_annotations_serialization_round_trip():
     """`ToolDefinition` round-trips through JSON both with and without annotations (additive, back-compat)."""
     ta = TypeAdapter(ToolDefinition)
@@ -5808,12 +5828,16 @@ def test_tool_annotations_do_not_leak_to_wire():
     openai = pytest.importorskip('pydantic_ai.models.openai')
     from pydantic_ai.providers.openai import OpenAIProvider
 
-    model = openai.OpenAIChatModel('gpt-4o', provider=OpenAIProvider(api_key='x'))
-
     base = ToolDefinition(name='t', description='d', parameters_json_schema={'type': 'object', 'properties': {}})
     annotated = replace(base, annotations=ToolAnnotations(read_only=True, destructive=True, long_running=True))
 
-    assert model._map_tool_definition(annotated, {}) == model._map_tool_definition(base, {})
+    chat = openai.OpenAIChatModel('gpt-4o', provider=OpenAIProvider(api_key='x'))
+    assert chat._map_tool_definition(annotated, {}) == chat._map_tool_definition(base, {})
+
+    responses = openai.OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(api_key='x'))
+    assert responses._map_tool_definition(annotated, visibility='visible') == responses._map_tool_definition(
+        base, visibility='visible'
+    )
 
 
 # endregion

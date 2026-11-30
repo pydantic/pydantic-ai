@@ -533,8 +533,7 @@ a small set of behavior hints mirroring the [MCP `ToolAnnotations`](https://mode
 - `long_running`: the tool typically takes seconds or more to complete. MCP has no equivalent, so tools from an MCP server never set it.
 
 ```python {title="tool_annotations.py"}
-from pydantic_ai import Agent
-from pydantic_ai.tools import ToolAnnotations
+from pydantic_ai import Agent, ToolAnnotations
 
 agent = Agent('{{ openai:medium }}')
 

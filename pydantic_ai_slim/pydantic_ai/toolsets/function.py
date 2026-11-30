@@ -689,11 +689,11 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
         defer_loading: bool | None = None,
         metadata: dict[str, Any] | None = None,
         tool_kind: ToolKindLike | None = None,
-        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         include_return_schema: bool | None = None,
         durable: bool | None = None,
         ui_visibility: ToolUIVisibility | None = None,
+        annotations: ToolAnnotations | None = None,
     ) -> Tool[AgentDepsT]:
         """Add a function as a tool to the toolset.
 
@@ -743,8 +743,6 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
-            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
-                what the tool does to the world. These are hints, not guarantees, and are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Defaults to None (no timeout).
             include_return_schema: Whether to include the return schema in the tool definition sent to the model.
@@ -755,6 +753,8 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             ui_visibility: What a [UI adapter](../ui/overview.md#tool-visibility) sends a client for this tool's calls
                 and returns: `'public'`, `'redacted'` or `'private'`.
                 If `None`, the default value is determined by the toolset.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
+                what the tool does to the world. These are hints, not guarantees, and are not sent to the model.
         """
         if docstring_format is None:
             docstring_format = self.docstring_format
