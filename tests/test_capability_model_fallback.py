@@ -3978,8 +3978,8 @@ async def test_every_pass_failing_raises_the_group_of_every_pass():
     assert 1.5 <= delays[1] <= 3.0
 
 
-async def test_a_pass_waits_for_the_longest_retry_after_of_the_pass_before():
-    """A `retry_after` longer than the backoff is waited out, up to `max_delay`."""
+async def test_a_pass_waits_for_the_shortest_retry_after_of_the_pass_before():
+    """A `retry_after` longer than the backoff is waited out: the shortest one, so the first model to recover is tried."""
     calls: list[str] = []
     agent = Agent(
         _fails_then_answers('a', 1, calls, retry_after=3),
@@ -3987,16 +3987,35 @@ async def test_a_pass_waits_for_the_longest_retry_after_of_the_pass_before():
     )
     async with _recorded_sleeps() as delays:
         assert (await agent.run('x')).output == 'a answered'
-    assert delays == [7]
+    assert delays == [3]
 
-    calls.clear()
+
+async def test_a_retry_after_above_max_delay_is_not_waited_for():
+    """As `RetryOnModelErrors` doesn't retry it, a model asking for more than `max_delay` doesn't set the pass's wait."""
+    calls: list[str] = []
     agent = Agent(
         _fails_then_answers('a', 1, calls, retry_after=60),
-        capabilities=[ModelFallback(_fails_then_answers('b', 1, calls), passes=2, max_delay=10)],
+        capabilities=[
+            ModelFallback(_fails_then_answers('b', 1, calls, retry_after=5), passes=2, initial_delay=0, max_delay=10)
+        ],
     )
     async with _recorded_sleeps() as delays:
         assert (await agent.run('x')).output == 'a answered'
-    assert delays == [10]
+    assert delays == [5]
+
+
+async def test_no_pass_is_started_when_every_model_asks_for_more_than_max_delay():
+    """No model can recover in time, so the group is raised instead of waiting `max_delay` for nothing."""
+    calls: list[str] = []
+    agent = Agent(
+        _fails_then_answers('a', 1, calls, retry_after=60),
+        capabilities=[ModelFallback(_fails_then_answers('b', 1, calls, retry_after=90), passes=2, max_delay=10)],
+    )
+    async with _recorded_sleeps() as delays:
+        with pytest.raises(FallbackExceptionGroup):
+            await agent.run('x')
+    assert delays == []
+    assert calls == ['a', 'b']
 
 
 async def test_only_the_last_pass_s_retry_after_counts():
