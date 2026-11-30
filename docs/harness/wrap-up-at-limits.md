@@ -9,6 +9,24 @@ End a run with a final answer when a [usage limit](../agent.md#usage-limits) wou
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
+```mermaid
+sequenceDiagram
+    participant App
+    participant Agent
+    participant WUL as WrapUpAtLimits
+    participant Model
+
+    App->>Agent: run() with usage_limits
+    Agent->>Model: model request
+    Model-->>Agent: response
+    Agent->>WUL: hook before next request
+    WUL->>WUL: limit projected to be exceeded
+    WUL->>Agent: mark final request
+    Agent->>Model: final request (last allowed)
+    Model-->>Agent: wrapped-up answer
+    Agent-->>App: run completes with final output
+```
+
 ## Usage
 
 ```bash
