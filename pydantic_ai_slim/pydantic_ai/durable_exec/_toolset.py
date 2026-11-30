@@ -550,16 +550,20 @@ async def apply_unit_side_effects(ctx: RunContext[Any], effects: UnitSideEffects
     Called with the result of every unit that records them, on the first run and on every replay alike, so
     the run sees the same messages and events either way. Messages are queued first, then events, each in
     the order the unit made them, before the unit's result is returned or raised: a tool that enqueues and
-    then raises `ModelRetry` still delivers its message, as it would outside durable execution. Both go
-    through `ctx` as the unit's own calls would have, so a message is held to the calling capability's
-    authority and an event gets its capability attribution.
+    then raises `ModelRetry` still delivers its message, as it would outside durable execution. A message
+    goes through `ctx` as the unit's own call would have, so it's held to the calling capability's
+    authority. An event the unit already checked and attributed is published as it is; one from a context
+    rebuilt outside the run is checked and attributed through `ctx` first.
     """
     if effects is None:
         return
     for pending in effects.enqueued:
         ctx._queue_pending(pending)  # pyright: ignore[reportPrivateUsage]
     for event in effects.emitted:
-        await ctx.emit(event)
+        if effects.events_attributed:
+            await ctx._publish_event(event)  # pyright: ignore[reportPrivateUsage]
+        else:
+            await ctx.emit(event)
 
 
 def unwrap_tool_call_result(result: CallToolResult) -> Any:

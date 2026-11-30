@@ -1082,8 +1082,6 @@ class RunContext(Generic[RunContextAgentDepsT]):
             UserError: If this `RunContext` isn't backed by a running agent's event stream, or the event
                 family doesn't belong to the current emitter.
         """
-        if self._record_in_durable_unit(event):
-            return event
         if self._event_stream_buffer is None:
             raise UserError(
                 '`emit` is only available during an agent run (from tools, capability hooks, or '
@@ -1116,23 +1114,37 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # Attribution is stamped on the event in place (never on a copy): listeners of an immediately dispatched
         # decision event mutate the dispatched object, and the emitter must be able to read those
         # decisions off its own reference as well as off the returned one.
+        if self._record_in_durable_unit(event, attributed=True):
+            return event
         await self._publish_event(event)
         return event
 
-    def _record_in_durable_unit(self, event: _messages.CustomEvent | _messages.CapabilityEvent) -> bool:
-        """Record an emitted event in the result of the durable unit running now, returning whether it did.
+    def _record_in_durable_unit(
+        self, event: _messages.CustomEvent | _messages.CapabilityEvent, *, attributed: bool
+    ) -> bool:
+        """Record an event emitted through a durable unit's own context in the unit's result, returning whether it did.
 
-        The container emits it again when it gets the result, on the first run and on every replay alike, so it
-        reaches the run's event stream exactly once per recorded result. An event dispatched immediately isn't
+        The container publishes it when it gets the result, on the first run and on every replay alike, so it
+        reaches the run's event stream once per recorded result. Only the unit's own guarded context records: a
+        sub-agent run inside the unit emits into its own stream as before. An event dispatched immediately isn't
         recorded: its listeners have to decide before `emit` returns, which a recording can't wait for.
+
+        `attributed` says whether `emit` already checked the event against its emitter and stamped its capability,
+        which a context rebuilt outside the run can't do; the container does it then.
         """
         effects = recorded_unit_side_effects()
-        if effects is None or (isinstance(event, _messages.CapabilityEvent) and event.event_dispatch == 'immediate'):
+        if (
+            effects is None
+            or not isinstance(self.pending_messages, EnqueueGuard)
+            or (isinstance(event, _messages.CapabilityEvent) and event.event_dispatch == 'immediate')
+        ):
             return False
         if event.tool_call_id is None and self.tool_call_id is not None:
             event.tool_call_id = self.tool_call_id
             event.tool_name = self.tool_name
         effects.emitted.append(event)
+        if not attributed:
+            effects.events_attributed = False
         return True
 
     async def _publish_event(self, event: _messages.AgentStreamEvent) -> None:

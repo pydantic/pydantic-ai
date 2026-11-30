@@ -41,7 +41,11 @@ from ..tools import ObjectJsonSchema, ToolDefinition
 from ..usage import RequestUsage
 from . import ModelRequestParameters, StreamedResponse
 from ._in_memory_batch import InMemoryBatchModel
-from .function import _estimate_response_part_tokens, _estimate_string_tokens, _estimate_usage  # pyright: ignore[reportPrivateUsage]
+from .function import (  # pyright: ignore[reportPrivateUsage]
+    _estimate_response_part_tokens,
+    _estimate_string_tokens,
+    _estimate_usage,
+)
 
 
 @dataclass

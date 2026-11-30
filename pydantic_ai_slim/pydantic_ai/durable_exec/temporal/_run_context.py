@@ -53,7 +53,7 @@ class TemporalRunContext(DurableRunContext[AgentDepsT]):
         raise: raising beats silently dropping them. Events emitted workflow-side (e.g. from capability hooks) work as
         usual.
         """
-        if self._record_in_durable_unit(event):
+        if self._record_in_durable_unit(event, attributed=False):
             return event
         raise UserError(
             'Emitting events inside a Temporal activity is only supported from a tool call or a capability '

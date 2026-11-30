@@ -574,6 +574,12 @@ class UnitSideEffects:
     )
     """Events from `ctx.emit()`, in the order they were emitted."""
 
+    events_attributed: Annotated[bool, Field(exclude_if=lambda attributed: attributed)] = True
+    """Whether `emit` checked each event against its emitter and stamped its capability inside the unit.
+
+    A unit whose context was rebuilt outside the run can't, so the container does it when it emits them.
+    """
+
     def __bool__(self) -> bool:
         return bool(self.enqueued or self.emitted)
 

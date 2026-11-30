@@ -276,7 +276,7 @@ class DurableRunContext(RunContext[AgentDepsT]):
         effects records the event, and the container emits it when it gets the result. Elsewhere, and for an
         event dispatched immediately, raising beats silently dropping the event.
         """
-        if self._record_in_durable_unit(event):
+        if self._record_in_durable_unit(event, attributed=False):
             return event
         raise UserError(
             'Emitting events inside a durable unit that runs outside the run is only supported from a tool call or '

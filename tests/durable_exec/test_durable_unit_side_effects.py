@@ -30,6 +30,7 @@ from pydantic_ai.durable_exec._toolset import (
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    CapabilityEvent,
     CustomEvent,
     FunctionToolResultEvent,
     ModelMessage,
@@ -300,6 +301,7 @@ async def test_temporal_payload_converter_round_trips_side_effects():
             tool_call_id='call-1',
             tool_name='sync_files',
             pending_messages=EnqueueGuard('activity', 'workflow'),
+            _event_stream_buffer=[],
         )
         ctx.enqueue('Sync finished.')
         await ctx.emit(SyncProgress(done=1, total=1))
@@ -314,6 +316,57 @@ async def test_temporal_payload_converter_round_trips_side_effects():
     assert decoded.side_effects.emitted == [
         SyncProgress(done=1, total=1, tool_call_id='call-1', tool_name='sync_files')
     ]
+
+
+async def test_sub_agent_inside_a_carried_unit_keeps_its_own_events():
+    """Only the unit's own context records: a sub-agent run inside the tool emits into its own stream, as before."""
+    journal: dict[tuple[str, int], object] = {}
+    sub_agent = Agent(TestModel(), name='sub')
+
+    @sub_agent.tool
+    async def report(ctx: RunContext[None]) -> str:
+        await ctx.emit(SyncProgress(done=1, total=1))
+        return 'reported'
+
+    sub_events: list[AgentStreamEvent] = []
+
+    agent = Agent(TestModel(), name='parent', capabilities=[JournalDurability(journal)])
+
+    @agent.tool_plain
+    async def delegate() -> str:
+        async with sub_agent.run_stream_events('Report') as stream:
+            async for event in stream:
+                if not isinstance(event, AgentRunResultEvent):
+                    sub_events.append(event)
+        return 'delegated'
+
+    async with agent.run_stream_events('Delegate') as stream:
+        parent_events = [event async for event in stream]
+
+    assert [event.tool_name for event in sub_events if isinstance(event, SyncProgress)] == ['report']
+    assert not any(isinstance(event, SyncProgress) for event in parent_events)
+    [tool_payload] = [payload for (name, _), payload in journal.items() if 'call_tool' in name]
+    assert JSON_CODEC.load(CallToolResult, tool_payload).side_effects is None
+
+
+async def test_misattributed_event_is_refused_inside_the_unit():
+    """`emit` checks the event against its emitter inside the unit, so a misuse fails the call, not a replay."""
+    journal: dict[tuple[str, int], object] = {}
+    agent = Agent(TestModel(), name='misuse', capabilities=[JournalDurability(journal)])
+
+    @agent.tool
+    async def announce(ctx: RunContext[None]) -> str:
+        await ctx.emit(_SyncCheckpoint())
+        return 'announced'  # pragma: no cover
+
+    with pytest.raises(UserError, match='Capability events belong to capabilities'):
+        await agent.run('Announce')
+    assert not any('call_tool' in name for name, _ in journal)
+
+
+@dataclass(kw_only=True)
+class _SyncCheckpoint(CapabilityEvent, namespace='durable_unit_side_effects', name='checkpoint'):
+    pass
 
 
 def test_guard_still_raises_where_no_result_carries_the_message():

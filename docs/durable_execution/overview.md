@@ -44,15 +44,15 @@ Harness workspace capabilities such as `Coder`, `Shell`, and `FileSystem` also r
 
 ## Enqueueing and emitting from a durable unit
 
-A tool call and a capability's [durable operation](../capabilities/custom.md#durable-capability-operations) each run in a durable unit. The unit's recorded result carries what it enqueued with [`ctx.enqueue()`][pydantic_ai.tools.RunContext.enqueue] and emitted with [`ctx.emit()`][pydantic_ai.tools.RunContext.emit]. Code in the workflow queues those messages and emits those events when the unit completes. It does this on the first run and again on every replay, so a replayed run sees the same messages and events as the run that recorded them. A message a tool enqueues still goes next to that tool's result.
+When an engine runs a tool call or a capability's [durable operation](../capabilities/custom.md#durable-capability-operations) in a durable unit, the unit's recorded result carries what it enqueued with [`ctx.enqueue()`][pydantic_ai.tools.RunContext.enqueue] and emitted with [`ctx.emit()`][pydantic_ai.tools.RunContext.emit]. Code in the workflow queues those messages and emits those events when the unit completes. It does this on the first run and again on every replay, so a replayed run sees the same messages and events as the run that recorded them. A message a tool enqueues still goes next to that tool's result. A tool that runs in workflow code doesn't need this: for example, a DBOS function tool, or a tool with `durable=False` (see below). Its calls reach the run directly.
 
 This has three consequences:
 
 - An event emitted inside a unit reaches the event stream when the unit completes, not while it runs, on every engine. It still arrives before the tool's result.
-- Only the attempt the engine records counts. Messages and events from an attempt that failed and was retried are dropped with it.
+- Only a unit whose result the engine records counts. If an attempt fails, its messages and events are dropped with it. That includes a durable operation that raises, and a tool that raises an error other than a control-flow exception like [`ModelRetry`][pydantic_ai.exceptions.ModelRetry]. A sub-agent run inside a unit keeps its own messages and events, as it would outside durable execution.
 - An event whose class is dispatched immediately (`dispatch='immediate'`) can't wait for the unit to complete, because its listeners have to answer before `emit` returns. Inside a unit, it isn't recorded: it's delivered live on engines whose units run in the run's own process, and refused on the others.
 
-Other durable units, such as an `event_stream_handler`'s or a model request's, don't carry messages. Calling `ctx.enqueue()` inside them raises a [`UserError`][pydantic_ai.exceptions.UserError]. So do [`ctx.dequeue()`][pydantic_ai.tools.RunContext.dequeue] and [`ctx.set_enqueue_priority()`][pydantic_ai.tools.RunContext.set_enqueue_priority] inside any durable unit.
+Other durable units don't carry messages. These include an `event_stream_handler`'s unit, a model request's unit, and the units of the deprecated `DBOSAgent` and `PrefectAgent` wrappers. Calling `ctx.enqueue()` inside them raises a [`UserError`][pydantic_ai.exceptions.UserError]. So do [`ctx.dequeue()`][pydantic_ai.tools.RunContext.dequeue] and [`ctx.set_enqueue_priority()`][pydantic_ai.tools.RunContext.set_enqueue_priority] inside any durable unit.
 
 ## Running a tool outside the durable unit
 

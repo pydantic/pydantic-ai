@@ -6,7 +6,10 @@ from typing import Literal, overload
 from pydantic_ai import ModelProfile
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles import merge_profile
-from pydantic_ai.profiles.deepseek import _DEEPSEEK_V4_PATTERN, deepseek_model_profile  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.profiles.deepseek import (  # pyright: ignore[reportPrivateUsage]
+    _DEEPSEEK_V4_PATTERN,
+    deepseek_model_profile,
+)
 from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer, OpenAIModelProfile
 
 try:
