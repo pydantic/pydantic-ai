@@ -45,6 +45,14 @@ Read [Upgrade notes](references/UPGRADE.md). In short: check every compatibility
 
 Some of what the repository builds by hand isn't a missed feature but a gap in Pydantic AI: something it doesn't do, does wrongly, or documents where nobody finds it. The Pydantic AI team wants to hear about these, and the user is welcome to send them. Collect them as you go:
 
+### Learn pass: what the repository had to build
+
+The passes above ask what replaces the repository's code today. This pass asks the opposite: what did the repository have to build because Pydantic AI doesn't do it (yet), and what would most Pydantic AI users want upstream? Most feedback comes from here.
+
+1. Search comments across the whole repository, not only next to imports, for `workaround`, `hack`, `until upstream`, `pydantic-ai bug`, `pydantic_ai`, `upstream` and `TODO`, and every version pin or cap with its comment. Read each hit that concerns Pydantic AI.
+2. Search the repository's own issues and pull requests, open and closed, for `pydantic-ai`, `pydantic_ai` and `pydantic ai` (read-only, for example `gh search issues --repo <owner>/<repo> pydantic-ai` and `gh search prs --repo <owner>/<repo> pydantic-ai`). They name bugs it hit and features it waited for.
+3. For each component the repository built around the framework (a capability, toolset, model wrapper, history processor, runner or store), find the closest module in Pydantic AI or Pydantic AI Harness at the latest release (`https://github.com/pydantic/pydantic-ai/tree/v<latest pydantic-ai-slim>`), read both, and list what theirs does that ours doesn't. Each difference most users would want is a missing feature; one only this application needs is not.
+
 - **Missing feature:** a workaround with no built-in replacement in the latest release, or one the built-in covers only in part (say which part).
 - **Bug:** code that works around a Pydantic AI bug, such as a version pin with a comment explaining it or a patched method. Check that the bug is still in the latest release before listing it.
 - **Private API:** each private attribute, method or module the repository uses, since it means the public API lacks something.
