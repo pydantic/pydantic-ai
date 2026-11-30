@@ -1,14 +1,15 @@
 """Tests for `XaiModel` sending a prompt-cache routing key as `x-grok-conv-id` gRPC metadata.
 
-The xAI SDK sets gRPC metadata per client only, so `XaiModel` wraps the SDK's private `Chat._stub`. These tests run the
-real SDK `Chat` against a recording stub, so they fail if a new `xai-sdk` stops sending requests through `Chat._stub`.
+The xAI SDK sets gRPC metadata per client only, so `XaiProvider` builds a client per key. These tests build real
+`xai_sdk.AsyncClient`s whose chat stub records the metadata of the client each request went out on.
 """
 
 from __future__ import annotations as _annotations
 
 import re
+import weakref
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, cast
 
 import pytest
@@ -16,20 +17,17 @@ import pytest
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import NativeTool
 from pydantic_ai.native_tools import WebSearchTool
+from pydantic_ai.providers import Provider
 
 from ...conftest import try_import
-from ..mock_xai import MockXai, create_response, create_stream_chunk
+from ..mock_xai import create_response, create_stream_chunk
 
 with try_import() as imports_successful:
-    import xai_sdk
     from xai_sdk import AsyncClient
     from xai_sdk.proto import chat_pb2
 
-    from pydantic_ai.models.xai import (
-        XaiModel,
-        XaiModelSettings,
-        _send_prompt_cache_key,  # pyright: ignore[reportPrivateUsage]
-    )
+    import pydantic_ai.providers.xai as xai_provider_module
+    from pydantic_ai.models.xai import XaiModel, XaiModelSettings
     from pydantic_ai.providers.xai import XaiProvider
 
 
@@ -40,43 +38,63 @@ pytestmark = [
 MODEL_NAME = 'grok-4-fast-non-reasoning'
 CONV_ID = 'x-grok-conv-id'
 
+Metadata = tuple[tuple[str, str], ...]
+
 
 @dataclass
 class RecordingStub:
-    """A gRPC chat stub that records the metadata of each call `Chat.sample()` and `Chat.stream()` make."""
+    """A gRPC chat stub that records, for each call `Chat.sample()` and `Chat.stream()` make, its client's metadata."""
 
-    metadata: list[tuple[tuple[str, str], ...] | None] = field(default_factory=list[tuple[tuple[str, str], ...] | None])
+    client_metadata: Metadata
+    sent: list[Metadata]
 
-    async def GetCompletion(
-        self, request: chat_pb2.GetCompletionsRequest, *, metadata: tuple[tuple[str, str], ...] | None = None
-    ) -> chat_pb2.GetChatCompletionResponse:
-        self.metadata.append(metadata)
+    async def GetCompletion(self, request: chat_pb2.GetCompletionsRequest) -> chat_pb2.GetChatCompletionResponse:
+        self.sent.append(self.client_metadata)
         return create_response(content='ok').proto
 
     def GetCompletionChunk(
-        self, request: chat_pb2.GetCompletionsRequest, *, metadata: tuple[tuple[str, str], ...] | None = None
+        self, request: chat_pb2.GetCompletionsRequest
     ) -> AsyncIterator[chat_pb2.GetChatCompletionChunk]:
-        self.metadata.append(metadata)
+        self.sent.append(self.client_metadata)
 
         async def chunks() -> AsyncIterator[chat_pb2.GetChatCompletionChunk]:
             yield create_stream_chunk(content='ok', finish_reason='stop').proto
 
         return chunks()
 
-    def CompactContext(self, request: Any) -> str:
-        return 'compacted'
+
+def recording_client(sent: list[Metadata], created: list[dict[str, Any]], **kwargs: Any) -> AsyncClient:
+    """A real `xai_sdk.AsyncClient` whose chat stub records the client's metadata instead of sending requests."""
+    created.append(kwargs)
+    client = AsyncClient(**kwargs)
+    client.chat._stub = cast(Any, RecordingStub(kwargs.get('metadata') or (), sent))  # pyright: ignore[reportPrivateUsage]
+    return client
+
+
+@dataclass
+class Clients:
+    """The arguments of each client `XaiProvider` built, and the metadata of the client each request went out on."""
+
+    created: list[dict[str, Any]]
+    sent: list[Metadata]
+
+    def build(self, **kwargs: Any) -> AsyncClient:
+        return recording_client(self.sent, self.created, **kwargs)
 
     def keys(self) -> list[str | None]:
-        """The `x-grok-conv-id` each call sent, or `None` when it sent none."""
-        return [dict(metadata or ()).get(CONV_ID) for metadata in self.metadata]
+        """The `x-grok-conv-id` each request sent, or `None` when it sent none."""
+        return [dict(metadata).get(CONV_ID) for metadata in self.sent]
 
 
-def recording_model(provider: XaiProvider | None = None) -> tuple[XaiModel, RecordingStub]:
-    """An `XaiModel` on a real `xai_sdk.AsyncClient` whose chat stub records calls instead of sending them."""
-    provider = provider or XaiProvider(api_key='test-key')
-    stub = RecordingStub()
-    provider.client.chat._stub = cast(Any, stub)  # pyright: ignore[reportPrivateUsage]
-    return XaiModel(MODEL_NAME, provider=provider), stub
+@pytest.fixture
+def clients(monkeypatch: pytest.MonkeyPatch) -> Clients:
+    clients = Clients(created=[], sent=[])
+    monkeypatch.setattr(xai_provider_module, 'AsyncClient', clients.build)
+    return clients
+
+
+def model(provider: XaiProvider | None = None) -> XaiModel:
+    return XaiModel(MODEL_NAME, provider=provider or XaiProvider(api_key='test-key'))
 
 
 def lookup(city: str) -> str:
@@ -84,153 +102,213 @@ def lookup(city: str) -> str:
     return city  # pragma: no cover
 
 
-async def test_agent_conversations_share_a_derived_key(allow_model_requests: None):
+async def test_agent_conversations_share_a_derived_key(allow_model_requests: None, clients: Clients):
     """Every conversation of an agent sends the same key, derived from its static instructions and tools."""
-    model, stub = recording_model()
-    agent = Agent(model, instructions='You are a travel agent.', tools=[lookup])
+    agent = Agent(model(), instructions='You are a travel agent.', tools=[lookup])
 
     first = await agent.run('Paris?')
     await agent.run('More', message_history=first.all_messages())
     await agent.run('Rome?')
 
-    assert stub.metadata == [((CONV_ID, stub.keys()[0]),)] * 3
-    assert re.fullmatch(r'pai-[0-9a-f]{16}', stub.keys()[0] or '')
+    key = clients.keys()[0]
+    assert re.fullmatch(r'pai-[0-9a-f]{16}', key or '')
+    assert clients.sent == [((CONV_ID, key),)] * 3
+    # One client for the key; the provider's own client isn't needed.
+    assert clients.created == [{'api_key': 'test-key', 'metadata': ((CONV_ID, key),)}]
 
 
-async def test_derived_key_differs_between_agents(allow_model_requests: None):
-    model, stub = recording_model()
+async def test_derived_key_differs_between_agents(allow_model_requests: None, clients: Clients):
+    xai_model = model()
 
-    await Agent(model, instructions='You are a travel agent.').run('Paris?')
-    await Agent(model, instructions='You are a chef.').run('Pasta?')
-    await Agent(model, instructions='You are a travel agent.', tools=[lookup]).run('Paris?')
-    await Agent(model, capabilities=[NativeTool(WebSearchTool())]).run('News?')
-    await Agent(model, instructions='You are a travel agent.').run('Rome?')
+    await Agent(xai_model, instructions='You are a travel agent.').run('Paris?')
+    await Agent(xai_model, instructions='You are a chef.').run('Pasta?')
+    await Agent(xai_model, instructions='You are a travel agent.', tools=[lookup]).run('Paris?')
+    await Agent(xai_model, capabilities=[NativeTool(WebSearchTool())]).run('News?')
+    await Agent(xai_model, instructions='You are a travel agent.').run('Rome?')
 
-    keys = stub.keys()
+    keys = clients.keys()
     assert None not in keys
     assert len({*keys[:4]}) == 4
     assert keys[4] == keys[0]
 
 
-async def test_dynamic_instructions_dont_change_the_key(allow_model_requests: None):
-    model, stub = recording_model()
-    agent = Agent(model, instructions='You are a travel agent.', deps_type=str)
+async def test_system_prompt_alone_derives_a_key(allow_model_requests: None, clients: Clients):
+    """The static system prompt of the conversation's first request is part of the key, also when continuing."""
+    xai_model = model()
+    agent = Agent(xai_model, system_prompt='You are a travel agent.')
+
+    first = await agent.run('Paris?')
+    await agent.run('More', message_history=first.all_messages())
+    await Agent(xai_model, system_prompt='You are a chef.').run('Pasta?')
+
+    keys = clients.keys()
+    assert keys[0] is not None
+    assert keys[1] == keys[0]
+    assert keys[2] is not None and keys[2] != keys[0]
+
+
+async def test_dynamic_prompts_dont_change_the_key(allow_model_requests: None, clients: Clients):
+    agent = Agent(model(), instructions='You are a travel agent.', deps_type=str)
 
     @agent.instructions
     def user_name(ctx: RunContext[str]) -> str:
         return f'The user is {ctx.deps}.'
 
+    @agent.system_prompt(dynamic=True)
+    def user_city(ctx: RunContext[str]) -> str:
+        return f'{ctx.deps} lives in Paris.'
+
     await agent.run('Paris?', deps='Ann')
     await agent.run('Paris?', deps='Bob')
 
-    assert stub.keys()[0] is not None
-    assert stub.keys()[0] == stub.keys()[1]
+    assert clients.keys()[0] is not None
+    assert clients.keys()[0] == clients.keys()[1]
 
 
-async def test_streaming_sends_the_key(allow_model_requests: None):
-    model, stub = recording_model()
-    agent = Agent(model, instructions='You are a travel agent.')
+async def test_streaming_sends_the_key(allow_model_requests: None, clients: Clients):
+    agent = Agent(model(), instructions='You are a travel agent.')
 
     async with agent.run_stream('Paris?') as result:
         assert await result.get_output() == 'ok'
     await agent.run('Paris?')
 
-    assert stub.keys()[0] is not None
-    assert stub.keys()[0] == stub.keys()[1]
+    assert clients.keys()[0] is not None
+    assert clients.keys()[0] == clients.keys()[1]
 
 
-async def test_no_key_without_instructions_or_tools(allow_model_requests: None):
-    """Requests with nothing in common don't share a key."""
-    model, stub = recording_model()
+async def test_no_key_without_a_static_prefix(allow_model_requests: None, clients: Clients):
+    """Requests with nothing in common don't share a key, and go out on the provider's own client."""
+    agent = Agent(model(), deps_type=str)
 
-    await Agent(model).run('Paris?')
+    @agent.system_prompt(dynamic=True)
+    def user_name(ctx: RunContext[str]) -> str:
+        return f'The user is {ctx.deps}.'
 
-    assert stub.metadata == [None]
+    await agent.run('Paris?', deps='Ann')
 
-
-async def test_user_set_key_wins(allow_model_requests: None):
-    model, stub = recording_model()
-    agent = Agent(model, instructions='You are a travel agent.')
-
-    await agent.run('Paris?', model_settings=XaiModelSettings(xai_prompt_cache_key='tenant-a'))
-    await Agent(model).run('Paris?', model_settings=XaiModelSettings(xai_prompt_cache_key='tenant-a'))
-
-    assert stub.keys() == ['tenant-a', 'tenant-a']
+    assert clients.sent == [()]
+    assert clients.created == [{'api_key': 'test-key'}]
 
 
-async def test_key_disabled(allow_model_requests: None):
-    model, stub = recording_model()
-    agent = Agent(model, instructions='You are a travel agent.')
+async def test_user_set_key_wins(allow_model_requests: None, clients: Clients):
+    xai_model = model()
+
+    await Agent(xai_model, instructions='You are a travel agent.').run(
+        'Paris?', model_settings=XaiModelSettings(xai_prompt_cache_key='tenant-a')
+    )
+    await Agent(xai_model).run('Paris?', model_settings=XaiModelSettings(xai_prompt_cache_key='tenant-a'))
+
+    assert clients.keys() == ['tenant-a', 'tenant-a']
+    assert len(clients.created) == 1
+
+
+async def test_key_disabled(allow_model_requests: None, clients: Clients):
+    agent = Agent(model(), instructions='You are a travel agent.')
 
     await agent.run('Paris?', model_settings=XaiModelSettings(xai_prompt_cache_key=False))
 
-    assert stub.metadata == [None]
+    assert clients.sent == [()]
 
 
-async def test_provider_conversation_metadata_wins(allow_model_requests: None):
-    """An `x-grok-conv-id` the provider's client already sends isn't joined by a derived one."""
-    model, stub = recording_model(XaiProvider(api_key='test-key', metadata=(('X-Grok-Conv-Id', 'mine'),)))
-
-    await Agent(model, instructions='You are a travel agent.').run('Paris?')
-
-    assert stub.metadata == [None]
-
-
-async def test_other_provider_metadata_keeps_the_derived_key(allow_model_requests: None):
-    model, stub = recording_model(XaiProvider(api_key='test-key', metadata=(('x-team', 'search'),)))
-
-    await Agent(model, instructions='You are a travel agent.').run('Paris?')
-
-    assert stub.keys()[0] is not None
-
-
-async def test_no_derived_key_for_a_preconfigured_client(allow_model_requests: None):
-    """A pre-configured `xai_client` may send its own `x-grok-conv-id`, which Pydantic AI can't see."""
-    client = AsyncClient(api_key='test-key')
-    stub = RecordingStub()
-    client.chat._stub = cast(Any, stub)  # pyright: ignore[reportPrivateUsage]
-    model = XaiModel(MODEL_NAME, provider=XaiProvider(xai_client=client))
-    agent = Agent(model, instructions='You are a travel agent.')
+async def test_provider_conversation_metadata_wins_over_a_derived_key(allow_model_requests: None, clients: Clients):
+    """An `x-grok-conv-id` the provider's client already sends isn't replaced by a derived key, but is by one set."""
+    agent = Agent(
+        model(XaiProvider(api_key='test-key', metadata=(('x-team', 'search'), ('X-Grok-Conv-Id', 'mine')))),
+        instructions='You are a travel agent.',
+    )
 
     await agent.run('Paris?')
     await agent.run('Paris?', model_settings=XaiModelSettings(xai_prompt_cache_key='tenant-a'))
 
-    assert stub.keys() == [None, 'tenant-a']
+    assert clients.sent == [
+        (('x-team', 'search'), ('X-Grok-Conv-Id', 'mine')),
+        (('x-team', 'search'), (CONV_ID, 'tenant-a')),
+    ]
 
 
-async def test_other_stub_calls_pass_through(allow_model_requests: None):
-    """The wrapped stub forwards the calls it doesn't add metadata to."""
-    model, _ = recording_model()
-    chat = model.client.chat.create(model=MODEL_NAME)
+async def test_keyed_client_keeps_the_provider_settings(allow_model_requests: None, clients: Clients):
+    provider = XaiProvider(api_key='test-key', api_host='xai.example.com', timeout=30, metadata=(('x-team', 'search'),))
 
-    _send_prompt_cache_key(chat, 'key', explicit=True)
-    wrapped_stub: Any = chat._stub  # pyright: ignore[reportPrivateUsage]
-    assert wrapped_stub.CompactContext(None) == 'compacted'
+    await Agent(model(provider), instructions='You are a travel agent.').run('Paris?')
+
+    key = clients.keys()[0]
+    assert key is not None
+    assert clients.created == [
+        {
+            'api_key': 'test-key',
+            'api_host': 'xai.example.com',
+            'timeout': 30,
+            'metadata': (('x-team', 'search'), (CONV_ID, key)),
+        }
+    ]
 
 
-@pytest.mark.parametrize('version', ['2.0.0', '1.20.3', 'dev'])
-async def test_unsupported_sdk_version_falls_back(
-    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch, version: str
-):
-    """On an `xai-sdk` the stub wasn't checked against, requests go out without the key."""
-    monkeypatch.setattr(xai_sdk, '__version__', version)
-    model, stub = recording_model()
-    agent = Agent(model, instructions='You are a travel agent.')
+async def test_preconfigured_client_sends_no_key(allow_model_requests: None):
+    """A pre-configured `xai_client`'s settings, its own `x-grok-conv-id` included, can't be copied to a keyed client."""
+    sent: list[Metadata] = []
+    agent = Agent(
+        model(XaiProvider(xai_client=recording_client(sent, [], api_key='test-key'))),
+        instructions='You are a travel agent.',
+    )
 
     await agent.run('Paris?')
     with pytest.warns(UserWarning, match='`xai_prompt_cache_key` was not sent'):
         result = await agent.run('Paris?', model_settings=XaiModelSettings(xai_prompt_cache_key='tenant-a'))
 
     assert result.output == 'ok'
-    assert stub.metadata == [None, None]
+    assert sent == [(), ()]
 
 
-async def test_unexpected_chat_shape_falls_back(allow_model_requests: None):
-    """A chat without the stub calls the SDK used to make sends no key, and warns only when the user set one."""
-    client = MockXai.create_mock([create_response(content='ok'), create_response(content='ok')])
-    agent = Agent(XaiModel(MODEL_NAME, provider=XaiProvider(xai_client=client)), instructions='You are a travel agent.')
+class OtherProvider(Provider[AsyncClient]):
+    """A provider for `XaiModel` other than `XaiProvider`."""
 
+    def __init__(self, client: AsyncClient) -> None:
+        self._client = client
+
+    @property
+    def name(self) -> str:
+        return 'other'
+
+    @property
+    def base_url(self) -> str:
+        return 'https://api.x.ai/v1'
+
+    @property
+    def client(self) -> AsyncClient:
+        return self._client
+
+
+async def test_other_provider_sends_no_key(allow_model_requests: None):
+    """A provider other than `XaiProvider` can't build a keyed client either."""
+    sent: list[Metadata] = []
+    agent = Agent(
+        XaiModel(MODEL_NAME, provider=OtherProvider(recording_client(sent, [], api_key='test-key'))),
+        instructions='You are a travel agent.',
+    )
+
+    await agent.run('Paris?')
     with pytest.warns(UserWarning, match='`xai_prompt_cache_key` was not sent'):
-        result = await agent.run('Paris?', model_settings=XaiModelSettings(xai_prompt_cache_key='tenant-a'))
-    assert result.output == 'ok'
-    assert (await agent.run('Paris?')).output == 'ok'
+        await agent.run('Paris?', model_settings=XaiModelSettings(xai_prompt_cache_key='tenant-a'))
+
+    assert sent == [(), ()]
+
+
+async def test_keyed_clients_are_reused_and_evicted(clients: Clients, monkeypatch: pytest.MonkeyPatch):
+    """The provider keeps clients for the most recently used keys; an evicted one is released, closing its channel."""
+    monkeypatch.setattr(xai_provider_module, '_MAX_CACHE_KEY_CLIENTS', 2)
+    provider = XaiProvider(api_key='test-key')
+
+    def client_for(key: str) -> AsyncClient:
+        client = provider._client_for_cache_key(key, derived=False)  # pyright: ignore[reportPrivateUsage]
+        assert client is not None
+        return client
+
+    a = client_for('a')
+    evicted = weakref.ref(client_for('b'))
+    assert client_for('a') is a  # `a` is now the most recently used key
+    c = client_for('c')
+
+    assert evicted() is None
+    assert client_for('a') is a
+    assert client_for('c') is c
+    assert [kwargs['metadata'] for kwargs in clients.created] == [((CONV_ID, key),) for key in 'abc']

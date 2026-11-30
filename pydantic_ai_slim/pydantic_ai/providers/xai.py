@@ -2,6 +2,7 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import os
+from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, overload
 
 from pydantic_ai import ModelProfile
@@ -50,6 +51,13 @@ class _LazyAsyncClient:
         return self._client
 
 
+_CACHE_KEY_METADATA = 'x-grok-conv-id'
+"""The gRPC metadata key xAI routes a request to a prompt-cache server by."""
+
+_MAX_CACHE_KEY_CLIENTS = 32
+"""How many prompt-cache keys an `XaiProvider` keeps a client for, each with its own gRPC channel."""
+
+
 class XaiProvider(Provider[AsyncClient]):
     """Provider for xAI API (native xAI SDK)."""
 
@@ -94,14 +102,33 @@ class XaiProvider(Provider[AsyncClient]):
         """
         return self._api_host
 
-    @property
-    def metadata(self) -> tuple[tuple[str, str], ...] | None:
-        """The gRPC `metadata` this provider was configured with, or `None` when it was built from a pre-configured `xai_client`.
+    def _client_for_cache_key(self, key: str, *, derived: bool) -> AsyncClient | None:
+        """A client that sends `key` as `x-grok-conv-id` metadata with every request, for the prompt-cache routing key.
 
-        The gRPC `AsyncClient` doesn't expose its metadata. [`XaiModel`][pydantic_ai.models.xai.XaiModel] reads this
-        to tell whether an `x-grok-conv-id` is already set before it derives a prompt-cache routing key.
+        The xAI SDK only sets gRPC metadata per client, so each key gets a client of its own, built from this provider's
+        settings with any `x-grok-conv-id` in its `metadata` replaced by `key`. The clients for the most recently used
+        keys are kept; an evicted one isn't closed, since a request may still be using it, and gRPC closes its channel
+        once no request holds it.
+
+        Returns `None` when this provider was built from a pre-configured `xai_client`, whose settings it can't copy, or
+        for a `derived` key when the `metadata` already sets an `x-grok-conv-id`, which then takes precedence.
         """
-        return self._metadata
+        if self._lazy_client is None:
+            return None
+        metadata = self._lazy_client._kwargs.get('metadata') or ()
+        other_metadata = tuple((name, value) for name, value in metadata if name.lower() != _CACHE_KEY_METADATA)
+        if derived and len(other_metadata) < len(metadata):
+            return None
+        clients = self._cache_key_clients
+        if (client := clients.get(key)) is not None:
+            clients.move_to_end(key)
+        else:
+            client = clients[key] = _LazyAsyncClient(
+                **{**self._lazy_client._kwargs, 'metadata': (*other_metadata, (_CACHE_KEY_METADATA, key))}
+            )
+            if len(clients) > _MAX_CACHE_KEY_CLIENTS:
+                clients.popitem(last=False)
+        return client.get_client()
 
     @staticmethod
     def model_profile(model_name: str) -> ModelProfile | None:
@@ -147,8 +174,8 @@ class XaiProvider(Provider[AsyncClient]):
                 to every request made through the provider. To route requests to xAI's prompt cache, use the
                 [`xai_prompt_cache_key`][pydantic_ai.models.xai.XaiModelSettings.xai_prompt_cache_key] setting
                 instead, which [`XaiModel`][pydantic_ai.models.xai.XaiModel] sends per request; an `x-grok-conv-id`
-                set here takes precedence over the key `XaiModel` derives by default. Ignored when `xai_client` is
-                passed.
+                set here takes precedence over the key `XaiModel` derives by default, but not over one you set.
+                Ignored when `xai_client` is passed.
             xai_client: An existing `xai_sdk.AsyncClient` to use. This takes precedence over `api_key`, `api_host`,
                 `timeout`, and `metadata`.
         """
@@ -161,9 +188,8 @@ class XaiProvider(Provider[AsyncClient]):
         # `_api_key`, left `None` when a pre-configured `xai_client` was passed: the client takes
         # precedence and the ignored `api_host` argument must not make the realtime model fail.
         self._api_host: str | None = None
-        # Retained so `XaiModel` can leave the prompt-cache routing key to an `x-grok-conv-id` set here. `None` when a
-        # pre-configured `xai_client` was passed, since its metadata isn't exposed.
-        self._metadata: tuple[tuple[str, str], ...] | None = None
+        # Clients that send a prompt-cache routing key, by key, least recently used first.
+        self._cache_key_clients: OrderedDict[str, _LazyAsyncClient] = OrderedDict()
         if xai_client is not None:
             self._client = xai_client
         else:
@@ -175,7 +201,6 @@ class XaiProvider(Provider[AsyncClient]):
                 )
             self._api_key = api_key
             self._api_host = api_host
-            self._metadata = metadata or ()
             client_kwargs: dict[str, str | float | tuple[tuple[str, str], ...]] = {'api_key': api_key}
             if api_host is not None:
                 client_kwargs['api_host'] = api_host
