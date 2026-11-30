@@ -24,9 +24,11 @@ from pydantic_ai_pax import chat
 from pydantic_ai_pax.cli import cli, headless
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, MINIMAL_PLUGINS
+from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, PluginHost, load_plugin
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
+from pydantic_ai_pax.runtime.session_runtime import create_shell
 from tests.pax.own_plugin_fixture import Unbound, port_scan, whois
 
 SCANNER = PluginSettings(id='scanner', factory='tests.pax.own_plugin_fixture:Scanner')
@@ -236,6 +238,28 @@ class TestMinimal:
         _, _, after = text.partition('Enabled ask_user.')
         assert 'ask_user: pydantic_ai_pax.builtin_plugins.ask_user_menu (built-in) (enabled, loaded)' in after
         assert store.plugins() == [], 'a saved copy would outrank the built-in declaration from then on'
+
+    async def test_enabling_a_project_plugin_during_a_limited_launch_approves_it(self, tmp_path: Path) -> None:
+        """`/plugins enable` under `--minimal` approves a project's declaration, never loads it unapproved."""
+        store = SettingsStore(tmp_path / 'config.db')
+        pinned = SCANNER.model_copy(update={'id': 'pinned'})
+        shell = create_shell(
+            Agent(TestModel(call_tools=[])),
+            deps=None,
+            plugins=(),
+            usage_limits=None,
+            console=Console(file=io.StringIO()),
+            settings=None,
+            store=store,
+            builtin_plugins=[ASK_USER],
+            project=ProjectSettings(plugins=(pinned,)),
+            headless=True,
+            only_plugins=frozenset(),
+        )
+        await shell.loader.load_all()
+        await shell.loader.enable('pinned')
+        assert [(saved.id, saved.enabled) for saved in store.plugins()] == [('pinned', True)]
+        await shell.close('exit')
 
     async def test_enabling_a_disabled_plugin_during_a_limited_launch_saves_it(self, tmp_path: Path) -> None:
         store = SettingsStore(tmp_path / 'config.db')

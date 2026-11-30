@@ -859,7 +859,8 @@ class SessionPlugins(Generic[DepsT]):
         _check_not_included(entry)
         _requested('enable', name)
         self._process.allow(name)
-        if not entry.declaration.enabled and self._entry(name).declaration.enabled:
+        # A project's declaration is never loaded this way: only the approval below lets it run, as `-x` refuses it.
+        if name not in self._project and not entry.declaration.enabled and self._entry(name).declaration.enabled:
             # Only a launch limited to `only` held it off, so its own declaration loads and nothing is saved:
             # a saved copy would outrank a built-in or drop-in declaration from then on.
             await self._load_enabled(entry)
