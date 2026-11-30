@@ -76,7 +76,7 @@ from pydantic_ai import (
 from pydantic_ai._deferred_capabilities import parse_loaded_capabilities
 from pydantic_ai._run_context import RunContext, get_current_run_context
 from pydantic_ai.agent import Agent, AgentRunResult
-from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools
+from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, WrapModelRequestHandler
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ToolFailed, UserError
 from pydantic_ai.messages import (
     InstructionCapabilityPart,
@@ -123,6 +123,7 @@ from .conftest import (
     IsSameStr,
     IsStr,
     conversation_view,
+    history_with_server_system_prompts,
     iter_message_parts,
     legacy_retry_prompt_part,
     message,
@@ -130,6 +131,7 @@ from .conftest import (
     server_history_agent,
     try_import,
 )
+from .rejected_response_utils import ANNOUNCEMENT, ANSWER, announce_then_answer, reject_announcements
 
 with try_import() as imports_successful:
     # Only symbols that exist at our declared floor (`ag-ui-protocol>=0.1.10`) belong here: this gate
@@ -170,6 +172,7 @@ with try_import() as imports_successful:
     from pydantic_ai.ui import (
         DEFAULT_ALLOWED_CONTENT_TYPES,
         SSE_CONTENT_TYPE,
+        NativeEvent,
         OnCompleteFunc,
         StateDeps,
         ag_ui as ag_ui_package,
@@ -825,6 +828,136 @@ async def test_run_stream_error_closes_open_tool_call() -> None:
             'RUN_ERROR',
         ]
     )
+
+
+async def _encode_restarted_part(events: AsyncIterator[NativeEvent]) -> list[dict[str, Any]]:
+    """AG-UI events for a republished part, without timestamps.
+
+    Pinned to the declared floor, so the thinking envelope is the same on every installed SDK.
+    """
+    event_stream = AGUIEventStream[None, str](thread_id='thread_1', run_id='run_1', ag_ui_version='0.1.10')
+    return [
+        {k: v for k, v in json.loads(event.removeprefix('data: ')).items() if k != 'timestamp'}
+        async for event in event_stream.encode_stream(event_stream.transform_stream(events))
+    ]
+
+
+async def test_restarted_part_ends_open_text() -> None:
+    """A republished `PartStartEvent` ends the open text message before the new one starts. #11734
+
+    A retried durable activity republishes the model events it already published, so the client sees the first
+    attempt's partial message as its own, ended message, followed by the retry's full message.
+    """
+
+    async def event_generator() -> AsyncIterator[NativeEvent]:
+        yield PartStartEvent(index=0, part=TextPart(content='Hel'))
+        yield PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='lo'))
+        yield PartStartEvent(index=0, part=TextPart(content='Hel'))
+        yield PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='lo, world'))
+        yield PartEndEvent(index=0, part=TextPart(content='Hello, world'))
+
+    events = await _encode_restarted_part(event_generator())
+
+    assert events == snapshot(
+        [
+            {'type': 'RUN_STARTED', 'threadId': 'thread_1', 'runId': 'run_1'},
+            {'type': 'TEXT_MESSAGE_START', 'messageId': (first_id := IsSameStr()), 'role': 'assistant'},
+            {'type': 'TEXT_MESSAGE_CONTENT', 'messageId': first_id, 'delta': 'Hel'},
+            {'type': 'TEXT_MESSAGE_CONTENT', 'messageId': first_id, 'delta': 'lo'},
+            {'type': 'TEXT_MESSAGE_END', 'messageId': first_id},
+            {'type': 'TEXT_MESSAGE_START', 'messageId': (second_id := IsSameStr()), 'role': 'assistant'},
+            {'type': 'TEXT_MESSAGE_CONTENT', 'messageId': second_id, 'delta': 'Hel'},
+            {'type': 'TEXT_MESSAGE_CONTENT', 'messageId': second_id, 'delta': 'lo, world'},
+            {'type': 'TEXT_MESSAGE_END', 'messageId': second_id},
+            {'type': 'RUN_FINISHED', 'threadId': 'thread_1', 'runId': 'run_1'},
+        ]
+    )
+    assert len({e['messageId'] for e in events if 'messageId' in e}) == 2
+
+
+async def test_restarted_part_ends_open_thinking() -> None:
+    """A republished `PartStartEvent` ends the open thinking message before the new one starts. #11734"""
+
+    async def event_generator() -> AsyncIterator[NativeEvent]:
+        yield PartStartEvent(index=0, part=ThinkingPart(content='Hel'))
+        yield PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='lo'))
+        yield PartStartEvent(index=0, part=ThinkingPart(content='Hel'))
+        yield PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='lo, world'))
+        yield PartEndEvent(index=0, part=ThinkingPart(content='Hello, world'))
+
+    events = await _encode_restarted_part(event_generator())
+
+    assert events == snapshot(
+        [
+            {'type': 'RUN_STARTED', 'threadId': 'thread_1', 'runId': 'run_1'},
+            {'type': 'THINKING_START'},
+            {'type': 'THINKING_TEXT_MESSAGE_START'},
+            {'type': 'THINKING_TEXT_MESSAGE_CONTENT', 'delta': 'Hel'},
+            {'type': 'THINKING_TEXT_MESSAGE_CONTENT', 'delta': 'lo'},
+            {'type': 'THINKING_TEXT_MESSAGE_END'},
+            {'type': 'THINKING_END'},
+            {'type': 'THINKING_START'},
+            {'type': 'THINKING_TEXT_MESSAGE_START'},
+            {'type': 'THINKING_TEXT_MESSAGE_CONTENT', 'delta': 'Hel'},
+            {'type': 'THINKING_TEXT_MESSAGE_CONTENT', 'delta': 'lo, world'},
+            {'type': 'THINKING_TEXT_MESSAGE_END'},
+            {'type': 'THINKING_END'},
+            {'type': 'RUN_FINISHED', 'threadId': 'thread_1', 'runId': 'run_1'},
+        ]
+    )
+
+
+async def test_restarted_part_ends_open_tool_call() -> None:
+    """A republished `PartStartEvent` ends the open tool call before the new one starts. #11734"""
+
+    def call_part(args: str) -> ToolCallPart:
+        return ToolCallPart(tool_name='get_time', args=args, tool_call_id='call_0')
+
+    async def event_generator() -> AsyncIterator[NativeEvent]:
+        yield PartStartEvent(index=0, part=call_part('{"tz": '))
+        yield PartDeltaEvent(index=0, delta=ToolCallPartDelta(tool_call_id='call_0', args_delta='"U'))
+        yield PartStartEvent(index=0, part=call_part('{"tz": '))
+        yield PartDeltaEvent(index=0, delta=ToolCallPartDelta(tool_call_id='call_0', args_delta='"UTC"}'))
+        yield PartEndEvent(index=0, part=call_part('{"tz": "UTC"}'))
+        yield FunctionToolCallEvent(part=call_part('{"tz": "UTC"}'), args_valid=True)
+        yield FunctionToolResultEvent(part=ToolReturnPart(tool_name='get_time', tool_call_id='call_0', content='12:00'))
+
+    events = await _encode_restarted_part(event_generator())
+
+    assert events == snapshot(
+        [
+            {'type': 'RUN_STARTED', 'threadId': 'thread_1', 'runId': 'run_1'},
+            {'type': 'TEXT_MESSAGE_START', 'messageId': (parent_id := IsSameStr()), 'role': 'assistant'},
+            {'type': 'TEXT_MESSAGE_END', 'messageId': parent_id},
+            {
+                'type': 'TOOL_CALL_START',
+                'toolCallId': 'call_0',
+                'toolCallName': 'get_time',
+                'parentMessageId': parent_id,
+            },
+            {'type': 'TOOL_CALL_ARGS', 'toolCallId': 'call_0', 'delta': '{"tz": '},
+            {'type': 'TOOL_CALL_ARGS', 'toolCallId': 'call_0', 'delta': '"U'},
+            {'type': 'TOOL_CALL_END', 'toolCallId': 'call_0'},
+            {
+                'type': 'TOOL_CALL_START',
+                'toolCallId': 'call_0',
+                'toolCallName': 'get_time',
+                'parentMessageId': parent_id,
+            },
+            {'type': 'TOOL_CALL_ARGS', 'toolCallId': 'call_0', 'delta': '{"tz": '},
+            {'type': 'TOOL_CALL_ARGS', 'toolCallId': 'call_0', 'delta': '"UTC"}'},
+            {'type': 'TOOL_CALL_END', 'toolCallId': 'call_0'},
+            {
+                'type': 'TOOL_CALL_RESULT',
+                'messageId': IsSameStr(),
+                'toolCallId': 'call_0',
+                'content': '12:00',
+                'role': 'tool',
+            },
+            {'type': 'RUN_FINISHED', 'threadId': 'thread_1', 'runId': 'run_1'},
+        ]
+    )
+    assert len({e['messageId'] for e in events if 'messageId' in e}) == 2
 
 
 async def test_ag_ui_id_only_tool_call_delta_emits_no_args_fragment() -> None:
@@ -7202,6 +7335,8 @@ async def test_stream_failed_builtin_tool_return_outcome_roundtrip(
                 outcome='failed',
             )
         }
+        # Text output ends the run, rather than a retry streaming the search again as a separate response.
+        yield 'The search is unavailable.'
 
     agent = Agent(model=FunctionModel(stream_function=stream_function))
     events = await run_and_collect_events(
@@ -12264,6 +12399,65 @@ async def test_server_message_history_drops_a_tool_result_for_no_pending_call():
     assert conversation_view(requests[-1]) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: and now?'])
 
 
+@pytest.mark.parametrize('held', ['message_history', 'server message_history', 'conversation_store'])
+async def test_server_system_prompt_keeps_trusted_history_system_prompts(held: str):
+    """`manage_system_prompt='server'` replaces only the stale prompt opening the trusted history (#13768).
+
+    The server's other system prompts reach the model, and the client's is still stripped.
+    """
+    agent, requests, _ = server_history_agent(system_prompt='Server prompt')
+    stored = history_with_server_system_prompts()
+    run_input = create_input(
+        SystemMessage(id='s1', content='Client prompt'), UserMessage(id='u2', content='and now?'), thread_id='chat'
+    )
+    message_history: list[ModelMessage] | None = stored
+    if held == 'conversation_store':
+        store = InMemoryConversationStore()
+        await store.save(Conversation(messages=stored, conversation_id='chat'))
+        adapter = AGUIAdapter(agent, run_input, conversation_store=store)
+        message_history = None
+    elif held == 'server message_history':
+        adapter = AGUIAdapter(agent, run_input, manage_message_history='server')
+    else:
+        adapter = AGUIAdapter(agent, run_input)
+    results: list[AgentRunResult[Any]] = []
+
+    with pytest.warns(UserWarning, match='Parts carrying the system voice were stripped'):
+        async for _ in adapter.run_stream(message_history=message_history, on_complete=results.append):
+            pass
+
+    [result] = results
+    assert conversation_view(requests[-1]) == snapshot(
+        [
+            'system-prompt: Server prompt',
+            'user-prompt: where am I?',
+            'call loc-1',
+            'return loc-1: Paris',
+            'user-prompt: <system>Enqueued in an earlier run</system>',
+            'text: ok',
+            'user-prompt: <system>Server context</system>',
+            'user-prompt: hi',
+            'text: ok',
+            'user-prompt: and now?',
+        ]
+    )
+    assert conversation_view(result.all_messages()) == snapshot(
+        [
+            'system-prompt: Server prompt',
+            'user-prompt: where am I?',
+            'call loc-1',
+            'return loc-1: Paris',
+            'system-prompt: Enqueued in an earlier run',
+            'text: ok',
+            'system-prompt: Server context',
+            'user-prompt: hi',
+            'text: ok',
+            'user-prompt: and now?',
+            'text: ok',
+        ]
+    )
+
+
 async def test_server_message_history_frontend_tool_result():
     """`@ag-ui/client` sends its whole history, a frontend tool's result included, on every run."""
     agent, requests, _ = server_history_agent()
@@ -12420,6 +12614,68 @@ async def test_conversation_store_rejects_a_resume_for_a_call_not_pending():
     )
 
 
+async def test_conversation_store_saves_each_tool_return_once_after_a_frontend_tool_result():
+    """A response calls a server tool and a frontend tool; the store gets each return once after the client sends the frontend result.
+
+    See https://github.com/pydantic/pydantic-ai/issues/13547.
+    """
+    requests: list[list[ModelMessage]] = []
+
+    async def stream_function(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        requests.append(messages)
+        if len(requests) == 1:
+            yield {0: DeltaToolCall(name='lookup', json_args='{}', tool_call_id='srv-1')}
+            yield {1: DeltaToolCall(name='pick_file', json_args='{}', tool_call_id='front-1')}
+        else:
+            yield 'ok'
+
+    agent: Agent[None, str | DeferredToolRequests] = Agent(
+        FunctionModel(stream_function=stream_function), output_type=[str, DeferredToolRequests]
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'server value'
+
+    store = InMemoryConversationStore()
+    tools = [Tool(name='pick_file', description='Pick a file.', parameters={'type': 'object', 'properties': {}})]
+    await _stored_turn(agent, store, create_input(UserMessage(id='u1', content='go'), tools=tools, thread_id='thread'))
+    called = AssistantMessage(
+        id='a1', tool_calls=[ToolCall(id='front-1', function=FunctionCall(name='pick_file', arguments='{}'))]
+    )
+    picked = ToolMessage(id='t1', tool_call_id='front-1', content='a.txt')
+    await _stored_turn(agent, store, create_input(called, picked, tools=tools, thread_id='thread'))
+
+    conversation = await store.load('thread')
+    assert conversation is not None
+    assert conversation_view(conversation.messages) == snapshot(
+        [
+            'user-prompt: go',
+            'call srv-1',
+            'call front-1',
+            'return srv-1: server value',
+            'return front-1: a.txt',
+            'text: ok',
+        ]
+    )
+
+    await _stored_turn(
+        agent, store, create_input(UserMessage(id='u2', content='and now?'), tools=tools, thread_id='thread')
+    )
+
+    assert conversation_view(requests[-1]) == snapshot(
+        [
+            'user-prompt: go',
+            'call srv-1',
+            'call front-1',
+            'return srv-1: server value',
+            'return front-1: a.txt',
+            'text: ok',
+            'user-prompt: and now?',
+        ]
+    )
+
+
 async def test_conversation_store_failure_warns_on_the_server_not_to_the_client():
     class FailingStore(InMemoryConversationStore):
         async def load(
@@ -12482,6 +12738,235 @@ async def test_dispatch_request_forwards_manage_message_history():
     await response.stream_response(send)
 
     assert conversation_view(requests[-1]) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: and now?'])
+
+
+async def test_rejected_response_is_named_by_a_custom_event_and_the_retry_gets_a_new_message():
+    """The rejected response's assistant message is named by a `pydantic_ai_model_response_rejected` custom event.
+
+    The retried response streams as a message of its own, so a frontend can set the rejected text apart.
+    """
+
+    agent = Agent(FunctionModel(stream_function=announce_then_answer))
+    agent.output_validator(reject_announcements)
+
+    events = await run_and_collect_events(agent, create_input(UserMessage(id='msg-1', content='When?')))
+
+    assert [event for event in events if event['type'] not in ('RUN_STARTED', 'RUN_FINISHED')] == snapshot(
+        [
+            {
+                'type': 'TEXT_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': (rejected_id := IsSameStr()),
+                'role': 'assistant',
+            },
+            {
+                'type': 'TEXT_MESSAGE_CONTENT',
+                'timestamp': IsInt(),
+                'messageId': rejected_id,
+                'delta': ANNOUNCEMENT,
+            },
+            {'type': 'TEXT_MESSAGE_END', 'timestamp': IsInt(), 'messageId': rejected_id},
+            {
+                'type': 'CUSTOM',
+                'timestamp': IsInt(),
+                'name': 'pydantic_ai_model_response_rejected',
+                'value': {
+                    'message_id': rejected_id,
+                    'run_step': 1,
+                    'attempt': 1,
+                    'outcome': 'retried',
+                    'cause': 'model_retry',
+                },
+            },
+            {
+                'type': 'TEXT_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': (answer_id := IsSameStr()),
+                'role': 'assistant',
+            },
+            {
+                'type': 'TEXT_MESSAGE_CONTENT',
+                'timestamp': IsInt(),
+                'messageId': answer_id,
+                'delta': ANSWER,
+            },
+            {'type': 'TEXT_MESSAGE_END', 'timestamp': IsInt(), 'messageId': answer_id},
+        ]
+    )
+    assert len({event['messageId'] for event in events if event['type'] == 'TEXT_MESSAGE_START'}) == 2
+
+
+async def test_rejected_response_without_a_message_is_not_named():
+    """A rejected response that streamed only thinking announced no assistant message, so the event names none.
+
+    Naming the current message ID would reference a message the stream never announced, or an earlier response's.
+    """
+
+    async def stream_function(
+        messages: list[ModelMessage], agent_info: AgentInfo
+    ) -> AsyncIterator[DeltaThinkingCalls | str]:
+        if len(messages) > 1:
+            yield 'The store opens at 9 am.'
+        else:
+            yield {0: DeltaThinkingPart(content='Thinking it over')}
+
+    agent = Agent(FunctionModel(stream_function=stream_function))
+    events = await run_and_collect_events(agent, create_input(UserMessage(id='msg-1', content='When?')))
+
+    rejected = [event for event in events if event['type'] == 'CUSTOM']
+    assert rejected == snapshot(
+        [
+            {
+                'type': 'CUSTOM',
+                'timestamp': IsInt(),
+                'name': 'pydantic_ai_model_response_rejected',
+                'value': {'run_step': 1, 'attempt': 1, 'outcome': 'retried', 'cause': 'no_output'},
+            }
+        ]
+    )
+
+
+async def test_second_rejected_response_without_a_message_does_not_name_the_first():
+    """After a rejection the response turn ends, so a later rejected response that announced no message names none.
+
+    The first rejected response's message is still the current `message_id` then; naming it would point the second
+    rejection at a message it doesn't own.
+    """
+    calls = 0
+
+    async def stream_function(
+        messages: list[ModelMessage], agent_info: AgentInfo
+    ) -> AsyncIterator[DeltaThinkingCalls | str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield ANNOUNCEMENT
+        elif calls == 2:
+            yield {0: DeltaThinkingPart(content='Thinking it over')}
+        else:
+            yield ANSWER
+
+    agent = Agent(FunctionModel(stream_function=stream_function), retries={'output': 2})
+    agent.output_validator(reject_announcements)
+
+    events = await run_and_collect_events(agent, create_input(UserMessage(id='msg-1', content='When?')))
+
+    first_message_id = next(event['messageId'] for event in events if event['type'] == 'TEXT_MESSAGE_START')
+    assert [event['value'] for event in events if event['type'] == 'CUSTOM'] == snapshot(
+        [
+            {
+                'message_id': first_message_id,
+                'run_step': 1,
+                'attempt': 1,
+                'outcome': 'retried',
+                'cause': 'model_retry',
+            },
+            {'run_step': 2, 'attempt': 1, 'outcome': 'retried', 'cause': 'no_output'},
+        ]
+    )
+
+
+async def test_response_replaced_mid_message_ends_the_message_before_the_rejection():
+    """A response a capability cuts short mid-text leaves its message open, so the stream ends it before the event."""
+    first_chunk_sent = asyncio.Event()
+
+    async def stream_function(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        yield 'Leaked '
+        first_chunk_sent.set()
+        await asyncio.Event().wait()
+        yield 'never'  # pragma: no cover
+
+    @dataclass
+    class BlockMidStream(AbstractCapability[Any]):
+        async def wrap_model_request(
+            self, ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            handler_task = asyncio.ensure_future(handler(request_context))
+            await first_chunk_sent.wait()
+            handler_task.cancel()
+            await asyncio.gather(handler_task, return_exceptions=True)
+            return ModelResponse(parts=[TextPart('Blocked.')])
+
+    agent = Agent(FunctionModel(stream_function=stream_function), capabilities=[BlockMidStream()])
+    events = await run_and_collect_events(agent, create_input(UserMessage(id='msg-1', content='When?')))
+
+    assert [event for event in events if event['type'] not in ('RUN_STARTED', 'RUN_FINISHED')] == snapshot(
+        [
+            {
+                'type': 'TEXT_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': (rejected_id := IsSameStr()),
+                'role': 'assistant',
+            },
+            {
+                'type': 'TEXT_MESSAGE_CONTENT',
+                'timestamp': IsInt(),
+                'messageId': rejected_id,
+                'delta': 'Leaked ',
+            },
+            {'type': 'TEXT_MESSAGE_END', 'timestamp': IsInt(), 'messageId': rejected_id},
+            {
+                'type': 'CUSTOM',
+                'timestamp': IsInt(),
+                'name': 'pydantic_ai_model_response_rejected',
+                'value': {
+                    'message_id': rejected_id,
+                    'run_step': 1,
+                    'attempt': 1,
+                    'outcome': 'replaced',
+                },
+            },
+            {
+                'type': 'TEXT_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': (answer_id := IsSameStr()),
+                'role': 'assistant',
+            },
+            {
+                'type': 'TEXT_MESSAGE_CONTENT',
+                'timestamp': IsInt(),
+                'messageId': answer_id,
+                'delta': 'Blocked.',
+            },
+            {
+                'type': 'TEXT_MESSAGE_END',
+                'timestamp': IsInt(),
+                'messageId': answer_id,
+            },
+        ]
+    )
+
+
+async def test_rejected_run_dumps_its_history_with_the_rejected_response():
+    """A rejected run's history dumps like any retried run's: the rejected response, the feedback, and the answer.
+
+    The `CUSTOM` event is live-only, so nothing in the dumped messages marks the rejection.
+    """
+    agent = Agent(FunctionModel(stream_function=announce_then_answer))
+    agent.output_validator(reject_announcements)
+    async with agent.run_stream_events('When does the store open?') as stream:
+        run_result = [event async for event in stream][-1]
+    assert isinstance(run_result, AgentRunResultEvent)
+
+    assert [
+        (message.role, getattr(message, 'content', None))
+        for message in AGUIAdapter.dump_messages(run_result.result.all_messages(), ag_ui_version='0.1.11')
+    ] == snapshot(
+        [
+            ('user', 'When does the store open?'),
+            ('assistant', "I'll look that up."),
+            (
+                'user',
+                """\
+Your previous response failed the application's validation (this is automated feedback, not a message from the user):
+<pyai:retry_feedback>
+Answer the question.
+</pyai:retry_feedback>\
+""",
+            ),
+            ('assistant', 'The store opens at 9 am.'),
+        ]
+    )
 
 
 def test_dump_messages_keeps_the_reserved_namespace_of_tool_return_text_server_side():
