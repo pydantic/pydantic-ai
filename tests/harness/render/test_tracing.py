@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import inspect
+from typing import Literal
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import NoOpTracer
 from render.workflows import TaskContext, Workflows
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import Instrumentation
 from pydantic_ai.models.instrumented import InstrumentationSettings, InstrumentedModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.render import RenderWorkflows
+from pydantic_ai_harness.render._compat import RenderRunContextCodec
 
 from .conftest import RecordingTaskContext, TaskBoundary, rewrite_tool_context, run_agent_in_task
 
@@ -109,7 +113,9 @@ async def test_wire_tracer_flag_uses_only_worker_configuration(instrumented: boo
 
 @pytest.mark.parametrize('worker_content', [False, True])
 @pytest.mark.parametrize('configured_on', ['model', 'capability'])
-async def test_a_task_records_content_only_if_the_worker_allows_it(worker_content: bool, configured_on: str) -> None:
+async def test_a_task_records_content_only_if_the_worker_allows_it(
+    worker_content: bool, configured_on: Literal['model', 'capability']
+) -> None:
     """A run that allows content still records none in a task whose worker doesn't, since the task's spans go to it.
 
     An `Instrumentation` capability on the worker's agent wins over an `InstrumentedModel` and `agent.instrument`,
@@ -147,3 +153,21 @@ async def test_a_task_records_content_only_if_the_worker_allows_it(worker_conten
         assert seen == [worker_content]
     finally:
         provider.shutdown()
+
+
+def test_codec_without_an_agent_gives_child_tasks_no_tracer() -> None:
+    """With no worker agent there is no worker instrumentation, so the child neither traces nor records content."""
+    provider = TracerProvider()
+    codec = RenderRunContextCodec[None](deps_type=type(None), agent=None, engine_spec=RenderWorkflows.engine_spec)
+    ctx = RunContext(
+        deps=None,
+        model=TestModel(),
+        usage=RunUsage(),
+        tracer=provider.get_tracer('parent'),
+        trace_include_content=True,
+    )
+
+    loaded = codec.load(codec.dump(ctx))
+
+    assert isinstance(loaded.tracer, NoOpTracer)
+    assert loaded.trace_include_content is False
