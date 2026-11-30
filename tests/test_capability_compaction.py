@@ -1094,6 +1094,7 @@ async def test_resumed_request_kept_by_compaction_stays_out_of_new_messages(rein
     assert (record.messages_before, record.messages_after) == {2: (3, 4), 3: (5, 4)}[compacted_step]
     # Everything after the resumed request is new, the summary included.
     assert result.new_messages() == RESUMED_RUN_COMPACTION_NEW_MESSAGES[compacted_step]
+    assert result.all_messages()[0].parts[-1] == UserPromptPart('Original prompt', timestamp=IsDatetime())
 
 
 async def test_request_compaction_needs_a_run():

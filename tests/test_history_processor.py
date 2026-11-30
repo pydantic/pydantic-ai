@@ -2458,7 +2458,10 @@ async def test_resumed_tool_loop_excludes_resumed_request_when_a_processor_remov
     result = await agent.run(message_history=message_history)
 
     # Only the messages after the resumed request are new, an inserted one included.
-    assert result.new_messages() == RESUMED_TOOL_LOOP_NEW_MESSAGES[change]
+    new_messages = result.new_messages()
+    assert new_messages == RESUMED_TOOL_LOOP_NEW_MESSAGES[change]
+    resumed_request = result.all_messages()[-len(new_messages) - 1]
+    assert resumed_request.parts[-1] == UserPromptPart(content='Original prompt', timestamp=IsDatetime())
 
 
 @pytest.mark.parametrize('history_end', ['empty', 'response'])

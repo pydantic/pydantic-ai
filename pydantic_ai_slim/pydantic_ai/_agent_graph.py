@@ -4502,8 +4502,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         A rebuild on this step, like system-prompt reinjection's, replaces the request with a new object, which
         later steps could otherwise only find by its position, and a position only follows changes ahead of it.
         """
-        # On this step the pinned position is the history's last message, and the history only grows after it's
-        # pinned, so a non-zero index is always one past the request located by identity, value or position.
+        # On this step the pinned position is the last message the before-chain left, and only `'asap'` content is
+        # added after it, so a non-zero index is always one past the request located by identity, value or position.
         index = ctx.deps.new_message_index
         if (
             self.is_resuming_without_prompt
