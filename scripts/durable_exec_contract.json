@@ -3606,14 +3606,15 @@
     },
     "FallbackExceptionGroup": {
       "engines": [
+        "durable_exec",
         "temporal"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/__init__.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_toolset.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_non_retryable.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/__init__.py::<module>"
       ]
     },
     "ModelAPIError": {
@@ -3891,15 +3892,13 @@
     },
     "SuspendedResponseExpired": {
       "engines": [
-        "prefect",
-        "temporal"
+        "durable_exec"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_toolset.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_toolset.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_non_retryable.py::<module>"
       ]
     },
     "ToolFailed": {
@@ -3928,16 +3927,15 @@
     },
     "UnexpectedModelBehavior": {
       "engines": [
-        "prefect",
+        "durable_exec",
         "temporal"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_toolset.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model_errors.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_toolset.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_non_retryable.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model_errors.py::<module>"
       ]
     },
     "UnsupportedSettingWarning": {
@@ -3953,15 +3951,13 @@
     },
     "UsageLimitExceeded": {
       "engines": [
-        "prefect",
-        "temporal"
+        "durable_exec"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_toolset.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_toolset.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_non_retryable.py::<module>"
       ]
     },
     "UserError": {
@@ -3981,6 +3977,7 @@
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_non_retryable.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_runtime_toolsets.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_spec.py::<module>",
@@ -8363,17 +8360,14 @@
     },
     "WorkspaceOutputLimitError": {
       "engines": [
-        "durable_exec",
-        "prefect",
-        "temporal"
+        "durable_exec"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_toolset.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_toolset.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_non_retryable.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::<module>"
       ]
     },
     "WorkspaceOutputLimitError.limit": {
@@ -8414,32 +8408,26 @@
     },
     "WorkspaceReadOnlyError": {
       "engines": [
-        "durable_exec",
-        "prefect",
-        "temporal"
+        "durable_exec"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_toolset.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_toolset.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_non_retryable.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::<module>"
       ]
     },
     "WorkspaceTimeoutError": {
       "engines": [
-        "durable_exec",
-        "prefect",
-        "temporal"
+        "durable_exec"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_toolset.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_toolset.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_non_retryable.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::<module>"
       ]
     },
     "WorkspaceTimeoutError.stderr": {
@@ -8468,17 +8456,14 @@
     },
     "WorkspaceUnavailableError": {
       "engines": [
-        "durable_exec",
-        "prefect",
-        "temporal"
+        "durable_exec"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_toolset.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_toolset.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_non_retryable.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::<module>"
       ]
     }
   },

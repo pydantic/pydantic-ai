@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any, Literal, Required, Self, cast, get_type_h
 
 import anyio
 from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
-from pydantic.errors import PydanticUserError
 from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError, ApplicationError
@@ -18,6 +17,7 @@ from temporalio.workflow import ActivityConfig, ChildWorkflowConfig
 from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
+from pydantic_ai.durable_exec._non_retryable import NON_RETRYABLE_ERRORS
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     DurableToolsetBase,
@@ -26,21 +26,9 @@ from pydantic_ai.durable_exec._toolset import (
     unwrap_tool_call_result,
     wrap_tool_call_result,
 )
-from pydantic_ai.exceptions import (
-    FallbackExceptionGroup,
-    SuspendedResponseExpired,
-    UnexpectedModelBehavior,
-    UsageLimitExceeded,
-    UserError,
-)
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets._dynamic import DynamicToolset
-from pydantic_ai.workspaces import (
-    WorkspaceOutputLimitError,
-    WorkspaceReadOnlyError,
-    WorkspaceTimeoutError,
-    WorkspaceUnavailableError,
-)
 
 from ._run_context import TemporalRunContext
 
@@ -168,25 +156,6 @@ class, and any other converter falls back to the class name -- so as `PydanticAI
 preserves a custom `failure_converter_class`, a user who supplies one that doesn't special-case it loses
 both this guard and the non-retryable entry below. The core-stamped name has no such dependency.
 """
-
-
-NON_RETRYABLE_ERRORS: tuple[type[Exception], ...] = (
-    UserError,
-    PydanticUserError,
-    UnexpectedModelBehavior,
-    FallbackExceptionGroup,
-    # Every attempt of an activity or tool child workflow checks the limit against the usage it was started with.
-    UsageLimitExceeded,
-    # Every attempt looks up the same suspended job, which the provider no longer has.
-    SuspendedResponseExpired,
-    # A retry cannot fix a workspace timeout, output flood, read-only refusal, or lost environment;
-    # restarting a command could repeat its already-completed side effects.
-    WorkspaceTimeoutError,
-    WorkspaceOutputLimitError,
-    WorkspaceReadOnlyError,
-    WorkspaceUnavailableError,
-)
-"""The errors a retry can't fix, which `with_non_retryable_errors` adds to a retry policy, subclasses included."""
 
 
 def with_non_retryable_errors(retry_policy: RetryPolicy | None) -> RetryPolicy:

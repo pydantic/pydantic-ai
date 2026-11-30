@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import Any
 
 from pydantic import ValidationError
@@ -13,7 +14,8 @@ from pydantic_ai.durable_exec import (
     RoleBasedOperationConfig,
 )
 
-from .._retry_after import MINIMUM_RETRY_AFTER_CAP, MODEL_OPERATION_IDS, step_waiting_retry_after
+from .._non_retryable import step_recording_non_retryable
+from .._retry_after import MINIMUM_RETRY_AFTER_CAP, MODEL_OPERATION_IDS, Step, step_waiting_retry_after
 from ._context import current_task_steps
 
 # pgtask steps take no per-operation options.
@@ -60,16 +62,17 @@ class PGTaskOperationBackend(JournalCallableOperationBackend[None]):
         del cache_key, config
         steps = current_task_steps()
         assert steps is not None
+        step: Step = steps.step
         if isinstance(operation_id, MODEL_OPERATION_IDS):
             # The task's `retry_delay` is set where its handler is registered, out of reach here, so a wait is
             # capped at a minute. Each model request waits at most as many times as the task has attempts left
             # after the current one.
-            return await step_waiting_retry_after(
-                name,
-                body,
+            step = partial(
+                step_waiting_retry_after,
                 step=steps.step,
                 sleep=steps.sleep_for,
                 max_waits=steps.task.max_attempts - steps.task.attempt,
                 maximum=MINIMUM_RETRY_AFTER_CAP,
             )
-        return await steps.step(name, body)
+        # pgtask retries a task, not a step, whatever the error, so a step that a retry can't fix records its failure.
+        return await step_recording_non_retryable(name, body, step=step)
