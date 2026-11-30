@@ -543,6 +543,12 @@ CASES: dict[str, CapabilityCase] = {
             _check_summarizing,
         ),
         build=lambda _: SummarizingCompaction(TestModel(), max_messages=6, keep_messages=2),
+        calls=Calls.of(CALLS['SummarizingCompaction'], moves_cache_prefix=COMPACTION_REWRITES_HISTORY),
+        durable_steps=DurableSteps(
+            dbos=('capability__summarizing_compaction.summarize',),
+            temporal=('toolset__echo__call_tool', 'capability__summarizing_compaction__summarize'),
+            requests=('model.unprompted_request',),
+        ),
     ),
     'ComputerUse': CapabilityCase(
         Combines(
@@ -564,6 +570,8 @@ CASES: dict[str, CapabilityCase] = {
             _check_system_reminders,
         ),
         build=lambda _: SystemReminders(dynamic_reminders=[_time_reminder]),
+        calls=Calls.of(CALLS['SystemReminders']),
+        durable_steps=ECHO_STEPS,
     ),
     'CompactOnRequest': CapabilityCase(
         Combines(
@@ -777,6 +785,8 @@ CASES: dict[str, CapabilityCase] = {
     'ClearToolResults': CapabilityCase(
         Anonymous('several form an escalation ladder, like `TieredCompaction` tiers'),
         build=lambda _: ClearToolResults(max_messages=6, keep_pairs=1),
+        calls=Calls.of(CALLS['ClearToolResults'], moves_cache_prefix=COMPACTION_REWRITES_HISTORY),
+        durable_steps=ECHO_STEPS,
     ),
     'DenyUnanswered': CapabilityCase(Anonymous('a second instance would deny what the first already denied')),
     'DeduplicateFileReads': CapabilityCase(
@@ -905,6 +915,12 @@ CASES: dict[str, CapabilityCase] = {
     'TrajectoryJudge': CapabilityCase(
         Anonymous('each judge independently evaluates and steers the run'),
         build=lambda _: TrajectoryJudge(model=TestModel()),
+        calls=Calls.of(CALLS['TrajectoryJudge']),
+        durable_steps=DurableSteps(
+            dbos=('capability__trajectory_judge.evaluate',),
+            temporal=('toolset__echo__call_tool', 'capability__trajectory_judge__evaluate'),
+            requests=('trajectory_judge.evaluate',),
+        ),
     ),
     'DetectLoops': CapabilityCase(
         Anonymous('only hooks; several detectors with their own thresholds and actions compose')
