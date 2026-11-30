@@ -28,12 +28,12 @@ flowchart TB
     accDescr: For file_system/_toolset.py and shell/_toolset.py, mutmut makes each mutant with one small change, such as a flipped condition, and runs the test suite against the mutated code. A mutant is killed if a test failed and survived if no test failed. Triage each survivor: it is a missing test, so write one that kills it, or an equivalent mutant no test could tell from the original.
     code["file_system/_toolset.py<br/>shell/_toolset.py"]
     subgraph mutmut["mutmut, per mutant"]
-        mutant["mutant<br/>one small change, such<br/>as a flipped condition"]:::external
+        mutant["mutant<br/>one small change, such<br/>as a flipped condition"]
         tests["test suite<br/>runs against<br/>the mutated code"]
     end
     killed["killed"]:::blocked
     survived["survived<br/>triage each one"]
-    missing["missing test<br/>write one that kills it"]:::capability
+    missing["missing test<br/>write one that kills it"]
     equivalent["equivalent mutant<br/>no test could tell it<br/>from the original"]
     code --> mutant
     mutant --> tests
