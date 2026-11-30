@@ -72,7 +72,12 @@ with a `warnings.warn`.
 calls), is reduced the same way: each text attachment is measured and reduced independently
 with the same bands, and a truncation or spill note lands on that attachment. Each attachment
 keeps its `tool_call_id`, `tool_name`, and `capability_id`, so the model still sees which call
-produced it. File attachments pass through unchanged, as files in a return value do.
+produced it. File attachments pass through unchanged, as files in a return value do, and so do
+`StructuredContent` attachments: the bands measure text, and a structured value is kept as it is.
+Because each attachment is reduced on its own, many nested calls that each stay under the band
+can still add up to a large result. To bound them at the source, scope the capability to the
+nested tools (with `tool_filter`, or by leaving it unset) so each nested call is reduced as it
+returns.
 
 ### `ToolReturn.metadata` is preserved
 
@@ -454,8 +459,8 @@ replay.
 - A large `ToolReturn.content` is reduced with the same bands as `return_value`; non-text
   content that overflows is left unreduced with a warning.
 - Each text item in `ToolReturn.attachments` is reduced with the same bands, independently,
-  with its truncation or spill note on that attachment and its attribution kept; file
-  attachments pass through.
+  with its truncation or spill note on that attachment and its attribution kept; file and
+  `StructuredContent` attachments pass through.
 - Multiple oversized returns in one step get distinct handles (keyed per `tool_call_id`);
   retries get distinct handles too (keyed per `retry`), so a retried call never clobbers the
   earlier attempt's spill. A `tool_call_id` is only unique within one response, so a provider

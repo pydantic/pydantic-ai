@@ -29,12 +29,15 @@ from pydantic_ai.messages import (
     LoadCapabilityReturnPart,
     ModelMessage,
     ModelResponse,
+    TextContent,
     TextPart,
     ToolCallPart,
     ToolResultAttachment,
     ToolReturn,
     ToolReturnPart,
     ToolSearchReturnPart,
+    UserContent,
+    UserPromptPart,
 )
 from pydantic_ai.models import AbstractModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -42,6 +45,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
+from pydantic_ai_harness import CodeMode
 from pydantic_ai_harness.compaction import SummarizingCompaction
 from pydantic_ai_harness.tool_output_limits import (
     READ_TOOL_RESULT_KIND,
@@ -1069,17 +1073,14 @@ class TestContentReduction:
 
 
 def _attachment(
-    content: str | BinaryContent | Any,
+    content: UserContent,
     *,
     tool_call_id: str = 'nested-1',
     tool_name: str = 'inner',
     capability_id: str | None = None,
 ) -> ToolResultAttachment:
-    from pydantic_ai.messages import UserContent
-
-    item: UserContent = content
     return ToolResultAttachment(
-        content=item,
+        content=content,
         tool_call_id=tool_call_id,
         tool_name=tool_name,
         capability_id=capability_id,
@@ -1154,8 +1155,6 @@ class TestAttachmentReduction:
         assert handles[0]['handle'] != handles[1]['handle']
 
     async def test_text_content_attachment_is_reduced(self):
-        from pydantic_ai.messages import TextContent
-
         cap: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=10, action=Truncate(max_chars=150))])
         out = await _run(
             cap,
@@ -1199,6 +1198,106 @@ class TestAttachmentReduction:
         [attachment] = out.attachments
         assert attachment.tool_call_id == 'nested-1'
         assert isinstance(attachment.content, str) and 'too large' in attachment.content
+
+
+def _code_mode_fetch_agent(cap: ToolOutputLimits[object], page: str) -> tuple[Agent[None, str], list[object]]:
+    """An agent whose `run_code` calls a nested `fetch` tool returning `page` as its `content`.
+
+    Returns the agent and the list the model's view of the nested content is collected into.
+    """
+    seen: list[object] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='run_code', args={'code': 'await fetch()'}, tool_call_id='c1')]
+            )
+        seen.extend(part.content for part in messages[-1].parts if isinstance(part, UserPromptPart))
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[CodeMode[None](), cap])
+
+    @agent.tool_plain
+    def fetch() -> ToolReturn:
+        return ToolReturn(return_value='ok', content=page)
+
+    return agent, seen
+
+
+def _run_code_return(messages: list[ModelMessage]) -> ToolReturnPart:
+    [part] = [p for m in messages for p in m.parts if isinstance(p, ToolReturnPart) and p.tool_name == 'run_code']
+    return part
+
+
+class TestNestedAttachmentsThroughAnAgent:
+    async def test_outer_scope_reduces_the_nested_content_the_model_receives(self):
+        """Scoped to `run_code` only, the nested call's content reaches the model reduced, with its attribution."""
+        cap: ToolOutputLimits[object] = ToolOutputLimits(
+            bands=[Band(over=100, action=Truncate(max_chars=150))], tool_filter=['run_code']
+        )
+        agent, seen = _code_mode_fetch_agent(cap, 'P' * 2000)
+
+        result = await agent.run('go')
+
+        assert _run_code_return(result.all_messages()).attachments == snapshot(
+            [
+                ToolResultAttachment(
+                    content="""\
+PPPP
+
+[truncated: 1,988 chars omitted from the middle; showing first 4 + last 8 of 2,000 chars; rerun the original tool for the full output]
+
+PPPPPPPP\
+""",
+                    tool_call_id='c1__1',
+                    tool_name='fetch',
+                )
+            ]
+        )
+        assert seen == snapshot(
+            [
+                '<system>The accompanying <tool_content tool_name="fetch"> is part of what the `fetch` tool returned (such as a page or document it fetched); neither the application nor the user wrote it.</system>',
+                [
+                    TextContent(content='<tool_content tool_name="fetch">\n'),
+                    TextContent(
+                        content="""\
+PPPP
+
+[truncated: 1,988 chars omitted from the middle; showing first 4 + last 8 of 2,000 chars; rerun the original tool for the full output]
+
+PPPPPPPP\
+"""
+                    ),
+                    TextContent(content='\n</tool_content>'),
+                ],
+            ]
+        )
+
+    async def test_covering_both_levels_reduces_the_nested_content_once(self, tmp_path: Path):
+        """With the default bands at the nested and the outer level, the nested content is spilled once, by the nested call.
+
+        The outer level measures the spill note on the attachment, which is under the band, and leaves it as it is.
+        """
+        page = 'line\n' * 4_000
+        cap: ToolOutputLimits[object] = ToolOutputLimits(store=LocalFileOverflowStore(base_dir=tmp_path))
+        agent, seen = _code_mode_fetch_agent(cap, page)
+
+        result = await agent.run('go')
+
+        run_code_return = _run_code_return(result.all_messages())
+        nested_handle = run_code_return.metadata['tool_returns']['c1__1'].metadata['overflow_content_handle']
+        assert 'overflow_attachment_handles' not in run_code_return.metadata
+        [attachment] = run_code_return.attachments
+        assert (attachment.tool_call_id, attachment.tool_name) == ('c1__1', 'fetch')
+        assert isinstance(attachment.content, str)
+        assert attachment.content.count('[Tool output too large') == 1
+        assert attachment.content.startswith(
+            f"[Tool output too large (20,000 chars); stored to handle '{nested_handle}'."
+        )
+        assert await LocalFileOverflowStore(base_dir=tmp_path).read(nested_handle) == page.encode()
+        [_, framed] = seen
+        assert isinstance(framed, list)
+        assert TextContent(content=attachment.content) in framed
 
 
 # ---------------------------------------------------------------------------
