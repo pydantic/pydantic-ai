@@ -380,6 +380,7 @@ def test_a_fallback_chain_stops_acp_at_launch(
     [
         (['acp', 'extra'], '`acp` does not accept arguments'),
         (['acp', 'config'], '`acp` does not accept arguments'),
+        (['acp', '--', 'hi'], '`acp` does not accept arguments'),
         (['acp', '-p', 'hi'], '`acp` cannot be combined with --prompt'),
         (['acp', '--web'], '`acp` cannot be combined with --prompt'),
         (['acp', '--update'], '`acp` cannot be combined with --prompt'),
