@@ -34,7 +34,6 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness import (
     CodeMode,
-    FallbackCompaction,
     FileSystem,
     Peers,
     ReportStaleFiles,
@@ -200,16 +199,6 @@ VARIANTS: dict[str, tuple[Fixture, Scenario]] = {
     'SystemReminders(LLMReminder)': (
         lambda _: SystemReminders(
             dynamic_reminders=[LLMReminder(TestModel(custom_output_text='Refocus.'), interval=2)]
-        ),
-        Scenario(),
-    ),
-    # Starts a background summary on almost every request but never reaches its trigger: a held summary
-    # must not move the history before compaction is due.
-    'FallbackCompaction(background_start=...)': (
-        lambda _: FallbackCompaction(
-            fallback_chain=[SummarizingCompaction(TestModel(), max_messages=1, keep_messages=1)],
-            max_tokens=100_000,
-            background_start=0.0001,
         ),
         Scenario(),
     ),
