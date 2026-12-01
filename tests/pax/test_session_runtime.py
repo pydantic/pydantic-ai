@@ -26,7 +26,7 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TaskProgress
-from pydantic_ai_pax.runtime import tasks as runtime_tasks
+from pydantic_ai_pax.runtime import memory as runtime_memory
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session import resolve_model_name
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -249,8 +249,8 @@ async def test_the_owner_opens_once_for_overlapping_users(tmp_path: Path, monkey
     def load(name: str | None) -> Glibc:
         return Glibc()
 
-    monkeypatch.setattr(runtime_tasks.ctypes, 'CDLL', load)
-    monkeypatch.setattr(runtime_tasks.sys, 'platform', 'linux')
+    monkeypatch.setattr(runtime_memory.ctypes, 'CDLL', load)
+    monkeypatch.setattr(runtime_memory.sys, 'platform', 'linux')
     router = TaskRouter(directory=tmp_path / 'tasks')
     first, second = (
         Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: name, router=router)
@@ -282,8 +282,8 @@ async def test_the_owner_opens_where_memory_cannot_be_trimmed(
         loaded.append(name)
         return library
 
-    monkeypatch.setattr(runtime_tasks.ctypes, 'CDLL', load)
-    monkeypatch.setattr(runtime_tasks.sys, 'platform', platform)
+    monkeypatch.setattr(runtime_memory.ctypes, 'CDLL', load)
+    monkeypatch.setattr(runtime_memory.sys, 'platform', platform)
     router = TaskRouter(directory=None)
     view = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', router=router)
     async with router.opened(view=view) as owner:

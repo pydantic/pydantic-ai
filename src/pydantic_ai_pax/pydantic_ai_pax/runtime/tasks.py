@@ -2,12 +2,10 @@
 
 import asyncio
 import copy
-import ctypes
 import logging
-import sys
 import time
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Coroutine, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -53,6 +51,7 @@ from pydantic_ai_harness.sub_agents import (
     TaskQuestionAskedEvent,
 )
 from pydantic_ai_pax.plugins import TaskInfo, TaskProgress
+from pydantic_ai_pax.runtime.memory import release_freed_memory
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
@@ -226,10 +225,8 @@ class TaskRouter:
                 await self._stack.enter_async_context(self.owner.opened())
                 # Loading the saved tasks parsed each one's full history and then dropped it, and glibc keeps
                 # that freed memory for reuse instead of returning it: hundreds of megabytes for a large task
-                # directory. Other C libraries either return it themselves or have no `malloc_trim`.
-                if sys.platform == 'linux':
-                    with suppress(AttributeError):
-                        ctypes.CDLL(None).malloc_trim(0)
+                # directory.
+                release_freed_memory()
             self._users += 1
         try:
             yield self.owner
