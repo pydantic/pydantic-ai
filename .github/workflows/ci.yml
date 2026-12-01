@@ -260,6 +260,11 @@ jobs:
     needs: classify
     if: needs.classify.outputs.content_only != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    # Pyright's step has its own limit, but any other step that stalls would otherwise hold the job
+    # until GitHub's 6-hour limit, and a merge group until the `main` ruleset's status-check timeout.
+    # From 2026-11-28 to 30 the job passed in at most 15.4 minutes on pull requests, 16.7 in merge
+    # groups and 18.8 on `main` pushes; 30 is about 1.6x that maximum.
+    timeout-minutes: 30
     # `pull-requests: read` is for the lock-regeneration guard's PR file listing. Reading
     # it works today on `contents: read` alone only because this repo is public; declaring
     # it keeps the step working on a private fork or mirror.
