@@ -110,6 +110,36 @@ in [Input and History](./INPUT-AND-HISTORY.md#correlate-runs-with-run_id-and-con
 As the user's own Python process: a web app, a worker, a pipeline step or a function. Nothing of
 ours runs anywhere else, which is usually the answer a platform team is looking for.
 
+### Sync job workers (Celery, RQ, Inngest-style)
+
+A task function that is plain `def` still has to start an event loop to run the agent. An HTTP client's connections belong to the loop that opened them, so how you start that loop decides whether clients leak or fail:
+
+- Keep one loop per worker thread where you can: repeated `agent.run_sync()` calls in the same thread share a loop, and so share the client.
+- When each task gets its own loop, enter the agent inside it, so the client closes before its loop does:
+
+```python
+import asyncio
+
+from pydantic_ai import Agent
+
+agent = Agent('openai:gpt-5.2')
+
+
+async def _summarize(text: str) -> str:
+    async with agent:
+        result = await agent.run(f'Summarize: {text}')
+    return result.output
+
+
+def summarize_task(text: str) -> str:  # the Celery/RQ task body
+    return asyncio.run(_summarize(text))
+```
+
+- Don't cache an `http_client` or SDK client you created across `asyncio.run()` calls, or share one between worker threads: Pydantic AI never replaces a client you pass in, so it fails on the next loop with the SDK's own `Event loop is closed` error. Create it inside the `async with` block, or give each thread its own.
+- `run_sync()` from a pool of threads replaces the agent's client on every thread change without closing the old one, so enter the agent in each task or give each thread its own model.
+
+See [Models overview](https://pydantic.dev/docs/ai/models/overview/) for the client lifecycle.
+
 ## For enterprise questions
 
 What leaves their infrastructure, which models they may use, approvals and audit trails, central
