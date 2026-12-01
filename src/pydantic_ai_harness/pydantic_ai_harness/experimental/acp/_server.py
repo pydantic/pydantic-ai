@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Callable, Sequence
 from typing import Literal
 
 import acp
@@ -13,11 +13,11 @@ from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.output import OutputDataT
 from pydantic_ai.tools import AgentDepsT
-from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.experimental.acp._adapter import DEFAULT_VERSION, PydanticAIACPAgent
 from pydantic_ai_harness.experimental.acp._permission import PermissionPolicy
 from pydantic_ai_harness.experimental.acp._presentation import ToolCallPresenter
-from pydantic_ai_harness.experimental.acp._session import ACPCommand, SessionConfigFunc
+from pydantic_ai_harness.experimental.acp._session import ACPCommand, SessionConfigFunc, UsageUpdateFunc
 from pydantic_ai_harness.experimental.acp._store import SessionStore
 
 
@@ -37,8 +37,7 @@ async def run_acp_stdio(
     model_resolver: Callable[[str], Model | str] | None = None,
     usage_limits: UsageLimits | None = None,
     commands: Sequence[ACPCommand] = (),
-    usage_update: Callable[[str, RunUsage], schema.UsageUpdate | None | Awaitable[schema.UsageUpdate | None]]
-    | None = None,
+    usage_update: UsageUpdateFunc | None = None,
 ) -> None:
     """Serve `agent` as an ACP agent over stdin/stdout until the client disconnects.
 
@@ -107,8 +106,7 @@ def run_acp_stdio_sync(
     model_resolver: Callable[[str], Model | str] | None = None,
     usage_limits: UsageLimits | None = None,
     commands: Sequence[ACPCommand] = (),
-    usage_update: Callable[[str, RunUsage], schema.UsageUpdate | None | Awaitable[schema.UsageUpdate | None]]
-    | None = None,
+    usage_update: UsageUpdateFunc | None = None,
 ) -> None:
     """Synchronous wrapper around [`run_acp_stdio`][pydantic_ai_harness.experimental.acp.run_acp_stdio].
 

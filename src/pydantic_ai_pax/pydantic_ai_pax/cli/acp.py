@@ -4,12 +4,12 @@ stdout carries the protocol alone, so anything else Pax says goes to stderr.
 """
 
 import sys
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Collection, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypeAlias
 
 import acp
 from acp import schema
@@ -20,7 +20,7 @@ from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelResponse
-from pydantic_ai.models import Model, infer_model_profile
+from pydantic_ai.models import Model, infer_model_profile, known_model_names
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
@@ -72,6 +72,9 @@ arguments, giving `pax --login`. Both sign in and exit, as the RFD asks.
 """
 
 
+_AdvertisedModels: TypeAlias = tuple[str, ...] | Literal['all'] | None
+
+
 @dataclass(frozen=True, kw_only=True)
 class _ComposedSurface:
     """Validated ACP surface composed from loaded plugins over `acp.*` settings and Pax defaults."""
@@ -79,7 +82,7 @@ class _ComposedSurface:
     prompt_capabilities: schema.PromptCapabilities
     mcp_capabilities: schema.McpCapabilities | None
     tool_presenter: ToolCallPresenter
-    models: tuple[str, ...] | Literal['all'] | None
+    models: _AdvertisedModels
     commands: Commands
     usage: Callable[[RunUsage], schema.UsageUpdate] | None
 
@@ -101,27 +104,46 @@ def _validate_commands(commands: Sequence[Command]) -> Commands:
     return registry
 
 
+def _prepend_launch_model(default_model: Model | str | None, candidates: Sequence[str]) -> tuple[str, ...] | None:
+    if isinstance(default_model, Model):
+        return None
+    ordered = (default_model, *candidates) if isinstance(default_model, str) else candidates
+    return tuple(dict.fromkeys(ordered)) or None
+
+
 def _default_models(
     settings: Settings, saved_models: Sequence[str], default_model: Model | str | None
-) -> tuple[str, ...] | Literal['all'] | None:
+) -> _AdvertisedModels:
+    if isinstance(default_model, Model):
+        return None
     if settings.acp_models == 'all':
-        return 'all'
+        return _prepend_launch_model(default_model, known_model_names()) if isinstance(default_model, str) else 'all'
     if settings.acp_models == 'saved':
-        if isinstance(default_model, Model):
-            return None
-        ordered = (default_model, *saved_models) if isinstance(default_model, str) else saved_models
-        return tuple(dict.fromkeys(name for name in ordered if chain_name(name) is None)) or None
+        return _prepend_launch_model(default_model, [name for name in saved_models if chain_name(name) is None])
     return None
 
 
-def _merge_prompt_capabilities(settings: Settings, surfaces: Sequence[ACPSurface]) -> schema.PromptCapabilities:
-    """OR-merge `acp.prompt.*` settings and every plugin's `prompt_capabilities` field by field."""
+def _merge_prompt_capabilities(
+    settings: Settings, surfaces: Sequence[ACPSurface], explicit_overrides: Collection[str]
+) -> schema.PromptCapabilities:
+    """Resolve `prompt_capabilities`: explicit user `acp.prompt.*` overrides win; unset keys OR-merge with plugins."""
     plugin_caps = [s.prompt_capabilities for s in surfaces if s.prompt_capabilities is not None]
-    return schema.PromptCapabilities(
-        image=settings.acp_prompt_image or any(bool(c.image) for c in plugin_caps),
-        audio=settings.acp_prompt_audio or any(bool(c.audio) for c in plugin_caps),
-        embedded_context=settings.acp_prompt_embedded_context or any(bool(c.embedded_context) for c in plugin_caps),
+    image = (
+        settings.acp_prompt_image
+        if 'acp.prompt.image' in explicit_overrides
+        else settings.acp_prompt_image or any(bool(c.image) for c in plugin_caps)
     )
+    audio = (
+        settings.acp_prompt_audio
+        if 'acp.prompt.audio' in explicit_overrides
+        else settings.acp_prompt_audio or any(bool(c.audio) for c in plugin_caps)
+    )
+    embedded_context = (
+        settings.acp_prompt_embedded_context
+        if 'acp.prompt.embedded_context' in explicit_overrides
+        else settings.acp_prompt_embedded_context or any(bool(c.embedded_context) for c in plugin_caps)
+    )
+    return schema.PromptCapabilities(image=image, audio=audio, embedded_context=embedded_context)
 
 
 def _resolve_models(
@@ -130,16 +152,14 @@ def _resolve_models(
     settings: Settings,
     saved_models: Sequence[str],
     default_model: Model | str | None,
-    explicit_models_setting: bool,
-) -> tuple[str, ...] | Literal['all'] | None:
-    if explicit_models_setting:
+    explicit_overrides: Collection[str],
+) -> _AdvertisedModels:
+    if 'acp.models' in explicit_overrides:
         return _default_models(settings, saved_models, default_model)
     raw_models = next((s.models for s in surfaces if s.models is not None), None)
-    return (
-        _validate_models(raw_models)
-        if raw_models is not None
-        else _default_models(settings, saved_models, default_model)
-    )
+    if raw_models is None:
+        return _default_models(settings, saved_models, default_model)
+    return _prepend_launch_model(default_model, _validate_models(raw_models))
 
 
 def _compose_surface(
@@ -148,24 +168,24 @@ def _compose_surface(
     settings: Settings,
     saved_models: Sequence[str],
     default_model: Model | str | None,
-    explicit_models_setting: bool,
+    explicit_overrides: Collection[str],
 ) -> _ComposedSurface:
     """Compose plugin `ACPSurface`s with `acp.*` settings and validate against the ACP schema before `initialize`.
 
-    Presenters chain in load order ahead of `default_coding_presenter`. `prompt_capabilities` are OR-merged
-    field-by-field across `acp.prompt.*` settings and every plugin surface. `commands` from every plugin
-    surface are concatenated in load order (duplicate names fail loudly at launch). An explicit `acp.models`
-    user override wins over `ACPSurface.models`; otherwise the first non-`None` plugin value wins for `models`
-    and `usage`.
+    Presenters chain in load order ahead of `default_coding_presenter`. Explicit `acp.prompt.*` user overrides
+    win; otherwise `prompt_capabilities` are OR-merged field-by-field across defaults and every plugin surface.
+    `commands` from every plugin surface are concatenated in load order (duplicate names fail loudly at launch).
+    An explicit `acp.models` user override wins over `ACPSurface.models`; otherwise the first non-`None` plugin
+    list wins (keeping the launch model first as session default). First non-`None` wins for `usage`.
     """
-    prompt_caps = _merge_prompt_capabilities(settings, surfaces)
+    prompt_caps = _merge_prompt_capabilities(settings, surfaces, explicit_overrides)
     mcp_caps = schema.McpCapabilities(http=True, sse=True) if settings.acp_connect_client_mcp_servers else None
     models = _resolve_models(
         surfaces,
         settings=settings,
         saved_models=saved_models,
         default_model=default_model,
-        explicit_models_setting=explicit_models_setting,
+        explicit_overrides=explicit_overrides,
     )
     registry = _validate_commands(
         [cmd for surface in surfaces if surface.commands is not None for cmd in surface.commands]
@@ -494,7 +514,7 @@ async def open_acp_agent(
     MCP server connection. Loaded plugins' `ACPSurface`s compose over those defaults and are validated
     against the ACP schema before `initialize`. Pass `stock=True` to opt out and serve `open_stock_agent`.
     """
-    explicit_models_setting = 'acp.models' in await to_thread.run_sync(store.overrides)
+    explicit_overrides = set(await to_thread.run_sync(store.overrides))
     saved_models = await to_thread.run_sync(store.models)
     if stock:
         effective = settings if settings is not None else await to_thread.run_sync(store.load)
@@ -503,7 +523,7 @@ async def open_acp_agent(
             settings=effective,
             saved_models=saved_models,
             default_model=model,
-            explicit_models_setting=explicit_models_setting,
+            explicit_overrides=explicit_overrides,
         )
         permissions = Permissions[None](effective.acp_approval)
         async with open_stock_agent(
@@ -539,7 +559,7 @@ async def open_acp_agent(
             settings=effective,
             saved_models=saved_models,
             default_model=model,
-            explicit_models_setting=explicit_models_setting,
+            explicit_overrides=explicit_overrides,
         )
         adapter = _build_pax_adapter(
             agent,

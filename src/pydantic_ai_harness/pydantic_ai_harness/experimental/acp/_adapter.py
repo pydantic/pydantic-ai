@@ -14,7 +14,7 @@ import contextlib
 import json
 import logging
 import re
-from collections.abc import AsyncIterable, Awaitable, Callable, Hashable, Sequence
+from collections.abc import AsyncIterable, Callable, Hashable, Sequence
 from dataclasses import dataclass, field
 from inspect import isawaitable
 from typing import Generic, Literal, cast
@@ -74,6 +74,7 @@ from pydantic_ai_harness.experimental.acp._session import (
     SessionConfigFunc,
     SessionState,
     SessionUpdate,
+    UsageUpdateFunc,
 )
 from pydantic_ai_harness.experimental.acp._store import SessionStore, StoredSession
 
@@ -263,8 +264,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         model_resolver: Callable[[str], Model | str] | None = None,
         usage_limits: UsageLimits | None = None,
         commands: Sequence[ACPCommand] = (),
-        usage_update: Callable[[str, RunUsage], schema.UsageUpdate | None | Awaitable[schema.UsageUpdate | None]]
-        | None = None,
+        usage_update: UsageUpdateFunc | None = None,
     ) -> None:
         """Build the adapter.
 

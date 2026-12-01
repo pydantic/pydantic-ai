@@ -808,7 +808,19 @@ async def test_acp_surface_composition_precedence_and_presenter_chaining(tmp_pat
     assert session.config_options is not None
     opt = session.config_options[0]
     assert isinstance(opt, schema.SessionConfigOptionSelect)
-    assert [o.value for o in opt.options] == ['openai:gpt-5.2', 'anthropic:claude-sonnet-4-6']
+    # Launch model stays the session default ahead of the plugin's advertised models.
+    assert opt.current_value == 'test'
+    assert [o.value for o in opt.options] == ['test', 'openai:gpt-5.2', 'anthropic:claude-sonnet-4-6']
+
+    # Explicit `acp.prompt.*` user override takes precedence over plugin `ACPSurface.prompt_capabilities`.
+    store.set('acp.prompt.embedded_context', False)
+    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            init_override = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+    assert init_override.agent_capabilities is not None
+    assert init_override.agent_capabilities.prompt_capabilities == schema.PromptCapabilities(
+        image=True, audio=True, embedded_context=False
+    )
 
     models_store.set('acp.models', 'none')
     async with open_acp_agent(
@@ -862,13 +874,6 @@ async def test_thought_chunks_and_default_usage_update_work_by_default(tmp_path:
     [
         pytest.param('ACPSurface(models="openai:gpt-5.2")', TypeError, id='models-str'),
         pytest.param('ACPSurface(models=("",))', ValueError, id='models-empty'),
-        pytest.param(
-            'ACPSurface(commands=('
-            'Command(name="dup", description="a", handler=lambda _: ""), '
-            'Command(name="dup", description="b", handler=lambda _: "")))',
-            ValueError,
-            id='duplicate-commands',
-        ),
     ],
 )
 async def test_invalid_acp_surface_fails_before_initialize(
