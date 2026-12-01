@@ -1820,6 +1820,7 @@ def test_bedrock_openai():
             'bedrock_thinking_variant': 'openai',
             'thinking_always_enabled': True,
             'default_framing_announcement': 'always',
+            'needs_sealed_system_blocks': True,
             'supports_video_input': False,
         }
     )
