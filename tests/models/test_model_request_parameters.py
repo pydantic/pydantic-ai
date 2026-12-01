@@ -46,6 +46,7 @@ def test_model_request_parameters_are_serializable():
             'introduced_tool_names': set(),
             'deferred_capability_ids': set(),
             'deferred_capabilities': [],
+            'may_add_deferred_tools': False,
             'output_mode': 'text',
             'output_object': None,
             'output_tools': [],
@@ -169,6 +170,7 @@ def test_model_request_parameters_are_serializable():
             'introduced_tool_names': set(),
             'deferred_capability_ids': set(),
             'deferred_capabilities': [],
+            'may_add_deferred_tools': False,
             'output_mode': 'text',
             'output_object': None,
             'output_tools': [

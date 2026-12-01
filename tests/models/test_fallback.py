@@ -393,6 +393,7 @@ def test_first_failed_instrumented(capfire: CaptureLogfire) -> None:
                         'introduced_tool_names': [],
                         'deferred_capability_ids': [],
                         'deferred_capabilities': [],
+                        'may_add_deferred_tools': False,
                         'output_mode': 'text',
                         'output_object': None,
                         'output_tools': [],
@@ -659,6 +660,7 @@ async def test_first_failed_instrumented_stream(capfire: CaptureLogfire) -> None
                         'introduced_tool_names': [],
                         'deferred_capability_ids': [],
                         'deferred_capabilities': [],
+                        'may_add_deferred_tools': False,
                         'output_mode': 'text',
                         'output_object': None,
                         'output_tools': [],
@@ -855,6 +857,7 @@ def test_all_failed_instrumented(capfire: CaptureLogfire) -> None:
                         'introduced_tool_names': [],
                         'deferred_capability_ids': [],
                         'deferred_capabilities': [],
+                        'may_add_deferred_tools': False,
                         'output_mode': 'text',
                         'output_object': None,
                         'output_tools': [],
@@ -1793,6 +1796,7 @@ Don't include any text or Markdown fencing before or after.
                         'introduced_tool_names': [],
                         'deferred_capability_ids': [],
                         'deferred_capabilities': [],
+                        'may_add_deferred_tools': False,
                         'output_mode': 'prompted',
                         'output_object': {
                             'json_schema': {

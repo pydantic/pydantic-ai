@@ -2765,6 +2765,24 @@ def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
     assert key_for(stamped_history) != key_for(history)
 
 
+def test_cache_policy_keys_for_unset_may_add_deferred_tools_are_pinned():
+    """An unset `may_add_deferred_tools` stays out of the key, so a flow retried across the upgrade that added it hits.
+
+    The digest is the one `test_cache_policy_keys_for_unset_ui_visibility_are_pinned` pins, computed before the field
+    existed. A request that sets it keeps it in the key: the cached response depends on the placeholder it declares.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+    tool_def = ToolDefinition(name='get_weather', parameters_json_schema={'type': 'object'})
+
+    def key_for(value: Any) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+    parameters = ModelRequestParameters(function_tools=[tool_def])
+    assert key_for(parameters) == snapshot('feac05e3f14461938e4e34e24d9c1493')
+    assert key_for(replace(parameters, may_add_deferred_tools=True)) != key_for(parameters)
+
+
 def test_cache_policy_keys_leave_out_a_responses_request_timing():
     """A response's `request_timestamp` and `duration` vary per run like its `timestamp`, so they stay out of the key.
 

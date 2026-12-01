@@ -481,6 +481,17 @@ class ModelRequestParameters:
     which tool visibility reads. Change both together.
     """
 
+    may_add_deferred_tools: bool = field(default=False, repr=False)
+    """Whether the run can reveal deferred tools that this request's `tools` don't declare yet.
+
+    `True` on every request of a run that has a [deferred capability](../../capabilities/on-demand.md), whether or not
+    the conversation has loaded one. A model that has to declare something up front to take deferred tools later
+    without moving the cached prefix reads it: Anthropic models that take standalone `defer_loading` send a
+    placeholder deferred tool, which adds a one-time preamble to the prefix from the first request rather than
+    on the request where the first real deferred tool appears. Depends only on the run's configuration, so every
+    request of a conversation, including those of later runs, renders alike.
+    """
+
     output_mode: OutputMode = 'text'
     output_object: OutputObjectDefinition | None = None
     output_tools: list[ToolDefinition] = field(default_factory=list[ToolDefinition])

@@ -933,6 +933,7 @@ def test_model_request_context_projection_payload_golden() -> None:
             'introduced_tool_names': [],
             'deferred_capability_ids': [],
             'deferred_capabilities': [],
+            'may_add_deferred_tools': False,
             'output_mode': 'text',
             'output_object': None,
             'output_tools': [],
