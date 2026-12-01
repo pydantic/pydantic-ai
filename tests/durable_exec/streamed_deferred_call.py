@@ -36,6 +36,7 @@ def streamed_deferred_call_agent(
     agent = Agent(
         FunctionModel(stream_function=deferred_call_then_text),
         name=name,
+        deps_type=type(None),
         output_type=[str, DeferredToolRequests],
         capabilities=[durability, HandleDeferredToolCalls(handler=approve_all)],
     )

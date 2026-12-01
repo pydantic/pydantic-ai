@@ -5839,6 +5839,7 @@ async def test_run_stream_deferred_tool_call_goes_to_handlers_first(
     """
     agent = Agent(
         FunctionModel(stream_function=stream_deferred_call_then_text),
+        deps_type=type(None),
         output_type=output_type,
         capabilities=[capability],
     )
