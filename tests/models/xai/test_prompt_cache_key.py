@@ -17,6 +17,7 @@ from typing_extensions import TypedDict, Unpack
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import NativeTool
 from pydantic_ai.native_tools import WebSearchTool
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.providers import Provider
 
 from ...conftest import try_import
@@ -285,6 +286,10 @@ class OtherProvider(Provider['AsyncClient']):
     @property
     def client(self) -> AsyncClient:
         return self._client
+
+    @staticmethod
+    def model_profile(model_name: str) -> ModelProfile | None:
+        return None
 
 
 async def test_other_provider_sends_no_key(allow_model_requests: None):
