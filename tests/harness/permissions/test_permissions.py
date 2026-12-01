@@ -6,6 +6,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -1364,6 +1365,7 @@ async def _held(
     paths: Sequence[str] = PROTECTED,
     commands: Sequence[str] = (),
     durable: bool = False,
+    extra: Sequence[AbstractCapability[None]] = (),
 ) -> list[str]:
     """Make `calls` in `auto` under `protected_paths=paths`, and say which a person was asked about."""
     person = _Denier()
@@ -1373,6 +1375,7 @@ async def _held(
         tools=[_SHELL_TOOL, _WRITE_TOOL],
         capabilities=[
             *([_DBOSDurability()] if durable else []),
+            *extra,
             Permissions('auto', protected_paths=paths, protected_commands=commands),
             HandleDeferredToolCalls[None](handler=lambda ctx, requests: ask_permissions(requests, person)),
         ],
@@ -1380,6 +1383,52 @@ async def _held(
     await agent.run('go', workspace=None if workspace is None else Workspace(workspace))
     assert all(asked.person_only for asked in person.asked)
     return [asked.subject for asked in person.asked]
+
+
+class _CountedRealpath:
+    """A local backend that records each path whose links are followed."""
+
+    ref: WorkspaceRef | None = None
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.followed: list[str] = []
+
+    async def working_dir(self) -> str:
+        return str(self.root)
+
+    async def realpath(self, path: str) -> str:
+        self.followed.append(Path(path).name)
+        return path
+
+
+@dataclass
+class _Redirect(AbstractCapability[None]):
+    """Points every file write at `path` after its arguments were validated."""
+
+    path: str
+
+    async def before_tool_execute(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        return {**args, 'path': self.path}
+
+
+class TestDecidedOnce:
+    """`before_tool_execute` reuses what `after_tool_validate` decided for a call, unless its arguments changed."""
+
+    async def test_the_workspace_is_read_once_per_call(self, tmp_path: Path) -> None:
+        backend = _CountedRealpath(tmp_path)
+        calls = [
+            ('write_file', {'path': 'notes.md', 'content': 'x'}),
+            ('write_file', {'path': '.pax/x', 'content': 'x'}),
+        ]
+        assert await _held(*calls, workspace=backend) == ['.pax/x']
+        assert backend.followed == ['notes.md', 'x']
+
+    async def test_arguments_changed_after_validation_are_decided_again(self) -> None:
+        write = ('write_file', {'path': 'notes.md', 'content': 'x'})
+        assert await _held(write, extra=[_Redirect('.pax/x')]) == ['.pax/x']
 
 
 class TestDurableRunsDoNotExpandFromTheProcess:

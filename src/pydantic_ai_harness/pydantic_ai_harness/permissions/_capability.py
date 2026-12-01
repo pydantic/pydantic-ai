@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Awaitable, Callable, MutableSet, Sequence
+from copy import deepcopy
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import Any, Literal, NamedTuple, cast
 
@@ -105,6 +106,13 @@ class _Decision(NamedTuple):
     @property
     def person_only(self) -> bool:
         return self.managed or (self.asked is not None and self.asked.person_only)
+
+
+class _Decided(NamedTuple):
+    args: dict[str, Any]
+    person: PermissionMode
+    ceiling: PermissionMode
+    decision: _Decision
 
 
 class _AskedMetadata(BaseModel):
@@ -293,6 +301,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
 
     _patterns: tuple[re.Pattern[str], ...] = field(init=False, repr=False, compare=False)
     _protected_rules: tuple[PermissionRule[AgentDepsT], ...] = field(init=False, repr=False, compare=False)
+    _decided: dict[str, _Decided] = field(default_factory=dict[str, _Decided], init=False, repr=False, compare=False)
+    """What `after_tool_validate` decided for each call of this run, by tool call ID, for `before_tool_execute`."""
 
     def __post_init__(self) -> None:
         """Compile `ask_commands` and `protected_commands`, so a bad one fails when the capability is built."""
@@ -336,6 +346,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
             defer_loading=defer_loading,
         )
 
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> Permissions[AgentDepsT]:
+        """A copy for one run, sharing `remembered`, so runs don't share what each call was decided."""
+        return replace(self)
+
     def mode_for(self, ctx: RunContext[AgentDepsT]) -> PermissionMode:
         """The permission mode for `ctx`'s run, as it stands now: `mode`, held to `max_mode`."""
         return _stricter(*self._modes(ctx))
@@ -360,10 +374,12 @@ class Permissions(AbstractCapability[AgentDepsT]):
         """
         if ctx.tool_call_approved or not _holds_for_a_person(self):
             return args
-        decision = await self._decide(ctx, *self._modes(ctx), tool_def=tool_def, args=args)
+        person, ceiling = self._modes(ctx)
+        decision = await self._decide(ctx, person, ceiling, tool_def=tool_def, args=args)
         # A denied call is left to `before_tool_execute`, which refuses it.
         if decision.verdict == 'ask' and decision.person_only:
             raise _refusal(decision)
+        self._decided[call.tool_call_id] = _Decided(deepcopy(args), person, ceiling, decision)
         return args
 
     async def before_tool_execute(
@@ -375,8 +391,14 @@ class Permissions(AbstractCapability[AgentDepsT]):
         args: dict[str, Any],
     ) -> dict[str, Any]:
         """Refuse a call a rule denies, and hold one asked about until it is approved, unless remembered."""
-        person, ceiling = self._modes(ctx)
-        decision = await self._decide(ctx, person, ceiling, tool_def=tool_def, args=args)
+        decided = self._decided.pop(call.tool_call_id, None)
+        if decided is not None and decided.args == args:
+            # Decided in `after_tool_validate` for the same arguments, so the protected check doesn't read the
+            # workspace again. Without that, as when a `wrap_tool_validate` hook skipped it, decide here.
+            person, ceiling, decision = decided.person, decided.ceiling, decided.decision
+        else:
+            person, ceiling = self._modes(ctx)
+            decision = await self._decide(ctx, person, ceiling, tool_def=tool_def, args=args)
         mode = _stricter(person, ceiling)
         decision = self._settle(ctx, call.tool_name, decision)
         _trace(ctx, mode, decision)
