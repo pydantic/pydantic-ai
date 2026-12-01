@@ -512,7 +512,9 @@ jobs:
           PYRIGHT_THREADS: '2'
           NODE_OPTIONS: --max-old-space-size=6144
           PYRIGHT: uv run pyright --verbose
-          # Fail a passing pyright run that outlasts this many seconds, so a change that makes
+          # MEASUREMENT: this head sets no budget; `timeout-minutes` bounds a stall. The text below is
+          # the pull request budget the fix restores: it fails a passing pyright run that outlasts this
+          # many seconds, so a change that makes
           # pyright itself slow fails its own PR instead of `main`. #8077 made pyright slow and
           # nothing caught it (see #8177): pyright ran 328 to 490 s over the five `main` runs
           # between those two. The budget was 110 (1.1x the p99 of 60 main runs, derived in
@@ -541,10 +543,6 @@ jobs:
           # of 231 s. 370 is about 1.1x the `main` maximum. Passing `main` runs now reach the 328 s of
           # #8077's fastest regressed run, so the budget no longer fails that absolute range; #8077 took
           # the median from 88.5 s to at least 3.7x that, and a run 1.5x today's median fails 370.
-          # A pull request reaches this step only when pyright-rs did not run or did not pass. The
-          # budget times this step alone, so a pyright-rs run before it never counts against it.
-          # MEASUREMENT: no budget on this head, as in merge groups and on `main`; the comment above
-          # describes the pull request budget the fix restores. `timeout-minutes` bounds a stall.
           PYRIGHT_TIME_BUDGET: ''
           UV_NO_SYNC: "1"
         # `bash -eo pipefail`, so a failing pyright fails the step through the `tee` below.
