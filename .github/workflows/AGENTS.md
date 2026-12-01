@@ -164,8 +164,8 @@ when `github.ref` is `refs/heads/main`, and installs its pinned tools otherwise.
 `enable-cache: false` in such a job: its default, `auto`, caches on `pull_request`.
 
 Build a job with a write or `id-token` permission from clean caches on every event.
-`test_write_permission_caches.py` lists the actions such a job may use, and the inputs that turn their
-caches off. Add an action to that list only after you read whether it restores a cache.
+`CACHE_INPUTS` in `.github/scripts/test_write_permission_caches.py` lists the actions such a job may
+use, and the inputs that turn their caches off.
 
 A PR into a maintenance branch runs that branch's copies. `v1` has none of these workflows, so its
 PRs get no labels, reviews or `.github` guard.
