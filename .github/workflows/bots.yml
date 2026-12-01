@@ -944,7 +944,7 @@ jobs:
             again="To run it again, remove the \`$LABEL\` label if it is still there, then add it."
           fi
           gh pr comment "${{ github.event.pull_request.number }}" --repo "${{ github.repository }}" \
-            --body "The \`$LABEL\` review was cancelled before it finished, so there is no verdict on this PR. $again"
+            --body "The \`$LABEL\` review was cancelled before it finished, so this run left no verdict. $again"
         env:
           GH_TOKEN: ${{ github.token }}
           LABEL: ${{ github.event.label.name }}
