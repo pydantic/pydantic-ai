@@ -184,6 +184,9 @@ _LOOKALIKE_CASES = Path(__file__).parent / 'fixtures' / 'lookalike'
 
 def _lookalike_cases(name: str) -> list[ParameterSet]:
     cases = json.loads((_LOOKALIKE_CASES / name).read_text(encoding='utf-8'))
+    ids = [case['id'] for case in cases]
+    # pytest would silently suffix a duplicate id, so check the README's promise here.
+    assert len(set(ids)) == len(ids), f'duplicate ids in {name}'
     return [pytest.param(case['text'], id=case['id']) for case in cases]
 
 
