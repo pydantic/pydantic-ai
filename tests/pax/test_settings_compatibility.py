@@ -296,8 +296,8 @@ def test_upgrade_legacy_database_preserves_data(tmp_path: Path, version: int, ha
     assert store.load().update_channel == 'stable'
     # Databases from before grouped tool calls keep one line per call.
     assert store.load().tool_calls == 'detailed'
-    # Databases from before `/permissions` run everything without asking.
-    assert store.load().permissions == 'full'
+    # Databases without a saved `run.permissions` now default to `auto`.
+    assert store.load().permissions == 'auto'
     # Older databases show the model in delegated-task rows unless the user turns it off.
     assert store.load().task_models is True
     # Databases from before `/system_prompt` add no instructions of the user's own.
@@ -322,6 +322,19 @@ def test_upgrade_legacy_database_preserves_data(tmp_path: Path, version: int, ha
     with closing(sqlite3.connect(path)) as connection:
         assert list(connection.iterdump()) == snapshot
         assert connection.execute('PRAGMA user_version').fetchone() == (1,)
+
+
+def test_saved_full_permissions_is_preserved_across_default_change(tmp_path: Path) -> None:
+    """Users who explicitly saved `run.permissions = "full"` keep it after the default changes to `auto`."""
+    path = tmp_path / 'config.db'
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute('PRAGMA user_version = 1')
+        connection.execute('CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)')
+        connection.execute('INSERT INTO settings VALUES (?, ?)', ('run.permissions', '"full"'))
+
+    store = SettingsStore(path)
+    assert store.load().permissions == 'full'
+    assert store.overrides() == {'run.permissions': 'full'}
 
 
 def logfire_declaration(service_name: str, *, factory: str = 'pydantic_clai2.builtin_plugins.logfire') -> str:

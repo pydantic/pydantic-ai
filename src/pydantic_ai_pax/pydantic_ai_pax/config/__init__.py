@@ -143,7 +143,7 @@ class Settings(BaseModel):
         ),
     )
     permissions: PermissionMode = Field(
-        default='full',
+        default='auto',
         description=(
             'What runs without asking: full runs everything; auto asks before commands that delete, push, '
             'install, or reach the network; read-only asks before every file write and command. /permissions sets it.'
