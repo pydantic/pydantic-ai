@@ -2542,6 +2542,8 @@ class TestPresenterArgValidation:
     def test_execute_requires_a_command(self) -> None:
         assert default_coding_presenter(_tool_call('run_command', {'foo': 'bar'})) is None
         assert default_coding_presenter(_tool_call('start_command', {})) is None
+        assert default_coding_presenter(_tool_call('shell', {'command': ''})) is None
+        assert default_coding_presenter(_tool_call('shell', {'command': 'pwd'})) == ToolCallPresentation(kind='execute')
 
     def test_command_ref_requires_a_command_id(self) -> None:
         assert default_coding_presenter(_tool_call('check_command', {'command_id': 'abc'})) is not None
@@ -2551,11 +2553,21 @@ class TestPresenterArgValidation:
     def test_grep_requires_a_pattern(self) -> None:
         assert default_coding_presenter(_tool_call('search_files', {'junk': 'x'})) is None
         assert default_coding_presenter(_tool_call('find_files', {})) is None
+        assert default_coding_presenter(_tool_call('grep', {'pattern': ''})) is None
+        assert default_coding_presenter(_tool_call('grep', {'pattern': 'TODO', 'path': 'src'})) == ToolCallPresentation(
+            kind='search', locations=(schema.ToolCallLocation(path='src'),)
+        )
 
     def test_list_directory_matches_by_name_alone(self) -> None:
-        # Its only argument is optional, so it cannot be arg-validated -- documented exception.
+        # Their arguments are all optional, so they cannot be arg-validated -- documented exception.
         presentation = default_coding_presenter(_tool_call('list_directory', {'unrelated': 1}))
         assert presentation is not None and presentation.kind == 'search'
+        list_files = default_coding_presenter(_tool_call('list_files', {'glob': '*.py'}))
+        assert list_files == ToolCallPresentation(kind='search')
+        list_files_in_dir = default_coding_presenter(_tool_call('list_files', {'path': 'src', 'glob': '*.py'}))
+        assert list_files_in_dir == ToolCallPresentation(
+            kind='search', locations=(schema.ToolCallLocation(path='src'),)
+        )
 
     def test_empty_path_falls_back(self) -> None:
         assert default_coding_presenter(_tool_call('read_file', {'path': ''})) is None

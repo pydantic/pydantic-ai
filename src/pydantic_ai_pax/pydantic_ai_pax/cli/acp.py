@@ -4,7 +4,7 @@ stdout carries the protocol alone, so anything else Pax says goes to stderr.
 """
 
 import sys
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -13,17 +13,9 @@ from acp import schema
 from anyio import to_thread
 
 from pydantic_ai.capabilities import AgentCapability
-from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness.experimental.acp import (
-    ACPSession,
-    ACPSessionConfig,
-    PydanticAIACPAgent,
-    ToolCallPresentation,
-    chain_presenters,
-    default_coding_presenter,
-)
+from pydantic_ai_harness.experimental.acp import ACPSession, ACPSessionConfig, PydanticAIACPAgent
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_pax.app import open_stock_agent
 from pydantic_ai_pax.cli.install import agent_name, command_name
@@ -112,28 +104,7 @@ async def _session_config(session: ACPSession, *, store: SettingsStore) -> ACPSe
     return ACPSessionConfig(deps=None, capabilities=[workspace])
 
 
-def _nonempty_str(args: Mapping[str, object], key: str) -> str | None:
-    value = args.get(key)
-    return value if isinstance(value, str) and value else None
-
-
-def _present_pax_tool(call: ToolCallPart) -> ToolCallPresentation | None:
-    """Present Coder's `shell`, `grep`, and `list_files` calls as ACP execute/search cards."""
-    args = call.args_as_dict()
-    if call.tool_name == 'shell':
-        return ToolCallPresentation(kind='execute') if _nonempty_str(args, 'command') is not None else None
-    if call.tool_name == 'grep':
-        if _nonempty_str(args, 'pattern') is None:
-            return None
-    elif call.tool_name != 'list_files':
-        return None
-    path = _nonempty_str(args, 'path')
-    locations = (schema.ToolCallLocation(path=path),) if path is not None else ()
-    return ToolCallPresentation(kind='search', locations=locations)
-
-
 _PROMPT_CAPABILITIES = schema.PromptCapabilities(embedded_context=True)
-_TOOL_PRESENTER = chain_presenters(_present_pax_tool, default_coding_presenter)
 
 
 async def _advertised_models(model: Model | str | None, *, store: SettingsStore) -> tuple[str, ...] | None:
@@ -172,7 +143,6 @@ async def open_acp_agent(
             version=installed().version,
             session_config=lambda session: _session_config(session, store=store),
             prompt_capabilities=_PROMPT_CAPABILITIES,
-            tool_presenter=_TOOL_PRESENTER,
             models=models,
             usage_limits=usage_limits,
         )

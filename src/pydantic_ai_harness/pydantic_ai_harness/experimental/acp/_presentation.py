@@ -141,10 +141,13 @@ _HANDLERS: dict[str, Callable[[Mapping[str, object]], ToolCallPresentation | Non
     'write_file': _present_write,
     'create_directory': _present_create_directory,
     'list_directory': _present_list,
+    'list_files': _present_list,
     'search_files': _present_grep,
     'find_files': _present_grep,
+    'grep': _present_grep,
     'run_command': _present_run,
     'start_command': _present_run,
+    'shell': _present_run,
     'check_command': _present_command_ref,
     'stop_command': _present_command_ref,
 }
@@ -154,8 +157,8 @@ def default_coding_presenter(call: ToolCallPart) -> ToolCallPresentation | None:
     """Present a recognized `FileSystem`/`Shell` tool call, else `None`.
 
     Matches the tool by name and validates its argument shape; a mismatch returns `None` so the
-    call falls back to generic rendering. The exception is `list_directory`, whose only argument
-    is optional, so it is matched by name alone.
+    call falls back to generic rendering. The exceptions are `list_directory` and `list_files`,
+    whose arguments are all optional, so they are matched by name alone.
     """
     handler = _HANDLERS.get(call.tool_name)
     if handler is None:

@@ -17,7 +17,7 @@ import pytest
 from acp import schema
 from inline_snapshot import snapshot
 
-from pydantic_ai.messages import ModelMessage, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import ModelMessage, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_pax.cli import acp as pax_acp, login as pax_login
@@ -468,8 +468,24 @@ async def test_initialize_advertises_embedded_context_only(tmp_path: Path) -> No
     assert response.agent_capabilities.prompt_capabilities == schema.PromptCapabilities(embedded_context=True)
 
 
-async def test_new_session_advertises_configured_and_saved_models(tmp_path: Path) -> None:
+async def test_new_session_advertises_configured_and_saved_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The configured model is first, followed by saved models in order without duplicates or `chain:` entries."""
+    from pydantic_ai_pax.models import key_profiles
+
+    resolved: list[str] = []
+
+    def fake_profile_model(name: str, **_kwargs: object) -> FunctionModel:
+        resolved.append(name)
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield f'answered by {name}'
+
+        return FunctionModel(stream_function=stream)
+
+    monkeypatch.setattr(key_profiles, 'model', fake_profile_model)
+
     store = SettingsStore(tmp_path / 'config.db')
     store.add_model(name='anthropic:claude-sonnet-4-6')
     store.add_model(name='openai@work:gpt-5.2')
@@ -477,7 +493,7 @@ async def test_new_session_advertises_configured_and_saved_models(tmp_path: Path
     store.save_chain(name='work', models=['openai:gpt-5.2'])
 
     async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
-        async with wire_agent(adapter) as (conn, _client):
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
             assert session.config_options is not None
@@ -497,6 +513,10 @@ async def test_new_session_advertises_configured_and_saved_models(tmp_path: Path
             [updated_option] = updated.config_options
             assert isinstance(updated_option, schema.SessionConfigOptionSelect)
             assert updated_option.current_value == 'openai@work:gpt-5.2'
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+
+    assert resolved == ['openai@work:gpt-5.2']
+    assert client.text() == 'answered by openai@work:gpt-5.2'
 
 
 async def test_model_instance_does_not_advertise_saved_models(tmp_path: Path) -> None:
@@ -579,14 +599,3 @@ async def test_coding_tools_present_as_execute_and_search_cards(tmp_path: Path) 
         'c-list-root': ('search', []),
         'c-read': ('read', [str(opened / 'src' / 'app.py')]),
     }
-
-
-def test_tool_presenter_falls_back_on_malformed_args() -> None:
-    """Missing or empty required arguments fall back to generic rendering."""
-    presenter = pax_acp._present_pax_tool  # pyright: ignore[reportPrivateUsage]
-    assert presenter(ToolCallPart(tool_name='shell', args={'command': ''})) is None
-    assert presenter(ToolCallPart(tool_name='grep', args={'pattern': ''})) is None
-    assert presenter(ToolCallPart(tool_name='grep', args={'pattern': 'x'})) == pax_acp.ToolCallPresentation(
-        kind='search'
-    )
-    assert presenter(ToolCallPart(tool_name='unknown', args={})) is None
