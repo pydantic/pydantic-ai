@@ -6,7 +6,7 @@ What every session shares, the declarations, the change lock, and process-scoped
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -431,9 +431,10 @@ class SessionPlugins(Generic[DepsT]):
             return model
         return f'{provider.settings_from}:{name}'
 
-    async def load_all(self, *, fresh: bool = False) -> None:
+    async def load_all(self, *, fresh: bool = False, exclude: Collection[str] = ()) -> None:
         """Load enabled plugins, re-importing after a shell reload so host event types match.
 
+        `exclude` names plugins to skip even when enabled or launched (such as `ask_user` without a terminal).
         A declaration whose own module is not installed, such as a built-in saved by another Pax
         version, is skipped quietly: `/plugins list` still shows the failure. Loading it explicitly
         with `/plugins enable`, `add`, or `reload` still raises.
@@ -443,7 +444,7 @@ class SessionPlugins(Generic[DepsT]):
         self._process.join(self)
         failures: list[PluginLoadFailed] = []
         for entry in self._registration_order():
-            if not self._loads_at_start(entry):
+            if not self._loads_at_start(entry, exclude=exclude):
                 continue
             try:
                 await self.load(entry.name, fresh=fresh)
@@ -476,11 +477,12 @@ class SessionPlugins(Generic[DepsT]):
             entry.name in self._process.launch and entry.declaration is not self._project.get(entry.name)
         )
 
-    def _loads_at_start(self, entry: PluginEntry[DepsT]) -> bool:
-        """Whether `load_all` loads `entry`: enabled or launched, not loaded yet, and not included in a loaded plugin."""
+    def _loads_at_start(self, entry: PluginEntry[DepsT], *, exclude: Collection[str] = ()) -> bool:
+        """Whether `load_all` loads `entry`: enabled or launched, not excluded, not loaded yet, and not included in a loaded plugin."""
         # From what is loaded now: a plugin loaded earlier in this loop may include this one.
         return (
-            self.wanted(entry)
+            entry.name not in exclude
+            and self.wanted(entry)
             and entry.loaded is None
             and included_by(entry.declaration.factory, self._loaded_includes()) is None
         )

@@ -263,7 +263,7 @@ class Settings(BaseModel):
     )
     acp_sub_agents: bool = Field(
         default=False,
-        description='Enable `coder` sub-agent delegation in `pax acp`.',
+        description='Allow Coder sub-agent delegation in pax acp. Off while delegated approvals cannot reach an ACP client.',
     )
     acp_prompt_image: bool = Field(
         default=False,

@@ -9,17 +9,20 @@ import sys
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Literal
 
 import acp
 from acp import schema
-from anyio import to_thread
+from anyio import CancelScope, to_thread
+from rich.console import Console
 
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models import Model, infer_model_profile
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.experimental.acp import (
@@ -38,11 +41,24 @@ from pydantic_ai_pax.app import open_stock_agent
 from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.commands import Command, Commands, is_command_input
-from pydantic_ai_pax.config import Settings
-from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.config import SETTING_FIELDS, Settings, resolve_settings
+from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
+from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
+from pydantic_ai_pax.config.settings_store import SettingsStore, canonical_plugin_declarations
 from pydantic_ai_pax.models.context_window import saved_context_window
-from pydantic_ai_pax.plugins import ACPSurface
-from pydantic_ai_pax.runtime.session import local_workspace
+from pydantic_ai_pax.models.resolver import ModelResolver
+from pydantic_ai_pax.plugins import ACPSurface, SessionEndReason, SessionStart
+from pydantic_ai_pax.plugins.loader import SessionPlugins
+from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
+from pydantic_ai_pax.runtime.session import (
+    ModelDefaults,
+    SavedContextWindows,
+    SessionModels,
+    StockAgent,
+    local_workspace,
+    resolve_model_name,
+)
+from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
 
 TERMINAL_AUTH_ID = 'terminal'
@@ -456,6 +472,125 @@ async def _session_config(
     return ACPSessionConfig(deps=None, capabilities=[workspace], toolsets=toolsets)
 
 
+def _model_settings(store: SettingsStore, loader: SessionPlugins[None], name: str) -> ModelSettings | None:
+    from pydantic_ai_pax.models.model_settings import model_settings_from_json
+
+    return model_settings_from_json(store.model_settings(name), model=loader.settings_model(name)).to_model_settings()
+
+
+@asynccontextmanager
+async def _open_plugin_agent(
+    *,
+    workspace: Path,
+    model: Model | str | None,
+    store: SettingsStore,
+    settings: Settings | None,
+    project: ProjectSettings | None,
+    launch_plugins: Sequence[str],
+) -> AsyncGenerator[tuple[StockAgent[None, str], tuple[ACPSurface, ...], tuple[Command, ...], Settings]]:
+    """Open the ACP agent with the shell's plugin loader (`ask_user` excluded, `coder.sub_agents` from `acp.sub_agents`)."""
+    root = workspace.resolve()
+    resolved_project = (
+        project if project is not None else await to_thread.run_sync(lambda: load_project_settings(root, store=store))
+    )
+    if resolved_project.pending_notice is not None:
+        print(resolved_project.pending_notice, file=sys.stderr)
+    effective = (
+        settings
+        if settings is not None
+        else await to_thread.run_sync(
+            lambda: resolve_settings(store.overrides() | resolved_project.overrides, stored=True)
+        )
+    )
+    console = Console(file=sys.stderr, force_terminal=False)
+    builtins = STOCK_PLUGINS if effective.acp_sub_agents else DEFAULT_PLUGINS
+    process = ProcessPlugins[None](store=store, builtin=builtins, launch=launch_plugins)
+    project_plugins = canonical_plugin_declarations(resolved_project.plugins)
+    if launch_plugins:
+        process.check_launch(project_plugins, console=console)
+    if not effective.acp_sub_agents:
+        declared = process.declared(project_plugins, console=console)
+        if (coder := declared.get('coder')) is not None and coder.settings.get('sub_agents'):
+            process.staged['coder'] = coder.model_copy(update={'settings': {**coder.settings, 'sub_agents': False}})
+
+    model_name = model if isinstance(model, str) else None
+    session_settings = effective.model_copy(update={'model': model_name}) if model_name is not None else effective
+    template = StockAgent(
+        model if isinstance(model, Model) else None, deps_type=type(None), output_type=str, capabilities=[]
+    )
+    models = ModelResolver(console=console, store=store, pool_accounts=lambda: effective.pool_accounts)
+    session_commands = Commands(workspace=lambda: root)
+    loader: SessionPlugins[None]
+    model_defaults = ModelDefaults[None](lambda name: _model_settings(store, loader, name))
+    loader = SessionPlugins[None](
+        process=process,
+        console=console,
+        commands=session_commands,
+        session_start=lambda: SessionStart(agent=template, settings=session_settings),
+        project=resolved_project.plugins,
+        setting=lambda key: effective.model_dump()[SETTING_FIELDS[key]],
+        workspace=lambda: root,
+        resolve_model=models.resolve,
+        model_settings=model_defaults.defaults,
+    )
+    models.plugins = loader.model_providers
+    reason: SessionEndReason = 'error'
+    try:
+        await loader.load_all(exclude=('ask_user',))
+        bound: list[AgentCapability[None]] = [
+            *loader.run_capabilities(),
+            Permissions[None](effective.acp_approval),
+            NON_STRICT_SCHEMAS,
+        ]
+        if (local := local_workspace(bound, root)) is not None:
+            bound.append(local)
+        agent = template.with_plugins(
+            [
+                *bound,
+                SessionModels[None](lambda _, name: resolve_model_name(models.resolve, name)),
+                SavedContextWindows[None](partial(saved_context_window, store)),
+                model_defaults,
+            ],
+            model=model_name,
+        )
+        plugin_surfaces = tuple(loader.acp_surfaces().values())
+        plugin_commands = tuple(session_commands)
+        async with agent:
+            yield agent, plugin_surfaces, plugin_commands, effective
+        reason = 'exit'
+    finally:
+        with CancelScope(shield=True):
+            await loader.close(reason)
+
+
+def _build_pax_adapter(
+    agent: AbstractAgent[None, str],
+    *,
+    composed: _ComposedSurface,
+    effective: Settings,
+    store: SettingsStore,
+    model: Model | str | None,
+    usage_limits: UsageLimits,
+) -> PaxACPAgent:
+    return PaxACPAgent(
+        agent,
+        # The agent's identity, which a distribution of Pax replaces; the command that opens it may differ.
+        name=agent_name(),
+        version=installed().version,
+        session_config=lambda session: _session_config(
+            session, store=store, connect_mcp_servers=effective.acp_connect_client_mcp_servers
+        ),
+        prompt_capabilities=composed.prompt_capabilities,
+        mcp_capabilities=composed.mcp_capabilities,
+        tool_presenter=composed.tool_presenter,
+        models=composed.models,
+        usage_limits=usage_limits,
+        commands=composed.commands,
+        usage_builder=composed.usage,
+        context_window=lambda selected: _context_window(store, selected or model),
+    )
+
+
 @asynccontextmanager
 async def open_acp_agent(
     *,
@@ -463,53 +598,92 @@ async def open_acp_agent(
     model: Model | str | None,
     store: SettingsStore,
     usage_limits: UsageLimits,
+    settings: Settings | None = None,
+    project: ProjectSettings | None = None,
+    stock: bool = False,
+    launch_plugins: Sequence[str] = (),
     surfaces: Sequence[ACPSurface] = (),
     commands: Sequence[Command] = (),
 ) -> AsyncGenerator[PaxACPAgent]:
-    """The ACP adapter over the agent, open until the context exits.
+    """The ACP adapter over Pax, open until the context exits.
 
     `workspace` is where `pax acp` started; each session replaces it with the folder the client opens.
-    `acp.*` settings from `store` configure approval policy, sub-agents, prompt capabilities, model list,
-    and client MCP server connection. Loaded plugins' `ACPSurface`s compose over those defaults and are
-    validated against the ACP schema before `initialize`.
+    By default, loads the user's enabled, drop-in, and approved project plugins (excluding `ask_user`), with
+    `acp.*` settings configuring approval policy, sub-agents, prompt capabilities, model list, and client
+    MCP server connection. Loaded plugins' `ACPSurface`s compose over those defaults and are validated
+    against the ACP schema before `initialize`. Pass `stock=True` to opt out and serve `open_stock_agent`.
     """
-    settings = store.load()
-    composed = _compose_surface(
-        surfaces,
-        settings=settings,
-        store=store,
-        default_model=model,
-        default_commands=commands,
-    )
-    async with open_stock_agent(
+    if stock:
+        effective = settings if settings is not None else await to_thread.run_sync(store.load)
+        composed = _compose_surface(
+            surfaces,
+            settings=effective,
+            store=store,
+            default_model=model,
+            default_commands=commands,
+        )
+        async with open_stock_agent(
+            workspace=workspace,
+            model=model,
+            capabilities=[Permissions[None](effective.acp_approval)],
+            plugin_settings={'coder': {'sub_agents': effective.acp_sub_agents}},
+        ) as agent:
+            yield _build_pax_adapter(
+                agent,
+                composed=composed,
+                effective=effective,
+                store=store,
+                model=model,
+                usage_limits=usage_limits,
+            )
+        return
+
+    async with _open_plugin_agent(
         workspace=workspace,
         model=model,
-        capabilities=[Permissions[None](settings.acp_approval)],
-        plugin_settings={'coder': {'sub_agents': settings.acp_sub_agents}},
-    ) as agent:
-        yield PaxACPAgent(
+        store=store,
+        settings=settings,
+        project=project,
+        launch_plugins=launch_plugins,
+    ) as (agent, plugin_surfaces, plugin_commands, effective):
+        composed = _compose_surface(
+            (*plugin_surfaces, *surfaces),
+            settings=effective,
+            store=store,
+            default_model=model,
+            default_commands=commands or plugin_commands,
+        )
+        yield _build_pax_adapter(
             agent,
-            # The agent's identity, which a distribution of Pax replaces; the command that opens it may differ.
-            name=agent_name(),
-            version=installed().version,
-            session_config=lambda session: _session_config(
-                session, store=store, connect_mcp_servers=settings.acp_connect_client_mcp_servers
-            ),
-            prompt_capabilities=composed.prompt_capabilities,
-            mcp_capabilities=composed.mcp_capabilities,
-            tool_presenter=composed.tool_presenter,
-            models=composed.models,
+            composed=composed,
+            effective=effective,
+            store=store,
+            model=model,
             usage_limits=usage_limits,
-            commands=composed.commands,
-            usage_builder=composed.usage,
-            context_window=lambda selected: _context_window(store, selected or model),
         )
 
 
 async def serve_acp(
-    *, workspace: Path, model: Model | str | None, store: SettingsStore, usage_limits: UsageLimits
+    *,
+    workspace: Path,
+    model: Model | str | None,
+    store: SettingsStore,
+    usage_limits: UsageLimits,
+    settings: Settings | None = None,
+    project: ProjectSettings | None = None,
+    stock: bool = False,
+    launch_plugins: Sequence[str] = (),
 ) -> None:
-    """Serve the agent over ACP on stdin and stdout until the client disconnects."""
-    async with open_acp_agent(workspace=workspace, model=model, store=store, usage_limits=usage_limits) as adapter:
+    """Serve Pax over ACP on stdin and stdout until the client disconnects."""
+    async with open_acp_agent(
+        workspace=workspace,
+        model=model,
+        store=store,
+        usage_limits=usage_limits,
+        settings=settings,
+        project=project,
+        stock=stock,
+        launch_plugins=launch_plugins,
+    ) as adapter:
         # `session/close` is still unstable in the ACP SDK, whose router rejects it without this, as harness's does.
         await acp.run_agent(adapter, use_unstable_protocol=True)
