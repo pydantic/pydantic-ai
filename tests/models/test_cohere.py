@@ -42,6 +42,7 @@ from pydantic_ai.capabilities import NativeTool
 from pydantic_ai.exceptions import (
     ModelContextWindowExceededError,
     ModelEmptyResponseError,
+    ModelFeatureUnsupportedError,
     UserError,
 )
 from pydantic_ai.messages import MultiModalContent
@@ -677,7 +678,7 @@ async def test_multimodal(allow_model_requests: None):
     m = CohereModel('command-r7b-12-2024', provider=CohereProvider(cohere_client=mock_client))
     agent = Agent(m)
 
-    with pytest.raises(RuntimeError, match=re.escape('Cohere does not yet support multi-modal inputs.')):
+    with pytest.raises(RuntimeError, match=re.escape('Cohere does not yet support multi-modal inputs.')) as exc_info:
         await agent.run(
             [
                 'hello',
@@ -686,6 +687,8 @@ async def test_multimodal(allow_model_requests: None):
                 ),
             ]
         )
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == 'image_input'
 
 
 @pytest.mark.parametrize(
@@ -704,8 +707,9 @@ def test_multimodal_tool_return(file: MultiModalContent):
     any request is made, so there is nothing to record.
     """
     req = ModelRequest(parts=[ToolReturnPart(tool_name='get_file', content=['Here it is.', file], tool_call_id='1')])
-    with pytest.raises(NotImplementedError, match='Files are not supported in Cohere tool returns'):
+    with pytest.raises(NotImplementedError, match='Files are not supported in Cohere tool returns') as exc_info:
         list(CohereModel._map_user_message(req))  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
 
 
 def test_model_status_error(allow_model_requests: None) -> None:

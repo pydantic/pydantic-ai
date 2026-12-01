@@ -26,6 +26,7 @@ from ..exceptions import (
     ModelContextWindowExceededError,
     ModelEmptyResponseError,
     ModelHTTPError,
+    _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
 )
 from ..messages import (
     AudioUrl,
@@ -77,6 +78,7 @@ from . import (
 )
 from ._tool_choice import resolve_tool_choice
 from ._transport_errors import transport_error_message
+from ._unsupported_input import file_input_feature
 
 try:
     from mistralai.client import Mistral
@@ -869,11 +871,17 @@ class MistralModel(Model[Mistral]):
                     case DocumentUrl():
                         content.append(await self._map_document_url(item))
                     case AudioUrl():
-                        raise NotImplementedError('AudioUrl is not supported in Mistral user prompts')
+                        raise _FeatureUnsupportedNotImplementedError(
+                            self.model_name, 'audio_input', 'AudioUrl is not supported in Mistral user prompts'
+                        )
                     case VideoUrl():
-                        raise NotImplementedError('VideoUrl is not supported in Mistral user prompts')
+                        raise _FeatureUnsupportedNotImplementedError(
+                            self.model_name, 'video_input', 'VideoUrl is not supported in Mistral user prompts'
+                        )
                     case UploadedFile():
-                        raise NotImplementedError('UploadedFile is not supported in Mistral user prompts')
+                        raise _FeatureUnsupportedNotImplementedError(
+                            self.model_name, 'file_url_input', 'UploadedFile is not supported in Mistral user prompts'
+                        )
                     case CachePoint():
                         pass
                     case _:
@@ -911,8 +919,10 @@ class MistralModel(Model[Mistral]):
         elif item.media_type == 'application/pdf':
             return MistralDocumentURLChunk(document_url=item.data_uri, type='document_url')
         else:
-            raise NotImplementedError(
-                'BinaryContent other than text-like, image, or PDF is not supported in Mistral user prompts'
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name,
+                file_input_feature(item),
+                'BinaryContent other than text-like, image, or PDF is not supported in Mistral user prompts',
             )
 
     async def _map_document_url(self, item: DocumentUrl) -> MistralContentChunk:
@@ -932,8 +942,10 @@ class MistralModel(Model[Mistral]):
             else:
                 return MistralDocumentURLChunk(document_url=item.url, type='document_url')
         else:
-            raise NotImplementedError(
-                'DocumentUrl other than text-like or PDF is not supported in Mistral user prompts'
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name,
+                'document_input',
+                'DocumentUrl other than text-like or PDF is not supported in Mistral user prompts',
             )
 
 
