@@ -23,6 +23,7 @@ from pydantic_ai.profiles.anthropic import (
 from pydantic_ai.providers import Provider, missing_api_key_error
 from pydantic_ai.providers._bedrock_model_names import split_bedrock_model_id
 from pydantic_ai.providers._model_deprecations import ANTHROPIC_MODEL_DEPRECATIONS
+from pydantic_ai.providers.gateway import is_gateway_provider
 
 from .._json_schema import JsonSchema, JsonSchemaTransformer
 from .._json_schema_keywords import Subschema, iter_subschemas
@@ -264,6 +265,25 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
             AnthropicModelProfile() if deprecation is None else AnthropicModelProfile(deprecation=deprecation),
         )
 
+    def _configured_model_profile(self, model_name: str) -> ModelProfile | None:
+        """The model profile, with draft-07 `definitions` moved under `$defs` in strict schemas on the Claude API.
+
+        The move is verified on the Claude API only, whose client is exactly `AsyncAnthropic`: the platform clients that
+        subclass it, like `AsyncAnthropicFoundry`, keep `AnthropicJsonSchemaTransformer`, and so does the Pydantic AI
+        Gateway's Anthropic route, which uses an `AsyncAnthropic` client. As for thinking-block binding, it's a
+        client-class boundary, not a base-URL one: an `AsyncAnthropic` client with a proxy's base URL gets the move.
+        A subclass of `AnthropicProvider` that picks another transformer keeps it.
+        """
+        profile = self.model_profile(model_name)
+        if (
+            profile is None
+            or profile.get('json_schema_transformer') is not AnthropicJsonSchemaTransformer
+            or type(self.client) is not AsyncAnthropic
+            or is_gateway_provider(self)
+        ):
+            return profile
+        return merge_profile(profile, AnthropicModelProfile(json_schema_transformer=_ClaudeAPIJsonSchemaTransformer))
+
     @overload
     def __init__(self, *, anthropic_client: AsyncAnthropicClient | None = None) -> None: ...
 
@@ -349,13 +369,11 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
     - Removes unsupported constraints (minLength, pattern, etc.)
     - Moves removed constraints to description field
     - Removes title and $schema fields
-
-    It keeps only `$defs`, so with `strict=True`, once a `$ref` outside a root draft-07 `definitions` points into one
-    of its entries, every entry is moved under `$defs` first. If the moved schema fails, the schema is transformed as
-    written.
     """
 
     def walk(self) -> JsonSchema:
+        schema = super().walk()
+
         # The caller (pydantic_ai.models._customize_tool_def or _customize_output_object) coalesces
         # - output_object.strict = self.is_strict_compatible
         # - tool_def.strict = self.is_strict_compatible
@@ -364,6 +382,49 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
         # https://github.com/pydantic/pydantic-ai/issues/3541
         self.is_strict_compatible = self.strict is True  # not compatible when strict is False/None
 
+        if self.strict is True:
+            from anthropic import transform_schema
+
+            return transform_schema(schema)
+        else:
+            return schema
+
+    def _handle_object(self, schema: JsonSchema) -> JsonSchema:
+        schema = super()._handle_object(schema)
+        if self.strict is True and not _COUNTING_STRICT_SCHEMAS.get():
+            additional_properties = schema.get('additionalProperties')
+            if isinstance(additional_properties, dict) or additional_properties is True:
+                warnings.warn(
+                    '`dict` fields are not supported by Anthropic in strict mode '
+                    '(including `NativeOutput`, which is automatically selected when thinking is enabled). '
+                    "Anthropic's schema transformation sets `additionalProperties` to `false`, "
+                    'which forces the model to return `{}`. '
+                    'Use a `list` of `tuple[str, str]`, or a `TypedDict` or `dataclass` '
+                    'with explicit `key` and `value` fields, '
+                    'or set `output_type=PromptedOutput(...)`.',
+                    UserWarning,
+                )
+        return schema
+
+    def transform(self, schema: JsonSchema) -> JsonSchema:
+        schema.pop('title', None)
+        schema.pop('$schema', None)
+        if self.strict is True:
+            _const_to_typed_enum(schema)
+        return schema
+
+
+class _ClaudeAPIJsonSchemaTransformer(AnthropicJsonSchemaTransformer):
+    """Moves a root draft-07 `definitions` under `$defs` in strict schemas, for the Claude API.
+
+    Anthropic's SDK `transform_schema()` keeps only `$defs`, so with `strict=True`, once a `$ref` outside `definitions`
+    points into one of its entries, every entry is moved under `$defs` first. If the moved schema fails, the schema is
+    transformed as written.
+
+    The move is verified on the Claude API only, so `AnthropicProvider` gives it to the Claude API's client alone.
+    """
+
+    def walk(self) -> JsonSchema:
         # `transform_schema()` keeps only `$defs`: it moves draft-07 `definitions`, where zod v4 and `pydantic.v1` put
         # subschemas, into the description, leaving the `$ref`s into them pointing at nothing. Anthropic also rejects a
         # strict schema that has both keys. So once a `$ref` outside `definitions` points into one of its entries,
@@ -392,25 +453,19 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
                 target = targets[name].replace('~', '~0').replace('/', '~1')
                 node['$ref'] = f'#/$defs/{target}{rest}'
             # The move is best effort. When the moved schema fails, because a moved entry isn't a schema the walk can
-            # take or one `transform_schema()` can type (such as `{}`), the schema is transformed as written instead:
-            # `definitions` folds into the description and its `$ref`s dangle, which Anthropic accepts in a tool sent
-            # without `strict` and rejects with a 400 in a tool sent with it. The moved schema has no `definitions`
-            # left, so its own walk moves nothing.
+            # take or one `transform_schema()` can type (such as `{}`), or a subclass takes other constructor
+            # arguments, the schema is transformed as written instead: `definitions` folds into the description and its
+            # `$ref`s dangle, which Anthropic accepts in a tool sent without `strict` and rejects with a 400 in a tool
+            # sent with it. The moved schema has no `definitions` left, so its own walk moves nothing.
             with suppress(UserError, ValueError, TypeError):
-                return AnthropicJsonSchemaTransformer(
+                return type(self)(
                     moved,
                     strict=True,
                     prefer_inlined_defs=self.prefer_inlined_defs,
                     simplify_nullable_unions=self.simplify_nullable_unions,
                 ).walk()
 
-        schema = super().walk()
-        if self.strict is not True:
-            return schema
-
-        from anthropic import transform_schema
-
-        return transform_schema(schema)
+        return super().walk()
 
     @staticmethod
     def _refs_into_definitions(
@@ -431,30 +486,6 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
                     if (name := token.replace('~1', '/').replace('~0', '~')) in definitions:
                         yield node, name, f'{slash}{rest}'
                 pending.extend(iter_subschemas(node))
-
-    def _handle_object(self, schema: JsonSchema) -> JsonSchema:
-        schema = super()._handle_object(schema)
-        if self.strict is True and not _COUNTING_STRICT_SCHEMAS.get():
-            additional_properties = schema.get('additionalProperties')
-            if isinstance(additional_properties, dict) or additional_properties is True:
-                warnings.warn(
-                    '`dict` fields are not supported by Anthropic in strict mode '
-                    '(including `NativeOutput`, which is automatically selected when thinking is enabled). '
-                    "Anthropic's schema transformation sets `additionalProperties` to `false`, "
-                    'which forces the model to return `{}`. '
-                    'Use a `list` of `tuple[str, str]`, or a `TypedDict` or `dataclass` '
-                    'with explicit `key` and `value` fields, '
-                    'or set `output_type=PromptedOutput(...)`.',
-                    UserWarning,
-                )
-        return schema
-
-    def transform(self, schema: JsonSchema) -> JsonSchema:
-        schema.pop('title', None)
-        schema.pop('$schema', None)
-        if self.strict is True:
-            _const_to_typed_enum(schema)
-        return schema
 
 
 def _const_to_typed_enum(schema: JsonSchema) -> None:

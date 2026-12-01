@@ -11,11 +11,13 @@ Test organization:
 
 from __future__ import annotations as _annotations
 
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any
 
+import httpx2
 import pytest
 from pydantic import BaseModel, Field, JsonValue
 
@@ -24,6 +26,7 @@ from pydantic_ai._json_schema import JsonSchema
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelResponse, ThinkingPart
 from pydantic_ai.output import NativeOutput
+from pydantic_ai.providers import Provider
 from pydantic_ai.settings import ModelSettings
 
 from ..._inline_snapshot import snapshot
@@ -31,11 +34,19 @@ from ...conftest import RequestCapture, try_import
 from ..test_anthropic import MockAnthropic, get_mock_chat_completion_kwargs
 
 with try_import() as imports_successful:
-    from anthropic import AsyncAnthropic, omit as OMIT
+    from anthropic import (
+        AsyncAnthropic,
+        AsyncAnthropicBedrock,
+        AsyncAnthropicBedrockMantle,
+        AsyncAnthropicFoundry,
+        AsyncAnthropicVertex,
+        omit as OMIT,
+    )
     from anthropic.types.beta import BetaMessage, BetaTextBlock, BetaUsage
 
     from pydantic_ai.models.anthropic import AnthropicModel
-    from pydantic_ai.providers.anthropic import AnthropicProvider
+    from pydantic_ai.providers.anthropic import AnthropicProvider, AsyncAnthropicClient
+    from pydantic_ai.providers.gateway import gateway_provider
 
 if TYPE_CHECKING:
     from pydantic_ai.models.anthropic import AnthropicModel
@@ -226,6 +237,132 @@ async def test_strict_tool_draft07_definitions(
     assert [(call.tool_name, call.args_as_dict()) for call in result.output.calls] == snapshot(
         [('save_addresses', {'home': {'city': 'Paris'}, 'work': {'city': 'Berlin'}})]
     )
+
+
+@pytest.mark.vcr(ignore_hosts=['*'])
+@pytest.mark.parametrize('client_id', ['api', 'bedrock', 'mantle', 'vertex', 'foundry', 'gateway'])
+async def test_strict_tool_draft07_definitions_by_client(allow_model_requests: None, client_id: str):
+    """Only the Claude API's client moves a strict tool's `definitions` under `$defs`.
+
+    The others send the schema `transform_schema()` makes of it, where `definitions` folds into the description and the
+    `$ref` dangles. A mock transport: what the request carries is the claim, and the other clients' platforms need
+    credentials to record.
+    """
+    bodies: list[dict[str, JsonValue]] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        return httpx2.Response(
+            200,
+            json={
+                'id': 'msg_0123',
+                'type': 'message',
+                'role': 'assistant',
+                'model': 'claude-haiku-4-5',
+                'content': [{'type': 'text', 'text': 'OK'}],
+                'stop_reason': 'end_turn',
+                'usage': {'input_tokens': 5, 'output_tokens': 1},
+            },
+        )
+
+    tool = ToolDefinition(
+        name='save_addresses',
+        description='Save the home and work addresses.',
+        parameters_json_schema={
+            'type': 'object',
+            'properties': {'home': {'$ref': '#/definitions/Address'}},
+            'required': ['home'],
+            'definitions': {
+                'Address': {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': ['city']}
+            },
+        },
+        strict=True,
+    )
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http_client:
+        providers: dict[str, Callable[[], tuple[str, Provider[AsyncAnthropicClient]]]] = {
+            'api': lambda: (
+                'claude-haiku-4-5',
+                AnthropicProvider(anthropic_client=AsyncAnthropic(api_key='x', http_client=http_client)),
+            ),
+            'bedrock': lambda: (
+                'us.anthropic.claude-haiku-4-5-20251001-v1:0',
+                AnthropicProvider(
+                    anthropic_client=AsyncAnthropicBedrock(api_key='x', aws_region='us-east-1', http_client=http_client)
+                ),
+            ),
+            'mantle': lambda: (
+                'anthropic.claude-haiku-4-5',
+                AnthropicProvider(
+                    anthropic_client=AsyncAnthropicBedrockMantle(
+                        api_key='x', aws_region='us-east-1', http_client=http_client
+                    )
+                ),
+            ),
+            'vertex': lambda: (
+                'claude-haiku-4-5@20251001',
+                AnthropicProvider(
+                    anthropic_client=AsyncAnthropicVertex(
+                        project_id='p', region='us-east5', access_token='x', http_client=http_client
+                    )
+                ),
+            ),
+            'foundry': lambda: (
+                'claude-haiku-4-5',
+                AnthropicProvider(
+                    anthropic_client=AsyncAnthropicFoundry(
+                        api_key='x', base_url='https://example.com/anthropic', http_client=http_client
+                    )
+                ),
+            ),
+            'gateway': lambda: (
+                'claude-haiku-4-5',
+                gateway_provider('anthropic', api_key='x', base_url='https://gateway.example', http_client=http_client),
+            ),
+        }
+        model_name, provider = providers[client_id]()
+        agent = Agent(
+            AnthropicModel(model_name, provider=provider),
+            toolsets=[ExternalToolset([tool])],
+            output_type=[str, DeferredToolRequests],
+            model_settings=ModelSettings(max_tokens=256),
+        )
+        await agent.run('Save my address.')
+
+    if client_id == 'api':
+        input_schema: JsonSchema = {
+            '$defs': {
+                'Address': {
+                    'type': 'object',
+                    'properties': {'city': {'type': 'string'}},
+                    'additionalProperties': False,
+                    'required': ['city'],
+                }
+            },
+            'type': 'object',
+            'properties': {'home': {'$ref': '#/$defs/Address'}},
+            'additionalProperties': False,
+            'required': ['home'],
+        }
+    else:
+        input_schema = {
+            'type': 'object',
+            'properties': {'home': {'$ref': '#/definitions/Address'}},
+            'additionalProperties': False,
+            'required': ['home'],
+            'description': (
+                "{definitions: {'Address': {'type': 'object', 'properties': {'city': {'type': 'string'}}, "
+                "'required': ['city']}}}"
+            ),
+        }
+    [body] = bodies
+    assert body['tools'] == [
+        {
+            'name': 'save_addresses',
+            'description': 'Save the home and work addresses.',
+            'input_schema': input_schema,
+            'strict': True,
+        }
+    ]
 
 
 # =============================================================================

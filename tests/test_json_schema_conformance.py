@@ -242,9 +242,8 @@ def _dangling_refs(cls: type[JsonSchemaTransformer], *, strict: bool | None = No
     list-form subschema: https://github.com/pydantic/pydantic-ai/pull/8379 and
     https://github.com/pydantic/pydantic-ai/pull/9560 left those as they are.
     """
-    sdk_rejects = strict is True and cls is TRANSFORMERS.get(
-        'pydantic_ai.providers.anthropic.AnthropicJsonSchemaTransformer'
-    )
+    anthropic = TRANSFORMERS.get('pydantic_ai.providers.anthropic.AnthropicJsonSchemaTransformer')
+    sdk_rejects = strict is True and anthropic is not None and issubclass(cls, anthropic)
     loud: tuple[type[Exception], ...] = (UserError, ValueError, TypeError) if sdk_rejects else (UserError,)
     dangling: dict[str, list[str]] = {}
     for case, schema in CORPUS.items():
@@ -294,10 +293,21 @@ def test_walk_resolves_every_ref(name: str, strict: bool | None):
     The exceptions are the corpus cases in `known_dangling`, by transformer and `strict`.
     """
     known_dangling: dict[tuple[str, bool | None], set[str]] = {
+        # Strict mode folds a root `definitions` into the description, and only the Claude API's client gets the
+        # transformer that moves it under `$defs` first.
+        ('pydantic_ai.providers.anthropic.AnthropicJsonSchemaTransformer', True): {
+            'definitions-false',
+            'definitions-plain',
+            'definitions-pointer_ref',
+            'definitions-recursive_ref',
+            'definitions-ref',
+            'definitions-single_member_union',
+            'definitions-true',
+        },
         # Anthropic's SDK rejects a boolean definition under `$defs`, so strict mode transforms these schemas as
         # written, folding `definitions` into the description. https://github.com/pydantic/pydantic-ai/pull/8379 and
         # https://github.com/pydantic/pydantic-ai/pull/9560 left boolean strict subschemas as they are.
-        ('pydantic_ai.providers.anthropic.AnthropicJsonSchemaTransformer', True): {
+        ('pydantic_ai.providers.anthropic._ClaudeAPIJsonSchemaTransformer', True): {
             'definitions-true',
             'definitions-false',
         },

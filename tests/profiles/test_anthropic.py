@@ -45,7 +45,11 @@ with try_import() as imports_successful:
     )
     from pydantic_ai.native_tools._tool_search import ToolSearchTool
     from pydantic_ai.profiles.anthropic import anthropic_model_profile
-    from pydantic_ai.providers.anthropic import AnthropicJsonSchemaTransformer, AnthropicProvider
+    from pydantic_ai.providers.anthropic import (
+        AnthropicJsonSchemaTransformer,
+        AnthropicProvider,
+        _ClaudeAPIJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
+    )
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='anthropic not installed'),
@@ -412,7 +416,7 @@ def test_strict_true_draft07_definitions():
     Anthropic's `transform_schema()` keeps `$defs`, but moves `definitions`, like any keyword it doesn't support,
     into the description. A unit test: the loss happens in `walk()`, before any request is built.
     """
-    transformed = AnthropicJsonSchemaTransformer(_tree_schema('definitions'), strict=True).walk()
+    transformed = _ClaudeAPIJsonSchemaTransformer(_tree_schema('definitions'), strict=True).walk()
 
     assert transformed == AnthropicJsonSchemaTransformer(_tree_schema('$defs'), strict=True).walk()
     assert transformed == snapshot(
@@ -463,7 +467,7 @@ def test_strict_true_draft07_definitions_name_collision():
         },
     }
 
-    transformed = AnthropicJsonSchemaTransformer(schema, strict=True).walk()
+    transformed = _ClaudeAPIJsonSchemaTransformer(schema, strict=True).walk()
 
     assert transformed == snapshot(
         {
@@ -506,7 +510,7 @@ def test_strict_true_unreferenced_draft07_definitions():
         'definitions': {'Anything': {}, 'Alias': {'$ref': '#/definitions/Anything'}},
     }
 
-    assert AnthropicJsonSchemaTransformer(schema, strict=True).walk() == snapshot(
+    assert _ClaudeAPIJsonSchemaTransformer(schema, strict=True).walk() == snapshot(
         {
             'type': 'object',
             'properties': {'name': {'type': 'string'}},
@@ -532,7 +536,7 @@ def test_strict_true_referenced_untyped_draft07_definition():
         'definitions': {'Anything': {}},
     }
 
-    assert AnthropicJsonSchemaTransformer(schema, strict=True).walk() == snapshot(
+    assert _ClaudeAPIJsonSchemaTransformer(schema, strict=True).walk() == snapshot(
         {
             'type': 'object',
             'properties': {'value': {'$ref': '#/definitions/Anything'}},
@@ -567,7 +571,7 @@ def test_strict_true_referenced_malformed_draft07_definition(entry: object, desc
         'definitions': {'Bad': entry},
     }
 
-    assert AnthropicJsonSchemaTransformer(schema, strict=True).walk() == {
+    assert _ClaudeAPIJsonSchemaTransformer(schema, strict=True).walk() == {
         'type': 'object',
         'properties': {'a': {'$ref': '#/definitions/Bad'}},
         'additionalProperties': False,
@@ -589,13 +593,13 @@ def test_strict_true_draft07_definitions_fallback_raises_as_written_error():
     }
 
     with pytest.raises(ValueError, match="Schema must have a 'type', 'anyOf', 'oneOf', or 'allOf' field"):
-        AnthropicJsonSchemaTransformer(schema, strict=True).walk()
+        _ClaudeAPIJsonSchemaTransformer(schema, strict=True).walk()
 
 
 @pytest.mark.parametrize('strict', [False, None])
 def test_draft07_definitions_kept_without_strict(strict: bool | None):
     """Without strict=True, a root draft-07 `definitions` is left as written."""
-    transformed = AnthropicJsonSchemaTransformer(_tree_schema('definitions'), strict=strict).walk()
+    transformed = _ClaudeAPIJsonSchemaTransformer(_tree_schema('definitions'), strict=strict).walk()
 
     assert transformed == _tree_schema('definitions')
 
@@ -609,7 +613,53 @@ def test_malformed_root_raises_user_error(root: object, strict: bool | None):
     any request is built.
     """
     with pytest.raises(UserError, match='Invalid JSON Schema at `<root>`: a schema must be an object or a boolean'):
-        AnthropicJsonSchemaTransformer(root, strict=strict)  # pyright: ignore[reportArgumentType]
+        _ClaudeAPIJsonSchemaTransformer(root, strict=strict)  # pyright: ignore[reportArgumentType]
+
+
+def test_strict_true_draft07_definitions_subclass_overrides():
+    """A subclass's `transform` and `_handle_object` overrides apply to moved `definitions` as they do to `$defs`.
+
+    A unit test: the overrides run in `walk()`, before any request is built.
+    """
+
+    class Marking(_ClaudeAPIJsonSchemaTransformer):
+        def transform(self, schema: JsonSchema) -> JsonSchema:
+            schema = super().transform(schema)
+            if schema.get('type') == 'string':
+                schema['description'] = 'marked by transform'
+            return schema
+
+        def _handle_object(self, schema: JsonSchema) -> JsonSchema:
+            schema = super()._handle_object(schema)
+            schema['description'] = 'marked by _handle_object'
+            return schema
+
+    transformed = Marking(_tree_schema('definitions'), strict=True).walk()
+
+    assert transformed == Marking(_tree_schema('$defs'), strict=True).walk()
+    node = transformed['$defs']['Node']
+    assert (transformed['description'], node['description'], node['properties']['name']['description']) == snapshot(
+        ('marked by _handle_object', 'marked by _handle_object', 'marked by transform')
+    )
+
+
+def test_strict_true_draft07_definitions_subclass_constructor():
+    """A subclass whose constructor takes other arguments keeps the schema as written.
+
+    A unit test: the moved schema's transformer is built in `walk()`, before any request is built.
+    """
+
+    class NeedsMarker(_ClaudeAPIJsonSchemaTransformer):
+        def __init__(self, schema: JsonSchema, *, marker: str, strict: bool | None = None):
+            super().__init__(schema, strict=strict)
+            self.marker = marker
+
+    schema = _tree_schema('definitions')
+
+    assert (
+        NeedsMarker(schema, marker='x', strict=True).walk()
+        == AnthropicJsonSchemaTransformer(schema, strict=True).walk()
+    )
 
 
 # =============================================================================
