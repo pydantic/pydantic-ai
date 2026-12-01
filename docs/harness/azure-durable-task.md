@@ -117,6 +117,11 @@ completed results from history. This shapes how you write agents for it:
 - **Rejected responses reach the handler in an activity.** With an `event_stream_handler`, each
   `ModelResponseRejectedEvent` is handed to it in an activity. Earlier versions didn't hand that event
   over, so let orchestrations with an `event_stream_handler` finish before you upgrade.
+- **`run_stream()` gives a streamed deferred tool call to the handlers.** With a capability that
+  resolves deferred tool calls, such as `HandleDeferredToolCalls`, a call to a tool that requires approval
+  or is external that `run_stream()` streams goes to the handlers, which can add a tool call and a model
+  request activity. Earlier versions ended the run on the call, so let orchestrations that call
+  `run_stream()` with such a capability finish before you upgrade.
 - **Replay cost grows with run length.** Each replay re-runs the agent up to its latest step, so
   orchestrator CPU grows with the square of the number of model and tool steps. Keep very long
   conversations in separate orchestrations.

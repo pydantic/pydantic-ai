@@ -398,7 +398,8 @@ class _FinalResultCut:
     """Truncates a model request's event stream at its `FinalResultEvent`, keeping that event.
 
     When a handler can resolve deferred tool calls, a `FinalResultEvent` set off by a deferred tool call doesn't cut
-    the stream: the run goes on to the tool calls, so the handlers get the call first, as in `run()`.
+    the stream: the run goes on to the tool calls, so the handlers get the call first, as in `run()`. A durability
+    capability can keep the cut for a run its engine recorded while `run_stream()` ended there.
     """
 
     capability: AbstractCapability[Any]
