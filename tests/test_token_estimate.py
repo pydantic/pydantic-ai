@@ -119,7 +119,7 @@ def test_compaction_anchoring_is_pinned():
         *history[:2],
         ModelRequest(
             parts=[CompactionPart(content=TEXTS['prose'])],
-            metadata={'__pydantic_ai__': {'compaction_kept_messages': 2}},
+            metadata={'__pydantic_ai__': {'compaction_kept_responses': 1}},
         ),
         *history[3:],
     ]

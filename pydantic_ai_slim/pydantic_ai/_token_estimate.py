@@ -18,7 +18,7 @@ from collections.abc import Callable, Sequence
 from json import dumps
 from typing import TYPE_CHECKING, assert_never
 
-from ._context_size import compaction_kept_messages, context_input_tokens, context_tokens
+from ._context_size import compaction_kept_responses, context_input_tokens, context_tokens
 from ._instructions import instruction_window_start, is_loaded_block, window_boundary_index
 from .messages import (
     CapabilityLoadDeltaPart,
@@ -474,9 +474,11 @@ def _latest_usage_anchor(messages: Sequence[ModelMessage]) -> tuple[int, ModelRe
     """Return the most recent response with provider-reported input usage that measured the compacted history.
 
     A response before the latest `CompactionPart` measured the history that compaction replaced. So did one the
-    compaction kept as it was, after its part: core records how many messages a compaction kept on the message
-    holding its part, and those aren't anchors either, so a size trigger doesn't fire again right after a compaction.
-    The response holding a provider's compaction part is one: its usage says what the compaction left behind.
+    compaction kept as it was, after its part: core records how many responses with usage a compaction kept on the
+    message holding its part, and the first that many after it aren't anchors either, so a size trigger doesn't fire
+    again right after a compaction. Counting responses rather than messages holds when consecutive requests are merged
+    for sending. The response holding a provider's compaction part is one: its usage says what the compaction left
+    behind.
     """
     holder = next(
         (
@@ -486,19 +488,15 @@ def _latest_usage_anchor(messages: Sequence[ModelMessage]) -> tuple[int, ModelRe
         ),
         None,
     )
-    if holder is None:
-        holder, kept_until = 0, -1
-    else:
-        kept_until = holder + compaction_kept_messages(messages[holder])
-    for index in range(len(messages) - 1, holder - 1, -1):
-        message = messages[index]
-        if (
-            (index == holder or index > kept_until)
-            and isinstance(message, ModelResponse)
-            and message.usage.input_tokens
-        ):
-            return index, message
-    return None
+    anchors = [
+        (index, message)
+        for index, message in enumerate(messages)
+        if (holder is None or index >= holder) and isinstance(message, ModelResponse) and message.usage.input_tokens
+    ]
+    if holder is not None:
+        fresh = [anchor for anchor in anchors if anchor[0] > holder][compaction_kept_responses(messages[holder]) :]
+        anchors = fresh or [anchor for anchor in anchors if anchor[0] == holder]
+    return anchors[-1] if anchors else None
 
 
 def _revealed_tool_names(messages: Sequence[ModelMessage]) -> set[str]:

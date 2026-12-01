@@ -357,7 +357,7 @@ async def test_no_retrigger_after_compact_history(native: bool, via: str):
         'ModelResponse',
         'ModelRequest',
     ]
-    marks: dict[str, int] = {'compaction_kept_messages': 2}
+    marks: dict[str, int] = {'compaction_kept_responses': 1}
     if native:
         # A response that's only a compaction leaves behind just its summary.
         marks = {'context_input_tokens': 0, **marks}
@@ -368,6 +368,44 @@ async def test_no_retrigger_after_compact_history(native: bool, via: str):
     assert result.output == 'done'
     assert result.compactions == []
     assert model.compactions == (1 if native else 0)
+
+
+async def test_a_fresh_response_after_a_kept_tail_that_starts_with_a_request_is_an_anchor():
+    """The kept responses are counted, not the kept messages, as requests are merged for sending.
+
+    The summary's request and the kept user prompt after it are sent as one request. Had the count been of messages,
+    it would reach one past the kept tail there, and the fresh response that went over the threshold again would be
+    skipped.
+    """
+    calls = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return ModelResponse(parts=[ToolCallPart('lookup', {})], usage=usage(950))
+        return ModelResponse(parts=[TextPart('done')], usage=usage(20))
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('hi')]),
+        ModelResponse(parts=[TextPart('hello')], usage=usage(900)),
+        ModelRequest(parts=[UserPromptPart('next')]),
+    ]
+    model = FunctionModel(respond, model_name='primary', profile=ModelProfile(context_window=WINDOW))
+    agent = agent_with(model, CompactionThreshold(), KeepLatestTurn(keep=3))
+    compacted = (await agent.compact_history(history)).all_messages()
+    assert [type(message).__name__ for message in compacted] == [
+        'ModelRequest',
+        'ModelRequest',
+        'ModelResponse',
+        'ModelRequest',
+    ]
+
+    result = await agent.run(message_history=compacted)
+
+    assert result.output == 'done'
+    # Not on the kept response's 900 tokens, but on the fresh response's 950.
+    assert [record.reason for record in result.compactions] == ['threshold']
 
 
 async def test_no_retrigger_after_compact_history_kept_the_last_answer():
@@ -383,11 +421,12 @@ async def test_no_retrigger_after_compact_history_kept_the_last_answer():
     assert messages == [
         ModelRequest(
             parts=[CompactionPart(content='summary for native')],
-            metadata={'__pydantic_ai__': {'compaction_kept_messages': 1}},
+            metadata={'__pydantic_ai__': {'compaction_kept_responses': 1}},
         ),
         history[1],
     ]
     result = await agent.run('next', message_history=messages)
+    assert result.output == 'done'
     assert result.compactions == []
 
 

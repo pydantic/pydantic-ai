@@ -26,10 +26,10 @@ if TYPE_CHECKING:
     from .models import StreamedResponse
 
 __all__ = (
-    'compaction_kept_messages',
+    'compaction_kept_responses',
     'context_input_tokens',
     'context_tokens',
-    'mark_compaction_kept_messages',
+    'mark_compaction_kept_responses',
     'mark_context_input_tokens',
     'mark_context_window',
     'marked_context_input_tokens',
@@ -41,10 +41,10 @@ __all__ = (
 _CONTEXT_INPUT_TOKENS_KEY = 'context_input_tokens'
 # The key v2.56.0 stamped Google long decodes with, still read from the histories it saved.
 _INITIAL_INPUT_TOKENS_KEY = 'initial_input_tokens'
-# Internal, not public API: on the message holding a compaction's part, how many messages after it the compaction kept
-# as they were. A response among them measured the history before the compaction, so context-size estimates don't
-# read it as the compacted history's size. Core sets it only when they include a response with usage.
-_COMPACTION_KEPT_MESSAGES_KEY = 'compaction_kept_messages'
+# Internal, not public API: on the message holding a compaction's part, how many responses with usage the compaction kept
+# as they were after it. They measured the history before the compaction, so context-size estimates don't read them as
+# the compacted history's size. Responses rather than messages, as a request is sent merged with the ones next to it.
+_COMPACTION_KEPT_RESPONSES_KEY = 'compaction_kept_responses'
 # Internal, not public API: on a response a durable model unit returned, the context window of the model that served
 # it, as `{'model_name': ..., 'tokens': ...}`. Measured inside the unit, so a replay reads the recorded window rather
 # than the one its own release or pricing data would resolve, and decides what the recorded run did.
@@ -69,17 +69,17 @@ def marked_context_input_tokens(response: ModelResponse | StreamedResponse) -> i
     return None
 
 
-def mark_compaction_kept_messages(holder: ModelMessage, kept: int) -> None:
-    """Record on the message holding a compaction's part how many messages after it the compaction kept as they were."""
+def mark_compaction_kept_responses(holder: ModelMessage, kept: int) -> None:
+    """Record on the message holding a compaction's part how many responses with usage it kept as they were after it."""
     metadata = holder.metadata or {}
-    metadata.setdefault(_PYDANTIC_AI_METADATA_KEY, {})[_COMPACTION_KEPT_MESSAGES_KEY] = kept
+    metadata.setdefault(_PYDANTIC_AI_METADATA_KEY, {})[_COMPACTION_KEPT_RESPONSES_KEY] = kept
     holder.metadata = metadata
 
 
-def compaction_kept_messages(holder: ModelMessage) -> int:
-    """How many messages after `holder` its compaction kept, as `mark_compaction_kept_messages` recorded, or 0."""
+def compaction_kept_responses(holder: ModelMessage) -> int:
+    """How many responses with usage `holder`'s compaction kept, as `mark_compaction_kept_responses` recorded, or 0."""
     namespace = (holder.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
-    if _utils.is_str_dict(namespace) and isinstance(kept := namespace.get(_COMPACTION_KEPT_MESSAGES_KEY), int):
+    if _utils.is_str_dict(namespace) and isinstance(kept := namespace.get(_COMPACTION_KEPT_RESPONSES_KEY), int):
         return kept
     return 0
 
