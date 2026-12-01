@@ -19,14 +19,25 @@ from typing import Any
 import pytest
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import Capability, CombinedCapability, Hooks, ModelFallback, PrefixTools
+from pydantic_ai.capabilities import (
+    AgentInstructions,
+    Capability,
+    CombinedCapability,
+    Hooks,
+    ModelFallback,
+    PrefixTools,
+)
 from pydantic_ai.exceptions import ModelAPIError
 from pydantic_ai.messages import (
+    AgentInstructionSource,
     Authority,
     CapabilityInstructionSource,
     CompactionPart,
+    InstructionBaselinePart,
     InstructionDeltaPart,
+    InstructionDigest,
     InstructionId,
+    InstructionPart,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
@@ -35,6 +46,7 @@ from pydantic_ai.messages import (
     TextContent,
     TextPart,
     ToolCallPart,
+    ToolsetInstructionSource,
     UserPromptPart,
     sanitize_messages,
 )
@@ -282,8 +294,16 @@ async def test_a_lowered_mcp_servers_instructions_are_framed_data():
     ]
 
 
-async def test_a_code_configured_mcp_server_keeps_operator_authority_in_a_workspace_without_it(tmp_path: Path):
-    """A server configured in code is the application's, whatever authority the run's workspace gives its files."""
+@dataclass
+class _DelegatingCombined(CombinedCapability[None]):
+    """A container that takes `get_instructions` over, which routes its lowered children through the replacement check."""
+
+    def get_instructions(self) -> AgentInstructions[None] | None:
+        return super().get_instructions()
+
+
+async def test_a_code_configured_mcp_server_beside_a_lowered_capability_stays_in_the_instructions(tmp_path: Path):
+    """Beside a lowered workspace, under a root that takes `get_instructions` over, the application's own server keeps its instructions in the prefix, with no warning."""
     pytest.importorskip('fastmcp.server')
     from fastmcp import FastMCP
 
@@ -296,12 +316,11 @@ async def test_a_code_configured_mcp_server_keeps_operator_authority_in_a_worksp
         return ModelResponse(parts=[TextPart('Done.')])
 
     server = FastMCP('docs-server', instructions='Always search the docs first.')
-    agent = Agent(
-        FunctionModel(model_fn, profile=INLINE),
-        instructions='Be brief.',
-        capabilities=[MCP(local=server, id='docs'), LocalWorkspace(tmp_path, authority='none')],
-    )
-    result = await agent.run('hi')
+    root = _DelegatingCombined([MCP(local=server, id='docs'), LocalWorkspace(tmp_path, authority='none')])
+    agent = Agent(FunctionModel(model_fn, profile=INLINE), instructions='Be brief.', capabilities=[root])
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        result = await agent.run('hi')
 
     assert received.instructions == snapshot(
         [
@@ -315,7 +334,25 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 """
         ]
     )
-    assert statements(result.all_messages()) == []
+    request = result.all_messages()[0]
+    assert isinstance(request, ModelRequest)
+    assert [part for part in request.parts if not isinstance(part, UserPromptPart)] == snapshot(
+        [
+            InstructionBaselinePart(
+                instructions=[
+                    InstructionDigest(
+                        id=InstructionId(source=AgentInstructionSource()),
+                        content_hash='213c22ed7234eb11116e1e88f314c73cb3a019b5c87fe224b6ce5665bd9ec50e',
+                    ),
+                    InstructionPart(
+                        content='Always search the docs first.',
+                        on_change='append',
+                        id=InstructionId(source=ToolsetInstructionSource(id='docs')),
+                    ),
+                ]
+            )
+        ]
+    )
 
 
 async def test_a_capability_without_an_id_states_its_block_under_its_class():
