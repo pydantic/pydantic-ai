@@ -520,6 +520,122 @@ The [UI adapters](../ui/overview.md) keep capability parts on the server: they a
 
 Calling `ctx.enqueue` from a capability's hook or tool with a bare [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart], or with user text that contains something that looks like a framework frame (such as a `<system>` tag), emits a `UserWarning` pointing here. Application code, such as a tool registered on the agent or a function registered with [`Hooks`][pydantic_ai.capabilities.Hooks], enqueues either as before.
 
+## State the model sees {#state}
+
+Some state lives outside the agent and changes during a conversation: the state of the UI the user is looking at, a document your application has open, a tool's structured result. Re-sending it in full every turn costs its whole size each time, replacing it rewrites earlier history and busts the prompt cache, and writing it into the [instructions](#providing-instructions) from `deps` gives client-supplied data the application's voice.
+
+A capability states its state with [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state], the way it states instructions with `get_instructions()`: it returns the current value of each key, before every model request, and Pydantic AI records, compares and renders it. For state computed from the run context, such as `deps`, [`ContextState`][pydantic_ai.capabilities.ContextState] does it without a capability class:
+
+```python {title="context_state.py"}
+from dataclasses import dataclass, field
+
+from pydantic_ai import Agent, StatePart
+from pydantic_ai.capabilities import ContextState
+
+
+@dataclass
+class Deps:
+    cart: dict[str, int] = field(default_factory=dict[str, int])
+
+
+agent = Agent(
+    'test',
+    deps_type=Deps,
+    capabilities=[
+        ContextState(key='cart', value=lambda ctx: ctx.deps.cart, authority='user')
+    ],  # (1)!
+)
+
+deps = Deps(cart={'milk': 1})
+first = agent.run_sync('What is in my cart?', deps=deps)
+second = agent.run_sync(
+    'And now?', deps=deps, message_history=first.all_messages()
+)  # (2)!
+
+deps.cart['eggs'] = 12
+third = agent.run_sync('And now?', deps=deps, message_history=second.all_messages())
+
+current = StatePart.current(third.all_messages(), 'cart')  # (3)!
+assert current is not None
+print(current.text)
+#> {"milk":1,"eggs":12}
+```
+
+1. State from the user's client belongs at `authority='user'`: the model reads it as data the application attached on the user's behalf, never as the application's own words. `ContextState` defaults to `'operator'`, which sends the value as a mid-conversation system message, so keep that for state your own code produces.
+2. Nothing changed, so nothing is added to the history.
+3. Every statement stores the full value, so reading it back is looking up the last one.
+
+_(This example is complete, it can be run "as is")_
+
+Each key is its own stream in the history, recorded as a [`StatePart`][pydantic_ai.messages.StatePart], and the latest statement of a key is the one in effect:
+
+- **Unchanged means nothing.** A value whose text and authority are what the model last received adds nothing to the history. Dictionary key order and `1` against `1.0` are settled once, on the rendered text.
+- **A change goes out as a change.** The statement stores the full value, and, when it's shorter than the full value, the change from the earlier statement, which is what the model is sent: a [JSON Patch (RFC 6902)](https://datatracker.ietf.org/doc/html/rfc6902) for a JSON value, and a unified diff for text. The change is computed once, when it's recorded, so the same history sends the same bytes on every request, to every model of a [fallback](#model-request-attempts), and after a round trip through storage. If a [history processor](../message-history.md#processing-message-history) drops the statement a change is against, the model is sent the full value instead.
+- **The full value comes back every so often.** After eight changes in a row the next statement is the full value, so the model never has to apply more than a few patches in its head, and again after a [compaction](../message-history.md#compact-when-the-context-window-fills) or a history processor that drops a statement, so the history after it stands on its own.
+- **Leaving a key out withdraws it.** A key a capability stated before and doesn't state now, or states as `None`, is withdrawn: the model is told that its earlier values no longer apply.
+
+A statement reaches the model in the voice of its authority, which is the capability's [`authority`][pydantic_ai.capabilities.AbstractCapability], lowered by [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority]. At `'operator'` it's a mid-conversation system message; below it, data framed on the user channel behind a note saying what it is and where it came from, never in the application's voice. Text a client wrote inside the state can't pass for the application, and gets a note like any [text that looks like a frame](../message-history.md#framework-frames-and-content-fidelity).
+
+To state state from your own capability, return a mapping from `get_state()`. Values are text, a [`StructuredContent`][pydantic_ai.messages.StructuredContent], or anything Pydantic can serialize to JSON:
+
+```python {title="get_state.py"}
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic_ai import Agent, RunContext, StatePart
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.messages import ModelRequest
+
+
+@dataclass
+class Deps:
+    document: str | None = None
+
+
+@dataclass
+class OpenDocument(AbstractCapability[Deps]):
+    """States the document the user has open, whenever there is one."""
+
+    def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any] | None:
+        return {'document': ctx.deps.document} if ctx.deps.document else None
+
+
+agent = Agent(
+    'test',
+    deps_type=Deps,
+    capabilities=[OpenDocument(id='open_document').with_authority('none')],
+)
+
+first = agent.run_sync('Summarize it.', deps=Deps(document='Q3 revenue grew 11%.'))
+second = agent.run_sync(
+    'Thanks!', deps=Deps(), message_history=first.all_messages()
+)  # (1)!
+print(
+    [
+        (part.key, part.content)
+        for message in second.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, StatePart)
+    ]
+)
+#> [('document', 'Q3 revenue grew 11%.'), ('document', None)]
+```
+
+1. The second run has no document, so the capability leaves the key out and it's withdrawn.
+
+_(This example is complete, it can be run "as is")_
+
+Code that learns a value in the middle of a step, such as a tool, can instead [enqueue](#capability-parts) a [`StatePart`][pydantic_ai.messages.StatePart] with `ctx.enqueue`; it's recorded the same way, so a copy of a value the model already has is dropped. A key stays live until something withdraws it or a compaction would restate it, so a capability that enqueues state decides when to withdraw it.
+
+A few things to keep in mind:
+
+- State is never in the instructions, so a change to it never moves the cached prefix. To leave earlier statements off the request instead, for a value where the history itself would mislead the model or leak something, set [`on_change='rewrite'`][pydantic_ai.messages.StatePart.on_change]: the model is sent only the latest statement of the key, where it was recorded, which moves the cache from the first statement it leaves off.
+- A UI that sends the whole history back with each request gets the full value each time, because [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] drops capability parts a client sends back. Changes need history kept on the server, for example with [conversation storage](../persistence.md).
+- A capability that [defers loading](on-demand.md) states its state once it's loaded. A realtime session is sent each statement in full.
+- A key is shown to the model as an attribute of the frame: letters, digits and `_.:-`, by convention namespaced by its producer, such as `ui_state` or `mcp.server.tool`. When two capabilities state the same key, the later one's value is recorded.
+
 ## Framing data in prompt text
 
 A capability that puts data into prompt text, such as a stored memory, a reviewer's feedback or a sub-agent's output, can tag it so the model knows where it came from and treats it as data rather than as instructions. For something the capability tells the model mid-conversation, define a [capability part](#capability-parts), which frames it for you. The functions below are for text that isn't one, such as a value interpolated into instructions or a tool's return content.
@@ -771,6 +887,7 @@ Dynamic selection is not currently supported by durable execution capabilities. 
 | [`get_wrapper_toolset()`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_toolset] | [`AbstractToolset`][pydantic_ai.toolsets.AbstractToolset] `| None` | [Wrap the agent's assembled toolset](#toolset-wrapping) |
 | [`get_wrapper_model()`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_model] | [`Model`][pydantic_ai.models.Model] `| None` | [Wrap the model serving each request](#wrapping-the-model) |
 | [`get_instructions()`][pydantic_ai.capabilities.AbstractCapability.get_instructions] | [`AgentInstructions`][pydantic_ai.capabilities.AgentInstructions] `| None` | [Instructions](../agent.md#instructions) (static strings, [`InstructionPart`][pydantic_ai.messages.InstructionPart]s, [template strings](../agent-spec.md#template-strings), or callables) |
+| [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state] | `Mapping[str, Any] | None` | The current value of each [piece of state](#state) the model should see, by key, before every model request |
 | [`get_model_settings()`][pydantic_ai.capabilities.AbstractCapability.get_model_settings] | [`AgentModelSettings`][pydantic_ai.agent.AgentModelSettings] `| None` | [Model settings](../agent.md#model-run-settings) dict, or a callable for per-step settings |
 | [`get_workspace()`][pydantic_ai.capabilities.AbstractCapability.get_workspace] | [`WorkspaceBackend`][pydantic_ai.workspaces.WorkspaceBackend] `| None` | The run's [workspace](../workspace-custom.md#supplying-a-workspace-from-a-capability): a backend for `ref` (fresh when `ref` is `None`), or `None` for a `ref` you don't recognize. Synchronous, no I/O. With several workspace capabilities, the first that returns one wins |
 | [`get_model()`][pydantic_ai.capabilities.AbstractCapability.get_model] | [`AgentModel`][pydantic_ai.capabilities.AgentModel] `| None` | Static or per-step [model selection](#selecting-the-model) |

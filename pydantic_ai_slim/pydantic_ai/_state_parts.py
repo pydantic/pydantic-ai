@@ -112,7 +112,7 @@ def _jsonable(content: str | StructuredContent | None) -> Any:
     return _NOT_JSON
 
 
-def _change(previous: StatePart, content: str | StructuredContent) -> str | None:
+def _change(previous: StatePart, content: str | StructuredContent) -> str:
     """The change from `previous`'s text to `content`'s: a JSON Patch for two JSON values, a unified diff otherwise."""
     old, new = _jsonable(previous.content), _jsonable(content)
     if old is not _NOT_JSON and new is not _NOT_JSON:
@@ -141,11 +141,7 @@ def _rendered_length(part: StatePart) -> int:
     return length
 
 
-def _statement(
-    previous: _state.Statement | None,
-    fold: StateFold,
-    wanted: StatePart,
-) -> StatePart:
+def _statement(previous: _state.Statement | None, fold: StateFold, wanted: StatePart) -> StatePart:
     """`wanted`, with the change from the statement it replaces and the digest of that statement, when a change is shorter."""
     if (
         wanted.content is None
@@ -156,10 +152,7 @@ def _statement(
         or fold.runs[wanted.key] >= _state.RESTATE_AFTER
     ):
         return replace(wanted, base_hash=None, change=None)
-    change = _change(fold.parts[wanted.key], wanted.content)
-    if change is None:
-        return replace(wanted, base_hash=None, change=None)  # pragma: no cover
-    candidate = replace(wanted, base_hash=previous.hash, change=change)
+    candidate = replace(wanted, base_hash=previous.hash, change=_change(fold.parts[wanted.key], wanted.content))
     shown = _RenderedStatePart.of(candidate, form=change_format(candidate) or 'diff')
     if _rendered_length(shown) < _rendered_length(wanted):
         return candidate

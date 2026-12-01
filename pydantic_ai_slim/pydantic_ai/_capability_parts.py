@@ -551,6 +551,8 @@ def _neutralized(part: ModelRequestPart) -> ModelRequestPart:
     """`part` with the framing tags in its body neutralized, if it's a capability part below operator authority."""
     if not isinstance(part, CapabilityPart) or effective_authority(part) == 'operator':
         return part
+    if isinstance(part, StatePart) and part.content is None:
+        return part
     content = part.model_content()
     if isinstance(content, str):
         return replace(part, content=neutralize_tags(content))
