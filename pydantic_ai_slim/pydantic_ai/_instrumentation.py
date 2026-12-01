@@ -24,6 +24,7 @@ from pydantic_graph._utils import get_traceparent
 from ._durable_replay import ReplaySnapshot, snapshot as replay_snapshot_now, start_as_current_span
 from ._genai_prices import best_effort_price
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
+from .exceptions import ModelHTTPError
 
 if TYPE_CHECKING:
     from typing import Self
@@ -70,6 +71,10 @@ MODEL_SETTING_ATTRIBUTES: tuple[
     'presence_penalty',
     'frequency_penalty',
 )
+
+# Response headers that carry the provider's request ID: OpenAI, Azure OpenAI and others use `x-request-id`, Anthropic `request-id`.
+PROVIDER_REQUEST_ID_HEADERS = ('x-request-id', 'request-id')
+PROVIDER_REQUEST_ID_ATTRIBUTE = 'pydantic_ai.provider.request_id'
 
 ANY_ADAPTER = TypeAdapter[Any](Any)
 _BASE64_ANY_ADAPTER = TypeAdapter[Any](Any, config=ConfigDict(ser_json_bytes='base64'))
@@ -1100,6 +1105,23 @@ def record_uncaught_errors(
 
 
 @contextmanager
+def record_provider_request_id(span: Span) -> Generator[None]:
+    """Put the provider's request ID on `span` when a `ModelHTTPError` leaves its scope.
+
+    The ID is an opaque handle the provider issues for support, not content, so it is recorded
+    whether or not `include_content` is set. Enter this inside `record_uncaught_errors`.
+    """
+    try:
+        yield
+    except ModelHTTPError as error:
+        if error.headers and (
+            request_id := next((error.headers[h] for h in PROVIDER_REQUEST_ID_HEADERS if h in error.headers), None)
+        ):
+            span.set_attribute(PROVIDER_REQUEST_ID_ATTRIBUTE, request_id)
+        raise
+
+
+@contextmanager
 def open_model_request_span(
     settings: InstrumentationSettings,
     request_context: ModelRequestContext,
@@ -1147,6 +1169,7 @@ def open_model_request_span(
                 set_status_on_exception=False,
             ) as span,
             record_uncaught_errors(span, include_content=settings.include_content),
+            record_provider_request_id(span),
         ):
             # Set inside the `with`, because the policy names the span it speaks for.
             include_content_ctx.set(ContentPolicy(span, settings.include_content, settings.tracer))
