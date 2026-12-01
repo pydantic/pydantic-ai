@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import gc
+import inspect
 import re
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Generator, Mapping
@@ -70,13 +71,14 @@ from pydantic_ai.models._batch_model import BatchedModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import RunContext, Tool
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 
 from ..batch_utils import FAST_BATCH_SETTINGS
 from ..conftest import try_import
 from ..model_lifecycle_utils import LifecycleTrackingModel
+from ..models.conftest import scale_download_limits, serve_text_files
 from .preamble_text import (
     RunAndStreamResult,
     StructuredOutput,
@@ -95,6 +97,7 @@ if TYPE_CHECKING:
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
     from pydantic_ai.durable_exec.prefect import PrefectDurability
+    from pydantic_ai.durable_exec.prefect._types import default_task_config
     from pydantic_ai.durable_exec.temporal import TemporalDurability
     from pydantic_ai.durable_exec.temporal._transports import _CapabilityOperationParams, _CapabilityOperationTransport
 
@@ -114,10 +117,11 @@ else:
         from prefect import flow
 
         from pydantic_ai.durable_exec.prefect import PrefectDurability
+        from pydantic_ai.durable_exec.prefect._types import default_task_config
 
         prefect_available = True
     except ImportError:  # pragma: lax no cover
-        flow = PrefectDurability = cast(Any, None)
+        flow = PrefectDurability = default_task_config = cast(Any, None)
         prefect_available = False
 
     try:
@@ -768,14 +772,28 @@ async def test_durable_stream_replay_classifies_parts_as_the_unit_prepared_them(
                         TextPart(content='Let me look that up.'),
                         ToolCallPart(tool_name='look_up_city', args='{}', tool_call_id='call_1'),
                     ],
-                    [ToolCallPart(tool_name='final_result', args='{"response":"Paris"}', tool_call_id='call_2')],
+                    [
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"response":"Paris"}',
+                            tool_call_id='call_2',
+                            tool_kind='output',
+                        )
+                    ],
                 ],
                 stream_responses=[
                     [
                         TextPart(content='Let me look that up.'),
                         ToolCallPart(tool_name='look_up_city', args='{}', tool_call_id='call_1'),
                     ],
-                    [ToolCallPart(tool_name='final_result', args='{"response":"Paris"}', tool_call_id='call_2')],
+                    [
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"response":"Paris"}',
+                            tool_call_id='call_2',
+                            tool_kind='output',
+                        )
+                    ],
                 ],
             ),
             RunAndStreamResult(
@@ -785,13 +803,23 @@ async def test_durable_stream_replay_classifies_parts_as_the_unit_prepared_them(
                 run_responses=[
                     [
                         TextPart(content='Preamble text.'),
-                        ToolCallPart(tool_name='final_result', args='{"response":"Paris"}', tool_call_id='call_2'),
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"response":"Paris"}',
+                            tool_call_id='call_2',
+                            tool_kind='output',
+                        ),
                     ]
                 ],
                 stream_responses=[
                     [
                         TextPart(content='Preamble text.'),
-                        ToolCallPart(tool_name='final_result', args='{"response":"Paris"}', tool_call_id='call_2'),
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"response":"Paris"}',
+                            tool_call_id='call_2',
+                            tool_kind='output',
+                        ),
                     ]
                 ],
             ),
@@ -899,6 +927,24 @@ class CustomModelRequestOperation(AbstractCapability[Any]):
 
     @durable_operation('rewrite_request')
     async def rewrite_request(self, ctx: RunContext[Any], request: ModelRequestContext) -> ModelRequestContext:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request
+
+
+class UnannotatedCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation on the request context with no return annotation still returns the context."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(self, ctx: RunContext[Any], request: ModelRequestContext):
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request
+
+
+class AnyAnnotatedCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation on the request context annotated as returning `Any` still returns the context."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(self, ctx: RunContext[Any], request: ModelRequestContext) -> Any:
         request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
         return request
 
@@ -1972,11 +2018,17 @@ async def test_decorated_model_request_hook_sees_the_model_before_capabilities_w
     assert not any(isinstance(model, BatchedModel) for model in recorder.models)
 
 
-async def test_custom_model_request_operation_round_trips_request_only_projection() -> None:
+@pytest.mark.parametrize(
+    'capability',
+    [CustomModelRequestOperation, UnannotatedCustomModelRequestOperation, AnyAnnotatedCustomModelRequestOperation],
+)
+async def test_custom_model_request_operation_round_trips_request_only_projection(
+    capability: type[CustomModelRequestOperation],
+) -> None:
     agent = Agent(
         TestModel(call_tools=[]),
         name='custom_model_request',
-        capabilities=[CustomModelRequestOperation(), RecordingDurability()],
+        capabilities=[capability(), RecordingDurability()],
     )
 
     result = await agent.run('original')
@@ -2247,6 +2299,52 @@ async def test_model_request_operation_schema_is_reused_when_the_capability_is_r
     # An operation that also takes a user-typed argument rebuilds its schema every time.
     rewrites = [collect_capability_operations(_define_prepare_capabilities()[1]())['rewrite'] for _ in range(2)]
     assert rewrites[0].schema.validator is not rewrites[1].schema.validator
+
+
+@dataclass
+class _DocumentedNote:
+    text: str
+    """What the note says."""
+
+
+class _NoteOperation(AbstractCapability[Any]):
+    id = 'note_operation'
+
+    @durable_operation('read_note')
+    async def read_note(self, note: _DocumentedNote) -> str:
+        raise NotImplementedError
+
+
+def test_operation_schema_reads_no_attribute_docstrings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Building an operation's schema reads no class source for attribute docstrings, unlike a tool's.
+
+    Not a VCR test: it builds schemas offline and asserts which class sources Pydantic reads, which no request shows.
+
+    Only an operation schema's validator is used. On Python < 3.13, Pydantic re-parses a dataclass's whole module to
+    read its attribute docstrings (https://github.com/pydantic/pydantic/issues/14309), which takes seconds over every
+    message type the `ModelRequestContext` projection reaches.
+    """
+    read_classes: list[type] = []
+    getsourcelines = inspect.getsourcelines
+
+    def recording_getsourcelines(cls: type) -> tuple[list[str], int]:
+        read_classes.append(cls)
+        return getsourcelines(cls)
+
+    monkeypatch.setattr(inspect, 'getsourcelines', recording_getsourcelines)
+    # An operation that also takes a user-typed argument rebuilds its schema every time, so an earlier test's cached
+    # schema can't hide a read.
+    collect_capability_operations(_define_prepare_capabilities()[1]())
+    # An operation without a run context or a model request context builds its schema on a separate path.
+    collect_capability_operations(_NoteOperation())
+    assert read_classes == []
+
+    def take_note(note: _DocumentedNote) -> str:
+        raise NotImplementedError
+
+    tool = Tool(take_note)
+    assert read_classes == [_DocumentedNote]
+    assert tool.function_schema.json_schema['properties']['text']['description'] == 'What the note says.'
 
 
 def test_recording_config_has_no_per_tool_override() -> None:
@@ -2735,3 +2833,89 @@ async def test_file_understanding_reads_a_recorded_description_instead_of_descri
     durability = RecordingDurability.from_agent(continued)
     assert durability is not None
     assert [name for name, _ in durability.calls if '__capability__' in name] == []
+
+
+_TEXT_DOWNLOAD_CASES = [
+    pytest.param({f'small{i}': 5 for i in range(11)}, None, id='within-the-total'),
+    pytest.param(
+        {f'doc{i}': 1000 for i in range(11)},
+        'File URL downloads for one model request exceed the total of 10240 bytes; '
+        'pass large files as `BinaryContent` instead.',
+        id='past-the-total',
+    ),
+]
+
+
+def _text_document_agent(name: str, durability: AbstractCapability[Any]) -> Agent[None, str]:
+    text_only = FunctionModel(
+        lambda messages, info: ModelResponse(parts=[TextPart('ok')]),
+        profile=ModelProfile(supports_document_input=False),
+    )
+    return Agent(
+        text_only,
+        name=name,
+        capabilities=[FileUnderstanding(fallback_subagent_model=TestModel()), durability],
+    )
+
+
+@requires_dbos
+@pytest.mark.parametrize(('sizes', 'error'), _TEXT_DOWNLOAD_CASES)
+async def test_dbos_file_understanding_text_downloads_share_one_total(
+    dbos: DBOS, sizes: dict[str, int], error: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A DBOS step runs in the workflow's context, so `describe` steps download one at a time within one total.
+
+    The limits are scaled down: 1 KiB per file and 10 KiB in total.
+    """
+    in_flight = serve_text_files(monkeypatch, sizes)
+    agent = _text_document_agent('dbos_file_understanding', DBOSDurability())
+    workflow_id = str(uuid.uuid4())
+
+    @DBOS.workflow(name=f'file_understanding_{workflow_id}')
+    async def workflow() -> None:
+        await agent.run([DocumentUrl(f'https://93.184.215.14/{name}.txt') for name in sizes])
+
+    scale_download_limits(monkeypatch)
+
+    with SetWorkflowID(workflow_id):
+        if error is None:
+            await workflow()
+        else:
+            with pytest.raises(ValueError) as exc_info:
+                await workflow()
+            assert str(exc_info.value) == error
+
+    assert in_flight == [1] * 11
+
+
+@requires_prefect
+@pytest.mark.xdist_group(name='prefect')
+@pytest.mark.parametrize(('sizes', 'error'), _TEXT_DOWNLOAD_CASES)
+async def test_prefect_file_understanding_text_downloads_share_one_total(
+    prefect_test_server: None, sizes: dict[str, int], error: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Prefect task runs in the flow's context, so `describe` tasks download one at a time within one total.
+
+    The limits are scaled down: 1 KiB per file and 10 KiB in total.
+    """
+    in_flight = serve_text_files(monkeypatch, sizes)
+    # A refused download cancels the request's other `describe` tasks, and Prefect leaves a task's result file open
+    # when the task is cancelled while writing it, which fails this test's teardown. The total doesn't depend on
+    # results being persisted.
+    monkeypatch.setitem(default_task_config, 'persist_result', False)
+    agent = _text_document_agent('prefect_file_understanding', PrefectDurability())
+
+    @flow
+    async def run() -> None:
+        await agent.run([DocumentUrl(f'https://93.184.215.14/{name}.txt') for name in sizes])
+
+    scale_download_limits(monkeypatch)
+
+    if error is None:
+        await run()
+    else:
+        with pytest.raises(ValueError) as exc_info:
+            await run()
+        assert str(exc_info.value) == error
+
+    assert in_flight == [1] * 11

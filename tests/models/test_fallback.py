@@ -21,6 +21,7 @@ from pydantic_ai import (
     FallbackExceptionGroup,
     FinalResultEvent,
     ModelAPIError,
+    ModelEmptyResponseError,
     ModelHTTPError,
     ModelMessage,
     ModelMessagesTypeAdapter,
@@ -1201,6 +1202,7 @@ async def test_streaming_error_before_first_event_falls_back() -> None:
                 error="ModelHTTPError: status_code: 503, model_name: test-function-model, body: {'error': 'overloaded'}",
                 timestamp=IsDatetime(),
                 duration=IsInstance(timedelta),
+                usage=RequestUsage(input_tokens=50),
             )
         ]
     )
@@ -4623,6 +4625,34 @@ def test_context_window_is_smallest_known_candidate_window() -> None:
     assert WrapperModel(FallbackModel(windowed(200_000), windowed(128_000))).context_window == 128_000
 
 
+async def test_capability_reading_profile_under_fallback_model_points_to_model_fallback() -> None:
+    """A capability reading `ctx.model.profile` under a `FallbackModel` gets a `UserError` naming `ModelFallback`.
+
+    It is still a `NotImplementedError`, so callers that fall back for a model without a profile keep doing so.
+    """
+
+    @dataclass
+    class ProfileInstructions(AbstractCapability[None]):
+        def get_instructions(self) -> Callable[[RunContext[None]], str]:
+            def instructions(ctx: RunContext[None]) -> str:
+                assert isinstance(ctx.model, FallbackModel)
+                return f'Thinking: {ctx.model.profile.get("supports_thinking")}'
+
+            return instructions
+
+    agent = Agent(
+        FallbackModel(FunctionModel(success_response), FunctionModel(success_response)),
+        deps_type=type(None),
+        capabilities=[ProfileInstructions()],
+    )
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('hello')
+    assert isinstance(exc_info.value, NotImplementedError)
+    assert str(exc_info.value) == snapshot(
+        '`FallbackModel` has no single model profile, as its candidate models may each have a different one: inspect the profile of each model in `fallback_model.models` instead. In an agent, use `Agent(model, capabilities=[ModelFallback(*fallback_models)])`, which resolves instructions and model settings with `ctx.model` set to the model serving each attempt.'
+    )
+
+
 # --- Failed attempt spans ---
 
 
@@ -5165,3 +5195,13 @@ async def test_fallback_pin_joins_framework_metadata_the_response_already_has() 
     model = FallbackModel(FunctionModel(primary, model_name='primary'), FunctionModel(primary, model_name='backup'))
     response = await model.request([ModelRequest.user_text_prompt('x')], None, ModelRequestParameters())
     assert response.metadata == {'__pydantic_ai__': {'other': 'kept', 'fallback_model_id': 'function:primary'}}
+
+
+async def test_empty_response_falls_back_by_default():
+    """`FallbackModel` falls back on a `ModelEmptyResponseError`, like an adapter raises for a completion without choices."""
+
+    def empty(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ModelEmptyResponseError('primary', 'Empty response: no choices')
+
+    result = await Agent(FallbackModel(FunctionModel(empty), FunctionModel(success_response))).run('hello')
+    assert result.output == 'success'

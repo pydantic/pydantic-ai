@@ -7,6 +7,7 @@ and registry/loading utilities that can be reused by both the evaluator system a
 from __future__ import annotations
 
 import inspect
+import sys
 import types
 import typing
 from collections.abc import Callable, Mapping, Sequence
@@ -30,7 +31,7 @@ from pydantic_core import PydanticOmit, SchemaError, to_jsonable_python
 from pydantic_core.core_schema import SerializationInfo, SerializerFunctionWrapHandler
 from typing_extensions import TypedDict
 
-from pydantic_ai._utils import get_function_type_hints
+from pydantic_ai._utils import get_function_type_hints, is_classvar_annotation, own_annotations
 
 if TYPE_CHECKING:
     from pydantic import ModelWrapValidatorHandler
@@ -274,6 +275,16 @@ def filter_serializable_type(tp: Any) -> Any | None:
     return tp
 
 
+def has_generated_dataclass_init(cls: type[Any]) -> bool:
+    """Whether `cls.__init__` is one `@dataclass` generated, which takes exactly the parameters its signature shows.
+
+    `@dataclass` keeps an `__init__` written in the class body, and a decorator can replace the one it generates.
+    """
+    init = cls.__init__
+    # `@dataclass` defines each `__init__` it generates inside a `__create_fn__` function.
+    return inspect.isfunction(init) and init.__code__.co_qualname == '__create_fn__.<locals>.__init__'
+
+
 def build_schema_types(
     registry: Mapping[str, type[Any]],
     *,
@@ -292,47 +303,92 @@ def build_schema_types(
     schema_types: list[Any] = []
     for name, cls in registry.items():
         target = get_schema_target(cls) if get_schema_target is not None else cls
-        schema_types.extend(_target_schema_types(name, target))
+        schema_types.extend(_target_schema_types(name, cls, target))
 
     return schema_types
 
 
-def _target_schema_types(name: str, target: Callable[..., object]) -> list[Any]:
-    """The schema types of the spec forms that can load `target` under `name`."""
-    spec_type_hints = _spec_param_type_hints(target)
+def _target_schema_types(name: str, cls: type[Any], target: Callable[..., object]) -> list[Any]:
+    """The schema types of the spec forms that can load `target`, the schema target of `cls`, under `name`."""
+    # `__init__` takes the instance first, whatever the parameter's name.
+    receiver = next(iter(inspect.signature(target).parameters), None) if target is cls.__init__ else None
+    # When the hints were resolved one at a time, the schema may not describe every parameter, which shapes the spec
+    # forms below.
+    hints, per_parameter = _spec_annotation_hints(target, cls, receiver)
+    # `self` and `cls`, the first parameters of unbound instance and class methods, aren't spec parameters. When the
+    # schema may not describe every parameter, neither are the receiver of an `__init__` and `cls`, which would collide
+    # with the first parameter of the default `from_spec(cls, *args, **kwargs)` the `__init__` stands in for. A class's
+    # signature leaves out its receiver.
+    if not per_parameter:
+        skipped: tuple[str, ...] = ('self', 'cls')
+    elif receiver is None:
+        skipped = ()
+    else:
+        skipped = (receiver, 'cls')
+    spec_type_hints = _spec_param_type_hints(target, hints, skipped)
     if spec_type_hints is None:
         return []
     type_hints, required_type_hints = spec_type_hints
     keyword_only_params = _keyword_only_spec_params(target, type_hints)
     schema_types: list[Any] = []
 
-    # Shortest form: just the name
-    if len(type_hints) == 0 or not required_type_hints:
+    # Shortest form: just the name. An `__init__` stands in for the default `from_spec`, which takes any arguments, so
+    # it keeps the name-only entry when the schema may not describe every parameter.
+    if len(type_hints) == 0 or not required_type_hints or (per_parameter and target is cls.__init__):
         schema_types.append(Literal[name])
 
     # Short form: the single argument must accept a positional value.
     short_type_hints = type_hints if len(type_hints) == 1 else required_type_hints
     object_rejecting_type = None
-    if len(short_type_hints) == 1 and short_type_hints.keys().isdisjoint(keyword_only_params):
+    if len(short_type_hints) == 1 and _short_form_binds(
+        target, next(iter(short_type_hints)), keyword_only_params, receiver, per_parameter
+    ):
         [type_hint_type] = map(_without_not_required, short_type_hints.values())
         object_rejecting_type = _object_rejecting_type(target, name, type_hint_type)
         schema_types.append(_make_typed_dict('short_spec', name, {name: object_rejecting_type or type_hint_type}))
 
-    # Keyword form: required for keyword-only or multiple parameters, or a sole parameter accepting an object.
-    if len(type_hints) > 1 or keyword_only_params or object_rejecting_type:
+    # Keyword form: needed for keyword-only or multiple parameters, or a sole parameter accepting an object. When the
+    # schema may not describe every parameter, it's published for any parameter, so a keyword can set each one.
+    if (
+        (per_parameter and type_hints)
+        or len(type_hints) > 1
+        or keyword_only_params
+        or object_rejecting_type is not None
+    ):
         params_td = _make_typed_dict('spec_params', name, type_hints)
         schema_types.append(_make_typed_dict('spec', name, {name: params_td}))
 
     return schema_types
 
 
-def _spec_param_type_hints(target: Callable[..., object]) -> tuple[dict[str, Any], dict[str, Any]] | None:
-    """The type hints of `target`'s spec parameters, with optional ones as `NotRequired`.
+def _short_form_binds(
+    target: Callable[..., object], name: str, keyword_only_params: set[str], receiver: str | None, per_parameter: bool
+) -> bool:
+    """Whether a short form's value loads into the parameter `name`, which the loader passes it to positionally.
+
+    It never does for a keyword-only parameter. When the schema may not describe every parameter, it does only for the
+    first positional parameter after the receiver.
+    """
+    if name in keyword_only_params:
+        return False
+    if not per_parameter:
+        return True
+    params = inspect.signature(target).parameters.values()
+    positional = (
+        p.name for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) and p.name != receiver
+    )
+    return next(positional, None) == name
+
+
+def _spec_param_type_hints(
+    target: Callable[..., object], hints: dict[str, Any], skipped: tuple[str, ...]
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """The type hints of `target`'s spec parameters, with optional ones as `NotRequired`, from its resolved `hints`.
 
     The second dict holds the type hints of its required parameters only. Returns `None` when a required parameter's
     type has no JSON form, since no spec entry can then load `target`.
     """
-    hints = get_function_type_hints(target)
+    parameters = inspect.signature(target).parameters
     hints.pop('return', None)
 
     # Filter out non-serializable types (TypeVars, Callables) from unions
@@ -341,9 +397,9 @@ def _spec_param_type_hints(target: Callable[..., object]) -> tuple[dict[str, Any
 
     required_type_hints: dict[str, Any] = {}
 
-    for p in inspect.signature(target).parameters.values():
-        # Skip self/cls (unbound instance/class methods) and *args/**kwargs
-        if p.name in ('self', 'cls') and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD):
+    for p in parameters.values():
+        # Skip the `skipped` positional parameters and *args/**kwargs
+        if p.name in skipped and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD):
             type_hints.pop(p.name, None)
             continue
         if p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
@@ -360,6 +416,62 @@ def _spec_param_type_hints(target: Callable[..., object]) -> tuple[dict[str, Any
             required_type_hints[p.name] = type_hints.setdefault(p.name, Any)
 
     return type_hints, required_type_hints
+
+
+def _spec_annotation_hints(
+    target: Callable[..., object], cls: type[Any], receiver: str | None
+) -> tuple[dict[str, Any], bool]:
+    """The resolved type hints of `target`'s annotations that can be spec parameters, and if resolved one at a time.
+
+    A class target's annotations also name attributes its `__init__` doesn't take, like a `ClassVar` or an
+    `init=False` dataclass field. A target that takes `*args` or `**kwargs` may take any of them except a `ClassVar`.
+    When `target` is `cls` or `cls.__init__` and `@dataclass` generated that `__init__`, a hint that doesn't resolve,
+    like a `TYPE_CHECKING` import, leaves only its own parameter unannotated.
+    """
+    parameters = inspect.signature(target).parameters
+    if any(p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in parameters.values()):
+        hints = get_function_type_hints(target)
+        return {name: hint for name, hint in hints.items() if not is_classvar_annotation(hint)}, False
+    try:
+        return get_function_type_hints(target, include_keys=set(parameters)), False
+    except (NameError, TypeError, AttributeError):
+        # Any other target may take parameters its signature doesn't show, so a schema of the others could mislead.
+        if not ((target is cls or target is cls.__init__) and has_generated_dataclass_init(cls)):
+            raise
+    return _resolve_hints_one_at_a_time(target, cls, [name for name in parameters if name != receiver]), True
+
+
+def _resolve_hints_one_at_a_time(target: Callable[..., object], cls: type[Any], names: list[str]) -> dict[str, Any]:
+    """The type hints of `target`'s `names` that resolve, resolved one at a time."""
+    hints: dict[str, Any] = {}
+    for name in names:
+        module = _declaring_module(target, cls, name)
+        try:
+            hint = get_function_type_hints(
+                target, include_keys={name}, globalns=None if module is None else vars(module)
+            )
+        except (NameError, TypeError, AttributeError):
+            continue
+        # A value like `5` or `...` isn't a type: pydantic would accept any value for it, with a warning.
+        value = hint.get(name, None)
+        if value is None or isinstance(value, type | str) or type(value).__module__ != 'builtins':
+            hints |= hint
+    return hints
+
+
+def _declaring_module(target: Callable[..., object], cls: type[Any], name: str) -> types.ModuleType | None:
+    """The module of the `@dataclass` declaring the field `name`, if `target` is `cls.__init__` and it's loaded.
+
+    `typing.get_type_hints` resolves each of a class's annotations in the module of the class that declares it, while
+    the `__init__` that `@dataclass` generates resolves them all in the module of `cls`.
+    """
+    if target is not cls.__init__:
+        return None
+    declaring = next(
+        (base for base in cls.__mro__ if '__dataclass_fields__' in base.__dict__ and name in own_annotations(base)),
+        None,
+    )
+    return None if declaring is None else sys.modules.get(declaring.__module__)
 
 
 def _without_not_required(type_hint: object) -> object:

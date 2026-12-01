@@ -13,6 +13,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
 from types import NoneType
 from typing import Any, Literal, cast
 
@@ -20,7 +21,7 @@ import anyio
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from pydantic_ai import RetryFeedbackPart, UsageLimitUnavailableWarning
+from pydantic_ai import ModelResponseOrigin, RetryFeedbackPart, UsageLimitUnavailableWarning
 from pydantic_ai._run_context import RunContext
 from pydantic_ai.agent import Agent, capture_run_messages
 from pydantic_ai.capabilities import (
@@ -48,7 +49,9 @@ from pydantic_ai.messages import (
     FunctionToolCallEvent,
     ModelMessage,
     ModelRequest,
+    ModelRequestAttempt,
     ModelResponse,
+    ModelResponseRejectedEvent,
     PartEndEvent,
     PartStartEvent,
     RetryInfo,
@@ -74,6 +77,7 @@ from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, ExternalToolset, FunctionToolset
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_graph import End
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ._inline_snapshot import snapshot
 from .capability_models import (
@@ -86,12 +90,11 @@ from .capability_models import (
     tool_calling_model,
     tool_calling_stream_function,
 )
-from .conftest import IsDatetime, IsStr
+from .conftest import IsDatetime, IsInstance, IsStr
 from .continuation_utils import ScriptedContinuationModel, StreamSegment, scripted_response
 
 _SEARCH_TOOLS_NAME = ToolSearch.function_tool_name
 
-READINESS_WAIT_TIMEOUT = 10
 
 pytestmark = []
 
@@ -415,6 +418,69 @@ class TestModelRequestHooks:
         result = await agent.run('hello')
         assert result.output == 'modified by after hook'
 
+    async def test_after_model_request_sees_the_settings_before_model_request_set(self):
+        """`ctx.model_settings` in `after_model_request` is what a `before_model_request` hook set, as the model got."""
+        seen: list[tuple[str, object]] = []
+
+        def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(('model', info.model_settings))
+            return make_text_response('done')
+
+        @dataclass
+        class SetTemperature(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                return replace(request_context, model_settings={'temperature': 0.5})
+
+            async def after_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse,
+            ) -> ModelResponse:
+                seen.append(('after_model_request', ctx.model_settings))
+                return response
+
+        agent = Agent(
+            FunctionModel(model_function),
+            deps_type=type(None),
+            model_settings={'temperature': 0.1},
+            capabilities=[SetTemperature()],
+        )
+        await agent.run('hello')
+        assert seen == [('model', {'temperature': 0.5}), ('after_model_request', {'temperature': 0.5})]
+
+    async def test_request_hooks_after_the_before_chain_see_no_settings_when_none_are_configured(self):
+        """With no settings configured, `prepare_model_request` and `after_model_request` get `None`, as the model does."""
+        seen: list[tuple[str, object]] = []
+
+        def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(('model', info.model_settings))
+            return make_text_response('done')
+
+        @dataclass
+        class RecordSettings(AbstractCapability[None]):
+            async def prepare_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                seen.append(('prepare_model_request', request_context.model_settings))
+                return request_context
+
+            async def after_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse,
+            ) -> ModelResponse:
+                seen.append(('after_model_request', ctx.model_settings))
+                return response
+
+        await Agent(FunctionModel(model_function), deps_type=type(None), capabilities=[RecordSettings()]).run('hello')
+        assert seen == [('prepare_model_request', None), ('model', None), ('after_model_request', None)]
+
     async def test_wrapper_recovery_keeps_provider_usage(self):
         class RecoverAfterRejection(AbstractCapability[Any]):
             async def wrap_model_request(self, ctx: RunContext[Any], *, request_context: Any, handler: Any) -> Any:
@@ -732,6 +798,34 @@ class TestModelRequestHooks:
         result = await agent.run('hello')
         assert result.output == 'from swap model'
         assert call_log == ['swap_model']
+
+    async def test_before_model_request_returning_a_copy_with_another_model(self):
+        """A hook returning a copy with another model and its `model_id` sends the request to that model.
+
+        The response is recorded under that `model_id`, the string the hook selected the model by.
+        """
+        call_log: list[str] = []
+
+        def swap_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            call_log.append('swap_model')
+            return make_text_response('from swap model')
+
+        swap_target = FunctionModel(swap_model_fn)
+
+        @dataclass
+        class SwapModelCap(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                return replace(request_context, model=swap_target, model_id='swap-alias')
+
+        agent = Agent(FunctionModel(simple_model_function), deps_type=type(None), capabilities=[SwapModelCap()])
+        result = await agent.run('hello')
+        assert result.output == 'from swap model'
+        assert call_log == ['swap_model']
+        assert [message.model_id for message in result.all_messages() if isinstance(message, ModelResponse)] == [
+            'swap-alias'
+        ]
 
     async def test_wrap_model_request_swaps_model(self):
         call_log: list[str] = []
@@ -1269,35 +1363,108 @@ class TestCompositionOrder:
 
 class TestCombinedBeforeWrapAfter:
     async def test_all_hook_types_on_same_capability(self):
-        """Test before + wrap + after all fire correctly on a single capability."""
-        cap = LoggingCapability()
-        agent = Agent(FunctionModel(tool_calling_model), capabilities=[cap])
+        """Every hook on a single capability fires in one order across a validation retry, a tool retry and a recovery.
 
-        @agent.tool_plain
-        def my_tool() -> str:
-            return 'result'
+        The model calls the tool with invalid arguments, then with arguments the tool answers with
+        `ModelRetry`, then with arguments the tool fails on and `on_tool_execute_error` recovers from.
+        """
 
-        await agent.run('call tool')
+        @dataclass
+        class RecoveringLoggingCapability(LoggingCapability):
+            async def on_tool_execute_error(
+                self,
+                ctx: RunContext[Any],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: dict[str, Any],
+                error: Exception,
+            ) -> Any:
+                self.log.append(f'on_tool_execute_error:{call.tool_name}')
+                return f'recovered from {error}'
 
-        # Check run hooks
-        assert 'before_run' in cap.log
-        assert 'wrap_run:before' in cap.log
-        assert 'wrap_run:after' in cap.log
-        assert 'after_run' in cap.log
+        tool_args: list[str | dict[str, Any]] = ['{"wrong": 1}', {'x': 'retry'}, {'x': 'fail'}]
 
-        # Check model request hooks (should fire twice: once for tool call, once for final)
-        model_request_before_count = cap.log.count('before_model_request')
-        assert model_request_before_count == 2
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = sum(isinstance(message, ModelResponse) for message in messages)
+            if step < len(tool_args):
+                return ModelResponse(parts=[ToolCallPart('my_tool', tool_args[step], tool_call_id=f'call-{step}')])
+            tool_return = messages[-1].parts[0]
+            assert isinstance(tool_return, ToolReturnPart)
+            return make_text_response(f'got: {tool_return.content}')
 
-        # Check tool hooks
-        assert 'before_tool_validate:my_tool' in cap.log
-        assert 'wrap_tool_validate:my_tool:before' in cap.log
-        assert 'wrap_tool_validate:my_tool:after' in cap.log
-        assert 'after_tool_validate:my_tool' in cap.log
-        assert 'before_tool_execute:my_tool' in cap.log
-        assert 'wrap_tool_execute:my_tool:before' in cap.log
-        assert 'wrap_tool_execute:my_tool:after' in cap.log
-        assert 'after_tool_execute:my_tool' in cap.log
+        cap = RecoveringLoggingCapability()
+        agent = Agent(FunctionModel(model_fn), capabilities=[cap])
+
+        @agent.tool_plain(retries=2)
+        def my_tool(x: str) -> str:
+            if x == 'retry':
+                raise ModelRetry('try again')
+            raise ValueError('tool failed')
+
+        result = await agent.run('call tool')
+
+        assert result.output == snapshot('got: recovered from tool failed')
+        assert cap.log == snapshot(
+            [
+                'wrap_run:before',
+                'before_run',
+                'before_node_run:UserPromptNode',
+                'after_node_run:UserPromptNode',
+                'before_node_run:ModelRequestNode',
+                'wrap_model_request:before',
+                'before_model_request',
+                'after_model_request',
+                'wrap_model_request:after',
+                'after_node_run:ModelRequestNode',
+                'before_node_run:CallToolsNode',
+                'wrap_tool_validate:my_tool:before',
+                'before_tool_validate:my_tool',
+                'on_tool_validate_error:my_tool',
+                'after_node_run:CallToolsNode',
+                'before_node_run:ModelRequestNode',
+                'wrap_model_request:before',
+                'before_model_request',
+                'after_model_request',
+                'wrap_model_request:after',
+                'after_node_run:ModelRequestNode',
+                'before_node_run:CallToolsNode',
+                'wrap_tool_validate:my_tool:before',
+                'before_tool_validate:my_tool',
+                'after_tool_validate:my_tool',
+                'wrap_tool_validate:my_tool:after',
+                'wrap_tool_execute:my_tool:before',
+                'before_tool_execute:my_tool',
+                'after_node_run:CallToolsNode',
+                'before_node_run:ModelRequestNode',
+                'wrap_model_request:before',
+                'before_model_request',
+                'after_model_request',
+                'wrap_model_request:after',
+                'after_node_run:ModelRequestNode',
+                'before_node_run:CallToolsNode',
+                'wrap_tool_validate:my_tool:before',
+                'before_tool_validate:my_tool',
+                'after_tool_validate:my_tool',
+                'wrap_tool_validate:my_tool:after',
+                'wrap_tool_execute:my_tool:before',
+                'before_tool_execute:my_tool',
+                'on_tool_execute_error:my_tool',
+                'after_tool_execute:my_tool',
+                'wrap_tool_execute:my_tool:after',
+                'after_node_run:CallToolsNode',
+                'before_node_run:ModelRequestNode',
+                'wrap_model_request:before',
+                'before_model_request',
+                'after_model_request',
+                'wrap_model_request:after',
+                'after_node_run:ModelRequestNode',
+                'before_node_run:CallToolsNode',
+                'after_node_run:CallToolsNode',
+                'after_run',
+                'wrap_run:after',
+            ]
+        )
 
 
 class TestRunHooksRunStream:
@@ -1820,6 +1987,26 @@ class TestSkipModelRequestInteraction:
             [
                 PartStartEvent(index=0, part=TextPart(content='model ')),
                 FinalResultEvent(tool_name=None, tool_call_id=None),
+                ModelResponseRejectedEvent(
+                    response=ModelResponse(
+                        parts=[TextPart(content='model ')],
+                        usage=RequestUsage(input_tokens=50, output_tokens=1),
+                        model_name='function::stream_function',
+                        model_id='function:function::stream_function',
+                        timestamp=IsDatetime(),
+                        state='incomplete',
+                    ),
+                    reason=ModelRequestAttempt(
+                        model_name='function::stream_function',
+                        provider_name='function',
+                        outcome='rejected',
+                        timestamp=IsDatetime(),
+                        duration=IsInstance(timedelta),
+                        usage=RequestUsage(input_tokens=50, output_tokens=1),
+                    ),
+                    run_step=1,
+                    attempt=1,
+                ),
                 PartStartEvent(index=0, part=TextPart(content='replaced')),
                 FinalResultEvent(tool_name=None, tool_call_id=None),
                 PartEndEvent(index=0, part=TextPart(content='replaced')),
@@ -1828,6 +2015,14 @@ class TestSkipModelRequestInteraction:
         assert isinstance(events[-1], AgentRunResultEvent)
         assert events[-1].result.output == 'replaced'
         assert model_stream_closed.is_set()
+
+        # The replacement is the request step's next attempt, so a consumer can drop the stopped stream's events.
+        stopped = ModelResponseOrigin(run_id=events[-1].result.run_id, run_step=1)
+        replacement = ModelResponseOrigin(run_id=events[-1].result.run_id, run_step=1, attempt=2)
+        assert [
+            event.origin for event in events if isinstance(event, PartStartEvent | FinalResultEvent | PartEndEvent)
+        ] == [stopped, stopped, replacement, replacement, replacement]
+        assert replacement.supersedes(stopped)
 
     async def test_wrap_model_request_retrying_after_stopping_its_handler_mid_stream(self):
         """`ModelRetry` after stopping the handler mid-stream ends the stream and retries the request."""
@@ -1868,6 +2063,12 @@ class TestSkipModelRequestInteraction:
         )
         assert isinstance(events[-1], AgentRunResultEvent)
         assert events[-1].result.output == 'retried'
+        # The retry is a new request step, rather than another attempt at the same one.
+        run_id = events[-1].result.run_id
+        assert [event.origin for event in events if isinstance(event, PartStartEvent)] == [
+            ModelResponseOrigin(run_id=run_id, run_step=1),
+            ModelResponseOrigin(run_id=run_id, run_step=2),
+        ]
 
 
 class TestPrepareToolsHook:

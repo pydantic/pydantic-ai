@@ -218,6 +218,13 @@ Render retries are separate from Pydantic AI's `ModelRetry`, which asks the mode
 and from retries in the provider SDK. Account for all three when setting retry limits and timeouts; see the
 [Pydantic AI retry guide](https://pydantic.dev/docs/ai/core-concepts/retries/).
 
+A run started without `run_id=` gets a default built from the entry task run's ID, the agent's `name`, and how many
+runs that agent has started in the attempt so far, and its default `conversation_id` follows from it. A retry of the
+entry task run keeps its ID, so the restarted run gets the IDs the failed attempt had. Runs are numbered in the order
+they start, so pass `run_id=` to runs of one agent that start concurrently. A run inside a chained task run, such as a
+sub-agent called from a tool, takes its default from that task run's ID in the same way, so a retry of the chained task
+run gives it the same IDs. A run in a task that Render gives no task run ID gets a random ID.
+
 ## 7. Call the agent from Python
 
 Your application decides when to start a run of `support`. It can send every request or only selected background jobs,
@@ -413,6 +420,41 @@ runs inside the calling task run, whatever the resolver returns for it. Registra
 the tool itself, so for a tool opted out by a `prepare` function or `PrepareTools` instead, have the resolver
 return `False` or the toolset's options.
 
+## Tool arguments
+
+Function tool arguments cross into the chained task run as JSON, and the task run validates them again with the tool's schema,
+which reads each field's alias. Pydantic models and Pydantic dataclasses, and the values nested in them, cross
+by alias. A `TypedDict` or standard-library dataclass outside one crosses by Python name, so the second
+validation reads none of its aliased fields: a required one fails, and an optional one is left out or takes its
+default. Let such a type validate by name as well; the same decorator works on a standard-library dataclass:
+
+```python
+from typing import Annotated
+
+from pydantic import ConfigDict, Field, with_config
+from typing_extensions import TypedDict
+
+
+@with_config(ConfigDict(validate_by_name=True))
+class Venue(TypedDict):
+    room: Annotated[str, Field(alias='roomName')]
+```
+
+A field whose serialization alias is not a name it validates by crosses under a name the second validation
+doesn't read, with the same result. That covers a `serialization_alias` alone, a `validation_alias` that differs
+from it, an `alias_generator` that sets only serialization aliases, and any alias under `validate_by_alias=False`.
+Keep `validate_by_alias` on, and add the serialization alias to the names the field validates by, next to the
+ones it already has:
+
+```python
+from pydantic import AliasChoices, BaseModel, Field
+
+
+class Room(BaseModel):
+    room: str = Field(serialization_alias='roomOut', validation_alias=AliasChoices('room', 'roomOut'))
+    floor: int = Field(validation_alias=AliasChoices('floorIn', 'floorOut'), serialization_alias='floorOut')
+```
+
 ## Execution limits
 
 - **JSON inputs and results:** Dependencies, messages, model settings, metadata, tool arguments, events, and
@@ -431,9 +473,10 @@ return `False` or the toolset's options.
 - **Streaming and cancellation:** Model responses and events are buffered until the chained task run finishes;
   provider tokens do not stream live to the caller. Pydantic AI cancellation tokens are unsupported inside a
   workflow, so use Render's native task cancellation. Cancellation does not undo external tool side effects.
-- **Batched requests:** Under [`BatchModelRequests`](https://pydantic.dev/docs/ai/core-concepts/batch/#durable-execution), the waits between checks of a batch are plain
-  sleeps, so the task has to stay up for as long as the batch takes, and a retried entry task submits a waiting
-  request again in a new batch.
+- **Waits between checks:** Render Workflows has no durable timer, so the waits between checks of a background
+  response or a [`BatchModelRequests`](https://pydantic.dev/docs/ai/core-concepts/batch/#durable-execution) batch are plain sleeps in the entry task: it has to stay up for as
+  long as the batch takes, within its timeout, and a retried entry task submits a waiting request again in a new
+  batch.
 
 Retry behavior is described in [Configure retries and timeouts](#6-configure-retries-and-timeouts).
 
@@ -449,8 +492,9 @@ schedule, use a Render cron job.
 The capability emits no additional OpenTelemetry spans. Pydantic AI traces model and tool operations, while
 Render records task runs, retries, logs, and metrics. Configure Pydantic AI instrumentation when each worker
 loads the app to use `ctx.tracer` inside chained task runs. It is a no-op when tracing is disabled. The caller's
-`trace_include_content` setting is preserved, but parent span context is not propagated across Render task
-calls, so spans from chained task runs can appear in separate traces.
+`trace_include_content` setting crosses into the task, and spans there record content only if the worker's
+instrumentation allows it too. Parent span context is not propagated across Render task calls, so spans from
+chained task runs can appear in separate traces.
 
 ## API reference
 

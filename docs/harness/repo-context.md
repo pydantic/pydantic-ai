@@ -154,7 +154,13 @@ surfaced as a pointer instead, and `None` removes the cap. The note reaches
 message history before the next model request. A directory counts as surfaced while its note
 is still in the conversation: a later run of the same conversation doesn't
 repeat it, and once compaction summarizes the note away, the next traversal
-surfaces it again. The working directory's files are not surfaced again when
+surfaces it again. The exception is a file edited since a note inlined it: a
+run's first traversal of the directory reads the file again and surfaces the
+new text as a first traversal would: a `ContextFilePart`, or a pointer under
+`nested_inject='pointer'` or when `nested_max_chars` leaves no room for it. A
+pointer isn't sent again, since following it
+reads the file as it is now, and a deleted file's note stays in history until
+compaction summarizes it away. The working directory's files are not surfaced again when
 the walk-up already loaded them. A note is a `ContextFilePathPart` (pointer) or
 a `ContextFilePart` (contents), [capability parts](../capabilities/custom.md#capability-parts) whose `directory`
 field names the surfaced directory, which is how `RepoContext` recognizes it.
@@ -202,6 +208,14 @@ the same note twice.
 
 Walk-up files become part of the agent's instructions, so the model gives them the same weight as the instructions you write yourself. That is what the strategy is for, and it means the working directory and every directory the walk-up reaches (`home_dir`, the repository root for `walk_up='repo_root'`, or every ancestor for `'all'`) should hold only instruction files you would put in your own instructions.
 
+Whatever the workspace's [authority](../workspace.md#workspace-authority), the walk-up reads each file at its own level, `Workspace.authority_of(path)`. A file above the working directory gets the level of the `path_authority` entry covering it, or else the workspace's own level, so a plain workspace loads its ancestors' files as before. Only files at `'operator'` go in the instructions:
+
+- The working directory's own file below `'operator'` is named in the instructions, by its configured name, and the model reads it with its file tools, so its contents reach it as tool output.
+- An ancestor's file below `'operator'`, which the file tools can't reach, is sent as a `ContextFilePart` with the run's first request: repository data on the user channel, with a note saying who wrote it. It's sent again when its text changed, and put back on the next request when a compaction drops it.
+- When the workspace or a `path_authority` entry puts any file in the working directory below `'operator'`, or the walk-up loads an instruction file below it, the instructions leave out the sentence on how nested instruction files relate ("the more deeply nested one takes precedence"), which would rank repository files over the operator's.
+
+Give the operator's own files above an untrusted checkout their level with `path_authority`, such as `LocalWorkspace('./checkout', authority='none', path_authority={'~/AGENTS.md': 'operator'})`.
+
 Authorize a directory containing only trusted instruction files, such as
 `/opt/agent-context`, rather than `/` or your entire home directory. A repository's
 instruction symlinks can select any readable file beneath an authorized root,
@@ -233,7 +247,7 @@ print(await pinned.authority_of('AGENTS.md'))
 
 A changed file never rises above the level the workspace already gives it, and files not in `accepted` keep the workspace's level. Files are compared when `pin_accepted_files` is called, not when they are read later in the run.
 
-The lower level changes what reaches the model only in capabilities that check `authority_of` (see [Files you didn't write](../workspace.md#workspace-authority)). `RepoContext`, `Skills` and `SubAgents` don't check it yet, so on their own they still load a changed file as before.
+The lower level changes what reaches the model only in capabilities that check `authority_of` (see [Marking who wrote the files](../workspace-custom.md#workspace-authority)). `RepoContext` sends a lowered instruction file as data rather than as instructions, `Skills` offers a lowered skill through `list_skills` instead of its catalog, and `SubAgents` skips a lowered agent definition with a warning.
 
 ## Cache cost
 
@@ -275,6 +289,8 @@ RepoContext(
 `RepoContext()` now loads one instruction file per directory, `AGENTS.md` first and `CLAUDE.md` as the fallback, and surfaces nested instruction files by default, inlining up to 32,000 characters of their contents per conversation before surfacing the rest as pointers (`nested_max_chars=None` removes the cap). To get close to the old behavior, pass `RepoContext(filenames=('CLAUDE.md', 'AGENTS.md'), nested_traversal=False)`. It only approximates it: no setting loads both files from one directory any more, so a directory holding both loads only `CLAUDE.md`. Durable runs started before the upgrade record fewer workspace calls than a new run makes, so let them finish or version the deployment first.
 
 Nested traversal no longer surfaces instruction files under `node_modules`, `.venv`, `venv` or `site-packages` below the working directory, nor anything beneath them; pass `nested_exclude=()` to surface them again. It also skips the workspace calls it used to make for those directories, so a durable run that read a file under one of them before the upgrade records more workspace calls than its replay makes: let such runs finish or version the deployment first.
+
+Nested traversal now sends a nested instruction file again when it changed since a note in the conversation inlined it. To compare them, a run's first traversal of such a directory makes the workspace calls a first surface makes, so a durable run that traversed one before the upgrade records fewer workspace calls than its replay makes: let such runs finish or version the deployment first.
 
 ## Further reading
 

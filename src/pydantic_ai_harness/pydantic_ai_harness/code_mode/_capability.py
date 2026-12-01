@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from pydantic_ai import AbstractToolset
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, ToolSearch as _ToolSearch
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CapabilityOrdering,
+    ToolSearch as _ToolSearch,
+    durable_operation,
+)
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -24,6 +29,11 @@ from pydantic_ai.messages import (
     post_compaction_window,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolSelector
+from pydantic_ai_harness._combine import one_per_id
+
+# From `_monty_exec`, whose guarded import names the `code-mode` extra when `pydantic-monty` is missing.
+from pydantic_ai_harness._monty_exec import ExternalModule, build_remote_pool, session_os_policy
+from pydantic_ai_harness._monty_turns import MontyTurn, TurnRequest, redacted_error_type, run_monty_turn
 from pydantic_ai_harness._warn import renamed_duration_limit
 from pydantic_ai_harness.code_mode._eager import EagerCodeModeToolset
 from pydantic_ai_harness.code_mode._repl_store import CodeModeReplStore
@@ -39,6 +49,7 @@ from pydantic_ai_harness.code_mode._toolset import (
     CodeModeResourceLimits,
     CodeModeToolset,
     as_os_handler,
+    check_external_modules,
     in_durable_execution,
     monty_sandbox_from_url,
 )
@@ -99,7 +110,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     ```
 
     By default, sandboxed code cannot touch the host -- no filesystem, environment
-    variables, or clock. Three parameters open it up:
+    variables, or clock. Four parameters open it up:
 
     - `mount` shares specific host directories: reach for it when the agent reads or
       writes real files.
@@ -108,6 +119,8 @@ class CodeMode(AbstractCapability[AgentDepsT]):
       control.
     - `os_policy` sets the sandbox's own clock and time zone (or sleep and random-seed
       policies), merged over the defaults that route them to `os_access`.
+    - `external_modules` lets sandboxed code import modules whose functions run on the
+      host: reach for it when the agent needs a library Monty can't run, such as DuckDB.
 
     The built-in `OSAccess` has an isolated filesystem and environment but uses the
     host clock by default; custom OS handlers can expose other host resources.
@@ -138,6 +151,15 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     """Maximum number of retries for the `run_code` tool (syntax errors count as retries)."""
 
     _: KW_ONLY
+
+    id: str | None = 'code_mode'
+    """Stable capability ID, so its instructions are addressable, `defer_loading=True` needs none, and a
+    durable run can send its Monty turns to activities.
+
+    An agent has one `run_code` tool, so two `CodeMode` sharing this `id` are one configuration stated
+    twice when they agree, and an error when they differ. To keep two, give each its own `id` and wrap
+    them in `PrefixTools`, since their tool names are the same.
+    """
 
     max_tool_calls: int = 100
     """Maximum nested tool calls dispatched by one `run_code` invocation.
@@ -170,8 +192,27 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     `{'timezone': 'Europe/Paris'}` alone keeps the clock on `os_access` but makes `astimezone()`,
     `%Z`, and `time.tzname` report that zone. See `pydantic_monty.OSPolicy` for every key.
 
-    Inside a Temporal workflow, a `'system'` clock or `random_start` is read again on replay; keep
+    Under durable execution, a `'system'` clock or `random_start` is read again on replay; keep
     the defaults (or fixed values) there.
+    """
+
+    external_modules: Mapping[str, ExternalModule] | None = None
+    """Host modules sandboxed code can import, keyed by module name.
+
+    Monty runs only its own subset of Python, so a library such as DuckDB can't be imported in the
+    sandbox. A `pydantic_monty.ExternalModule` stands in for it: `import duckdb` binds the module,
+    and each call to one of its functions pauses the sandbox and runs that function on the host.
+
+    Every module and submodule needs `stubs`: the `run_code` description shows them to the model,
+    and Monty's type checker reads them. A name Monty bundles, such as `math`, is rejected. A sync
+    function runs in a worker thread (inline inside a Temporal workflow) and an async one
+    on the event loop, concurrently with other async calls, like tools. An exception a function
+    raises is raised at its call site in the sandbox. Calls into modules are not tool calls: they
+    don't count toward `max_tool_calls` and don't appear in the message history.
+
+    Inside a durable run, module functions run in the workflow, as `os_access` does, and run again
+    when it replays, so they must return the same values each time. Give the agent a tool for work
+    that has side effects or reads changing data: tools run as durable steps.
     """
 
     resource_limits: CodeModeResourceLimits | Literal['unlimited'] | None = None
@@ -181,6 +222,17 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     snippet: no single `run_code` snippet runs longer than it, and it is not a run-wide budget.
     `'unlimited'` removes the time and memory caps, but Monty's finite suspension budget still
     applies. Set `max_suspensions` to bound cumulative host interactions across consecutive snippets.
+    """
+
+    allow_final_output: bool = False
+    """Let sandboxed code submit the agent run's final output, so the model doesn't have to copy a computed value into its output.
+
+    The sandbox gets one function per output type, named and typed like the output tools listed in
+    [`RunContext.output_tools`][pydantic_ai.tools.RunContext.output_tools], in every output mode. A call
+    submits through [`RunContext.submit_output`][pydantic_ai.tools.RunContext.submit_output] and stops the code: an
+    accepted output ends the run once the `run_code` call returns, and a rejected one answers `run_code` with the
+    validation errors and uses up an output retry, keeping the REPL's variables so the model can fix the value
+    and call again.
     """
 
     eager: bool = False
@@ -208,11 +260,12 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     monty_sandbox: str | Callable[[], AsyncMontyRemote | Awaitable[AsyncMontyRemote]] | None = field(
         default=None, repr=False
     )
-    """Where sandboxed code runs: an `http://`, `https://`, `ws://`, or `wss://` URL of the server root, with no path, query, or fragment, which connects without a key, or a sync or async function that returns a `pydantic_monty.AsyncMontyRemote`, called for each run. Unset, code runs locally.
+    """Where sandboxed code runs: an `http://`, `https://`, `ws://`, or `wss://` URL of the server root, with no path, query, or fragment, which connects without a key, or a sync or async function that returns a `pydantic_monty.AsyncMontyRemote`, called for each run, or for each turn when turns run as Temporal activities. Unset, code runs locally.
 
     A remote pool's `request_timeout` adds a per-turn transport deadline to `max_duration_seconds`.
-    Inside Temporal, only the transport deadline applies. Tools, mounts, `os_access`, and print
-    output stay in your process.
+    Under durable execution, only the transport deadline applies. Tools, `os_access`, and print
+    output stay in your process, and so do mounts unless turns run as Temporal activities, where the
+    activity worker reads them.
     """
 
     monty_sandbox_url: str | None = field(default=None, repr=False)
@@ -266,12 +319,20 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     Earlier releases defaulted to `False`.
     """
 
-    speculation_stats: SpeculationStats = field(default_factory=SpeculationStats, init=False, repr=False)
+    speculation_stats: SpeculationStats = field(default_factory=SpeculationStats, init=False, repr=False, compare=False)
     """Aggregate launch/adopt/evict counters across this instance's runs, when `speculate` is set."""
 
-    _speculation: SpeculationCoordinator[AgentDepsT] | None = field(default=None, init=False, repr=False)
+    _durable_operations_need_id: ClassVar[bool] = False
+    """A `CodeMode` given `id=None` binds no `monty_turn` operation and runs every Monty turn in the workflow."""
 
-    _in_flight_announcements: set[str] = field(default_factory=set[str], init=False, repr=False)
+    _speculation: SpeculationCoordinator[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
+
+    _in_flight_announcements: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
+
+    @classmethod
+    def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
+        """Two under one `id` are one configuration stated twice; two that disagree raise rather than merge."""
+        return one_per_id(capabilities)
 
     def __post_init__(self) -> None:
         # Converted once here, so the per-run copies and the toolsets built from this do not warn again.
@@ -279,6 +340,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         self.monty_sandbox = monty_sandbox_from_url(self.monty_sandbox, self.monty_sandbox_url, 'CodeMode')
         self.monty_sandbox_url = None
         self.resource_limits = renamed_duration_limit(self.resource_limits, 'CodeMode')
+        check_external_modules(self.external_modules or {})
         if isinstance(self.speculate, str) and self.speculate != 'declared':
             raise UserError(
                 f"`speculate` accepts a list of tool names or the string 'declared', not {self.speculate!r}. "
@@ -291,7 +353,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         tools: Literal['all'] | Sequence[str] | dict[str, Any] = 'all',
         max_retries: int = 3,
         *,
-        id: str | None = None,
+        id: str | None = 'code_mode',
         description: str | None = None,
         defer_loading: bool = False,
         max_tool_calls: int = 100,
@@ -300,6 +362,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         speculate: Sequence[str] | Literal['declared'] | None = None,
         monty_sandbox: str | None = None,
         dynamic_catalog: bool = True,
+        allow_final_output: bool = False,
         **kwargs: Any,
     ) -> CodeMode[Any]:
         """Build from an agent spec, naming the fields a spec can express.
@@ -323,6 +386,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
             speculate=speculate,
             monty_sandbox=monty_sandbox,
             dynamic_catalog=dynamic_catalog,
+            allow_final_output=allow_final_output,
             **kwargs,
         )
 
@@ -370,8 +434,10 @@ class CodeMode(AbstractCapability[AgentDepsT]):
                 os_access=self.os_access,
                 mount=self.mount,
                 os_policy=self.os_policy,
+                external_modules=self.external_modules,
                 monty_sandbox=self.monty_sandbox,
                 repl_store=self.repl_store,
+                allow_final_output=self.allow_final_output,
                 capability=self,
                 speculation=self._speculation,
             )
@@ -385,11 +451,38 @@ class CodeMode(AbstractCapability[AgentDepsT]):
             os_access=self.os_access,
             mount=self.mount,
             os_policy=self.os_policy,
+            external_modules=self.external_modules,
             monty_sandbox=self.monty_sandbox,
             repl_store=self.repl_store,
+            allow_final_output=self.allow_final_output,
             capability=self,
             speculation=self._speculation,
         )
+
+    @durable_operation('monty_turn')
+    async def _monty_turn(self, ctx: RunContext[AgentDepsT], request: TurnRequest) -> MontyTurn:
+        """Run one turn of the remote sandbox in an activity, outside the workflow task.
+
+        `CodeModeToolset._durable_turn` says when a run uses it. The pool is opened per turn: the
+        session lives on the server between turns, so nothing here needs to outlive one.
+        """
+        assert self.monty_sandbox is not None, 'only a remote sandbox runs turns as durable operations'
+        try:
+            async with await build_remote_pool(self.monty_sandbox, request.limits) as pool:
+                return await run_monty_turn(
+                    pool,
+                    request,
+                    os_policy=session_os_policy(self.os_policy),
+                    mount=self.mount,
+                    external_modules=self.external_modules,
+                )
+        except Exception as error:
+            # Temporal records an activity's failure, cause included, in workflow history, and a pool
+            # or connection error's text can carry the pool's URL or credentials, so only the type's
+            # name is kept, and the retry policy matches it. A `UserError` stays one, which Temporal
+            # does not retry; the `monty_sandbox` factory can raise one, so its text is dropped too.
+            name = type(error).__name__
+            raise (UserError if isinstance(error, UserError) else redacted_error_type(name))(name) from None
 
     @property
     def has_wrap_run_event_stream(self) -> bool:

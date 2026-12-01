@@ -40,12 +40,13 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolset
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness import WorkLog
+from pydantic_ai_harness.work_log import InMemoryWorkLogStore
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import try_import
 from tests.harness.conftest import IsDatetime, IsStr
 
 from .._recording_durability import RecordingDurability
-
-READINESS_WAIT_TIMEOUT = 5
 
 with try_import() as imports_successful:
     from jupyter_client.client import KernelClient
@@ -278,7 +279,9 @@ class TestIPythonCodeMode:
                 returns = await _run(
                     IPythonCodeMode(kernel=kernel, timeout=0.5),
                     "survives_timeout = 'yes'",
-                    f"print('working')\nopen({str(running)!r}, 'w').close()\nimport time\ntime.sleep(30)",
+                    # An interrupt that lands just before a `time.sleep` starts is raised only once it returns, and the
+                    # standing clock never lets the kernel restart, so one long sleep would run in full.
+                    f"print('working')\nopen({str(running)!r}, 'w').close()\nimport time\nfor _ in range(300):\n    time.sleep(0.1)",
                     'survives_timeout',
                 )
             finally:
@@ -358,6 +361,22 @@ class TestIPythonCodeModeTools:
                 },
             }
         )
+
+    async def test_the_work_log_records_calls_from_the_kernel_under_run_code(self, kernel: IPythonKernel) -> None:
+        def add(a: int, b: int) -> int:
+            return a + b
+
+        store = InMemoryWorkLogStore()
+        agent = Agent(_scripted('add(a=1, b=2)'), capabilities=[IPythonCodeMode(kernel=kernel), WorkLog(store)])
+        agent.tool_plain(add)
+
+        await agent.run('Run the code', conversation_id='conv')
+
+        assert [
+            (entry['tool_name'], entry['tool_call_id'], entry['parent_tool_call_id'])
+            for entry in await store.read('conv')
+            if entry['kind'] == 'tool'
+        ] == [('add', 'call_0__1', 'call_0'), ('run_code', 'call_0', None)]
 
     async def test_the_description_lists_the_functions(self, kernel: IPythonKernel) -> None:
         def get_weather(city: str) -> str:
@@ -614,7 +633,9 @@ def book(*, trip: Trip, travellers: int) -> str:
     ) -> None:
         # A cell that has not stopped within the real-clock interrupt grace gets its kernel replaced, and a loaded
         # runner can take longer than that to stop one. With the grace unbounded, only the cell stopping ends the wait, and
-        # `slept` shows whether the interrupt stopped it before its sleep ran out.
+        # `slept` shows whether the interrupt stopped it before its sleep ran out. The interrupt is sent as soon as
+        # `begin` returns, and one that lands just before a `time.sleep` starts is raised only once it returns, so the
+        # cell sleeps in short steps.
         monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._INTERRUPT_GRACE_SECONDS', math.inf)
         started = asyncio.Event()
 
@@ -622,7 +643,7 @@ def book(*, trip: Trip, travellers: int) -> str:
             started.set()
 
         agent = Agent(
-            _scripted('slept = False\nbegin()\nimport time\ntime.sleep(30)\nslept = True'),
+            _scripted('slept = False\nbegin()\nimport time\nfor _ in range(300):\n    time.sleep(0.1)\nslept = True'),
             capabilities=[IPythonCodeMode(kernel=kernel, timeout=None)],
             tools=[Tool(begin)],
         )
