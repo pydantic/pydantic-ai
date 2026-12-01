@@ -249,8 +249,8 @@ external call fails, with a message saying why, and the run continues.
 Callback and step rules:
 
 - **Timeout:** `HandleDeferredToolCalls(timeout=...)` sets the callback timeout, rounded up to whole
-  seconds from callback creation (just before `ask` runs). Without one, the execution waits until
-  its `ExecutionTimeout`.
+  seconds. It counts from when the callback is created, just before `ask` runs. Without one, the
+  execution waits until its `ExecutionTimeout`.
 - **In-place answers:** When `ask` returns a decision immediately, nothing waits on the callback and
   resolving it later has no effect. Set `timeout` whenever `ask` may answer in place so the unused
   callback expires instead of staying open.
