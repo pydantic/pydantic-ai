@@ -1981,7 +1981,11 @@ class TestSessionClose:
         # uncancellable (cancel no longer finds it) and would persist over the closed session.
         with pytest.raises(RequestError) as excinfo:
             await asyncio.wait_for(queued, timeout=5)
-        assert excinfo.value.code == -32602
+        assert excinfo.value.code == -32002
+        assert excinfo.value.data == {
+            'sessionId': session_id,
+            'reason': 'session was closed while the prompt was queued',
+        }
         assert await store.load(session_id) == snapshot
 
     async def test_close_awaits_the_in_flight_turn_before_returning(self) -> None:
@@ -2018,12 +2022,13 @@ class TestSessionClose:
 
 
 class TestErrors:
-    async def test_prompt_for_unknown_session_raises_invalid_params(self) -> None:
+    async def test_prompt_for_unknown_session_raises_resource_not_found(self) -> None:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel()))
         adapter.on_connect(FakeClient())
         with pytest.raises(RequestError) as excinfo:
             await adapter.prompt(prompt=[acp.text_block('hi')], session_id='missing')
-        assert excinfo.value.code == -32602  # invalid_params
+        assert excinfo.value.code == -32002  # resource_not_found
+        assert excinfo.value.data == {'sessionId': 'missing'}
 
     async def test_empty_prompt_is_handled(self) -> None:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel(custom_output_text='ok')))
