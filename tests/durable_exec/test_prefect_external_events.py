@@ -90,7 +90,8 @@ def _agent(records: _Records, *, answer: bool = False, timeout: timedelta | None
     agent = Agent(
         FunctionModel(_delete_then_report(records)),
         name=f'approvals_{uuid.uuid4().hex[:8]}',
-        capabilities=[PrefectDurability(), HandleDeferredToolCalls[None](ask, timeout=timeout)],
+        deps_type=type(None),
+        capabilities=[PrefectDurability[None](), HandleDeferredToolCalls[None](ask, timeout=timeout)],
     )
     agent.tool_plain(name='delete', requires_approval=True)(delete)
     return agent
@@ -157,6 +158,20 @@ async def test_a_timeout_denies_the_call(monkeypatch: pytest.MonkeyPatch) -> Non
         'denied: No decision on this tool call arrived: No resolution arrived within 0:05:00.'
     )
     assert records.asked_about == [['call-1']]
+    assert records.deleted == []
+
+
+async def test_an_answer_created_after_the_deadline_is_a_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A poll that first runs after the deadline, as in a flow retried after its process died mid-wait, finds an
+    answer stored after the deadline: it came too late, so the wait times out instead of taking it."""
+    an_hour_ago = datetime.now(UTC) - timedelta(hours=1)
+    monkeypatch.setattr(external_events, 'now_utc', lambda: an_hour_ago)
+    # The answer is stored now, by the server's clock, 55 minutes after the deadline the wait drew.
+    records = _Records(respond=_approve)
+
+    assert await _run(_agent(records, timeout=timedelta(minutes=5))) == (
+        'denied: No decision on this tool call arrived: No resolution arrived within 0:05:00.'
+    )
     assert records.deleted == []
 
 

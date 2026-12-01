@@ -140,6 +140,10 @@ async def _poll(flow_run_id: UUID, event_key: str, deadline: datetime | None) ->
     key = f'{_KEY_PREFIX}{event_key}'
     while True:
         stored = await afilter_flow_run_input(key_prefix=key, limit=1, flow_run_id=flow_run_id)
+        # An input created after the deadline came too late, even when this poll only starts after it, as it does
+        # in a flow retried after its process died mid-wait.
+        if stored and deadline is not None and stored[0].created is not None and stored[0].created > deadline:
+            return None
         if stored:
             try:
                 return _input_adapter.validate_python(loads(stored[0].value))
