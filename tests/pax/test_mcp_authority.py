@@ -1,4 +1,4 @@
-"""A project MCP server has the authority of the file that configures it, which the session's folder trust sets.
+"""An MCP server has the `authority` it sets, capped by where it is configured: a project file by its folder's trust.
 
 Each test runs a Pax session against in-process FastMCP servers, and reads the authority of each server's
 capability as the run registered it.
@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from fastmcp import FastMCP
+from pydantic import ValidationError
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
@@ -31,6 +32,7 @@ from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, Work
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp import MCPPlugin, MCPServers, MCPSettings, MCPStore, ServerEntry, StdioServer
+from pydantic_ai_pax.mcp.store import ProjectFile
 from pydantic_ai_pax.plugins import PluginHost, collect
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 
@@ -99,9 +101,12 @@ class Recorded(AbstractCapability[None]):
             yield 'done'
 
 
-def project_file(folder: Path, *, eager: bool, description: str | None = None) -> None:
+def project_file(
+    folder: Path, *, eager: bool, description: str | None = None, authority: Authority | None = None
+) -> None:
     """A Claude Code-style `.mcp.json` in `folder` with one server, `repo`."""
-    servers = {'repo': {'command': 'unused', 'defer_loading': not eager, 'description': description}}
+    server = {'command': 'unused', 'defer_loading': not eager, 'description': description, 'authority': authority}
+    servers = {'repo': {key: value for key, value in server.items() if value is not None}}
     (folder / '.mcp.json').write_text(json.dumps({'mcpServers': servers}))
 
 
@@ -117,18 +122,26 @@ class Elsewhere(AbstractCapability[None]):
 
 
 async def run_session(
-    folder: Path, recorded: Recorded, *, trusted: bool | None, start: Path | None = None, elsewhere: Path | None = None
+    folder: Path,
+    recorded: Recorded,
+    *,
+    trusted: bool | None,
+    start: Path | None = None,
+    elsewhere: Path | None = None,
+    mine: StdioServer | None = None,
+    output: io.StringIO | None = None,
 ) -> list[ModelMessage]:
     """One prompt in a Pax session, with your eager server `mine` and the accepted project file's `repo`.
 
     The session starts in `start`, `folder` unless a subfolder of it is given, and the decision is `folder`'s:
     `trusted=None` leaves it undecided. With `elsewhere`, the run works in that directory instead, as in a sandbox.
+    `mine` replaces your server, and `output` gets what the plugin prints.
     """
     start = start or folder
     store = MCPStore(folder / 'config', workspace=start)
-    store.put('mine', StdioServer(type='stdio', command='unused', defer_loading=False))
+    store.put('mine', mine or StdioServer(type='stdio', command='unused', defer_loading=False))
     store.trust(*store.project_files())
-    host: PluginHost[None] = PluginHost(name='mcp', console=Console(file=io.StringIO()), settings={})
+    host: PluginHost[None] = PluginHost(name='mcp', console=Console(file=output or io.StringIO()), settings={})
     plugin = MCPPlugin(host, host.settings(MCPSettings), store=store)
     settings = SettingsStore(folder / 'config.db')
     if trusted is not None:
@@ -251,3 +264,77 @@ async def test_a_sandboxed_run_still_gives_the_project_file_the_level_of_the_ses
     assert recorded.working_dirs == [str(sandbox.resolve())]
     assert recorded.authorities == {'mcp_repo': expected}
     assert recorded.tools == ['load_capability', 'mine_check', 'repo_lookup']
+
+
+def own(*, authority: Authority | None = None, eager: bool = True) -> StdioServer:
+    return StdioServer(type='stdio', command='unused', defer_loading=not eager, authority=authority)
+
+
+@pytest.mark.parametrize(
+    ('authority', 'expected'), [(None, 'operator'), ('user', 'user'), ('none', 'none')], ids=['omitted', 'user', 'none']
+)
+@pytest.mark.parametrize('trusted', [True, False], ids=['trusted', 'untrusted'])
+async def test_your_own_servers_authority_is_the_one_you_set_in_any_folder(
+    tmp_path: Path, trusted: bool, authority: Authority | None, expected: Authority
+) -> None:
+    """The folder caps a repository's servers, not yours: omitted, your server is `'operator'`, and you can lower it."""
+    recorded = Recorded(load='mcp_mine')
+    output = io.StringIO()
+    await run_session(tmp_path, recorded, trusted=trusted, mine=own(authority=authority, eager=False), output=output)
+    assert recorded.authorities == {'mcp_mine': expected}
+    assert output.getvalue() == ''
+
+
+async def test_an_eager_server_you_lowered_is_its_own_capability(tmp_path: Path) -> None:
+    recorded = Recorded()
+    await run_session(tmp_path, recorded, trusted=True, mine=own(authority='none'))
+    assert recorded.authorities == {'mcp_mine': 'none'}
+    assert recorded.tools == ['mine_check']
+
+
+@pytest.mark.parametrize('trusted', [False, None], ids=['untrusted', 'undecided'])
+async def test_an_untrusted_project_server_that_sets_no_authority_is_none(tmp_path: Path, trusted: bool | None) -> None:
+    project_file(tmp_path, eager=False)
+    recorded = Recorded(load='mcp_repo')
+    output = io.StringIO()
+    await run_session(tmp_path, recorded, trusted=trusted, output=output)
+    assert recorded.authorities == {'mcp_repo': 'none'}
+    assert output.getvalue() == ''
+
+
+@pytest.mark.parametrize('eager', [False, True], ids=['on-demand', 'eager'])
+async def test_an_untrusted_project_server_cannot_raise_its_authority_and_the_plugin_says_so(
+    tmp_path: Path, eager: bool
+) -> None:
+    project_file(tmp_path, eager=eager, authority='operator')
+    recorded = Recorded(load=None if eager else 'mcp_repo')
+    output = io.StringIO()
+    await run_session(tmp_path, recorded, trusted=False, output=output)
+    assert recorded.authorities == {'mcp_repo': 'none'}
+    # Once, however many times the run asks for the server's authority.
+    assert ' '.join(output.getvalue().split()) == (
+        "MCP server repo asks for 'operator' authority, but its folder allows only 'none'. Using 'none'."
+    )
+
+
+async def test_a_trusted_project_server_that_sets_no_authority_has_the_folders(tmp_path: Path) -> None:
+    project_file(tmp_path, eager=False)
+    recorded = Recorded(load='mcp_repo')
+    output = io.StringIO()
+    await run_session(tmp_path, recorded, trusted=True, output=output)
+    assert recorded.authorities == {'mcp_repo': 'operator'}
+    assert output.getvalue() == ''
+
+
+async def test_a_trusted_project_server_can_lower_its_authority(tmp_path: Path) -> None:
+    project_file(tmp_path, eager=False, authority='user')
+    recorded = Recorded(load='mcp_repo')
+    output = io.StringIO()
+    await run_session(tmp_path, recorded, trusted=True, output=output)
+    assert recorded.authorities == {'mcp_repo': 'user'}
+    assert output.getvalue() == ''
+
+
+def test_an_invalid_authority_is_a_validation_error() -> None:
+    with pytest.raises(ValidationError, match="Input should be 'operator', 'user' or 'none'"):
+        ProjectFile.model_validate({'servers': {'repo': {'command': 'unused', 'authority': 'root'}}})

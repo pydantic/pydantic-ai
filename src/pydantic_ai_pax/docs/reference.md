@@ -277,10 +277,9 @@ sends the ones above it as the repository's data, and marks the ones it surfaces
 works in a subfolder. Agent Skills, your own skill
 folders included, stay out of the skill catalog: the model lists them with `list_skills` and
 reads one with `load_skill`, as tool output. The read-only Review specialist keeps the authority
-for the directory it is sent to. A project MCP server you accepted with `/mcp trust accept` gets the
-authority of its file, read from the session's folder, so a file above that folder has its level:
-in an untrusted folder, Pax lowers its capability to `'none'`, and its tool names and descriptions
-still reach the model as the server wrote them. Agent folders do not check it yet,
+for the directory it is sent to. A project MCP server you accepted with `/mcp trust accept` is capped at the authority of its file, read from the session's folder
+(a file above that folder has its level), whatever its own `authority` setting asks for: in an untrusted folder, Pax lowers its capability to `'none'`
+(see [How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted)). Agent folders do not check it yet,
 and load as before in both cases. A `/sandbox` conversation works in the sandbox's own workspace,
 which does not take the decision yet.
 
@@ -3810,7 +3809,9 @@ loads them by the server's description. Switch off **On demand**
 repository's Claude Code-style `.mcp.json` (or `.clai/mcp_servers.json`) loads
 once you review it and run `/mcp trust accept`. See
 [Connect MCP servers](../PLUGINS.md#connect-mcp-servers) for storage, secrets, OAuth,
-and project trust. `/plugins disable mcp` removes the command and tools. In the
+and project trust. A server's `authority` setting lowers how much the model trusts what it adds;
+a project file's servers never get more than their folder's trust allows, see
+[How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted). `/plugins disable mcp` removes the command and tools. In the
 web UI, bare `/mcp` opens the Settings window's MCP servers section, which lists
 the servers and runs the same form and subcommands in the page.
 

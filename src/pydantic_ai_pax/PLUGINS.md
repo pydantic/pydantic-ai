@@ -137,7 +137,7 @@ unset shows as `error` until you set it. Stdio server stderr goes to `mcp_logs/N
 
 Stdio servers also accept `cwd`; `http` and `sse` servers accept `auth: "oauth"`;
 every server accepts `timeout` (seconds for the initialize handshake),
-`enabled: false`, `defer_loading: false`, and `description`. Names start with a letter and contain letters, digits, and
+`enabled: false`, `defer_loading: false`, `description`, and `authority`. Names start with a letter and contain letters, digits, and
 hyphens. Underscores are reserved for the separator so server/tool name pairs
 cannot produce the same name.
 
@@ -215,21 +215,27 @@ session; edit the project file to change it permanently. When a name exists in
 more than one place, your own server wins, then plugin settings, then
 `.clai/mcp_servers.json`, then `.mcp.json`.
 
-Accepting a file lets its servers run; it doesn't make them yours. A server's
-authority is that of the file that configures it: Pax asks the session's folder
-for that file's level, which [folder trust](docs/reference.md#folder-trust) sets.
-A `.mcp.json` in a folder above the one you started in, up to the repository
-root, has the level of the folder you started in. It never rises from what the
-server says about itself.
+### How much a server is trusted
 
-| Where the server is configured | Authority | How Pax offers it |
-|---|---|---|
-| Your `mcp.json`, or plugin settings | `'operator'` | Its tools, as any of your servers |
-| A project file in a trusted folder | `'operator'` | The same, once you accept the file |
-| A project file in an untrusted or undecided folder | `'none'` | Its capability is lowered with `with_authority`, eager or on demand, so what it sends mid-conversation reaches the model as the repository's data; its tool names and descriptions still reach the model as the server wrote them |
+Every server accepts `authority`: `"operator"`, `"user"` or `"none"`, how much
+authority what the server adds mid-conversation, such as its instructions, has with
+the model. Below `"operator"`, Pax lowers the server's capability with
+`with_authority`, so that content reaches the model as data rather than in your
+instructions. An unrecognized value is an error. Its tool names and descriptions
+still reach the model as the server wrote them.
 
-The authority is read from the folder's workspace even while a `/sandbox`
-conversation works in the sandbox's own.
+Where a server is configured only caps its `authority`, and never raises it. Your
+own servers and plugin-settings servers are capped at `"operator"`, so omitted, the
+field means `"operator"`. A server from a project file is capped at what
+[folder trust](docs/reference.md#folder-trust) gives that file, which Pax asks the
+session's workspace for: `"none"` in an untrusted or undecided folder, `"operator"`
+in a trusted one. A `.mcp.json` in a folder above the one you started in, up to the
+repository root, has the level of the folder you started in, even while a `/sandbox`
+conversation works in the sandbox's own workspace. Omitted, it has
+as much as that allows. Accepting a file with `/mcp trust accept` lets its servers
+run; it doesn't raise the cap. A server that asks for more than its folder allows
+is capped, and Pax prints a line naming the server, the level it asked for and the
+level it got.
 
 ### Plugin settings and gaps
 

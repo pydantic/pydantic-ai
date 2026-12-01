@@ -3,9 +3,9 @@
 Enabled servers are offered to every run, by default as the on-demand capability `mcp_NAME`: the model
 sees one catalog line until it loads it, and only then does a run connect the server and list its tools.
 A server with `"defer_loading": false` is eager instead: the first prompt (or `/mcp start`) connects it.
-A server from a repository's project file has that file's authority, which the session's folder trust sets:
-in an untrusted folder its capability is lowered to `'none'`, eager or on demand (see `MCPServers.authority`).
-The file may sit in a folder above the session's, up to the repository root.
+A server has the `authority` it sets, capped by where it is configured: a project file's servers never have more than
+the session's folder trust gives that file, which may sit in a folder above the session's, up to the repository root. So in
+an untrusted folder the capability is `'none'`, eager or on demand (see `MCPServers.authority`).
 A connected server holds the connection open between prompts, which the dashboard reports as `running`.
 A server that fails to connect is marked `error` and left out, so it cannot fail the prompt.
 `stop` releases the connection and disables the server.
@@ -89,17 +89,32 @@ class _Connection:
     """What the server said about itself when it last connected, for an on-demand catalog line."""
 
 
+_RANK: dict[Authority, int] = {'none': 0, 'user': 1, 'operator': 2}
+
+
+def _lower(a: Authority, b: Authority) -> Authority:
+    """The lower of two authorities: a setting lowers a server's authority, and never raises it past its ceiling."""
+    return a if _RANK[a] <= _RANK[b] else b
+
+
 def _shape(server: Server) -> Server:
-    """The configuration a connection depends on; `enabled`, `defer_loading`, and `description` keep it."""
-    return server.model_copy(update={'enabled': True, 'defer_loading': False, 'description': None})
+    """The configuration a connection depends on; `enabled`, `defer_loading`, `description` and `authority` keep it."""
+    return server.model_copy(update={'enabled': True, 'defer_loading': False, 'description': None, 'authority': None})
 
 
 class MCPServers:
     """Merge the configured sources and own every held connection."""
 
-    def __init__(self, store: MCPStore, plugin_servers: Servers | None = None) -> None:
-        """`plugin_servers` come from `/plugins add mcp` settings, kept for existing configurations."""
+    def __init__(
+        self, store: MCPStore, plugin_servers: Servers | None = None, *, notify: Callable[[str], None] | None = None
+    ) -> None:
+        """`plugin_servers` come from `/plugins add mcp` settings, kept for existing configurations.
+
+        `notify` is told when a server's `authority` setting is capped by where it is configured.
+        """
         self.store = store
+        self._notify = notify
+        self._capped: set[tuple[tuple[Source, Path | None, str], Authority | None, Authority]] = set()
         self._plugin_servers = plugin_servers or {}
         self._overrides: dict[tuple[Source, Path | None, str], bool] = {}
         """Session-only enable state for servers whose file `/mcp` does not write."""
@@ -244,17 +259,34 @@ class MCPServers:
         for name in list(self._connections):
             await self._release(name)
 
-    async def authority(self, entry: ServerEntry) -> Authority:
-        """The most authority the server's capability has: that of the file that configures it.
+    async def ceiling(self, entry: ServerEntry) -> Authority:
+        """The most authority the file that configures the server allows.
 
-        Your `mcp.json` and plugin settings are yours, so `'operator'`. A project file is the repository's: it has the
-        authority the session's `LocalWorkspace` gives that file (`authority_of`), which folder trust sets, as for the
-        instruction files Pax reads from the folder and the folders above it. Accepting the file with `/mcp trust`
-        lets its servers run; it doesn't change their authority.
+        Your `mcp.json` and plugin settings are yours, so `'operator'`. A project file is the repository's: it is
+        capped at the authority the session's `LocalWorkspace` gives that file (`authority_of_ancestor_file`), which
+        folder trust sets, as for the instruction files Pax reads from the folder and the folders above it. Accepting the
+        file with `/mcp trust` lets its servers run; it doesn't raise the ceiling.
         """
         if entry.source != 'project' or entry.path is None:
             return 'operator'
         return await authority_of_ancestor_file(entry.path)
+
+    async def authority(self, entry: ServerEntry) -> Authority:
+        """The server's authority: its `authority` setting, else `'operator'`, never above its `ceiling`.
+
+        A setting that asks for more than the ceiling allows is capped, and `notify` says so once per server.
+        """
+        requested = entry.server.authority
+        effective = _lower(requested or 'operator', await self.ceiling(entry))
+        notice = (entry.origin, requested, effective)
+        if requested is not None and effective != requested and notice not in self._capped:
+            self._capped.add(notice)
+            if self._notify is not None:
+                self._notify(
+                    f"MCP server {entry.name} asks for '{requested}' authority, but its folder allows only "
+                    f"'{effective}'. Using '{effective}'."
+                )
+        return effective
 
     async def toolset(self, ctx: RunContext[None]) -> AbstractToolset[None] | None:
         """The enabled eager servers for this run with `'operator'` authority, each prefixed with its name.
