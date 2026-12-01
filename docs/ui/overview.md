@@ -327,7 +327,7 @@ The Vercel AI adapter sends the ticket as the approval request's `signature`, wh
 - **the user**: [`conversation_scope`][pydantic_ai.ui.UIAdapter.conversation_scope], which the signature covers without the ticket carrying it. Without a scope, a run warns, and tickets are bound to the conversation only.
 - **the time**: a ticket expires after [`ticket_ttl`][pydantic_ai.ui.UIAdapter.ticket_ttl], 24 hours by default.
 
-A request whose approval or denial has no ticket, one this signer didn't issue for this user, or one for another call, conversation or arguments, is rejected with a protocol error event, and no tool runs. An approval whose ticket has expired is answered with a denial instead, so the model can ask again. The tool reads who answered as `answered_by` in [`ctx.tool_call_metadata`][pydantic_ai.tools.RunContext.tool_call_metadata]: the scope, or `'system:expiry'` for an expired ticket.
+A request whose approval or denial has no ticket, one this signer didn't issue for this user, or one for another call, conversation or arguments, is rejected with a protocol error event, and no tool runs. An approval whose ticket has expired is answered with a denial instead, so the model can ask again. Who answered is recorded in [`DeferredToolResults.answered_by`][pydantic_ai.tools.DeferredToolResults.answered_by]: the scope, or `'system:expiry'` for an expired ticket.
 
 This is best-effort provenance for client-held history, with limits:
 

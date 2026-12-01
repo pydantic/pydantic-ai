@@ -185,7 +185,7 @@ async def test_vercel_signed_approval_runs_the_tool():
     request = await _vercel_ask(agent, signer)
 
     assert await _vercel_answer(agent, signer, request['signature']) == []
-    assert agent.executed == [('a.txt', {'answered_by': 'alice'})]
+    assert agent.executed == [('a.txt', None)]
 
 
 @requires_vercel
@@ -283,7 +283,7 @@ async def test_key_rotation_keeps_old_tickets_valid():
 
     rotated = HMACHistorySigner({'2026-11': KEY_B, '2026-05': KEY_A})
     assert await _vercel_answer(agent, rotated, request['signature']) == []
-    assert agent.executed == [('a.txt', {'answered_by': 'alice'})]
+    assert agent.executed == [('a.txt', None)]
 
     # The rotated signer signs with its first key, which a signer without it can't verify.
     token = rotated.sign(b'payload', context=b'')
@@ -364,7 +364,7 @@ async def test_custom_signer_and_a_payload_that_is_not_a_ticket():
     signer = _UnsignedSigner()
     request = await _vercel_ask(agent, signer)
     assert await _vercel_answer(agent, signer, request['signature']) == []
-    assert agent.executed == [('a.txt', {'answered_by': 'alice'})]
+    assert agent.executed == [('a.txt', None)]
 
     assert await _vercel_answer(agent, signer, b'{"v": 1}'.hex()) == snapshot(
         ["The approval ticket for tool call 'del-1' is not valid: this server did not issue it for this call and user."]
@@ -479,7 +479,7 @@ async def test_ag_ui_signed_approval_with_edited_args_runs_the_tool():
     events = await _agui_events(agent, _agui_input(_approve(interrupt['id'], editedArgs={'path': 'b.txt'})), signer)
 
     assert _run_errors(events) == []
-    assert agent.executed == [('b.txt', {'answered_by': 'alice'})]
+    assert agent.executed == [('b.txt', None)]
 
 
 @requires_ag_ui_interrupts
@@ -560,7 +560,7 @@ async def test_ag_ui_ticket_without_expiry(clock: Clock):
     events = await _agui_events(agent, _agui_input(_approve(interrupt['id'])), signer, ticket_ttl=None)
 
     assert _run_errors(events) == []
-    assert agent.executed == [('a.txt', {'answered_by': 'alice'})]
+    assert agent.executed == [('a.txt', None)]
 
 
 @requires_ag_ui_interrupts
@@ -588,13 +588,16 @@ def test_expired_ticket_records_who_answered(clock: Clock):
     def redeem() -> DeferredToolResults:
         return tickets.redeem(results, {'del-1': token}, calls={'del-1': call}, conversation_id='chat-1')
 
-    assert redeem().metadata == {'del-1': {'source': 'ui', 'answered_by': 'alice'}}
+    redeemed = redeem()
+    assert redeemed.answered_by == {'del-1': 'alice'}
+    assert redeemed.metadata == {'del-1': {'source': 'ui'}}
 
     clock.now = T0 + timedelta(minutes=5)
     expired = redeem()
     assert expired.approvals == {'del-1': ToolDenied('This approval expired; ask again.')}
-    assert expired.metadata == {'del-1': {'source': 'ui', 'answered_by': 'system:expiry'}}
-    assert results.metadata == {'del-1': {'source': 'ui'}}
+    assert expired.answered_by == {'del-1': 'system:expiry'}
+    assert expired.metadata == {'del-1': {'source': 'ui'}}
+    assert results.answered_by == {}
 
 
 def test_args_digest_is_canonical():

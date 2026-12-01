@@ -26,7 +26,7 @@ EXPIRED_APPROVAL_MESSAGE = 'This approval expired; ask again.'
 """The denial an approval whose ticket expired is answered with."""
 
 EXPIRY_ANSWERER = 'system:expiry'
-"""Who answered an approval whose ticket expired, as recorded under `answered_by` in the call's metadata."""
+"""Who answered an approval whose ticket expired, as recorded in `DeferredToolResults.answered_by`."""
 
 
 def canonical_json(value: Any) -> bytes:
@@ -139,7 +139,7 @@ class ApprovalTickets:
         other arguments. `ToolApproved.override_args` are allowed: the ticket covers what the model asked for.
 
         An answer whose ticket expired is replaced by a denial, so the model can ask again. The others record
-        the scope as `answered_by` in the call's metadata, which its tool reads as `ctx.tool_call_metadata`.
+        the scope in `DeferredToolResults.answered_by`.
 
         Args:
             results: The deferred tool results the client sent.
@@ -148,17 +148,17 @@ class ApprovalTickets:
             conversation_id: The conversation the request is for.
         """
         approvals = dict(results.approvals)
-        metadata = dict(results.metadata)
+        answered_by = dict(results.answered_by)
         now = _utils.now_utc().timestamp()
         for tool_call_id in results.approvals:
             ticket = self._checked_ticket(tool_call_id, tokens.get(tool_call_id), calls, conversation_id)
-            answered_by = self.scope
+            answerer = self.scope
             if ticket.exp is not None and now >= ticket.exp:
                 approvals[tool_call_id] = ToolDenied(EXPIRED_APPROVAL_MESSAGE)
-                answered_by = EXPIRY_ANSWERER
-            if answered_by is not None:
-                metadata[tool_call_id] = {**metadata.get(tool_call_id, {}), 'answered_by': answered_by}
-        return replace(results, approvals=approvals, metadata=metadata)
+                answerer = EXPIRY_ANSWERER
+            if answerer is not None:
+                answered_by[tool_call_id] = answerer
+        return replace(results, approvals=approvals, answered_by=answered_by)
 
     def _checked_ticket(
         self,

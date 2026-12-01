@@ -1087,8 +1087,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     for this scope, or was issued for another conversation or other arguments is rejected with a protocol
     error event, and no tool runs. The user may still edit the arguments, with `ToolApproved.override_args`.
     An answer whose ticket expired, after [`ticket_ttl`][pydantic_ai.ui.UIAdapter.ticket_ttl], is turned into
-    a denial, so the model can ask again. The tool reads who answered as `answered_by` in
-    [`ctx.tool_call_metadata`][pydantic_ai.tools.RunContext.tool_call_metadata]: the scope, or
+    a denial, so the model can ask again. Who answered is recorded in
+    [`DeferredToolResults.answered_by`][pydantic_ai.tools.DeferredToolResults.answered_by]: the scope, or
     `'system:expiry'` for an expired ticket.
 
     Only the deferred tool results that come with the request are checked: ones passed to a run method are
