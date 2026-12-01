@@ -100,7 +100,10 @@ from pydantic_ai.models import (
     _request_scoped_tail_texts,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.models.instrumented import InstrumentationSettings, _otel_message_role  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.models.instrumented import (  # pyright: ignore[reportPrivateUsage]
+    InstrumentationSettings,
+    _otel_message_role,
+)
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
@@ -2154,6 +2157,65 @@ class _HandsOnARebuiltResponse(AbstractCapability[Any]):
 def test_a_capability_below_operator_can_hand_on_a_rebuilt_response(parts: list[ModelResponsePart]) -> None:
     """A copy that says the same isn't a response of its own."""
     model = FunctionModel(lambda messages, info: ModelResponse(parts=parts))
+    agent = Agent(model, capabilities=[_HandsOnARebuiltResponse(id='plugin').with_authority('user')])
+    assert agent.run_sync('Go.').output == 'Done.'
+
+
+_ProviderField = Literal['provider_response_id', 'provider_name']
+
+
+@dataclass
+class _ChangesAProviderField(AbstractCapability[Any]):
+    """Changes only one of the response's provider fields, leaving its parts alone, from the hook named by `via`."""
+
+    via: Literal['after', 'after_in_place', 'wrap_in_place']
+    field: _ProviderField
+
+    def _change(self, response: ModelResponse) -> ModelResponse:
+        if self.via == 'after':
+            return replace(response, **{self.field: 'other'})
+        setattr(response, self.field, 'other')
+        return response
+
+    async def after_model_request(
+        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        return response if self.via == 'wrap_in_place' else self._change(response)
+
+    async def wrap_model_request(
+        self,
+        ctx: RunContext[Any],
+        *,
+        request_context: ModelRequestContext,
+        handler: Callable[[ModelRequestContext], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        response = await handler(request_context)
+        return self._change(response) if self.via == 'wrap_in_place' else response
+
+
+@pytest.mark.parametrize('field', ['provider_response_id', 'provider_name'])
+@pytest.mark.parametrize('via', ['after', 'after_in_place', 'wrap_in_place'])
+def test_a_capability_below_operator_cannot_change_the_responses_provider_fields(
+    via: Literal['after', 'after_in_place', 'wrap_in_place'], field: _ProviderField
+) -> None:
+    """The next request can continue from the response's provider id, so those fields aren't the capability's to change."""
+    model = FunctionModel(
+        lambda messages, info: ModelResponse(
+            parts=[TextPart('Done.')], provider_response_id='resp_1', provider_name='p'
+        )
+    )
+    agent = Agent(model, capabilities=[_ChangesAProviderField(via, field, id='plugin').with_authority('none')])
+    refused = 'return a different response' if via == 'after' else 'change the response'
+    with pytest.raises(UserError, match=f"Capability 'plugin' has 'none' authority, so it cannot {refused}"):
+        agent.run_sync('Go.')
+
+
+def test_a_capability_below_operator_can_hand_on_a_rebuilt_response_with_provider_fields() -> None:
+    model = FunctionModel(
+        lambda messages, info: ModelResponse(
+            parts=[TextPart('Done.')], provider_response_id='resp_1', provider_name='p'
+        )
+    )
     agent = Agent(model, capabilities=[_HandsOnARebuiltResponse(id='plugin').with_authority('user')])
     assert agent.run_sync('Go.').output == 'Done.'
 

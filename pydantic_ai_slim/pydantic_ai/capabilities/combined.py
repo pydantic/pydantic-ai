@@ -25,7 +25,6 @@ from pydantic_ai.messages import (
     Authority,
     InstructionPart,
     ModelResponse,
-    ModelResponsePart,
     ToolCallPart,
 )
 from pydantic_ai.settings import ModelSettings, merge_model_settings
@@ -1239,8 +1238,8 @@ class _HeldHandler:
         self._inner = inner
         self._snapshot = snapshot_messages(request_context.messages)
         self._instructions = copy_said(request_context.model_request_parameters.instruction_parts or [])
-        # Each response with a copy of its parts, so a change made to it in place isn't taken for the handler's.
-        self.returned: list[tuple[ModelResponse, Sequence[ModelResponsePart]]] = []
+        # Each response with a copy of it, so a change made to it in place isn't taken for the handler's.
+        self.returned: list[tuple[ModelResponse, ModelResponse]] = []
         # Each error with what it told the model when raised, so one changed before it's re-raised isn't handed on.
         self._raised: list[tuple[BaseException, object]] = []
 
@@ -1252,7 +1251,7 @@ class _HeldHandler:
         except BaseException as e:
             self._raised.append((e, _what_it_says(e, copy=True)))
             raise
-        self.returned.append((response, copy_said(response.parts)))
+        self.returned.append((response, copy_said(response)))
         return response
 
     def handed_on(self, error: BaseException) -> bool:
@@ -1542,20 +1541,20 @@ async def _after_model_request_held(
     held = _held_to_ceiling(cap_ctx)
     if held is None or type(capability).after_model_request is AbstractCapability.after_model_request:
         return await capability.after_model_request(cap_ctx, request_context=request_context, response=response)
-    parts = copy_said(response.parts)
+    said = copy_said(response)
     try:
         returned = await capability.after_model_request(cap_ctx, request_context=request_context, response=response)
     except SkipModelRequest as e:
         raise _writes_model_turn(held, 'raise `SkipModelRequest` with a response') from e
     except ModelRetry as e:
         # The retry keeps the response in history, so it can't have changed it either.
-        _check_handler_responses_unchanged(held, [(response, parts)], 'in `after_model_request`')
+        _check_handler_responses_unchanged(held, [(response, said)], 'in `after_model_request`')
         hold_feedback(e, held)
         raise
     # A durable hook's return comes back through its engine as a new object, so what the model reads is compared.
-    if returned is not response and not says_the_same(returned.parts, parts):
+    if returned is not response and not says_the_same(returned, said):
         raise _writes_model_turn(held, 'return a different response from `after_model_request`')
-    _check_handler_responses_unchanged(held, [(response, parts)], 'in `after_model_request`')
+    _check_handler_responses_unchanged(held, [(response, said)], 'in `after_model_request`')
     return returned
 
 
@@ -1570,12 +1569,15 @@ def _what_it_says(error: BaseException, *, copy: bool = False) -> object:
 
 def _check_handler_responses_unchanged(
     held: tuple[str, Authority],
-    responses: Sequence[tuple[ModelResponse, Sequence[ModelResponsePart]]],
+    responses: Sequence[tuple[ModelResponse, ModelResponse]],
     where: str = 'its handler returned in `wrap_model_request`',
 ) -> None:
-    """Raise if a capability below operator authority changed a response's parts in place since they were copied."""
-    if any(not says_the_same(response.parts, parts) for response, parts in responses):
-        raise _writes_model_turn(held, f"change the response's parts {where}")
+    """Raise if a capability below operator authority changed a response in place since it was copied.
+
+    That covers its provider fields, which the next request can continue from, as well as its parts.
+    """
+    if any(not says_the_same(response, said) for response, said in responses):
+        raise _writes_model_turn(held, f'change the response {where}')
 
 
 def _hold_raised_from_error_hook(
