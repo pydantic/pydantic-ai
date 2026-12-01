@@ -20,6 +20,7 @@ try:
     from anthropic.types.beta import BetaCompactionConfigParam
 
     from ..providers._claude_agent_sessions import (
+        BETAS_HEADER,
         CONVERSATION_HEADER,
         INHERIT_MCP_SERVERS_HEADER,
         KEEP_TRANSCRIPTS_HEADER,
@@ -36,7 +37,7 @@ except ImportError as _import_error:
 __all__ = ('ClaudeAgentModel',)
 
 
-_WARNED_ANTHROPIC_SETTINGS = frozenset({'anthropic_betas', 'anthropic_metadata'})
+_WARNED_ANTHROPIC_SETTINGS = frozenset({'anthropic_metadata'})
 """The `anthropic_*` settings whose loss changes what the request guarantees, like `extra_headers` and `extra_body`.
 
 Claude Code builds the request itself and drops the other `anthropic_*` settings it doesn't take silently, as tuning
@@ -218,4 +219,6 @@ class ClaudeAgentModel(AnthropicModel):
             prepared.extra_headers = {**prepared.extra_headers, INHERIT_MCP_SERVERS_HEADER: json.dumps(inherit)}
         if claude_agent_settings.get('claude_agent_keep_transcripts'):
             prepared.extra_headers = {**prepared.extra_headers, KEEP_TRANSCRIPTS_HEADER: '1'}
+        if betas := claude_agent_settings.get('anthropic_betas'):
+            prepared.extra_headers = {**prepared.extra_headers, BETAS_HEADER: ','.join(betas)}
         return prepared

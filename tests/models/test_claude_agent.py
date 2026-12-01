@@ -320,6 +320,22 @@ async def test_claude_code_keeps_a_transcript_only_when_asked():
     assert [session.options.env.get('CLAUDE_CODE_SKIP_PROMPT_HISTORY') for session in fake.sessions] == ['1', None]
 
 
+async def test_anthropic_betas_reach_claude_code_as_anthropic_betas():
+    model, fake = claude_agent(FakeResponse([text('Ok.')]), FakeResponse([text('Ok.')]))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', UnsupportedSettingWarning)
+        await Agent(model).run('Hi')
+        betas = AnthropicModelSettings(anthropic_betas=['context-1m-2025-08-07', 'x'])
+        await Agent(model).run('Hi', model_settings=betas)
+
+    # The betas are fixed when Claude Code starts, so the second run gets a session of its own.
+    assert [session.options.env.get('ANTHROPIC_BETAS') for session in fake.sessions] == [
+        None,
+        'context-1m-2025-08-07,x',
+    ]
+
+
 async def test_a_cancelled_close_still_removes_the_system_prompt_file():
     """Like a Prefect task timeout, which cancels the anyio scope the session closes in."""
     fake = FakeClaudeCode([FakeResponse([text('Ok.')])])

@@ -80,6 +80,7 @@ except ImportError as _import_error:
 __all__ = (
     'ClaudeCodeSessions',
     'ClaudeCodeTransport',
+    'BETAS_HEADER',
     'CONVERSATION_HEADER',
     'INHERIT_MCP_SERVERS_HEADER',
     'KEEP_TRANSCRIPTS_HEADER',
@@ -93,6 +94,9 @@ INHERIT_MCP_SERVERS_HEADER = 'x-pydantic-ai-claude-agent-inherit-mcp-servers'
 
 KEEP_TRANSCRIPTS_HEADER = 'x-pydantic-ai-claude-agent-keep-transcripts'
 """Carries `claude_agent_keep_transcripts` from `ClaudeAgentModel` to the transport, like the above."""
+
+BETAS_HEADER = 'x-pydantic-ai-claude-agent-betas'
+"""Carries `anthropic_betas`, comma-separated, from `ClaudeAgentModel` to the transport, like the above."""
 
 _MCP_SERVER = 'pydantic_ai'
 _TOOL_PREFIX = f'mcp__{_MCP_SERVER}__'
@@ -240,6 +244,8 @@ class _MessagesRequest(BaseModel):
     """`claude_agent_inherit_mcp_servers`, from its header: the user's own MCP servers Claude Code may bring."""
     keep_transcripts: bool = False
     """`claude_agent_keep_transcripts`, from its header."""
+    betas: tuple[str, ...] = ()
+    """`anthropic_betas`, from its header."""
 
     @property
     def calls_tools(self) -> bool:
@@ -284,6 +290,7 @@ class _SessionConfig:
     max_tokens: int
     inherit_mcp_servers: str
     keep_transcripts: bool
+    betas: tuple[str, ...]
 
     @classmethod
     def of(cls, request: _MessagesRequest) -> _SessionConfig:
@@ -298,6 +305,7 @@ class _SessionConfig:
             max_tokens=request.max_tokens,
             inherit_mcp_servers=json.dumps(request.inherited_servers),
             keep_transcripts=request.keep_transcripts,
+            betas=request.betas,
         )
 
 
@@ -607,6 +615,8 @@ def _session_env(config: _SessionConfig) -> dict[str, str]:
     env = {**_ENV, 'CLAUDE_CODE_MAX_OUTPUT_TOKENS': str(config.max_tokens)}
     if config.keep_transcripts:
         del env['CLAUDE_CODE_SKIP_PROMPT_HISTORY']
+    if config.betas:
+        env['ANTHROPIC_BETAS'] = ','.join(config.betas)
     return env
 
 
@@ -964,6 +974,8 @@ class ClaudeCodeTransport(httpx2.AsyncBaseTransport):
         if (inherit := request.headers.get(INHERIT_MCP_SERVERS_HEADER)) is not None:
             body.inherit_mcp_servers = _inherit_ta.validate_json(inherit)
         body.keep_transcripts = KEEP_TRANSCRIPTS_HEADER in request.headers
+        if betas := request.headers.get(BETAS_HEADER):
+            body.betas = tuple(betas.split(','))
 
         try:
             session, kept = await self.sessions.open(request.headers.get(CONVERSATION_HEADER), body)
