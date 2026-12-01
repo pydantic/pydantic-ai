@@ -13056,6 +13056,7 @@ def test_compaction_ui_round_trip_and_sanitization():
                         'type': 'data-compaction',
                         'data': {
                             'content': 'Summary of the conversation.',
+                            'kind': 'summary',
                             'id': 'cmp-1',
                             'provider_name': 'openai',
                             'provider_details': {
@@ -13083,6 +13084,28 @@ def test_compaction_ui_round_trip_and_sanitization():
         provider_name='openai',
         provider_details={'encrypted_content': 'blob'},
     )
+    assert message_part(sanitized, CompactionPart).encrypted_content == 'blob'
+
+
+def test_compaction_kind_round_trip():
+    """A truncation isn't derivable from the payload, so its `kind` travels with the part."""
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[CompactionPart('3 earlier messages were left out.', kind='truncation')]),
+        ModelResponse(
+            parts=[CompactionPart(None, encrypted_content='blob', provider_name='openai')], provider_name='openai'
+        ),
+    ]
+
+    reloaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(messages))
+
+    assert [(part.kind, part.content, part.encrypted_content) for part in _compaction_parts(reloaded)] == [
+        ('truncation', '3 earlier messages were left out.', None),
+        ('opaque', None, 'blob'),
+    ]
+
+
+def _compaction_parts(messages: list[ModelMessage]) -> list[CompactionPart]:
+    return [part for message in messages for part in message.parts if isinstance(part, CompactionPart)]
 
 
 def test_canonical_system_round_trip():
@@ -13277,6 +13300,7 @@ async def test_canonical_system_stream_round_trip():
             (
                 'data-compaction',
                 {
+                    'kind': 'summary',
                     'id': 'cmp-1',
                     'provider_name': 'stamped',
                     'provider_details': {'blob': 'x'},

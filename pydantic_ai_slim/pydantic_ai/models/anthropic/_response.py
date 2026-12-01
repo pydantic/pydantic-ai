@@ -288,18 +288,14 @@ def usage_to_extract(details: dict[str, int], response_usage: BetaUsage | BetaMe
     return usage_for_extraction
 
 
-def compaction_provider_details(encrypted_content: str | None, signature: str | None = None) -> dict[str, Any] | None:
+def compaction_provider_details(signature: str | None) -> dict[str, Any] | None:
     """The `CompactionPart.provider_details` a compaction block is sent back with.
 
-    A block from threshold compaction can carry `encrypted_content`; one from an on-demand compaction request carries
-    a `signature`, which Anthropic checks against the summary when the block is sent back.
+    A block from an on-demand compaction request carries a `signature`, which Anthropic checks against the summary
+    when the block is sent back. A block from threshold compaction can carry `encrypted_content` instead, which is
+    the part's own field.
     """
-    details = {
-        key: value
-        for key, value in (('encrypted_content', encrypted_content), ('signature', signature))
-        if value is not None
-    }
-    return details or None
+    return None if signature is None else {'signature': signature}
 
 
 def report_inference_geo(

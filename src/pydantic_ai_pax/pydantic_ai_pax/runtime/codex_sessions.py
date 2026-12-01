@@ -448,8 +448,13 @@ def _compacted(history: HistoryBuilder, payload: JsonObject, *, at: datetime, mo
     history.request(imported_context(note, source=SOURCE, kind='compaction', at=at), at=at)
     for item in sealed:
         # A boundary for the provider that can read it, which sends nothing before it; others skip it.
-        details = {'type': 'compaction', 'encrypted_content': text(item.get('encrypted_content'))}
-        part = CompactionPart(None, id=text(item.get('id')) or None, provider_name=PROVIDER, provider_details=details)
+        part = CompactionPart(
+            None,
+            id=text(item.get('id')) or None,
+            encrypted_content=text(item.get('encrypted_content')),
+            provider_name=PROVIDER,
+            provider_details={'type': 'compaction'},
+        )
         history.respond(part, at=at, model_name=model, provider_name=PROVIDER)
     retained: list[JsonObject] = []
     for item in replacement:

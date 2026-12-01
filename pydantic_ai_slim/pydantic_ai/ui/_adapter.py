@@ -289,12 +289,15 @@ def compaction_payload(part: CompactionPart, *, canonical_system: str | None = N
     The payload is faithful — `provider_details` travels verbatim, provenance stamp included.
     Trust is enforced on the load side: client-submitted messages pass through
     [`sanitize_messages`][pydantic_ai.messages.sanitize_messages], which strips the stamp.
-    `canonical_system` is the response's, from `part_canonical_system`.
+    `canonical_system` is the response's, from `part_canonical_system`. `encrypted_content` travels in
+    `provider_details`, which mirrors it, and loads back into the field.
     """
+    # TODO(v3): add `encrypted_content` when `provider_details` stops mirroring it.
     return {
         key: value
         for key, value in {
             'content': part.content,
+            'kind': part.kind,
             'id': part.id,
             'provider_name': part.provider_name,
             'provider_details': part.provider_details,

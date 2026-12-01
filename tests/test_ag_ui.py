@@ -3137,6 +3137,7 @@ async def test_canonical_system_stream_round_trip() -> None:
             {'signature': 'sig', 'provider_name': 'stamped', 'canonical_system': 'stamp-system'},
             {'signature': 'other', 'provider_name': 'other'},
             {
+                'kind': 'summary',
                 'id': 'cmp-1',
                 'provider_name': 'stamped',
                 'provider_details': {'blob': 'x'},
@@ -11621,6 +11622,7 @@ def test_compaction_ui_round_trip_and_sanitization():
                 'activity_type': 'pydantic_ai_compaction',
                 'content': {
                     'content': 'Summary of the conversation.',
+                    'kind': 'summary',
                     'id': 'cmp-1',
                     'provider_name': 'openai',
                     'provider_details': {
@@ -11645,6 +11647,25 @@ def test_compaction_ui_round_trip_and_sanitization():
         provider_name='openai',
         provider_details={'encrypted_content': 'blob'},
     )
+    assert message_part(sanitized, CompactionPart).encrypted_content == 'blob'
+
+
+def test_compaction_kind_round_trip():
+    """A truncation isn't derivable from the payload, so its `kind` travels with the part."""
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[CompactionPart('3 earlier messages were left out.', kind='truncation')]),
+        ModelResponse(
+            parts=[CompactionPart(None, encrypted_content='blob', provider_name='openai')], provider_name='openai'
+        ),
+    ]
+
+    reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(messages))
+
+    parts = [part for message in reloaded for part in message.parts if isinstance(part, CompactionPart)]
+    assert [(part.kind, part.content, part.encrypted_content) for part in parts] == [
+        ('truncation', '3 earlier messages were left out.', None),
+        ('opaque', None, 'blob'),
+    ]
 
 
 def test_compaction_malformed_payload_is_skipped():
