@@ -167,10 +167,12 @@ class FallbackModel(Model):
         exc_tb: TracebackType | None,
     ) -> bool | None:
         """Exit all sub-models, closing their providers' HTTP clients."""
-        async with self._enter_lock:
-            self._entered_count -= 1
-            if self._entered_count == 0:
-                await self._exit_stack.aclose()
+        # Shielded so an exit inside a cancelled scope still releases its entry and exits the sub-models.
+        with anyio.CancelScope(shield=True):
+            async with self._enter_lock:
+                self._entered_count -= 1
+                if self._entered_count == 0:
+                    await self._exit_stack.aclose()
 
     def _refresh_http_client(self) -> None:
         for model in self.models:

@@ -5101,16 +5101,18 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         return self
 
     async def __aexit__(self, *args: Any) -> bool | None:
-        async with self._enter_lock:
-            self._entered_count -= 1
-            if self._entered_count == 0 and self._exit_stack is not None:
-                try:
-                    await self._exit_stack.aclose()
-                finally:
-                    self._exit_stack = None
-                    self._entered_model_ids.clear()
-                    self._entered_models_by_name.clear()
-                    self._selected_models.clear()
+        # Shielded so an exit inside a cancelled scope still releases its entry and closes what was entered.
+        with anyio.CancelScope(shield=True):
+            async with self._enter_lock:
+                self._entered_count -= 1
+                if self._entered_count == 0 and self._exit_stack is not None:
+                    try:
+                        await self._exit_stack.aclose()
+                    finally:
+                        self._exit_stack = None
+                        self._entered_model_ids.clear()
+                        self._entered_models_by_name.clear()
+                        self._selected_models.clear()
 
     def set_mcp_sampling_model(self, model: models.Model | models.KnownModelName | str | None = None) -> None:
         """Set the sampling model on all [`MCPToolset`s][pydantic_ai.mcp.MCPToolset] registered with the agent.
