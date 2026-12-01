@@ -73,7 +73,7 @@ class CloudflareClefModel(DecisionModel[httpx2.AsyncClient]):
             model_name: The full Workers AI model ID, such as `@cf/cloudflare/clef-flash`.
             provider: The provider to use for authentication, account URL, and HTTP client:
                 `'cloudflare'` or `'cloudflare-decisions'` (the default), which both create one.
-            profile: The model profile to use. Defaults to one selected by the provider.
+            profile: The model profile to use. Defaults to Clef's decision model profile for the model name.
             settings: Model-specific settings used as defaults for this model.
         """
         self._model_name = model_name
