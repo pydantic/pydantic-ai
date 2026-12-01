@@ -3,7 +3,7 @@
 import json
 import re
 import shlex
-from collections.abc import Awaitable, Callable, Iterable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -388,12 +388,40 @@ def added_plugin(args: list[str]) -> PluginSettings:
     return PluginSettings(id=args[1], factory=args[2], settings=settings)
 
 
-def plugins_command(store: SettingsStore, args: list[str]) -> str:
-    """`pax plugins`: list plugin declarations without importing plugins; only `/plugins` changes them."""
+def plugins_command(
+    store: SettingsStore,
+    args: list[str],
+    *,
+    builtin: Sequence[PluginSettings] = (),
+    project: Sequence[PluginSettings] = (),
+) -> str:
+    """`pax plugins`: list what a session would see, without importing plugins; only `/plugins` changes them.
+
+    That is the saved declarations, the drop-in files, and the `project` and `builtin` ones they override.
+    """
     match args:
         case [] | ['list']:
+            from rich.console import Console
+
+            from pydantic_ai_pax.plugins.loader import PluginEntry
+            from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins, same_plugin
+
+            process = ProcessPlugins[None](store=store, builtin=builtin)
+            pinned = {declaration.id: declaration for declaration in project}
+            declared = process.declared(pinned, console=Console(stderr=True))
+            entries = (
+                PluginEntry[None](
+                    declaration=declaration,
+                    path=Path(declaration.path) if declaration.path is not None else None,
+                    builtin=same_plugin(declaration, process.builtin.get(name)),
+                    project=same_plugin(declaration, pinned.get(name)),
+                )
+                for name, declaration in sorted(declared.items())
+            )
             return (
-                '\n'.join(f'{p.id}: {p.factory} ({"enabled" if p.enabled else "disabled"})' for p in store.plugins())
+                '\n'.join(
+                    f'{e.name}: {e.source} ({"enabled" if e.declaration.enabled else "disabled"})' for e in entries
+                )
                 or 'No plugins.'
             )
         case ['add' | 'enable' | 'disable' | 'remove', *_]:

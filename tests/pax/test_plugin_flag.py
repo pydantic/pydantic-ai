@@ -327,3 +327,18 @@ async def test_a_plugin_saving_as_it_unloads_stays_off(tmp_path: Path, change: s
     assert all(not plugin.enabled for plugin in store.plugins())
     for shell in (second, first):
         await shell.close('exit')
+
+
+def test_pax_plugins_list_shows_what_a_session_lists(tmp_path: Path, run_cli: CliRunner) -> None:
+    # `pax plugins list` once printed only saved rows, so "No plugins." hid the built-ins and drop-in files.
+    database = tmp_path / 'config.db'
+    plugins = tmp_path / 'plugins'
+    plugins.mkdir()
+    (plugins / 'dropped.py').write_text('')
+    SettingsStore(database).save_plugin(PluginSettings(id='saved', factory='module:Factory', enabled=False))
+    listing = run_cli('--database', str(database), 'plugins', 'list', cwd=tmp_path).stdout
+    lines = listing.splitlines()
+    assert 'No plugins.' not in listing
+    assert 'saved: module:Factory (disabled)' in lines
+    assert f'dropped: {plugins / "dropped.py"} (enabled)' in lines
+    assert any(line.startswith('coder: ') and line.endswith('(built-in) (enabled)') for line in lines)

@@ -2617,7 +2617,8 @@ is still reported, and `/plugins enable`, `add`, and `reload` always report
 failures.
 
 With arguments `/plugins` is a plain command. The standalone `pax plugins list`
-reads saved declarations without loading plugin code. Adding, enabling, disabling,
+lists the same saved, drop-in, project, and built-in declarations as `/plugins list`, without loading plugin
+code, so it has no loaded or failed state. Adding, enabling, disabling,
 removing, configuring, and reloading plugins are
 available only inside a Pax session, since the agent can run `pax` from its shell:
 
