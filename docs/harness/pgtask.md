@@ -184,7 +184,7 @@ Postgres, and the reason not to rename an agent or toolset while its tasks are s
 A [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md#a-handler-that-takes-a-token)
 handler that takes a resume token, and [`AskUser`](ask-user.md), get an answer on a deferred tool call
 without ending the run, through
-[`wait_for_external_event`](pydantic_ai.external_events.wait_for_external_event). Inside a task, the
+[`wait_for_external_event`][pydantic_ai.external_events.wait_for_external_event]. Inside a task, the
 wait is a pgtask signal: the task is suspended until the answer arrives, so a person can take days
 and no worker holds the task meanwhile, and the woken task replays its steps without asking again.
 
@@ -204,7 +204,7 @@ and no worker holds the task meanwhile, and the woken task replays its steps wit
   under a name, so the first resolution ends the wait and a later one has no effect. A signal that
   `resolve_external_event` didn't send, such as the `DeferredToolResults` JSON sent with a plain
   `emit_signal`, ends the wait with an
-  [`ExternalEventError`](pydantic_ai.external_events.ExternalEventError) instead of an answer.
+  [`ExternalEventError`][pydantic_ai.external_events.ExternalEventError] instead of an answer.
 - **A `timeout` is the signal wait's timeout**. When it expires, pgtask wakes the task, the wait
   raises `ExternalEventError`, and `HandleDeferredToolCalls` denies the pending calls. Without a
   `timeout`, the task waits until the signal arrives.
