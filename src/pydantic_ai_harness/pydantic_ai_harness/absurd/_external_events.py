@@ -102,7 +102,9 @@ class AbsurdExternalEventWaiter(ExternalEventWaiter):
             # Absurd takes whole seconds; rounding up never ends the wait before the timeout.
             event: object = await task_ctx.await_event(
                 f'{_EVENT_PREFIX}{event_key}',
-                step_name=f'{step_name}.event',
+                # Named after the wait's own key, not numbered by encounter: a replay skips the `await_event` of a
+                # wait that timed out, which would shift the numbering of later waits with the same `name`.
+                step_name=f'{step_name}.event.{event_key}',
                 timeout=None if timeout is None else math.ceil(timeout.total_seconds()),
             )
         except AbsurdTimeoutError:

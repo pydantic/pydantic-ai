@@ -8,6 +8,7 @@ arrives or the timeout elapses, and the woken task replays its checkpoints witho
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
@@ -45,7 +46,13 @@ def _delete_then_report(messages: list[ModelMessage], info: AgentInfo) -> ModelR
     return ModelResponse(parts=[TextPart(f'{returned.outcome}: {returned.content}')])
 
 
-def _agent(records: _Records, *, answer: bool = False, timeout: timedelta | None = None) -> Agent[None, str]:
+def _agent(
+    records: _Records,
+    *,
+    answer: bool = False,
+    timeout: timedelta | None = None,
+    respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse] = _delete_then_report,
+) -> Agent[None, str]:
     async def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> DeferredToolResults | None:
         records.asked_about.append([call.tool_call_id for call in requests.approvals])
         records.tokens.append(token)
@@ -58,9 +65,10 @@ def _agent(records: _Records, *, answer: bool = False, timeout: timedelta | None
         return f'deleted {path}'
 
     agent = Agent(
-        FunctionModel(_delete_then_report),
+        FunctionModel(respond),
         name='approvals',
-        capabilities=[AbsurdDurability(), HandleDeferredToolCalls[None](ask, timeout=timeout)],
+        deps_type=type(None),
+        capabilities=[AbsurdDurability[None](), HandleDeferredToolCalls[None](ask, timeout=timeout)],
     )
     agent.tool_plain(name='delete', requires_approval=True)(delete)
     return agent
@@ -86,7 +94,7 @@ async def test_an_approval_resumes_the_task_without_asking_again(absurd: AsyncAb
     [token] = records.tokens
     assert token.startswith(f'{absurd._queue_name}:')  # pyright: ignore[reportPrivateUsage]
 
-    await resolve_external_event(absurd, token, {'approvals': {'call-1': True}})
+    await resolve_external_event(absurd, token, DeferredToolResults(approvals={'call-1': True}))
     async with wake_sleeping_task(absurd, task_id, datetime.now(UTC)):
         result = await agent.run('delete a.txt')
 
@@ -149,6 +157,43 @@ async def test_a_replay_after_the_timeout_does_not_wait_again_or_take_a_late_res
     assert result.output == 'denied: No decision on this tool call arrived: No resolution arrived within 0:05:00.'
     assert records.asked_about == [['call-1']]
     assert records.deleted == []
+
+
+def _delete_three_then_report(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returned = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    if len(returned) < 3:
+        path = 'abc'[len(returned)] + '.txt'
+        return ModelResponse(parts=[ToolCallPart('delete', {'path': path}, tool_call_id=f'call-{path}')])
+    return ModelResponse(parts=[TextPart(', '.join(f'{part.outcome}: {part.content}' for part in returned))])
+
+
+async def test_a_replay_gives_each_wait_its_own_event_after_an_earlier_one_timed_out(absurd: AsyncAbsurd) -> None:
+    """Three waits with the same name: the first times out, the second is approved, the third times out too.
+
+    The replay that runs the third wait passes the first one's recorded timeout without awaiting its event, so the
+    third wait must still await its own event, not read the second one's.
+    """
+    records = _Records()
+    agent = _agent(records, timeout=timedelta(minutes=5), respond=_delete_three_then_report)
+    later = datetime.now(UTC) + timedelta(hours=1)
+
+    async with running_task_context(absurd) as ctx:
+        with pytest.raises(SuspendTask):
+            await agent.run('delete three files')
+    async with wake_sleeping_task(absurd, ctx.task_id, later):
+        with pytest.raises(SuspendTask):
+            await agent.run('delete three files')
+    await resolve_external_event(absurd, records.tokens[1], DeferredToolResults(approvals={'call-b.txt': True}))
+    async with wake_sleeping_task(absurd, ctx.task_id, later):
+        with pytest.raises(SuspendTask):
+            await agent.run('delete three files')
+    async with wake_sleeping_task(absurd, ctx.task_id, later + timedelta(hours=1)):
+        result = await agent.run('delete three files')
+
+    timed_out = 'denied: No decision on this tool call arrived: No resolution arrived within 0:05:00.'
+    assert result.output == f'{timed_out}, success: deleted b.txt, {timed_out}'
+    assert records.asked_about == [['call-a.txt'], ['call-b.txt'], ['call-c.txt']]
+    assert records.deleted == ['b.txt']
 
 
 async def test_an_answer_from_ask_does_not_suspend(absurd: AsyncAbsurd) -> None:
