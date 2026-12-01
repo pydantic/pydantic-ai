@@ -11,7 +11,7 @@ from pydantic_ai.embeddings import infer_embedding_model
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.images import infer_image_generation_model
 from pydantic_ai.models import infer_model
-from pydantic_ai.models.cloudflare_clef import CloudflareClefModel
+from pydantic_ai.models.cloudflare_decisions import CloudflareDecisionsModel
 from pydantic_ai.providers import infer_provider_class
 from pydantic_ai.providers.cloudflare import CloudflareProvider
 from pydantic_ai.providers.system_one import SystemOneProvider
@@ -64,7 +64,7 @@ def test_missing_account(monkeypatch: pytest.MonkeyPatch):
 def test_default_model_provider(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv('CLOUDFLARE_API_TOKEN', 'env-token')
     monkeypatch.setenv('CLOUDFLARE_ACCOUNT_ID', 'env-account')
-    model = CloudflareClefModel('@cf/cloudflare/clef')
+    model = CloudflareDecisionsModel('@cf/cloudflare/clef')
     assert model.system == 'cloudflare-decisions'
     assert model.model_name == '@cf/cloudflare/clef'
     assert model.base_url == 'https://api.cloudflare.com/client/v4/accounts/env-account'
@@ -86,7 +86,7 @@ async def test_provider_recreates_owned_client():
 async def test_custom_client_is_not_owned():
     async with httpx2.AsyncClient() as client:
         provider = CloudflareProvider(api_key='token', account_id='account', http_client=client)
-        model = CloudflareClefModel('@cf/cloudflare/clef-flash', provider=provider)
+        model = CloudflareDecisionsModel('@cf/cloudflare/clef-flash', provider=provider)
         async with model:
             assert provider.client is client
             assert model.client is client
@@ -112,7 +112,7 @@ async def test_shared_client_lifecycle():
     chat = CloudflareChatModel('@cf/meta/llama-4-scout-17b-16e-instruct', provider=provider)
     assert chat.system == 'cloudflare'
     assert chat.base_url == 'https://api.cloudflare.com/client/v4/accounts/test-account/ai/v1/'
-    clef = CloudflareClefModel('@cf/cloudflare/clef', provider=provider)
+    clef = CloudflareDecisionsModel('@cf/cloudflare/clef', provider=provider)
     async with clef:
         original_http = provider.client
         original_sdk = chat.client

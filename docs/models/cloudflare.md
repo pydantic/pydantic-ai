@@ -9,7 +9,7 @@ Use the prefix and interface for your task:
 | Interface | Prefix | Native Workers AI task | Adapter |
 | --- | --- | --- | --- |
 | `Agent` | `cloudflare:` | Chat, including supported vision inputs | [`CloudflareChatModel`][pydantic_ai.models.cloudflare.CloudflareChatModel] |
-| `Agent` | `cloudflare-decisions:` | Clef decisions | [`CloudflareClefModel`][pydantic_ai.models.cloudflare_clef.CloudflareClefModel] |
+| `Agent` | `cloudflare-decisions:` | Clef decisions | [`CloudflareDecisionsModel`][pydantic_ai.models.cloudflare_decisions.CloudflareDecisionsModel] |
 | `Embedder` | `cloudflare:` | Text embeddings | [`CloudflareEmbeddingModel`][pydantic_ai.embeddings.cloudflare.CloudflareEmbeddingModel] |
 | `ImageGenerator` | `cloudflare:` | Image generation and editing | [`CloudflareImageGenerationModel`][pydantic_ai.images.cloudflare.CloudflareImageGenerationModel] |
 
@@ -98,7 +98,7 @@ The image models accept the following Cloudflare-specific settings:
 
 ## Decisions
 
-[`CloudflareClefModel`][pydantic_ai.models.cloudflare_clef.CloudflareClefModel] runs agents on
+[`CloudflareDecisionsModel`][pydantic_ai.models.cloudflare_decisions.CloudflareDecisionsModel] runs agents on
 [Clef](https://developers.cloudflare.com/workers-ai/models/clef/) and
 [Clef Flash](https://developers.cloudflare.com/workers-ai/models/clef-flash/). These are
 [decision models](decision.md): they answer yes/no, pick-one, and rubric questions with probabilities.
@@ -127,10 +127,10 @@ Pass a [`CloudflareProvider`][pydantic_ai.providers.cloudflare.CloudflareProvide
 account ID, or HTTP client explicitly:
 
 ```python {gateway_toggle="skip"}
-from pydantic_ai.models.cloudflare_clef import CloudflareClefModel
+from pydantic_ai.models.cloudflare_decisions import CloudflareDecisionsModel
 from pydantic_ai.providers.cloudflare import CloudflareProvider
 
-model = CloudflareClefModel(
+model = CloudflareDecisionsModel(
     '@cf/cloudflare/clef',
     provider=CloudflareProvider(api_key='your-api-token', account_id='your-account-id'),
 )
@@ -140,10 +140,10 @@ For connection-based configuration, put the account in `base_url` and pass the t
 An explicit `base_url` takes precedence over `account_id` and its environment variable:
 
 ```python {gateway_toggle="skip"}
-from pydantic_ai.models.cloudflare_clef import CloudflareClefModel
+from pydantic_ai.models.cloudflare_decisions import CloudflareDecisionsModel
 from pydantic_ai.providers.cloudflare import CloudflareProvider
 
-model = CloudflareClefModel(
+model = CloudflareDecisionsModel(
     '@cf/cloudflare/clef-flash',
     provider=CloudflareProvider(
         api_key='your-api-token',

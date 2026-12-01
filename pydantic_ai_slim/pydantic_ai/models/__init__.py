@@ -3812,13 +3812,13 @@ def infer_model_profile(model: str) -> ModelProfile:
         # `OpenAIProvider` profiles a name such as `gpt-6-luna` for the Responses API, `GoogleProvider` a Gemini
         # model for `generateContent` and `CloudflareProvider` a Workers AI chat model, so each decisions endpoint's
         # model class brings its own profile, as `OpenAIDecisionsModel._provider_model_profile`,
-        # `GoogleDecisionsModel._provider_model_profile` and `CloudflareClefModel._provider_model_profile` do.
+        # `GoogleDecisionsModel._provider_model_profile` and `CloudflareDecisionsModel._provider_model_profile` do.
         if provider in ('openai-decisions', 'google-decisions'):
             provider_profile = decision_model_profile(model_name)
         elif provider == 'cloudflare-decisions':
-            from ..profiles.cloudflare import cloudflare_clef_model_profile
+            from ..profiles.cloudflare import cloudflare_decisions_model_profile
 
-            provider_profile = cloudflare_clef_model_profile(model_name)
+            provider_profile = cloudflare_decisions_model_profile(model_name)
         else:
             provider_profile = provider_class.model_profile(model_name)
     except (ValueError, UserError):
@@ -3867,11 +3867,11 @@ def _decisions_model(
             return GoogleDecisionsModel(model_name, provider=provider)
         case 'cloudflare-decisions':
             from ..providers.cloudflare import CloudflareProvider
-            from .cloudflare_clef import CloudflareClefModel
+            from .cloudflare_decisions import CloudflareDecisionsModel
 
             if not isinstance(provider, CloudflareProvider):
                 raise UserError('Cloudflare Decisions models require a `CloudflareProvider`.')
-            return CloudflareClefModel(model_name, provider=provider)
+            return CloudflareDecisionsModel(model_name, provider=provider)
         case _:
             assert_never(model_kind)
 

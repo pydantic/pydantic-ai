@@ -41,7 +41,7 @@ def cloudflare_model_profile(model_name: str) -> ModelProfile | None:
     )
 
 
-def cloudflare_clef_model_profile(model_name: str) -> ModelProfile:
+def cloudflare_decisions_model_profile(model_name: str) -> ModelProfile:
     """Get the profile for a Clef [decision model](../models/decision.md) on Workers AI.
 
     Clef and Clef Flash get their context windows and Cloudflare's question limits. Another Clef ID gets the plain

@@ -26,7 +26,7 @@ from pydantic_ai.exceptions import (
     UserError,
 )
 from pydantic_ai.models import infer_model
-from pydantic_ai.models.cloudflare_clef import CloudflareClefModel
+from pydantic_ai.models.cloudflare_decisions import CloudflareDecisionsModel
 from pydantic_ai.models.decision import (
     ChoiceAnswer,
     ChoiceQuestion,
@@ -53,7 +53,7 @@ async def test_clef_agent_run():
     provider = CloudflareProvider(
         api_key=os.environ['CLOUDFLARE_API_TOKEN'], account_id=os.environ['CLOUDFLARE_ACCOUNT_ID']
     )
-    agent = Agent(CloudflareClefModel('@cf/cloudflare/clef', provider=provider), instructions='Answer briefly.')
+    agent = Agent(CloudflareDecisionsModel('@cf/cloudflare/clef', provider=provider), instructions='Answer briefly.')
     result = await agent.run('What is the capital of France?')
     assert result.output
 
@@ -113,7 +113,7 @@ def response_body(answers: dict[str, object], *, model: str = 'clef-flash') -> d
 
 @dataclass
 class Captured:
-    model: CloudflareClefModel
+    model: CloudflareDecisionsModel
     requests: list[httpx2.Request]
 
 
@@ -135,7 +135,7 @@ def mock_model(
 
     client = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
     provider = CloudflareProvider(api_key='test-token', base_url=ACCOUNT_URL, http_client=client)
-    return Captured(CloudflareClefModel(model_name, provider=provider), requests)
+    return Captured(CloudflareDecisionsModel(model_name, provider=provider), requests)
 
 
 @pytest.mark.parametrize('model_name', MODEL_IDS)
@@ -224,7 +224,7 @@ async def test_infer_model_with_connection_factory(monkeypatch: pytest.MonkeyPat
         return provider_class(api_key='connection-token', base_url=ACCOUNT_URL, http_client=captured.model.client)
 
     model = infer_model('cloudflare-decisions:@cf/cloudflare/clef-flash', provider_factory=factory)
-    assert isinstance(model, CloudflareClefModel)
+    assert isinstance(model, CloudflareDecisionsModel)
     assert model.system == 'cloudflare-decisions'
     result = await Agent(model, output_type=bool, instructions='Is this urgent?').run('Production is down.')
     assert result.output is True
@@ -373,7 +373,7 @@ async def test_transport_error(transport_error: httpx2.TransportError, category:
         raise transport_error
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as client:
-        model = CloudflareClefModel(
+        model = CloudflareDecisionsModel(
             '@cf/cloudflare/clef',
             provider=CloudflareProvider(api_key='token', account_id='account', http_client=client),
         )
@@ -387,7 +387,7 @@ async def test_transport_status_error():
         raise httpx2.HTTPStatusError('Server error 503', request=request, response=response)
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as client:
-        model = CloudflareClefModel(
+        model = CloudflareDecisionsModel(
             '@cf/cloudflare/clef',
             provider=CloudflareProvider(api_key='token', account_id='account', http_client=client),
         )

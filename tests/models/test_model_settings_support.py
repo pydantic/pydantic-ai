@@ -75,7 +75,7 @@ from pydantic_ai import UnsupportedSettingWarning, models
 from pydantic_ai.direct import model_request
 from pydantic_ai.messages import ModelRequest
 from pydantic_ai.models import Model, ModelRequestParameters
-from pydantic_ai.models.cloudflare_clef import CloudflareClefModel
+from pydantic_ai.models.cloudflare_decisions import CloudflareDecisionsModel
 from pydantic_ai.models.system_one import SystemOneModel
 from pydantic_ai.providers.cloudflare import CloudflareProvider
 from pydantic_ai.providers.system_one import SystemOneProvider
@@ -748,7 +748,7 @@ def _system_one(client: httpx2.AsyncClient) -> Model:
 
 
 def _cloudflare(client: httpx2.AsyncClient) -> Model:
-    return CloudflareClefModel(
+    return CloudflareDecisionsModel(
         '@cf/cloudflare/clef-flash',
         provider=CloudflareProvider(api_key=PROBE_KEY, account_id='probe-account', http_client=client),
     )
@@ -834,7 +834,13 @@ CASES = [
         DECISION_HOLDS_WITHOUT_SENDING,
     ),
     Case('SystemOneModel', ('System One',), decision_probe(_system_one), (), DECISION_HOLDS_WITHOUT_SENDING),
-    Case('CloudflareClefModel', ('Cloudflare Clef',), decision_probe(_cloudflare), (), DECISION_HOLDS_WITHOUT_SENDING),
+    Case(
+        'CloudflareDecisionsModel',
+        ('Cloudflare Decisions',),
+        decision_probe(_cloudflare),
+        (),
+        DECISION_HOLDS_WITHOUT_SENDING,
+    ),
     Case(
         'CloudflareChatModel',
         ('Cloudflare Chat Completions',),
@@ -1210,7 +1216,7 @@ RETRY_CASES = [
         marks=_needs(typesafe_available, 'typesafe-sdk'),
     ),
     RetryCase('SystemOneModel', ('System One',), _system_one, (1, 1, 1), decision=True),
-    RetryCase('CloudflareClefModel', ('Cloudflare Clef',), _cloudflare, (1, 1, 1), decision=True),
+    RetryCase('CloudflareDecisionsModel', ('Cloudflare Decisions',), _cloudflare, (1, 1, 1), decision=True),
     RetryCase('CloudflareChatModel', ('Cloudflare Chat Completions',), _cloudflare_chat, (3, 1, 2), marks=_OPENAI),
 ]
 """Every model reached over a mockable HTTP client.

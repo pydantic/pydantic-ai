@@ -308,7 +308,7 @@ class ModelSettings(TypedDict, total=False):
     * Bedrock Mantle
     * TypeSafe
     * System One
-    * Cloudflare Clef
+    * Cloudflare Decisions
     * OpenAI Decisions
     * Google Decisions
     """
@@ -633,7 +633,7 @@ class ModelSettings(TypedDict, total=False):
     * Bedrock Mantle
     * TypeSafe
     * System One
-    * Cloudflare Clef
+    * Cloudflare Decisions
     * OpenAI Decisions
     * Google Decisions
     """
@@ -840,7 +840,7 @@ class ModelSettings(TypedDict, total=False):
     * Bedrock Mantle
     * TypeSafe
     * System One
-    * Cloudflare Clef
+    * Cloudflare Decisions
     * OpenAI Decisions
     * Google Decisions
 

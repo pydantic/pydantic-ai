@@ -11,7 +11,7 @@ from pydantic import TypeAdapter, ValidationError
 from .._http import to_httpx2_timeout
 from ..exceptions import UnexpectedModelBehavior, UserError
 from ..profiles import ModelProfile, ModelProfileSpec
-from ..profiles.cloudflare import cloudflare_clef_model_profile
+from ..profiles.cloudflare import cloudflare_decisions_model_profile
 from ..providers import Provider
 from ..providers._cloudflare_http import send_request
 from ..providers.cloudflare import CloudflareProvider
@@ -31,14 +31,14 @@ from .system_one import (
     _SystemOneResponse,  # pyright: ignore[reportPrivateUsage]
 )
 
-__all__ = ('CloudflareClefModel', 'CloudflareClefModelName')
+__all__ = ('CloudflareDecisionsModel', 'CloudflareDecisionsModelName')
 
-CloudflareClefModelName = Literal['@cf/cloudflare/clef', '@cf/cloudflare/clef-flash'] | str
+CloudflareDecisionsModelName = Literal['@cf/cloudflare/clef', '@cf/cloudflare/clef-flash'] | str
 """The name of a Clef model served by Cloudflare Workers AI."""
 
 
 @dataclass(init=False)
-class CloudflareClefModel(DecisionModel[httpx2.AsyncClient]):
+class CloudflareDecisionsModel(DecisionModel[httpx2.AsyncClient]):
     """A [Clef](https://developers.cloudflare.com/workers-ai/models/clef/) decision model on Cloudflare Workers AI.
 
     See [Cloudflare configuration](../../models/cloudflare.md) for authentication, supported models, and images.
@@ -55,13 +55,13 @@ class CloudflareClefModel(DecisionModel[httpx2.AsyncClient]):
 
     unsupported_settings = DecisionModel.unsupported_settings | {'max_retries'}
 
-    _model_name: CloudflareClefModelName = field(repr=False)
+    _model_name: CloudflareDecisionsModelName = field(repr=False)
     _provider: Provider[httpx2.AsyncClient] = field(repr=False)
     _api_key: str = field(repr=False)
 
     def __init__(
         self,
-        model_name: CloudflareClefModelName,
+        model_name: CloudflareDecisionsModelName,
         *,
         provider: Literal['cloudflare', 'cloudflare-decisions'] | CloudflareProvider = 'cloudflare-decisions',
         profile: ModelProfileSpec | None = None,
@@ -94,7 +94,7 @@ class CloudflareClefModel(DecisionModel[httpx2.AsyncClient]):
         return self._provider.base_url
 
     @property
-    def model_name(self) -> CloudflareClefModelName:
+    def model_name(self) -> CloudflareDecisionsModelName:
         """The Workers AI model ID."""
         return self._model_name
 
@@ -110,7 +110,7 @@ class CloudflareClefModel(DecisionModel[httpx2.AsyncClient]):
 
     def _provider_model_profile(self) -> ModelProfile:
         # `CloudflareProvider` profiles an unlisted model ID as a chat model, which this endpoint is not.
-        return cloudflare_clef_model_profile(self.model_name)
+        return cloudflare_decisions_model_profile(self.model_name)
 
     async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
         """Send one request to the account's Workers AI run endpoint."""
