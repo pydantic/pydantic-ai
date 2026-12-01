@@ -159,8 +159,8 @@ Use [Pydantic Evals](evals.md) to track retrieval quality across a dataset of re
 
 Use [`CloudflareEmbeddingModel`][pydantic_ai.embeddings.cloudflare.CloudflareEmbeddingModel]
 or the `cloudflare:` prefix through `Embedder`. The adapter uses Cloudflare's OpenAI-compatible
-embedding endpoint. See [Cloudflare](models/cloudflare.md#embeddings) for account authentication,
-model selection and optional catalog discovery.
+embedding endpoint. See [Cloudflare](models/cloudflare.md#embeddings) for account authentication
+and model selection.
 
 ### OpenAI
 

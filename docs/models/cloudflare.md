@@ -13,6 +13,9 @@ Use the `cloudflare:` prefix with the interface for your task:
 | `Embedder` | Text embeddings | [`CloudflareEmbeddingModel`][pydantic_ai.embeddings.cloudflare.CloudflareEmbeddingModel] |
 | `ImageGenerator` | Image generation and editing | [`CloudflareImageGenerationModel`][pydantic_ai.images.cloudflare.CloudflareImageGenerationModel] |
 
+Any full Workers AI model ID is accepted; the autocomplete list is representative, and constructing a
+model makes no catalog request.
+
 These models run on Cloudflare. Third-party model routing through AI Gateway, speech/realtime, and
 standalone reranking, classification, translation and image-to-text APIs are outside these adapters.
 
@@ -93,28 +96,6 @@ The image models accept the following Cloudflare-specific settings:
 - `cloudflare_seed` — a seed for reproducible generation.
 - `cloudflare_guidance` — the guidance scale.
 - `cloudflare_negative_prompt` — text describing what to avoid.
-
-## Model discovery
-
-Any full Workers AI model ID is accepted; the autocomplete list is intentionally representative.
-Constructing a model does not make a catalog request. To discover current IDs explicitly:
-
-```python {test="skip" gateway_toggle="skip"}
-from pydantic_ai.providers.cloudflare import CloudflareProvider
-
-
-async def main():
-    async with CloudflareProvider() as provider:
-        chat_and_decision_ids = await provider.discover()
-        embedding_ids = await provider.discover(task='Text Embeddings')
-        image_ids = await provider.discover(task='Text-to-Image')
-        print(chat_and_decision_ids, embedding_ids, image_ids)
-```
-
-Discovery excludes deprecated models and filters by catalog task. Cloudflare also labels Clef as
-text generation, so supported Clef IDs are retained and unsupported Clef variants are excluded.
-Results are cached on the provider; pass `refresh=True` to fetch the catalog again. Task membership
-does not guarantee every optional capability or Chat Completions compatibility.
 
 ## Decisions
 

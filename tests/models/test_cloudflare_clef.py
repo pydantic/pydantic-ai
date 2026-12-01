@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field, WithJsonSchema
 from pydantic_ai import Agent, BinaryContent, ImageUrl
 from pydantic_ai.exceptions import (
     ModelAPIError,
+    ModelAuthenticationError,
     ModelConnectionError,
     ModelHTTPError,
     ModelRateLimitError,
@@ -335,7 +336,11 @@ async def test_supported_question_ids_are_preserved(question_name: str):
 @pytest.mark.parametrize(
     ('status', 'body', 'category'),
     [
-        (401, {'success': False, 'errors': [{'code': 10000, 'message': 'Authentication error'}]}, ModelHTTPError),
+        (
+            401,
+            {'success': False, 'errors': [{'code': 10000, 'message': 'Authentication error'}]},
+            ModelAuthenticationError,
+        ),
         (429, {'errors': [{'message': 'Rate limit exceeded'}]}, ModelRateLimitError),
         (500, b'upstream unavailable', ModelServerError),
     ],
@@ -366,6 +371,22 @@ async def test_transport_error(transport_error: httpx2.TransportError, category:
         )
         with pytest.raises(category, match=str(transport_error)):
             await model.decide(DecisionRequest(state='state', questions={'q': NoulQuestion()}), {})
+
+
+async def test_transport_status_error():
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        response = httpx2.Response(503, json={'errors': [{'message': 'unavailable'}]}, request=request)
+        raise httpx2.HTTPStatusError('Server error 503', request=request, response=response)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as client:
+        model = CloudflareClefModel(
+            '@cf/cloudflare/clef',
+            provider=CloudflareProvider(api_key='token', account_id='account', http_client=client),
+        )
+        with pytest.raises(ModelHTTPError) as exc:
+            await model.decide(DecisionRequest(state='state', questions={'q': NoulQuestion()}), {})
+    assert exc.value.status_code == 503
+    assert exc.value.body == {'errors': [{'message': 'unavailable'}]}
 
 
 @pytest.mark.parametrize('media_type', ['image/png', 'image/jpeg', 'image/webp'])

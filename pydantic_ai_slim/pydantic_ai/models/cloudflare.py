@@ -25,7 +25,7 @@ class CloudflareChatModel(OpenAIChatModel):
 
     Configure account credentials with a
     [`CloudflareProvider`][pydantic_ai.providers.cloudflare.CloudflareProvider].
-    See [Cloudflare](../../models/cloudflare.md) for supported capabilities and model discovery.
+    See [Cloudflare](../../models/cloudflare.md) for supported capabilities.
     """
 
     def __init__(

@@ -4,13 +4,7 @@ import httpx2
 import pytest
 
 from pydantic_ai.embeddings import infer_embedding_model
-from pydantic_ai.exceptions import (
-    ModelConnectionError,
-    ModelHTTPError,
-    ModelTimeoutError,
-    UnexpectedModelBehavior,
-    UserError,
-)
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.images import infer_image_generation_model
 from pydantic_ai.models.cloudflare_clef import CloudflareClefModel
 from pydantic_ai.providers.cloudflare import CloudflareProvider
@@ -96,101 +90,3 @@ async def test_embeddings_refresh_closed_owned_client(monkeypatch: pytest.Monkey
     assert result.embeddings == [[0.1, 0.2]]
     assert provider.client is not original
     await provider.client.aclose()
-
-
-async def test_discovery_pagination_cache_and_task_filter():
-    requests: list[httpx2.Request] = []
-
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        requests.append(request)
-        assert request.headers['authorization'] == 'Bearer test-token'
-        assert request.url.params['include_deprecated'] == 'false'
-        task = request.url.params['task']
-        names = ['@cf/cloudflare/clef', '@cf/cloudflare/clef-omni', '@cf/example/chat']
-        return httpx2.Response(
-            200,
-            json={
-                'result': [
-                    *({'name': name, 'task': {'name': task}} for name in names),
-                    {'name': '@cf/example/embedding', 'task': {'name': 'Text Embeddings'}},
-                ]
-                if request.url.params['page'] == '1'
-                else [],
-                'result_info': {'total_count': 101},
-            },
-        )
-
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
-        provider = CloudflareProvider(api_key='test-token', account_id='test-account', http_client=client)
-        result = await provider.discover()
-        assert result == ['@cf/cloudflare/clef', '@cf/example/chat']
-        result.clear()
-        assert await provider.discover() == ['@cf/cloudflare/clef', '@cf/example/chat']
-        assert len(requests) == 2
-        await provider.discover(refresh=True)
-        assert len(requests) == 4
-        await provider.discover(task='Text Embeddings')
-        assert len(requests) == 6
-
-
-@pytest.mark.parametrize(
-    ('body', 'expected_count'),
-    [
-        ({'result': [{'name': '@cf/example/chat', 'task': {'name': 'Text Generation'}}]}, 1),
-        ({'result': []}, 0),
-        ({'result': [], 'result_info': {'total_count': 100}}, 0),
-    ],
-)
-async def test_discovery_single_page(body: dict[str, object], expected_count: int):
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: httpx2.Response(200, json=body))) as client:
-        provider = CloudflareProvider(api_key='token', account_id='account', http_client=client)
-        assert len(await provider.discover()) == expected_count
-
-
-async def test_discovery_invalid_response():
-    async with httpx2.AsyncClient(
-        transport=httpx2.MockTransport(lambda _: httpx2.Response(200, json={'result': 'bad'}))
-    ) as client:
-        provider = CloudflareProvider(api_key='token', account_id='account', http_client=client)
-        with pytest.raises(UnexpectedModelBehavior, match='Invalid Cloudflare model catalog'):
-            await provider.discover()
-
-
-@pytest.mark.parametrize('json_body', [True, False])
-async def test_native_http_errors(json_body: bool):
-    response = (
-        httpx2.Response(429, json={'errors': [{'message': 'rate limited'}]})
-        if json_body
-        else httpx2.Response(429, text='rate limited')
-    )
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: response)) as client:
-        provider = CloudflareProvider(api_key='token', account_id='account', http_client=client)
-        with pytest.raises(ModelHTTPError) as error:
-            await provider.discover()
-        assert error.value.status_code == 429
-
-
-async def test_native_transport_status_error():
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        response = httpx2.Response(503, json={'errors': [{'message': 'unavailable'}]}, request=request)
-        raise httpx2.HTTPStatusError('Server error 503', request=request, response=response)
-
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
-        provider = CloudflareProvider(api_key='token', account_id='account', http_client=client)
-        with pytest.raises(ModelHTTPError) as error:
-            await provider.discover()
-        assert error.value.status_code == 503
-        assert error.value.body == {'errors': [{'message': 'unavailable'}]}
-
-
-@pytest.mark.parametrize('timeout', [True, False])
-async def test_native_transport_errors(timeout: bool):
-    def handler(_: httpx2.Request) -> httpx2.Response:
-        if timeout:
-            raise httpx2.ReadTimeout('timed out')
-        raise httpx2.ConnectError('connection failed')
-
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
-        provider = CloudflareProvider(api_key='token', account_id='account', http_client=client)
-        with pytest.raises(ModelTimeoutError if timeout else ModelConnectionError):
-            await provider.discover()
