@@ -1,6 +1,7 @@
 from __future__ import annotations as _annotations
 
 import os
+import re
 from typing import overload
 
 from pydantic_ai import ModelProfile
@@ -21,6 +22,12 @@ else:
         AsyncHTTPClient as _OpenAIHTTPClient,
         _OpenAISDKProvider,  # pyright: ignore[reportPrivateUsage]
     )
+
+
+# Hybrid models that think by default (https://www.alibabacloud.com/help/en/model-studio/deep-thinking).
+_THINKING_ON_BY_DEFAULT_RE = re.compile(r'qwen3\.[5-8]-(plus|flash|max)')
+# Hybrid models that think only when asked.
+_THINKING_OFF_BY_DEFAULT_RE = re.compile(r'qwen-(plus|flash)')
 
 
 class AlibabaProvider(_OpenAISDKProvider):
@@ -52,6 +59,31 @@ class AlibabaProvider(_OpenAISDKProvider):
             ),
             base_profile,
         )
+
+        # DashScope switches thinking with `enable_thinking` in the request body, not `reasoning_effort`.
+        # This is set here rather than in `qwen_model_profile`, which other gateways inherit.
+        # The wire shape comes from the DashScope docs and hasn't been verified live.
+        if '-thinking' in model_name:
+            # Always on, so there is no off body: `thinking=False` sends nothing.
+            openai_profile = merge_profile(
+                openai_profile,
+                OpenAIModelProfile(
+                    supports_thinking=True,
+                    thinking_always_enabled=True,
+                    thinking_enabled_by_default=True,
+                    openai_chat_thinking_on_body={'enable_thinking': True},
+                ),
+            )
+        elif hybrid := _THINKING_ON_BY_DEFAULT_RE.match(model_name) or _THINKING_OFF_BY_DEFAULT_RE.match(model_name):
+            openai_profile = merge_profile(
+                openai_profile,
+                OpenAIModelProfile(
+                    supports_thinking=True,
+                    thinking_enabled_by_default=hybrid.re is _THINKING_ON_BY_DEFAULT_RE,
+                    openai_chat_thinking_on_body={'enable_thinking': True},
+                    openai_chat_thinking_false_body={'enable_thinking': False},
+                ),
+            )
 
         # For Qwen Omni models, force URI audio input encoding
         if 'omni' in model_name.lower():
