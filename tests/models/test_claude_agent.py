@@ -9,6 +9,7 @@ with and sent.
 from __future__ import annotations
 
 import asyncio
+import logging
 import warnings
 from dataclasses import dataclass, replace
 
@@ -318,6 +319,20 @@ async def test_claude_code_keeps_a_transcript_only_when_asked():
 
     # Keeping a transcript is fixed when Claude Code starts, so the second run gets a session of its own.
     assert [session.options.env.get('CLAUDE_CODE_SKIP_PROMPT_HISTORY') for session in fake.sessions] == ['1', None]
+
+
+async def test_claude_codes_stderr_is_logged_at_debug(caplog: pytest.LogCaptureFixture):
+    model, fake = claude_agent(FakeResponse([text('Ok.')]))
+
+    await Agent(model).run('Hi')
+
+    [stderr] = [session.options.stderr for session in fake.sessions]
+    assert stderr is not None
+    with caplog.at_level(logging.DEBUG, logger='pydantic_ai.claude_agent'):
+        stderr('Something went wrong')
+    assert [(r.name, r.levelno, r.getMessage()) for r in caplog.records] == [
+        ('pydantic_ai.claude_agent', logging.DEBUG, 'Claude Code: Something went wrong')
+    ]
 
 
 async def test_a_cancelled_close_still_removes_the_system_prompt_file():

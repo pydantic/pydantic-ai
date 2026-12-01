@@ -172,6 +172,8 @@ async def test_the_servers_are_found_once_after_they_load():
 
     assert len(fake.discoveries) == 1
     assert len(fake.sessions) == 2
+    # The process that finds the servers logs its stderr too.
+    assert fake.discoveries[0].options.stderr is not None
     # Each session waits for the servers it offers, not only Pydantic AI's own, which is there at once.
     assert [session.status_polls for session in fake.sessions] == [3, 3]
 
