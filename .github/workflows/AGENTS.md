@@ -163,6 +163,10 @@ a write token restores no cache on such an event. `setup-douwebot-tools` restore
 when `github.ref` is `refs/heads/main`, and installs its pinned tools otherwise. Give `setup-uv`
 `enable-cache: false` in such a job: its default, `auto`, caches on `pull_request`.
 
+Build a job with a write or `id-token` permission from clean caches on every event.
+`test_write_permission_caches.py` lists the actions such a job may use, and the inputs that turn their
+caches off. Add an action to that list only after you read whether it restores a cache.
+
 A PR into a maintenance branch runs that branch's copies. `v1` has none of these workflows, so its
 PRs get no labels, reviews or `.github` guard.
 
@@ -777,9 +781,11 @@ such source with a comment naming that set. Every other workflow gets an unrestr
 - **Recompilation is required for anything the lock bakes in:** a source's frontmatter (`on:` triggers, `permissions`, `tools`, `safe-outputs`, jobs, path/`detect` filters) and its `imports:` shared fragments (`shared/*.md`) are inlined into the lock at compile time.
 - **Exception — runtime-resolved prompts need no recompile.** Agent prompts under `shared/prompts/` are fetched at run time (via the `fetch-dynamic-prompt` action / a Logfire-managed variable), not baked into the lock, so editing one takes effect on the next run without recompiling.
 
-gh-aw labels the issues it opens itself `agentic-workflows`: the `[aw] Detection Runs` tracker and the
-`agentics-maintenance.yml` activity report. Its issue cleanup operation closes only issues with that label.
-gh-aw reads that name from `issue_label` in [`.github/workflows/aw.json`](https://github.com/github/gh-aw/blob/v1.3.1/pkg/workflow/repo_config.go). This repository has no `aw.json`, so the name stays `agentic-workflows`.
+gh-aw labels the issues it opens itself `agentic-workflows`, such as the `[aw] Detection Runs` tracker.
+Its issue cleanup operation closes only issues with that label.
+gh-aw reads that name from `issue_label` in [`.github/workflows/aw.json`](https://github.com/github/gh-aw/blob/v1.3.1/pkg/workflow/repo_config.go). This repository's `aw.json` does not set it, so the name stays `agentic-workflows`.
+`aw.json` leaves the `activity_report` and `forecast_report` jobs out of `agentics-maintenance.yml`, because both restore caches.
+gh-aw v1.3.1 still lists their operations, `activity_report` and `forecast`. Dispatching either one runs nothing.
 The repository's own automation, such as the provider-health controller, uses `area:agentic-workflows`.
 
 ## OpenCode threat detection
