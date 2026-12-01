@@ -383,6 +383,21 @@ async def test_strict_tool_draft07_definitions_by_client(
     ]
 
 
+_WRITTEN_LABELS_SCHEMA: JsonSchema = {
+    'type': 'object',
+    'properties': {'labels': {'$ref': '#/definitions/Labels'}},
+    'required': ['labels'],
+    'definitions': {'Labels': {'type': 'object', 'additionalProperties': {'type': 'string'}}},
+}
+_FOLDED_LABELS_SCHEMA: JsonSchema = {
+    'type': 'object',
+    'properties': {'labels': {'$ref': '#/definitions/Labels'}},
+    'additionalProperties': False,
+    'required': ['labels'],
+    'description': "{definitions: {'Labels': {'type': 'object', 'additionalProperties': {'type': 'string'}}}}",
+}
+
+
 def _without_structured_output(default: ModelProfile) -> ModelProfile:
     return merge_profile(default, ModelProfile(supports_json_schema_output=False))
 
@@ -402,46 +417,12 @@ def test_draft07_definitions_kept_in_tool_sent_without_strict(model_name: str, p
     request is prepared with.
     """
     model = AnthropicModel(model_name, provider=AnthropicProvider(api_key='x'), profile=profile)
-    tool = ToolDefinition(
-        name='save_labels',
-        parameters_json_schema={
-            'type': 'object',
-            'properties': {'labels': {'$ref': '#/definitions/Labels'}},
-            'required': ['labels'],
-            'definitions': {'Labels': {'type': 'object', 'additionalProperties': {'type': 'string'}}},
-        },
-        strict=True,
-    )
+    tool = ToolDefinition(name='save_labels', parameters_json_schema=_WRITTEN_LABELS_SCHEMA, strict=True)
 
     _, prepared = model.prepare_request(None, ModelRequestParameters(function_tools=[tool]))
 
     [prepared_tool] = prepared.function_tools
-    assert prepared_tool.parameters_json_schema == snapshot(
-        {
-            'type': 'object',
-            'properties': {'labels': {'$ref': '#/definitions/Labels'}},
-            'additionalProperties': False,
-            'required': ['labels'],
-            'description': (
-                "{definitions: {'Labels': {'type': 'object', 'additionalProperties': {'type': 'string'}}}}"
-            ),
-        }
-    )
-
-
-_WRITTEN_LABELS_SCHEMA: JsonSchema = {
-    'type': 'object',
-    'properties': {'labels': {'$ref': '#/definitions/Labels'}},
-    'required': ['labels'],
-    'definitions': {'Labels': {'type': 'object', 'additionalProperties': {'type': 'string'}}},
-}
-_FOLDED_LABELS_SCHEMA: JsonSchema = {
-    'type': 'object',
-    'properties': {'labels': {'$ref': '#/definitions/Labels'}},
-    'additionalProperties': False,
-    'required': ['labels'],
-    'description': "{definitions: {'Labels': {'type': 'object', 'additionalProperties': {'type': 'string'}}}}",
-}
+    assert prepared_tool.parameters_json_schema == _FOLDED_LABELS_SCHEMA
 
 
 @pytest.mark.parametrize(
@@ -561,6 +542,43 @@ def test_draft07_definitions_kept_by_another_transformer():
         for spec in specs:
             from_user = AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(api_key='x'), profile=spec)
             assert from_user.profile.get('json_schema_transformer') is transformer
+
+
+@pytest.mark.parametrize(
+    'client',
+    [
+        pytest.param(lambda: AsyncAnthropic(api_key='x'), id='api'),
+        pytest.param(
+            lambda: AsyncAnthropicFoundry(api_key='x', base_url='https://example.com/anthropic'), id='foundry'
+        ),
+    ],
+)
+def test_draft07_definitions_another_transformer_decides_schema(client: Callable[[], AsyncAnthropicClient]):
+    """The schema a request is prepared with comes from a provider's own transformer, whatever the client class.
+
+    A unit test: what's under test is the schema the request is prepared with.
+    """
+
+    class MarkingTransformer(AnthropicJsonSchemaTransformer):
+        def transform(self, schema: JsonSchema) -> JsonSchema:
+            schema = super().transform(schema)
+            schema['description'] = 'marked'
+            return schema
+
+    class MarkingProvider(AnthropicProvider):
+        @staticmethod
+        def model_profile(model_name: str) -> ModelProfile | None:
+            return merge_profile(
+                AnthropicProvider.model_profile(model_name), ModelProfile(json_schema_transformer=MarkingTransformer)
+            )
+
+    model = AnthropicModel('claude-haiku-4-5', provider=MarkingProvider(anthropic_client=client()))
+    tool = ToolDefinition(name='save_labels', parameters_json_schema=_WRITTEN_LABELS_SCHEMA, strict=True)
+
+    _, prepared = model.prepare_request(None, ModelRequestParameters(function_tools=[tool]))
+
+    [prepared_tool] = prepared.function_tools
+    assert prepared_tool.parameters_json_schema == MarkingTransformer(_WRITTEN_LABELS_SCHEMA, strict=True).walk()
 
 
 # =============================================================================
