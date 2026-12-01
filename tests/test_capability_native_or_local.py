@@ -1060,14 +1060,20 @@ class TestNativeRestrictions:
         assert await _sent_native_tools(capability) == [expected]
 
     @pytest.mark.parametrize(
-        'handles_on_request',
-        [pytest.param(['a'], id='matching-on-request'), pytest.param(None, id='omitted-on-request')],
+        ('on_request', 'for_subagent'),
+        [
+            pytest.param(
+                XSearchTool(allowed_x_handles=['a']), XSearchTool(allowed_x_handles=['b']), id='other-handles'
+            ),
+            pytest.param(XSearchTool(allowed_x_handles=['a']), XSearchTool(), id='no-handles'),
+            pytest.param(None, XSearchTool(allowed_x_handles=['b']), id='omitted-on-request'),
+        ],
     )
-    async def test_function_returning_another_tool_for_the_subagent_raises(self, handles_on_request: list[str] | None):
+    async def test_function_returning_another_tool_for_the_subagent_raises(
+        self, on_request: XSearchTool | None, for_subagent: XSearchTool
+    ):
         def native(ctx: RunContext[object]) -> XSearchTool | None:
-            if ctx.tool_name is not None:
-                return XSearchTool(allowed_x_handles=['b'])
-            return None if handles_on_request is None else XSearchTool(allowed_x_handles=handles_on_request)
+            return on_request if ctx.tool_name is None else for_subagent
 
         def call_x_search(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
             return ModelResponse(parts=[ToolCallPart('x_search', {'query': 'q'})])
