@@ -2428,7 +2428,7 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         return await self._in_operation('wait_for', timeout_ms, _wait_for)
 
     async def _wait_in_any_frame(self, page: _Page, query: str, timeout_ms: int, *, gone: bool) -> None:
-        """Wait until `query` matches in the main page or in any child frame, or matches nowhere.
+        """Wait until `query` matches in the main page or a child frame the session shows, or matches nowhere.
 
         `page.wait_for_selector` matches the main frame only, so content arriving
         inside an embed would never satisfy a wait even though the model can see
@@ -2442,7 +2442,7 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         contained the element reports it hidden immediately, and a race would
         settle on that frame before the one that does contain it has let go.
         """
-        state: _WaitState = 'hidden' if gone else 'visible'
+        state: Literal['hidden', 'visible'] = 'hidden' if gone else 'visible'
         waits = [page.wait_for_selector(query, timeout=timeout_ms, state=state)]
         waits.extend(self._wait_in_child_frame(frame, query, timeout_ms, state) for frame in page.frames[1:])
         tasks = [asyncio.ensure_future(wait) for wait in waits]
@@ -2467,7 +2467,9 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
                 task.cancel()
         raise failure
 
-    async def _wait_in_child_frame(self, frame: _Frame, query: str, timeout_ms: int, state: _WaitState) -> None:
+    async def _wait_in_child_frame(
+        self, frame: _Frame, query: str, timeout_ms: int, state: Literal['hidden', 'visible']
+    ) -> None:
         """Wait for `query` in `frame` for as long as the session does not withhold the frame.
 
         A withheld frame holds no match: a wait for one to appear fails, and a wait for one
