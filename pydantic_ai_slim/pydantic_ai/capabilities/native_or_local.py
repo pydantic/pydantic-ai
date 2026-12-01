@@ -25,8 +25,8 @@ NativeRestriction: TypeAlias = list[str] | int | None
 """The value of a field that narrows what a native tool may do, or `None` when it's unset."""
 
 
-def _same_restriction(first: NativeRestriction, second: NativeRestriction) -> bool:
-    # The order of domains, handles or tool names doesn't change what they restrict.
+def same_restriction(first: NativeRestriction, second: NativeRestriction) -> bool:
+    """Whether two values restrict the same. The order of domains, handles or tool names doesn't matter."""
     if isinstance(first, list) and isinstance(second, list):
         return set(first) == set(second)
     return first == second
@@ -241,7 +241,7 @@ class NativeOrLocalTool(AbstractCapability[AgentDepsT]):
         unmatched = [
             f'`{name}`'
             for name, (declared, carried) in self._native_restrictions(native).items()
-            if declared is not None and not _same_restriction(declared, carried)
+            if declared is not None and not same_restriction(declared, carried)
         ]
         if unmatched:
             raise UserError(
@@ -263,7 +263,7 @@ class NativeOrLocalTool(AbstractCapability[AgentDepsT]):
             f'`{name}`'
             for name, (declared, carried) in self._native_restrictions(native).items()
             # One the capability sets too took part in the merge, whatever the merge made of it.
-            if declared is None and carried is not None and not _same_restriction(merged_restrictions[name][0], carried)
+            if declared is None and carried is not None and not same_restriction(merged_restrictions[name][0], carried)
         ]
         if dropped:
             raise UserError(

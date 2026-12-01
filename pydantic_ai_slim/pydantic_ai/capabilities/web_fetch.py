@@ -11,7 +11,7 @@ from pydantic_ai.native_tools import AbstractNativeTool, WebFetchTool
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset
 
-from .native_or_local import NativeOrLocalTool, NativeRestriction
+from .native_or_local import NativeOrLocalTool, NativeRestriction, same_restriction
 
 
 @dataclass(init=False)
@@ -114,8 +114,8 @@ class WebFetch(NativeOrLocalTool[AgentDepsT]):
         fetch_tool = local.function.__self__ if inspect.ismethod(local.function) else None
         return not (
             isinstance(fetch_tool, WebFetchLocalTool)
-            and self.allowed_domains in (None, fetch_tool.allowed_domains)
-            and self.blocked_domains in (None, fetch_tool.blocked_domains)
+            and (self.allowed_domains is None or same_restriction(self.allowed_domains, fetch_tool.allowed_domains))
+            and (self.blocked_domains is None or same_restriction(self.blocked_domains, fetch_tool.blocked_domains))
         )
 
     def _default_native(self) -> WebFetchTool:

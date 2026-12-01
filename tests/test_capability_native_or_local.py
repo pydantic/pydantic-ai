@@ -764,6 +764,14 @@ class TestWebFetchDomainFiltersBesideLocal:
             ),
             pytest.param(
                 lambda: WebFetch(
+                    local=web_fetch_tool(allowed_domains=['a.com', 'b.com'], blocked_domains=['c.com', 'd.com']),
+                    allowed_domains=['b.com', 'a.com'],
+                    blocked_domains=['d.com', 'c.com'],
+                ),
+                id='bundled-tool-any-order',
+            ),
+            pytest.param(
+                lambda: WebFetch(
                     local=web_fetch_tool(allowed_domains=['a.com'], blocked_domains=['b.a.com']),
                     allowed_domains=['a.com'],
                 ),
