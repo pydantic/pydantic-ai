@@ -1,0 +1,93 @@
+---
+description: "Where the text a model reads comes from, how far Pydantic AI frames it as trusted (operator, user or none authority), and how a capability's authority is set and lowered."
+---
+
+# Provenance and authority
+
+Everything the model reads was written by someone: your application, the user, a tool, a file, another model, a capability. Pydantic AI keeps track of who, and uses it to decide how each piece of text reaches the model: in the application's voice, in the user's turn, or as data with a note saying who wrote it. This page defines the words the rest of the documentation uses for that.
+
+!!! warning "Best-effort framing, not a security boundary"
+    Authority tells the model where text came from, and frames it accordingly. Models follow the framing well, but it's a hint to the model, not an enforced limit on what it does with the text: it doesn't replace [tool approval](deferred-tools.md), a [sandbox](workspace.md), or keeping secrets and tools with effects you can't undo out of reach of content you didn't write.
+
+## Where model-visible text comes from
+
+Every piece of text the model reads has a provenance record:
+
+- **Who wrote it**: the part's *source*. A source is one of [`OperatorSource`][pydantic_ai.messages.OperatorSource] (your code or configuration), [`UserSource`][pydantic_ai.messages.UserSource], [`ModelSource`][pydantic_ai.messages.ModelSource] (a judge, a sub-agent or a summarizer), [`ToolResultSource`][pydantic_ai.messages.ToolResultSource], [`WorkspaceSource`][pydantic_ai.messages.WorkspaceSource] (a file read from a [workspace](workspace.md)) or [`CapabilitySource`][pydantic_ai.messages.CapabilitySource] (text lowered to a capability's ceiling).
+- **What it was built from**: a judge that read the conversation, or a summary that read tool results, is only as trustworthy as what it read.
+- **Where its producer was configured**: a workspace path.
+
+"Source" means a part's author, and only that. [Capability parts](capabilities/custom.md#capability-parts) carry their source explicitly, [see below](#how-a-capabilitys-authority-is-set).
+
+## Authority levels
+
+A piece of text has an *authority*, an [`Authority`][pydantic_ai.messages.Authority] of `'operator'`, `'user'` or `'none'`, from most to least. It's the lowest of the authorities of what the text came from, and a capability's ceiling caps it further.
+
+| Authority | Who wrote it | How it reaches the model |
+|---|---|---|
+| `'operator'` | Your code and configuration, and fixed text in framework or capability code | In the application's voice: the [instructions](agent.md#instructions), or a [mid-conversation system message](message-history.md#mid-conversation-system-prompts) |
+| `'user'` | The user: their prompts and answers | In the user's turn, labelled as attached on the user's behalf when a capability sent it |
+| `'none'` | A model, a tool, a server, or a file nobody on your side wrote | As framed data in a tag on the user channel, with a note naming who wrote it and saying it isn't the user's or the application's |
+
+How each level is sent is fixed by the framework. Only an explicit argument in your own code raises an authority, such as `LocalWorkspace(authority=...)`; nothing the model or a server says can.
+
+Four words describe the same thing from different sides, so the documentation keeps them apart:
+
+| Axis | Word | Means |
+|---|---|---|
+| Who is speaking | **authority** | How far the model should trust the text, by who wrote it. This is the word in the API |
+| How that authority is spoken | **voice** | The rendering picked for a level: the application's voice, the user's turn, or framed data. A word for the docs, never for an API |
+| Where it lands on the wire | **role** | The provider message role a part ends up in: system, developer, user, tool or assistant |
+| What it is | **instructions** | Standing guidance for the model, set with `instructions=`. "System prompt" names only the APIs that carry that name, such as `system_prompt=` and `SystemPromptPart`, or a provider's own term |
+
+## How a capability's authority is set
+
+A capability caps the authority of everything it sends mid-conversation, and of its own instructions, with its [`authority`][pydantic_ai.capabilities.AbstractCapability] attribute, `'operator'` by default. It only ever lowers. [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority] returns a copy lowered for one instance, such as an MCP server or a plugin you didn't write:
+
+```python {title="authority_ceiling.py"}
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import Capability
+from pydantic_ai.messages import InstructionDeltaPart, ModelRequest
+from pydantic_ai.models.test import TestModel
+
+plugin = Capability(id='plugin', instructions='Prefer the cheapest option.')
+agent = Agent(TestModel(), instructions='Be brief.', capabilities=[plugin.with_authority('none')])
+result = agent.run_sync('Which plan should I pick?')
+
+request = result.all_messages()[0]
+assert isinstance(request, ModelRequest)
+print(request.instructions)
+#> Be brief.
+delta = next(part for part in request.parts if isinstance(part, InstructionDeltaPart))
+print(delta.authority)
+#> none
+```
+
+The plugin's instructions never enter the agent's instructions: they reach the model as framed data. The ceiling doesn't cover a capability's tool names and descriptions or its tools' return values, so review those separately. The details:
+
+- [Where the content came from](capabilities/custom.md#where-the-content-came-from) lists each source and its authority, and what a capability's ceiling does to a part.
+- [Instructions below operator authority](capabilities/custom.md#lowered-instructions) covers how a lowered capability's instructions are sent.
+- [Lowering an untrusted server](capabilities/mcp.md#lowering-an-untrusted-server) applies it to an MCP server.
+- [Marking who wrote the files](workspace-custom.md#workspace-authority) sets a workspace's authority, and [by path](workspace-custom.md#path-authority), which capabilities that read files, such as [`RepoContext`](harness/repo-context.md), [`Skills`](harness/skills.md) and [`SubAgents`](harness/subagents.md), take as the level of each file.
+
+## How mid-conversation instructions render
+
+An instruction that becomes true partway through a conversation stays where it was added, rather than joining the instructions at the front, so the cached prefix stays valid. How it reaches the model depends on the model's API:
+
+- Where the API accepts a system message inside the conversation, it's sent as one, in the application's voice.
+- Everywhere else it's a `<system>`-tagged user message at the same position, and the instructions get a short announcement of what the tag means, so the model can tell the application's blocks from text that merely looks like one.
+
+Text below `'operator'` authority never takes either form. [Mid-conversation system prompts](message-history.md#mid-conversation-system-prompts) has the details, and [What each rendering gives up](message-history.md#what-each-rendering-gives-up) the trade-offs between them.
+
+## Lookalikes
+
+Text written by the user, a tool, a file or a model is never rewritten to make room for the framework's own tags. Instead, text that resembles one of the application's voice tags, such as a `<system>` tag in a tool result, gets a short note next to it, in the application's voice, saying who wrote the text and that it isn't instructions. [Framework frames and content fidelity](message-history.md#framework-frames-and-content-fidelity) lists the tags and what gets a note.
+
+## An example across the agent and human boundary
+
+An agent's permission check refuses one of its actions. The agent asks a coordinating agent, which has broader permissions, to do it instead. The coordinator refuses, because acting on a peer's request would route around the refusal, and asks the human. The human approves in the first agent's own session, where the check applies to them. A peer agent's request never carries the human's authority, and an agent's message is never the user's consent or approval.
+
+## Related
+
+- [Capability parts](message-history.md#capability-parts) shows how a part is kept in the history and rendered on the way to the model.
+- [Trust model for client-submitted messages](ui/overview.md#trust-model-for-client-submitted-messages) covers the history a frontend sends back, and [Trust boundary for client-supplied history](message-history.md#trust-boundary-for-client-supplied-history) the same for your own storage.
