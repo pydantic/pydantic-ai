@@ -18,7 +18,7 @@ from typing import Any, cast
 
 import anyio
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, Json
 
 from pydantic_ai import (
     Agent,
@@ -26,6 +26,7 @@ from pydantic_ai import (
     AgentStreamEvent,
     FinalResultEvent,
     FunctionToolResultEvent,
+    InstrumentationSettings,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -38,6 +39,7 @@ from pydantic_ai import (
 )
 from pydantic_ai.capabilities import (
     DynamicCapability,
+    Instrumentation,
     LocalWorkspace,
     ModelFallback,
     RetryOnModelErrors,
@@ -80,6 +82,9 @@ with try_import() as imports_successful:
     from hatchet_sdk.clients.rest.models.v1_durable_event_log_entry import V1DurableEventLogEntry
     from hatchet_sdk.config import EmbeddedHatchetConfig
     from hatchet_sdk.exceptions import NonDeterminismError, TaskRunError
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
     from pydantic_ai.durable_exec._operation import ModelCancelSuspendedResponseParams, ToolsetCallToolParams
     from pydantic_ai.durable_exec.hatchet import (
@@ -195,6 +200,16 @@ class RetriedScenario(StreamScenario):
 
 
 @dataclass
+class ContentFlagScenario:
+    """A durable task whose tool records the content flag it's handed and traces on the worker's tracer."""
+
+    run: Standalone[Prompt, dict[str, Any]]
+    workflows: list[Any]
+    flags: list[bool]
+    exporter: InMemorySpanExporter
+
+
+@dataclass
 class App:
     hatchet: Hatchet
     calls: Calls
@@ -217,6 +232,7 @@ class App:
     retried_run: RetriedScenario
     scenarios: dict[str, Scenario]
     streams: dict[str, StreamScenario]
+    content_flags: dict[bool, ContentFlagScenario]
 
 
 def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
@@ -324,6 +340,9 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         retried_run=_build_retried_run(hatchet),
         scenarios=_build_scenarios(hatchet, workspace_dir),
         streams=_build_streams(hatchet),
+        content_flags={
+            worker_content: _build_content_flag(hatchet, worker_content) for worker_content in (False, True)
+        },
     )
     workflows: list[Any] = [
         run_weather,
@@ -345,8 +364,43 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         *app.retried_run.workflows,
         *(workflow for scenario in app.scenarios.values() for workflow in scenario.workflows),
         *(workflow for scenario in app.streams.values() for workflow in scenario.workflows),
+        *(workflow for scenario in app.content_flags.values() for workflow in scenario.workflows),
     ]
     return app, workflows
+
+
+CONTENT_SENTINEL = 'hatchet-content-sentinel'
+"""What the content flag scenario's tool records on its span when the flag it's handed allows content."""
+
+
+def _build_content_flag(hatchet: Hatchet, worker_content: bool) -> ContentFlagScenario:
+    """A tool task on a worker whose agent records content only if `worker_content`, in a run whose prompt says if it does."""
+    flags: list[bool] = []
+    exporter = InMemorySpanExporter()
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(TestModel(call_tools=['read_flag']), name=f'content_flag_{worker_content}', capabilities=[durability])
+    agent.instrument = InstrumentationSettings(include_content=worker_content, tracer_provider=tracer_provider)
+
+    @agent.tool
+    async def read_flag(ctx: RunContext[Any]) -> str:
+        flags.append(ctx.trace_include_content)
+        with ctx.tracer.start_as_current_span('read_flag') as span:
+            if ctx.trace_include_content:
+                span.set_attribute('content', CONTENT_SENTINEL)
+        return 'read'
+
+    @hatchet.durable_task(name=f'pydantic_ai_test_content_flag_{worker_content}', input_validator=Prompt)
+    async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
+        # The run's own spans go to a provider of their own: the test reads only what the tool task traces.
+        settings = InstrumentationSettings(
+            include_content=input.prompt == 'with content', tracer_provider=TracerProvider()
+        )
+        result = await agent.run(input.prompt, capabilities=[Instrumentation(settings=settings)])
+        return {'output': result.output}
+
+    return ContentFlagScenario(run=run, workflows=[run, *durability.workflows], flags=flags, exporter=exporter)
 
 
 def _build_unserializable(hatchet: Hatchet) -> Scenario:
@@ -890,6 +944,24 @@ def _build_externally_cancelled(hatchet: Hatchet) -> StreamScenario:
     return StreamScenario(run=run, durability=durability, workflows=[run, *durability.workflows])
 
 
+def _build_json_argument(hatchet: Hatchet) -> Scenario:
+    """A function tool whose parameter takes a `Json` value, which validation parses before the call crosses."""
+    calls: list[str] = []
+
+    async def total(data: Json[dict[str, int]]) -> int:
+        calls.append(type(data).__name__)
+        return sum(data.values())
+
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(
+        _call_then_answer({'total': {'data': '{"a": 1, "b": 2}'}}),
+        name='json_argument',
+        toolsets=[FunctionToolset([total], id='tools')],
+        capabilities=[durability],
+    )
+    return _scenario(hatchet, agent, durability, calls)
+
+
 def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenario]:
     continuation, continuation_model = _build_continuation(hatchet)
     CONTINUATION_MODELS.append(continuation_model)
@@ -909,6 +981,7 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
         'retry_after': _build_retry_after(hatchet),
         'durable_sleep': _build_durable_sleep(hatchet),
         'anonymous_capability': _build_anonymous_capability(hatchet),
+        'json_argument': _build_json_argument(hatchet),
         **{
             name: _build_tool_metadata(hatchet, name, metadata, **flags)
             for name, (metadata, flags) in TOOL_METADATA_CASES.items()
@@ -994,6 +1067,7 @@ def app(tmp_path_factory: pytest.TempPathFactory) -> Iterator[App]:
     thread = threading.Thread(target=worker.start, daemon=True)
     thread.start()
     try:
+        # real-wait: waits for the Hatchet worker thread to start its action listener before the first test runs
         assert listener_started.wait(READINESS_WAIT_TIMEOUT), f'Hatchet worker did not start: {worker.status}'
         yield app
     finally:
@@ -1312,6 +1386,12 @@ async def _run(app: App, name: str) -> dict[str, Any]:
 async def test_mcp_and_dynamic_toolset_tools_run_in_tasks(app: App):
     """Tools of an MCP server and of a `DynamicToolset` are listed and called from tasks, and their results return."""
     assert await _run(app, 'toolsets') == {'output': 'celsius_to_fahrenheit=212, double=42'}
+
+
+async def test_json_tool_argument_crosses_into_its_task(app: App):
+    """A `Json` argument crosses as JSON text again, so the tool's task validates it back to the parsed value."""
+    assert await _run(app, 'json_argument') == {'output': 'total=3'}
+    assert app.scenarios['json_argument'].calls == ['dict']
 
 
 async def test_workspace_calls_run_in_tasks(app: App):
@@ -1706,6 +1786,33 @@ def test_error_other_than_serialization_is_left_as_is():
     """
     error = ValueError('unrelated')
     assert _serialization_failure(error) is error
+
+
+@pytest.mark.parametrize(
+    'run_content, worker_content',
+    [
+        pytest.param(False, True, id='run-redacts'),
+        pytest.param(True, False, id='worker-redacts'),
+        pytest.param(True, True, id='both-allow'),
+    ],
+)
+async def test_a_tool_task_records_content_only_if_the_run_and_worker_allow_it(
+    app: App, run_content: bool, worker_content: bool
+):
+    """The run's content flag crosses into the tool's task, but its spans go to the worker's tracer.
+
+    So the task records content only if the worker's instrumentation allows it too, as model requests do.
+    """
+    scenario = app.content_flags[worker_content]
+    scenario.flags.clear()
+    scenario.exporter.clear()
+    prompt = 'with content' if run_content else 'without content'
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        assert await scenario.run.aio_run(Prompt(prompt=prompt)) == {'output': '{"read_flag":"read"}'}
+    expected = run_content and worker_content
+    assert scenario.flags == [expected]
+    (span,) = [span for span in scenario.exporter.get_finished_spans() if span.name == 'read_flag']
+    assert (CONTENT_SENTINEL in (span.attributes or {}).values()) is expected
 
 
 async def test_model_stream_outside_a_task_passes_through(app: App):

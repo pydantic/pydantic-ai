@@ -28,7 +28,7 @@ from pydantic_ai.durable_exec._operation import (
     ToolsetCallToolParams,
     ToolsetGetToolsParams,
 )
-from pydantic_ai.durable_exec._toolset import revalidate_function_call
+from pydantic_ai.durable_exec._toolset import dump_json_function_args, revalidate_function_call
 from pydantic_ai.durable_exec._workspace import WorkspaceCall, WorkspaceCallParams
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse
@@ -187,7 +187,8 @@ class _FunctionCallTransport(_JSONTransport[ToolsetCallToolParams, _CallToolWire
         return (
             _CallToolWire(
                 name=params.name,
-                tool_args=params.tool_args,
+                # `_JSONTransport.dump` dumps the wire with `TypeAdapter.dump_python`'s defaults.
+                tool_args=dump_json_function_args(self._toolset, tool, params.tool_args, by_alias=None),
                 serialized_run_context=self._serialize(params.ctx),
                 tool_def=tool.tool_def,
                 original_name=tool.original_name if isinstance(tool, FunctionToolsetTool) else None,
