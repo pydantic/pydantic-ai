@@ -1,8 +1,9 @@
-"""How Absurd runs each capability case and scenario: the cells of its support table measured so far.
+"""How Absurd runs each capability case and scenario: the cells of its support table that aren't `supported`.
 
-Absurd doesn't run `DurableEngineSuite` yet (#12291), so it lists every cell measured elsewhere, `supported` ones
-included: `BackgroundTools`' scenarios, which its own engine tests measure. `scripts/durable_exec_support.py` renders
-the docs table from it, showing every other cell as untested. Plain data: it imports nothing from Absurd's SDK.
+`tests/harness/test_durable_absurd.py` checks every cell with `DurableEngineSuite`, on a real Absurd schema in
+PostgreSQL, and `scripts/durable_exec_support.py` renders the docs table from it. It also lists the two
+`BackgroundTools` scenarios, which `DurableEngineSuite` doesn't run: the engine's own tests measure them. Plain data:
+it imports nothing from Absurd's SDK.
 """
 
 from __future__ import annotations
@@ -21,9 +22,10 @@ _NO_DURABLE_WAIT = 'the engine has no durable wait for an outside answer, so a m
 _WAIT_REFUSED = 'does not support waiting for external events yet'
 
 RECOVERY = Recovery()
+"""Absurd recovers a task by retrying it, which runs its handler again from the checkpoints stored in PostgreSQL."""
 
 SUPPORT: Mapping[str, Support] = {
     'BackgroundTools.runs_in_background': Support('limited', _SEQUENTIAL_DEFAULT, check=ran_in_foreground, issue=13206),
     'BackgroundTools.survives_approval_wait': Support('refused', _NO_DURABLE_WAIT, match=_WAIT_REFUSED),
 }
-"""The cells measured so far, by case or scenario name."""
+"""The cells that aren't `supported`, by case or scenario name."""
