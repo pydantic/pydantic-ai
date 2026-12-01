@@ -70,7 +70,7 @@ class CloudflareImageGenerationModel(ImageGenerationModel):
     See [Cloudflare](../../models/cloudflare.md#image-generation) for model-specific limits.
     """
 
-    _model_name: str = field(repr=False)
+    _model_name: CloudflareImageGenerationModelName = field(repr=False)
     _provider: CloudflareProvider = field(repr=False)
 
     def __init__(
@@ -92,7 +92,7 @@ class CloudflareImageGenerationModel(ImageGenerationModel):
         super().__init__(settings=settings)
 
     @property
-    def model_name(self) -> str:
+    def model_name(self) -> CloudflareImageGenerationModelName:
         """The full Workers AI image model ID."""
         return self._model_name
 

@@ -3,6 +3,7 @@
 from typing import Literal
 
 from ..profiles import ModelProfileSpec
+from ..providers._cloudflare_openai import CloudflareOpenAIProvider
 from ..providers.cloudflare import CloudflareProvider
 from ..settings import ModelSettings
 from .openai import OpenAIChatModel
@@ -48,7 +49,7 @@ class CloudflareChatModel(OpenAIChatModel):
             provider = CloudflareProvider()
         super().__init__(
             model_name,
-            provider=provider._openai_provider,  # pyright: ignore[reportPrivateUsage]
+            provider=CloudflareOpenAIProvider(provider),
             profile=profile,
             settings=settings,
         )

@@ -2,6 +2,7 @@
 
 from typing import Literal
 
+from ..providers._cloudflare_openai import CloudflareOpenAIProvider
 from ..providers.cloudflare import CloudflareProvider
 from .openai import OpenAIEmbeddingModel
 from .settings import EmbeddingSettings
@@ -33,6 +34,6 @@ class CloudflareEmbeddingModel(OpenAIEmbeddingModel):
             provider = CloudflareProvider()
         super().__init__(
             model_name,
-            provider=provider._openai_provider,  # pyright: ignore[reportPrivateUsage]
+            provider=CloudflareOpenAIProvider(provider),
             settings=settings,
         )

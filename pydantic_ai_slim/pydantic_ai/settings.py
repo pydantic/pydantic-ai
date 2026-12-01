@@ -171,7 +171,6 @@ class ModelSettings(TypedDict, total=False):
 
     Supported by:
 
-    * Cloudflare Chat Completions
     * OpenAI
     * Anthropic
     * Google
@@ -191,6 +190,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     """
 
     temperature: float
@@ -203,7 +203,6 @@ class ModelSettings(TypedDict, total=False):
 
     Supported by:
 
-    * Cloudflare Chat Completions
     * OpenAI
     * Anthropic (not sent with thinking, unless it is `1`)
     * Google
@@ -224,6 +223,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * System One
     """
 
@@ -236,7 +236,6 @@ class ModelSettings(TypedDict, total=False):
 
     Supported by:
 
-    * Cloudflare Chat Completions
     * OpenAI
     * Anthropic (not sent below `0.95` with thinking, nor together with a temperature on Claude Haiku 4.5,
       Sonnet 4.5 and 4.6, and Opus 4.5 and 4.6)
@@ -258,6 +257,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     """
 
     top_k: int
@@ -289,7 +289,6 @@ class ModelSettings(TypedDict, total=False):
 
     Supported by:
 
-    * Cloudflare Chat Completions
     * OpenAI
     * OpenAI ChatGPT
     * OpenAI Codex
@@ -306,6 +305,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe
     * System One
     * Cloudflare Decisions
@@ -400,7 +400,6 @@ class ModelSettings(TypedDict, total=False):
 
     Supported by:
 
-    * Cloudflare Chat Completions
     * OpenAI (Responses WebSockets retry only explicit 408, 409, 429 or 5xx rejection frames received before the
       first response event; disconnects and errors after response events start propagate to the caller)
     * OpenAI ChatGPT
@@ -420,6 +419,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe (the request's other `RetryPolicy` options are the SDK defaults)
     * OpenAI Decisions
     * Google Decisions
@@ -430,7 +430,6 @@ class ModelSettings(TypedDict, total=False):
 
     Supported by:
 
-    * Cloudflare Chat Completions
     * OpenAI (some models, not o1)
     * OpenAI ChatGPT
     * OpenAI Codex
@@ -447,6 +446,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     """
 
     tool_choice: ToolChoice
@@ -474,7 +474,6 @@ class ModelSettings(TypedDict, total=False):
 
     Supported by:
 
-    * Cloudflare Chat Completions (sent, but endpoint acceptance is unverified)
     * OpenAI
     * Anthropic (`'required'` and specific tools not supported with thinking enabled)
     * Google
@@ -492,6 +491,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare (sent, but endpoint acceptance is unverified)
     """
 
     seed: int
@@ -499,7 +499,6 @@ class ModelSettings(TypedDict, total=False):
 
     Supported by:
 
-    * Cloudflare Chat Completions
     * OpenAI Chat Completions
     * Google
     * Groq
@@ -515,6 +514,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     presence_penalty: float
@@ -522,7 +522,6 @@ class ModelSettings(TypedDict, total=False):
 
     Supported by:
 
-    * Cloudflare Chat Completions
     * OpenAI Chat Completions
     * Google GenerateContent (Google Cloud only, and not for Gemini 3.5 Flash-Lite, 3.6 Flash and newer, or Gemini 3
       image models)
@@ -538,6 +537,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     frequency_penalty: float
@@ -545,7 +545,6 @@ class ModelSettings(TypedDict, total=False):
 
     Supported by:
 
-    * Cloudflare Chat Completions
     * OpenAI Chat Completions
     * Google GenerateContent (Google Cloud only, and not for Gemini 3.5 Flash-Lite, 3.6 Flash and newer, or Gemini 3
       image models)
@@ -561,6 +560,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     logit_bias: dict[str, int]
@@ -568,7 +568,6 @@ class ModelSettings(TypedDict, total=False):
 
     Supported by:
 
-    * Cloudflare Chat Completions
     * OpenAI Chat Completions
     * Groq
     * HuggingFace
@@ -579,6 +578,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     stop_sequences: list[str]
@@ -586,7 +586,6 @@ class ModelSettings(TypedDict, total=False):
 
     Supported by:
 
-    * Cloudflare Chat Completions
     * OpenAI Chat Completions
     * Anthropic
     * Google
@@ -607,6 +606,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     extra_headers: dict[str, str]
@@ -614,7 +614,6 @@ class ModelSettings(TypedDict, total=False):
 
     Supported by:
 
-    * Cloudflare Chat Completions
     * OpenAI
     * OpenAI ChatGPT
     * OpenAI Codex
@@ -631,6 +630,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe
     * System One
     * Cloudflare Decisions
@@ -793,7 +793,6 @@ class ModelSettings(TypedDict, total=False):
 
     Supported by:
 
-    * Cloudflare Chat Completions
     * OpenAI
     * OpenAI Codex
     * Anthropic
@@ -811,6 +810,7 @@ class ModelSettings(TypedDict, total=False):
     * Z.AI
     * Bedrock Mantle
     * xAI (`'default'` and `'priority'` only; `'auto'` and `'flex'` are omitted)
+    * Cloudflare
 
     The OpenAI-derived model classes send the OpenAI value unchanged, so the OpenAI column of the
     mapping table applies to them.
@@ -821,7 +821,6 @@ class ModelSettings(TypedDict, total=False):
 
     Supported by:
 
-    * Cloudflare Chat Completions
     * Google Interactions
     * OpenAI
     * OpenAI ChatGPT
@@ -838,6 +837,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe
     * System One
     * Cloudflare Decisions

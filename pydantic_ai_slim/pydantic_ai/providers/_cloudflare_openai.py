@@ -6,11 +6,18 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Self
 
 import httpx2
-from openai import AsyncOpenAI
 
 from ..profiles import ModelProfile
 from ..profiles.cloudflare import cloudflare_model_profile
 from . import Provider
+
+try:
+    from openai import AsyncOpenAI
+except ImportError as _import_error:
+    raise ImportError(
+        'Please install the `openai` package to use Cloudflare chat and embedding models, '
+        'you can use the `openai` optional group — `pip install "pydantic-ai-slim[openai]"`'
+    ) from _import_error
 
 if TYPE_CHECKING:
     from .cloudflare import CloudflareProvider

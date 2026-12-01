@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import os
-from functools import cached_property
-from typing import TYPE_CHECKING
 
 import httpx2
 
@@ -11,9 +9,6 @@ from pydantic_ai._http import AsyncHTTPClient, create_async_httpx2_client
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles.cloudflare import cloudflare_model_profile
 from pydantic_ai.providers import Provider, missing_api_key_error
-
-if TYPE_CHECKING:
-    from ._cloudflare_openai import CloudflareOpenAIProvider
 
 
 class CloudflareProvider(Provider[httpx2.AsyncClient]):
@@ -38,13 +33,6 @@ class CloudflareProvider(Provider[httpx2.AsyncClient]):
     def api_key(self) -> str:
         """The API token sent as a bearer token."""
         return self._api_key
-
-    @cached_property
-    def _openai_provider(self) -> CloudflareOpenAIProvider:
-        # Native decision/image requests do not require the optional OpenAI SDK.
-        from ._cloudflare_openai import CloudflareOpenAIProvider
-
-        return CloudflareOpenAIProvider(self)
 
     @staticmethod
     def model_profile(model_name: str) -> ModelProfile | None:

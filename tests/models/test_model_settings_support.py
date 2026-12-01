@@ -843,7 +843,7 @@ CASES = [
     ),
     Case(
         'CloudflareChatModel',
-        ('Cloudflare Chat Completions',),
+        ('Cloudflare',),
         http_probe(_cloudflare_chat),
         _needs(openai_available, 'openai'),
     ),
@@ -1217,7 +1217,7 @@ RETRY_CASES = [
     ),
     RetryCase('SystemOneModel', ('System One',), _system_one, (1, 1, 1), decision=True),
     RetryCase('CloudflareDecisionsModel', ('Cloudflare Decisions',), _cloudflare, (1, 1, 1), decision=True),
-    RetryCase('CloudflareChatModel', ('Cloudflare Chat Completions',), _cloudflare_chat, (3, 1, 2), marks=_OPENAI),
+    RetryCase('CloudflareChatModel', ('Cloudflare',), _cloudflare_chat, (3, 1, 2), marks=_OPENAI),
 ]
 """Every model reached over a mockable HTTP client.
 
