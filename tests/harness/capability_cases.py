@@ -1082,6 +1082,7 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(max_timers=5), cls(max_timers=10)),
         ),
         build=lambda _: Scheduler(),
+        calls=Calls((('list_timers', {}),), lambda _: Scheduler()),
     ),
     'Shell': CapabilityCase(
         Collides(

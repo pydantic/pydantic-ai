@@ -149,7 +149,7 @@ class Scheduler(AbstractCapability[AgentDepsT]):
         return _INSTRUCTIONS
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
-        return _SchedulerToolset(self, self._require_timers)
+        return _SchedulerToolset(self, self._require_timers, id=self.id)
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[object]:
         async with AsyncExitStack() as stack:
@@ -205,8 +205,10 @@ class Scheduler(AbstractCapability[AgentDepsT]):
 
 
 class _SchedulerToolset(FunctionToolset[AgentDepsT]):
-    def __init__(self, capability: Scheduler[AgentDepsT], get_timers: Callable[[], ScheduledTimers]) -> None:
-        super().__init__()
+    def __init__(
+        self, capability: Scheduler[AgentDepsT], get_timers: Callable[[], ScheduledTimers], *, id: str | None = None
+    ) -> None:
+        super().__init__(id=id)
         self.capability = capability
         self._get_timers = get_timers
         self.add_function(self.schedule_timer)
