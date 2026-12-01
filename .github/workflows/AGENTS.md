@@ -388,8 +388,10 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   and the gathered PR context, so the model can trace callers. The job validates the model's answer
   against its schema. As in douwebot, the job unwraps a Markdown code fence that ends the answer, then
   validates the JSON object that ends the answer, so prose before the object passes; text after the
-  object or the fence still fails. A rejected answer reruns the review on the next link of its chain, from scratch;
-  on the last link it fails the review. The check's `max_steps` and
+  object or the fence still fails. On a link other than the last, an answer that fails the schema first gets one
+  [correction turn](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan) in its own session. A rejected
+  answer reruns the review on the next link of its chain, from scratch; on the last link it fails the review. The
+  check's `max_steps` and
   `max_minutes` end a review as `INCOMPLETE`; the defaults are permissive starting values, to be
   tuned down from recorded runs. Token totals are recorded and never capped. With `LOGFIRE_TOKEN`
   set, OpenCode exports its own spans and logs over OTLP, and the runner exports one span per review
@@ -399,8 +401,8 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   tokens, its input, output and cache-read tokens, and its duration. A validated answer adds the
   outcome, the number of findings, and how many findings the review dropped as outside its files or
   changed lines. A review that
-  raised has the outcome `FAILED`, the exception's class name, such as `AnswerRejected` for a rejected answer, and an
-  error status. When the last
+  raised has the outcome `FAILED`, the exception's class name, and an error status. The class is `AnswerInvalid` for
+  an answer that failed the schema, and `AnswerRejected` for any other rejected answer. When the last
   run's process failed, the span adds the type, status and provider code of its stream's last
   `error` event, and whether the stream holds a `step_finish`. As each OpenCode run of the review
   ends, a run the chain moved past included, it exports a child
@@ -510,6 +512,19 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
   The job log says that model failed the run with that type, and names the link that restarts it.
 - A link other than the last served an answer the review rejects. The job log names the reason and the link that
   restarts the review. The last link's rejected answer fails the review.
+  - Before a link hands such a review on, an answer that fails the schema (`AnswerInvalid`) gets one correction turn.
+    `run_with_fallback` continues the run's OpenCode session with `opencode run --session`, in the same environment
+    and stream. The turn's message names only the rejection reason, and asks for the same review as only the JSON
+    object.
+  - The turn runs with what is left of the run's step budget: its config's `steps` is the budget minus the steps the
+    run took, because OpenCode 2.2.5 counts each new message's steps from 1. It also gets only the rest of the time
+    budget.
+  - The answer the turn returns is validated again. A valid one serves the review on that link. A rejected one hands
+    the review on. So does a turn whose OpenCode process exits non-zero: the job log and the run's span name its
+    error as for any failed run. A turn that reaches the time or step budget ends the review `INCOMPLETE`, as a first
+    run does.
+  - The turn's steps and tokens count toward its run's. Any other rejection, such as a stream that did not stop
+    normally, hands the review on without a turn. The job log says the turn started.
 
 The next link runs the whole run again from scratch, as its own `Attempt`. Each link runs a run at most once. Outside
 `PR Review Checks`, no caller passes `restart_errors`, so Go hands a run on only before its first step, and a
@@ -542,9 +557,11 @@ the code is one to six digits, a window name only when it is shaped like one, an
 integer. It never prints the error message or the rest of the response body, which can repeat the provider's response
 and, for a Go limit, names the Go workspace. When douwebot, `PR Review Checks` or threat detection rejects a run's
 stream or answer, the job log names the reason: a fixed message from `final_text` in
-`.github/scripts/douwebot_opencode_result.py`, the sorted validation error types, or the exception's class name. It
-never prints model text, because the answer can hold a private report. A Z.AI run sends Z.AI the same content a Go
-run sends Go. Start any new CI OpenCode run through `run_with_fallback`.
+`.github/scripts/douwebot_opencode_result.py`, the sorted validation error types, or the exception's class name. A
+`json_invalid` type adds the JSON parser's message, such as `trailing characters at line 40 column 1`, only when it is
+shaped like fixed text and a line and column. It never prints model text, because the answer can hold a private
+report. A Z.AI run sends Z.AI the same content a Go run sends Go. Start any new CI OpenCode run through
+`run_with_fallback`.
 
 With `LOGFIRE_TOKEN` set, `run_with_fallback` makes each run export OpenCode's spans and logs to Logfire over OTLP.
 douwebot's OpenCode fallback, `Category Classify`'s OpenCode fallback and `PR Review Checks` set the token. Each
@@ -562,7 +579,9 @@ provider that run different models, such as two OpenCode Go links of a configure
 `step_finish` events in the run's stream and the tokens they report,
 every kind summed as in `pr_review_checks.tokens`, as `opencode_fallback.steps` and `opencode_fallback.tokens`, a failed
 or handed-over run's included. A run that did not serve has an error status. A run whose answer `PR Review Checks`
-rejected before it handed the review on adds `opencode_fallback.rejected`. When the run's process failed, the span
+rejected before it handed the review on adds `opencode_fallback.rejected`. A run that took a correction turn adds
+`opencode_fallback.correction_turn`. A served run with it served the turn's answer, unless the review span's outcome is
+`INCOMPLETE` because the turn reached the time or step budget. When the run's process failed, the span
 adds the error type, status, provider code, Go usage window and retry-after the job log names, as
 `opencode_fallback.error_type`, `opencode_fallback.error_status`, `opencode_fallback.error_code`,
 `opencode_fallback.limit_name` and `opencode_fallback.retry_after_ms`, and whether the stream holds a `step_finish`, as
