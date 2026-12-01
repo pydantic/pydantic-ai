@@ -30,7 +30,7 @@ flowchart TB
 
 ## Usage
 
-`RepoContext` bundles three independently toggleable strategies so an agent can pick up ancestor rules, nested directory instructions, and repo assets beyond the top-level instruction file. Add it to an `Agent`'s `capabilities` alongside a workspace:
+`RepoContext` bundles three independently toggleable strategies so an agent can pick up nested directory instructions and repo assets beyond the top-level instruction file, and, with `walk_up`, ancestor rules. Add it to an `Agent`'s `capabilities` alongside a workspace:
 
 ```python
 from pydantic_ai import Agent
