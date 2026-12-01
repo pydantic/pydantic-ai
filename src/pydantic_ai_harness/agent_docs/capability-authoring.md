@@ -347,32 +347,35 @@ adds no spans because core's `Instrumentation` already covers the run, and
 would grow the trace without recording a decision. Write the reason down. An
 undocumented silence is indistinguishable from an oversight.
 
-The house pattern uses three methods of `ctx.telemetry`, the same ones a user writing their own
+The house pattern uses three methods of `ctx.instrumentation`, the same ones a user writing their own
 capability uses. They do nothing when the run isn't traced, so an uninstrumented run pays nothing.
 Every span carries `pydantic_ai.capability.id`, the id of the capability whose hook or tool called
-them, so don't add it yourself. Application code isn't a capability and gets a `UserError`: it uses
-`logfire.span` or its own tracer. Attribute keys are recorded as passed, never prefixed:
+them, and `pydantic_ai.capability.namespace`, its `capability_namespace`, so don't add either yourself.
+Declare `capability_namespace` on the capability class (a `ClassVar`, snake_case, shared by all its instances). Application code isn't a capability and gets a `UserError`: it uses
+`logfire.span` or its own tracer. Attribute keys are recorded as passed, never prefixed, and every key must start with
+`pydantic_ai.<namespace>.` or a standard OpenTelemetry namespace (`gen_ai.`, `error.`, `exception.`, `http.`,
+`url.`, `server.`, `file.`, `process.`): a key outside them raises a `UserError` at runtime.
 
 ```python
-# Work that takes time and can fail (a hypothetical `notes` capability).
-with ctx.telemetry.open_span(
-    'notes search', attributes={'notes.backend': backend}, content={'notes.query': query}
+# Work that takes time and can fail (a hypothetical `notes` capability, `capability_namespace = 'notes'`).
+with ctx.instrumentation.open_span(
+    'notes search', attributes={'pydantic_ai.notes.backend': backend}, content={'pydantic_ai.notes.query': query}
 ) as span:
     match = await store.search(query)
-    span.set_attribute('notes.matched', match is not None)
+    span.set_attribute('pydantic_ai.notes.matched', match is not None)
     if match is not None and ctx.trace_include_content:
         # Content found partway through the span.
-        span.set_attribute('notes.match_path', match.path)
+        span.set_attribute('pydantic_ai.notes.match_path', match.path)
 
 # A decision that changed the run's course (from `Guardrails`).
-ctx.telemetry.record_decision(
+ctx.instrumentation.record_decision(
     'guardrail blocked input',
-    attributes={'guardrail.direction': 'input', 'guardrail.action': 'block'},
-    content={'guardrail.message': message},
+    attributes={'pydantic_ai.guardrail.direction': 'input', 'pydantic_ai.guardrail.action': 'block'},
+    content={'pydantic_ai.guardrail.message': message},
 )
 
 # An attribute on the tool call's `execute_tool` span, from a tool hook or a tool body.
-ctx.telemetry.annotate_tool_call({'notes.truncated': True})
+ctx.instrumentation.annotate_tool_call({'pydantic_ai.notes.truncated': True})
 ```
 
 Where the tracer comes from:
@@ -392,17 +395,17 @@ Where the tracer comes from:
 
 What to record, and where:
 
-- Prefer an attribute on the tool call's span, through `ctx.telemetry.annotate_tool_call`. It writes to the
+- Prefer an attribute on the tool call's span, through `ctx.instrumentation.annotate_tool_call`. It writes to the
   call's `execute_tool` span while `Instrumentation` has it open for that call: in `before_tool_execute`,
   `after_tool_execute`, a `wrap_tool_execute` inside `Instrumentation`, a tool's body and a toolset's
   `call_tool`. Everywhere else, such as `for_run`, `before_run`, `wrap_run`, `before_tool_validate`, or
   a task that outlives the call, it does nothing, and it never hands out the span. Don't call
   `opentelemetry.trace.get_current_span()` directly: in an uninstrumented run it returns whatever span
   the application has open, such as its request span.
-- A durable-unit context that did not carry the tracer makes every `ctx.telemetry` method a no-op: the unit
+- A durable-unit context that did not carry the tracer makes every `ctx.instrumentation` method a no-op: the unit
   is untraced. A unit that carries no capability, such as a tool in a Temporal activity, records its spans
   without `pydantic_ai.capability.id` rather than raising.
-- Give a decision its own `ctx.telemetry.record_decision` when there's no span to put it on, when one span can see
+- Give a decision its own `ctx.instrumentation.record_decision` when there's no span to put it on, when one span can see
   several decisions (guards in a chain), or when operators should find it by name across capabilities
   (`guardrail blocked input`, `spend budget exhausted`). It is a span that ends at once.
 - Open a span for work with its own duration, and give slow setup, such as starting a sandbox or a
@@ -420,14 +423,14 @@ Content:
   onto a span only `if ctx.trace_include_content`. A trace has a wider audience than the application
   that produced it.
 - Never put content in a span's name or in `logfire.msg`. Logfire does not scrub `logfire.msg`.
-- `ctx.telemetry.open_span` sets `error.type` on an uncaught error. It records the error's message only when the run
+- `ctx.instrumentation.open_span` sets `error.type` on an uncaught error. It records the error's message only when the run
   captures content, because an exception message can quote content. A cancellation is not an error, and
   neither is a deferral, an approval request, a skip or a retry (`CallDeferred`, `ApprovalRequired`,
   `SkipToolValidation`, `SkipToolExecution`, `SkipModelRequest`, `RetryModelRequest`): they leave the
   status unset and set `pydantic_ai.control_flow` to the exception's class name. For an exception that
   is an expected answer, such as a `FileNotFoundError` from an existence check, catch it inside the span
   and record the outcome as an attribute.
-- Raised means failed: let the exception reach `ctx.telemetry.open_span`, which sets ERROR and `error.type`. A failure
+- Raised means failed: let the exception reach `ctx.instrumentation.open_span`, which sets ERROR and `error.type`. A failure
   the capability turns into something the model reads, such as a timeout reported as a tool result,
   leaves the status unset and records `pydantic_ai.<name>.outcome`. Never set `error.type` yourself, and
   never on a span whose status is unset.
@@ -442,18 +445,18 @@ Content:
 
 Names:
 
-- Keep span names low-cardinality, starting with the capability's telemetry name and saying what
+- Keep span names low-cardinality, starting with the capability's namespace and saying what
   happened (`guardrail blocked input`, `spend budget exhausted`). The variable part is an attribute:
   one span with `compaction.strategy`, not one span name per strategy. The one variable part allowed
   is a trailing tool name on a span that mirrors core's `execute_tool {tool_name}`, with the name also
   in `gen_ai.tool.name`. Some existing names (`memory.write`, `repair_tool_arguments`, `loop detected`,
   `compact_messages`) don't follow this; they stay, since dashboards filter on them.
-- Name attributes `pydantic_ai.<name>.*`, where `<name>` is the capability's telemetry name, chosen
-  once and not necessarily the package (`pydantic_ai.guardrail.action` for `guardrails`,
+- Name attributes `pydantic_ai.<namespace>.*`, where `<namespace>` is the capability's `capability_namespace`,
+  chosen once and not necessarily the package (`pydantic_ai.guardrail.action` for `guardrails`,
   `pydantic_ai.artifact_scan.threats` for `artifact_scanning`). OpenTelemetry's naming guidance reserves
   bare top-level namespaces for the conventions themselves, and some (`browser.*`) are already taken.
-  A capability adding an attribute to core's `execute_tool` span uses the same `pydantic_ai.<name>.*`
-  prefix.
+  A capability adding an attribute to core's `execute_tool` span uses the same `pydantic_ai.<namespace>.*`
+  prefix. `open_span`, `record_decision` and `annotate_tool_call` enforce it for both `attributes` and `content`.
 - Reuse an OpenTelemetry semantic-convention attribute where one fits (`gen_ai.conversation.compacted`,
   `process.exit.code`) instead of coining a new name. A span about one tool call names it with
   `gen_ai.tool.name` and `gen_ai.tool.call.id`, never a capability-specific spelling. Its arguments stay

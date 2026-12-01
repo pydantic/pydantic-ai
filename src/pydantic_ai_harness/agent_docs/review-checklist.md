@@ -24,7 +24,7 @@ Verify that the PR links an issue.
   runtime behavior.
 - The change states what it emits to OpenTelemetry. A decision point an operator
   needs (a refusal, a budget stop, a rewritten history) carries a span from
-  `ctx.telemetry.record_decision` or `ctx.telemetry.open_span`, not from
+  `ctx.instrumentation.record_decision` or `ctx.instrumentation.open_span`, not from
   `ctx.tracer` directly; emitting nothing is documented with its reason. See
   `capability-authoring.md` "Telemetry".
 - Capability ordering is justified when present.

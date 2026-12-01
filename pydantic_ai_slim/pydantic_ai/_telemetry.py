@@ -1,6 +1,6 @@
 """Spans on a run's tracer that record content only when the run allows it.
 
-Public as `RunContext.telemetry`, a `RunTelemetry`, for capabilities.
+Public as `RunContext.instrumentation`, a `RunInstrumentation`, for capabilities.
 """
 
 from __future__ import annotations as _annotations
@@ -27,8 +27,9 @@ from .exceptions import (
 
 if TYPE_CHECKING:
     from ._run_context import RunContext
+    from .capabilities.abstract import AbstractCapability
 
-__all__ = ('RunTelemetry', 'bind_tool_call_span')
+__all__ = ('RunInstrumentation', 'bind_tool_call_span')
 
 # Raised to defer, skip, retry or replace a call, not because it failed.
 _CONTROL_FLOW = (
@@ -67,7 +68,7 @@ _bound_tool_call: ContextVar[_BoundToolCall | None] = ContextVar('pydantic_ai.bo
 
 @contextmanager
 def bind_tool_call_span(span: Span, *, run_id: str | None) -> Generator[None]:
-    """Make `span` what `RunTelemetry.annotate_tool_call` writes to for this run's tool call, for the span's lifetime."""
+    """Make `span` what `RunInstrumentation.annotate_tool_call` writes to for this run's tool call, for the span's lifetime."""
     token = _bound_tool_call.set(_BoundToolCall(span, run_id))
     try:
         yield
@@ -134,10 +135,49 @@ def _with_content(
 
 
 _CAPABILITY_ID_ATTR = 'pydantic_ai.capability.id'
+_CAPABILITY_NAMESPACE_ATTR = 'pydantic_ai.capability.namespace'
+_STANDARD_PREFIXES = ('gen_ai.', 'error.', 'exception.', 'http.', 'url.', 'server.', 'file.', 'process.')
+"""OpenTelemetry namespaces any capability may use for the attributes they define."""
+_FIRST_PARTY_PACKAGES = ('pydantic_ai', 'pydantic_ai_harness')
 
 
-class RunTelemetry:
-    """What a capability adds to the run's trace, through [`RunContext.telemetry`][pydantic_ai.tools.RunContext.telemetry].
+def _is_first_party(capability_type: type) -> bool:
+    module = capability_type.__module__
+    return any(module == package or module.startswith(f'{package}.') for package in _FIRST_PARTY_PACKAGES)
+
+
+def _allowed_prefixes(capability_type: type[AbstractCapability[Any]]) -> tuple[str, ...]:
+    namespace = capability_type.capability_namespace
+    if namespace is None:
+        return _STANDARD_PREFIXES
+    own = f'pydantic_ai.{namespace}.' if _is_first_party(capability_type) else f'{namespace}.'
+    return (own, *_STANDARD_PREFIXES)
+
+
+def _check_keys(
+    capability: AbstractCapability[Any],
+    attributes: Mapping[str, AttributeValue] | None,
+    content: Mapping[str, AttributeValue] | None,
+) -> None:
+    """Raise `UserError` if a key of `attributes` or `content` is outside the capability's namespace."""
+    capability_type = type(capability)
+    allowed = _allowed_prefixes(capability_type)
+    bad = sorted(key for key in (*(attributes or {}), *(content or {})) if not key.startswith(allowed))
+    if bad:
+        listed = ', '.join(f'`{key}`' for key in bad)
+        allowed_listed = ', '.join(f'`{prefix}*`' for prefix in allowed)
+        hint = (
+            ''
+            if capability_type.capability_namespace is not None
+            else f' Set `capability_namespace` on `{capability_type.__name__}` to use attributes of its own.'
+        )
+        raise UserError(
+            f'`{capability_type.__name__}` can only record attributes named {allowed_listed}, not {listed}.{hint}'
+        )
+
+
+class RunInstrumentation:
+    """What a capability adds to the run's trace, through [`RunContext.instrumentation`][pydantic_ai.tools.RunContext.instrumentation].
 
     These are for capabilities: from a capability hook, a tool a capability contributes, or its `for_run`. Every
     span and decision carries `pydantic_ai.capability.id`, the run's id for the capability using the context, so a
@@ -146,8 +186,12 @@ class RunTelemetry:
     id: in a capability's `for_run` when it has no explicit `id`, as its run id comes later, and inside a durable
     unit that carries no capability, such as a tool running in a Temporal activity.
 
-    Attribute names are recorded as passed, not prefixed, so put your own in your own namespace, such as
-    `acme.no_deletes.*`. Meant for tool and model request hooks and `before_run`: `for_run` runs before the run's
+    Attribute names are recorded as passed, not prefixed, so put your own in the capability's own namespace: declare
+    [`capability_namespace`][pydantic_ai.capabilities.AbstractCapability.capability_namespace] on the class (such as
+    `'acme.no_deletes'`) and start every key of `attributes` and `content` with `acme.no_deletes.`, or, for a
+    capability in `pydantic_ai` or `pydantic_ai_harness`, with `pydantic_ai.<namespace>.`. Standard OpenTelemetry
+    namespaces (`gen_ai.`, `error.`, `exception.`, `http.`, `url.`, `server.`, `file.`, `process.`) are also allowed;
+    any other key raises a `UserError`. The namespace is stamped as `pydantic_ai.capability.namespace`. Meant for tool and model request hooks and `before_run`: `for_run` runs before the run's
     tracing settings are final, so a span from there can use a tracer or content setting the run then drops.
 
     Nothing is recorded when the run isn't traced. `attributes` are always recorded; `content`, which can quote what
@@ -159,7 +203,10 @@ class RunTelemetry:
     def __init__(self, ctx: RunContext[Any], /) -> None:
         self._ctx = ctx
 
-    def _capability_attributes(self) -> dict[str, AttributeValue]:
+    def _checked_capability_attributes(
+        self, attributes: Mapping[str, AttributeValue] | None, content: Mapping[str, AttributeValue] | None
+    ) -> dict[str, AttributeValue]:
+        """The attributes that name the capability on every span, after checking that the keys recorded are its own."""
         ctx = self._ctx
         from .durable_exec._run_context import DurableRunContext
 
@@ -167,16 +214,24 @@ class RunTelemetry:
             # The registry of capabilities doesn't cross a durable boundary, so only a capability the engine named
             # on the context (a durable operation's) can be attributed, by its own id.
             capability = ctx.__dict__.get('_capability')
-            return {} if capability is None or capability.id is None else {_CAPABILITY_ID_ATTR: capability.id}
-        if (capability_id := ctx._calling_capability_id()) is None:  # pyright: ignore[reportPrivateUsage]
+            if capability is None or capability.id is None:
+                return {}
+            capability_id = capability.id
+        elif (capability_id := ctx._calling_capability_id()) is None:  # pyright: ignore[reportPrivateUsage]
             if ctx._capability is not None:  # pyright: ignore[reportPrivateUsage]
                 # A capability's `for_run`: a capability without an explicit `id` gets its run id only after it.
                 return {}
             raise UserError(
-                '`RunContext.telemetry` is for capabilities: call it from a capability hook, a tool a capability '
+                '`RunContext.instrumentation` is for capabilities: call it from a capability hook, a tool a capability '
                 'contributes, or its `for_run`. Application code should use `logfire.span` or its own tracer.'
             )
-        return {_CAPABILITY_ID_ATTR: capability_id}
+        else:
+            capability = ctx._capability or ctx.capabilities[capability_id]  # pyright: ignore[reportPrivateUsage]
+        _check_keys(capability, attributes, content)
+        stamped: dict[str, AttributeValue] = {_CAPABILITY_ID_ATTR: capability_id}
+        if (namespace := type(capability).capability_namespace) is not None:
+            stamped[_CAPABILITY_NAMESPACE_ATTR] = namespace
+        return stamped
 
     @contextmanager
     def open_span(
@@ -200,9 +255,10 @@ class RunTelemetry:
         Temporal workflow, from `wrap_run` on, a span that covered only replayed work is not exported again.
 
         Raises:
-            UserError: If the context isn't a capability's.
+            UserError: If the context isn't a capability's, or a key of `attributes` or `content` is outside the
+                capability's namespace.
         """
-        capability_attributes = self._capability_attributes()
+        capability_attributes = self._checked_capability_attributes(attributes, content)
         with _open_span(
             _traced_run_of(self._ctx),
             name,
@@ -227,9 +283,10 @@ class RunTelemetry:
         decision made again during replay is not exported again.
 
         Raises:
-            UserError: If the context isn't a capability's.
+            UserError: If the context isn't a capability's, or a key of `attributes` or `content` is outside the
+                capability's namespace.
         """
-        capability_attributes = self._capability_attributes()
+        capability_attributes = self._checked_capability_attributes(attributes, content)
         if (traced_run := _traced_run_of(self._ctx)) is not None:
             with start_as_current_span(
                 traced_run.tracer,
@@ -254,9 +311,10 @@ class RunTelemetry:
         key. The span itself is never handed out.
 
         Raises:
-            UserError: If the context isn't a capability's.
+            UserError: If the context isn't a capability's, or a key of `attributes` or `content` is outside the
+                capability's namespace.
         """
-        self._capability_attributes()
+        self._checked_capability_attributes(attributes, content)
         span = _tool_call_span_of(self._ctx)
         if span is not INVALID_SPAN:
             span.set_attributes(dict(_with_content(self._ctx.trace_include_content, attributes, content) or {}))

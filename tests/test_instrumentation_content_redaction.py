@@ -1387,10 +1387,10 @@ async def test_no_content_reaches_telemetry_from_a_lowered_capabilitys_instructi
 
 def _record_with_a_context(ctx: RunContext[None]) -> str:
     """What a tool records with the `ctx` helpers, including on its tool call's span."""
-    with ctx.telemetry.open_span('example span', content={'example.first': SECRETS['helper_content']}):
+    with ctx.instrumentation.open_span('example span', content={'example.first': SECRETS['helper_content']}):
         pass
-    ctx.telemetry.annotate_tool_call({}, content={'example.later': SECRETS['helper_content']})
-    ctx.telemetry.record_decision('example decision', content={'example.reason': SECRETS['decision_content']})
+    ctx.instrumentation.annotate_tool_call({}, content={'example.later': SECRETS['helper_content']})
+    ctx.instrumentation.record_decision('example decision', content={'example.reason': SECRETS['decision_content']})
     return 'done'
 
 
@@ -1405,6 +1405,8 @@ async def test_no_content_reaches_telemetry_from_the_ctx_helpers(
     @dataclass
     class Lookup(AbstractCapability[None]):
         """A capability's tool: the helpers are for capabilities."""
+
+        capability_namespace = 'example'
 
         def get_toolset(self) -> FunctionToolset[None]:
             return FunctionToolset([lookup])

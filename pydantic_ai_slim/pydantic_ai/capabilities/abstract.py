@@ -359,6 +359,17 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return False
 
+    capability_namespace: ClassVar[str | None] = None
+    """The capability's stable namespace: snake_case, and dotted if it needs levels, such as `acme.no_deletes`.
+
+    Shared by all instances of the class, and separate from the per-instance [`id`][pydantic_ai.capabilities.AbstractCapability.id].
+    It is stamped on the spans the capability records through
+    [`RunContext.instrumentation`][pydantic_ai.tools.RunContext.instrumentation] as `pydantic_ai.capability.namespace`,
+    and is the namespace the capability's own trace attributes, events and parts should use. Those attributes must
+    start with `pydantic_ai.<namespace>.` for a capability that ships in Pydantic AI or the Pydantic AI Harness,
+    and with `<namespace>.` for any other.
+    """
+
     _: KW_ONLY
 
     id: str | None = None

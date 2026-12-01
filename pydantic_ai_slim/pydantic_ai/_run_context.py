@@ -38,7 +38,7 @@ from ._enqueue import (
     set_pending_priority,
     stamp_capability_parts,
 )
-from ._telemetry import RunTelemetry
+from ._telemetry import RunInstrumentation
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import UserError
 
@@ -596,13 +596,13 @@ class RunContext(Generic[RunContextAgentDepsT]):
     """
 
     @property
-    def telemetry(self) -> RunTelemetry:
+    def instrumentation(self) -> RunInstrumentation:
         """What a capability adds to the run's trace: spans, decisions and attributes on the tool call's span.
 
         For capabilities only, so every span carries the capability's `pydantic_ai.capability.id`; application code
-        should use `logfire.span` or its own tracer. See [`RunTelemetry`][pydantic_ai.tools.RunTelemetry].
+        should use `logfire.span` or its own tracer. See [`RunInstrumentation`][pydantic_ai.tools.RunInstrumentation].
         """
-        return RunTelemetry(self)
+        return RunInstrumentation(self)
 
     @property
     def model_id(self) -> str | None:
