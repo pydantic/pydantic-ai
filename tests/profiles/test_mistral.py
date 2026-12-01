@@ -59,6 +59,7 @@ def test_glm_5_3_models(model_name: str):
 
     It also accepts `'max'`, which the pinned `mistralai` can't send. Only the native provider says so: the shared
     profile is also used by other providers that serve GLM-5.3, where these efforts weren't checked.
+    A unit test: a profile resolves without a request; `test_thinking_wire_contract.py` records each id against the API.
     """
     profile = MistralProvider.model_profile(model_name)
     assert profile.get('supports_thinking') is True
@@ -71,6 +72,7 @@ def test_deepseek_v4_1_flash():
     """DeepSeek V4.1 Flash on Mistral reasons only when asked to, and accepts `'none'` to keep it off.
 
     It also accepts `'max'`, which the pinned `mistralai` can't send.
+    A unit test: a profile resolves without a request; `test_thinking_wire_contract.py` records this id against the API.
     """
     profile = MistralProvider.model_profile('deepseek-v4-1-flash-1017')
     assert profile.get('supports_thinking') is True
@@ -143,7 +145,11 @@ def test_tool_call_id_length(model_name: str):
 
 @pytest.mark.parametrize('model_name', ['zai-glm-5-3', 'zai-glm-5', 'zai-glm-latest', 'glm-5-latest'])
 def test_zai_glm_5_3_inlines_defs_for_tool_schemas(model_name: str):
-    """GLM-5.3 nested tool schemas must not use `$defs` references, under its alias ids on Mistral's API too."""
+    """GLM-5.3 nested tool schemas must not use `$defs` references, under its alias ids on Mistral's API too.
+
+    A unit test: a profile resolves without a request; `test_mistral_glm_5_3_alias_gets_nested_tool_args_as_objects`
+    records one alias against the API.
+    """
     assert mistral_model_profile(model_name).get('json_schema_transformer') == InlineDefsJsonSchemaTransformer
     assert MistralProvider.model_profile(model_name).get('json_schema_transformer') == InlineDefsJsonSchemaTransformer
 
@@ -170,6 +176,8 @@ def test_text_only_models_take_no_images(model_name: str):
 
     Only the native provider says so: the shared profile is also used by other providers that serve some of
     these models, where the rejection wasn't checked.
+    A unit test: a profile resolves without a request; `test_mistral_text_only_model_gets_a_note_for_a_tool_image`
+    records one of these models against the API.
     """
     assert MistralProvider.model_profile(model_name).get('supports_image_input') is False
     assert 'supports_image_input' not in mistral_model_profile(model_name)
@@ -187,5 +195,9 @@ def test_text_only_models_take_no_images(model_name: str):
     ],
 )
 def test_vision_models_take_images(model_name: str):
-    """Models that read images on Mistral's API, GLM-5.3 Flash included, keep the default."""
+    """Models that read images on Mistral's API, GLM-5.3 Flash included, keep the default.
+
+    A unit test: a profile resolves without a request; `test_mistral_tool_result_tags_name_the_rewritten_tool_call_id`
+    records one of these models against the API.
+    """
     assert 'supports_image_input' not in MistralProvider.model_profile(model_name)

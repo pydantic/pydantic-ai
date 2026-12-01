@@ -294,7 +294,10 @@ def test_init():
 
 
 def test_json_mode_schema_prompt_is_deprecated():
-    """`json_mode_schema_prompt` has no effect, so passing it warns and leaving it out doesn't."""
+    """`json_mode_schema_prompt` has no effect, so passing it warns and leaving it out doesn't.
+
+    A unit test: the warning fires when the model is built, before any request a cassette could record.
+    """
     provider = MistralProvider(api_key='foobar')
     with warnings.catch_warnings():
         warnings.simplefilter('error')
@@ -311,7 +314,10 @@ def test_json_mode_schema_prompt_is_deprecated():
 
 
 def test_json_mode_schema_prompt_attribute_is_deprecated():
-    """The `json_mode_schema_prompt` attribute keeps its value until v3, and warns on every read and write."""
+    """The `json_mode_schema_prompt` attribute keeps its value until v3, and warns on every read and write.
+
+    A unit test: reading and setting an attribute sends no request a cassette could record.
+    """
     provider = MistralProvider(api_key='foobar')
     m = MistralModel('mistral-small-latest', provider=provider)
     deprecation = r'`json_mode_schema_prompt` is deprecated and will be removed in v3, as it has no effect\.'
@@ -325,6 +331,10 @@ def test_json_mode_schema_prompt_attribute_is_deprecated():
 
 
 def test_json_type_mappings_are_deprecated_and_keep_their_values():
+    """`VALID_JSON_TYPE_MAPPING` and `SIMPLE_JSON_TYPE_MAPPING` keep their values until v3, and warn when read.
+
+    A unit test: reading a module attribute sends no request a cassette could record.
+    """
     with pytest.warns(
         PydanticAIDeprecationWarning,
         match=r'`VALID_JSON_TYPE_MAPPING` is deprecated and will be removed in v3, as Pydantic AI no longer uses it\. '
