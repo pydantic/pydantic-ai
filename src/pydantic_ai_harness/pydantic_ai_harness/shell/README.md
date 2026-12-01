@@ -362,7 +362,9 @@ one only ever narrows: `Shell(allowed_commands=['pytest'])` beside `Coder()` res
 - `env` and `secret_env` keys add up, and one key given two values raises.
 
 To keep two apart, give the second its own `id`, as in `Shell(id='background_shell', tools=['start_command',
-'check_command'])`. Wrapping one in `PrefixTools` doesn't: the wrapper keeps the id. Two instances also raise when
+'check_command'])` beside `Coder()`, whose `Shell` registers only `shell`. Beside a plain `Shell()`, which registers
+those tools too, the second also needs tools the first doesn't register, or `prefix_tools`, so the names don't collide.
+Wrapping one in `PrefixTools` doesn't keep two apart on its own: the wrapper keeps the id. Two instances also raise when
 they load at different times, such as one inside a deferred capability beside an always-on one. A `Shell` passed to
 `agent.run(capabilities=[...])` replaces the agent's whole instead of combining with it.
 

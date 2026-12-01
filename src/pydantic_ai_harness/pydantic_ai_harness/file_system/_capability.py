@@ -229,14 +229,19 @@ class FileSystem(RecordsStated, AbstractCapability[AgentDepsT]):
                 'list, or give each `FileSystem` its own `id` to keep them apart.'
             )
         tools = intersection(
-            cls._stated_values(file_systems, 'tools'), owner='FileSystem', field='tools', empty_means_all=False
+            cls._stated_values(file_systems, 'tools', lambda fs: fs.tools),
+            owner='FileSystem',
+            field='tools',
+            empty_means_all=False,
         )
         root_dir = _innermost_root([fs.root_dir for fs in file_systems])
         # The default read-only patterns match at any depth, so only stated ones are tied to their root.
         patterned = [
             fs.root_dir
             for fs in file_systems
-            if fs.allowed_patterns or fs.denied_patterns or any(cls._stated_values([fs], 'read_only_patterns'))
+            if fs.allowed_patterns
+            or fs.denied_patterns
+            or any(cls._stated_values([fs], 'read_only_patterns', lambda stated: stated.read_only_patterns))
         ]
         _require_patterns_on_their_root(patterned, root_dir)
         merged = replace(
@@ -246,12 +251,12 @@ class FileSystem(RecordsStated, AbstractCapability[AgentDepsT]):
             allowed_patterns=allowed[0] if allowed else [],
             denied_patterns=union(fs.denied_patterns for fs in file_systems),
             read_only_patterns=union(fs.read_only_patterns for fs in file_systems),
-            max_read_lines=cls._smallest(file_systems, 'max_read_lines'),
-            max_read_chars=cls._smallest(file_systems, 'max_read_chars'),
-            max_image_side=cls._smallest(file_systems, 'max_image_side'),
-            max_list_results=cls._smallest(file_systems, 'max_list_results'),
-            max_search_results=cls._smallest(file_systems, 'max_search_results'),
-            max_find_results=cls._smallest(file_systems, 'max_find_results'),
+            max_read_lines=cls._smallest(file_systems, 'max_read_lines', lambda fs: fs.max_read_lines),
+            max_read_chars=cls._smallest(file_systems, 'max_read_chars', lambda fs: fs.max_read_chars),
+            max_image_side=cls._smallest(file_systems, 'max_image_side', lambda fs: fs.max_image_side),
+            max_list_results=cls._smallest(file_systems, 'max_list_results', lambda fs: fs.max_list_results),
+            max_search_results=cls._smallest(file_systems, 'max_search_results', lambda fs: fs.max_search_results),
+            max_find_results=cls._smallest(file_systems, 'max_find_results', lambda fs: fs.max_find_results),
             read_only=any(fs.read_only for fs in file_systems),
             content_hashes=all(fs.content_hashes for fs in file_systems),
             tools=DEFAULT_TOOL_NAMES if tools is None else tools,

@@ -16,13 +16,15 @@ from __future__ import annotations
 
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import Field
-from typing import Any, ClassVar, Self, TypeVar
+from typing import Any, ClassVar, Self, TypeVar, overload
 
 from pydantic_ai.exceptions import UserError
 
 T = TypeVar('T')
 K = TypeVar('K', bound=Hashable)
 V = TypeVar('V')
+N = TypeVar('N', int, float)
+R = TypeVar('R', bound='RecordsStated')
 
 
 class RecordsStated:
@@ -55,19 +57,31 @@ class RecordsStated:
         if name in self.__dataclass_fields__ and self.__dict__.get('_constructed'):
             object.__setattr__(self, '_stated', self._stated | {name})
 
+    @staticmethod
+    def _stated_values(capabilities: Iterable[R], name: str, get: Callable[[R], T]) -> list[T]:
+        """The values `get` reads of field `name`, from those of `capabilities` that were passed it, in order.
+
+        The record is keyed by the field's name, and `get` reads the field itself, so the value keeps its type.
+        """
+        return [get(capability) for capability in capabilities if name in capability._stated]
+
+    @overload
     @classmethod
-    def _stated_values(cls, capabilities: Iterable[RecordsStated], name: str) -> list[Any]:
-        """The values of field `name` that `capabilities` were passed, in order."""
-        return [getattr(capability, name) for capability in capabilities if name in capability._stated]
+    def _smallest(cls, capabilities: Sequence[R], name: str, get: Callable[[R], N]) -> N: ...
+
+    @overload
+    @classmethod
+    def _smallest(cls, capabilities: Sequence[R], name: str, get: Callable[[R], N | None]) -> N | None: ...
 
     @classmethod
-    def _smallest(cls, capabilities: Sequence[RecordsStated], name: str) -> Any:
+    def _smallest(cls, capabilities: Sequence[R], name: str, get: Callable[[R], N | None]) -> N | None:
         """The smallest stated value of field `name`, `None` meaning unbounded; the class default when none is."""
-        given = cls._stated_values(capabilities, name)
+        given = cls._stated_values(capabilities, name, get)
         bounded = [value for value in given if value is not None]
         if bounded:
             return min(bounded)
-        return None if given else cls.__dataclass_fields__[name].default
+        default: N | None = cls.__dataclass_fields__[name].default
+        return None if given else default
 
 
 C = TypeVar('C', bound=RecordsStated)

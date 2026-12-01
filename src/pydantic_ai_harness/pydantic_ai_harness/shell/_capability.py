@@ -189,17 +189,22 @@ class Shell(RecordsStated, AbstractCapability[AgentDepsT]):
         shells = [capability for capability in capabilities if isinstance(capability, Shell)]
         assert len(shells) == len(capabilities)
         allowed, denied = _combined_commands(shells)
-        tools = intersection(cls._stated_values(shells, 'tools'), owner='Shell', field='tools', empty_means_all=False)
+        tools = intersection(
+            cls._stated_values(shells, 'tools', lambda shell: shell.tools),
+            owner='Shell',
+            field='tools',
+            empty_means_all=False,
+        )
         merged = replace(
             shells[-1],
             cwd=None,
             allowed_commands=allowed or [],
             denied_commands=denied,
             denied_operators=union(shell.denied_operators for shell in shells),
-            default_timeout=cls._smallest(shells, 'default_timeout'),
-            max_output_chars=cls._smallest(shells, 'max_output_chars'),
-            max_file_bytes=cls._smallest(shells, 'max_file_bytes'),
-            max_log_bytes=cls._smallest(shells, 'max_log_bytes'),
+            default_timeout=cls._smallest(shells, 'default_timeout', lambda shell: shell.default_timeout),
+            max_output_chars=cls._smallest(shells, 'max_output_chars', lambda shell: shell.max_output_chars),
+            max_file_bytes=cls._smallest(shells, 'max_file_bytes', lambda shell: shell.max_file_bytes),
+            max_log_bytes=cls._smallest(shells, 'max_log_bytes', lambda shell: shell.max_log_bytes),
             persist_cwd=any(shell.persist_cwd for shell in shells),
             allow_interactive=all(shell.allow_interactive for shell in shells),
             env=merged_mapping((shell.env for shell in shells), owner='Shell', field='env'),
@@ -285,7 +290,9 @@ def _require_supported_by_the_persistent_tool(shell: Shell[Any]) -> None:
     """Refuse a combined `Shell` keeping the persistent `shell` tool with an option that tool can't apply."""
     if PERSISTENT_TOOL_NAME not in shell.tools:
         return
-    unsupported = [name for name in ('max_file_bytes', 'persist_cwd') if getattr(shell, name)]
+    unsupported = [
+        name for name, used in (('max_file_bytes', shell.max_file_bytes), ('persist_cwd', shell.persist_cwd)) if used
+    ]
     if unsupported:
         raise UserError(
             f'These `Shell` capabilities share an id and keep the persistent `shell` tool (as `Coder` '
