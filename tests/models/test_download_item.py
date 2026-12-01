@@ -282,11 +282,16 @@ async def test_image_generation_downloads_share_one_total_per_request(monkeypatc
                 await _download_item(DocumentUrl(url=f'https://93.184.215.14/doc{i}.txt'), data_format='bytes')
             raise NotImplementedError
 
-    with (
-        patch('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560),
-        pytest.raises(ValueError, match='exceed the total of 2560 bytes'),
-    ):
-        await DownloadingImageModel().generate('draw')
+    class InheritingImageModel(DownloadingImageModel):
+        """A subclass that inherits `generate` keeps its parent's budget, without wrapping it twice."""
+
+    for model in (DownloadingImageModel(), InheritingImageModel()):
+        with (
+            patch('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560),
+            pytest.raises(ValueError, match='exceed the total of 2560 bytes'),
+        ):
+            await model.generate('draw')
+    assert InheritingImageModel.generate is DownloadingImageModel.generate
 
 
 async def test_concurrent_downloads_in_a_model_request_share_one_total(monkeypatch: pytest.MonkeyPatch) -> None:
