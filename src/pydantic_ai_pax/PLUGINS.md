@@ -3545,6 +3545,15 @@ A `SettingsMenu` (from `pydantic_ai_pax.plugins.menus`) has:
   value must stay hidden `secret=True`.
   `apply` and `reset` save the change with `self.host.save_settings(model)` as the
   user makes it and return a line to show.
+
+  For a Pydantic settings model, use `ModelFieldSource` (from `pydantic_ai_pax.plugins`
+  or `pydantic_ai_pax.plugins.menus`) instead of writing a `FieldSource` by hand:
+  `ModelFieldSource(self.host, MySettings, title='My Plugin', rows=...)` reads and
+  saves through `host.settings` and `host.save_settings`, formats `current`, validates
+  typed text in `problem`, coerces `bool` and JSON fields from the model's field types,
+  and implements `apply` and `reset`. Pass `rows` as a sequence or a zero-argument
+  callable, or subclass `ModelFieldSource[MySettings]` and override `rows`, `current`,
+  `parse`, `updated`, `apply`, `reset`, or `save` for custom rows.
 - `actions`, for rows that need more than one value typed or picked, such as
   choosing a `/keys` entry or signing in: the row's key maps to an async function
   that takes a `Dialogs`, asks through it, saves, and returns the lines to show.
@@ -3576,13 +3585,25 @@ A `FieldRow` with an action may set `button`, what the web UI's button for it sa
 `host.command_menu`'s actions, needs `view` and `text`'s `multiline` too.
 
 ```python
-from pydantic_ai_pax.plugins.menus import Dialogs, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
+
+_ROWS = (
+    FieldRow(key='sound', label='Sound', description='Alert sound.', default='bell'),
+    FieldRow(
+        key='enabled',
+        label='Enabled',
+        description='Play sound on completion.',
+        default='true',
+        choices=('true', 'false'),
+        allow_custom=False,
+    ),
+)
 
 
 class Notify(Plugin[NotifySettings]):
     def settings_menu(self) -> SettingsMenu:
-        # `NotifySource` is your `FieldSource`: rows, current values, validation, apply, and reset.
-        return SettingsMenu(source=NotifySource(self.host), actions={'sound': self._pick_sound})
+        source = ModelFieldSource(self.host, NotifySettings, title='Notify', rows=_ROWS)
+        return SettingsMenu(source=source, actions={'sound': self._pick_sound})
 
     async def _pick_sound(self, dialogs: Dialogs) -> list[str]:
         sound = await dialogs.choose(

@@ -54,7 +54,7 @@ what exists once on the first and what each session has on the second (see "Per 
 | `plugins/compatibility.py` | the compatibility matrix: which plugins another plugin already includes |
 | `ui/menus/plugin_menu.py` | the `/plugins` full-screen menu (`PluginMenu` plus its runner) |
 | `ui/menus/slash_search.py` | `slash_search`: plain-letter hotkeys plus `/` to search, for any termflow menu |
-| `plugins/menus.py` | a declared settings menu: `FieldRow`, `FieldSource`, `SettingsMenu` (rows, actions, and the menus rows open), `CloseMenu` (an action's messages that also close its menu), `Option`, and the `Dialogs` protocol its actions ask through |
+| `plugins/menus.py` | a declared settings menu: `FieldRow`, `FieldSource`, `ModelFieldSource` (Pydantic-backed `FieldSource` over `PluginHost`), `SettingsMenu` (rows, actions, and the menus rows open), `CloseMenu` (an action's messages that also close its menu), `Option`, and the `Dialogs` protocol its actions ask through |
 | `plugins/describe.py` | a plugin's description from its docstring, parsed with `ast`, never imported |
 | `plugins/git.py` | Git installation for `/plugins add GIT_URL`, with checkout rollback until its declaration is saved |
 | `runtime/processes.py` | process-tree cleanup shared by shell passthrough and Git cloning |

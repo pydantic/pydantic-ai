@@ -28,9 +28,8 @@ from pydantic_ai_pax.config.credential_store import delete_credentials, load_cod
 from pydantic_ai_pax.pkce import PKCESignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart, TurnStart
 from pydantic_ai_pax.plugins.keys import browser_sign_in, choose_key
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.ui.browser import open_browser
-from pydantic_ai_pax.ui.menus.field_menu import first_error
 from pydantic_ai_pax.ui.rendering import theme
 
 TOKEN_NAME = 'SLACK_USER_TOKEN'
@@ -262,19 +261,14 @@ _ROWS = (
 )
 
 
-class SlackSource(Generic[DepsT]):
+class SlackSource(ModelFieldSource[SlackSettings], Generic[DepsT]):
     """The settings menu's rows: credentials from the credential store, the rest from plugin settings."""
 
     title = 'Slack'
 
     def __init__(self, host: PluginHost[DepsT]) -> None:
         """Option edits go through `host.save_settings`; credentials go to the credential store."""
-        self._host = host
-
-    @property
-    def settings(self) -> SlackSettings:
-        """The saved settings, including edits made earlier in this menu."""
-        return self._host.settings(SlackSettings)
+        super().__init__(host, SlackSettings, title=self.title)
 
     def session(self) -> PKCESignIn | None:
         """The browser sign-in for the configured app, if one is set up."""
@@ -293,8 +287,6 @@ class SlackSource(Generic[DepsT]):
 
     def current(self, row: FieldRow) -> str:
         """The value as the user would type it."""
-        if row.key == 'client_id':
-            return self.settings.client_id or row.default
         if row.key == 'account':
             session = self.session()
             return 'signed in' if session is not None and session.signed_in() else row.default
@@ -304,23 +296,14 @@ class SlackSource(Generic[DepsT]):
             except UserError:
                 return '(invalid)'
             return connection.token.name if connection else row.default
-        value: object = getattr(self.settings, row.key)
-        return str(value).lower() if isinstance(value, bool) else str(value)
-
-    def problem(self, row: FieldRow, text: str) -> str | None:
-        """Validate against the whole settings model, as saving would."""
-        try:
-            self._updated(row, text)
-        except ValidationError as exc:
-            return first_error(exc)
-        return None
+        return super().current(row)
 
     def apply(self, row: FieldRow, raw: str) -> str:
         """Save immediately; the loader loads the plugin again when the menu closes."""
-        self._host.save_settings(self._updated(row, raw))
+        saved = super().apply(row, raw)
         if row.key == 'read_only' and raw == 'false' and self.settings.auth == 'browser':
-            return f'Saved {row.label}. Sign in again (Browser sign-in row) so Slack grants the write scopes.'
-        return f'Saved {row.label}.'
+            return f'{saved} Sign in again (Browser sign-in row) so Slack grants the write scopes.'
+        return saved
 
     def reset(self, row: FieldRow) -> str:
         """Restore an option's default, forget the chosen key, or sign out; the last two turn Slack's tools off."""
@@ -331,15 +314,7 @@ class SlackSource(Generic[DepsT]):
             session.sign_out()
         if row.key == 'account':  # Not a setting: signing out is all there is to reset.
             return 'Signed out of Slack; its tools are off until you sign in again.'
-        data = self.settings.model_dump()
-        del data[row.key]
-        self._host.save_settings(SlackSettings.model_validate(data))
-        return f'Reset {row.label}.'
-
-    def _updated(self, row: FieldRow, raw: str) -> SlackSettings:
-        data: dict[str, object] = self.settings.model_dump()
-        data[row.key] = {'true': True, 'false': False}.get(raw, raw)
-        return SlackSettings.model_validate(data)
+        return super().reset(row)
 
     def _app_note(self) -> str:
         if self.settings.client_id is None:
