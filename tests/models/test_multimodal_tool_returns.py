@@ -1853,7 +1853,7 @@ async def test_tool_media_framing_reaches_the_provider(
 
 
 with try_import() as tuple_tool_return_openai_available:
-    from openai.types.chat import ChatCompletionMessage, ChatCompletionMessageToolCall
+    from openai.types.chat import ChatCompletion, ChatCompletionMessage, ChatCompletionMessageToolCall
     from openai.types.chat.chat_completion_message_tool_call import Function
 
     from pydantic_ai.models.openai import OpenAIChatModel
@@ -1866,11 +1866,11 @@ with try_import() as tuple_tool_return_openai_available:
     )
 
 
-def _tuple_test_completion(text: str = 'Done.') -> ChatCompletionMessage:
+def _tuple_test_completion(text: str = 'Done.') -> ChatCompletion:
     return completion_message(ChatCompletionMessage(content=text, role='assistant'))
 
 
-def _tuple_tool_call_completion() -> ChatCompletionMessage:
+def _tuple_tool_call_completion() -> ChatCompletion:
     return completion_message(
         ChatCompletionMessage(
             content=None,
@@ -1941,6 +1941,7 @@ async def test_tuple_tool_return_history_roundtrip_preserves_file_behavior(allow
         part for message in reloaded_messages for part in message.parts if isinstance(part, ToolReturnPart)
     )
     [reloaded_file] = reloaded_part.files
+    assert isinstance(reloaded_file, BinaryContent)
     assert reloaded_file.data == binary_image.data and reloaded_file.media_type == 'image/png'
 
     second_client = MockOpenAI.create_mock(_tuple_test_completion('Still a kiwi.'))
