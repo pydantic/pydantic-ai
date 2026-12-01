@@ -96,9 +96,10 @@ print(result.output)
 ```
 
 Each `browse_web` call runs the sub-agent's loop to completion in a browser
-session and returns its final text. When the sub-agent stops without finishing
-(for example, after repeated failures or hitting `max_steps`) or reports
-failure, the tool labels the result as incomplete.
+session and returns its final text. If the sub-agent stops without a final
+result (for example, after repeated failures), the tool reports that and
+includes the step errors. If the sub-agent reports failure, the tool labels its
+final result as incomplete.
 
 ## The sub-agent's model
 
@@ -263,8 +264,8 @@ domain, so add `allowed_domains` to bound where such a request can go.
   `'*.example.com'` work for navigation, but not with flat `sensitive_data`.
   Host-only entries match `http` and `https` only (so an allowlist cannot
   re-admit `file://`; see **File actions**), and scheme-qualified hosts such as
-  `'https://example.com'` do not match suffix domains like
-  `https://example.com.attacker.test`.
+  `'https://example.com'` do not match longer hostnames that start with them,
+  such as `https://example.com.attacker.test`.
 - **Private networks.** `block_ip_addresses=True` by default blocks direct IP
   addresses and common localhost hostnames, including when a profile has an
   allowlist. Names that resolve to loopback without being spelled `localhost`
@@ -398,8 +399,9 @@ existing factories: unpack what you forward, ignore the rest (the default
 factory, `default_browser_agent`, forwards all of `settings`). The factory
 must not start or stop the session itself; the tool owns the session
 lifecycle. `request.sensitive_data` arrives with flat values keyed by the
-allowlist entries; forward `request.settings.tools` as shown above, or exclude
-`evaluate` yourself when building custom `Tools` with `sensitive_data`.
+allowlist entries; when it is set, `request.settings.tools` arrives without
+browser-use's `evaluate` action, so forward it as shown above. A factory that
+builds its own `Tools` must exclude `evaluate` itself.
 
 ## BrowserUse vs PlaywrightBrowser
 
