@@ -15,7 +15,6 @@ from dataclasses import dataclass, replace
 from json import dumps
 from typing import (
     TYPE_CHECKING,
-    Literal,
     NamedTuple,
     Protocol,
     Self,
@@ -657,9 +656,6 @@ def resolve_token_trigger(
 # Tracing
 # ---------------------------------------------------------------------------
 
-BackgroundOutcome: TypeAlias = Literal['used', 'stale', 'failed']
-"""What became of a background compaction when the chain was due: recorded on the `compact_messages` span."""
-
 _SPAN_NAME = 'compact_messages'
 """Static, low-cardinality span name emitted whenever a strategy compacts. The strategy name
 goes in the `compaction.strategy` attribute rather than the span name to keep cardinality low."""
@@ -697,7 +693,6 @@ async def compact_with_span(
     compact: Callable[[], Awaitable[list[ModelMessage]]],
     tokenizer: Callable[[str], int] | None = None,
     model_requested: bool = False,
-    background: BackgroundOutcome | None = None,
 ) -> list[ModelMessage]:
     """Run *compact* and emit a `compact_messages` span when it changes the history.
 
@@ -715,8 +710,6 @@ async def compact_with_span(
             uses the same text estimate as `estimate_token_count`.
         model_requested: Whether the model asked for this compaction, recorded as
             `compaction.model_requested` (set only when `True`).
-        background: What became of a background compaction, recorded as `compaction.background`
-            when there was one.
     """
     token = open_receipt_scope()
     recorded_attributes: dict[str, AttributeValue] = {}
@@ -744,8 +737,6 @@ async def compact_with_span(
             )
             if model_requested:
                 span.set_attribute('compaction.model_requested', True)
-            if background is not None:
-                span.set_attribute('compaction.background', background)
             span.set_attributes(recorded_attributes)
             for receipt in receipts:
                 attributes = {

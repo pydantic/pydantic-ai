@@ -21,7 +21,8 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
         'coder-delegate-models',
         'coder-review-agent',
         'logfire-variables-key',
-        'compaction-background',
+        # `compaction-background` is retired with background compaction: never list or reuse it, so every
+        # build ignores the `background_compaction` and `background_start` that older builds saved with it.
         'compaction-threshold-tokens',
         'mcp-defer-loading',
         'aoe-titles',

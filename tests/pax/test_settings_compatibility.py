@@ -18,7 +18,7 @@ from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, 
 from pydantic_ai_pax import DEFAULT_PLUGINS, StreamRenderer
 from pydantic_ai_pax.builtin_plugins.aoe import AoePlugin
 from pydantic_ai_pax.builtin_plugins.coder import DEFAULT_SKILL_FOLDERS, CoderSettings
-from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
+from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin, CompactionSettings
 from pydantic_ai_pax.builtin_plugins.day_ai import DayAISource
 from pydantic_ai_pax.builtin_plugins.logfire import LogfireAccount, LogfireSettings, LogfireSource
 from pydantic_ai_pax.builtin_plugins.logfire_mcp import LogfireMCPSettings
@@ -1277,18 +1277,22 @@ async def test_saved_skill_folders_load_in_builds_with_and_without_the_feature(
 
 
 @pytest.mark.parametrize(
-    ('stored', 'supported', 'background_start'),
+    ('stored', 'ignored'),
     [
-        ('{"threshold": 0.7}', True, None),
-        ('{"threshold": 0.7, "background_compaction": true, "background_start": 0.9}', True, 0.9),
-        ('{"threshold": 0.7, "background_compaction": true, "background_start": 0.9}', False, None),
+        ('{"threshold": 0.7}', None),
+        (
+            '{"threshold": 0.7, "background_compaction": true, "background_start": 0.9}',
+            'compaction: ignored saved background_compaction, background_start (needs compaction-background); '
+            'using defaults.',
+        ),
     ],
-    ids=['saved-before-background-compaction', 'this-build', 'build-without-background-compaction'],
+    ids=['saved-without-background-compaction', 'saved-by-a-build-with-background-compaction'],
 )
-async def test_saved_background_compaction_loads_in_builds_with_and_without_the_feature(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stored: str, supported: bool, background_start: float | None
+async def test_saved_background_compaction_is_ignored_and_kept_for_older_builds(
+    tmp_path: Path, stored: str, ignored: str | None
 ) -> None:
-    """A `compaction` saved before background compaction keeps it off; a build lacking the feature drops it."""
+    """Background compaction is gone: a saved setting for it is ignored, and kept for the builds that still read it."""
+    assert 'compaction-background' not in features.SUPPORTED_FEATURES
     store = SettingsStore(tmp_path / 'settings.db')
     with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute(
@@ -1300,13 +1304,12 @@ async def test_saved_background_compaction_loads_in_builds_with_and_without_the_
             ),
         )
     if 'background' in stored:
+        # As the builds that had background compaction saved it.
         requires = frozenset({'compaction-background'})
         store.save_plugin(
             store.plugins()[0], requires={'background_compaction': requires, 'background_start': requires}
         )
     saved = store.plugins()
-    if not supported:
-        monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'compaction-background'})
     loader: PluginLoader[None] = PluginLoader(
         store=store,
         console=Console(file=io.StringIO(), width=200),
@@ -1318,15 +1321,20 @@ async def test_saved_background_compaction_loads_in_builds_with_and_without_the_
 
     [entry] = [entry for entry in loader.entries() if entry.name == 'compaction']
     assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
-    chain = entry.loaded.plugin.chain
-    assert (chain.max_fraction, chain.background_start) == (0.7, background_start)
-    assert entry.ignored == (
-        None
-        if supported
-        else 'compaction: ignored saved background_compaction, background_start (needs compaction-background); '
-        'using defaults.'
-    )
+    assert entry.loaded.plugin.chain.max_fraction == 0.7
+    assert entry.ignored == ignored
     assert store.plugins() == saved
+
+    await loader.save_settings('compaction', CompactionSettings(threshold=0.6))
+
+    [declaration] = store.plugins()
+    background = {key: value for key, value in json.loads(stored).items() if key.startswith('background')}
+    assert declaration.settings == {'threshold': 0.6, **background}
+    assert store.plugin_requirements('compaction') == (
+        {'background_compaction': ['compaction-background'], 'background_start': ['compaction-background']}
+        if background
+        else None
+    )
     await loader.close('exit')
 
 
