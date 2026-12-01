@@ -2064,7 +2064,7 @@ class TestEndToEnd:
 class TestRestateChangedInstructions:
     @staticmethod
     def _agent(
-        rules: dict[str, str], *, capability: RestateChangedInstructions | None = None, on_change: Any = 'append'
+        rules: dict[str, str], *, capability: RestateChangedInstructions[None] | None = None, on_change: Any = 'append'
     ) -> tuple[Agent[None, str], list[list[ModelMessage]]]:
         """An agent with one instruction function per rule, plus the requests its model was sent."""
         seen: list[list[ModelMessage]] = []
@@ -2074,9 +2074,9 @@ class TestRestateChangedInstructions:
             return ModelResponse(parts=[TextPart('ok')])
 
         model = FunctionModel(respond, profile=ModelProfile(supports_inline_system_prompts=True))
-        agent = Agent(model, capabilities=[capability or RestateChangedInstructions[None]()])
+        agent = Agent[None, str](model, capabilities=[capability or RestateChangedInstructions[None]()])
         for name in rules:
-            agent.instructions(functools.partial(rules.__getitem__, name), name=name, on_change=on_change)
+            agent.instructions(name=name, on_change=on_change)(functools.partial(rules.__getitem__, name))
         return agent, seen
 
     def test_restates_a_changed_instruction_until_it_changes_back(self):
@@ -2172,7 +2172,7 @@ class TestRestateChangedInstructions:
             seen.append(list(messages))
             return ModelResponse(parts=[TextPart('ok')])
 
-        agent = Agent(
+        agent = Agent[None, str](
             FunctionModel(respond, profile=ModelProfile(supports_inline_system_prompts=True)),
             capabilities=[Source(), RestateChangedInstructions[None]()],
         )

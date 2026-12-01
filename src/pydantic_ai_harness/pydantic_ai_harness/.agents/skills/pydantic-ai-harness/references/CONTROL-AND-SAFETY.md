@@ -752,13 +752,16 @@ agent = Agent(
 - Observe with `ReminderFiredEvent` (`on_fire` is deprecated). `cache_ttl` is deprecated and ignored
   (an explicit `'5m'`/`'1h'` warns); don't pass it. The breakpoint it used to place by default is
   gone without a warning, so turn on caching on the model (such as `anthropic_cache`).
-- `RestateChangedInstructions(names=None)` (a separate opt-in capability, from `pydantic_ai_harness.system_reminders`)
-  repeats the current text of changed `on_change='append'` agent/run instructions at the tail of each request, as
-  one request-scoped part, for smaller models that keep following an instruction's first value; frontier models
-  don't need it, and it can't override static instructions that contradict the change.
 - Neither `SystemReminders` nor `Planning` adds a cache breakpoint; the model's caching settings
   place them.
 - Not spec-serializable.
+
+## RestateChangedInstructions
+
+`RestateChangedInstructions(names=None)` (a separate opt-in capability, from `pydantic_ai_harness.system_reminders`)
+repeats the current text of changed `on_change='append'` agent/run instructions at the tail of each request, as
+one request-scoped part, for smaller models that keep following an instruction's first value; frontier models
+don't need it, and it can't override static instructions that contradict the change.
 
 ## TrajectoryJudge
 
