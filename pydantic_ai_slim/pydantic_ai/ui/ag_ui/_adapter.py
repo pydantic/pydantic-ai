@@ -40,6 +40,7 @@ from ...messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelResponsePart,
     ModelSettingsDeltaPart,
     NativeToolCallPart,
     NativeToolReturnPart,
@@ -289,7 +290,7 @@ def _binary_input_to_user_content(
             constructor = media_type_constructors.get(part.mime_type.split('/', 1)[0], DocumentUrl)
             return constructor(url=part.url, media_type=part.mime_type)
     if part.data:
-        return BinaryContent(data=b64decode(part.data), media_type=part.mime_type)
+        return BinaryContent.narrow_type(BinaryContent(data=b64decode(part.data), media_type=part.mime_type))
     raise ValueError('BinaryInputContent must have either a `url` or `data` field.')
 
 
@@ -658,6 +659,10 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
             set_ui_message_id(target, msg.id)
             if not isinstance(msg, ActivityMessage):
                 chat_message_target = target
+
+        for message in builder.messages:
+            if isinstance(message, ModelResponse):
+                message.parts = _native_returns_before_function_calls(message.parts)
 
         # Parts above are built as base `ToolCallPart`/`ToolReturnPart`/`NativeTool*Part` carrying a
         # `tool_kind` claim; promote them to their typed subclasses in one best-effort pass.
@@ -1086,6 +1091,27 @@ def _load_tool_message(tool_msg: ToolMessage, context: _LoadMessagesContext) -> 
                 retry=retry,
             )
         )
+
+
+def _native_returns_before_function_calls(parts: Sequence[ModelResponsePart]) -> list[ModelResponsePart]:
+    """`parts` with each `NativeToolReturnPart` moved ahead of the function `ToolCallPart`s directly before it.
+
+    An `AssistantMessage` lists all of a response's tool calls before the `ToolMessage`s that answer
+    them, so a native tool return otherwise loads after a function call that followed its native call.
+    A function call ends the model's turn, and Anthropic rejects a server tool result after a `tool_use`.
+    """
+    ordered: list[ModelResponsePart] = []
+    function_calls: list[ModelResponsePart] = []
+    for part in parts:
+        if isinstance(part, ToolCallPart):
+            function_calls.append(part)
+        else:
+            if not isinstance(part, NativeToolReturnPart):
+                ordered.extend(function_calls)
+                function_calls.clear()
+            ordered.append(part)
+    ordered.extend(function_calls)
+    return ordered
 
 
 def _tool_return_content_from_parts(parts: list[UserContent]) -> ToolReturnContent:
