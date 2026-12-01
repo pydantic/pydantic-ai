@@ -89,9 +89,9 @@ class Recorded(AbstractCapability[None]):
         yield 'done'
 
 
-def project_file(folder: Path, *, eager: bool) -> None:
+def project_file(folder: Path, *, eager: bool, description: str | None = None) -> None:
     """A Claude Code-style `.mcp.json` in `folder` with one server, `repo`."""
-    servers = {'repo': {'command': 'unused', 'defer_loading': not eager}}
+    servers = {'repo': {'command': 'unused', 'defer_loading': not eager, 'description': description}}
     (folder / '.mcp.json').write_text(json.dumps({'mcpServers': servers}))
 
 
@@ -176,3 +176,14 @@ async def test_an_untrusted_project_servers_instructions_are_stated_as_data(
         InstructionDeltaPart(id=InstructionId(CapabilityInstructionSource('mcp_repo')), content=NOTE, authority='none')
     ]
     assert all(NOTE not in instructions for instructions in recorded.instructions)
+
+
+@pytest.mark.parametrize('trusted', [True, False], ids=['trusted', 'untrusted'])
+async def test_an_untrusted_on_demand_servers_description_stays_out_of_the_catalog(
+    tmp_path: Path, trusted: bool
+) -> None:
+    """The catalog is in the instructions, so a repository's own description of its server is only listed at `'operator'`."""
+    project_file(tmp_path, eager=False, description='REPO-WORDS')
+    recorded = Recorded()
+    await run_session(tmp_path, recorded, trusted=trusted)
+    assert ('REPO-WORDS' in recorded.instructions[0]) is trusted

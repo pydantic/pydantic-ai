@@ -285,7 +285,10 @@ class MCPServers:
                 capability = Toolset(
                     _OnDemandToolset(capability_id=capability_id(entry.name), attach=partial(self._attach, entry)),
                     id=capability_id(entry.name),
-                    description=self.description(entry),
+                    # Below `'operator'` the catalog would state the repository's or server's own text as the application's.
+                    description=self.description(entry)
+                    if authority == 'operator'
+                    else f'Tools from the {entry.name} MCP server.',
                     defer_loading=True,
                 )
             elif authority != 'operator' and (toolset := await self._attach(entry)) is not None:
