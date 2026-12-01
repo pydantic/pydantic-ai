@@ -5101,7 +5101,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         return self
 
     async def __aexit__(self, *args: Any) -> bool | None:
-        async with self._enter_lock:
+        if self._entered_count == 0:
+            # No matching `__aenter__` - keep this a no-op so the agent can be entered cleanly.
+            return None
+        async with _utils.acquire_shielded(self._enter_lock):
             self._entered_count -= 1
             if self._entered_count == 0 and self._exit_stack is not None:
                 try:
