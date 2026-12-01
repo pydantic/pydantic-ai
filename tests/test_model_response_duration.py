@@ -1,4 +1,9 @@
-"""`ModelResponse.duration` and `request_timestamp`: when the model was asked and how long it took, measured where the request is sent."""
+"""`ModelResponse.duration` and `request_timestamp`: when the model was asked and how long it took, measured where the request is sent.
+
+These are unit tests with function models and a fake clock rather than recorded requests: a recording replays in no
+time, so a duration measured from it is whatever the test machine took, and only a clock the test moves gives exact
+durations to assert.
+"""
 
 from __future__ import annotations
 
