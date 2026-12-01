@@ -320,6 +320,19 @@ async def test_claude_code_keeps_a_transcript_only_when_asked():
     assert [session.options.env.get('CLAUDE_CODE_SKIP_PROMPT_HISTORY') for session in fake.sessions] == ['1', None]
 
 
+async def test_claude_code_takes_the_anthropic_task_budget():
+    model, fake = claude_agent(FakeResponse([text('Ok.')]), FakeResponse([text('Ok.')]))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        await Agent(model).run('Hi')
+        budget = AnthropicModelSettings(anthropic_task_budget={'type': 'tokens', 'total': 50_000, 'remaining': 40_000})
+        await Agent(model).run('Hi', model_settings=budget)
+
+    # The budget is a flag Claude Code starts with, so the second run gets a session of its own. Only its `total` carries.
+    assert [session.options.task_budget for session in fake.sessions] == [None, {'total': 50_000}]
+
+
 async def test_a_cancelled_close_still_removes_the_system_prompt_file():
     """Like a Prefect task timeout, which cancels the anyio scope the session closes in."""
     fake = FakeClaudeCode([FakeResponse([text('Ok.')])])

@@ -41,7 +41,7 @@ _WARNED_ANTHROPIC_SETTINGS = frozenset({'anthropic_betas', 'anthropic_metadata'}
 
 Claude Code builds the request itself and drops the other `anthropic_*` settings it doesn't take silently, as tuning
 knobs, apart from those `AnthropicModel` already reports or rejects because the Claude Code profile turns them off
-(`anthropic_inference_geo`, `anthropic_speed`, `anthropic_task_budget`).
+(`anthropic_inference_geo` and `anthropic_speed`).
 """
 
 
