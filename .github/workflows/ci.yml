@@ -483,8 +483,11 @@ jobs:
           UV_NO_SYNC: "1"
         run: make typecheck-changed
 
+      # MEASUREMENT for #15632, not for merge: runs stock pyright on the pull request as merge
+      # groups and `main` do (two workers, no budget), with `--verbose`, and reports each Node
+      # process's cache flushes, heap peak and RSS. The fix replaces this head.
       - name: Type-check with Pyright
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' && steps.pyright-rs-check.outcome != 'success' }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' }}
         # Fail a pyright run that stalls. `PYRIGHT_TIME_BUDGET` below judges a run only once pyright
         # exits, and only on pull requests, so a stalled pyright held this step for over 44 minutes
         # (#15192), with nothing to stop it before GitHub's 6-hour job limit. From 2026-11-28 to 30 the
@@ -504,8 +507,9 @@ jobs:
           # out of memory. A 4 GB heap also fits three workers, but they empty the cache about 30
           # times a run, and one `--verbose` run then reported an `Unnecessary "# pyright: ignore"`
           # error that other runs did not. Whether two workers ever do that is not measured.
-          PYRIGHT_THREADS: ${{ github.event_name == 'pull_request' && '3' || '2' }}
+          PYRIGHT_THREADS: '2'
           NODE_OPTIONS: --max-old-space-size=6144
+          PYRIGHT: uv run pyright --verbose
           # Fail a passing pyright run that outlasts this many seconds, so a change that makes
           # pyright itself slow fails its own PR instead of `main`. #8077 made pyright slow and
           # nothing caught it (see #8177): pyright ran 328 to 490 s over the five `main` runs
@@ -537,9 +541,45 @@ jobs:
           # the median from 88.5 s to at least 3.7x that, and a run 1.5x today's median fails 370.
           # A pull request reaches this step only when pyright-rs did not run or did not pass. The
           # budget times this step alone, so a pyright-rs run before it never counts against it.
-          PYRIGHT_TIME_BUDGET: ${{ github.event_name == 'pull_request' && '370' || '' }}
+          PYRIGHT_TIME_BUDGET: ''
           UV_NO_SYNC: "1"
-        run: make typecheck-changed
+        run: |
+          # Workers log `--verbose` lines to stderr without saying which worker wrote them.
+          cat > "$RUNNER_TEMP/pid-prefix.js" <<'EOF'
+          const write = process.stderr.write.bind(process.stderr);
+          process.stderr.write = (chunk, ...rest) =>
+            write(String(chunk).replace(/^(?=.)/gm, `[pid ${process.pid}] `), ...rest);
+          EOF
+          export NODE_OPTIONS="$NODE_OPTIONS --require $RUNNER_TEMP/pid-prefix.js"
+          stderr_log="$RUNNER_TEMP/pyright-stderr.log"
+          mem_log="$RUNNER_TEMP/pyright-memory.log"
+          echo "runner memory: $(free -m | awk '/^Mem:/{print $2}') MB, swap: $(free -m | awk '/^Swap:/{print $2}') MB"
+          (
+            while :; do
+              echo "$(free -m | awk '/^Mem:/{print $3}') $(free -m | awk '/^Swap:/{print $3}')" \
+                "$(ps -eo pid=,rss=,comm= | awk '$3 ~ /node/ {printf "%s:%d ", $1, $2 / 1024}')"
+              sleep 2
+            done
+          ) > "$mem_log" &
+          sampler=$!
+          status=0
+          make typecheck-changed 2> "$stderr_log" || status=$?
+          kill "$sampler"
+          echo "::group::pyright stderr"
+          cat "$stderr_log"
+          echo "::endgroup::"
+          echo "::group::pyright memory measurement"
+          echo "cache flushes per Node process:"
+          grep -oE '^\[pid [0-9]+\] Emptying type cache' "$stderr_log" | sort | uniq -c || true
+          echo "peak used heap per Node process (MB):"
+          awk '/Heap stats/ { match($0, /used_heap_size=[0-9]+/); v = substr($0, RSTART + 15, RLENGTH - 15) + 0;
+                p = $2; sub(/]/, "", p); if (v > m[p]) m[p] = v } END { for (p in m) print "pid", p, m[p] }' "$stderr_log"
+          echo "peak runner memory used, peak swap used, peak RSS per Node process (MB):"
+          awk '{ if ($1 > mu) mu = $1; if ($2 > ms) ms = $2;
+                for (i = 3; i <= NF; i++) { split($i, a, ":"); if (a[2] + 0 > r[a[1]]) r[a[1]] = a[2] + 0 } }
+               END { print "used", mu, "swap", ms; for (p in r) print "pid", p, r[p] }' "$mem_log"
+          echo "::endgroup::"
+          exit "$status"
 
       # Run inside `quality checks`, which finishes several minutes before the test/coverage critical path.
       - name: Check public API compatibility with the latest release
