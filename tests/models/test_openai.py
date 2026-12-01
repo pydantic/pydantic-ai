@@ -5242,7 +5242,7 @@ async def test_compatible_api_with_tool_calls_without_id(allow_model_requests: N
     assert response.output == snapshot('The current time is Noon.')
 
 
-def _model_returning_tool_call(tool_call: dict[str, Any]) -> OpenAIChatModel:
+def _model_returning_tool_call(tool_call: object) -> OpenAIChatModel:
     """An `OpenAIChatModel` whose API answers with a completion holding `tool_call`.
 
     No provider leaves out a tool call's `type` on demand, so a mock transport stands in for a cassette. It sends the
@@ -5284,6 +5284,13 @@ async def test_compatible_api_custom_tool_call_without_type_is_not_read_as_a_fun
     """
     model = _model_returning_tool_call({'id': 't1', 'custom': {'name': 'grammar_tool', 'input': 'x'}})
     with pytest.raises(ModelInvalidResponseError, match=r'ChatCompletionMessageFunctionToolCall\.type'):
+        await Agent(model, output_type=int).run('Hello')
+
+
+async def test_compatible_api_tool_call_that_is_not_an_object_still_fails_validation(allow_model_requests: None):
+    """A tool call that isn't a JSON object is left as it is, for validation to reject. See `_model_returning_tool_call`."""
+    model = _model_returning_tool_call('not a tool call')
+    with pytest.raises(ModelInvalidResponseError, match=r'tool_calls\.0'):
         await Agent(model, output_type=int).run('Hello')
 
 
