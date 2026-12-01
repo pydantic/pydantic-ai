@@ -93,7 +93,7 @@ New or changed memory is not added after tool results, where a model could read 
 A snapshot is only added before the model has responded in the run:
 
 - A run with no prompt and no tool results, such as `agent.run()` on an empty history, gets its snapshot on its first request.
-- A run that resumes without a new prompt from history ending in tool results or a response (such as after a deferred tool approval or a provider-suspended response) adds no new snapshot. A `Memory` capability loaded mid-run with `defer_loading=True` adds none either. In both cases, updated memory reaches the model with the next user prompt.
+- A run that resumes without a new prompt from history ending in tool results or a response (such as after a deferred tool approval or a provider-suspended response) adds no new snapshot, even if a hook retries its first request. A `Memory` capability loaded mid-run with `defer_loading=True` adds none either. In both cases, updated memory reaches the model with the next user prompt.
 - If an earlier capability's `before_model_request` retries the run's first request, the request holds the retry feedback rather than the prompt, so the snapshot follows the feedback, still ahead of any response.
 
 Every snapshot is enqueued, so UI adapters stream it as an `EnqueuedMessagesEvent`.
