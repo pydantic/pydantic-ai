@@ -93,7 +93,7 @@ def test_strict_true_schema_with_constraints():
 
     original_schema = User.model_json_schema()
     transformer = AnthropicJsonSchemaTransformer(original_schema, strict=True)
-    transformer.warn_on_lossy_strict = True
+    transformer._warn_on_lossy_strict = True  # pyright: ignore[reportPrivateUsage]
     with pytest.warns(UserWarning, match='strict-schema transformation removed constraint information'):
         transformed = transformer.walk()
 

@@ -389,7 +389,7 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
 
             transformed_schema = transform_schema(schema)
             if (
-                self.warn_on_lossy_strict
+                self._warn_on_lossy_strict
                 and not _COUNTING_STRICT_SCHEMAS.get()
                 and self._has_removed_schema_information(schema, transformed_schema)
             ):
