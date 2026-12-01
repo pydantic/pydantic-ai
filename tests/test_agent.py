@@ -113,6 +113,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 if TYPE_CHECKING:
+    from pydantic_ai.models.openai import OpenAIChatModel
     from pydantic_ai.providers.alibaba import AlibabaProvider
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.azure import AzureProvider
@@ -142,6 +143,7 @@ if TYPE_CHECKING:
     from pydantic_ai.providers.vllm import VLLMProvider
 else:
     try:
+        from pydantic_ai.models.openai import OpenAIChatModel
         from pydantic_ai.providers.alibaba import AlibabaProvider
         from pydantic_ai.providers.azure import AzureProvider
         from pydantic_ai.providers.cerebras import CerebrasProvider
@@ -167,6 +169,7 @@ else:
         AlibabaProvider = AzureProvider = CerebrasProvider = DeepSeekProvider = None
         CrusoeProvider = FireworksProvider = GitHubProvider = HerokuProvider = None
         MetaProvider = MoonshotAIProvider = NebiusProvider = OllamaProvider = OpenAIProvider = None
+        OpenAIChatModel = None
         OpenRouterProvider = OtariProvider = OVHcloudProvider = SambaNovaProvider = StavProvider = None
         TogetherProvider = VercelProvider = VLLMProvider = None
 
@@ -11466,11 +11469,31 @@ async def test_provider_aexit_without_aenter_then_async_with():
     assert provider._own_http_client.is_closed  # pyright: ignore[reportPrivateUsage]
 
 
-async def test_agent_exit_in_cancelled_scope_closes_what_it_entered():
-    """An agent whose exit runs inside a cancelled scope still exits its model, and a later entry starts over.
+@requires_openai
+async def test_agent_exit_in_cancelled_scope_closes_provider():
+    """An agent whose exit runs inside a cancelled scope still closes its provider, and a later entry starts over.
 
     The exit's lock acquire is a cancellation checkpoint. If the cancellation lands there, the agent counts as
     entered for good, so no later pair enters or exits its model. No request is made, so this isn't a VCR test.
+    """
+    provider = OpenAIProvider(api_key='test-key')
+    agent = Agent(OpenAIChatModel('gpt-4o', provider=provider))
+
+    with anyio.CancelScope() as scope:
+        async with agent:
+            assert not provider.client.is_closed()
+            scope.cancel()
+    assert provider.client.is_closed()
+
+    async with agent:
+        assert not provider.client.is_closed()
+    assert provider.client.is_closed()
+
+
+async def test_agent_exit_in_cancelled_scope_cuts_unshielded_exit():
+    """A cancelled scope still cuts the exit of a model that doesn't shield it, and a later entry starts over.
+
+    No request is made, so this isn't a VCR test.
     """
     events: list[str] = []
     agent = Agent(CheckpointingLifecycleModel(events, include_exit_exception=False))
@@ -11478,11 +11501,11 @@ async def test_agent_exit_in_cancelled_scope_closes_what_it_entered():
     with anyio.CancelScope() as scope:
         async with agent:
             scope.cancel()
-    assert events == ['enter', 'exit']
+    assert events == ['enter']
 
     async with agent:
-        assert events == ['enter', 'exit', 'enter']
-    assert events == ['enter', 'exit', 'enter', 'exit']
+        assert events == ['enter', 'enter']
+    assert events == ['enter', 'enter', 'exit']
 
 
 async def test_agent_exit_in_cancelled_scope_raises_close_error():

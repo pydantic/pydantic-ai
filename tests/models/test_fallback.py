@@ -3202,26 +3202,42 @@ async def test_fallback_model_instrumented_lifecycle():
     assert provider2._own_http_client.is_closed  # pyright: ignore[reportPrivateUsage]
 
 
-async def test_fallback_model_exit_in_cancelled_scope_exits_sub_models():
-    """A `FallbackModel` whose exit runs inside a cancelled scope still exits its models, and a later entry starts over.
+@requires_openai
+async def test_fallback_model_exit_in_cancelled_scope_closes_providers():
+    """A `FallbackModel` whose exit runs inside a cancelled scope still closes its providers, and can be entered again.
+
+    No request is made, so this isn't a VCR test.
+    """
+    providers = [OpenAIProvider(api_key='test-key-1'), OpenAIProvider(api_key='test-key-2')]
+    fallback = FallbackModel(*[OpenAIChatModel('gpt-4o', provider=provider) for provider in providers])
+
+    with anyio.CancelScope() as scope:
+        async with fallback:
+            assert [provider.client.is_closed() for provider in providers] == [False, False]
+            scope.cancel()
+    assert [provider.client.is_closed() for provider in providers] == [True, True]
+
+    async with fallback:
+        assert [provider.client.is_closed() for provider in providers] == [False, False]
+    assert [provider.client.is_closed() for provider in providers] == [True, True]
+
+
+async def test_fallback_model_exit_in_cancelled_scope_cuts_unshielded_exit():
+    """A cancelled scope still cuts the exit of a sub-model that doesn't shield it, and a later entry starts over.
 
     No request is made, so this isn't a VCR test.
     """
     events: list[str] = []
-    fallback = FallbackModel(
-        CheckpointingLifecycleModel(events, include_exit_exception=False),
-        CheckpointingLifecycleModel(events, include_exit_exception=False),
-    )
+    fallback = FallbackModel(CheckpointingLifecycleModel(events, include_exit_exception=False))
 
     with anyio.CancelScope() as scope:
         async with fallback:
             scope.cancel()
-    assert events == ['enter', 'enter', 'exit', 'exit']
+    assert events == ['enter']
 
-    events.clear()
     async with fallback:
         assert events == ['enter', 'enter']
-    assert events == ['enter', 'enter', 'exit', 'exit']
+    assert events == ['enter', 'enter', 'exit']
 
 
 @requires_openai
