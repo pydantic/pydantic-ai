@@ -1,0 +1,356 @@
+"""The opt-in `delete_file`, `move_file` and `copy_file` tools, and `create_parents`."""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, on_event
+from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.workspaces import LocalWorkspaceBackend
+from pydantic_ai_harness.file_system import (
+    DEFAULT_TOOL_NAMES,
+    FILE_MANAGEMENT_TOOL_NAMES,
+    READ_ONLY_TOOL_NAMES,
+    DirectoryCreatedEvent,
+    FileChangeRequestedEvent,
+    FileCopiedEvent,
+    FileDeletedEvent,
+    FileMovedEvent,
+    FileOperation,
+    FileSystem,
+    FileSystemToolset,
+)
+
+from .._tool_calls import call_tool, call_tools
+
+
+def _hash(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
+
+
+def _toolset(root: Path, *, create_parents: bool = False) -> FileSystemToolset[None]:
+    return FileSystemToolset(
+        root_dir=root,
+        allowed_patterns=[],
+        denied_patterns=['secret/*', 'secret.txt'],
+        read_only_patterns=['locked/*', 'locked.txt'],
+        max_read_lines=2000,
+        max_list_results=1000,
+        max_search_results=1000,
+        max_find_results=1000,
+        create_parents=create_parents,
+    )
+
+
+def _capability(root: Path, *, content_hashes: bool = True, create_parents: bool = False) -> FileSystem[None]:
+    return FileSystem[None](
+        root_dir=root,
+        tools=[*DEFAULT_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES],
+        denied_patterns=['secret/*', 'secret.txt'],
+        read_only_patterns=['locked/*', 'locked.txt'],
+        content_hashes=content_hashes,
+        create_parents=create_parents,
+    )
+
+
+@pytest.fixture
+def root(tmp_path: Path) -> Path:
+    (tmp_path / 'a.txt').write_text('alpha\n')
+    (tmp_path / 'b.txt').write_text('beta\n')
+    (tmp_path / 'dir').mkdir()
+    (tmp_path / 'locked.txt').write_text('locked\n')
+    (tmp_path / 'secret.txt').write_text('secret\n')
+    return tmp_path
+
+
+@pytest.fixture
+def ws(root: Path) -> LocalWorkspaceBackend:
+    return LocalWorkspaceBackend(root)
+
+
+@dataclass
+class Recorder(AbstractCapability[None]):
+    """Records the change requests and notifications, cancelling requests for the operations in `cancel`."""
+
+    cancel: frozenset[FileOperation] = frozenset()
+    requests: list[FileChangeRequestedEvent] = field(default_factory=list[FileChangeRequestedEvent])
+    notifications: list[tuple[str, str, str | None]] = field(default_factory=list[tuple[str, str, str | None]])
+
+    @on_event(FileChangeRequestedEvent)
+    async def _on_request(self, ctx: RunContext[None], event: FileChangeRequestedEvent) -> None:
+        self.requests.append(event)
+        if event.operation in self.cancel:
+            event.cancel('not today')
+
+    @on_event(FileDeletedEvent, FileMovedEvent, FileCopiedEvent, DirectoryCreatedEvent)
+    async def _on_done(
+        self,
+        ctx: RunContext[None],
+        event: FileDeletedEvent | FileMovedEvent | FileCopiedEvent | DirectoryCreatedEvent,
+    ) -> None:
+        destination = event.destination if isinstance(event, FileMovedEvent | FileCopiedEvent) else None
+        self.notifications.append((type(event).__name__, event.path, destination))
+
+
+def _requests(recorder: Recorder) -> list[tuple[str, str, str | None, str]]:
+    return [(event.operation, event.path, event.destination, event.diff) for event in recorder.requests]
+
+
+async def _run(
+    root: Path, calls: Sequence[tuple[str, dict[str, object]]], recorder: Recorder, **options: bool
+) -> list[str]:
+    return await call_tools([_capability(root, **options), recorder], calls, workspace=LocalWorkspaceBackend(root))
+
+
+class TestToolSelection:
+    def test_the_default_tools_stay_the_same(self) -> None:
+        assert not set(FILE_MANAGEMENT_TOOL_NAMES) & set(DEFAULT_TOOL_NAMES)
+        assert not set(FILE_MANAGEMENT_TOOL_NAMES) & READ_ONLY_TOOL_NAMES
+
+    @pytest.mark.parametrize('anyio_backend', ['asyncio'])  # Agent.run needs asyncio
+    async def test_named_tools_are_offered_except_on_a_read_only_workspace(
+        self, root: Path, anyio_backend: object
+    ) -> None:
+        for capabilities, offered in [
+            ([FileSystem[None](root_dir=root), LocalWorkspace[None](root)], False),
+            ([_capability(root), LocalWorkspace[None](root)], True),
+            ([_capability(root), LocalWorkspace[None](root, read_only=True)], False),
+        ]:
+            model = TestModel(call_tools=[])
+            await Agent(model, deps_type=type(None), capabilities=capabilities).run('Inspect tools')
+            assert model.last_model_request_parameters is not None
+            names = {tool.name for tool in model.last_model_request_parameters.function_tools}
+            assert (set(FILE_MANAGEMENT_TOOL_NAMES) <= names) is offered
+            assert not (set(FILE_MANAGEMENT_TOOL_NAMES) & names) or offered
+
+
+class TestDeleteFile:
+    async def test_deletes_a_file(self, root: Path, ws: LocalWorkspaceBackend) -> None:
+        assert await _toolset(root).delete_file('a.txt', workspace=ws) == 'Deleted a.txt.'
+        assert not (root / 'a.txt').exists()
+
+    async def test_expected_hash_guards_the_delete(self, root: Path, ws: LocalWorkspaceBackend) -> None:
+        toolset = _toolset(root)
+        with pytest.raises(ModelRetry, match='Conflict'):
+            await toolset.delete_file('a.txt', expected_hash='stale', workspace=ws)
+        assert (root / 'a.txt').exists()
+        await toolset.delete_file('a.txt', expected_hash=_hash('alpha\n'), workspace=ws)
+        assert not (root / 'a.txt').exists()
+
+    @pytest.mark.parametrize(
+        ('path', 'message'),
+        [
+            ('missing.txt', 'File not found: missing.txt'),
+            ('dir', 'is a directory; delete_file only works on files'),
+            ('locked.txt', 'protected'),
+            ('secret.txt', 'denied'),
+        ],
+    )
+    async def test_refuses(self, root: Path, ws: LocalWorkspaceBackend, path: str, message: str) -> None:
+        with pytest.raises(ModelRetry, match=message):
+            await _toolset(root).delete_file(path, workspace=ws)
+        assert {p.name for p in root.iterdir()} == {'a.txt', 'b.txt', 'dir', 'locked.txt', 'secret.txt'}
+
+    async def test_announces_and_reports_the_delete(self, root: Path) -> None:
+        recorder = Recorder()
+        results = await _run(
+            root,
+            [('delete_file', {'path': 'a.txt', 'expected_hash': _hash('alpha\n')}), ('delete_file', {'path': 'b.txt'})],
+            recorder,
+        )
+        assert results == ['Deleted a.txt.', 'Deleted b.txt.']
+        assert _requests(recorder) == [
+            ('delete', 'a.txt', None, '--- a/a.txt\n+++ b/a.txt\n@@ -1 +0,0 @@\n-alpha'),
+            ('delete', 'b.txt', None, '--- a/b.txt\n+++ b/b.txt\n@@ -1 +0,0 @@\n-beta'),
+        ]
+        assert recorder.notifications == [('FileDeletedEvent', 'a.txt', None), ('FileDeletedEvent', 'b.txt', None)]
+
+    async def test_a_cancelled_delete_keeps_the_file(self, root: Path) -> None:
+        recorder = Recorder(cancel=frozenset({'delete'}))
+        assert await _run(root, [('delete_file', {'path': 'a.txt'})], recorder, content_hashes=False) == [
+            "['a.txt' was not deleted: not today]"
+        ]
+        assert (root / 'a.txt').read_text() == 'alpha\n'
+        assert recorder.notifications == []
+
+
+class TestMoveFile:
+    async def test_moves_and_replaces_a_file(self, root: Path, ws: LocalWorkspaceBackend) -> None:
+        toolset = _toolset(root)
+        assert await toolset.move_file('a.txt', 'dir/a.txt', workspace=ws) == 'Moved a.txt to dir/a.txt.'
+        await toolset.move_file('dir/a.txt', 'b.txt', expected_hash=_hash('alpha\n'), workspace=ws)
+        assert not (root / 'a.txt').exists()
+        assert not (root / 'dir' / 'a.txt').exists()
+        assert (root / 'b.txt').read_text() == 'alpha\n'
+
+    @pytest.mark.parametrize(
+        ('source', 'destination', 'message'),
+        [
+            ('missing.txt', 'x.txt', 'File not found: missing.txt'),
+            ('dir', 'x', 'is a directory; move_file only works on files'),
+            ('locked.txt', 'x.txt', 'protected'),
+            ('secret.txt', 'x.txt', 'denied'),
+            ('a.txt', 'locked/a.txt', 'protected'),
+            ('a.txt', 'secret/a.txt', 'denied'),
+            ('a.txt', 'a.txt', 'is the file being moved or copied'),
+            ('a.txt', 'dir', "Path 'dir' exists and is not a regular file"),
+            ('a.txt', 'new/a.txt', "Parent directory 'new' does not exist"),
+            ('a.txt', 'b.txt/a.txt', 'has a parent that is not a directory'),
+        ],
+    )
+    async def test_refuses(
+        self, root: Path, ws: LocalWorkspaceBackend, source: str, destination: str, message: str
+    ) -> None:
+        with pytest.raises(ModelRetry, match=message):
+            await _toolset(root).move_file(source, destination, workspace=ws)
+        assert (root / 'a.txt').read_text() == 'alpha\n'
+
+    async def test_a_stale_hash_refuses_the_move(self, root: Path, ws: LocalWorkspaceBackend) -> None:
+        with pytest.raises(ModelRetry, match='Conflict'):
+            await _toolset(root).move_file('a.txt', 'c.txt', expected_hash='stale', workspace=ws)
+        assert not (root / 'c.txt').exists()
+
+    async def test_announces_and_reports_the_move(self, root: Path) -> None:
+        recorder = Recorder()
+        results = await _run(
+            root,
+            [
+                ('move_file', {'source': 'a.txt', 'destination': 'c.txt', 'expected_hash': _hash('alpha\n')}),
+                ('move_file', {'source': 'b.txt', 'destination': 'dir/b.txt'}),
+            ],
+            recorder,
+        )
+        assert results == ['Moved a.txt to c.txt.', 'Moved b.txt to dir/b.txt.']
+        assert _requests(recorder) == [('move', 'a.txt', 'c.txt', ''), ('move', 'b.txt', 'dir/b.txt', '')]
+        assert recorder.notifications == [
+            ('FileMovedEvent', 'a.txt', 'c.txt'),
+            ('FileMovedEvent', 'b.txt', 'dir/b.txt'),
+        ]
+
+    async def test_a_cancelled_move_keeps_the_file(self, root: Path) -> None:
+        recorder = Recorder(cancel=frozenset({'move'}))
+        assert await _run(
+            root, [('move_file', {'source': 'a.txt', 'destination': 'c.txt'})], recorder, content_hashes=False
+        ) == ["['a.txt' was not moved: not today]"]
+        assert (root / 'a.txt').exists()
+        assert not (root / 'c.txt').exists()
+
+
+class TestCopyFile:
+    async def test_copies_and_replaces_a_file(self, root: Path, ws: LocalWorkspaceBackend) -> None:
+        toolset = _toolset(root)
+        assert await toolset.copy_file('a.txt', 'dir/a.txt', workspace=ws) == 'Copied a.txt to dir/a.txt.'
+        await toolset.copy_file('a.txt', 'b.txt', workspace=ws)
+        assert [(root / name).read_text() for name in ('a.txt', 'b.txt', 'dir/a.txt')] == ['alpha\n'] * 3
+
+    async def test_a_read_only_source_can_be_copied(self, root: Path, ws: LocalWorkspaceBackend) -> None:
+        await _toolset(root).copy_file('locked.txt', 'unlocked.txt', workspace=ws)
+        assert (root / 'unlocked.txt').read_text() == 'locked\n'
+
+    @pytest.mark.parametrize(
+        ('source', 'destination', 'message'),
+        [
+            ('missing.txt', 'x.txt', 'File not found: missing.txt'),
+            ('dir', 'x', 'is a directory; copy_file only works on files'),
+            ('secret.txt', 'x.txt', 'denied'),
+            ('a.txt', 'locked.txt', 'protected'),
+            ('a.txt', 'secret/a.txt', 'denied'),
+            ('a.txt', 'a.txt', 'is the file being moved or copied'),
+        ],
+    )
+    async def test_refuses(
+        self, root: Path, ws: LocalWorkspaceBackend, source: str, destination: str, message: str
+    ) -> None:
+        with pytest.raises(ModelRetry, match=message):
+            await _toolset(root).copy_file(source, destination, workspace=ws)
+        assert (root / 'locked.txt').read_text() == 'locked\n'
+        assert not (root / 'x.txt').exists()
+
+    async def test_announces_reports_and_can_be_cancelled(self, root: Path) -> None:
+        recorder = Recorder()
+        assert await _run(root, [('copy_file', {'source': 'a.txt', 'destination': 'c.txt'})], recorder) == [
+            'Copied a.txt to c.txt.'
+        ]
+        assert _requests(recorder) == [('copy', 'a.txt', 'c.txt', '')]
+        assert recorder.notifications == [('FileCopiedEvent', 'a.txt', 'c.txt')]
+
+        cancelling = Recorder(cancel=frozenset({'copy'}))
+        assert await _run(root, [('copy_file', {'source': 'a.txt', 'destination': 'd.txt'})], cancelling) == [
+            "['a.txt' was not copied: not today]"
+        ]
+        assert not (root / 'd.txt').exists()
+
+
+class TestCreateParents:
+    async def test_write_move_and_copy_create_missing_parents(self, root: Path, ws: LocalWorkspaceBackend) -> None:
+        toolset = _toolset(root, create_parents=True)
+        assert 'Wrote' in await toolset.write_file('out/charts/sales.csv', 'week,sales\n', workspace=ws)
+        await toolset.copy_file('a.txt', 'copies/deep/a.txt', workspace=ws)
+        await toolset.move_file('b.txt', 'moved/b.txt', workspace=ws)
+        assert (root / 'out' / 'charts' / 'sales.csv').read_text() == 'week,sales\n'
+        assert (root / 'copies' / 'deep' / 'a.txt').read_text() == 'alpha\n'
+        assert (root / 'moved' / 'b.txt').read_text() == 'beta\n'
+
+    @pytest.mark.parametrize(
+        ('path', 'message', 'created'),
+        [
+            ('secret/new/file.txt', 'denied', 'secret'),
+            ('locked/new/file.txt', 'protected', 'locked'),
+            ('a.txt/new/file.txt', 'has a parent that is not a directory', 'a.txt/new'),
+        ],
+    )
+    async def test_refused_parents_are_not_created(
+        self, root: Path, ws: LocalWorkspaceBackend, path: str, message: str, created: str
+    ) -> None:
+        with pytest.raises(ModelRetry, match=message):
+            await _toolset(root, create_parents=True).write_file(path, 'content\n', workspace=ws)
+        assert not (root / created).is_dir()
+
+    async def test_each_parent_is_announced_before_the_write(self, root: Path) -> None:
+        recorder = Recorder()
+        results = await _run(
+            root, [('write_file', {'path': 'out/charts/sales.csv', 'content': 'x\n'})], recorder, create_parents=True
+        )
+        content_hash = _hash('x\n')
+        assert results == [f'Wrote 2 chars (1 lines) to out/charts/sales.csv. [hash:{content_hash}]']
+        assert [(operation, path) for operation, path, _, _ in _requests(recorder)] == [
+            ('create_directory', 'out'),
+            ('create_directory', 'out/charts'),
+            ('write', 'out/charts/sales.csv'),
+        ]
+        assert recorder.notifications == [
+            ('DirectoryCreatedEvent', 'out', None),
+            ('DirectoryCreatedEvent', 'out/charts', None),
+        ]
+
+    @pytest.mark.parametrize(
+        ('name', 'arguments', 'refusal'),
+        [
+            ('write_file', {'path': 'out/file.txt', 'content': 'x'}, 'was not created'),
+            ('move_file', {'source': 'a.txt', 'destination': 'out/a.txt'}, 'was not created'),
+            ('copy_file', {'source': 'a.txt', 'destination': 'out/a.txt'}, 'was not created'),
+        ],
+    )
+    async def test_a_cancelled_parent_stops_the_change(
+        self, root: Path, name: str, arguments: dict[str, object], refusal: str
+    ) -> None:
+        recorder = Recorder(cancel=frozenset({'create_directory'}))
+        assert await _run(root, [(name, arguments)], recorder, create_parents=True) == [f"['out' {refusal}: not today]"]
+        assert not (root / 'out').exists()
+        assert (root / 'a.txt').exists()
+
+    async def test_off_by_default(self, root: Path) -> None:
+        result = await call_tool(
+            [FileSystem[None](root_dir=root)],
+            'write_file',
+            {'path': 'out/file.txt', 'content': 'x'},
+            workspace=LocalWorkspaceBackend(root),
+        )
+        assert "Parent directory 'out' does not exist" in result

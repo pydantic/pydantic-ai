@@ -598,6 +598,10 @@ async def test_file_methods_run_in_the_sandbox(tools: FakeRemoteTools, tmp_path:
     assert (await workspace.stat('docs/notes.txt')).size == 5
     assert [entry.name for entry in await workspace.list_dir('docs')] == ['notes.txt']
     assert await workspace.realpath('docs/../docs/notes.txt') == f'{working_dir}/docs/notes.txt'
+    await workspace.copy('docs/notes.txt', 'docs/copy.txt')
+    await workspace.move('docs/copy.txt', 'docs/moved.txt')
+    assert (tmp_path / 'docs' / 'moved.txt').read_text() == 'hello'
+    assert not (tmp_path / 'docs' / 'copy.txt').exists()
     await workspace.remove('docs')
     assert not (tmp_path / 'docs').exists()
     assert tools.bwrap_calls

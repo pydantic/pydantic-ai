@@ -13,7 +13,7 @@ import re
 import shlex
 import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 from typing import Concatenate, ParamSpec, TypeVar
@@ -63,6 +63,9 @@ from pydantic_ai_harness.file_system._events import (
     MAX_DIFF_SOURCE_CHARS,
     DirectoryCreatedEvent,
     DirectoryListedEvent,
+    FileCopiedEvent,
+    FileDeletedEvent,
+    FileMovedEvent,
     FileReadEvent,
     FilesSearchedEvent,
     FileWrittenEvent,
@@ -93,7 +96,10 @@ DEFAULT_TOOL_NAMES: tuple[str, ...] = (
 RIPGREP_TOOL_NAMES: tuple[str, ...] = ('list_files', 'grep')
 """Opt-in tools backed by the `rg` executable, which respects `.gitignore` and skips hidden files."""
 
-FILE_SYSTEM_TOOL_NAMES: tuple[str, ...] = (*DEFAULT_TOOL_NAMES, *RIPGREP_TOOL_NAMES)
+FILE_MANAGEMENT_TOOL_NAMES: tuple[str, ...] = ('delete_file', 'move_file', 'copy_file')
+"""Opt-in tools that delete, move and copy files, through the same path checks as `write_file`."""
+
+FILE_SYSTEM_TOOL_NAMES: tuple[str, ...] = (*DEFAULT_TOOL_NAMES, *RIPGREP_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES)
 """Every tool `FileSystem` can register, in registration order."""
 
 _MAX_SEARCH_FILE_BYTES = 10 << 20
@@ -597,6 +603,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         cwd: Path | None = None,
         max_retries: int | None = None,
         max_image_side: int | None = None,
+        create_parents: bool = False,
     ) -> None:
         super().__init__(id=id, max_retries=max_retries)
         if cwd is not None:
@@ -628,6 +635,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         if max_image_side is not None:
             require_pillow()
         self._max_image_side = max_image_side
+        self._create_parents = create_parents
         self._tools = tuple(tools)
         if unknown := sorted(set(self._tools) - set(FILE_SYSTEM_TOOL_NAMES)):
             raise ValueError(
@@ -645,10 +653,13 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             'file_info': self._file_info_tool,
             'list_files': self._list_files_tool,
             'grep': self._grep_tool,
+            'delete_file': self._delete_file_tool if content_hashes else self._delete_file_tool_unhashed,
+            'move_file': self._move_file_tool if content_hashes else self._move_file_tool_unhashed,
+            'copy_file': self._copy_file_tool,
         }
         for name in FILE_SYSTEM_TOOL_NAMES:
             if name in self._tools:
-                changes = name in {'write_file', 'edit_file', 'create_directory'}
+                changes = name in {'write_file', 'edit_file', 'create_directory', *FILE_MANAGEMENT_TOOL_NAMES}
                 self.add_function(
                     registrations[name],
                     name=name,
@@ -707,24 +718,29 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         return _Scope(facade, bounds, workspace)
 
     @asynccontextmanager
-    async def _changing(self, scope: _Scope, real: str) -> AsyncGenerator[None]:
-        """Let one write or edit at a time read and replace the file at `real` in this workspace.
+    async def _changing(self, scope: _Scope, *reals: str) -> AsyncGenerator[None]:
+        """Let one change at a time read and replace the files at `reals` in this workspace.
 
         Workspace I/O suspends between a call's read and its write, so without this two concurrent
         edits both start from the same content and the later write drops the earlier change. Keyed
         by the real path, so a symlink and its target share a turn; where real paths go unchecked
-        (`root_dir='/'` without patterns) it is the path as written.
+        (`root_dir='/'` without patterns) it is the path as written. A move or copy takes both its
+        files' turns, in path order, so two calls on the same files can't wait on each other.
         """
-        key = (id(scope.given), real)
-        entry = self._path_locks.setdefault(key, _PathLock())
-        entry.users += 1
+        keys = [(id(scope.given), real) for real in sorted(set(reals))]
+        entries = [self._path_locks.setdefault(key, _PathLock()) for key in keys]
+        for entry in entries:
+            entry.users += 1
         try:
-            async with entry.lock:
+            async with AsyncExitStack() as stack:
+                for entry in entries:
+                    await stack.enter_async_context(entry.lock)
                 yield
         finally:
-            entry.users -= 1
-            if not entry.users:
-                del self._path_locks[key]
+            for key, entry in zip(keys, entries):
+                entry.users -= 1
+                if not entry.users:
+                    del self._path_locks[key]
 
     async def _resolve_path(self, scope: _Scope, path: str) -> tuple[str, str]:
         """Resolve path from the working directory, rejecting any that leads outside the root.
@@ -1161,21 +1177,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             entry = await self._stat(scope, resolved)
             if entry is not None and entry.is_dir:
                 raise ModelRetry(f'Path {path!r} exists and is not a regular file.')
-
-            parent = scope.paths.dirname(resolved)
-            try:
-                parent_entry = await scope.workspace.stat(parent)
-            except FileNotFoundError as exc:
-                parent_rel = scope.relative(parent, scope.bounds.root)
-                raise FileNotFoundError(
-                    f"Parent directory '{parent_rel}' does not exist. Create the parent directory first."
-                ) from exc
-            except NotADirectoryError as exc:
-                raise ModelRetry(f'Path {path!r} has a parent that is not a directory.') from exc
-            # Checked before the announcement, like `create_directory` does, so a
-            # listener is only asked about a write the filesystem would accept.
-            if not parent_entry.is_dir:
-                raise ModelRetry(f'Path {path!r} has a parent that is not a directory.')
+            if (refusal := await self._check_parent(scope, ctx, resolved, path)) is not None:
+                return refusal
 
             # Outside a run nothing is announced: the diff is for listeners, and the
             # check of `expected_hash` just before the write is the whole contract.
@@ -1201,6 +1204,44 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         if ctx is not None:
             await ctx.emit(FileWrittenEvent(**self._event_location(scope, resolved), content_hash=new_hash))
         return f'Wrote {len(content)} chars ({lines} lines) to {path}.{self._hash_suffix(new_hash)}'
+
+    async def _check_parent(
+        self, scope: _Scope, ctx: RunContext[AgentDepsT] | None, resolved: str, path: str
+    ) -> str | None:
+        """Refuse a new file at `resolved` below a file, or below a missing directory unless `create_parents` is set.
+
+        Checked before the announcement, like `create_directory` does, so a
+        listener is only asked about a change the filesystem would accept. With
+        `create_parents`, the missing directories are checked against the patterns
+        as writes, all before any is created, then each is announced and created
+        like a `create_directory`. Returns a listener's refusal, or `None`.
+        """
+        parent = scope.paths.dirname(resolved)
+        missing: list[str] = []
+        current = parent
+        # The filesystem root always exists, so the walk ends.
+        while (entry := await self._stat(scope, current)) is None:
+            missing.append(current)
+            current = scope.paths.dirname(current)
+        if not entry.is_dir:
+            raise ModelRetry(f'Path {path!r} has a parent that is not a directory.')
+        if not missing:
+            return None
+        if not self._create_parents:
+            parent_rel = scope.relative(parent, scope.bounds.root)
+            raise FileNotFoundError(
+                f"Parent directory '{parent_rel}' does not exist. Create the parent directory first."
+            )
+        for directory in missing:
+            await self._safe_resolve(scope, directory, write=True)
+        for directory in reversed(missing):
+            change = Change.propose(**self._event_location(scope, directory), operation='create_directory')
+            if (refusal := await self._request(scope, ctx, change, path=directory, resolved=directory)) is not None:
+                return refusal
+            await scope.workspace.make_dir(directory)
+            if ctx is not None:
+                await ctx.emit(DirectoryCreatedEvent(**self._event_location(scope, directory)))
+        return None
 
     async def _request(
         self, scope: _Scope, ctx: RunContext[AgentDepsT] | None, change: Change, *, path: str, resolved: str
@@ -2268,6 +2309,200 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         if ctx is not None:
             await ctx.emit(DirectoryCreatedEvent(**self._event_location(scope, resolved)))
         return f'Created directory: {path}'
+
+    async def _require_file(self, scope: _Scope, resolved: str, path: str, *, tool: str) -> None:
+        """Refuse a `delete_file`, `move_file` or `copy_file` whose `path` is missing or a directory."""
+        entry = await self._stat(scope, resolved)
+        if entry is None:
+            raise FileNotFoundError(f'File not found: {path}')
+        if entry.is_dir:
+            raise ModelRetry(f'Path {path!r} is a directory; {tool} only works on files.')
+
+    async def _check_destination(
+        self, scope: _Scope, ctx: RunContext[AgentDepsT] | None, source_real: str, real: str, resolved: str, path: str
+    ) -> str | None:
+        """Refuse a move or copy onto its source or a directory, then check the parent as `write_file` does."""
+        if real == source_real:
+            raise ModelRetry(f'{path!r} is the file being moved or copied; choose another destination.')
+        entry = await self._stat(scope, resolved)
+        if entry is not None and entry.is_dir:
+            raise ModelRetry(f'Path {path!r} exists and is not a regular file.')
+        return await self._check_parent(scope, ctx, resolved, path)
+
+    async def delete_file(self, path: str, *, expected_hash: str | None = None, workspace: WorkspaceBackend) -> str:
+        """Delete a file in `workspace` directly, outside an agent run."""
+        return await self._delete_file(await self._scope(workspace), None, path, expected_hash=expected_hash)
+
+    async def _delete_file_tool(
+        self, ctx: RunContext[AgentDepsT], path: str, *, expected_hash: str | None = None
+    ) -> str:
+        """Delete a file with conflict detection.
+
+        Args:
+            ctx: The current agent run context.
+            path: File path relative to the working directory.
+            expected_hash: If provided, the delete is rejected when the file's
+                current hash doesn't match (optimistic concurrency).
+        """
+        return await self._delete_file(
+            await self._scope(ctx.workspace), event_ctx(ctx, 'FileSystem', asks=True), path, expected_hash=expected_hash
+        )
+
+    async def _delete_file_tool_unhashed(self, ctx: RunContext[AgentDepsT], path: str) -> str:
+        """Delete a file.
+
+        Args:
+            ctx: The current agent run context.
+            path: File path relative to the working directory.
+        """
+        return await self._delete_file(await self._scope(ctx.workspace), event_ctx(ctx, 'FileSystem', asks=True), path)
+
+    @_recoverable
+    async def _delete_file(
+        self, scope: _Scope, ctx: RunContext[AgentDepsT] | None, path: str, *, expected_hash: str | None = None
+    ) -> str:
+        resolved, real = await self._safe_resolve_real(scope, path, write=True)
+        async with self._changing(scope, real):
+            await self._require_file(scope, resolved, path, tool='delete_file')
+            guard = expected_hash
+            if ctx is not None:
+                old, guard = await self._announced_state(
+                    scope, resolved, path, exists=True, expected_hash=expected_hash
+                )
+                change = Change.propose(**self._event_location(scope, resolved), operation='delete', old=old)
+                if (refusal := await self._request(scope, ctx, change, path=path, resolved=resolved)) is not None:
+                    return refusal
+            if guard is not None:
+                await self._check_guard(scope, resolved, path, guard)
+            await scope.workspace.remove(resolved)
+        if ctx is not None:
+            await ctx.emit(FileDeletedEvent(**self._event_location(scope, resolved)))
+        return f'Deleted {path}.'
+
+    async def move_file(
+        self, source: str, destination: str, *, expected_hash: str | None = None, workspace: WorkspaceBackend
+    ) -> str:
+        """Move or rename a file in `workspace` directly, outside an agent run."""
+        return await self._move_file(
+            await self._scope(workspace), None, source, destination, expected_hash=expected_hash
+        )
+
+    async def _move_file_tool(
+        self, ctx: RunContext[AgentDepsT], source: str, destination: str, *, expected_hash: str | None = None
+    ) -> str:
+        """Move or rename a file, replacing a file at the destination, with conflict detection.
+
+        Args:
+            ctx: The current agent run context.
+            source: Path of the file to move, relative to the working directory.
+            destination: Its new path, relative to the working directory.
+            expected_hash: If provided, the move is rejected when the source's
+                current hash doesn't match (optimistic concurrency).
+        """
+        return await self._move_file(
+            await self._scope(ctx.workspace),
+            event_ctx(ctx, 'FileSystem', asks=True),
+            source,
+            destination,
+            expected_hash=expected_hash,
+        )
+
+    async def _move_file_tool_unhashed(self, ctx: RunContext[AgentDepsT], source: str, destination: str) -> str:
+        """Move or rename a file, replacing a file at the destination.
+
+        Args:
+            ctx: The current agent run context.
+            source: Path of the file to move, relative to the working directory.
+            destination: Its new path, relative to the working directory.
+        """
+        return await self._move_file(
+            await self._scope(ctx.workspace), event_ctx(ctx, 'FileSystem', asks=True), source, destination
+        )
+
+    @_recoverable
+    async def _move_file(
+        self,
+        scope: _Scope,
+        ctx: RunContext[AgentDepsT] | None,
+        source: str,
+        destination: str,
+        *,
+        expected_hash: str | None = None,
+    ) -> str:
+        # Moving a file away changes its old path as much as deleting it does, so both paths are checked as writes.
+        source_resolved, source_real = await self._safe_resolve_real(scope, source, write=True)
+        resolved, real = await self._safe_resolve_real(scope, destination, write=True)
+        async with self._changing(scope, source_real, real):
+            await self._require_file(scope, source_resolved, source, tool='move_file')
+            if expected_hash is not None:
+                await self._check_guard(scope, source_resolved, source, expected_hash)
+            if (
+                refusal := await self._check_destination(scope, ctx, source_real, real, resolved, destination)
+            ) is not None:
+                return refusal
+            change = Change.propose(
+                **self._event_location(scope, source_resolved),
+                operation='move',
+                destination=self._event_location(scope, resolved)['path'],
+            )
+            if (refusal := await self._request(scope, ctx, change, path=destination, resolved=resolved)) is not None:
+                return refusal
+            if expected_hash is not None:
+                # A listener may take a while; the source must still be the file the hash was checked against.
+                await self._check_guard(scope, source_resolved, source, expected_hash)
+            await scope.workspace.move(source_resolved, resolved)
+        if ctx is not None:
+            await ctx.emit(
+                FileMovedEvent(
+                    **self._event_location(scope, source_resolved),
+                    destination=self._event_location(scope, resolved)['path'],
+                )
+            )
+        return f'Moved {source} to {destination}.'
+
+    async def copy_file(self, source: str, destination: str, *, workspace: WorkspaceBackend) -> str:
+        """Copy a file in `workspace` directly, outside an agent run."""
+        return await self._copy_file(await self._scope(workspace), None, source, destination)
+
+    async def _copy_file_tool(self, ctx: RunContext[AgentDepsT], source: str, destination: str) -> str:
+        """Copy a file, replacing a file at the destination.
+
+        Args:
+            ctx: The current agent run context.
+            source: Path of the file to copy, relative to the working directory.
+            destination: The copy's path, relative to the working directory.
+        """
+        return await self._copy_file(
+            await self._scope(ctx.workspace), event_ctx(ctx, 'FileSystem', asks=True), source, destination
+        )
+
+    @_recoverable
+    async def _copy_file(self, scope: _Scope, ctx: RunContext[AgentDepsT] | None, source: str, destination: str) -> str:
+        # A copy only reads its source, so a read-only source can be copied; the destination is a write.
+        source_resolved, source_real = await self._safe_resolve_real(scope, source)
+        resolved, real = await self._safe_resolve_real(scope, destination, write=True)
+        async with self._changing(scope, source_real, real):
+            await self._require_file(scope, source_resolved, source, tool='copy_file')
+            if (
+                refusal := await self._check_destination(scope, ctx, source_real, real, resolved, destination)
+            ) is not None:
+                return refusal
+            change = Change.propose(
+                **self._event_location(scope, source_resolved),
+                operation='copy',
+                destination=self._event_location(scope, resolved)['path'],
+            )
+            if (refusal := await self._request(scope, ctx, change, path=destination, resolved=resolved)) is not None:
+                return refusal
+            await scope.workspace.copy(source_resolved, resolved)
+        if ctx is not None:
+            await ctx.emit(
+                FileCopiedEvent(
+                    **self._event_location(scope, source_resolved),
+                    destination=self._event_location(scope, resolved)['path'],
+                )
+            )
+        return f'Copied {source} to {destination}.'
 
     async def file_info(self, path: str, *, workspace: WorkspaceBackend) -> str:
         """Get metadata about a file or directory in `workspace` directly, outside an agent run."""

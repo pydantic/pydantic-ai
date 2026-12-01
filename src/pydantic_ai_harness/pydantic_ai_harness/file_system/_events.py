@@ -33,7 +33,7 @@ MAX_EVENT_DIFF_CHARS = 8192
 MAX_DIFF_SOURCE_CHARS = 4 * MAX_EVENT_DIFF_CHARS
 """Longest text on either side of a change that is still diffed; past it the `diff` is the headers alone."""
 
-FileOperation = Literal['write', 'edit', 'create_directory']
+FileOperation = Literal['write', 'edit', 'create_directory', 'delete', 'move', 'copy']
 """The change a `FileChangeRequestedEvent` announces."""
 
 SearchKind = Literal['find', 'grep']
@@ -93,6 +93,32 @@ class DirectoryCreatedEvent(CapabilityEvent, namespace=FILE_SYSTEM_EVENTS):
 
 
 @dataclass(kw_only=True)
+class FileDeletedEvent(CapabilityEvent, namespace=FILE_SYSTEM_EVENTS):
+    """A file was deleted by `delete_file`."""
+
+    path: str
+    root_dir: str
+
+
+@dataclass(kw_only=True)
+class FileMovedEvent(CapabilityEvent, namespace=FILE_SYSTEM_EVENTS):
+    """A file was moved or renamed by `move_file`; `destination` is its new path, relative to `root_dir` like `path`."""
+
+    path: str
+    root_dir: str
+    destination: str
+
+
+@dataclass(kw_only=True)
+class FileCopiedEvent(CapabilityEvent, namespace=FILE_SYSTEM_EVENTS):
+    """A file was copied by `copy_file`; `destination` is the copy's path, relative to `root_dir` like `path`."""
+
+    path: str
+    root_dir: str
+    destination: str
+
+
+@dataclass(kw_only=True)
 class FilesSearchedEvent(CapabilityEvent, namespace=FILE_SYSTEM_EVENTS):
     """A search under `path` finished.
 
@@ -128,7 +154,10 @@ class FileChangeRequestedEvent(
     the tool result.
 
     `diff` is the unified diff from the current content to the proposed
-    content; a new file diffs from empty, and a `create_directory` has none.
+    content; a new file diffs from empty, a deleted one diffs to empty, and a
+    `create_directory`, `move` or `copy` has none. For a `move` or `copy`,
+    `path` is the source and `destination` the path it goes to, relative to
+    `root_dir` like `path`; a file already there is replaced.
     """
 
     path: str
@@ -136,6 +165,7 @@ class FileChangeRequestedEvent(
     operation: FileOperation
     diff: str
     truncated: bool
+    destination: str | None = None
     cancelled: bool = False
     cancel_reason: str | None = None
 

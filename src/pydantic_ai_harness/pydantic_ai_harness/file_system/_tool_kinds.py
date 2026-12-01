@@ -139,6 +139,35 @@ class GrepArgs(TypedDict):
     """Lines of context to show around each match."""
 
 
+class DeleteFileArgs(TypedDict):
+    """Arguments of a `delete_file` call."""
+
+    path: str
+    """File path relative to the working directory."""
+    expected_hash: NotRequired[str | None]
+    """The hash the file must have for the delete to go ahead; only offered with `content_hashes=True`."""
+
+
+class MoveFileArgs(TypedDict):
+    """Arguments of a `move_file` call."""
+
+    source: str
+    """Path of the file to move, relative to the working directory."""
+    destination: str
+    """Its new path, relative to the working directory."""
+    expected_hash: NotRequired[str | None]
+    """The hash the source must have for the move to go ahead; only offered with `content_hashes=True`."""
+
+
+class CopyFileArgs(TypedDict):
+    """Arguments of a `copy_file` call."""
+
+    source: str
+    """Path of the file to copy, relative to the working directory."""
+    destination: str
+    """The copy's path, relative to the working directory."""
+
+
 # `read_file` declares no content shape: its result is `str | list[str | BinaryContent]`, which
 # `ToolKind(content=...)` cannot take, as it accepts a class and not a union.
 READ_FILE_KIND = ToolKind(FILE_SYSTEM_EVENTS, 'read_file', args=ReadFileArgs)
@@ -170,6 +199,15 @@ LIST_FILES_KIND = ToolKind(FILE_SYSTEM_EVENTS, 'list_files', args=ListFilesArgs)
 
 GREP_KIND = ToolKind(FILE_SYSTEM_EVENTS, 'grep', args=GrepArgs)
 """The kind of `FileSystem`'s ripgrep-backed `grep` tool, whatever it is named."""
+
+DELETE_FILE_KIND = ToolKind(FILE_SYSTEM_EVENTS, 'delete_file', args=DeleteFileArgs)
+"""The kind of `FileSystem`'s opt-in `delete_file` tool, whatever it is named."""
+
+MOVE_FILE_KIND = ToolKind(FILE_SYSTEM_EVENTS, 'move_file', args=MoveFileArgs)
+"""The kind of `FileSystem`'s opt-in `move_file` tool, whatever it is named."""
+
+COPY_FILE_KIND = ToolKind(FILE_SYSTEM_EVENTS, 'copy_file', args=CopyFileArgs)
+"""The kind of `FileSystem`'s opt-in `copy_file` tool, whatever it is named."""
 
 
 class ReadFileCallPart(ToolCallPart[ReadFileArgs], kind=READ_FILE_KIND):
@@ -221,6 +259,18 @@ class GrepCallPart(ToolCallPart[GrepArgs], kind=GREP_KIND):
     """A call to `FileSystem`'s ripgrep-backed `grep` tool, under whatever name it was offered."""
 
 
+class DeleteFileCallPart(ToolCallPart[DeleteFileArgs], kind=DELETE_FILE_KIND):
+    """A call to `FileSystem`'s opt-in `delete_file` tool, under whatever name it was offered."""
+
+
+class MoveFileCallPart(ToolCallPart[MoveFileArgs], kind=MOVE_FILE_KIND):
+    """A call to `FileSystem`'s opt-in `move_file` tool, under whatever name it was offered."""
+
+
+class CopyFileCallPart(ToolCallPart[CopyFileArgs], kind=COPY_FILE_KIND):
+    """A call to `FileSystem`'s opt-in `copy_file` tool, under whatever name it was offered."""
+
+
 FILE_SYSTEM_TOOL_KINDS: dict[str, ToolKind] = {
     'read_file': READ_FILE_KIND,
     'write_file': WRITE_FILE_KIND,
@@ -232,6 +282,9 @@ FILE_SYSTEM_TOOL_KINDS: dict[str, ToolKind] = {
     'file_info': FILE_INFO_KIND,
     'list_files': LIST_FILES_KIND,
     'grep': GREP_KIND,
+    'delete_file': DELETE_FILE_KIND,
+    'move_file': MOVE_FILE_KIND,
+    'copy_file': COPY_FILE_KIND,
 }
 """The kind of each tool in `FILE_SYSTEM_TOOL_NAMES`, keyed by the name `FileSystem` registers it under."""
 

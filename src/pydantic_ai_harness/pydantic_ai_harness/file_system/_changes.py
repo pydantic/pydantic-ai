@@ -19,6 +19,9 @@ _REFUSALS: dict[FileOperation, str] = {
     'write': 'was not written',
     'edit': 'was not edited',
     'create_directory': 'was not created',
+    'delete': 'was not deleted',
+    'move': 'was not moved',
+    'copy': 'was not copied',
 }
 
 _NO_NEWLINE = '\\ No newline at end of file'
@@ -128,13 +131,23 @@ class Change:
     operation: FileOperation
     diff: str
     truncated: bool
+    destination: str | None = None
 
     @classmethod
     def propose(
-        cls, *, path: str, root_dir: str, operation: FileOperation, old: str | None = '', new: str = ''
+        cls,
+        *,
+        path: str,
+        root_dir: str,
+        operation: FileOperation,
+        old: str | None = '',
+        new: str = '',
+        destination: str | None = None,
     ) -> Change:
         diff, truncated = unified_diff(old, new, path=path)
-        return cls(path=path, root_dir=root_dir, operation=operation, diff=diff, truncated=truncated)
+        return cls(
+            path=path, root_dir=root_dir, operation=operation, diff=diff, truncated=truncated, destination=destination
+        )
 
     async def request(self, ctx: RunContext[AgentDepsT]) -> str | None:
         """Announce the change to the run's listeners.
@@ -143,7 +156,12 @@ class Change:
         change, or `None` when it may proceed.
         """
         event = FileChangeRequestedEvent(
-            path=self.path, root_dir=self.root_dir, operation=self.operation, diff=self.diff, truncated=self.truncated
+            path=self.path,
+            root_dir=self.root_dir,
+            operation=self.operation,
+            diff=self.diff,
+            truncated=self.truncated,
+            destination=self.destination,
         )
         await ctx.emit(event)
         if not event.cancelled:

@@ -450,6 +450,12 @@ class BubblewrapWorkspace(WrapperWorkspace):
     async def remove(self, path: str) -> None:
         await self._files.remove(path)
 
+    async def move(self, src: str, dst: str) -> None:
+        await self._files.move(src, dst)
+
+    async def copy(self, src: str, dst: str) -> None:
+        await self._files.copy(src, dst)
+
     async def exists(self, path: str) -> bool:
         return await self._files.exists(path)
 

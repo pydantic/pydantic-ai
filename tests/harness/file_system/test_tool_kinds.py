@@ -24,7 +24,9 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.file_system import (
+    COPY_FILE_KIND,
     CREATE_DIRECTORY_KIND,
+    DELETE_FILE_KIND,
     EDIT_FILE_KIND,
     FILE_INFO_KIND,
     FILE_SYSTEM_TOOL_NAMES,
@@ -32,10 +34,13 @@ from pydantic_ai_harness.file_system import (
     GREP_KIND,
     LIST_DIRECTORY_KIND,
     LIST_FILES_KIND,
+    MOVE_FILE_KIND,
     READ_FILE_KIND,
     SEARCH_FILES_KIND,
     WRITE_FILE_KIND,
+    CopyFileCallPart,
     CreateDirectoryCallPart,
+    DeleteFileCallPart,
     EditFileCallPart,
     FileInfoCallPart,
     FileSystem,
@@ -43,6 +48,7 @@ from pydantic_ai_harness.file_system import (
     GrepCallPart,
     ListDirectoryCallPart,
     ListFilesCallPart,
+    MoveFileCallPart,
     ReadFileCallPart,
     ReadFileReturnPart,
     SearchFilesCallPart,
@@ -60,6 +66,9 @@ KINDS: dict[str, ToolKind] = {
     'file_info': FILE_INFO_KIND,
     'list_files': LIST_FILES_KIND,
     'grep': GREP_KIND,
+    'delete_file': DELETE_FILE_KIND,
+    'move_file': MOVE_FILE_KIND,
+    'copy_file': COPY_FILE_KIND,
 }
 
 CALLS: dict[str, tuple[type[ToolCallPart], dict[str, object]]] = {
@@ -76,6 +85,9 @@ CALLS: dict[str, tuple[type[ToolCallPart], dict[str, object]]] = {
     'file_info': (FileInfoCallPart, {'path': 'a.txt'}),
     'list_files': (ListFilesCallPart, {'glob': '*.py'}),
     'grep': (GrepCallPart, {'pattern': 'x', 'ignore_case': True, 'literal': False, 'context': 2}),
+    'delete_file': (DeleteFileCallPart, {'path': 'a.txt', 'expected_hash': 'abc'}),
+    'move_file': (MoveFileCallPart, {'source': 'a.txt', 'destination': 'b.txt', 'expected_hash': None}),
+    'copy_file': (CopyFileCallPart, {'source': 'a.txt', 'destination': 'b.txt'}),
 }
 
 
