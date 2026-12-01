@@ -100,7 +100,8 @@ async def _run(
     async with anyio.create_task_group() as tg:
         if resolve is not None:
             tg.start_soon(resolve_when_asked)
-        return await run_in_task(db, body, attempts=2)
+        task_id = await run_in_task(db, body, attempts=2)
+    return task_id
 
 
 async def test_an_approval_resumes_the_task_without_asking_again(pgtask_db: PGTaskDatabase) -> None:
