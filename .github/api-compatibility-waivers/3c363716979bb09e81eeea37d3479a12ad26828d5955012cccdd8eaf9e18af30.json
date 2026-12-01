@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "pax 0.x: `pydantic_ai_pax.runtime.session.folder_authority` is replaced by `authority_of`, which asks the session folder's `LocalWorkspace` for the level of any file (the folder's trust level inside it, `'none'` outside it) instead of matching only the folder itself. Its one caller is pax's MCP server loader; the function is pax-internal, outside the documented plugin-author paths (`pydantic_ai_pax.plugins`, `pydantic_ai_pax.commands`).",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15556"
+}

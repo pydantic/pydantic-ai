@@ -657,7 +657,6 @@ async def test_authority_of_is_the_session_folder_s_trust_during_a_run(
     await session.prompt('go')
 
     assert seen == [expected, expected]
-    assert await authority_of(tmp_path / 'AGENTS.md') == 'operator'
 
 
 @pytest.mark.parametrize(('trusted', 'expected'), [(True, 'operator'), (False, 'none')], ids=['trusted', 'untrusted'])
@@ -682,4 +681,12 @@ async def test_authority_of_ancestor_file_is_the_session_folder_s_trust_for_a_fi
     await session.prompt('go')
 
     assert seen == [expected]
+
+
+async def test_authority_of_is_operator_outside_a_session_run(tmp_path: Path) -> None:
+    """With no session run in progress there is no folder to ask, so every file is the operator's.
+
+    Not a VCR test: no model request is involved.
+    """
+    assert await authority_of(tmp_path / 'AGENTS.md') == 'operator'
     assert await authority_of_ancestor_file(tmp_path / '.mcp.json') == 'operator'
