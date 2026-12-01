@@ -1030,7 +1030,7 @@ async def test_tool_availability_announcement_on_a_model_without_tool_addition_i
     def later() -> str:
         return 'later ran'
 
-    toolset = FunctionToolset[None]()
+    toolset = FunctionToolset()
 
     @toolset.tool_plain
     def unlock() -> str:
