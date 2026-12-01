@@ -163,7 +163,8 @@ restores no cache on such an event. `setup-douwebot-tools` restores its cache on
 when `github.ref` is `refs/heads/main`, and installs its pinned tools otherwise. Give `setup-uv`
 `enable-cache: false` in such a job: its default, `auto`, caches on `pull_request`.
 
-Build a job with a write or `id-token` permission from clean caches on every event.
+Build a job with a write or `id-token` permission from clean caches on every event. The `stale` job of
+`stale.yml` is exempt.
 `CACHE_INPUTS` in `.github/scripts/test_write_permission_caches.py` lists the actions such a job may
 use, and the inputs that turn their caches off.
 
