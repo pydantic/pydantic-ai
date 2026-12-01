@@ -541,9 +541,10 @@ def test_main_scopes_pax_to_public_plugin_and_app_modules(
     ]
     reported = [
         Finding('pydantic_ai_pax', f'{pax}/app.py', 5, 'chat: Public object was removed'),
-        Finding('pydantic_ai_pax', f'{pax}/plugins/__init__.py', 6, 'Plugin: Public object was removed'),
-        Finding('pydantic_ai_pax', f'{pax}/plugins/sign_in.py', 7, 'sign_in_now: Public object was removed'),
-        Finding('pydantic_ai_pax', f'{pax}/ui/rendering/status.py', 8, 'StatusSegment: Public object was removed'),
+        Finding('pydantic_ai_pax', f'{pax}/config/builtins.py', 6, 'DEFAULT_PLUGINS: Public object was removed'),
+        Finding('pydantic_ai_pax', f'{pax}/plugins/__init__.py', 7, 'Plugin: Public object was removed'),
+        Finding('pydantic_ai_pax', f'{pax}/plugins/sign_in.py', 8, 'sign_in_now: Public object was removed'),
+        Finding('pydantic_ai_pax', f'{pax}/ui/rendering/status.py', 9, 'StatusSegment: Public object was removed'),
     ]
     config = _config(tmp_path)
 

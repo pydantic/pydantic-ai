@@ -1598,25 +1598,15 @@ class LoadedPlugin(Generic[DepsT]):
         name = _HANDLERS[event]
         return getattr(type(self.plugin), name) is not getattr(Plugin, name)
 
-    @property
-    def has_configure(self) -> bool:
-        """Whether this plugin offers a settings menu, by overriding `settings_menu` or `configure`."""
-        cls = type(self.plugin)
-        return cls.settings_menu is not Plugin.settings_menu or cls.configure is not Plugin.configure
-
-    @property
-    def has_render(self) -> bool:
-        """Whether this plugin overrides `render`."""
-        return type(self.plugin).render is not Plugin.render
-
     def summary(self) -> str:
         """One line for the `/plugins` menu, naming only what the plugin contributes."""
         hook_count = sum(self.handles(event) for event in _HANDLERS)
+        has_render = type(self.plugin).render is not Plugin.render
         counts = (
             (len(list(self.commands)), 'command', 'commands'),
             (hook_count, 'hook', 'hooks'),
             (len(self.capabilities), 'capability', 'capabilities'),
-            (int(self.has_render), 'renderer', 'renderers'),
+            (int(has_render), 'renderer', 'renderers'),
             (len(self.status_segments), 'status segment', 'status segments'),
         )
         parts = [f'{count} {one if count == 1 else many}' for count, one, many in counts if count]

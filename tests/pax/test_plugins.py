@@ -153,8 +153,7 @@ def test_a_plugin_that_overrides_nothing_contributes_nothing() -> None:
     loaded = load_plugin(Bare, host())
     assert loaded.capabilities == ()
     assert loaded.summary() == 'nothing yet'
-    assert not loaded.has_configure
-    assert not loaded.has_render
+    assert loaded.plugin.settings_menu() is None
     assert loaded.plugin.render(FunctionToolCallEvent(part=ToolCallPart(tool_name='shout', args={}))) is None
 
 
