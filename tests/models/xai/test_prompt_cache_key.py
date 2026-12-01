@@ -10,9 +10,10 @@ import re
 import weakref
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import TypedDict
 
 import pytest
+from typing_extensions import Unpack
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import NativeTool
@@ -41,6 +42,15 @@ CONV_ID = 'x-grok-conv-id'
 Metadata = tuple[tuple[str, str], ...]
 
 
+class ClientKwargs(TypedDict, total=False):
+    """The arguments `XaiProvider` passes to `xai_sdk.AsyncClient`."""
+
+    api_key: str
+    api_host: str
+    timeout: float
+    metadata: Metadata
+
+
 @dataclass
 class RecordingStub:
     """A gRPC chat stub that records, for each call `Chat.sample()` and `Chat.stream()` make, its client's metadata."""
@@ -63,11 +73,11 @@ class RecordingStub:
         return chunks()
 
 
-def recording_client(sent: list[Metadata], created: list[dict[str, Any]], **kwargs: Any) -> AsyncClient:
+def recording_client(sent: list[Metadata], created: list[ClientKwargs], **kwargs: Unpack[ClientKwargs]) -> AsyncClient:
     """A real `xai_sdk.AsyncClient` whose chat stub records the client's metadata instead of sending requests."""
     created.append(kwargs)
     client = AsyncClient(**kwargs)
-    client.chat._stub = cast(Any, RecordingStub(kwargs.get('metadata') or (), sent))  # pyright: ignore[reportPrivateUsage]
+    client.chat._stub = RecordingStub(kwargs.get('metadata') or (), sent)  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
     return client
 
 
@@ -75,10 +85,10 @@ def recording_client(sent: list[Metadata], created: list[dict[str, Any]], **kwar
 class Clients:
     """The arguments of each client `XaiProvider` built, and the metadata of the client each request went out on."""
 
-    created: list[dict[str, Any]]
+    created: list[ClientKwargs]
     sent: list[Metadata]
 
-    def build(self, **kwargs: Any) -> AsyncClient:
+    def build(self, **kwargs: Unpack[ClientKwargs]) -> AsyncClient:
         return recording_client(self.sent, self.created, **kwargs)
 
     def keys(self) -> list[str | None]:

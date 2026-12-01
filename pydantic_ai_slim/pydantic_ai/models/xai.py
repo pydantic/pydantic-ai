@@ -377,7 +377,9 @@ class XaiModelSettings(ModelSettings, total=False):
     request without any of those, or when the [`XaiProvider`][pydantic_ai.providers.xai.XaiProvider] was given an
     `x-grok-conv-id` in its `metadata` or was built from a pre-configured `xai_client`, whose metadata it can't see.
 
-    Set a string to use your own key, for example to keep tenants apart, or `False` to send none.
+    Every conversation of an agent shares the derived key, so cache hits across them are predictable. If your app serves
+    users who don't trust each other, set a string key per tenant to keep their cached prefixes apart, or `False` to
+    send none.
 
     The xAI SDK only sets gRPC metadata per client, so the provider keeps a client, with its own gRPC channel, for each
     of the 32 most recently used keys. A provider built from a pre-configured `xai_client` can't make one, so the key
