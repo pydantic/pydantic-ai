@@ -623,19 +623,18 @@ has every host looked up as before. If your override refuses some hosts by name,
 also override `needs_resolution` to return `False` for them, so they are not
 looked up.
 
-Neither policy is a general security boundary. Microsoft's own playwright-mcp
-disclaims its origin filter the same way. A page can still signal outward through
-the request kinds the allowlist leaves alone (an image or script URL carries
-whatever the page puts in it). A hostname is classified on the answer this
-process gets, while Chromium resolves it again before connecting, so a record
-that changes in between (DNS rebinding) still wins. That, and the proxy-based
-enforcement mode which is what closes it, are tracked in
-[#415](https://github.com/pydantic/pydantic-ai-harness/issues/415).
+A policy blocks what this page says it blocks, and nothing more. A page can
+still signal outward through the request kinds the allowlist leaves alone (an
+image or script URL carries whatever the page puts in it). A hostname is
+classified on the answer this process gets, while Chromium resolves it again
+before connecting, so a record that changes in between (DNS rebinding) still
+wins. That, and the proxy-based enforcement mode which is what closes it, are
+tracked in [#415](https://github.com/pydantic/pydantic-ai-harness/issues/415).
 
-For untrusted-input scenarios, run the browser in a container or VM with an
-egress firewall, or front it with a proxy, and pair it with the harness's
-tool-approval hooks for consequential actions. Treat these as defense in depth,
-not a guarantee.
+For untrusted-input scenarios, also run the browser in a container or VM with
+an egress firewall, or front it with a proxy, and pair it with the harness's
+tool-approval hooks for consequential actions, to cover what the policy
+doesn't.
 
 ## Further reading
 
