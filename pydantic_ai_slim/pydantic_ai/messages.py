@@ -4256,7 +4256,8 @@ CompactionKind = TypeAliasType('CompactionKind', Literal['summary', 'truncation'
 
 - `'summary'`: a readable summary in `content`, possibly alongside a provider's `encrypted_content`. A part with
   neither, like a failed provider compaction, is an empty summary, which replaces nothing.
-- `'truncation'`: the history was dropped on purpose, and `content`, if set, is a note saying so.
+- `'truncation'`: the history was dropped on purpose, and `content` is a note saying so. It's sent with the same
+  frame as a summary for now.
 - `'opaque'`: only a provider's `encrypted_content`, which only a model that accepts it can read.
 """
 
@@ -4310,15 +4311,19 @@ class CompactionPart:
     * Anthropic (corresponds to the compaction block's `encrypted_content` field, from threshold compaction)
 
     When this field is set, `provider_name` is required to identify the provider that generated this data.
+
+    `provider_details` keeps a deprecated copy under the `'encrypted_content'` key, which a part constructed
+    without this field reads it back from, so `replace(part, encrypted_content=None)` alone keeps the payload: to
+    clear it, also drop that key from `provider_details`.
     """
 
     kind: CompactionKind = 'summary'
     """What the part puts in place of the history it replaced; see [`CompactionKind`][pydantic_ai.messages.CompactionKind].
 
     A part with only `encrypted_content` is `'opaque'`, even when constructed or loaded without a `kind`, as
-    histories stored by earlier versions are. Set `'truncation'` yourself on a part that marks history dropped
-    without a summary, like a sliding window's note: an empty summary is a failed compaction, which replaces
-    nothing, while a truncation replaces the history even without a note.
+    histories stored by earlier versions are. It's only ever derived from `'summary'`, never back, so
+    `replace(opaque_part, content=...)` keeps `'opaque'`: pass `kind='summary'` too. Set `'truncation'` yourself on a part that
+    marks history dropped without a summary, with a note saying so in `content`, like a sliding window's.
     """
 
     provider_name: str | None = None

@@ -631,12 +631,19 @@ def _empty_summary(request: CompactionRequest) -> CompactionResult:
     return CompactionResult(messages=messages, part=part, handler='h')
 
 
+def _truncation_without_a_note(request: CompactionRequest) -> CompactionResult:
+    """A truncation carries its note, so one without is as empty as a failed summary."""
+    part = CompactionPart(kind='truncation')
+    return CompactionResult(messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='h')
+
+
 @pytest.mark.parametrize(
     ('build', 'error', 'match'),
     [
         (_without_part, UserError, "compacted by 'h' must contain its `CompactionResult.part`"),
         (_not_ending_in_request, UserError, "compacted by 'h' must end with the request being answered"),
         (_empty_summary, UnexpectedModelBehavior, "The compaction by 'h' produced an empty summary"),
+        (_truncation_without_a_note, UnexpectedModelBehavior, "The compaction by 'h' produced an empty summary"),
     ],
 )
 async def test_result_is_checked(build: CompactionBuilder, error: type[Exception], match: str):
@@ -686,19 +693,19 @@ async def test_a_summary_must_not_go_ahead_of_the_standing_system_prompt():
         await agent.run('hi')
 
 
-def _truncation_without_a_note(request: CompactionRequest) -> CompactionResult:
-    """A truncation replaces the history even without a note, unlike an empty summary."""
+def _truncation_with_a_note(request: CompactionRequest) -> CompactionResult:
+    """A truncation's note stands in for the history it dropped."""
     opening = request.messages[0]
     assert isinstance(opening, ModelRequest)
     [system_prompt, *_] = opening.parts
-    part = CompactionPart(kind='truncation')
+    part = CompactionPart('Earlier messages were left out.', kind='truncation')
     return CompactionResult(
         messages=[ModelRequest(parts=[system_prompt, part]), request.messages[-1]], part=part, handler='h'
     )
 
 
 @pytest.mark.parametrize(
-    'build', [_summary_after_the_system_prompt, _provider_part_ahead_of_the_system_prompt, _truncation_without_a_note]
+    'build', [_summary_after_the_system_prompt, _provider_part_ahead_of_the_system_prompt, _truncation_with_a_note]
 )
 async def test_compactions_that_keep_the_standing_system_prompt_first_pass(build: CompactionBuilder):
     """A summary after the standing system prompt is fine, and a provider's part in its response isn't checked."""

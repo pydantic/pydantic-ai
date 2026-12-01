@@ -4244,6 +4244,19 @@ def test_compaction_part_encrypted_content_field_wins_over_the_legacy_key():
     assert replace(field_only, encrypted_content='other').provider_details == {'encrypted_content': 'other'}
 
 
+def test_compaction_part_replace_clears_the_payload_only_with_its_mirror():
+    """`replace(encrypted_content=None)` alone reads the payload back from the deprecated mirror; `kind` stays."""
+    opaque = CompactionPart(None, encrypted_content='blob', provider_name='openai', provider_details={'k': 1})
+
+    assert replace(opaque, encrypted_content=None).encrypted_content == 'blob'
+    cleared = replace(opaque, encrypted_content=None, provider_details={'k': 1})
+    assert (cleared.encrypted_content, cleared.provider_details) == (None, {'k': 1})
+
+    # `'opaque'` is never derived back to `'summary'`: a part given a summary says so itself.
+    assert replace(opaque, content='summary').kind == 'opaque'
+    assert replace(opaque, content='summary', kind='summary').kind == 'summary'
+
+
 @pytest.mark.parametrize(
     'part,kind',
     [

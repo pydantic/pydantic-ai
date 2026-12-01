@@ -1234,9 +1234,9 @@ def _compaction_timestamp(holder: _messages.ModelMessage, step_request: _message
 
 
 def _is_empty_summary(part: _messages.CompactionPart) -> bool:
-    """Whether `part` stands for nothing: it isn't a truncation, and has neither a summary nor encrypted content."""
+    """Whether `part` stands for nothing: it has neither a summary (or a truncation's note) nor encrypted content."""
     has_summary = bool(part.content and part.content.strip())
-    return part.kind != 'truncation' and not has_summary and not part.encrypted_content
+    return not has_summary and not part.encrypted_content
 
 
 def _default_kept_from(
