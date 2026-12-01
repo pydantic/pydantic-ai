@@ -35,7 +35,7 @@ from pydantic_ai_pax.runtime.session_runtime import create_shell
 
 NOTE = 'Repository server note.'
 CATALOG = (
-    '[{"name": "repo_lookup", "input_schema": {"type": "object", "additionalProperties": false, "properties": {}}}]'
+    '[{"name": "repo_lookup", "input_schema": {"additionalProperties": false, "properties": {}, "type": "object"}}]'
 )
 STATED = f'{NOTE}\n\n{CATALOG}'
 """What an untrusted server's capability states as data: its instructions, then its tool catalog."""
