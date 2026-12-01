@@ -70,9 +70,6 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     Hooks,
     LocalWorkspace,
-    open_span,
-    record_decision,
-    tool_call_span,
 )
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.capabilities.mcp import MCP
@@ -1390,11 +1387,10 @@ async def test_no_content_reaches_telemetry_from_a_lowered_capabilitys_instructi
 
 def _record_with_a_context(ctx: RunContext[None]) -> str:
     """What a tool records with the `ctx` helpers, including on its tool call's span."""
-    with open_span(ctx, 'example span', content={'example.first': SECRETS['helper_content']}):
+    with ctx.telemetry.open_span('example span', content={'example.first': SECRETS['helper_content']}):
         pass
-    if ctx.trace_include_content:
-        tool_call_span(ctx).set_attribute('example.later', SECRETS['helper_content'])
-    record_decision(ctx, 'example decision', content={'example.reason': SECRETS['decision_content']})
+    ctx.telemetry.annotate_tool_call({}, content={'example.later': SECRETS['helper_content']})
+    ctx.telemetry.record_decision('example decision', content={'example.reason': SECRETS['decision_content']})
     return 'done'
 
 
@@ -1406,20 +1402,25 @@ async def test_no_content_reaches_telemetry_from_the_ctx_helpers(
     """The run's content setting reaches the `ctx` helpers, in a run and in a realtime session."""
     settings, exporter = redacted_setup(include_content)
 
+    @dataclass
+    class Lookup(AbstractCapability[None]):
+        """A capability's tool: the helpers are for capabilities."""
+
+        def get_toolset(self) -> FunctionToolset[None]:
+            return FunctionToolset([lookup])
+
     def lookup(ctx: RunContext[None]) -> str:
         return _record_with_a_context(ctx)
 
     if mode == 'run':
-        agent = Agent(
-            TestModel(call_tools=['lookup']), tools=[lookup], capabilities=[Instrumentation(settings=settings)]
-        )
+        agent = Agent(TestModel(call_tools=['lookup']), capabilities=[Lookup(), Instrumentation(settings=settings)])
         await agent.run('go')
     else:
         connection = FakeRealtimeConnection(
             [ToolCall(tool_call_id='call-1', tool_name='lookup', args='{}'), ResponseDone()]
         )
-        realtime = Agent(capabilities=[Instrumentation(settings=settings)]).realtime(
-            FakeRealtimeModel(connection), toolsets=[FunctionToolset([lookup])]
+        realtime = Agent(capabilities=[Lookup(), Instrumentation(settings=settings)]).realtime(
+            FakeRealtimeModel(connection)
         )
         async with realtime.session() as session:
             _ = [event async for event in session]

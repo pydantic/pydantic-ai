@@ -87,8 +87,8 @@ changed course, and what it cost.
 Emitting nothing is a valid answer when core's own spans already cover the work.
 It is an answer to state in the docs, not a step to skip.
 
-The house pattern (`open_span`, `record_decision` and `tool_call_span` from
-`pydantic_ai.capabilities`, what to record, content, naming) is in
+The house pattern (`ctx.telemetry.open_span`, `ctx.telemetry.record_decision` and
+`ctx.telemetry.annotate_tool_call`, what to record, content, naming) is in
 `src/pydantic_ai_harness/agent_docs/capability-authoring.md` "Telemetry".
 
 ## Framing tags

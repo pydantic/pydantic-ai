@@ -1,4 +1,4 @@
-"""`open_span`, `record_decision` and `tool_call_span`: spans that follow the right run's tracer and content policy.
+"""`RunContext.telemetry`: spans that follow the right run's tracer and content policy, attributed to a capability.
 
 These are unit tests, not VCR tests: what they check is span attributes and the `INVALID_SPAN` and
 `NoOpTracer` branches, which no provider response can show, so the runs use `TestModel` or no model.
@@ -26,9 +26,6 @@ from pydantic_ai.capabilities import (
     ValidatedToolArgs,
     WrapRunHandler,
     WrapToolExecuteHandler,
-    open_span,
-    record_decision,
-    tool_call_span,
 )
 from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.exceptions import (
@@ -38,13 +35,14 @@ from pydantic_ai.exceptions import (
     SkipModelRequest,
     SkipToolExecution,
     SkipToolValidation,
+    UserError,
 )
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.realtime.codec import ResponseDone, ToolCall
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.toolsets import FunctionToolset, ToolsetTool, WrapperToolset
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.usage import RunUsage
 
 from .conftest import Instrumented, try_import
@@ -55,6 +53,8 @@ with try_import() as otel_sdk_installed:
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+CAPABILITY_ID = 'pydantic_ai.capability.id'
+
 pytestmark = pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 
 
@@ -63,17 +63,20 @@ class TraceBeforeRun(AbstractCapability[object]):
     """Records a span and a decision from `before_run`, which runs inside the run's span."""
 
     async def before_run(self, ctx: RunContext[object]) -> None:
-        with open_span(
-            ctx, 'example prepare', attributes={'example.kind': 'setup'}, content={'example.input': 'a'}
+        with ctx.telemetry.open_span(
+            'example prepare', attributes={'example.kind': 'setup'}, content={'example.input': 'a'}
         ) as span:
             if ctx.trace_include_content:
                 span.set_attribute('example.output', 'b')
-        record_decision(ctx, 'example decided', attributes={'example.kind': 'setup'}, content={'example.detail': 'c'})
+        ctx.telemetry.record_decision(
+            'example decided', attributes={'example.kind': 'setup'}, content={'example.detail': 'c'}
+        )
 
 
 def example_spans(exporter: InMemorySpanExporter) -> list[dict[str, AttributeValue]]:
+    """The capability's spans, without the capability id that `test_spans_carry_the_capability_id` checks."""
     return [
-        {'name': span.name, **(span.attributes or {})}
+        {'name': span.name, **{k: v for k, v in (span.attributes or {}).items() if k != CAPABILITY_ID}}
         for span in exporter.get_finished_spans()
         if span.name.startswith('example ')
     ]
@@ -151,7 +154,7 @@ class MarkToolCall(AbstractCapability[object]):
     async def before_tool_execute(
         self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
     ) -> ValidatedToolArgs:
-        tool_call_span(ctx).set_attribute('example.marked', True)
+        ctx.telemetry.annotate_tool_call({'example.marked': True})
         return args
 
     async def after_tool_execute(
@@ -163,26 +166,31 @@ class MarkToolCall(AbstractCapability[object]):
         args: ValidatedToolArgs,
         result: Any,
     ) -> Any:
-        tool_call_span(ctx).set_attribute('example.marked_after', True)
+        ctx.telemetry.annotate_tool_call({'example.marked_after': True})
         return result
 
 
+@dataclass
+class MarkInToolBody(AbstractCapability[object]):
+    """Contributes a tool that marks its own call's span."""
+
+    def get_toolset(self) -> AbstractToolset[object]:
+        def noop(ctx: RunContext[object]) -> str:
+            ctx.telemetry.annotate_tool_call({'example.marked_in_body': True})
+            return 'ok'
+
+        return FunctionToolset([noop])
+
+
 def agent_with_tool(*capabilities: AbstractCapability[object]) -> Agent[None, str]:
-    agent = Agent(TestModel(call_tools=['noop']), capabilities=[MarkToolCall(), *capabilities])
-
-    @agent.tool
-    def noop(ctx: RunContext[object]) -> str:
-        tool_call_span(ctx).set_attribute('example.marked_in_body', True)
-        return 'ok'
-
-    return agent
+    return Agent(TestModel(call_tools=['noop']), capabilities=[MarkToolCall(), MarkInToolBody(), *capabilities])
 
 
 def spans_with(exporter: InMemorySpanExporter, attribute: str) -> list[str]:
     return [span.name for span in exporter.get_finished_spans() if (span.attributes or {}).get(attribute)]
 
 
-async def test_tool_call_span_in_a_tool_hook_and_body_is_the_calls_execute_tool_span(instrumented: Instrumented):
+async def test_annotate_tool_call_in_a_tool_hook_and_body_is_the_calls_execute_tool_span(instrumented: Instrumented):
     instrumentation, exporter = instrumented(False)
     await agent_with_tool(instrumentation).run('go')
 
@@ -195,23 +203,28 @@ class MarkingToolset(WrapperToolset[object]):
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[object], tool: ToolsetTool[object]
     ) -> Any:
-        tool_call_span(ctx).set_attribute('example.marked_in_call_tool', True)
+        ctx.telemetry.annotate_tool_call({'example.marked_in_call_tool': True})
         return await super().call_tool(name, tool_args, ctx, tool)
 
 
-async def test_tool_call_span_in_a_toolsets_call_tool_is_the_calls_execute_tool_span(instrumented: Instrumented):
+@dataclass
+class MarkingToolsetCapability(AbstractCapability[object]):
+    def get_toolset(self) -> AbstractToolset[object]:
+        def noop() -> str:
+            return 'ok'
+
+        return MarkingToolset(FunctionToolset([noop]))
+
+
+async def test_annotate_tool_call_in_a_toolsets_call_tool_is_the_calls_execute_tool_span(instrumented: Instrumented):
     instrumentation, exporter = instrumented(False)
 
-    def noop() -> str:
-        return 'ok'
-
-    toolset = MarkingToolset(FunctionToolset([noop]))
-    await Agent(TestModel(call_tools=['noop']), toolsets=[toolset], capabilities=[instrumentation]).run('go')
+    await Agent(TestModel(call_tools=['noop']), capabilities=[MarkingToolsetCapability(), instrumentation]).run('go')
 
     assert spans_with(exporter, 'example.marked_in_call_tool') == ['execute_tool noop']
 
 
-async def test_tool_call_span_leaves_the_applications_span_alone_in_an_uninstrumented_run():
+async def test_annotate_tool_call_leaves_the_applications_span_alone_in_an_uninstrumented_run():
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -224,7 +237,7 @@ async def test_tool_call_span_leaves_the_applications_span_alone_in_an_uninstrum
 @dataclass
 class MarkWhenPrepared(AbstractCapability[object]):
     async def for_run(self, ctx: RunContext[object]) -> AbstractCapability[object]:
-        tool_call_span(ctx).set_attribute('example.prompt', 'secret')
+        ctx.telemetry.annotate_tool_call({'example.prompt': 'secret'})
         return self
 
 
@@ -235,7 +248,7 @@ class MarkAroundTheRun(AbstractCapability[object]):
         return CapabilityOrdering(position='outermost')
 
     async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
-        tool_call_span(ctx).set_attribute('example.prompt', 'secret')
+        ctx.telemetry.annotate_tool_call({'example.prompt': 'secret'})
         return await handler()
 
 
@@ -255,7 +268,7 @@ async def test_a_wrap_run_outside_instrumentation_does_not_write_to_the_span_aro
 
 
 async def run_marking_sub_agent(parent: AbstractCapability[object], child: AbstractCapability[object]) -> None:
-    """Run a parent whose tool runs a sub-agent that writes an attribute to `tool_call_span` in `for_run`."""
+    """Run a parent whose tool runs a sub-agent that annotates its tool call in `for_run`."""
     sub_agent = Agent(TestModel(), capabilities=[MarkWhenPrepared(), child])
     agent = Agent(TestModel(call_tools=['delegate']), capabilities=[parent])
 
@@ -283,34 +296,170 @@ async def test_a_sub_agents_for_run_does_not_write_to_its_parents_span():
 
 def test_an_uninstrumented_run_records_nothing():
     """A run without `Instrumentation` has a `NoOpTracer`, so the helpers open no span and record no decision."""
-    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=NoOpTracer())
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=NoOpTracer())._attributed_to(
+        TraceBeforeRun()
+    )
 
-    with open_span(ctx, 'example work') as span:
+    with ctx.telemetry.open_span('example work') as span:
         pass
-    record_decision(ctx, 'example decided')
+    ctx.telemetry.record_decision('example decided')
+    ctx.telemetry.annotate_tool_call({'example.marked': True})
 
     assert span is INVALID_SPAN
-    assert tool_call_span(ctx) is INVALID_SPAN
 
 
 def test_a_durable_unit_that_did_not_carry_the_tracer_is_untraced():
     """Reading an uncarried field of a `DurableRunContext` raises, so telemetry treats the unit as untraced."""
     ctx = DurableRunContext[None](deps=None)
 
-    with open_span(ctx, 'example work') as span:
+    with ctx.telemetry.open_span('example work') as span:
         pass
-    record_decision(ctx, 'example decided')
+    ctx.telemetry.record_decision('example decided')
+    ctx.telemetry.annotate_tool_call({'example.marked': True})
 
     assert span is INVALID_SPAN
-    assert tool_call_span(ctx) is INVALID_SPAN
     # Defaulted rather than guarded, so a capability that reads it records no content instead of raising.
     assert ctx.trace_include_content is False
+
+
+def test_a_durable_unit_that_names_no_capability_records_spans_without_a_capability_id():
+    """A tool running in a durable unit has no capability on its context: legitimate capability code, so no `UserError`."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    ctx = DurableRunContext[None](deps=None, tracer=provider.get_tracer('test'), trace_include_content=False)
+
+    with ctx.telemetry.open_span('example work', attributes={'example.kind': 'tool'}):
+        pass
+    ctx.telemetry.record_decision('example decided')
+
+    assert [dict(span.attributes or {}) for span in exporter.get_finished_spans()] == [{'example.kind': 'tool'}, {}]
+
+
+def test_a_durable_operation_context_carries_the_capability_id():
+    """The unit reads the capability the engine named on the context, as the `capabilities` registry doesn't cross."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    ctx = DurableRunContext[None](
+        deps=None, tracer=provider.get_tracer('test'), trace_include_content=False, _capability=TraceBeforeRun(id='ops')
+    )
+
+    with ctx.telemetry.open_span('example work'):
+        pass
+    ctx.telemetry.record_decision('example decided')
+
+    assert [dict(span.attributes or {}) for span in exporter.get_finished_spans()] == [{CAPABILITY_ID: 'ops'}] * 2
+
+
+async def test_application_code_gets_a_user_error(instrumented: Instrumented):
+    """A tool the application registered isn't a capability's, so it uses `logfire.span` or its own tracer instead."""
+    instrumentation, exporter = instrumented(True)
+    agent = Agent(TestModel(call_tools=['noop']), capabilities=[instrumentation])
+    raised: list[str] = []
+
+    @agent.tool
+    def noop(ctx: RunContext[object]) -> str:
+        telemetry = ctx.telemetry
+        for call in (
+            lambda: telemetry.open_span('example work').__enter__(),
+            lambda: telemetry.record_decision('example decided'),
+            lambda: telemetry.annotate_tool_call({'example.marked': True}),
+        ):
+            with pytest.raises(UserError, match=r'`logfire.span` or its own tracer') as error:
+                call()
+            raised.append(type(error.value).__name__)
+        return 'ok'
+
+    await agent.run('go')
+
+    assert raised == ['UserError'] * 3
+    assert example_spans(exporter) == []
+    assert spans_with(exporter, 'example.marked') == []
+
+
+def test_a_context_that_is_not_a_capabilitys_gets_a_user_error():
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=NoOpTracer())
+
+    with pytest.raises(UserError, match=r'`RunContext.telemetry` is for capabilities'):
+        ctx.telemetry.record_decision('example decided')
+
+
+async def test_spans_and_decisions_carry_the_capability_id(instrumented: Instrumented):
+    """`pydantic_ai.capability.id` is the run's id for the capability, also for a tool a capability contributes."""
+    instrumentation, exporter = instrumented(False)
+
+    @dataclass
+    class TraceInTool(AbstractCapability[object]):
+        def get_toolset(self) -> AbstractToolset[object]:
+            def noop(ctx: RunContext[object]) -> str:
+                with ctx.telemetry.open_span('example in tool'):
+                    pass
+                return 'ok'
+
+            return FunctionToolset([noop])
+
+    agent = Agent(
+        TestModel(call_tools=['noop']),
+        capabilities=[TraceBeforeRun(id='before'), TraceInTool(id='in_tool'), instrumentation],
+    )
+    await agent.run('go')
+
+    assert [
+        (span.name, (span.attributes or {}).get(CAPABILITY_ID)) for span in exporter.get_finished_spans()
+    ] == snapshot(
+        [
+            ('example prepare', 'before'),
+            ('example decided', 'before'),
+            ('chat test', None),
+            ('example in tool', 'in_tool'),
+            ('execute_tool noop', None),
+            ('chat test', None),
+            ('invoke_agent agent', None),
+        ]
+    )
+
+
+async def test_annotate_tool_call_does_not_add_the_capability_id_or_prefix_keys(instrumented: Instrumented):
+    instrumentation, exporter = instrumented(False)
+    await agent_with_tool(instrumentation).run('go')
+
+    [tool_span] = [span for span in exporter.get_finished_spans() if span.name == 'execute_tool noop']
+    assert {k: v for k, v in (tool_span.attributes or {}).items() if k.startswith('example.')} == {
+        'example.marked': True,
+        'example.marked_after': True,
+        'example.marked_in_body': True,
+    }
+    assert CAPABILITY_ID not in (tool_span.attributes or {})
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_annotate_tool_call_records_content_only_when_the_run_captures_it(
+    instrumented: Instrumented, include_content: bool
+):
+    instrumentation, exporter = instrumented(include_content)
+
+    @dataclass
+    class AnnotateWithContent(AbstractCapability[object]):
+        async def before_tool_execute(
+            self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+        ) -> ValidatedToolArgs:
+            ctx.telemetry.annotate_tool_call(
+                {'example.names': 'a', 'example.kind': 'tool'}, content={'example.names': 'a, private'}
+            )
+            return args
+
+    await agent_with_tool(AnnotateWithContent(), instrumentation).run('go')
+
+    [tool_span] = [span for span in exporter.get_finished_spans() if span.name == 'execute_tool noop']
+    assert (tool_span.attributes or {})['example.names'] == ('a, private' if include_content else 'a')
+    assert (tool_span.attributes or {})['example.kind'] == 'tool'
 
 
 def traced_context(tracer: Tracer, include_content: bool) -> RunContext[None]:
     return RunContext(
         deps=None, model=TestModel(), usage=RunUsage(), tracer=tracer, trace_include_content=include_content
-    )
+    )._attributed_to(TraceBeforeRun())
 
 
 @pytest.mark.parametrize('include_content', [True, False])
@@ -321,7 +470,7 @@ def test_an_escaping_exception_is_recorded_by_its_type(include_content: bool):
     provider.add_span_processor(SimpleSpanProcessor(exporter))
 
     with pytest.raises(ValueError):
-        with open_span(traced_context(provider.get_tracer('test'), include_content), 'example work'):
+        with traced_context(provider.get_tracer('test'), include_content).telemetry.open_span('example work'):
             raise ValueError('private')
 
     [span] = exporter.get_finished_spans()
@@ -341,9 +490,13 @@ def test_content_replaces_an_attribute_of_the_same_key(include_content: bool):
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     ctx = traced_context(provider.get_tracer('test'), include_content)
 
-    with open_span(ctx, 'example work', attributes={'example.names': 'a'}, content={'example.names': 'a, private'}):
+    with ctx.telemetry.open_span(
+        'example work', attributes={'example.names': 'a'}, content={'example.names': 'a, private'}
+    ):
         pass
-    record_decision(ctx, 'example decided', attributes={'example.names': 'a'}, content={'example.names': 'a, private'})
+    ctx.telemetry.record_decision(
+        'example decided', attributes={'example.names': 'a'}, content={'example.names': 'a, private'}
+    )
 
     expected = 'a, private' if include_content else 'a'
     assert [(span.attributes or {})['example.names'] for span in exporter.get_finished_spans()] == [expected, expected]
@@ -356,7 +509,7 @@ def test_a_cancellation_is_not_an_error():
     provider.add_span_processor(SimpleSpanProcessor(exporter))
 
     with pytest.raises(asyncio.CancelledError):
-        with open_span(traced_context(provider.get_tracer('test'), True), 'example work'):
+        with traced_context(provider.get_tracer('test'), True).telemetry.open_span('example work'):
             raise asyncio.CancelledError
 
     [span] = exporter.get_finished_spans()
@@ -385,7 +538,7 @@ def test_a_deferral_skip_or_retry_is_not_an_error(control_flow: Exception):
     provider.add_span_processor(SimpleSpanProcessor(exporter))
 
     with pytest.raises(type(control_flow)):
-        with open_span(traced_context(provider.get_tracer('test'), True), 'example checked call'):
+        with traced_context(provider.get_tracer('test'), True).telemetry.open_span('example checked call'):
             raise control_flow
 
     [span] = exporter.get_finished_spans()
@@ -406,9 +559,9 @@ def test_spans_and_decisions_link_to_the_spans_that_caused_them():
 
     with tracer.start_as_current_span('execute_tool example') as cause:
         link = Link(cause.get_span_context())
-    with open_span(ctx, 'example background work', links=[link]):
+    with ctx.telemetry.open_span('example background work', links=[link]):
         pass
-    record_decision(ctx, 'example decided', links=[link])
+    ctx.telemetry.record_decision('example decided', links=[link])
 
     *_, work, decision = exporter.get_finished_spans()
     assert [span.links[0].context for span in (work, decision)] == [link.context, link.context]
@@ -425,7 +578,7 @@ def test_an_errored_span_sets_error_type_without_content():
     provider.add_span_processor(SimpleSpanProcessor(exporter))
 
     with pytest.raises(ExampleError):
-        with open_span(traced_context(provider.get_tracer('test'), False), 'example work'):
+        with traced_context(provider.get_tracer('test'), False).telemetry.open_span('example work'):
             raise ExampleError('private')
 
     [span] = exporter.get_finished_spans()
@@ -433,38 +586,37 @@ def test_an_errored_span_sets_error_type_without_content():
 
 
 @dataclass
-class RecordToolCallSpanOutsideToolCalls(AbstractCapability[object]):
-    """Records what `tool_call_span` returns in hooks that run outside any tool call."""
-
-    seen: dict[str, object]
+class AnnotateOutsideToolCalls(AbstractCapability[object]):
+    """Annotates a tool call in hooks that run outside any tool call."""
 
     async def for_run(self, ctx: RunContext[object]) -> AbstractCapability[object]:
-        self.seen['for_run'] = tool_call_span(ctx)
+        ctx.telemetry.annotate_tool_call({'example.prompt': 'for_run'})
         return self
 
     async def before_run(self, ctx: RunContext[object]) -> None:
-        self.seen['before_run'] = tool_call_span(ctx)
+        ctx.telemetry.annotate_tool_call({'example.prompt': 'before_run'})
 
     async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
-        self.seen['wrap_run'] = tool_call_span(ctx)
+        ctx.telemetry.annotate_tool_call({'example.prompt': 'wrap_run'})
         return await handler()
 
 
-async def test_tool_call_span_is_invalid_outside_a_tool_call(instrumented: Instrumented):
+async def test_annotate_tool_call_does_nothing_outside_a_tool_call(instrumented: Instrumented):
     """`for_run`, `before_run` and `wrap_run` run outside any tool call: no span, not the run's or the application's."""
-    instrumentation, _ = instrumented(True)
-    seen: dict[str, object] = {}
-    with TracerProvider().get_tracer('app').start_as_current_span('app request'):
-        await Agent(TestModel(), capabilities=[RecordToolCallSpanOutsideToolCalls(seen), instrumentation]).run('go')
+    instrumentation, exporter = instrumented(True)
+    app_exporter = InMemorySpanExporter()
+    app_provider = TracerProvider()
+    app_provider.add_span_processor(SimpleSpanProcessor(app_exporter))
+    with app_provider.get_tracer('app').start_as_current_span('app request'):
+        await Agent(TestModel(), capabilities=[AnnotateOutsideToolCalls(), instrumentation]).run('go')
 
-    assert seen == {'for_run': INVALID_SPAN, 'before_run': INVALID_SPAN, 'wrap_run': INVALID_SPAN}
+    assert marked_spans(exporter) == marked_spans(app_exporter) == []
 
 
-async def test_tool_call_span_is_invalid_in_a_sub_agent_run_inside_a_parent_tool(instrumented: Instrumented):
+async def test_annotate_tool_call_does_nothing_in_a_sub_agent_run_inside_a_parent_tool(instrumented: Instrumented):
     """A sub-agent run inside a parent's tool call never gets the parent's `execute_tool` span."""
-    instrumentation, _ = instrumented(True)
-    seen: dict[str, object] = {}
-    child = Agent(TestModel(), capabilities=[RecordToolCallSpanOutsideToolCalls(seen), instrumentation])
+    instrumentation, exporter = instrumented(True)
+    child = Agent(TestModel(), capabilities=[AnnotateOutsideToolCalls(), instrumentation])
     parent = Agent(TestModel(call_tools=['delegate']), capabilities=[instrumentation])
 
     @parent.tool_plain
@@ -474,7 +626,7 @@ async def test_tool_call_span_is_invalid_in_a_sub_agent_run_inside_a_parent_tool
 
     await parent.run('go')
 
-    assert seen == {'for_run': INVALID_SPAN, 'before_run': INVALID_SPAN, 'wrap_run': INVALID_SPAN}
+    assert marked_spans(exporter) == []
 
 
 class LeavesTheCurrentSpanTracer(Tracer):
@@ -512,40 +664,48 @@ async def test_a_sub_agent_whose_tracer_opens_no_span_does_not_write_to_its_pare
     assert spans_with(exporter, 'example.marked_in_body') == []
 
 
-async def test_tool_call_span_is_invalid_in_a_realtime_sessions_before_run(instrumented: Instrumented):
+async def test_annotate_tool_call_does_nothing_in_a_realtime_sessions_before_run(instrumented: Instrumented):
     """A realtime session's `before_run` runs outside any tool call; a tool call in the session still gets its span."""
     instrumentation, exporter = instrumented(False)
-    seen: dict[str, object] = {}
-
-    def noop() -> str:
-        return 'ok'
 
     connection = FakeRealtimeConnection([ToolCall(tool_call_id='call-1', tool_name='noop', args='{}'), ResponseDone()])
-    realtime = Agent(capabilities=[RecordToolCallSpanOutsideToolCalls(seen), MarkToolCall(), instrumentation]).realtime(
-        FakeRealtimeModel(connection), toolsets=[FunctionToolset([noop])]
-    )
+    realtime = Agent(
+        capabilities=[AnnotateOutsideToolCalls(), MarkToolCall(), MarkInToolBody(), instrumentation]
+    ).realtime(FakeRealtimeModel(connection))
     with TracerProvider().get_tracer('app').start_as_current_span('app request'):
         async with realtime.session() as session:
             _ = [event async for event in session]
 
-    assert seen['before_run'] is INVALID_SPAN
+    assert marked_spans(exporter) == []
     assert spans_with(exporter, 'example.marked') == ['execute_tool noop']
 
 
 @dataclass
-class RecordToolCallSpanAroundTheCall(AbstractCapability[object]):
-    """Records what `tool_call_span` returns where `Instrumentation` doesn't have the call's span open."""
+class AnnotateAroundTheCall(AbstractCapability[object]):
+    """Annotates where `Instrumentation` doesn't have the call's span open, and from a task that outlives the call."""
 
-    seen: dict[str, object]
+    late_tasks: list[asyncio.Task[None]]
+    tool_returned: asyncio.Event
 
     def get_ordering(self) -> CapabilityOrdering:
         # `Instrumentation` is outermost too; listed first, this one's `wrap_tool_execute` wraps it.
         return CapabilityOrdering(position='outermost')
 
+    def get_toolset(self) -> AbstractToolset[object]:
+        async def after_the_call(ctx: RunContext[object]) -> None:
+            await self.tool_returned.wait()
+            ctx.telemetry.annotate_tool_call({'example.prompt': 'task that outlives the call'})
+
+        async def noop(ctx: RunContext[object]) -> str:
+            self.late_tasks.append(asyncio.create_task(after_the_call(ctx)))
+            return 'ok'
+
+        return FunctionToolset([noop])
+
     async def before_tool_validate(
         self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: RawToolArgs
     ) -> RawToolArgs:
-        self.seen['before_tool_validate'] = tool_call_span(ctx)
+        ctx.telemetry.annotate_tool_call({'example.prompt': 'before_tool_validate'})
         return args
 
     async def wrap_tool_execute(
@@ -557,33 +717,21 @@ class RecordToolCallSpanAroundTheCall(AbstractCapability[object]):
         args: ValidatedToolArgs,
         handler: WrapToolExecuteHandler,
     ) -> Any:
-        self.seen['wrap_tool_execute outside Instrumentation'] = tool_call_span(ctx)
+        ctx.telemetry.annotate_tool_call({'example.prompt': 'wrap_tool_execute outside Instrumentation'})
         return await handler(args)
 
 
-async def test_tool_call_span_is_invalid_where_the_calls_span_is_not_open(instrumented: Instrumented):
+async def test_annotate_tool_call_does_nothing_where_the_calls_span_is_not_open(instrumented: Instrumented):
     """`before_tool_validate` and an outer `wrap_tool_execute` run before the span opens; a late task after it ends."""
-    instrumentation, _ = instrumented(False)
-    seen: dict[str, object] = {}
+    instrumentation, exporter = instrumented(False)
     tool_returned = asyncio.Event()
     late_tasks: list[asyncio.Task[None]] = []
-    agent = Agent(TestModel(call_tools=['noop']), capabilities=[RecordToolCallSpanAroundTheCall(seen), instrumentation])
-
-    async def after_the_call(ctx: RunContext[object]) -> None:
-        await tool_returned.wait()
-        seen['task that outlives the call'] = tool_call_span(ctx)
-
-    @agent.tool
-    async def noop(ctx: RunContext[object]) -> str:
-        late_tasks.append(asyncio.create_task(after_the_call(ctx)))
-        return 'ok'
+    agent = Agent(
+        TestModel(call_tools=['noop']), capabilities=[AnnotateAroundTheCall(late_tasks, tool_returned), instrumentation]
+    )
 
     await agent.run('go')
     tool_returned.set()
     await asyncio.gather(*late_tasks)
 
-    assert seen == {
-        'before_tool_validate': INVALID_SPAN,
-        'wrap_tool_execute outside Instrumentation': INVALID_SPAN,
-        'task that outlives the call': INVALID_SPAN,
-    }
+    assert marked_spans(exporter) == []

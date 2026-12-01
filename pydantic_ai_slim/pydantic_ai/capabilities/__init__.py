@@ -11,7 +11,6 @@ from pydantic_ai.native_tools._tool_search import (
 )
 from pydantic_ai.output import OutputContext
 
-from .._telemetry import open_span, record_decision, tool_call_span
 from ..toolsets._tool_search import keywords_search
 from ._dynamic import CapabilityFunc, DynamicCapability
 from ._on_event import on_event
@@ -197,9 +196,6 @@ __all__ = [
     'NativeCompaction',
     'DynamicCapability',
     'durable_operation',
-    'open_span',
-    'record_decision',
-    'tool_call_span',
     'RequestInput',
     'HandleDeferredToolCalls',
     'HistoryProcessor',

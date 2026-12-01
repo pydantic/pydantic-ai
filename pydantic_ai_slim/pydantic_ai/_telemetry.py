@@ -1,10 +1,6 @@
 """Spans on a run's tracer that record content only when the run allows it.
 
-Public through `pydantic_ai.capabilities`:
-
-- `open_span(ctx, name)`: a span around work that takes time and can fail.
-- `record_decision(ctx, name)`: a decision that changed the run's course, recorded as a span that ends at once.
-- `tool_call_span(ctx)`: the `execute_tool` span of the tool call `ctx` belongs to, to add attributes to.
+Public as `RunContext.telemetry`, a `RunTelemetry`, for capabilities.
 """
 
 from __future__ import annotations as _annotations
@@ -26,17 +22,13 @@ from .exceptions import (
     SkipModelRequest,
     SkipToolExecution,
     SkipToolValidation,
+    UserError,
 )
 
 if TYPE_CHECKING:
     from ._run_context import RunContext
 
-__all__ = (
-    'bind_tool_call_span',
-    'open_span',
-    'record_decision',
-    'tool_call_span',
-)
+__all__ = ('RunTelemetry', 'bind_tool_call_span')
 
 # Raised to defer, skip, retry or replace a call, not because it failed.
 _CONTROL_FLOW = (
@@ -75,42 +67,12 @@ _bound_tool_call: ContextVar[_BoundToolCall | None] = ContextVar('pydantic_ai.bo
 
 @contextmanager
 def bind_tool_call_span(span: Span, *, run_id: str | None) -> Generator[None]:
-    """Make `span` what `tool_call_span` returns for this run's tool call, for the span's lifetime."""
+    """Make `span` what `RunTelemetry.annotate_tool_call` writes to for this run's tool call, for the span's lifetime."""
     token = _bound_tool_call.set(_BoundToolCall(span, run_id))
     try:
         yield
     finally:
         _bound_tool_call.reset(token)
-
-
-@contextmanager
-def open_span(
-    ctx: RunContext[Any],
-    /,
-    name: str,
-    *,
-    attributes: Mapping[str, AttributeValue] | None = None,
-    content: Mapping[str, AttributeValue] | None = None,
-    links: Sequence[Link] = (),
-) -> Generator[Span]:
-    """Open `name` on the run's tracer.
-
-    Meant for tool and model request hooks and `before_run`. `for_run` runs before the run's tracing
-    settings are final, so a span from there can use a tracer or content setting the run then drops.
-
-    Yields `INVALID_SPAN` when the run isn't traced. `attributes` are always recorded; `content`, which can quote
-    what the span is about, only when the run captures content, and then replaces an attribute of the same key. Both
-    are set at the start, so Logfire's console and pending spans show them. An uncaught `Exception` marks the span
-    ERROR, sets `error.type` to the exception's type, and is recorded by its type only, unless the run captures
-    content, as its message can quote content. A cancellation is not an error, as in OpenTelemetry's own spans, and
-    neither is a deferral, an approval request, a skip or a retry (`CallDeferred`, `ApprovalRequired`,
-    `SkipToolValidation`, `SkipToolExecution`, `SkipModelRequest`, `RetryModelRequest`): they leave the status
-    unset and set `pydantic_ai.control_flow` to the exception's class name. `links` relate the span to spans that
-    caused it without making them its parent, such as the `execute_tool` span of the call that started background
-    work. In a Temporal workflow, from `wrap_run` on, a span that covered only replayed work is not exported again.
-    """
-    with _open_span(_traced_run_of(ctx), name, attributes=attributes, content=content, links=links) as span:
-        yield span
 
 
 @contextmanager
@@ -128,7 +90,7 @@ def _open_span(
     with start_as_current_span(
         traced_run.tracer,
         name,
-        attributes=_with_content(traced_run, attributes, content),
+        attributes=_with_content(traced_run.include_content, attributes, content),
         links=links,
         record_exception=False,
         set_status_on_exception=False,
@@ -146,43 +108,7 @@ def _open_span(
             raise
 
 
-def record_decision(
-    ctx: RunContext[Any],
-    /,
-    name: str,
-    *,
-    attributes: Mapping[str, AttributeValue] | None = None,
-    content: Mapping[str, AttributeValue] | None = None,
-    links: Sequence[Link] = (),
-) -> None:
-    """Record that a capability decided something that changed the run's course, such as a guard blocking it.
-
-    Meant for tool and model request hooks and `before_run`. `for_run` runs before the run's tracing
-    settings are final, so a decision from there can use a tracer or content setting the run then drops.
-
-    It is recorded as a span named `name`, on the run's tracer, that ends as soon as it starts. `attributes`
-    are always recorded; `content`, which can quote what the decision was about, only when the run captures
-    content, and then replaces an attribute of the same key. `links` relate the decision to spans it is about
-    without making them its parent. In a Temporal workflow, from `wrap_run` on, a decision made again during
-    replay is not exported again.
-    """
-    if (traced_run := _traced_run_of(ctx)) is not None:
-        with start_as_current_span(
-            traced_run.tracer, name, attributes=_with_content(traced_run, attributes, content), links=links
-        ):
-            pass
-
-
-def tool_call_span(ctx: RunContext[Any], /) -> Span:
-    """The `execute_tool` span of the tool call `ctx` belongs to, to add attributes to, or `INVALID_SPAN`.
-
-    It is the span only while `Instrumentation` has it open for this call: in `before_tool_execute`,
-    `after_tool_execute`, a `wrap_tool_execute` ordered inside `Instrumentation`, the tool's body and a
-    toolset's `call_tool`. Everywhere else, such as `for_run`, `before_run`, `wrap_run`,
-    `before_tool_validate` or a task that outlives the call, it is `INVALID_SPAN`, so a capability never
-    writes to a span the call doesn't own. An attribute that can quote content is set only
-    `if ctx.trace_include_content`.
-    """
+def _tool_call_span_of(ctx: RunContext[Any]) -> Span:
     bound = _bound_tool_call.get()
     if bound is None or not bound.span.is_recording() or bound.run_id != ctx.run_id:
         return INVALID_SPAN
@@ -200,8 +126,137 @@ def _traced_run_of(ctx: RunContext[Any]) -> _TracedRun | None:
 
 
 def _with_content(
-    traced_run: _TracedRun,
+    include_content: bool,
     attributes: Mapping[str, AttributeValue] | None,
     content: Mapping[str, AttributeValue] | None,
 ) -> Mapping[str, AttributeValue] | None:
-    return {**(attributes or {}), **content} if content and traced_run.include_content else attributes
+    return {**(attributes or {}), **content} if content and include_content else attributes
+
+
+_CAPABILITY_ID_ATTR = 'pydantic_ai.capability.id'
+
+
+class RunTelemetry:
+    """What a capability adds to the run's trace, through [`RunContext.telemetry`][pydantic_ai.tools.RunContext.telemetry].
+
+    These are for capabilities: from a capability hook, a tool a capability contributes, or its `for_run`. Every
+    span and decision carries `pydantic_ai.capability.id`, the run's id for the capability using the context, so a
+    trace says which capability did what. Application code, which isn't a capability, uses `logfire.span` or its own
+    tracer instead, and gets a `UserError` here. Without a capability to name, the spans are recorded without the id: in a capability's `for_run` when it has no
+    explicit `id`, as its run id comes later, and inside a durable unit that carries no capability, such as a tool
+    running in a Temporal activity.
+
+    Attribute names are recorded as passed, not prefixed, so put your own in your own namespace, such as
+    `acme.no_deletes.*`. Meant for tool and model request hooks and `before_run`: `for_run` runs before the run's
+    tracing settings are final, so a span from there can use a tracer or content setting the run then drops.
+
+    Nothing is recorded when the run isn't traced. `attributes` are always recorded; `content`, which can quote what
+    the span is about, only when the run captures content, and then replaces an attribute of the same key.
+    """
+
+    __slots__ = ('_ctx',)
+
+    def __init__(self, ctx: RunContext[Any], /) -> None:
+        self._ctx = ctx
+
+    def _capability_attributes(self) -> dict[str, AttributeValue]:
+        ctx = self._ctx
+        from .durable_exec._run_context import DurableRunContext
+
+        if isinstance(ctx, DurableRunContext):
+            # The registry of capabilities doesn't cross a durable boundary, so only a capability the engine named
+            # on the context (a durable operation's) can be attributed, by its own id.
+            capability = ctx.__dict__.get('_capability')
+            return {} if capability is None or capability.id is None else {_CAPABILITY_ID_ATTR: capability.id}
+        if (capability_id := ctx._calling_capability_id()) is None:  # pyright: ignore[reportPrivateUsage]
+            if ctx._capability is not None:  # pyright: ignore[reportPrivateUsage]
+                # A capability's `for_run`: a capability without an explicit `id` gets its run id only after it.
+                return {}
+            raise UserError(
+                '`RunContext.telemetry` is for capabilities: call it from a capability hook, a tool a capability '
+                'contributes, or its `for_run`. Application code should use `logfire.span` or its own tracer.'
+            )
+        return {_CAPABILITY_ID_ATTR: capability_id}
+
+    @contextmanager
+    def open_span(
+        self,
+        name: str,
+        *,
+        attributes: Mapping[str, AttributeValue] | None = None,
+        content: Mapping[str, AttributeValue] | None = None,
+        links: Sequence[Link] = (),
+    ) -> Generator[Span]:
+        """Open `name` on the run's tracer, around work that takes time and can fail.
+
+        Yields `INVALID_SPAN` when the run isn't traced. `attributes` and `content` are set at the start, so Logfire's
+        console and pending spans show them. An uncaught `Exception` marks the span ERROR, sets `error.type` to the
+        exception's type, and is recorded by its type only, unless the run captures content, as its message can quote
+        content. A cancellation is not an error, as in OpenTelemetry's own spans, and neither is a deferral, an
+        approval request, a skip or a retry (`CallDeferred`, `ApprovalRequired`, `SkipToolValidation`,
+        `SkipToolExecution`, `SkipModelRequest`, `RetryModelRequest`): they leave the status unset and set
+        `pydantic_ai.control_flow` to the exception's class name. `links` relate the span to spans that caused it
+        without making them its parent, such as the `execute_tool` span of the call that started background work. In a
+        Temporal workflow, from `wrap_run` on, a span that covered only replayed work is not exported again.
+
+        Raises:
+            UserError: If the context isn't a capability's.
+        """
+        capability_attributes = self._capability_attributes()
+        with _open_span(
+            _traced_run_of(self._ctx),
+            name,
+            attributes={**(attributes or {}), **capability_attributes},
+            content=content,
+            links=links,
+        ) as span:
+            yield span
+
+    def record_decision(
+        self,
+        name: str,
+        *,
+        attributes: Mapping[str, AttributeValue] | None = None,
+        content: Mapping[str, AttributeValue] | None = None,
+        links: Sequence[Link] = (),
+    ) -> None:
+        """Record that a capability decided something that changed the run's course, such as a guard blocking it.
+
+        It is recorded as a span named `name`, on the run's tracer, that ends as soon as it starts. `links` relate the
+        decision to spans it is about without making them its parent. In a Temporal workflow, from `wrap_run` on, a
+        decision made again during replay is not exported again.
+
+        Raises:
+            UserError: If the context isn't a capability's.
+        """
+        capability_attributes = self._capability_attributes()
+        if (traced_run := _traced_run_of(self._ctx)) is not None:
+            with start_as_current_span(
+                traced_run.tracer,
+                name,
+                attributes=_with_content(
+                    traced_run.include_content, {**(attributes or {}), **capability_attributes}, content
+                ),
+                links=links,
+            ):
+                pass
+
+    def annotate_tool_call(
+        self, attributes: Mapping[str, AttributeValue], *, content: Mapping[str, AttributeValue] | None = None
+    ) -> None:
+        """Add attributes to the `execute_tool` span of the tool call this context belongs to.
+
+        It does so only while `Instrumentation` has that span open for this call: in `before_tool_execute`,
+        `after_tool_execute`, a `wrap_tool_execute` ordered inside `Instrumentation`, the tool's body and a
+        toolset's `call_tool`. Everywhere else, such as `for_run`, `before_run`, `wrap_run`, `before_tool_validate`
+        or a task that outlives the call, it does nothing, so a capability never writes to a span the call doesn't
+        own. `content` is recorded only when the run captures content, and then replaces an attribute of the same
+        key. The span itself is never handed out.
+
+        Raises:
+            UserError: If the context isn't a capability's.
+        """
+        self._capability_attributes()
+        span = _tool_call_span_of(self._ctx)
+        if span is not INVALID_SPAN:
+            span.set_attributes(dict(_with_content(self._ctx.trace_include_content, attributes, content) or {}))

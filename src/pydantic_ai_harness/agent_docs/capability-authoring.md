@@ -347,15 +347,17 @@ adds no spans because core's `Instrumentation` already covers the run, and
 would grow the trace without recording a decision. Write the reason down. An
 undocumented silence is indistinguishable from an oversight.
 
-The house pattern uses three functions from `pydantic_ai.capabilities`, the same ones a user writing
-their own capability uses. Each takes the run's `ctx` and does nothing when the run isn't traced, so
-an uninstrumented run pays nothing:
+The house pattern uses three methods of `ctx.telemetry`, the same ones a user writing their own
+capability uses. They do nothing when the run isn't traced, so an uninstrumented run pays nothing.
+Every span carries `pydantic_ai.capability.id`, the id of the capability whose hook or tool called
+them, so don't add it yourself. Application code isn't a capability and gets a `UserError`: it uses
+`logfire.span` or its own tracer. Attribute keys are recorded as passed, never prefixed:
 
 ```python
-from pydantic_ai.capabilities import open_span, record_decision, tool_call_span
-
 # Work that takes time and can fail (a hypothetical `notes` capability).
-with open_span(ctx, 'notes search', attributes={'notes.backend': backend}, content={'notes.query': query}) as span:
+with ctx.telemetry.open_span(
+    'notes search', attributes={'notes.backend': backend}, content={'notes.query': query}
+) as span:
     match = await store.search(query)
     span.set_attribute('notes.matched', match is not None)
     if match is not None and ctx.trace_include_content:
@@ -363,15 +365,14 @@ with open_span(ctx, 'notes search', attributes={'notes.backend': backend}, conte
         span.set_attribute('notes.match_path', match.path)
 
 # A decision that changed the run's course (from `Guardrails`).
-record_decision(
-    ctx,
+ctx.telemetry.record_decision(
     'guardrail blocked input',
     attributes={'guardrail.direction': 'input', 'guardrail.action': 'block'},
     content={'guardrail.message': message},
 )
 
 # An attribute on the tool call's `execute_tool` span, from a tool hook or a tool body.
-tool_call_span(ctx).set_attribute('notes.truncated', True)
+ctx.telemetry.annotate_tool_call({'notes.truncated': True})
 ```
 
 Where the tracer comes from:
@@ -391,16 +392,17 @@ Where the tracer comes from:
 
 What to record, and where:
 
-- Prefer an attribute on the tool call's span, through `tool_call_span(ctx)`. It is the call's
-  `execute_tool` span while `Instrumentation` has it open for that call: in `before_tool_execute`,
+- Prefer an attribute on the tool call's span, through `ctx.telemetry.annotate_tool_call`. It writes to the
+  call's `execute_tool` span while `Instrumentation` has it open for that call: in `before_tool_execute`,
   `after_tool_execute`, a `wrap_tool_execute` inside `Instrumentation`, a tool's body and a toolset's
   `call_tool`. Everywhere else, such as `for_run`, `before_run`, `wrap_run`, `before_tool_validate`, or
-  a task that outlives the call, it is `INVALID_SPAN`. Don't call
+  a task that outlives the call, it does nothing, and it never hands out the span. Don't call
   `opentelemetry.trace.get_current_span()` directly: in an uninstrumented run it returns whatever span
   the application has open, such as its request span.
-- A durable-unit context that did not carry the tracer makes every telemetry helper a no-op: the unit
-  is untraced.
-- Give a decision its own `record_decision` when there's no span to put it on, when one span can see
+- A durable-unit context that did not carry the tracer makes every `ctx.telemetry` method a no-op: the unit
+  is untraced. A unit that carries no capability, such as a tool in a Temporal activity, records its spans
+  without `pydantic_ai.capability.id` rather than raising.
+- Give a decision its own `ctx.telemetry.record_decision` when there's no span to put it on, when one span can see
   several decisions (guards in a chain), or when operators should find it by name across capabilities
   (`guardrail blocked input`, `spend budget exhausted`). It is a span that ends at once.
 - Open a span for work with its own duration, and give slow setup, such as starting a sandbox or a
@@ -418,14 +420,14 @@ Content:
   onto a span only `if ctx.trace_include_content`. A trace has a wider audience than the application
   that produced it.
 - Never put content in a span's name or in `logfire.msg`. Logfire does not scrub `logfire.msg`.
-- `open_span` sets `error.type` on an uncaught error. It records the error's message only when the run
+- `ctx.telemetry.open_span` sets `error.type` on an uncaught error. It records the error's message only when the run
   captures content, because an exception message can quote content. A cancellation is not an error, and
   neither is a deferral, an approval request, a skip or a retry (`CallDeferred`, `ApprovalRequired`,
   `SkipToolValidation`, `SkipToolExecution`, `SkipModelRequest`, `RetryModelRequest`): they leave the
   status unset and set `pydantic_ai.control_flow` to the exception's class name. For an exception that
   is an expected answer, such as a `FileNotFoundError` from an existence check, catch it inside the span
   and record the outcome as an attribute.
-- Raised means failed: let the exception reach `open_span`, which sets ERROR and `error.type`. A failure
+- Raised means failed: let the exception reach `ctx.telemetry.open_span`, which sets ERROR and `error.type`. A failure
   the capability turns into something the model reads, such as a timeout reported as a tool result,
   leaves the status unset and records `pydantic_ai.<name>.outcome`. Never set `error.type` yourself, and
   never on a span whose status is unset.
