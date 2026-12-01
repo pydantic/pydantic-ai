@@ -560,8 +560,9 @@ def _tracked_files(*options: str) -> list[str]:
     graph even though it never belongs on the command line. Neither a narrowed run nor a fallback
     this script decides for itself ever sees an untracked file, because both hand Pyright a file
     list built from this one. Only the runs handed to `make typecheck-pyright` -- `CI`, an
-    interpreter older than 3.11, and a Pyright configuration this cannot reproduce -- walk the
-    project themselves and pick untracked files up.
+    interpreter older than 3.11, and a Pyright configuration this cannot reproduce -- pick
+    untracked files up: they walk the project themselves, or, with `PYRIGHT_PARTS`, list
+    untracked files through `check_in_parts`.
     """
     listed = _git('ls-files', '-z', *options).split('\0')
     # A file removed from the working tree but not yet from the index is still listed, and
