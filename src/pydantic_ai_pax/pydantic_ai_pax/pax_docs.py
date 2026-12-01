@@ -67,7 +67,7 @@ _HARNESS_DOCS = (
     'refine_output',
     'render_sandbox',
     'repo_context',
-    'scheduler',
+    'timers',
     'shell',
     'skills',
     'slack',

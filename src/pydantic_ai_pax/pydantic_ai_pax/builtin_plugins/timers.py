@@ -1,7 +1,8 @@
 """Let the agent schedule deferred wake-up timers that fire between or during turns.
 
-The built-in `scheduler` plugin: harness `Scheduler` backed by a session-scoped `ScheduledTimers`
-owner that wakes an idle Pax prompt when a timer fires.
+The built-in `timers` plugin: harness `Timers` backed by a session-scoped `TimerRegistry`
+that wakes an idle interactive Pax prompt when a timer fires. Disabled in headless `-p` mode
+because unattended one-shot runs have no idle prompt to wake.
 """
 
 import asyncio
@@ -13,26 +14,14 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.tools import RunContext
-from pydantic_ai_harness.scheduler import ScheduledTimer, ScheduledTimers, Scheduler
+from pydantic_ai_harness.timers import TimerRegistry, Timers
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.plugins import ConversationChanged, DepsT, Plugin, PluginHost, SessionEnd, SessionStart
-from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
 
 
-def _format_timer(record: ScheduledTimer, *, now: float) -> str:
-    remaining = format_duration(max(0.0, record.next_fire_at - now))
-    if record.interval_seconds is not None:
-        interval = format_duration(record.interval_seconds)
-        fires = f'{record.fire_count}/{record.max_fires}' if record.max_fires is not None else str(record.fire_count)
-        kind = f'recurring every {interval}, fired {fires}'
-    else:
-        kind = 'one-shot'
-    return f'{record.id} (in {remaining}, {kind}): {record.prompt}'
-
-
-class SchedulerSettings(BaseModel):
-    """Settings for the built-in `scheduler` plugin."""
+class TimersSettings(BaseModel):
+    """Settings for the built-in `timers` plugin."""
 
     model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
     max_timers: int = Field(default=10, ge=1, description='Maximum number of pending timers per conversation.')
@@ -45,22 +34,24 @@ class SchedulerSettings(BaseModel):
     )
 
     @model_validator(mode='after')
-    def _check_bounds(self) -> 'SchedulerSettings':
+    def _check_bounds(self) -> 'TimersSettings':
         if self.max_delay_seconds < self.min_delay_seconds:
             raise ValueError('`max_delay_seconds` must be greater than or equal to `min_delay_seconds`.')
         return self
 
 
-class SchedulerPlugin(Plugin[SchedulerSettings, DepsT]):
-    """Session-scoped `Scheduler` timers that survive between turns and wake an idle Pax prompt."""
+class TimersPlugin(Plugin[TimersSettings, DepsT]):
+    """Session-scoped `Timers` that survive between turns and wake an idle interactive Pax prompt."""
 
-    def __init__(self, host: PluginHost[DepsT], settings: SchedulerSettings) -> None:
+    def __init__(self, host: PluginHost[DepsT], settings: TimersSettings) -> None:
         super().__init__(host, settings)
-        self.timers = ScheduledTimers(on_wakeup=self._on_wakeup)
+        self.timers = TimerRegistry(on_wakeup=self._on_wakeup)
         self._stop: anyio.Event | None = None
         self._runner: asyncio.Task[None] | None = None
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
+        if not self.host.can_wake:
+            return ()
         return (self._for_run,)
 
     def get_commands(self) -> Sequence[Command]:
@@ -88,7 +79,7 @@ class SchedulerPlugin(Plugin[SchedulerSettings, DepsT]):
                 ready.set()
                 await stop.wait()
 
-        self._runner = asyncio.create_task(_run(), name='pax-scheduler')
+        self._runner = asyncio.create_task(_run(), name='pax-timers')
         await ready.wait()
 
     async def on_session_end(self, event: SessionEnd) -> None:
@@ -121,7 +112,7 @@ class SchedulerPlugin(Plugin[SchedulerSettings, DepsT]):
             if not records:
                 return 'No pending timers.'
             now = self.timers.clock()
-            return '\n'.join(_format_timer(record, now=now) for record in records)
+            return '\n'.join(record.describe(now=now) for record in records)
         if args[0] == 'cancel' and len(args) == 2:
             target = args[1]
             if target == 'all':
@@ -134,12 +125,12 @@ class SchedulerPlugin(Plugin[SchedulerSettings, DepsT]):
             return f'Cancelled timer {target}.'
         raise ValueError('Usage: /timers [cancel <id|all>]')
 
-    def _for_run(self, _ctx: RunContext[DepsT]) -> Scheduler[DepsT]:
+    def _for_run(self, _ctx: RunContext[DepsT]) -> Timers[DepsT]:
         conversation_id = self.host.conversation.conversation_id
-        return Scheduler[DepsT](
-            timers=self.timers if self.timers.is_open else None,
+        return Timers[DepsT](
+            registry=self.timers if self.timers.is_open else None,
             conversation_id=conversation_id,
-            keep_run_alive=not self.host.can_wake,
+            keep_run_alive=False,
             priority='asap' if self.timers.waiting(conversation_id=conversation_id) else 'when_idle',
             max_timers=self.settings.max_timers,
             max_recurring_fires=self.settings.max_recurring_fires,

@@ -524,25 +524,25 @@ Gotchas:
   With DBOS child-workflow toolsets, every other tool is marked `sequential` and runs in the foreground with
   no warning.
 
-## Scheduler
+## Timers
 
-`Scheduler` lets the model schedule deferred one-shot or recurring wake-up timers (`schedule_timer`,
+`Timers` lets the model schedule deferred one-shot or recurring wake-up timers (`schedule_timer`,
 `list_timers`, `cancel_timer`) instead of polling or sleeping in a shell.
 
 ```python
 from pydantic_ai import Agent
 
-from pydantic_ai_harness import Scheduler
+from pydantic_ai_harness import Timers
 
-agent = Agent('test', capabilities=[Scheduler()])
+agent = Agent('test', capabilities=[Timers()])
 ```
 
-- Standalone (`timers=None`): timers live in the run's task group and `after_node_run` keeps the run
-  alive while timers are pending, delivering `ScheduleFiredPart` (`<scheduled_wakeup>`) via
+- Standalone (`registry=None`): timers live in the run's task group and `after_node_run` keeps the run
+  alive while timers are pending, delivering `TimerFiredPart` (`<scheduled_wakeup>`) via
   `ctx.enqueue()`.
-- Multi-turn hosts: pass an opened `ScheduledTimers(on_wakeup=...)` with `conversation_id=...`;
+- Multi-turn hosts: pass an opened `TimerRegistry(on_wakeup=...)` with `conversation_id=...`;
   `keep_run_alive` defaults to `False` so turns end normally and the host wakes idle sessions with
-  `agent.run(None, ...)` and `Scheduler(..., priority='asap')`.
+  `agent.run(None, ...)` and `Timers(..., priority='asap')`.
 - Does not support durable execution (`UserError` at `Agent(...)` construction).
 
 ## See also
@@ -553,6 +553,6 @@ agent = Agent('test', capabilities=[Scheduler()])
 - https://pydantic.dev/docs/ai/harness/dynamic-workflow/
 - https://pydantic.dev/docs/ai/harness/advisor/
 - https://pydantic.dev/docs/ai/harness/background-tools/
-- https://pydantic.dev/docs/ai/harness/scheduler/
+- https://pydantic.dev/docs/ai/harness/timers/
 - https://pydantic.dev/docs/ai/guides/multi-agent-applications/
 - https://pydantic.dev/docs/ai/capabilities/on-demand/

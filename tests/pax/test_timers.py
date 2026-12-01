@@ -1,4 +1,4 @@
-"""Tests for the built-in `scheduler` Pax plugin and `SessionRuntime` wake-up integration."""
+"""Tests for the built-in `timers` Pax plugin and `SessionRuntime` wake-up integration."""
 
 from __future__ import annotations
 
@@ -13,9 +13,9 @@ from rich.console import Console
 
 from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
-from pydantic_ai_harness.scheduler import ScheduleFiredPart
+from pydantic_ai_harness.timers import TimerFiredPart
 from pydantic_ai_pax import DEFAULT_PLUGINS
-from pydantic_ai_pax.builtin_plugins.scheduler import SchedulerPlugin, SchedulerSettings
+from pydantic_ai_pax.builtin_plugins.timers import TimersPlugin, TimersSettings
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -58,6 +58,7 @@ class FakeClock:
     def __init__(self, start: float = 100.0) -> None:
         self.now = start
         self.waiters: list[tuple[float, anyio.Event]] = []
+        self.timer_scheduled = anyio.Event()
 
     def __call__(self) -> float:
         return self.now
@@ -70,6 +71,7 @@ class FakeClock:
         event = anyio.Event()
         entry = (wake_at, event)
         self.waiters.append(entry)
+        self.timer_scheduled.set()
         try:
             await event.wait()
         finally:
@@ -85,19 +87,20 @@ class FakeClock:
             await anyio.lowlevel.checkpoint()
 
 
-def test_scheduler_in_default_plugins() -> None:
-    entry = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'scheduler')
-    assert entry.factory == 'pydantic_ai_pax.builtin_plugins.scheduler'
+def test_timers_in_default_plugins() -> None:
+    entry = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'timers')
+    assert entry.factory == 'pydantic_ai_pax.builtin_plugins.timers'
     assert entry.enabled is True
 
 
-def test_scheduler_settings_validation() -> None:
-    defaults = SchedulerSettings()
+def test_timers_settings_validation() -> None:
+    defaults = TimersSettings()
     assert defaults.max_timers == 10
+    assert defaults.max_recurring_fires == 10
     assert defaults.min_delay_seconds == 1.0
     assert defaults.max_delay_seconds == 86_400.0
     with pytest.raises(ValueError, match='max_delay_seconds'):
-        SchedulerSettings(min_delay_seconds=60.0, max_delay_seconds=30.0)
+        TimersSettings(min_delay_seconds=60.0, max_delay_seconds=30.0)
 
 
 @pytest.mark.anyio
@@ -116,7 +119,7 @@ async def test_prompt_inbox_wake_and_take_wake() -> None:
 
 
 @pytest.mark.anyio
-async def test_scheduler_plugin_lifecycle_commands_and_status() -> None:
+async def test_timers_plugin_lifecycle_commands_and_status() -> None:
     wakes = 0
 
     def wake() -> bool:
@@ -124,11 +127,12 @@ async def test_scheduler_plugin_lifecycle_commands_and_status() -> None:
         wakes += 1
         return True
 
-    host = PluginHost[None](name='scheduler', console=Console(file=StringIO()), settings={}, wake=wake)
+    host = PluginHost[None](name='timers', console=Console(file=StringIO()), settings={}, wake=wake)
     assert host.can_wake is True
-    loaded = load_plugin(SchedulerPlugin, host)
+    loaded = load_plugin(TimersPlugin, host)
     plugin = loaded.plugin
-    assert isinstance(plugin, SchedulerPlugin)
+    assert isinstance(plugin, TimersPlugin)
+    assert len(plugin.get_capabilities()) == 1
 
     clock = FakeClock()
     plugin.timers.clock = clock
@@ -136,48 +140,47 @@ async def test_scheduler_plugin_lifecycle_commands_and_status() -> None:
 
     start_event = SessionStart(agent=Agent('test'), settings=Settings())
     await plugin.on_session_start(start_event)
-    # Second call is a no-op.
     await plugin.on_session_start(start_event)
+    assert plugin.timers.is_open
 
-    status = loaded.status_segments[0]
-    [cmd] = loaded.commands
-    assert cmd.name == 'timers'
-    assert status() == ''
+    cmd = plugin.get_commands()[0]
+    status_fn = plugin.get_status_segments()[0]
+    assert status_fn() == ''
     assert cmd.handler([]) == 'No pending timers.'
     assert cmd.handler(['cancel', 'all']) == 'No pending timers to cancel.'
-
-    cid = host.conversation.conversation_id
-    t1 = plugin.timers.schedule(prompt='Check CI', delay_seconds=60, conversation_id=cid)
-    assert status() == '1 timer'
-    t2 = plugin.timers.schedule(
-        prompt='Poll build', delay_seconds=120, interval_seconds=60, max_fires=3, conversation_id=cid
-    )
-    t3 = plugin.timers.schedule(prompt='Open poll', delay_seconds=180, interval_seconds=60, conversation_id=cid)
-    assert status() == '3 timers'
-
-    listing = cmd.handler([])
-    assert isinstance(listing, str)
-    assert t1.id in listing and 'one-shot' in listing
-    assert t2.id in listing and 'fired 0/3' in listing
-    assert t3.id in listing and 'fired 0' in listing
-
-    assert cmd.handler(['cancel', t1.id]) == f'Cancelled timer {t1.id}.'
-    assert status() == '2 timers'
     with pytest.raises(ValueError, match='No pending timer'):
         cmd.handler(['cancel', 'missing'])
     with pytest.raises(ValueError, match='Usage:'):
-        cmd.handler(['bogus'])
+        cmd.handler(['unknown'])
 
-    assert cmd.handler(['cancel', 'all']) == 'Cancelled 2 timers.'
-    assert status() == ''
+    t1 = plugin.timers.schedule(
+        prompt='Check build', delay_seconds=60, conversation_id=host.conversation.conversation_id
+    )
+    assert status_fn() == '1 timer'
+    t2 = plugin.timers.schedule(
+        prompt='Poll deploy',
+        delay_seconds=120,
+        interval_seconds=60,
+        max_fires=3,
+        conversation_id=host.conversation.conversation_id,
+    )
+    assert status_fn() == '2 timers'
+    listed = cmd.handler([])
+    assert isinstance(listed, str)
+    assert t1.id in listed and 'one-shot' in listed and 'Check build' in listed
+    assert t2.id in listed and 'recurring every 1m, fired 0/3' in listed
 
-    # Timer firing in active conversation wakes the host; another conversation does not.
-    plugin.timers.schedule(prompt='Wake active', delay_seconds=10, conversation_id=cid)
+    assert cmd.handler(['cancel', t1.id]) == f'Cancelled timer {t1.id}.'
+    assert status_fn() == '1 timer'
+    assert cmd.handler(['cancel', 'all']) == 'Cancelled 1 timer.'
+    assert status_fn() == ''
+
+    # Timer for active conversation wakes host; timer for another conversation waits until switched to.
+    plugin.timers.schedule(prompt='Wake active', delay_seconds=10, conversation_id=host.conversation.conversation_id)
     plugin.timers.schedule(prompt='Wake other', delay_seconds=10, conversation_id='other-conv')
     await clock.advance(10)
     assert wakes == 1
 
-    # Switching to the other conversation triggers wake because it has a pending wake-up.
     await plugin.on_conversation_changed(ConversationChanged(conversation_id='other-conv', title='Other'))
     assert wakes == 2
 
@@ -186,16 +189,16 @@ async def test_scheduler_plugin_lifecycle_commands_and_status() -> None:
 
 
 @pytest.mark.anyio
-async def test_scheduler_plugin_headless_keeps_run_alive() -> None:
-    host = PluginHost[None](name='scheduler', console=Console(file=StringIO()), settings={})
+async def test_timers_plugin_disabled_in_headless_mode() -> None:
+    host = PluginHost[None](name='timers', console=Console(file=StringIO()), settings={})
     assert host.can_wake is False
     assert host.wake() is False
 
-    loaded = load_plugin(SchedulerPlugin, host)
+    loaded = load_plugin(TimersPlugin, host)
     plugin = loaded.plugin
-    assert isinstance(plugin, SchedulerPlugin)
-    cap = plugin._for_run(None)  # type: ignore[arg-type]
-    assert cap.keep_run_alive is True
+    assert isinstance(plugin, TimersPlugin)
+    assert plugin.get_capabilities() == ()
+    await plugin.on_session_end(SessionEnd(reason='exit'))
 
 
 @pytest.mark.anyio
@@ -218,7 +221,7 @@ async def test_session_runtime_wakes_idle_session_for_scheduled_timer(tmp_path: 
 
     agent = Agent(_streaming_model(respond))
     store = SettingsStore(tmp_path / 'settings.db')
-    scheduler_decl = PluginSettings(id='scheduler', factory='pydantic_ai_pax.builtin_plugins.scheduler')
+    timers_decl = PluginSettings(id='timers', factory='pydantic_ai_pax.builtin_plugins.timers')
     shell = create_shell(
         agent,
         deps=None,
@@ -227,31 +230,29 @@ async def test_session_runtime_wakes_idle_session_for_scheduled_timer(tmp_path: 
         console=Console(file=StringIO()),
         settings=Settings(model=None),
         store=store,
-        builtin_plugins=(scheduler_decl,),
+        builtin_plugins=(timers_decl,),
         project=ProjectSettings(),
         workspace=tmp_path,
         signals=False,
     )
     shell.shown_in(None)
     await shell.loader.load_all()
-    loaded = shell.loader._loaded['scheduler']  # pyright: ignore[reportPrivateUsage]
+    loaded = shell.loader._loaded['timers']  # pyright: ignore[reportPrivateUsage]
     plugin = loaded.plugin
-    assert isinstance(plugin, SchedulerPlugin)
+    assert isinstance(plugin, TimersPlugin)
     plugin.timers.clock = clock
     plugin.timers.sleep = clock.sleep
 
     async def drive() -> None:
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             shell.send_input('check later')
-            while not clock.waiters:
-                await anyio.lowlevel.checkpoint()
+            await clock.timer_scheduled.wait()
             while shell.turning or shell.handling:
                 await anyio.lowlevel.checkpoint()
             await clock.advance(30)
             await woken_done.wait()
             while shell.turning or shell.handling:
                 await anyio.lowlevel.checkpoint()
-            # Verify the wake-up was acknowledged and no timer or pending wake-up remains.
             assert not plugin.timers.waiting(conversation_id=shell.session.summary.id)
             assert not plugin.timers.has_active(conversation_id=shell.session.summary.id)
             shell.send_input('/exit')
@@ -268,10 +269,12 @@ async def test_session_runtime_wakes_idle_session_for_scheduled_timer(tmp_path: 
         for msg in shell.session.messages
         if isinstance(msg, ModelRequest)
         for part in msg.parts
-        if isinstance(part, ScheduleFiredPart)
+        if isinstance(part, TimerFiredPart)
     ]
     assert len(received_wakeups) == 1
     assert received_wakeups[0].content == 'Check status'
+    assert received_wakeups[0].fire_count == 1
+    assert received_wakeups[0].schedule == 'one_shot'
 
 
 @pytest.mark.anyio
@@ -301,8 +304,6 @@ async def test_user_prompt_clears_stale_wake_request(tmp_path: Path) -> None:
     shell.shown_in(None)
     await shell.loader.load_all()
 
-    # Queue both a wake and a user prompt: the user prompt runs first and clears the stale wake flag,
-    # so the subsequent PromptWakeup does not start an unsolicited second turn.
     assert shell.wake() is True
     shell.send_input('user message')
     shell.send_input('/exit')

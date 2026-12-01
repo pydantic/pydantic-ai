@@ -481,14 +481,15 @@ level, never raised into a turn. `/plugins disable aoe` stops reporting.
 
 ## Scheduled wake-ups
 
-The default-enabled `scheduler` plugin (`pydantic_ai_pax.builtin_plugins.scheduler`) binds harness
-`Scheduler` over a session-scoped `ScheduledTimers` owner. The agent gets `schedule_timer`,
+The default-enabled `timers` plugin (`pydantic_ai_pax.builtin_plugins.timers`) binds harness
+`Timers` over a session-scoped `TimerRegistry` owner. The agent gets `schedule_timer`,
 `list_timers`, and `cancel_timer` for one-shot or recurring check-ins. In interactive sessions,
 timers survive between turns, the status row shows the pending timer count, `/timers [cancel <id|all>]`
 inspects or cancels them, and firing while idle calls `host.wake()` to start an automated turn with no
-synthetic user prompt. In headless `-p` runs (`host.can_wake` is `False`), the single run waits for
-pending timers instead. Settings: `max_timers` (default `10`), `max_recurring_fires` (default `10`), `min_delay_seconds` (default `1.0`),
-and `max_delay_seconds` (default `86400.0`).
+synthetic user prompt. In headless `-p` runs (`host.can_wake` is `False`), the plugin exposes no timer
+tools so unattended runs never block waiting on a timer. Settings: `max_timers` (default `10`),
+`max_recurring_fires` (default `10`), `min_delay_seconds` (default `1.0`), and `max_delay_seconds`
+(default `86400.0`).
 
 ## Desktop notifications
 

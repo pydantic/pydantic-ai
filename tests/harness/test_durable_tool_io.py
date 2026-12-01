@@ -363,13 +363,14 @@ def test_prefect_wraps_every_toolset_temporal_does(name: str, tmp_path: Path) ->
     the same id-less toolsets."""
     skip_unless_installed(name, CASES[name].requires)
     if name in _REFUSED:
-        with pytest.raises(UserError):
+        with pytest.raises(UserError) as exc_info:
             Agent(
                 _call_tools(),
                 name=f'wrapped_{uuid.uuid4().hex}',
                 deps_type=type(None),
                 capabilities=[*build_case(name, tmp_path), PrefectDurability[None]()],
             )
+        assert str(exc_info.value) == _REFUSED[name]
         return
     Agent(
         _call_tools(),

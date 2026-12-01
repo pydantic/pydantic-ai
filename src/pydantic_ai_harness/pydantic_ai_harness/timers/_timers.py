@@ -1,4 +1,4 @@
-"""Timer registry and wake-up part for the `Scheduler` capability."""
+"""Timer registry and wake-up part for the `Timers` capability."""
 
 from __future__ import annotations
 
@@ -17,14 +17,31 @@ from pydantic_ai.messages import DataCapabilityPart, ModelSource
 
 register_tag('scheduled_wakeup')
 
-EnqueuePart = Callable[['ScheduleFiredPart'], str | None]
+_EnqueuePart = Callable[['TimerFiredPart'], str | None]
 """Callback that enqueues a fired wake-up part into an active run, returning its enqueue ID or `None` if closed."""
 
 
+def format_duration_seconds(seconds: float) -> str:
+    """Format a duration in seconds as a short human-readable string."""
+    if seconds < 60:
+        return f'{seconds:g}s'
+    total = int(round(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    parts: list[str] = []
+    if hours:
+        parts.append(f'{hours}h')
+    if minutes:
+        parts.append(f'{minutes}m')
+    if secs:
+        parts.append(f'{secs}s')
+    return ' '.join(parts)
+
+
 @dataclass(kw_only=True)
-class ScheduleFiredPart(
+class TimerFiredPart(
     DataCapabilityPart[str],
-    namespace='scheduler',
+    namespace='timers',
     name='fired',
     tag='scheduled_wakeup',
     attributes=('timer_id', 'fire_count', 'schedule'),
@@ -47,7 +64,7 @@ class ScheduleFiredPart(
 
 @dataclass(frozen=True, kw_only=True)
 class ScheduledTimer:
-    """A pending timer owned by `ScheduledTimers`."""
+    """A pending timer owned by `TimerRegistry`."""
 
     id: str
     """Short unique timer identifier."""
@@ -76,6 +93,17 @@ class ScheduledTimer:
     conversation_id: str | None = None
     """Conversation scope for multi-conversation hosts, or `None` when unscoped."""
 
+    def describe(self, *, now: float) -> str:
+        """Render a one-line summary of this timer relative to `now`."""
+        remaining = format_duration_seconds(max(0.0, self.next_fire_at - now))
+        if self.interval_seconds is not None:
+            interval = format_duration_seconds(self.interval_seconds)
+            fires = f'{self.fire_count}/{self.max_fires}' if self.max_fires is not None else str(self.fire_count)
+            kind = f'recurring every {interval}, fired {fires}'
+        else:
+            kind = 'one-shot'
+        return f'{self.id} (in {remaining}, {kind}): {self.prompt}'
+
 
 @dataclass
 class _ActiveTimer:
@@ -83,11 +111,11 @@ class _ActiveTimer:
     scope: anyio.CancelScope
 
 
-class ScheduledTimers:
+class TimerRegistry:
     """In-process owner for scheduled timers and their pending wake-up messages.
 
-    Open with `async with timers.opened():` to run timers across multiple turns (as in a host such as Pax).
-    A standalone `Scheduler()` without an external `ScheduledTimers` opens a run-local instance automatically.
+    Open with `async with registry.opened():` to run timers across multiple turns (as in a host such as Pax).
+    A standalone `Timers()` without an external `TimerRegistry` opens a run-local instance automatically.
     """
 
     def __init__(
@@ -102,9 +130,9 @@ class ScheduledTimers:
         self.on_wakeup = on_wakeup
         self._task_group: anyio.abc.TaskGroup | None = None
         self._active: dict[str, _ActiveTimer] = {}
-        self._receivers: dict[str | None, EnqueuePart] = {}
-        self._pending: dict[str | None, list[ScheduleFiredPart]] = {}
-        self._in_flight: dict[str, tuple[str | None, ScheduleFiredPart]] = {}
+        self._receivers: dict[str | None, _EnqueuePart] = {}
+        self._pending: dict[str | None, list[TimerFiredPart]] = {}
+        self._in_flight: dict[str, tuple[str | None, TimerFiredPart]] = {}
         self._waiters: dict[str | None, list[anyio.Event]] = {}
 
     @property
@@ -113,10 +141,10 @@ class ScheduledTimers:
         return self._task_group is not None
 
     @asynccontextmanager
-    async def opened(self) -> AsyncGenerator[ScheduledTimers]:
+    async def opened(self) -> AsyncGenerator[TimerRegistry]:
         """Run scheduled timers for the lifetime of this context; exiting cancels all pending timers."""
         if self._task_group is not None:
-            raise RuntimeError('`ScheduledTimers` is already opened.')
+            raise RuntimeError('`TimerRegistry` is already opened.')
         async with anyio.create_task_group() as group:
             self._task_group = group
             try:
@@ -127,7 +155,7 @@ class ScheduledTimers:
         self._active.clear()
 
     @contextmanager
-    def receiving(self, *, conversation_id: str | None, enqueue: EnqueuePart) -> Generator[None]:
+    def _receiving(self, *, conversation_id: str | None, enqueue: _EnqueuePart) -> Generator[None]:
         """Register an active run to receive fired wake-ups for `conversation_id`, draining any already queued."""
         self._receivers[conversation_id] = enqueue
         queued = self._pending.pop(conversation_id, [])
@@ -136,7 +164,7 @@ class ScheduledTimers:
         try:
             yield
         finally:
-            if self._receivers.get(conversation_id) is enqueue:
+            if self._receivers.get(conversation_id) is enqueue:  # pragma: no branch
                 del self._receivers[conversation_id]
             # Unacknowledged wake-ups return to pending so a cancelled or failed run does not drop them.
             remaining = [
@@ -148,7 +176,7 @@ class ScheduledTimers:
             if remaining and self.on_wakeup is not None:
                 self.on_wakeup(conversation_id)
 
-    def acknowledge(self, enqueue_id: str) -> None:
+    def _acknowledge(self, enqueue_id: str) -> None:
         """Mark a delivered wake-up part as received by the run."""
         self._in_flight.pop(enqueue_id, None)
 
@@ -163,7 +191,7 @@ class ScheduledTimers:
     ) -> ScheduledTimer:
         """Schedule a new one-shot or recurring timer."""
         if self._task_group is None:
-            raise RuntimeError('`ScheduledTimers` is not opened; enter `async with timers.opened():` first.')
+            raise RuntimeError('`TimerRegistry` is not opened; enter `async with registry.opened():` first.')
         now = self.clock()
         timer_id = uuid4().hex[:8]
         while timer_id in self._active:  # pragma: no cover
@@ -180,7 +208,7 @@ class ScheduledTimers:
         )
         active = _ActiveTimer(record=record, scope=anyio.CancelScope())
         self._active[timer_id] = active
-        self._task_group.start_soon(self._run_timer, timer_id, name=f'scheduler timer {timer_id}')
+        self._task_group.start_soon(self._run_timer, timer_id, name=f'timer {timer_id}')
         return record
 
     def list_timers(
@@ -204,17 +232,20 @@ class ScheduledTimers:
         return bool(self._pending.get(conversation_id))
 
     def cancel(self, timer_id: str, *, conversation_id: str | None = None, all_conversations: bool = False) -> bool:
-        """Cancel a pending timer by id; returns `True` if it existed."""
+        """Cancel a pending timer and drop any queued undelivered wake-up for it; returns `True` if matched."""
+        matched = False
         active = self._active.get(timer_id)
-        if active is None or (not all_conversations and active.record.conversation_id != conversation_id):
-            return False
-        del self._active[timer_id]
-        active.scope.cancel()
-        self._notify_waiters(active.record.conversation_id)
-        return True
+        if active is not None and (all_conversations or active.record.conversation_id == conversation_id):
+            del self._active[timer_id]
+            active.scope.cancel()
+            self._notify_waiters(active.record.conversation_id)
+            matched = True
+        if self._drop_pending(timer_id, conversation_id=conversation_id, all_conversations=all_conversations):
+            matched = True
+        return matched
 
     def cancel_all(self, *, conversation_id: str | None = None, all_conversations: bool = False) -> int:
-        """Cancel all pending timers for `conversation_id` (or every conversation); returns the count cancelled."""
+        """Cancel all pending timers and drop queued wake-ups for `conversation_id`; returns active timers cancelled."""
         matching = [
             timer_id
             for timer_id, active in self._active.items()
@@ -222,9 +253,13 @@ class ScheduledTimers:
         ]
         for timer_id in matching:
             self.cancel(timer_id, all_conversations=True)
+        if all_conversations:
+            self._pending.clear()
+        else:
+            self._pending.pop(conversation_id, None)
         return len(matching)
 
-    async def wait_for_change(self, *, conversation_id: str | None = None) -> None:
+    async def _wait_for_change(self, *, conversation_id: str | None = None) -> None:
         """Suspend until a timer fires or is cancelled for `conversation_id`."""
         event = anyio.Event()
         waiters = self._waiters.setdefault(conversation_id, [])
@@ -232,9 +267,9 @@ class ScheduledTimers:
         try:
             await event.wait()
         finally:
-            if event in waiters:
+            if event in waiters:  # pragma: no branch
                 waiters.remove(event)
-            if not waiters:
+            if not waiters:  # pragma: no branch
                 self._waiters.pop(conversation_id, None)
 
     async def _run_timer(self, timer_id: str) -> None:
@@ -253,9 +288,9 @@ class ScheduledTimers:
                     will_repeat = interval is not None and (
                         active.record.max_fires is None or fire_count < active.record.max_fires
                     )
-                    part = ScheduleFiredPart(
+                    part = TimerFiredPart(
                         content=active.record.prompt,
-                        source=ModelSource('scheduler'),
+                        source=ModelSource('timers'),
                         timer_id=timer_id,
                         fire_count=fire_count,
                         schedule='recurring' if will_repeat else 'one_shot',
@@ -277,7 +312,7 @@ class ScheduledTimers:
             if self._active.get(timer_id) is active:
                 self._active.pop(timer_id, None)
 
-    def _deliver(self, conversation_id: str | None, part: ScheduleFiredPart) -> None:
+    def _deliver(self, conversation_id: str | None, part: TimerFiredPart) -> None:
         receiver = self._receivers.get(conversation_id)
         if receiver is not None and self._enqueue_or_pend(conversation_id, part, receiver):
             self._notify_waiters(conversation_id)
@@ -288,7 +323,7 @@ class ScheduledTimers:
         if self.on_wakeup is not None:
             self.on_wakeup(conversation_id)
 
-    def _enqueue_or_pend(self, conversation_id: str | None, part: ScheduleFiredPart, enqueue: EnqueuePart) -> bool:
+    def _enqueue_or_pend(self, conversation_id: str | None, part: TimerFiredPart, enqueue: _EnqueuePart) -> bool:
         enqueue_id = enqueue(part)
         if enqueue_id is not None:
             self._in_flight[enqueue_id] = (conversation_id, part)
@@ -296,7 +331,7 @@ class ScheduledTimers:
         self._append_pending(conversation_id, part)
         return False
 
-    def _append_pending(self, conversation_id: str | None, part: ScheduleFiredPart) -> None:
+    def _append_pending(self, conversation_id: str | None, part: TimerFiredPart) -> None:
         """Append `part` to the pending queue, keeping the highest `fire_count` for the same timer."""
         pending = self._pending.setdefault(conversation_id, [])
         for idx, existing in enumerate(pending):
@@ -305,6 +340,22 @@ class ScheduledTimers:
                     pending[idx] = part
                 return
         pending.append(part)
+
+    def _drop_pending(self, timer_id: str, *, conversation_id: str | None, all_conversations: bool) -> bool:
+        dropped = False
+        keys = list(self._pending) if all_conversations else [conversation_id]
+        for cid in keys:
+            pending = self._pending.get(cid)
+            if not pending:
+                continue
+            kept = [part for part in pending if part.timer_id != timer_id]
+            if len(kept) != len(pending):
+                dropped = True
+                if kept:
+                    self._pending[cid] = kept
+                else:
+                    del self._pending[cid]
+        return dropped
 
     def _notify_waiters(self, conversation_id: str | None) -> None:
         for event in list(self._waiters.get(conversation_id, ())):

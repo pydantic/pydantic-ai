@@ -30,7 +30,7 @@ CURATED = {
     'refinement',
     'system_one',
     'persistence',
-    'scheduler',
+    'timers',
     'observability',
     'notifications',
     'hooks',

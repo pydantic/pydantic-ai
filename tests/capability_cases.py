@@ -889,12 +889,12 @@ system message in the history it's handed for the application's, so the second p
 into the history itself: the contract's agent has no system prompt, so the application wrote none.
 """
 
-_SCHEDULER_NOT_DURABLE = 'Scheduler rejects durable execution at agent construction because in-process timers are not recorded across replay boundaries'
+_TIMERS_NOT_DURABLE = 'Timers rejects durable execution at agent construction because in-process timers are not recorded across replay boundaries'
 
 DURABLE_DBOS = Contract(
     'durable_dbos',
     applies=lambda _, case: case.calls is not None,
-    exempt={'Scheduler': Exempt(_SCHEDULER_NOT_DURABLE)},
+    exempt={'Timers': Exempt(_TIMERS_NOT_DURABLE)},
 )
 """D1: in a DBOS workflow, a case's calls record the steps its `durable_steps.dbos` lists, and re-executing the
 workflow from after its last step, as recovering a committed run does, makes none of their requests again.
@@ -917,7 +917,7 @@ DURABLE_TEMPORAL = Contract(
         'Planning': Exempt(
             f'its tools emit plan events, which Temporal cannot deliver from an activity yet: {_ISSUES}7971'
         ),
-        'Scheduler': Exempt(_SCHEDULER_NOT_DURABLE),
+        'Timers': Exempt(_TIMERS_NOT_DURABLE),
     },
 )
 """D1: in a Temporal workflow, a case's calls schedule the activities its `durable_steps.temporal` lists, and a

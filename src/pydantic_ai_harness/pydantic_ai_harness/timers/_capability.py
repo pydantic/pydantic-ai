@@ -1,4 +1,4 @@
-"""Deferred wake-up scheduler capability for one-shot and recurring timers."""
+"""Deferred wake-up timers capability for one-shot and recurring check-ins."""
 
 from __future__ import annotations
 
@@ -19,7 +19,12 @@ from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, RunContext
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset
 from pydantic_ai_harness._combine import one_per_id
-from pydantic_ai_harness.scheduler._timers import ScheduledTimer, ScheduledTimers, ScheduleFiredPart
+from pydantic_ai_harness.timers._timers import (
+    ScheduledTimer,
+    TimerFiredPart,
+    TimerRegistry,
+    format_duration_seconds,
+)
 
 if TYPE_CHECKING:
     from pydantic_ai import AgentRunResult
@@ -35,25 +40,8 @@ to inspect or stop pending timers.\
 """
 
 
-def _format_seconds(seconds: float) -> str:
-    """Format a duration in seconds as a short human-readable string."""
-    if seconds < 60:
-        return f'{seconds:g}s'
-    total = int(round(seconds))
-    hours, rem = divmod(total, 3600)
-    minutes, secs = divmod(rem, 60)
-    parts: list[str] = []
-    if hours:
-        parts.append(f'{hours}h')
-    if minutes:
-        parts.append(f'{minutes}m')
-    if secs:
-        parts.append(f'{secs}s')
-    return ' '.join(parts)
-
-
 def _enqueue_while_open(
-    ctx: RunContext[object], part: ScheduleFiredPart, *, priority: Literal['asap', 'when_idle']
+    ctx: RunContext[object], part: TimerFiredPart, *, priority: Literal['asap', 'when_idle']
 ) -> str | None:
     """Enqueue `part` into `ctx` if the run is still open, returning `None` once closed."""
     try:
@@ -63,27 +51,27 @@ def _enqueue_while_open(
 
 
 @dataclass
-class Scheduler(AbstractCapability[AgentDepsT]):
+class Timers(AbstractCapability[AgentDepsT]):
     """Let an agent schedule deferred wake-up timers for itself.
 
     Provides `schedule_timer`, `list_timers`, and `cancel_timer`. When a timer fires, the agent receives
-    a [`ScheduleFiredPart`][pydantic_ai_harness.scheduler.ScheduleFiredPart] containing the wake-up prompt.
+    a [`TimerFiredPart`][pydantic_ai_harness.timers.TimerFiredPart] containing the wake-up prompt.
 
-    With no `timers` argument, timers are scoped to a single `agent.run()` and `after_node_run` keeps the run
+    With no `registry` argument, timers are scoped to a single `agent.run()` and `after_node_run` keeps the run
     alive while timers are pending so the agent wakes automatically. Pass an opened
-    [`ScheduledTimers`][pydantic_ai_harness.scheduler.ScheduledTimers] to let timers outlive individual turns
+    [`TimerRegistry`][pydantic_ai_harness.timers.TimerRegistry] to let timers outlive individual turns
     in a multi-turn host such as Pax.
     """
 
-    timers: ScheduledTimers | None = None
+    registry: TimerRegistry | None = None
     """Optional external timer owner for multi-turn hosts. When `None`, each run owns its own timers."""
     _: KW_ONLY
     conversation_id: str | None = None
-    """Conversation scope when sharing a `ScheduledTimers` across conversations."""
+    """Conversation scope when sharing a `TimerRegistry` across conversations."""
     keep_run_alive: bool | None = None
     """Whether `after_node_run` waits for pending timers before ending the run.
 
-    Defaults to `True` when `timers` is `None` (single-run mode) and `False` when an external `timers` owner
+    Defaults to `True` when `registry` is `None` (single-run mode) and `False` when an external `registry`
     is supplied (multi-turn host mode).
     """
     priority: Literal['asap', 'when_idle'] = 'when_idle'
@@ -97,26 +85,26 @@ class Scheduler(AbstractCapability[AgentDepsT]):
     max_delay_seconds: float = 86_400.0
     """Maximum allowed delay or repeat interval, in seconds."""
     clock: Callable[[], float] = time.monotonic
-    """Monotonic clock used when creating a run-local `ScheduledTimers`."""
+    """Monotonic clock used when creating a run-local `TimerRegistry`."""
     sleep: Callable[[float], Awaitable[None]] = anyio.sleep
-    """Async sleep function used when creating a run-local `ScheduledTimers`."""
-    id: str | None = 'scheduler'
+    """Async sleep function used when creating a run-local `TimerRegistry`."""
+    id: str | None = 'timers'
 
-    _active_timers: ScheduledTimers | None = field(default=None, init=False, repr=False, compare=False)
+    _active_registry: TimerRegistry | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.max_timers < 1:
-            raise UserError('`Scheduler.max_timers` must be at least 1.')
+            raise UserError('`Timers.max_timers` must be at least 1.')
         if self.max_recurring_fires is not None and self.max_recurring_fires < 1:
-            raise UserError('`Scheduler.max_recurring_fires` must be at least 1 or `None`.')
+            raise UserError('`Timers.max_recurring_fires` must be at least 1 or `None`.')
         if not math.isfinite(self.min_delay_seconds) or self.min_delay_seconds < 0:
-            raise UserError('`Scheduler.min_delay_seconds` must be finite and non-negative.')
+            raise UserError('`Timers.min_delay_seconds` must be finite and non-negative.')
         if not math.isfinite(self.max_delay_seconds) or self.max_delay_seconds < self.min_delay_seconds:
-            raise UserError('`Scheduler.max_delay_seconds` must be finite and >= `min_delay_seconds`.')
+            raise UserError('`Timers.max_delay_seconds` must be finite and >= `min_delay_seconds`.')
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
-        """Require multiple `Scheduler` capabilities under one id to agree."""
+        """Require multiple `Timers` capabilities under one id to agree."""
         return one_per_id(capabilities)
 
     @classmethod
@@ -128,7 +116,7 @@ class Scheduler(AbstractCapability[AgentDepsT]):
     def _should_keep_run_alive(self) -> bool:
         if self.keep_run_alive is not None:
             return self.keep_run_alive
-        return self.timers is None
+        return self.registry is None
 
     def for_agent(self, agent: AbstractAgent[AgentDepsT, object]) -> AbstractCapability[AgentDepsT]:
         """Reject durable execution: in-process timers are not recorded across replay boundaries."""
@@ -136,7 +124,7 @@ class Scheduler(AbstractCapability[AgentDepsT]):
         agent.root_capability.apply(siblings.append)
         if any(isinstance(sibling, BaseDurabilityCapability) for sibling in siblings):
             raise UserError(
-                'Scheduler does not support durable execution: in-process timers are not recorded '
+                'Timers does not support durable execution: in-process timers are not recorded '
                 'across replay or process boundaries.'
             )
         return self
@@ -149,20 +137,20 @@ class Scheduler(AbstractCapability[AgentDepsT]):
         return _INSTRUCTIONS
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
-        return _SchedulerToolset(self, self._require_timers, id=self.id)
+        return _TimersToolset(self, self._require_registry, id=self.id)
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[object]:
         async with AsyncExitStack() as stack:
-            if self.timers is not None:
-                timers = self.timers
-                if not timers.is_open:
-                    await stack.enter_async_context(timers.opened())
+            if self.registry is not None:
+                registry = self.registry
+                if not registry.is_open:
+                    await stack.enter_async_context(registry.opened())
             else:
-                timers = ScheduledTimers(clock=self.clock, sleep=self.sleep)
-                await stack.enter_async_context(timers.opened())
-            self._active_timers = timers
+                registry = TimerRegistry(clock=self.clock, sleep=self.sleep)
+                await stack.enter_async_context(registry.opened())
+            self._active_registry = registry
             stack.enter_context(
-                timers.receiving(
+                registry._receiving(  # pyright: ignore[reportPrivateUsage]
                     conversation_id=self.conversation_id,
                     enqueue=lambda part: _enqueue_while_open(ctx, part, priority=self.priority),
                 )
@@ -170,7 +158,7 @@ class Scheduler(AbstractCapability[AgentDepsT]):
             try:
                 return await handler()
             finally:
-                self._active_timers = None
+                self._active_registry = None
 
     async def after_node_run(
         self,
@@ -181,36 +169,36 @@ class Scheduler(AbstractCapability[AgentDepsT]):
     ) -> NodeResult[AgentDepsT]:
         from pydantic_graph import End
 
-        timers = self._active_timers
-        if timers is None or not self._should_keep_run_alive:
+        registry = self._active_registry
+        if registry is None or not self._should_keep_run_alive:
             return result
         while (
             isinstance(result, End)
             and not ctx.pending_messages
             and not isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse))
-            and timers.has_active(conversation_id=self.conversation_id)
+            and registry.has_active(conversation_id=self.conversation_id)
         ):
-            await timers.wait_for_change(conversation_id=self.conversation_id)
+            await registry._wait_for_change(conversation_id=self.conversation_id)  # pyright: ignore[reportPrivateUsage]
         return result
 
     @on_event(EnqueuedMessagesEvent)
     async def _delivered(self, ctx: RunContext[AgentDepsT], event: EnqueuedMessagesEvent) -> None:
-        if self._active_timers is not None:
-            self._active_timers.acknowledge(event.enqueue_id)
+        if self._active_registry is not None:  # pragma: no branch
+            self._active_registry._acknowledge(event.enqueue_id)  # pyright: ignore[reportPrivateUsage]
 
-    def _require_timers(self) -> ScheduledTimers:
-        if self._active_timers is None:
-            raise UserError('Scheduler tools require an active run wrapped by `Scheduler`.')
-        return self._active_timers
+    def _require_registry(self) -> TimerRegistry:
+        if self._active_registry is None:
+            raise UserError('Timer tools require an active run wrapped by `Timers`.')
+        return self._active_registry
 
 
-class _SchedulerToolset(FunctionToolset[AgentDepsT]):
+class _TimersToolset(FunctionToolset[AgentDepsT]):
     def __init__(
-        self, capability: Scheduler[AgentDepsT], get_timers: Callable[[], ScheduledTimers], *, id: str | None = None
+        self, capability: Timers[AgentDepsT], get_registry: Callable[[], TimerRegistry], *, id: str | None = None
     ) -> None:
         super().__init__(id=id)
         self.capability = capability
-        self._get_timers = get_timers
+        self._get_registry = get_registry
         self.add_function(self.schedule_timer)
         self.add_function(self.list_timers)
         self.add_function(self.cancel_timer)
@@ -221,6 +209,20 @@ class _SchedulerToolset(FunctionToolset[AgentDepsT]):
             raise ModelRetry(
                 f'`{name}` must be between {cap.min_delay_seconds:g} and {cap.max_delay_seconds:g} seconds.'
             )
+
+    def _resolve_max_fires(self, *, interval_seconds: float | None, max_fires: int | None) -> int | None:
+        cap = self.capability
+        if max_fires is not None and max_fires < 1:
+            raise ModelRetry('`max_fires` must be at least 1.')
+        if interval_seconds is None:
+            if max_fires is not None and max_fires != 1:
+                raise ModelRetry('`max_fires` only applies to recurring timers with `interval_seconds`.')
+            return 1
+        if max_fires is None:
+            return cap.max_recurring_fires
+        if cap.max_recurring_fires is not None and max_fires > cap.max_recurring_fires:
+            raise ModelRetry(f'`max_fires` must be at most {cap.max_recurring_fires}.')
+        return max_fires
 
     async def schedule_timer(
         self,
@@ -252,14 +254,15 @@ class _SchedulerToolset(FunctionToolset[AgentDepsT]):
         initial_delay = interval_seconds if delay_seconds is None else delay_seconds
         assert initial_delay is not None
         self._validate_duration('delay_seconds', initial_delay)
+
         effective_max_fires = self._resolve_max_fires(interval_seconds=interval_seconds, max_fires=max_fires)
-        timers = self._get_timers()
-        existing = timers.list_timers(conversation_id=cap.conversation_id)
+        registry = self._get_registry()
+        existing = registry.list_timers(conversation_id=cap.conversation_id)
         if len(existing) >= cap.max_timers:
             raise ModelRetry(
                 f'Timer limit reached ({cap.max_timers} pending). Cancel an existing timer with `cancel_timer` first.'
             )
-        record = timers.schedule(
+        record = registry.schedule(
             prompt=cleaned,
             delay_seconds=initial_delay,
             interval_seconds=interval_seconds,
@@ -268,56 +271,31 @@ class _SchedulerToolset(FunctionToolset[AgentDepsT]):
         )
         return _format_scheduled(record)
 
-    def _resolve_max_fires(self, *, interval_seconds: float | None, max_fires: int | None) -> int | None:
-        cap = self.capability
-        if max_fires is not None and max_fires < 1:
-            raise ModelRetry('`max_fires` must be at least 1.')
-        if interval_seconds is None:
-            if max_fires is not None and max_fires != 1:
-                raise ModelRetry('`max_fires` only applies to recurring timers with `interval_seconds`.')
-            return 1
-        if max_fires is None:
-            return cap.max_recurring_fires
-        if cap.max_recurring_fires is not None and max_fires > cap.max_recurring_fires:
-            raise ModelRetry(f'`max_fires` must be at most {cap.max_recurring_fires}.')
-        return max_fires
-
     async def list_timers(self) -> str:
         """List your pending scheduled timers with their ids, remaining time, and prompts."""
         cap = self.capability
-        timers = self._get_timers()
-        records = timers.list_timers(conversation_id=cap.conversation_id)
+        registry = self._get_registry()
+        records = registry.list_timers(conversation_id=cap.conversation_id)
         if not records:
             return 'No pending timers.'
-        now = timers.clock()
-        return '\n'.join(_format_timer_row(record, now=now) for record in records)
+        now = registry.clock()
+        return '\n'.join(record.describe(now=now) for record in records)
 
     async def cancel_timer(self, timer_id: str) -> str:
         """Cancel a pending scheduled timer by its id."""
         cap = self.capability
-        timers = self._get_timers()
-        if not timers.cancel(timer_id, conversation_id=cap.conversation_id):
+        registry = self._get_registry()
+        if not registry.cancel(timer_id, conversation_id=cap.conversation_id):
             raise ModelRetry(f'No pending timer {timer_id!r}. Call `list_timers` to see active timers.')
         return f'Cancelled timer {timer_id}.'
 
 
 def _format_scheduled(record: ScheduledTimer) -> str:
-    delay = _format_seconds(record.delay_seconds)
+    delay = format_duration_seconds(record.delay_seconds)
     if record.interval_seconds is not None:
-        interval = _format_seconds(record.interval_seconds)
+        interval = format_duration_seconds(record.interval_seconds)
         cap_text = f', up to {record.max_fires} times' if record.max_fires is not None else ''
         schedule = f'every {interval} (first in {delay}{cap_text})'
     else:
         schedule = f'in {delay}'
     return f'Scheduled timer {record.id} {schedule}. End your response or continue other work; you will be woken when it fires.'
-
-
-def _format_timer_row(record: ScheduledTimer, *, now: float) -> str:
-    remaining = _format_seconds(max(0.0, record.next_fire_at - now))
-    if record.interval_seconds is not None:
-        interval = _format_seconds(record.interval_seconds)
-        fires = f'{record.fire_count}/{record.max_fires}' if record.max_fires is not None else str(record.fire_count)
-        kind = f'recurring every {interval}, fired {fires}'
-    else:
-        kind = 'one-shot'
-    return f'{record.id} (in {remaining}, {kind}): {record.prompt}'

@@ -19,7 +19,7 @@ DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
     PluginSettings(id='refinement', factory='pydantic_ai_pax.builtin_plugins.refinement'),
     PluginSettings(id='system_one', factory='pydantic_ai_pax.builtin_plugins.system_one'),
     PluginSettings(id='persistence', factory='pydantic_ai_pax.runtime.sessions'),
-    PluginSettings(id='scheduler', factory='pydantic_ai_pax.builtin_plugins.scheduler'),
+    PluginSettings(id='timers', factory='pydantic_ai_pax.builtin_plugins.timers'),
     PluginSettings(id='observability', factory='pydantic_ai_pax.builtin_plugins.logfire'),
     PluginSettings(id='notifications', factory='pydantic_ai_pax.builtin_plugins.notifications'),
     PluginSettings(id='hooks', factory='pydantic_ai_pax.builtin_plugins.hooks'),

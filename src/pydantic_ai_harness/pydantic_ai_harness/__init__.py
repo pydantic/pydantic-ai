@@ -99,7 +99,6 @@ if TYPE_CHECKING:
     from .report_tool_errors import ReportToolErrors
     from .require_verification import DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS, RequireVerification
     from .researcher import DEFAULT_RESEARCHER_INSTRUCTIONS, Researcher
-    from .scheduler import Scheduler
     from .shell import LLM_API_KEY_ENV_PATTERNS, Shell
     from .skills import Skills
     from .smart_search import SmartSearch
@@ -112,6 +111,7 @@ if TYPE_CHECKING:
     from .sub_agents import SubAgent, SubAgents
     from .system_reminders import SystemReminders
     from .temporal import TemporalDurability
+    from .timers import Timers
     from .tool_bridge import ToolBridge
     from .tool_budgets import ToolBudgets
     from .tool_call_judge import ToolCallJudge
@@ -225,7 +225,7 @@ __all__ = [
     'RequireVerification',
     'Researcher',
     'ResetCompaction',
-    'Scheduler',
+    'Timers',
     'SSHWorkspace',
     'SSHWorkspaceBackend',
     'Shell',
@@ -363,7 +363,7 @@ _LAZY_EXPORTS = {
     'RequireVerification': 'require_verification',
     'Researcher': 'researcher',
     'ResetCompaction': 'compaction',
-    'Scheduler': 'scheduler',
+    'Timers': 'timers',
     'Shell': 'shell',
     'Skills': 'skills',
     'SlidingWindowCompaction': 'compaction',
