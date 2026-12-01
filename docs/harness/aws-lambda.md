@@ -373,8 +373,9 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
   Pydantic AI to a version that passes `ModelResponseRejectedEvent` to an `event_stream_handler`
   also adds a handler step per rejected response. On SDK 2.0+, replay checks each step's type and
   name, so those changes fail with `NonDeterministicExecutionError`. Renaming the agent, a toolset
-  `id`, a tool, or a non-default model ID (a `models=` key or `model=` passed to `agent.run`, which
-  appears in [step names](#what-gets-checkpointed)) fails the same way. On SDK 1.x, mismatches go
+  `id`, or a tool, or changing the ID a non-default model runs under (a `models=` key or the
+  `model=` passed to `agent.run`, which appears in [step names](#what-gets-checkpointed)) fails the
+  same way. On SDK 1.x, mismatches go
   undetected and a step receives another step's recorded result, which usually fails to decode but
   can return the wrong data. Deploy changes under a new published version and let in-flight
   executions drain on the old one.
