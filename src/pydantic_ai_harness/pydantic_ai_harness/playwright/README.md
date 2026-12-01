@@ -283,8 +283,8 @@ CDP endpoints can contain authentication tokens and must be kept secret.
 
 Set `cdp_context='default'` to reuse the browser's sign-ins, tabs, and in-memory
 state. Pydantic AI selects the first page or opens one if none exists. A missing
-default context returns a tool error, and this mode cannot be combined with
-`storage_state`.
+default context, or one with more than eight tabs, returns a tool error, and
+this mode cannot be combined with `storage_state`.
 
 This is the higher-risk mode: the agent can act as every account signed in to
 that browser, and one prompt injection reaches all of them. Attach it to a
@@ -296,14 +296,23 @@ them. On refusal, Pydantic AI leaves the tab untouched; close or navigate the
 blocked tab in the provider browser and retry. Only `http(s)` pages,
 `about:blank`, and Chromium error pages are adopted. Non-web tabs (such as
 `chrome://`, extension pages, `file:`, `data:`, or `blob:`) and tabs containing
-non-web frames are ignored, and if an adopted tab moves to one while attached,
-the session stops using it and returns a tool error.
+non-web frames other than inline `srcdoc`, `data:`, or `blob:` subframes are
+ignored, and if an adopted tab moves to one while attached, the session stops
+using it and returns a tool error. Extensions such as password managers inject
+their UI as a non-web frame, so use a profile whose extensions do not. A frame
+injected during a call (such as an extension's autofill menu) can still be
+captured by that call's `snapshot` or `screenshot_on_navigate` before the next
+call drops the tab.
 
 While attached, the session refuses new service-worker registrations and leaves
-the browser's download and emulation settings unchanged. Connections opened
-before attachment bypass the request guards, and pages loaded before attachment
-can still register service workers and keep page APIs removed under an enforced
-policy (see [Egress and SSRF](#egress-and-ssrf)) until they navigate.
+the browser's download and emulation settings unchanged. Playwright routes
+service-worker requests through the request guards, including workers registered
+before attachment, unless `PLAYWRIGHT_DISABLE_SERVICE_WORKER_NETWORK` is set.
+Connections opened before attachment bypass the request guards, as does a new
+WebSocket opened through a constructor reference saved by a script before
+attachment. Pages loaded before attachment can also register service workers and
+keep page APIs removed under an enforced policy (see
+[Egress and SSRF](#egress-and-ssrf)) until they navigate.
 
 ### Provisioning a browser per run
 
