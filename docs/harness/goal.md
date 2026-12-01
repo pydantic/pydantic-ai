@@ -22,7 +22,7 @@ flowchart TB
     failed["output retries exhausted<br/>UnexpectedModelBehavior"]:::blocked
     model --> answer --> check
     check -->|"returns None"| accepted
-    check -->|"returns gap, retries left:<br/>ModelRetry with goal"| model
+    check -->|"returns gap, retries left:<br/>ModelRetry with<br/>goal and gap"| model
     check -.-x|"returns gap, no retries left"| failed
     classDef capability stroke:#E520E9,stroke-width:2px
     classDef external stroke:#0E9C86,stroke-width:2px
