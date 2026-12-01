@@ -154,6 +154,8 @@ Avoid `make typecheck` and `make test` — both are slow and CI covers them at t
 
 When generating or reviewing code anywhere in this repo, always read [agent_docs/index.md](agent_docs/index.md) and follow/enforce those guidelines. Don't forget to read the linked "topic guides" when appropriate.
 
+Before changing how instructions, system prompts or untrusted content reach the model, read [Provenance and authority: design decisions](docs/authority.md#design-decisions-and-rejected-alternatives).
+
 Additionally, always read the directory-specific instructions when working in those directories:
 
 - [docs/AGENTS.md](docs/AGENTS.md)
