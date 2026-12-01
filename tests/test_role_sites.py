@@ -1,0 +1,274 @@
+"""C3, the role-site guard: every place the library builds a system or developer message is reviewed.
+
+`scan_role_sites` parses the library's source and finds each place that creates model-visible text in the system or
+developer voice. `ROLE_SITES` lists them with the reason each is safe. A new site fails
+`test_every_role_site_is_listed` until it is listed with a reason, which a reviewer checks. See "Voice and
+authority" in `agent_docs/capability-conformance.md`.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from .role_sites import (
+    ROLE_LITERAL,
+    SYSTEM_CHANNEL,
+    SYSTEM_FRAME,
+    SYSTEM_PART,
+    Site,
+    scan_role_sites,
+    scan_source,
+)
+
+CORE = 'pydantic_ai_slim/pydantic_ai/'
+HARNESS = 'src/pydantic_ai_harness/pydantic_ai_harness/'
+
+_MAPS_PREPARED = (
+    "maps a `SystemPromptPart` that `prepare_messages` already rendered: a capability part below 'operator' arrives "
+    'as framed user text (`render_capability_part`), never as a `SystemPromptPart`'
+)
+_SENDS_PREPARED = (
+    "sends the system prompt lifted from the request, made of the agent's instructions and its `SystemPromptPart`s, "
+    "which `prepare_messages` already rendered: a capability part below 'operator' arrives as framed user text "
+    '(`render_capability_part`), never in it'
+)
+_UI_DUMP = (
+    "dumps the application's own system parts as a message for the UI client; model-visible only if the client sends "
+    "it back, and the adapter drops a client's system messages unless the operator chose `manage_system_prompt='client'`"
+)
+_UI_LOAD = (
+    "loads a client's system message as a `SystemPromptPart`; the adapter strips these on the way to the model unless "
+    "the operator chose `manage_system_prompt='client'`, the documented opt-in"
+)
+
+ROLE_SITES: dict[Site, str] = {
+    # The operator's own prompts and what core renders from capability parts by authority.
+    (CORE + '_system_prompt.py', 'resolve_system_prompts', SYSTEM_PART): (
+        "the agent's own static prompts and `@agent.system_prompt` functions: operator-authored"
+    ),
+    (CORE + '_system_prompt.py', 'reevaluate_dynamic_system_prompts', SYSTEM_PART): (
+        'a dynamic `@agent.system_prompt` function run again: operator-authored'
+    ),
+    (CORE + '_system_prompt.py', '_reevaluate_request_parts', SYSTEM_PART): (
+        'a dynamic `@agent.system_prompt` function run again: operator-authored'
+    ),
+    (CORE + '_capability_parts.py', 'render_capability_part', SYSTEM_PART): (
+        "the system part of an operator-authority capability part (`effective_authority(part) == 'operator'` is "
+        "checked in this function); below it the content is framed user text, and the note is the framework's fixed "
+        'wording about the frame (`_note`), naming the author by an id the operator configured'
+    ),
+    (CORE + '_capability_parts.py', 'lowered_instruction_statement', SYSTEM_PART): (
+        "the framework's fixed 'no longer applies' note naming the capability by its configured id; the lowered "
+        "block's own text goes out as a capability part at its authority, framed user text"
+    ),
+    (CORE + 'models/__init__.py', '_project_instruction_state', SYSTEM_PART): (
+        "restates an operator-authority instruction block mid-conversation; a block below 'operator' is "
+        'handled before it, by `is_lowered_statement` and `_project_lowered_statement`'
+    ),
+    (CORE + 'models/__init__.py', '_announce_tool_availability_delta_messages', SYSTEM_PART): (
+        'UNVERIFIED: the announcement is the fixed `TOOL_AVAILABILITY_ANNOUNCEMENT` naming deferred tools; a name can '
+        'come from an MCP server and only framing tags are neutralized in it (`neutralize_tags`), not other '
+        'text, where the documented rule says a name is an identifier the framework derived'
+    ),
+    (CORE + 'models/__init__.py', '_translate_retry_parts.translate', SYSTEM_PART): (
+        "system voice only when `_retry_feedback_speaks_for_the_harness`: `'no_output'` feedback whose content is one "
+        'of the fixed texts the agent loop writes; everything else becomes user text'
+    ),
+    (CORE + 'models/__init__.py', '_translate_retry_parts.translate', SYSTEM_FRAME): (
+        'the same fixed no-output feedback, `<system>`-tagged user text in the standing run '
+        '(`_retry_feedback_speaks_for_the_harness`)'
+    ),
+    (CORE + 'models/__init__.py', '_wrapped_system_prompt', SYSTEM_FRAME): (
+        'degrades a mid-conversation `SystemPromptPart` to `<system>`-tagged user text on a model without inline '
+        'system messages; same text and authority as the part, never raised'
+    ),
+    # The framing primitives.
+    (CORE + '_framing.py', 'system_frame', SYSTEM_FRAME): (
+        'the primitive that wraps text as a `<system>` block, escaping a `<system>` tag in the body '
+        '(`neutralize_voice_tag`); its callers are the sites listed from `models/__init__.py`'
+    ),
+    (CORE + '_framing.py', 'lookalike_note_announcement', SYSTEM_FRAME): (
+        "the framework's fixed announcement of how `<system>` blocks look on this model; no interpolated content"
+    ),
+    (CORE + '_framing.py', '_system_lookalike_note', SYSTEM_FRAME): (
+        "the framework's fixed note about a lookalike block; it names the sealed tag and the author it derived, "
+        'never the lookalike text'
+    ),
+    # Sampling for an MCP server.
+    (CORE + '_mcp.py', 'map_from_mcp_params', SYSTEM_PART): (
+        "UNVERIFIED: an MCP server's own `systemPrompt` for the sampling completion it asked for, run on the "
+        "operator's `sampling_model` with no tools and none of the agent's history, and answered to the server; the "
+        'text is below operator authority but never joins the agent conversation'
+    ),
+    # Realtime.
+    (CORE + 'realtime/_session.py', 'RealtimeSession._refresh_instructions', SYSTEM_FRAME): (
+        "re-resolved agent instructions, delivered as an append; capabilities below 'operator' are left out of a "
+        "session's instructions (`_warn_lowered_instructions_not_sent` in `agent/__init__.py`)"
+    ),
+    (CORE + 'realtime/_session.py', 'RealtimeSession._replay_instruction_changes', SYSTEM_PART): (
+        'replays instruction changes this session already delivered through `_refresh_instructions`'
+    ),
+    (CORE + 'realtime/_session.py', '_pending_message_text', SYSTEM_FRAME): (
+        'tags a `SystemPromptPart` the operator sent or enqueued; a capability part was rendered by authority first '
+        '(`render_capability_parts_for_live_channel`), so a part below operator is user text'
+    ),
+    (CORE + 'realtime/_utils.py', 'SystemPromptText.__new__', SYSTEM_FRAME): (
+        'tags the system-prompt text `_pending_message_text` and `_refresh_instructions` produce'
+    ),
+    (CORE + 'realtime/_utils.py', 'replay_recorded_system_prompts_in_place', SYSTEM_FRAME): (
+        "tags the standing system prompt of seeded history, the operator's own, as text replayed where it was sent"
+    ),
+    (CORE + 'realtime/_utils.py', 'seed_retry_feedback_text', SYSTEM_FRAME): (
+        'only feedback that `_retry_feedback_speaks_for_the_harness` (fixed no-output texts) is tagged; the rest is '
+        'user text'
+    ),
+    (CORE + 'realtime/openai.py', 'OpenAIRealtimeConnection.send', ROLE_LITERAL): (
+        "sends `SystemPromptText` (the operator's mid-session prompt) as a system item; other text is a user item"
+    ),
+    (CORE + 'realtime/openai_live.py', 'OpenAILiveConnection._send_text', ROLE_LITERAL): (
+        "the `developer` role only for `SystemPromptText` (the operator's); typed text is a user message"
+    ),
+    (CORE + 'realtime/google.py', 'GoogleRealtimeModel._config', SYSTEM_CHANNEL): (
+        "the session's instructions, resolved from the agent and left without capabilities below 'operator'"
+    ),
+    # Provider adapters.
+    (CORE + 'models/anthropic/__init__.py', 'AnthropicModel._append_model_request_turns', ROLE_LITERAL): (
+        'the mid-conversation `system` entries, built from `SystemPromptPart`s, request-scoped prompts and an '
+        'effort change: ' + _MAPS_PREPARED
+    ),
+    (CORE + 'models/anthropic/__init__.py', 'AnthropicModel._messages_create_params', SYSTEM_CHANNEL): _SENDS_PREPARED,
+    (CORE + 'models/anthropic/__init__.py', 'AnthropicModel._count_message_tokens', SYSTEM_CHANNEL): (
+        'counts the prompt the request sends: ' + _SENDS_PREPARED
+    ),
+    (CORE + 'models/bedrock.py', 'BedrockConverseModel._messages_create', SYSTEM_CHANNEL): _SENDS_PREPARED,
+    (CORE + 'models/bedrock.py', 'BedrockConverseModel.count_tokens', SYSTEM_CHANNEL): (
+        'counts the prompt the request sends: ' + _SENDS_PREPARED
+    ),
+    (CORE + 'models/cohere.py', 'CohereModel._map_messages', ROLE_LITERAL): _MAPS_PREPARED.replace('maps', 'lifts', 1),
+    (CORE + 'models/cohere.py', 'CohereModel._map_user_message', ROLE_LITERAL): _MAPS_PREPARED,
+    (CORE + 'models/decision.py', '_request_entry', SYSTEM_CHANNEL): (
+        "labels a system part as `{'system': ...}` material in a decision question's history for a judge model to "
+        'assess, not as a role; what the model is asked comes from `instructions`'
+    ),
+    (CORE + 'models/google.py', 'GoogleModel._build_content_and_config', SYSTEM_CHANNEL): _SENDS_PREPARED,
+    (CORE + 'models/google.py', 'GoogleModel.count_tokens', SYSTEM_CHANNEL): (
+        'counts the prompt the request sends: ' + _SENDS_PREPARED
+    ),
+    (CORE + 'models/google_interactions/__init__.py', 'GoogleInteractionsModel._build_request', SYSTEM_CHANNEL): (
+        'the request instructions, joined: operator-resolved agent instructions'
+    ),
+    (CORE + 'models/groq.py', 'GroqModel._map_messages', ROLE_LITERAL): _MAPS_PREPARED.replace('maps', 'lifts', 1),
+    (CORE + 'models/groq.py', 'GroqModel._map_user_message', ROLE_LITERAL): _MAPS_PREPARED,
+    (CORE + 'models/huggingface.py', 'HuggingFaceModel._map_messages', ROLE_LITERAL): (
+        _MAPS_PREPARED.replace('maps', 'lifts', 1)
+    ),
+    (CORE + 'models/huggingface.py', 'HuggingFaceModel._map_user_message', ROLE_LITERAL): _MAPS_PREPARED,
+    (CORE + 'models/mistral.py', 'MistralModel._map_messages', ROLE_LITERAL): _MAPS_PREPARED.replace(
+        'maps', 'lifts', 1
+    ),
+    (CORE + 'models/mistral.py', 'MistralModel._map_user_message', ROLE_LITERAL): _MAPS_PREPARED,
+    (CORE + 'models/xai.py', 'XaiModel._map_messages', ROLE_LITERAL): _MAPS_PREPARED.replace('maps', 'lifts', 1),
+    (CORE + 'models/xai.py', 'XaiModel._map_request_parts', ROLE_LITERAL): _MAPS_PREPARED,
+    (CORE + 'models/openai/_chat_model.py', 'system_prompt_message', ROLE_LITERAL): (
+        'the one helper that builds an OpenAI Chat system or developer message; its callers pass a prepared '
+        '`SystemPromptPart` or an instruction'
+    ),
+    (CORE + 'models/openai/_responses_model.py', 'OpenAIResponsesModel._map_model_request', ROLE_LITERAL): (
+        _MAPS_PREPARED
+    ),
+    (CORE + 'models/openai/_responses_model.py', 'OpenAIResponsesModel._map_additional_tools', ROLE_LITERAL): (
+        '`developer` role for an `additional_tools` item: tool definitions, which are operator configuration and carry '
+        'no free text'
+    ),
+    (CORE + 'models/openai_decisions.py', '_Conversation._request_part', ROLE_LITERAL): (
+        "a decision question's conversation: `SystemPromptPart`s that `prepare_messages` rendered, and "
+        "`developer` for harness retry feedback (the application's fixed no-output text only)"
+    ),
+    (CORE + 'models/openrouter.py', 'OpenRouterModel._map_model_settings_delta', ROLE_LITERAL): (
+        'a `system` entry with empty content that carries a reasoning-effort setting: no text'
+    ),
+    # UI adapters.
+    (CORE + 'ui/ag_ui/_adapter.py', '_flush_system_content', ROLE_LITERAL): _UI_DUMP,
+    (CORE + 'ui/ag_ui/_adapter.py', '_dump_retry_part', ROLE_LITERAL): (
+        "dumps harness `'no_output'` feedback in its system voice for the UI client; a client's system messages are "
+        "dropped on the way back unless the operator chose `manage_system_prompt='client'`"
+    ),
+    (CORE + 'ui/ag_ui/_adapter.py', '_load_system_message', SYSTEM_PART): _UI_LOAD,
+    (CORE + 'ui/vercel_ai/_adapter.py', 'VercelAIAdapter._dump_request_message', ROLE_LITERAL): _UI_DUMP,
+    (CORE + 'ui/vercel_ai/_adapter.py', '_load_system_message', SYSTEM_PART): _UI_LOAD,
+    # Harness.
+    (HARNESS + 'browser_use/_model.py', '_map_messages', SYSTEM_PART): (
+        "UNVERIFIED: maps the browser-use sub-agent's own `SystemMessage` 1:1; browser-use keeps page state in user "
+        'messages, which was not checked against its source (the package is not installed here)'
+    ),
+    (HARNESS + 'compaction/_summarizing_compaction.py', '_request_part_element', ROLE_LITERAL): (
+        'labels a `SystemPromptPart` `role="system"` in the transcript the summarizer reads as a user turn; not a '
+        'role on the wire'
+    ),
+    (HARNESS + 'compaction/_summarizing_compaction.py', '_capability_part_element', ROLE_LITERAL): (
+        'labels only a capability part with `effective_authority(part) == \'operator\'` as `role="system"` in the '
+        'summarizer transcript; below it the transcript uses a `<harness_data>` element'
+    ),
+    (HARNESS + 'tool_output_limits/_payload.py', 'measure', SYSTEM_PART): (
+        'builds a throwaway request only to estimate tokens of `text`; it is never sent'
+    ),
+}
+"""Every site the scan finds, with the reason it is safe, which a reviewer can check against the code.
+
+A reason says which text reaches the site and why only the operator's does, or what else makes it harmless. Start
+it with `KNOWN: <issue>` for a site where text below `'operator'` is known to reach the system voice, and with
+`UNVERIFIED: <why>` for one that was listed without confirming it is safe: both are debts, not approvals.
+"""
+
+
+def test_every_role_site_is_listed():
+    unlisted = sorted(scan_role_sites() - ROLE_SITES.keys())
+    assert not unlisted, (
+        'These places build a system or developer message and are not in `ROLE_SITES` (tests/test_role_sites.py). '
+        "First confirm that only the operator's own text, or text the framework wrote, can reach each one; "
+        'anything lower must arrive as framed data or on the tool channel, never in this voice. Then add the site '
+        'with a one-line reason a reviewer can check. A function that builds the message from a `SystemPromptPart` '
+        'a capability rendered earlier belongs in the list with that reason.\n'
+        + '\n'.join(f'  {path} :: {function} [{kind}]' for path, function, kind in unlisted)
+    )
+
+
+def test_no_role_site_is_stale():
+    stale = sorted(ROLE_SITES.keys() - scan_role_sites())
+    assert not stale, (
+        'These `ROLE_SITES` entries no longer match any site (moved, renamed or removed). Update or delete them.\n'
+        + '\n'.join(f'  {path} :: {function} [{kind}]' for path, function, kind in stale)
+    )
+
+
+def test_every_role_site_has_a_reason():
+    assert [site for site, reason in ROLE_SITES.items() if len(reason.strip()) < 20] == []
+
+
+@pytest.mark.parametrize(
+    'source, expected',
+    [
+        ('def f():\n    return SystemPromptPart(content="x")', {('m.py', 'f', SYSTEM_PART)}),
+        ('def f():\n    return messages.SystemPromptPart("x")', {('m.py', 'f', SYSTEM_PART)}),
+        ("def f():\n    return {'role': 'system', 'content': x}", {('m.py', 'f', ROLE_LITERAL)}),
+        ("def f(op):\n    return {'role': 'developer' if op else 'user'}", {('m.py', 'f', ROLE_LITERAL)}),
+        ("def f():\n    return EasyInputMessageParam(role='developer', content=x)", {('m.py', 'f', ROLE_LITERAL)}),
+        ('def f():\n    return ChatCompletionSystemMessageParam(content=x)', {('m.py', 'f', ROLE_LITERAL)}),
+        ('def f():\n    return system(x)', {('m.py', 'f', ROLE_LITERAL)}),
+        ("class C:\n    def f(self):\n        return self.m('system', x)", {('m.py', 'C.f', ROLE_LITERAL)}),
+        ('def f():\n    return client.create(system=prompt)', {('m.py', 'f', SYSTEM_CHANNEL)}),
+        ("def f():\n    return {'system_instruction': x}", {('m.py', 'f', SYSTEM_CHANNEL)}),
+        ('def f():\n    config.system_instruction = x', {('m.py', 'f', SYSTEM_CHANNEL)}),
+        ('def f():\n    return system_frame(x, sealed=False)', {('m.py', 'f', SYSTEM_FRAME)}),
+        ('def f():\n    return frame(SYSTEM_TAG, x)', {('m.py', 'f', SYSTEM_FRAME)}),
+        ("def f():\n    return f'{SEALED_SYSTEM_OPEN}{x}'", {('m.py', 'f', SYSTEM_FRAME)}),
+        # Not sites: a provider name, an `OMIT` reset, a comparison, an `isinstance` check and a data tag.
+        ('def f():\n    return g(system=self.system)', set()),
+        ('def f():\n    return g(system=OMIT)', set()),
+        ("def f(m):\n    return m['role'] == 'system'", set()),
+        ('def f(p):\n    return isinstance(p, SystemPromptPart)', set()),
+        ("def f():\n    return frame('tool_result', x)", set()),
+    ],
+)
+def test_the_scan_detects(source: str, expected: set[Site]):
+    assert scan_source('m.py', source) == expected
