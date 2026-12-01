@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, TypeAlias, TypeVar, cast
+from typing import Any, TypeVar, cast
 
 from pydantic_ai._utils import await_maybe, replace_no_init
 from pydantic_ai._warnings import suppress_provider_field_warnings
@@ -15,21 +15,12 @@ from pydantic_ai.toolsets.prepared import PreparedToolset
 
 from ._merge import merge_capability_fields, merge_field_values
 from ._native_resolution import resolve_native_tool
+from ._native_restrictions import NativeRestriction, same_restriction
 from .abstract import (
     AbstractCapability,
 )
 
 _NativeToolT = TypeVar('_NativeToolT', bound=AbstractNativeTool)
-
-NativeRestriction: TypeAlias = list[str] | int | None
-"""The value of a field that narrows what a native tool may do, or `None` when it's unset."""
-
-
-def same_restriction(first: NativeRestriction, second: NativeRestriction) -> bool:
-    """Whether two values restrict the same. The order of domains, handles or tool names doesn't matter."""
-    if isinstance(first, list) and isinstance(second, list):
-        return set(first) == set(second)
-    return first == second
 
 
 @dataclass(init=False)
@@ -48,7 +39,7 @@ class NativeOrLocalTool(AbstractCapability[AgentDepsT]):
     ```
 
     Or subclassed to set defaults by overriding `_default_native`, `_default_local`,
-    `_has_local_fallback`, `_requires_native`, and `_native_restrictions`.
+    `_has_local_fallback`, and `_requires_native`.
     The built-in [`WebSearch`][pydantic_ai.capabilities.WebSearch],
     [`WebFetch`][pydantic_ai.capabilities.WebFetch], and
     [`ImageGeneration`][pydantic_ai.capabilities.ImageGeneration] capabilities

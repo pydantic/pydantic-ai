@@ -11,7 +11,8 @@ from pydantic_ai.native_tools import AbstractNativeTool, WebFetchTool
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset
 
-from .native_or_local import NativeOrLocalTool, NativeRestriction, same_restriction
+from ._native_restrictions import NativeRestriction, same_restriction
+from .native_or_local import NativeOrLocalTool
 
 
 @dataclass(init=False)

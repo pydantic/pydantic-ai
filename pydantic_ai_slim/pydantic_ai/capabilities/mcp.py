@@ -12,7 +12,8 @@ from pydantic_ai.native_tools import AbstractNativeTool, MCPServerTool
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset
 
-from .native_or_local import NativeOrLocalTool, NativeRestriction
+from ._native_restrictions import NativeRestriction
+from .native_or_local import NativeOrLocalTool
 
 if TYPE_CHECKING:
     # Imported lazily at runtime: `pydantic_ai.mcp` pulls in `fastmcp` and `mcp`, which would

@@ -9,7 +9,8 @@ from pydantic_ai.native_tools import AbstractNativeTool, WebSearchTool, WebSearc
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset
 
-from .native_or_local import NativeOrLocalTool, NativeRestriction
+from ._native_restrictions import NativeRestriction
+from .native_or_local import NativeOrLocalTool
 
 WebSearchLocalStrategy = Literal['duckduckgo']
 """Named local strategies accepted by `WebSearch.local`. `local=True` resolves to `'duckduckgo'`."""

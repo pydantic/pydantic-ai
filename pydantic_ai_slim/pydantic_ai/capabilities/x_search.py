@@ -16,7 +16,8 @@ from pydantic_ai.tools import AgentDepsT, RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset
 
 from ._deprecated_fallback_model import check_deprecated_fallback_model
-from .native_or_local import NativeOrLocalTool, NativeRestriction
+from ._native_restrictions import NativeRestriction
+from .native_or_local import NativeOrLocalTool
 
 if TYPE_CHECKING:
     from pydantic_ai.common_tools.x_search import XSearchFallbackModel, XSearchNativeTool

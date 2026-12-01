@@ -941,7 +941,7 @@ class TestNativeRestrictions:
             ),
         ],
     )
-    async def test_instance_merged_with_restriction_raises(
+    async def test_instance_of_merged_capability_is_checked(
         self, capabilities: list[AbstractCapability[object]], field: str
     ):
         with pytest.raises(UserError, match=rf'sets `{field}`, but the `\w+` instance in `native` does not set'):
