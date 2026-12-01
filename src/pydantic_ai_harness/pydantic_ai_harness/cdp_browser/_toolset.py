@@ -156,6 +156,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS,
         policy: EgressPolicy | None = None,
         id: str | None = None,
+        lazy: bool = False,
     ):
         self.policy = policy if policy is not None else EgressPolicy()
         # CDP mistakes are common and cheap to correct, so allow a few in a row
@@ -164,6 +165,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self.chrome_path = chrome_path
         self.chrome_sandbox = chrome_sandbox
         self.allowed_methods = frozenset(allowed_methods)
+        self.lazy = lazy
         self.add_function(self.browser_cdp, takes_ctx=False, name='browser_cdp')
         self._exit_stack: AsyncExitStack | None = None
         self._entered = 0
@@ -171,6 +173,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self._tab: CDPSession | None = None
         self._first_page: asyncio.Future[CDPSession] | None = None
         self._targets: dict[str, AttachedTarget] = {}
+        self._start_lock = anyio.Lock()
 
     def _describe_tool(self) -> str:
         """The tool's instructions, read from the policy on each request so they name the hosts the guard allows."""
@@ -187,26 +190,44 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             allowed_methods=tuple(self.allowed_methods),
             policy=self.policy,
             id=self.id,
+            lazy=self.lazy,
         )
 
-    async def __aenter__(self) -> Self:
-        if self._entered == 0:
-            stack = AsyncExitStack()
-            try:
-                proxy_port = await stack.enter_async_context(websocket_proxy(self.policy))
-                self._client = await stack.enter_async_context(
-                    launch_chrome(
-                        extra_args=[*proxy_args(proxy_port), *GUARD_ARGS],
-                        headless=self.headless,
-                        chrome_path=self.chrome_path,
-                        sandbox=self.chrome_sandbox,
-                    )
+    async def _start(self) -> None:
+        stack = AsyncExitStack()
+        try:
+            proxy_port = await stack.enter_async_context(websocket_proxy(self.policy))
+            self._client = await stack.enter_async_context(
+                launch_chrome(
+                    extra_args=[*proxy_args(proxy_port), *GUARD_ARGS],
+                    headless=self.headless,
+                    chrome_path=self.chrome_path,
+                    sandbox=self.chrome_sandbox,
                 )
-                self._tab = await self._open_tab(self._client)
-            except BaseException:
-                await stack.aclose()
-                raise
-            self._exit_stack = stack
+            )
+            self._tab = await self._open_tab(self._client)
+        except BaseException:
+            await stack.aclose()
+            raise
+        self._exit_stack = stack
+
+    async def _ensure_tab(self) -> CDPSession:
+        if self._tab is not None:
+            return self._tab
+        if self._entered == 0:
+            raise RuntimeError('`CDPBrowserToolset` must be entered (by an agent run) before its tool is called')
+        async with self._start_lock:
+            if self._tab is None:
+                try:
+                    await self._start()
+                except (FileNotFoundError, OSError, RuntimeError) as e:
+                    raise ModelRetry(f'Could not start Chrome: {e}') from None
+            assert self._tab is not None
+            return self._tab
+
+    async def __aenter__(self) -> Self:
+        if self._entered == 0 and not self.lazy:
+            await self._start()
         self._entered += 1
         return self
 
@@ -320,9 +341,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             raise ModelRetry(f'{method} is not allowed, allowed commands: {", ".join(sorted(self.allowed_methods))}')
         if method == 'Page.navigate':
             await self._check_navigation(str(params.get('url')))
-        tab = self._tab
-        if tab is None:
-            raise RuntimeError('`CDPBrowserToolset` must be entered (by an agent run) before its tool is called')
+        tab = await self._ensure_tab()
         event = tab.wait_for_event(wait_for_event) if wait_for_event is not None else None
         result: dict[str, object] | None = None
         event_params: dict[str, object] | None = None

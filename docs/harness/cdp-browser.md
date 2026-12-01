@@ -134,8 +134,10 @@ not used.
 ## Lifecycle
 
 Chrome launches when the run starts, before the first model request, and the run fails if it cannot start. Unlike
-Playwright Browser, a run that never calls the tool still launches one. When the run ends, Chrome is asked to close,
-its process group is killed, and its profile directory is removed once Chrome's processes release it. Concurrent runs each get their own Chrome.
+Playwright Browser, an eager run that never calls the tool still launches one. When `defer_loading=True` is set, Chrome
+launches lazily on the first `browser_cdp` call instead, so runs that never load or use the capability start no browser.
+When the run ends, Chrome is asked to close, its process group is killed, and its profile directory is removed once
+Chrome's processes release it. Concurrent runs each get their own Chrome.
 
 An agent with a durability capability (such as [Temporal](../durable_execution/temporal.md)'s `TemporalDurability`) is
 rejected at construction, and so is wrapping the agent in a deprecated wrapper agent such as `TemporalAgent`: a live

@@ -1076,3 +1076,72 @@ class TestDurabilityRejection:
             ),
         ):
             wrap_in_legacy_durable_agent(wrapper, agent)
+
+
+class TestDeferredLoading:
+    async def test_deferred_capability_does_not_launch_chrome_until_used(
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
+    ):
+        def missing() -> str:
+            raise FileNotFoundError('Chrome not found')
+
+        monkeypatch.setattr(client_module, 'find_chrome', missing)
+        seen_tools: list[list[str]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen_tools.append(sorted(tool.name for tool in info.function_tools))
+            return ModelResponse(parts=[TextPart('done')])
+
+        result = await Agent(FunctionModel(respond), capabilities=[CDPBrowser(defer_loading=True)]).run('hi')
+        assert result.output == 'done'
+        assert seen_tools == [['load_capability']]
+        assert chrome.launches == []
+
+    async def test_deferred_capability_launches_chrome_on_first_tool_call_and_cleans_up(self, chrome: FakeChrome):
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            tools = sorted(tool.name for tool in info.function_tools)
+            if 'browser_cdp' not in tools:
+                assert chrome.launches == []
+                return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+            if not any(
+                isinstance(part, ToolReturnPart) and part.tool_name == 'browser_cdp'
+                for message in messages
+                for part in message.parts
+            ):
+                assert chrome.launches == []
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('browser_cdp', evaluate('document.title')),
+                        ToolCallPart('browser_cdp', evaluate('document.title')),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        result = await Agent(FunctionModel(respond), capabilities=[CDPBrowser(defer_loading=True)]).run('title?')
+        assert result.output == 'done'
+        assert len(chrome.launches) == 1
+        assert not profile_of(chrome).exists()
+
+    async def test_lazy_toolset_launch_failure_returns_model_retry(self, monkeypatch: pytest.MonkeyPatch):
+        def missing() -> str:
+            raise FileNotFoundError('Chrome not found, set `CHROME_PATH`')
+
+        monkeypatch.setattr(client_module, 'find_chrome', missing)
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            tools = sorted(tool.name for tool in info.function_tools)
+            if 'browser_cdp' not in tools:
+                return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+            if len(messages) < 5:
+                return ModelResponse(parts=[ToolCallPart('browser_cdp', evaluate('document.title'))])
+            return ModelResponse(parts=[TextPart('failed gracefully')])
+
+        result = await Agent(FunctionModel(respond), capabilities=[CDPBrowser(defer_loading=True)]).run('title?')
+        assert result.output == 'failed gracefully'
+        returns = tool_returns(result.all_messages())
+        assert any('Chrome not found' in str(item) for item in returns)
+
+    async def test_lazy_toolset_must_be_entered_before_tool_call(self):
+        toolset = CDPBrowserToolset[None](lazy=True)
+        with pytest.raises(RuntimeError, match='must be entered'):
+            await toolset.browser_cdp('Runtime.evaluate', {'expression': '1'})

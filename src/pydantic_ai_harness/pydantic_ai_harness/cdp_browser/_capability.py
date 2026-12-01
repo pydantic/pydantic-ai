@@ -22,6 +22,9 @@ if TYPE_CHECKING:
     from pydantic_ai.agent import AbstractAgent
 
 
+DEFAULT_DESCRIPTION = 'Drive a Chrome tab with raw Chrome DevTools Protocol commands (`browser_cdp`).'
+
+
 @dataclass
 class CDPBrowser(AbstractCapability[AgentDepsT]):
     """Lets the agent drive a Chrome tab by sending raw Chrome DevTools Protocol commands.
@@ -111,6 +114,9 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     To keep two, give each its own `id` and wrap them in `PrefixTools`.
     """
 
+    description: str | None = DEFAULT_DESCRIPTION
+    """Catalog summary shown when `defer_loading=True`."""
+
     _policy: EgressPolicy = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -158,6 +164,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             allowed_methods=self.allowed_methods,
             policy=self._policy,
             id=self.id,
+            lazy=self.defer_loading is True,
         )
 
     @classmethod
@@ -171,7 +178,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         allowed_domains: list[str] | None = None,
         block_private_addresses: bool = True,
         id: str | None = 'cdp_browser',
-        description: str | None = None,
+        description: str | None = DEFAULT_DESCRIPTION,
         defer_loading: bool = False,
     ) -> CDPBrowser[AgentDepsT]:
         """Construct the capability from serializable spec options; `policy` is left out, as it can carry code."""
