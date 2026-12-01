@@ -1990,8 +1990,8 @@ def test_naming_a_type_does_not_change_it():
     assert repr(resolved) == repr(plain)
 
 
-# No agent run reaches most of the cases below: code mode and the other in-repo callers pass the returned set straight
-# on, so only direct calls render with another set, or after another resolve.
+# No agent run, and so no VCR test, reaches the cases from here to the catalog resolved again: every in-repo caller
+# renders each signature under its own name, with the returned set, straight after `get_conflicting_type_names`.
 
 
 def _first_line(rendered: str) -> str:
