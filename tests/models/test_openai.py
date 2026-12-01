@@ -8277,9 +8277,7 @@ async def test_stream_with_continuous_usage_stats(allow_model_requests: None, om
     final_chunk = chunk_with_usage([], finish_reason='stop', completion_tokens=15, prompt_tokens=10, total_tokens=25)
     if omit_final_usage:
         final_chunk.usage = None
-    intermediate_chunk = chunk_with_usage(
-        [ChoiceDelta(content=' more')], completion_tokens=15, prompt_tokens=10, total_tokens=25
-    )
+    intermediate_chunk = chunk([ChoiceDelta(content=' more')])
     intermediate_chunk.usage = None
     stream: list[chat.ChatCompletionChunk] = [
         chunk_with_usage(

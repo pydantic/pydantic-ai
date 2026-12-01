@@ -202,6 +202,9 @@ async def test_tool_call_args_sent_as_canonical_json_string(allow_model_requests
     Mistral returns arguments with whitespace (`{"city": "Paris"}`), while a history loaded back from a UI
     protocol or storage may hold the same call's args as a dict. Sending both as one string keeps the request
     bytes, and the prompt cache, stable across that round trip.
+
+    Malformed args are sent wrapped in `INVALID_JSON`, not verbatim.
+    Regression test for https://github.com/pydantic/pydantic-ai/issues/7101.
     """
 
     def history(args: str | dict[str, Any]) -> list[ModelMessage]:
@@ -212,39 +215,20 @@ async def test_tool_call_args_sent_as_canonical_json_string(allow_model_requests
         ]
 
     sent: list[Any] = []
-    for args in ('{"city": "Paris", "days": 2}', {'city': 'Paris', 'days': 2}):
+    for args in ('{"city": "Paris", "days": 2}', {'city': 'Paris', 'days': 2}, '{"city": "Paris"'):
         mock_client = MockMistralAI.create_mock(completion_message(MistralAssistantMessage(content='OK')))
         model = MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=mock_client))
         await Agent(model).run(message_history=history(args))
         assistant = cast(MockMistralAI, mock_client).chat_completion_kwargs[0]['messages'][1]
         sent.append(assistant.tool_calls[0].function.arguments)
 
-    assert sent == snapshot(['{"city":"Paris","days":2}', '{"city":"Paris","days":2}'])
-
-
-async def test_mistral_tool_call_invalid_args_are_serialized(allow_model_requests: None):
-    bad_args = '{"location": "Paris"'
-    history = [
-        ModelRequest(parts=[UserPromptPart('What is the weather in Paris?')]),
-        ModelResponse(parts=[ToolCallPart('get_weather', bad_args, tool_call_id='call_1')]),
-        ModelRequest(
-            parts=[
-                ToolReturnPart(
-                    'get_weather',
-                    'Please retry with valid arguments.',
-                    tool_call_id='call_1',
-                )
-            ]
-        ),
-    ]
-    mock_client = MockMistralAI.create_mock(completion_message(MistralAssistantMessage(content='OK')))
-    model = MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=mock_client))
-
-    result = await Agent(model).run(message_history=history)
-
-    assert result.output == 'OK'
-    assistant = cast(MockMistralAI, mock_client).chat_completion_kwargs[0]['messages'][1]
-    assert json.loads(assistant.tool_calls[0].function.arguments) == {'INVALID_JSON': bad_args}
+    assert sent == snapshot(
+        [
+            '{"city":"Paris","days":2}',
+            '{"city":"Paris","days":2}',
+            '{"INVALID_JSON":"{\\"city\\": \\"Paris\\""}',
+        ]
+    )
 
 
 def completion_message(
