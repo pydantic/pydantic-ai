@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
-from opentelemetry.trace import INVALID_SPAN, NoOpTracer, Span, Tracer, TracerProvider as ApiTracerProvider
+from opentelemetry.trace import INVALID_SPAN, Link, NoOpTracer, Span, Tracer, TracerProvider as ApiTracerProvider
 from opentelemetry.util.types import AttributeValue
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
@@ -31,7 +31,14 @@ from pydantic_ai.capabilities import (
     tool_call_span,
 )
 from pydantic_ai.durable_exec import DurableRunContext
-from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, SkipModelRequest, SkipToolExecution
+from pydantic_ai.exceptions import (
+    ApprovalRequired,
+    CallDeferred,
+    RetryModelRequest,
+    SkipModelRequest,
+    SkipToolExecution,
+    SkipToolValidation,
+)
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
@@ -361,13 +368,18 @@ def test_a_cancellation_is_not_an_error():
     [
         ApprovalRequired(),
         CallDeferred(),
+        SkipToolValidation({'validated': True}),
         SkipToolExecution('skipped'),
         SkipModelRequest(ModelResponse(parts=[TextPart('skipped')])),
+        RetryModelRequest(),
     ],
     ids=type,
 )
-def test_a_deferral_or_skip_is_not_an_error(control_flow: Exception):
-    """A capability span around a tool that asks for approval stays unmarked, like the `execute_tool` span around it."""
+def test_a_deferral_skip_or_retry_is_not_an_error(control_flow: Exception):
+    """A capability span around a tool that asks for approval stays unmarked, like the `execute_tool` span around it.
+
+    It names the exception that cut it short, so it can be told from a span that ran to the end.
+    """
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -377,7 +389,29 @@ def test_a_deferral_or_skip_is_not_an_error(control_flow: Exception):
             raise control_flow
 
     [span] = exporter.get_finished_spans()
-    assert (span.status.status_code.name, span.events, dict(span.attributes or {})) == ('UNSET', (), {})
+    assert (span.status.status_code.name, span.events, dict(span.attributes or {})) == (
+        'UNSET',
+        (),
+        {'pydantic_ai.control_flow': type(control_flow).__name__},
+    )
+
+
+def test_spans_and_decisions_link_to_the_spans_that_caused_them():
+    """Background work is parented to the run and links to the tool call that started it."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer('test')
+    ctx = traced_context(tracer, False)
+
+    with tracer.start_as_current_span('execute_tool example') as cause:
+        link = Link(cause.get_span_context())
+    with open_span(ctx, 'example background work', links=[link]):
+        pass
+    record_decision(ctx, 'example decided', links=[link])
+
+    *_, work, decision = exporter.get_finished_spans()
+    assert [span.links[0].context for span in (work, decision)] == [link.context, link.context]
 
 
 class ExampleError(Exception):

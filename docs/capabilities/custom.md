@@ -1384,12 +1384,12 @@ class NoDeletes(AbstractCapability[Any]):
             record_decision(
                 ctx,
                 'no_deletes refused call',
-                attributes={'no_deletes.tool': call.tool_name},
-                # Built only when content is allowed: `repr` of arbitrary arguments can be slow or raise.
-                content={'no_deletes.arguments': repr(args)} if ctx.trace_include_content else None,
+                attributes={'gen_ai.tool.name': call.tool_name, 'gen_ai.tool.call.id': call.tool_call_id},
+                # Built only when content is allowed, as serializing arguments costs something.
+                content={'acme.no_deletes.arguments': call.args_as_json_str()} if ctx.trace_include_content else None,
             )
             return 'Deleting is not allowed.'
-        with open_span(ctx, 'no_deletes checked call', attributes={'no_deletes.tool': call.tool_name}):
+        with open_span(ctx, 'no_deletes checked call', attributes={'gen_ai.tool.name': call.tool_name}):
             return await handler(args)
 
 
@@ -1406,7 +1406,7 @@ print(result.output)
 #> {"delete_file":"Deleting is not allowed."}
 ```
 
-With the [`Instrumentation`][pydantic_ai.capabilities.Instrumentation] capability or [Logfire](../logfire.md) set up, the trace shows `no_deletes refused call` for the `delete_file` call, with its arguments only when content is allowed. [`open_span`][pydantic_ai.capabilities.open_span] marks the span as failed if the work raises, sets `error.type`, and records the error's message only when content is allowed. A cancellation, a deferral, an approval request or a skip (`CallDeferred`, `ApprovalRequired`, `SkipToolExecution`, `SkipModelRequest`) is not a failure and leaves the span unmarked. In `before_tool_execute`, `after_tool_execute`, a `wrap_tool_execute` ordered inside `Instrumentation` (the default, as `Instrumentation` is outermost), a tool or a toolset's `call_tool`, [`tool_call_span(ctx)`][pydantic_ai.capabilities.tool_call_span] returns the tool call's `execute_tool` span, so you can add attributes to it instead of opening a new one. Set an attribute that can quote content only `if ctx.trace_include_content`.
+With the [`Instrumentation`][pydantic_ai.capabilities.Instrumentation] capability or [Logfire](../logfire.md) set up, the trace shows `no_deletes refused call` for the `delete_file` call, with its arguments only when content is allowed. [`open_span`][pydantic_ai.capabilities.open_span] marks the span as failed if the work raises, sets `error.type`, and records the error's message only when content is allowed. A cancellation, a deferral, an approval request, a skip or a retry (`CallDeferred`, `ApprovalRequired`, `SkipToolValidation`, `SkipToolExecution`, `SkipModelRequest`, `RetryModelRequest`) is not a failure: it leaves the span unmarked and sets `pydantic_ai.control_flow` to the exception's class name. Name a tool with the OpenTelemetry attributes `gen_ai.tool.name` and `gen_ai.tool.call.id`, and put your own attributes in your own namespace, such as `acme.no_deletes.*`. For work that outlives the call that started it, such as a background task, pass `links=` with a link to that call's span instead of leaving it as the span's parent. In `before_tool_execute`, `after_tool_execute`, a `wrap_tool_execute` ordered inside `Instrumentation` (the default, as `Instrumentation` is outermost), a tool or a toolset's `call_tool`, [`tool_call_span(ctx)`][pydantic_ai.capabilities.tool_call_span] returns the tool call's `execute_tool` span, so you can add attributes to it instead of opening a new one. Set an attribute that can quote content only `if ctx.trace_include_content`.
 
 ## Durable capability operations {#durable-capability-operations}
 

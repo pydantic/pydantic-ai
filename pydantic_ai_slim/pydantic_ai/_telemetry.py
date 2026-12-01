@@ -9,17 +9,24 @@ Public through `pydantic_ai.capabilities`:
 
 from __future__ import annotations as _annotations
 
-from collections.abc import Generator, Mapping
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from opentelemetry.trace import INVALID_SPAN, NoOpTracer, Span, Tracer
+from opentelemetry.trace import INVALID_SPAN, Link, NoOpTracer, Span, Tracer
 from opentelemetry.util.types import AttributeValue
 
 from ._durable_replay import start_as_current_span
 from ._instrumentation import exception_type_name, record_exception, set_error_status
-from .exceptions import ApprovalRequired, CallDeferred, SkipModelRequest, SkipToolExecution
+from .exceptions import (
+    ApprovalRequired,
+    CallDeferred,
+    RetryModelRequest,
+    SkipModelRequest,
+    SkipToolExecution,
+    SkipToolValidation,
+)
 
 if TYPE_CHECKING:
     from ._run_context import RunContext
@@ -31,8 +38,18 @@ __all__ = (
     'tool_call_span',
 )
 
-# Raised to defer, skip or replace a call, not because it failed.
-_CONTROL_FLOW = (CallDeferred, ApprovalRequired, SkipToolExecution, SkipModelRequest)
+# Raised to defer, skip, retry or replace a call, not because it failed.
+_CONTROL_FLOW = (
+    CallDeferred,
+    ApprovalRequired,
+    SkipToolValidation,
+    SkipToolExecution,
+    SkipModelRequest,
+    RetryModelRequest,
+)
+_CONTROL_FLOW_ATTR = 'pydantic_ai.control_flow'
+"""Set to the control-flow exception's class name when one ends a span, so a span left unset because it was cut
+short can be told from one that ran to the end."""
 
 
 class _TracedRun(NamedTuple):
@@ -74,6 +91,7 @@ def open_span(
     *,
     attributes: Mapping[str, AttributeValue] | None = None,
     content: Mapping[str, AttributeValue] | None = None,
+    links: Sequence[Link] = (),
 ) -> Generator[Span]:
     """Open `name` on the run's tracer.
 
@@ -85,11 +103,13 @@ def open_span(
     are set at the start, so Logfire's console and pending spans show them. An uncaught `Exception` marks the span
     ERROR, sets `error.type` to the exception's type, and is recorded by its type only, unless the run captures
     content, as its message can quote content. A cancellation is not an error, as in OpenTelemetry's own spans, and
-    neither is a deferral, an approval request or a skip (`CallDeferred`, `ApprovalRequired`, `SkipToolExecution`,
-    `SkipModelRequest`): they leave the status unset. In a Temporal workflow, from `wrap_run` on, a span that
-    covered only replayed work is not exported again.
+    neither is a deferral, an approval request, a skip or a retry (`CallDeferred`, `ApprovalRequired`,
+    `SkipToolValidation`, `SkipToolExecution`, `SkipModelRequest`, `RetryModelRequest`): they leave the status
+    unset and set `pydantic_ai.control_flow` to the exception's class name. `links` relate the span to spans that
+    caused it without making them its parent, such as the `execute_tool` span of the call that started background
+    work. In a Temporal workflow, from `wrap_run` on, a span that covered only replayed work is not exported again.
     """
-    with _open_span(_traced_run_of(ctx), name, attributes=attributes, content=content) as span:
+    with _open_span(_traced_run_of(ctx), name, attributes=attributes, content=content, links=links) as span:
         yield span
 
 
@@ -100,6 +120,7 @@ def _open_span(
     *,
     attributes: Mapping[str, AttributeValue] | None,
     content: Mapping[str, AttributeValue] | None,
+    links: Sequence[Link] = (),
 ) -> Generator[Span]:
     if traced_run is None:
         yield INVALID_SPAN
@@ -108,12 +129,14 @@ def _open_span(
         traced_run.tracer,
         name,
         attributes=_with_content(traced_run, attributes, content),
+        links=links,
         record_exception=False,
         set_status_on_exception=False,
     ) as span:
         try:
             yield span
-        except _CONTROL_FLOW:
+        except _CONTROL_FLOW as control_flow:
+            span.set_attribute(_CONTROL_FLOW_ATTR, type(control_flow).__name__)
             raise
         except Exception as error:
             # The type never quotes content, so it is set whether or not the run captures content.
@@ -130,6 +153,7 @@ def record_decision(
     *,
     attributes: Mapping[str, AttributeValue] | None = None,
     content: Mapping[str, AttributeValue] | None = None,
+    links: Sequence[Link] = (),
 ) -> None:
     """Record that a capability decided something that changed the run's course, such as a guard blocking it.
 
@@ -138,11 +162,14 @@ def record_decision(
 
     It is recorded as a span named `name`, on the run's tracer, that ends as soon as it starts. `attributes`
     are always recorded; `content`, which can quote what the decision was about, only when the run captures
-    content, and then replaces an attribute of the same key. In a Temporal workflow, from `wrap_run` on, a
-    decision made again during replay is not exported again.
+    content, and then replaces an attribute of the same key. `links` relate the decision to spans it is about
+    without making them its parent. In a Temporal workflow, from `wrap_run` on, a decision made again during
+    replay is not exported again.
     """
     if (traced_run := _traced_run_of(ctx)) is not None:
-        with start_as_current_span(traced_run.tracer, name, attributes=_with_content(traced_run, attributes, content)):
+        with start_as_current_span(
+            traced_run.tracer, name, attributes=_with_content(traced_run, attributes, content), links=links
+        ):
             pass
 
 

@@ -405,6 +405,9 @@ What to record, and where:
   (`guardrail blocked input`, `spend budget exhausted`). It is a span that ends at once.
 - Open a span for work with its own duration, and give slow setup, such as starting a sandbox or a
   browser, its own child span, so it isn't mistaken for the work that triggered it.
+- Work that outlives the tool call or step that started it, such as a background tool or a delegated
+  task, opens its span under the run span and passes `links=[Link(...)]` to the `execute_tool` span
+  that started it, with `gen_ai.tool.call.id` set. Don't leave it as a child of a span that has ended.
 - Record what was acted on and what happened (ids, counts, sizes, outcomes) as plain attributes, so
   a question like "which tool's output is truncated most often" is one query on one attribute.
 
@@ -417,10 +420,17 @@ Content:
 - Never put content in a span's name or in `logfire.msg`. Logfire does not scrub `logfire.msg`.
 - `open_span` sets `error.type` on an uncaught error. It records the error's message only when the run
   captures content, because an exception message can quote content. A cancellation is not an error, and
-  neither is a deferral, an approval request or a skip (`CallDeferred`, `ApprovalRequired`,
-  `SkipToolExecution`, `SkipModelRequest`): they leave the status unset. For an exception that is an
-  expected answer, such as a `FileNotFoundError` from an existence check, catch it inside the span and
-  record the outcome as an attribute.
+  neither is a deferral, an approval request, a skip or a retry (`CallDeferred`, `ApprovalRequired`,
+  `SkipToolValidation`, `SkipToolExecution`, `SkipModelRequest`, `RetryModelRequest`): they leave the
+  status unset and set `pydantic_ai.control_flow` to the exception's class name. For an exception that
+  is an expected answer, such as a `FileNotFoundError` from an existence check, catch it inside the span
+  and record the outcome as an attribute.
+- Raised means failed: let the exception reach `open_span`, which sets ERROR and `error.type`. A failure
+  the capability turns into something the model reads, such as a timeout reported as a tool result,
+  leaves the status unset and records `pydantic_ai.<name>.outcome`. Never set `error.type` yourself, and
+  never on a span whose status is unset.
+- Record structured content as JSON, never as a Python `repr` or `str()` of a dict: tool arguments as
+  `call.args_as_json_str()`, other values through `pydantic_core.to_json`.
 - `content=` and `attributes=` are built even when nothing is recorded, so pass plain values. When
   building a content value costs something or can raise, such as `str()` of an object a guard returned
   or a serialized message, build it only `if ctx.trace_include_content` and pass `None` otherwise:
@@ -436,12 +446,18 @@ Names:
   is a trailing tool name on a span that mirrors core's `execute_tool {tool_name}`, with the name also
   in `gen_ai.tool.name`. Some existing names (`memory.write`, `repair_tool_arguments`, `loop detected`,
   `compact_messages`) don't follow this; they stay, since dashboards filter on them.
-- Prefix attributes with the telemetry name of whoever sets them, which is chosen once and need not
-  match the package (`guardrail.action` for `guardrails`, `artifact_scan.threats` for
-  `artifact_scanning`). A capability adding an attribute to core's `execute_tool` span still uses its
-  own prefix; `pydantic_ai.*` is for attributes core sets. Reuse an OpenTelemetry semantic-convention
-  attribute where one fits (`gen_ai.conversation.compacted`, `process.exit.code`) instead of coining a
-  new name.
+- Name attributes `pydantic_ai.<name>.*`, where `<name>` is the capability's telemetry name, chosen
+  once and not necessarily the package (`pydantic_ai.guardrail.action` for `guardrails`,
+  `pydantic_ai.artifact_scan.threats` for `artifact_scanning`). OpenTelemetry's naming guidance reserves
+  bare top-level namespaces for the conventions themselves, and some (`browser.*`) are already taken.
+  A capability adding an attribute to core's `execute_tool` span uses the same `pydantic_ai.<name>.*`
+  prefix.
+- Reuse an OpenTelemetry semantic-convention attribute where one fits (`gen_ai.conversation.compacted`,
+  `process.exit.code`) instead of coining a new name. A span about one tool call names it with
+  `gen_ai.tool.name` and `gen_ai.tool.call.id`, never a capability-specific spelling. Its arguments stay
+  `pydantic_ai.<name>.arguments`, because `gen_ai.tool.call.arguments` is a content attribute reserved
+  for the `execute_tool` span. Never set `gen_ai.operation.name` on a capability span: GenAI backends
+  count spans that have it as model or agent operations.
 
 Outcome words mirror the capability's own public types. An attribute value or span name that says
 what happened uses the words the capability's API already uses for it, such as the
