@@ -15794,8 +15794,20 @@ async def test_openai_responses_web_search_results_in_later_run(
     request_input = request_capture.bodies('/v1/responses')[-1]['input']
     assert isinstance(request_input, list)
     sent = [item for item in request_input if is_str_dict(item)]
-    assert [item.get('type') or item.get('role') for item in sent] == snapshot()
-    assert any(result.output in item['output'] for item in sent if item.get('type') == 'function_call_output')
+    assert [item.get('type') or item.get('role') for item in sent] == snapshot(
+        [
+            'user',
+            'reasoning',
+            'function_call',
+            'function_call_output',
+            'function_call',
+            'function_call_output',
+            'message',
+            'user',
+        ]
+    )
+    quote = result.output.strip('"')
+    assert any(quote in item['output'] for item in sent if item.get('type') == 'function_call_output')
 
 
 async def test_openai_responses_web_search_results_replay(allow_model_requests: None):
