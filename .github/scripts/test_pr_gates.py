@@ -242,8 +242,8 @@ def test_review_workflow_uses_only_trusted_code_and_pinned_status_targets():
     assert set(workflow.on) == {'workflow_run', 'merge_group'}
     assert workflow.on['workflow_run'].workflows == ['PR Bots', 'PR Review Gates Events', 'PR Review Checks']
     assert workflow.jobs['review-target'].condition == (
-        "github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion != 'cancelled' && "
-        "github.event.workflow_run.event != 'merge_group' && "
+        "github.event_name != 'workflow_run' || github.event.workflow_run.event == 'merge_group' || "
+        "(github.event.workflow_run.conclusion != 'cancelled' && "
         "(github.event.workflow_run.path != '.github/workflows/pr-review-checks.yml' || "
         "github.event.workflow_run.conclusion != 'skipped'))"
     )
@@ -337,6 +337,7 @@ def test_observer_cannot_choose_the_status_target():
         ('producer', 'active'),
         ('checks-producer', 'active'),
         ('group', 'active'),
+        ('checks-group', 'active'),
         ('foreign-pr', 'error'),
         ('wrong-sha', 'error'),
         ('wrong-repository', 'error'),
@@ -350,6 +351,11 @@ def test_observer_cannot_choose_the_status_target():
         ('observer-bot-event', 'error'),
         ('producer-review-event', 'error'),
         ('checks-producer-review-event', 'error'),
+        ('checks-group-branch', 'error'),
+        ('checks-group-base', 'error'),
+        ('checks-group-head', 'error'),
+        ('checks-group-path', 'error'),
+        ('checks-group-repository', 'error'),
         ('api-error', 'error'),
         ('moved-while-queued', 'stale'),
         ('repository-changed', 'stale'),
@@ -406,6 +412,19 @@ if (['checks-producer', 'checks-producer-review-event'].includes(data.scenario))
   serverRun.name = 'PR Review Checks'; serverRun.path = '.github/workflows/pr-review-checks.yml';
   serverRun.event = data.scenario === 'checks-producer' ? 'pull_request' : 'pull_request_review';
 }
+if (data.scenario.startsWith('checks-group')) {
+  serverRun.name = 'PR Review Checks'; serverRun.path = '.github/workflows/pr-review-checks.yml';
+  serverRun.event = 'merge_group'; serverRun.pull_requests = [];
+  serverRun.head_branch = 'gh-readonly-queue/main/pr-8-' + data.otherHead;
+  serverRun.head_repository = {id: 1, owner: {login: 'pydantic'}};
+}
+if (data.scenario === 'checks-group-branch') serverRun.head_branch = 'feature';
+if (data.scenario === 'checks-group-base') {
+  serverRun.head_branch = 'gh-readonly-queue/v1/pr-8-' + data.otherHead;
+}
+if (data.scenario === 'checks-group-head') serverRun.head_sha = 'main';
+if (data.scenario === 'checks-group-path') serverRun.path = '.github/workflows/bots.yml';
+if (data.scenario === 'checks-group-repository') serverRun.repository.full_name = 'other/pydantic-ai';
 // GitHub reports the base repository as a review run's head repository, even for a fork PR.
 if (['pull_request_review', 'pull_request_review_comment'].includes(serverRun.event)) {
   serverRun.head_repository = {id: 1, owner: {login: 'pydantic'}};
@@ -488,6 +507,9 @@ console.log(JSON.stringify(results));
         if scenario == 'group':
             assert output['outputs'] == {'group': OLD_HEAD, 'active': 'true'}
             assert output['calls'] == []
+        elif scenario == 'checks-group':
+            assert output['outputs'] == {'group': OLD_HEAD, 'active': 'true'}
+            assert output['calls'] == [['run', {'owner': 'pydantic', 'repo': 'pydantic-ai', 'run_id': 900}]]
         else:
             expected: dict[str, str | int] = {'number': 8, 'head': OLD_HEAD, 'repository': 888}
             if outcome == 'active':

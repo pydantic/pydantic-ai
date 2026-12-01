@@ -8,7 +8,8 @@ on:
   workflow_run: # zizmor: ignore[dangerous-triggers] -- no artifacts or upstream code are consumed; reevaluates live metadata
     workflows: [PR Bots, PR Review Gates Events, PR Review Checks]
     types: [completed]
-  # Review requirements are admission-only; report success on the merge-group SHA.
+  # Review requirements are admission-only; report success on the merge-group SHA. A completed
+  # PR Review Checks run on a merge group reports it too.
   merge_group:
     types: [checks_requested]
 
@@ -18,6 +19,7 @@ permissions: {}
 # pending run and cancels the running one. The group names the head's branch and SHA because a
 # review wake-up reports the base repository as its head repository, even for a fork PR.
 # A wake-up that `review-target` skips takes a group of its own, so it cannot cancel an evaluation.
+# So does a merge group's wake-up, whose `review-statuses` job queues per merge-group SHA instead.
 # Concurrency cancels a wake-up only for a newer run, which wakes this workflow too. A wake-up
 # cancelled by hand has no newer run, so its head waits for the next event. Merge groups are never cancelled.
 concurrency:
@@ -33,12 +35,13 @@ concurrency:
 jobs:
   review-target:
     name: Resolve review gate target
-    # PR Review Checks also runs on merge groups, which have no PR to evaluate, and skips its job for unrelated
-    # label and edit events, which change nothing the gates read. A cancelled wake-up skips too; see `concurrency`.
-    # Keep this condition equal to the one that picks the head's concurrency group.
+    # PR Review Checks skips its job for unrelated label and edit events, which change nothing the gates read.
+    # A cancelled wake-up skips too; see `concurrency`. A merge group's wake-up never skips: its statuses do not
+    # depend on how the run ended, and no newer run follows. Except for merge groups, keep this condition equal to
+    # the one that picks the head's concurrency group.
     if: >-
-      github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion != 'cancelled' &&
-      github.event.workflow_run.event != 'merge_group' &&
+      github.event_name != 'workflow_run' || github.event.workflow_run.event == 'merge_group' ||
+      (github.event.workflow_run.conclusion != 'cancelled' &&
       (github.event.workflow_run.path != '.github/workflows/pr-review-checks.yml' ||
       github.event.workflow_run.conclusion != 'skipped'))
     runs-on: ubuntu-latest
@@ -69,7 +72,7 @@ jobs:
               const events = {
                 '.github/workflows/bots.yml': ['pull_request'],
                 // Its review and findings are written with `GITHUB_TOKEN`, which wakes no observer.
-                '.github/workflows/pr-review-checks.yml': ['pull_request'],
+                '.github/workflows/pr-review-checks.yml': ['pull_request', 'merge_group'],
                 '.github/workflows/pr-review-gates-events.yml': ['pull_request', 'pull_request_review', 'pull_request_review_comment']
               };
               if (!events[run.path]?.includes(run.event) ||
@@ -77,6 +80,14 @@ jobs:
                 throw new Error('Unrecognized review gate wake-up');
               }
               head = run.head_sha;
+              if (run.event === 'merge_group') {
+                if (!/^[a-f0-9]{40}$/.test(head) ||
+                    !/^gh-readonly-queue\/main\/pr-[1-9][0-9]*-[a-f0-9]{40}$/.test(run.head_branch)) {
+                  throw new Error('Invalid merge group identity');
+                }
+                core.setOutput('group', head);
+                return;
+              }
               repository = run.head_repository?.id;
               const owner = run.head_repository?.owner?.login;
               if (!/^[a-f0-9]{40}$/.test(head) || !Number.isSafeInteger(repository) || repository < 1 ||
