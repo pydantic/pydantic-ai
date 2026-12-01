@@ -920,11 +920,14 @@ async def _preamble_text_before_output_tool_then_failure(
     raise ModelAPIError('function', 'stream broke')
 
 
-async def test_durable_stream_replay_classifies_a_failed_stream_as_the_unit_prepared_it() -> None:
+@pytest.mark.parametrize('fallback', [False, True])
+async def test_durable_stream_replay_classifies_a_failed_stream_as_the_unit_prepared_it(fallback: bool) -> None:
     """A stream that fails after text and a tool call replays them as the unit's model classified them, then raises.
 
     The unit hands back what the stream produced before it failed, and the replay classifies those parts against the
-    parameters the unit's model prepared, so the run sees the same final result before the error as a plain run.
+    parameters the unit's model prepared, so the run sees the same final result before the error as a plain run. Behind
+    a `FallbackModel`, which leaves the output mode to the candidate that answers, the unit hands back the mode the
+    candidate resolved `'auto'` to as well.
     """
 
     async def final_result_tool_names_until_failure(agent: Agent[object, StructuredOutput]) -> list[str | None]:
@@ -940,8 +943,9 @@ async def test_durable_stream_replay_classifies_a_failed_stream_as_the_unit_prep
         return tool_names
 
     def agent(capabilities: list[AbstractCapability[object]]) -> Agent[object, StructuredOutput]:
+        model = FunctionModel(stream_function=_preamble_text_before_output_tool_then_failure)
         return Agent(
-            FunctionModel(stream_function=_preamble_text_before_output_tool_then_failure),
+            FallbackModel(model) if fallback else model,
             name='durability_preamble_text_then_failure',
             output_type=StructuredOutput,
             capabilities=capabilities,

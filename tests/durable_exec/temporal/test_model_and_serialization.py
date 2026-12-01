@@ -59,7 +59,11 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.direct import model_request_stream
-from pydantic_ai.durable_exec._utils import mark_streamed_before_failing, streamed_before_failing
+from pydantic_ai.durable_exec._utils import (
+    mark_streamed_before_failing,
+    streamed_before_failing,
+    streamed_output_mode_before_failing,
+)
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelAuthenticationError,
@@ -103,6 +107,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import AbstractNativeTool, MCPServerTool
+from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.profiles import DEFAULT_PROFILE, ModelProfile
 from pydantic_ai.tools import ToolDefinition
 
@@ -3871,10 +3876,12 @@ def _crossed(error: ModelAPIError) -> BaseException:
     return rebuilt.value
 
 
-def test_what_a_stream_produced_before_failing_crosses_with_its_error():
+@pytest.mark.parametrize('output_mode', [None, 'tool', 'native', 'prompted'])
+def test_what_a_stream_produced_before_failing_crosses_with_its_error(output_mode: StructuredOutputMode | None):
     """The partial response of a stream that failed after producing output reaches the workflow unchanged.
 
-    Through JSON, as the details of the activity's failure are stored, so the run commits it with its usage.
+    Through JSON, as the details of the activity's failure are stored, so the run commits it with its usage. The output
+    mode the answering model resolved `'auto'` to crosses with it, and an error without one crosses without one.
     """
     partial = ModelResponse(
         parts=[
@@ -3899,7 +3906,7 @@ def test_what_a_stream_produced_before_failing_crosses_with_its_error():
         ],
     )
     error = ModelAPIError('primary', 'stream broke')
-    mark_streamed_before_failing(error, partial)
+    mark_streamed_before_failing(error, partial, output_mode=output_mode)
     with pytest.raises(ApplicationError) as raised:
         with model_errors_as_application_errors():
             raise error
@@ -3913,6 +3920,7 @@ def test_what_a_stream_produced_before_failing_crosses_with_its_error():
         with rebuilt_model_errors():
             raise _activity_error(wire)
     assert streamed_before_failing(rebuilt.value) == partial
+    assert streamed_output_mode_before_failing(rebuilt.value) == output_mode
 
 
 @pytest.mark.parametrize('model', ['backup', None])

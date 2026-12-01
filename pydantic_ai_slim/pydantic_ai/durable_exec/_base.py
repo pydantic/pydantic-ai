@@ -72,6 +72,7 @@ from pydantic_ai.models import (
 )
 from pydantic_ai.models._request_timeout import open_durable_unit_stream
 from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, WrapperToolset
@@ -1984,6 +1985,21 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         response: ModelResponse | None = None
         streamed: StreamedResponse | None = None
         produced_output = False
+        model: Model | None = None
+
+        def resolved_output_mode() -> StructuredOutputMode | None:
+            # The run replays the response against the parameters it prepares again, in which the model resolves
+            # `'auto'`. A model that answers through others, like a `FallbackModel` through its candidates, leaves that
+            # to the one that answers, so the mode it resolved to is returned with the response, or the error.
+            if (
+                streamed is not None
+                and params.model_request_parameters.output_mode == 'auto'
+                and model is not None
+                and not unwrap_model(model)._answers_requests_itself  # pyright: ignore[reportPrivateUsage]
+                and (output_mode := streamed.model_request_parameters.output_mode) in ('tool', 'native', 'prompted')
+            ):
+                return output_mode
+            return None
 
         async def events(stream: StreamedResponse) -> AsyncIterator[ModelResponseStreamEvent]:
             nonlocal produced_output
@@ -2017,17 +2033,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             if produced_output and response is not None and isinstance(error, Exception):
                 # Its events may already have reached an event handler in the unit, so the run mustn't retry or fall
                 # back from it as from a stream that failed to open, and should count the usage of what it produced.
-                mark_streamed_before_failing(error, response)
+                mark_streamed_before_failing(error, response, output_mode=resolved_output_mode())
             raise
         self._stamp_response(response, params.messages)
-        # The run replays the response against the parameters it prepares again, in which the model resolves `'auto'`.
-        # A model that answers through others, like a `FallbackModel` through its candidates, leaves that to the one
-        # that answers, so the mode it resolved to is returned with the response.
-        if (
-            params.model_request_parameters.output_mode == 'auto'
-            and not unwrap_model(model)._answers_requests_itself  # pyright: ignore[reportPrivateUsage]
-            and (output_mode := streamed.model_request_parameters.output_mode) in ('tool', 'native', 'prompted')
-        ):
+        if (output_mode := resolved_output_mode()) is not None:
             return ResolvedOutputModeResult(response=response, output_mode=output_mode)
         return response
 

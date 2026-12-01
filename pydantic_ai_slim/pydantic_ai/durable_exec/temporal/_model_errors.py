@@ -41,16 +41,21 @@ from ...exceptions import (
     _CategorizedHTTPError,  # pyright: ignore[reportPrivateUsage]
 )
 from ...messages import ModelResponse
+from ...output import StructuredOutputMode
 from .._retry_after import model_error_retry_after
-from .._utils import mark_streamed_before_failing, streamed_before_failing
+from .._utils import mark_streamed_before_failing, streamed_before_failing, streamed_output_mode_before_failing
 
 _DETAILS_KEY = 'pydantic_ai_model_error'
 """Marks the `ApplicationError` detail that holds an encoded model error."""
 
 _STREAMED_KEY = 'pydantic_ai_streamed_before_failing'
 """The detail that holds what a streamed request produced before the error ended it; see `mark_streamed_before_failing`."""
+_STREAMED_OUTPUT_MODE_KEY = 'pydantic_ai_streamed_output_mode'
+"""The detail next to `_STREAMED_KEY` that holds the output mode the model that answered resolved `'auto'` to; absent
+when it didn't resolve one, and in errors recorded before it existed."""
 
 _response_adapter: TypeAdapter[ModelResponse] = TypeAdapter(ModelResponse)
+_output_mode_adapter: TypeAdapter[StructuredOutputMode] = TypeAdapter(StructuredOutputMode)
 
 _RETRY_MODEL_REQUEST_KEY = 'pydantic_ai_retry_model_request'
 """Marks the `ApplicationError` detail that holds a `RetryModelRequest`'s model name."""
@@ -155,10 +160,7 @@ def model_errors_as_application_errors(
             encoded = None
         details: tuple[dict[str, Any], ...] = ()
         if encoded is not None and _decode(encoded) is not None:
-            detail: dict[str, Any] = {_DETAILS_KEY: encoded}
-            if (streamed := streamed_before_failing(error)) is not None:
-                detail[_STREAMED_KEY] = _response_adapter.dump_python(streamed, mode='json')
-            details = (detail,)
+            details = ({_DETAILS_KEY: encoded, **_streamed_details(error)},)
         retryable = not isinstance(error, non_retryable)
         next_retry_delay = _next_retry_delay(error) if retryable else None
         if retryable and not details and next_retry_delay is None:
@@ -170,6 +172,16 @@ def model_errors_as_application_errors(
             non_retryable=not retryable,
             next_retry_delay=next_retry_delay,
         ) from error
+
+
+def _streamed_details(error: ModelAPIError) -> dict[str, Any]:
+    """The details that carry what a stream produced before `error` ended it, and the output mode it resolved."""
+    if (streamed := streamed_before_failing(error)) is None:
+        return {}
+    details: dict[str, Any] = {_STREAMED_KEY: _response_adapter.dump_python(streamed, mode='json')}
+    if (output_mode := streamed_output_mode_before_failing(error)) is not None:
+        details[_STREAMED_OUTPUT_MODE_KEY] = output_mode
+    return details
 
 
 def _next_retry_delay(error: ModelAPIError) -> timedelta | None:
@@ -253,7 +265,12 @@ def _rebuild(application_error: ApplicationError) -> ModelAPIError | None:
         return None
     error = _decode(cast(dict[str, Any], encoded))
     if error is not None and (streamed := detail.get(_STREAMED_KEY)) is not None:
-        mark_streamed_before_failing(error, _response_adapter.validate_python(streamed))
+        output_mode = detail.get(_STREAMED_OUTPUT_MODE_KEY)
+        mark_streamed_before_failing(
+            error,
+            _response_adapter.validate_python(streamed),
+            output_mode=None if output_mode is None else _output_mode_adapter.validate_python(output_mode),
+        )
     return error
 
 
