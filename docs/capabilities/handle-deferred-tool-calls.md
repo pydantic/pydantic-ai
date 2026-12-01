@@ -282,7 +282,6 @@ Neither event carries the token, on purpose: events reach every `event_stream_ha
 This example resolves the token when the start event arrives, as an approval endpoint would on a decision from the frontend:
 
 ```python {title="deferred_tool_wait_events.py"}
-import asyncio
 from datetime import timedelta
 
 from pydantic_ai import Agent, DeferredToolCallsWaitStartEvent, DeferredToolRequests, RunContext
@@ -330,7 +329,7 @@ async def main():
 1. Hands the token on without answering, and keeps it on the server, keyed by tool call ID. A real handler would also record where the question went, as [A round trip in one process](#a-round-trip-in-one-process) does.
 2. The run is waiting now. A frontend would show the pending calls here, and your server would look up the token by tool call ID and resolve it once an approver it has authorized answers.
 
-_(To run this example, add `asyncio.run(main())`; no other changes are needed.)_
+_(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
 Currently the events are emitted by the default in-process wait and by Temporal with [`TemporalDurability`](../durable_execution/temporal.md#waiting-for-approvals-and-answers), where they're also published to the run's [Workflow Stream topic](../durable_execution/temporal.md#streaming-events-to-a-frontend-with-workflow-streams). On other engines that support waiting, the run waits without them.
 

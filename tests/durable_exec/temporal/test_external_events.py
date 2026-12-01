@@ -417,7 +417,7 @@ async def test_a_token_from_elsewhere_is_refused(temporal_env: WorkflowEnvironme
 async def test_the_wait_is_published_while_the_workflow_waits(
     temporal_env: WorkflowEnvironment, records: Records, monkeypatch: pytest.MonkeyPatch, patched: bool
 ) -> None:
-    """A consumer outside the workflow sees the wait, with its token, before anything resolves it.
+    """A consumer outside the workflow sees the wait before anything resolves it.
 
     The announcement is gated by a patch: a history recorded before it replays without the announcement, because
     announcing flushes the run's buffered events to the `event_stream_handler`, an activity such a history never
