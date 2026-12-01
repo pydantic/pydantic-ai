@@ -280,6 +280,9 @@ class TestClientLifecycle:
             assert [client.closed for client in host.clients] == [False]
             (tmp_path / 'release').touch()
         assert [client.closed for client in host.clients] == [True]
+        # The deferred close is spent: a later operation keeps its new client.
+        await backend.run(['true'])
+        assert [client.closed for client in host.clients] == [True, False]
 
     async def test_an_operation_starting_as_aclose_begins_keeps_the_client_until_it_ends(
         self, host: FakeVercel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

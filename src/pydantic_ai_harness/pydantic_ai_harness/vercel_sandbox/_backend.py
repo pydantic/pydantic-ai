@@ -498,6 +498,7 @@ class VercelSandboxBackend(WorkspaceBackend, SupportsCommands):
     def _detach_client(self) -> SandboxClient | None:
         """Forget the owned client and the handles made through it; a later operation attaches by `ref` again."""
         client, self._client = self._client, None
+        self._close_after_operation = False
         self._sandbox = None
         self._resolved_working_dir = None
         return client
