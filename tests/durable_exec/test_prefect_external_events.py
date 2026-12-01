@@ -286,7 +286,9 @@ async def test_a_retried_flow_keeps_the_approval_that_arrived_in_time() -> None:
     assert records.deleted == ['a.txt']
 
 
-@pytest.mark.parametrize('token', ['', 'nothing', 'not-a-uuid:' + 'a' * 32, f'{uuid.uuid4()}:not-a-key'])
+@pytest.mark.parametrize(
+    'token', ['', 'nothing', 'not-a-uuid:' + 'a' * 32, '00000000-0000-0000-0000-000000000000:not-a-key']
+)
 async def test_a_token_from_elsewhere_is_rejected(token: str) -> None:
     with pytest.raises(UserError, match='not handed out by a wait for an external event in a Prefect flow'):
         await resolve_external_event(token, None)
