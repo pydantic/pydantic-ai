@@ -219,7 +219,9 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
         Refuses durable execution here, before any code runs: an engine replays a workflow's code on
         recovery, and a kernel's state can't be rebuilt that way. Under the deprecated wrapper agents,
         `in_durable_context` is `False`, so they refuse `IPythonCodeMode` themselves, from its
-        `_durable_unsupported_reason`.
+        `_durable_unsupported_reason`: on the agent they wrap, and in a run's `capabilities` inside
+        their workflow or flow. A capability function or `DynamicCapability` returning it resolves
+        only once the run starts, so they don't refuse it (#15737).
         """
         if ctx.in_durable_context:
             raise UserError(
