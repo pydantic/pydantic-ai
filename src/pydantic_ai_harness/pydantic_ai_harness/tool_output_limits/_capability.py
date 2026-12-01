@@ -136,13 +136,14 @@ class _Unit:
     suffix: str
 
 
-def _dropped_data(replacement: object | None, handle: str | None) -> bool:
+def _dropped_data(replacement: str | None, handle: str | None, text: str | None) -> bool:
     """Whether a reduction dropped data the model can't read back, which makes the result incomplete.
 
-    A replacement without a spill handle came from `Truncate` or `Summarize` (or a fallback to them);
-    a spill keeps all the data behind its handle.
+    A replacement without a spill handle came from `Truncate` or `Summarize` (or a fallback to them), and
+    dropped data unless it's the unit's whole `text`, as a `Truncate` within its budget returns it. A spill
+    keeps all the data behind its handle.
     """
-    return replacement is not None and handle is None
+    return replacement is not None and handle is None and replacement != text
 
 
 @dataclass
@@ -430,18 +431,21 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         new_value: object | None
         items: list[object] = return_value if is_object_list(return_value) else [return_value]
         if any(is_multi_modal_content(item) for item in items):
-            new_value, value_handle, value_bytes = await self._reduce_data_beside_files(ctx, call, bands, items)
+            new_value, value_handle, value_bytes, dropped = await self._reduce_data_beside_files(
+                ctx, call, bands, items
+            )
         else:
             value_unit = self._make_unit(return_value, tool_name=call.tool_name, suffix='')
-            new_value, value_handle = await self._reduce(ctx, call, bands, value_unit)
-            value_bytes = len(value_unit.data)
+            reduced, value_handle = await self._reduce(ctx, call, bands, value_unit)
+            new_value, value_bytes = reduced, len(value_unit.data)
+            dropped = _dropped_data(reduced, value_handle, value_unit.text)
         content_text, content_handle = await self._reduce_content(ctx, call, bands, content)
 
         if new_value is None and content_text is None:
             return original
 
         # `complete` is about the return value; reduced `content` goes to the model separately, with its own marker.
-        if _dropped_data(new_value, value_handle):
+        if dropped:
             complete = False
 
         return self._assemble(
@@ -463,24 +467,24 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         call: ToolCallPart,
         bands: Sequence[Band],
         items: list[object],
-    ) -> tuple[list[object] | None, str | None, int]:
+    ) -> tuple[list[object] | None, str | None, int, bool]:
         """Reduce the data beside the files of a return value, which reach the model as files.
 
         A lone data item is measured as itself and several as one JSON list. Core sends that data as text, so
         a lone raw `bytes` item is measured as text too, not as a binary unit that `Truncate` would pass over.
-        When reduced, the result goes ahead of the files. Returns `(new_items, handle, data_bytes)`, with
-        `new_items` None when nothing was reduced.
+        When reduced, the result goes ahead of the files. Returns `(new_items, handle, data_bytes, dropped)`, with
+        `new_items` None when nothing was reduced and `dropped` whether the reduction lost data.
         """
         files = [item for item in items if is_multi_modal_content(item)]
         data = [item for item in items if not is_multi_modal_content(item)]
         if not data:
-            return None, None, 0
+            return None, None, 0, False
         value = data[0] if len(data) == 1 else data
         unit = self._make_unit(to_text(value) if is_binary(value) else value, tool_name=call.tool_name, suffix='')
         reduced, handle = await self._reduce(ctx, call, bands, unit)
         if reduced is None:
-            return None, None, 0
-        return [reduced, *files], handle, len(unit.data)
+            return None, None, 0, False
+        return [reduced, *files], handle, len(unit.data), _dropped_data(reduced, handle, unit.text)
 
     def _assemble(
         self,
@@ -515,9 +519,10 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
                 return_value=new_value, metadata=_with_handles(None, value_handle, value_bytes)
             )
             return spilled_out
-        # Without a spill, a plain result was truncated or summarized.
-        reduced_out: ToolReturn[object] = ToolReturn(return_value=new_value, complete=complete)
-        return reduced_out
+        if complete is False:
+            reduced_out: ToolReturn[object] = ToolReturn(return_value=new_value, complete=False)
+            return reduced_out
+        return new_value
 
     def _make_unit(self, value: ToolReturnContent, *, tool_name: str, suffix: str) -> _Unit:
         """Pre-render a value into the text / bytes the reduction pipeline needs."""

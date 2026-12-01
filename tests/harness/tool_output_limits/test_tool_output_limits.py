@@ -748,8 +748,8 @@ class TestTruncate:
             bands=[Band(over=5, action=Truncate(max_chars=1000))], strip_ansi=True
         )
         out = await _run(cap, '\x1b[31m' + 'red text ' * 10 + '\x1b[0m')
-        out = _reduced_text(out)
-        assert '\x1b[' not in out
+        # Within the budget, nothing but the escape codes is dropped, so the result isn't marked incomplete.
+        assert out == 'red text ' * 10
 
     async def test_binary_truncate_falls_back_to_passthrough(self):
         cap: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=1, action=Truncate())])
@@ -963,7 +963,7 @@ class TestFilesInReturnValue:
         value = ['header', self.image]
         assert await _run(cap, value) is value
 
-    async def test_data_beside_files_is_reduced_and_the_files_kept(self):
+    async def test_data_beside_files_is_reduced_marked_incomplete_and_the_files_kept(self):
         cap: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=10, action=Truncate(max_chars=150))])
         assert await _run(cap, ['A' * 300, self.image, 'B' * 300]) == _reduced(
             [
@@ -1860,7 +1860,7 @@ class TestAgentIntegration:
         assert part.metadata is not None and 'overflow_handle' in part.metadata
         assert await store.read(part.metadata['overflow_handle']) == ('data line\n' * 500).encode('utf-8')
 
-    async def test_spill_leaves_complete_unset_and_truncate_marks_it_false(self, tmp_path: Path, anyio_backend: str):
+    async def test_spill_leaves_complete_unset_and_truncate_marks_it_false(self, tmp_path: Path):
         """A spill keeps all the data behind its handle; a truncation loses some, so the model is told."""
         store = LocalFileOverflowStore(base_dir=tmp_path)
         spill: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=100, action=Spill())], store=store)
@@ -1890,6 +1890,16 @@ class TestAgentIntegration:
         cap: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=10, action=Truncate(max_chars=150))])
         out = await _run(cap, ToolReturn(return_value='a' * 300, complete=complete))
         assert isinstance(out, ToolReturn) and out.complete is False
+
+    @pytest.mark.parametrize('complete', [None, True, False])
+    async def test_a_truncate_within_its_budget_keeps_what_the_tool_said(self, complete: bool | None):
+        """A band can pick `Truncate` for a result that already fits its `max_chars`: nothing is dropped."""
+        cap: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=10, action=Truncate(max_chars=1_000))])
+        out = await _run(cap, ToolReturn(return_value='a' * 300, complete=complete))
+        assert isinstance(out, ToolReturn) and out.complete is complete
+        image = BinaryContent(data=b'png', media_type='image/png')
+        beside_files = await _run(cap, ToolReturn(return_value=['a' * 300, image], complete=complete))
+        assert isinstance(beside_files, ToolReturn) and beside_files.complete is complete
 
     @pytest.mark.parametrize('complete', [None, True, False])
     async def test_a_spill_keeps_what_the_tool_said(self, tmp_path: Path, complete: bool | None):

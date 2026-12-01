@@ -3239,6 +3239,14 @@ def test_tool_return_part_incomplete_error_gets_no_note():
     assert part.content_items(mode='str') == snapshot(['{"error":"Disk full"}'])
 
 
+@pytest.mark.parametrize('outcome', ['denied', 'interrupted'])
+def test_tool_return_part_incomplete_without_a_result_gets_no_note(outcome: Literal['denied', 'interrupted']):
+    """A call that was denied or interrupted returned no data to be partial, so `complete=False` adds no note."""
+    part = ToolReturnPart(tool_name='t', content='Not run', tool_call_id='c', outcome=outcome, complete=False)
+    assert part.model_response_str() == snapshot('Not run')
+    assert part.model_response_object() == snapshot({'return_value': 'Not run'})
+
+
 def test_tool_return_part_complete_round_trips():
     part = ToolReturnPart(tool_name='t', content='rows', tool_call_id='c', complete=False)
     dumped = ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[part])])

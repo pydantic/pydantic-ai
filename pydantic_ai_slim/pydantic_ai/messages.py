@@ -2487,9 +2487,9 @@ _INCOMPLETE_RESULT_NOTE: Final = "[This result is incomplete: it doesn't contain
 def _incomplete_note(part: BaseToolReturnPart[Any, Any]) -> str | None:
     """The note to show the model after `part`'s result, or `None`: only a successful result the tool said is partial gets one.
 
-    An errored result is about the failure, not the data, so it gets none.
+    A failed, retried, denied or interrupted call has no data to be partial, so it gets none.
     """
-    if isinstance(part, ToolReturnPart) and part.complete is False and part.outcome not in ERROR_OUTCOMES:
+    if isinstance(part, ToolReturnPart) and part.complete is False and part.outcome == 'success':
         return _INCOMPLETE_RESULT_NOTE
     return None
 
