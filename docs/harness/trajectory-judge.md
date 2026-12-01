@@ -98,7 +98,7 @@ Each kind of text a capability sends the model has a default authority, set by w
 |---|---|---|
 | The judge's feedback (a `Steer` message) | The judge model, after reading the run's tool results | Data on the user channel, framed as written by the trajectory judge (authority `'none'`) |
 | The note that a judge steered, and the text of [`SystemReminders`](system-reminders.md)' fixed reminders and `GoalReanchor` | You, or the library's fixed wording | In the application's voice, as operator text |
-| An [`LLMReminder`](system-reminders.md#llmreminder-model-generated-nudges)'s generated text | The reminder model | Data on the user channel, framed as written by the reminder model (authority `'none'`) |
+| An [`LLMReminder`](system-reminders.md)'s generated text | The reminder model | Data on the user channel, framed as written by the reminder model (authority `'none'`) |
 | [`ToolCallJudge`](tool-call-judge.md) and [`ApprovalReviewer`](approval-reviewer.md) decisions | The judge model, as a typed verdict | No model-written text reaches the agent. `denial_message` is your own configured text |
 | A background task's report or question from [`SubAgents`](subagents.md) | The sub-agent's model | Data on the user channel, framed as written by the sub-agent (authority `'none'`) |
 
