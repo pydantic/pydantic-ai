@@ -12,8 +12,11 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import anyio
 import httpx2
 import pytest
+from anyio.abc import SocketAttribute, SocketStream
+from anyio.streams.buffered import BufferedByteReceiveStream
 
 try:
     import httpx
@@ -896,6 +899,39 @@ class TestSafeDownload:
         assert '93.184.215.14' in call_args[0][0]
         assert call_args[1]['headers']['Host'] == 'example.com'
         assert call_args[1]['extensions'] == {'sni_hostname': 'example.com'}
+
+    async def test_proxy_tunnel_tls_names_original_hostname(
+        self, mock_dns: AsyncMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Through a proxy, the TLS handshake in the `CONNECT` tunnel names the original host, not the resolved IP.
+
+        The server picks its certificate by that name. This can't be a VCR test: the handshake happens below
+        HTTPX. The local proxy captures the client's first TLS record and closes, so nothing leaves the machine.
+        """
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
+        for var in ('http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'ssl_cert_file', 'ssl_cert_dir'):
+            monkeypatch.delenv(var, raising=False)
+            monkeypatch.delenv(var.upper(), raising=False)
+
+        tunnels: list[tuple[bytes, bytes]] = []
+
+        async def capture_tunnel(stream: SocketStream) -> None:
+            async with stream:
+                request = await BufferedByteReceiveStream(stream).receive_until(b'\r\n\r\n', max_bytes=4096)
+                await stream.send(b'HTTP/1.1 200 Connection established\r\n\r\n')
+                tunnels.append((request.partition(b'\r\n')[0], await stream.receive()))
+
+        async with await anyio.create_tcp_listener(local_host='127.0.0.1') as listener:
+            monkeypatch.setenv('HTTPS_PROXY', f'http://127.0.0.1:{listener.extra(SocketAttribute.local_port)}')
+            async with anyio.create_task_group() as proxy:
+                proxy.start_soon(listener.serve, capture_tunnel)
+                with pytest.raises(httpx2.RequestError):
+                    await safe_download('https://example.com/file.txt')
+                proxy.cancel_scope.cancel()
+
+        ((connect, client_hello),) = tunnels
+        assert connect == b'CONNECT 93.184.215.14:443 HTTP/1.1'
+        assert b'example.com' in client_hello
 
     @pytest.mark.skipif(httpx is None, reason='legacy httpx is not installed')
     async def test_request_errors_remain_compatible_with_legacy_httpx(
