@@ -26,7 +26,7 @@
 #   imports:
 #     - shared/engine-zai.md
 imports:
-  - pydantic/pydantic-ai/src/pydantic_ai_harness/gh-aw/pydantic.md@403b5575a80eeb8dc81257bce7c0c2205eb53640
+  - pydantic/pydantic-ai/src/pydantic_ai_harness/gh-aw/pydantic.md@3310ec2e71bd282911a85b2b7bfafbc2880487f0
 runtimes:
   uv: {}
 # Keep existing configurable budgets. AWF also has a fixed 10,000-credit cap.

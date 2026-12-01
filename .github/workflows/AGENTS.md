@@ -730,8 +730,9 @@ and `ripgrep`, whose `rg` binary `install-sandbox-tools.sh` exposes in the sandb
 The step installs the lock only when `engine.version` equals `lock_version`. Otherwise it takes the override path that
 [`docs/harness/gh-aw.md`](../../docs/harness/gh-aw.md#the-workflow-file) documents, which `engine-runtime-lock` rejects.
 To change the runtime, import a later commit of `src/pydantic_ai_harness/gh-aw/pydantic.md`, set `engine.version` to
-its `lock_version`, and recompile. The release run recompiles the definition's lock with `--upgrade` for each harness
-release, so moving the import to a later commit also moves the rest of the closure. No Dependabot entry updates the lock.
+its `lock_version`, and recompile. The release run recompiles the definition's lock with `--upgrade` for each final
+release, so moving the import to a later commit also moves the rest of the closure. No Dependabot entry names the
+lock's directory.
 The `quality` job of `ci.yml` installs the imported commit's lock and imports the workflow policy on it, so it fails when
 the lock leaves out a package the policy needs.
 Each workflow reads its model from the `GH_AW_ZAI_MODEL` repository variable.
