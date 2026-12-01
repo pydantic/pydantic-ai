@@ -543,6 +543,39 @@ def test_strict_true_referenced_untyped_draft07_definition():
     )
 
 
+@pytest.mark.parametrize(
+    ('entry', 'description'),
+    [
+        pytest.param('x', "{definitions: {'Bad': 'x'}}", id='str'),
+        pytest.param({'type': 5}, "{definitions: {'Bad': {'type': 5}}}", id='int-type'),
+        pytest.param([1], "{definitions: {'Bad': [1]}}", id='list'),
+        pytest.param(None, "{definitions: {'Bad': None}}", id='none'),
+        pytest.param(3, "{definitions: {'Bad': 3}}", id='int'),
+    ],
+)
+def test_strict_true_referenced_malformed_draft07_definition(entry: object, description: str):
+    """With strict=True, a referenced `definitions` entry that isn't a schema keeps the schema as written.
+
+    Under `$defs`, the walk rejects such an entry with `UserError`. Left in place, `definitions` folds into the
+    description and its `$ref` dangles. A unit test: the fallback happens in `walk()`, and the models whose requests go
+    out without `strict` can't be recorded here.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'a': {'$ref': '#/definitions/Bad'}},
+        'required': ['a'],
+        'definitions': {'Bad': entry},
+    }
+
+    assert AnthropicJsonSchemaTransformer(schema, strict=True).walk() == {
+        'type': 'object',
+        'properties': {'a': {'$ref': '#/definitions/Bad'}},
+        'additionalProperties': False,
+        'required': ['a'],
+        'description': description,
+    }
+
+
 def test_strict_true_draft07_definitions_fallback_raises_as_written_error():
     """When the schema as written also fails `transform_schema()`, the fallback raises that error.
 
