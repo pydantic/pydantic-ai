@@ -426,11 +426,16 @@ def restore_tracer(ctx: RunContext[Any], agent: AbstractAgent[Any, Any] | None) 
     A run always has a tracer, a no-op one when it isn't instrumented, so tools open spans without checking
     for one. The live tracer can't cross the durable unit boundary, so it's resolved here the way model units
     resolve their instrumentation: from the worker's agent, which can't see an `Instrumentation` passed to a
-    single `run()`. A tracer the subclass already restored is left alone.
+    single `run()`. A tracer the subclass already restored is left alone, and so is the content flag beside it.
+
+    The run's `trace_include_content` crosses the boundary, but the unit's spans go to this worker's
+    tracer, so they record content only if this worker's instrumentation allows it too, as model requests do.
     """
     if 'tracer' in ctx.__dict__:
         return
     settings = agent_instrumentation_settings(agent) if agent is not None else None
+    if 'trace_include_content' in ctx.__dict__:
+        ctx.trace_include_content = ctx.trace_include_content and settings is not None and settings.include_content
     ctx.__dict__['tracer'] = settings.tracer if settings is not None else NoOpTracer()
     assert isinstance(ctx, DurableRunContext)
     ctx._expose_field('tracer')  # pyright: ignore[reportPrivateUsage]

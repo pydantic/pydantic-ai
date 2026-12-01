@@ -22,6 +22,7 @@ from ._output import (
     OutputSchema,
     OutputValidator,
     OutputValidatorFunc,
+    TextFunctionOutputProcessor,
     TextOutputSchema,
     are_tool_call_args_cut_off,
     incomplete_tool_call_message,
@@ -373,7 +374,14 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         elif text_processor := self._output_schema.text_processor:
             return await self._validate_text_output(
                 text_processor,
-                _output_text(message),
+                # `run_stream()` can't retry, so a transcript joins only text that is itself the output, not text that a
+                # schema or a `TextOutput` function parses.
+                _output_text(
+                    message,
+                    include_speech=not isinstance(
+                        text_processor, BaseObjectOutputProcessor | TextFunctionOutputProcessor
+                    ),
+                ),
                 # Only text parsed against a schema, as for `NativeOutput` and `PromptedOutput`, names the limit.
                 cut_off=message.finish_reason == 'length' and isinstance(text_processor, BaseObjectOutputProcessor),
                 allow_partial=allow_partial,
@@ -910,9 +918,16 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
             yield self._run_result.output
             await self._marked_completed()
         elif self._stream_response is not None:
+            output: OutputDataT | None = None
             async for output in self._stream_response.stream_output(debounce_by=debounce_by):
                 yield output
             await self._marked_completed(self.response)
+            if isinstance(output, DeferredToolRequests):
+                # Calls a tool deferred while running join a `DeferredToolRequests` output only once the run has
+                # completed, so the final output is yielded again if they changed it.
+                processed = await self._stream_response.get_output()
+                if processed != output:
+                    yield processed
         else:
             raise ValueError('No stream response or run result provided')  # pragma: no cover
 
@@ -988,6 +1003,10 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
         elif self._stream_response is not None:
             output = await self._stream_response.get_output()
             await self._marked_completed(self.response)
+            if isinstance(output, DeferredToolRequests):
+                # Calls a tool deferred while running join a `DeferredToolRequests` output only once the run has
+                # completed, so read it again.
+                output = await self._stream_response.get_output()
             return output
         else:
             raise ValueError('No stream response or run result provided')  # pragma: no cover
@@ -1441,12 +1460,12 @@ def _get_deferred_tool_requests(
     return DeferredToolRequests(calls=calls, approvals=approvals)
 
 
-def _output_text(message: _messages.ModelResponse) -> str:
+def _output_text(message: _messages.ModelResponse, *, include_speech: bool) -> str:
     """The text of a streamed response that `AgentStream.validate_response_output` validates as output."""
     text = ''
     text_before_native_tool_call = ''
     for part in message.parts:
-        if isinstance(part, _messages.TextPart):
+        if isinstance(part, _messages.TextPart) or (include_speech and isinstance(part, _messages.SpeechPart)):
             text += part.content
         elif isinstance(part, _messages.NativeToolCallPart):
             # Text parts before a built-in tool call are essentially thoughts,

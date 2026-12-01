@@ -43,6 +43,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/plugins [...]` | Manage plugins; no arguments opens the menu |
 | `/mcp [...]` | Manage MCP servers (from the built-in `mcp` plugin) |
 | `/compact [FOCUS]` | Summarise older messages now (from the built-in `compaction` plugin) |
+| `/auto-compact [TOKENS\|PERCENT\|reset]` | Choose when compaction runs automatically in the compaction settings, or set it directly, such as `70%` or `150k` (from the built-in `compaction` plugin) |
 | `/refine [FOCUS]` | Have the model review and revise its last answer (from the built-in `refinement` plugin) |
 | `/usage` | Tokens and cost per turn |
 | `/cost` | The retained history's total cost and tokens |
@@ -70,7 +71,8 @@ Plugins add their own commands, such as `/notion login` or `/google_workspace`. 
 | Option | What it does |
 |---|---|
 | `-m`, `--model MODEL` | Use this model for this run, without saving it |
-| `-p`, `--prompt TEXT` | Run one prompt without interaction and print only the answer; see [Headless mode](#headless-mode) |
+| `pax PROMPT`, `-p`, `--prompt [TEXT]` | Run one prompt without interaction and print only the answer; see [Headless mode](#headless-mode) |
+| `--output-format text\|json` | With a prompt, how the answer is printed; see [Headless mode](#headless-mode) |
 | `-a`, `--agent MODULE:ATTR` | Chat with your own Pydantic AI agent; see [Your own agent](#your-own-agent) |
 | `-x`, `--plugin NAME` | Load this plugin for this launch only, even if disabled, without saving it; repeatable; see [Plugins for one launch](#plugins-for-one-launch) |
 | `--resume [SESSION-ID]` | Restore a saved session; no ID opens the browser |
@@ -110,7 +112,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `display.footer_fields` | `["model", "workspace", "permissions", "context", "output", "cost", "activity", "plugins", "updates", "live", "queued"]` | Visible main-footer fields in display order, as a JSON list. An empty list hides the footer figures. Use /set to configure the layout or reset it. assistant_age is off by default. |
 | `display.splash` | `true` | Animate the startup splash. Takes effect next start. |
 | `display.full_screen` | `false` | Take the whole terminal height from the start, instead of starting compact below the shell and growing as the session needs room. Takes effect next start. |
-| `display.tool_calls` | `detailed` | How tool calls print: detailed gives each call its own line with arguments; grouped counts consecutive calls by tool on one live line. Grouped ignores display.tool_output and display.tool_arg_chars; file diffs still print. |
+| `display.tool_calls` | `detailed` | How tool calls print: detailed gives each call its own line with arguments, and in the interactive prompt collapses consecutive file reads, searches, and listings into one Explored line Ctrl+O expands; grouped counts consecutive calls by tool on one live line. Grouped ignores display.tool_output and display.tool_arg_chars; file diffs still print. |
 | `display.tool_output` | `false` | Show shell and grep output below tool summaries. File diffs are always shown. |
 | `display.shell_lines` | `20` | Shell preview lines when display.tool_output is enabled. |
 | `display.grep_lines` | `20` | Grep preview lines when display.tool_output is enabled. |
@@ -378,7 +380,8 @@ Windows does not let a program replace files it is running from, so there
 an install exits Pax first and installs in a new PowerShell window; start `pax`
 again when that window reports success.
 
-The reinstall keeps only Pax's own packages, so add any extra `--with` packages
+The reinstall keeps the extras Pax was installed with, such as `pydantic-ai-pax[groq]`,
+which uv records in the tool environment. It does not keep `--with` packages, so add those
 again afterwards. Without uv on `PATH`, an install prints the complete command to
 run yourself, in PowerShell syntax on Windows. For `main` installs, it also
 writes the overrides file and includes its path in the printed command.
@@ -637,7 +640,7 @@ repository symlinks can select any readable file beneath it. See
 for symlink loading, scope, and backend requirements.
 
 Interactive commands: `/login`, `/set` (alias `/settings`), `/system_prompt`, `/theme`, `/model`, `/model add`, `/model settings`, `/model chains`, `/help`, `/clear` (alias `/new`), `/resume`, `/exit`, `/config`,
-`/plugins`, `/reload`, `/update`, `/usage`, `/cost`, `/fork`, `/forks`, `/compact` from the built-in `compaction` plugin, and `/refine` from the built-in `refinement` plugin.
+`/plugins`, `/reload`, `/update`, `/usage`, `/cost`, `/fork`, `/forks`, `/compact` and `/auto-compact` from the built-in `compaction` plugin, and `/refine` from the built-in `refinement` plugin.
 Tab completion suggests commands, settings, boolean values, plugin identifiers,
 and paths after `@`. Suggestions match any substring, case-sensitively. While
 you type a command name, the best match comes first and is highlighted without
@@ -759,7 +762,8 @@ Pax installs the SDKs for OpenAI, Anthropic, and Google. Every other model provi
 has a Pax extra of the same name as its `pydantic-ai-slim` extra, such as `bedrock`,
 `groq`, `mistral`, or `typesafe` (TypeSafe's Jev), and `all` installs every provider
 and every `/sandbox` provider but `local`. Selecting a model whose provider SDK is
-missing from the Python Pax runs on fails right away, naming the extra to install,
+missing from the Python Pax runs on fails right away, naming the extra to install
+(with the extras a `uv tool` install already has, so the command keeps them),
 instead of on the next prompt:
 
 ```bash
@@ -1812,13 +1816,25 @@ with secrets masked: the end of a long output (about 16 KB), marked where earlie
 out, and the full output stays in its log. Results that arrive later, while the output is shown,
 open shown too. `pax -p` and redirected output are unchanged.
 
+In the interactive prompt, consecutive calls of the read-only file tools (`read_file`, `file_info`,
+`list_directory`, `list_files`, `find_files`, `search_files`, and `grep`), direct or from inside
+`run_code`, share one line that grows as they arrive, such as
+`● Explored 3 files, 2 searches, 1 listing · ctrl+o to expand`. Ctrl+O lists each call under it,
+with the arguments its own line would show. Any other tool call, visible text or thinking, a diff,
+or a failed call's row ends the line, and the next such call starts a new one. A `grep` keeps its
+own line while `display.tool_output` shows its results. `pax -p` and redirected output print one
+line per call. When `run_code` calls tools while it is still being written, those calls are its
+lines and no `● run_code` header is printed; a snippet that calls no tool shows `● run_code` and
+its code.
+
 To count calls instead of listing them, run `/set display.tool_calls grouped`. Consecutive calls share
 one live line, such as `● shell 4, grep 2, shell 3`. A count grows in place and is final once a different
 tool or other output follows. The `grouped` style shows only names and counts, so it ignores
 `display.tool_output` and `display.tool_arg_chars` and prints no result rows. File edits and
 writes still print their summary and diff, which ends the line.
 `/set` previews the headers of both styles when you pick one, without result rows.
-The default is `detailed`, one line per call.
+The default is `detailed`, one line per call, except that file reads, searches, and listings
+share one.
 
 ### Streaming
 
@@ -2491,7 +2507,37 @@ back to truncation; other exceptions propagate. The summary request is billed
 to the current model unless `summarization_model` selects another.
 
 The chain runs automatically before requests above `threshold` (85% of the context
-window by default). `/compact` runs the same chain between turns regardless of that
+window by default). To change when, run `/auto-compact`, or `/plugins configure compaction`: both
+open the compaction settings, with **Compact at** first.
+
+```text
+Compaction settings
+> Compact at               85% - about 170k tokens
+  Strategy                 summarization
+  Protected tokens         50000
+  ...
+```
+
+Space steps through 50%, 60%, 70%, 80%, 85%, and 90% of the window, each shown with what it means
+in tokens on the model you are using, once its window is known. Enter lists them, with
+**Type a value...** for a token count such as `150k`, whatever the window, or a share the list does
+not have. R resets it to 85%. Each change is saved as you make it and applies from the next turn.
+A share follows you when you switch models; a token count does not. You can also type the value and
+skip the menu:
+
+```text
+/auto-compact 150k     # once a request passes 150,000 tokens (also 150000, 150,000, 1.5m)
+/auto-compact 70%      # once a request passes 70% of the window
+/auto-compact reset    # back to 85% of the window
+```
+
+Where the menu cannot open, as in the web UI or with output redirected to a file, `/auto-compact`
+alone says when compaction runs; the web UI's Plugins page has the same compaction settings.
+
+A token count saves `threshold_tokens` and a share saves `threshold` and clears `threshold_tokens`.
+With `threshold_tokens` set, the chain runs once a request passes that many tokens, whatever the
+model's window, and `threshold` is ignored. Keep it below the model's window: above it, the provider rejects the
+request before compaction runs, and saving such a count says so. `/compact` runs the same chain between turns regardless of that
 threshold, but it caps the protected tokens at half the conversation, so it usually has older
 messages to summarise; the protected tail can exceed that cap by the whole message that crosses it. Add free text to say what the summary must keep, for example
 `/compact don't lose the "auth" decisions`. The focus is passed to the summariser
@@ -2504,12 +2550,12 @@ conversation sends nothing.
 
 The window comes from genai-prices, the same catalog the `/model add` menu shows
 context sizes from. A model it does not list (`test`, a local endpoint) is
-assumed to have 200,000 tokens, the harness default. To change any of this,
+assumed to have 200,000 tokens, the harness default. `/auto-compact` moves the trigger; to change any of this,
 run `/plugins configure compaction` (or press `c` on its `/plugins` row): each
 edit is validated and saved as you make it, and the plugin reloads so the next
 turn uses the new settings. A turn already running keeps the old ones.
 You can also redeclare the plugin with your own settings;
-`/plugins disable compaction` turns it off, `/compact` included:
+`/plugins disable compaction` turns it off, `/compact` and `/auto-compact` included:
 
 ```text
 /plugins add compaction pydantic_ai_pax.builtin_plugins.compaction '{"threshold": 0.7, "protected_tokens": 20000, "context_window": 200000}'
@@ -2519,11 +2565,12 @@ You can also redeclare the plugin with your own settings;
 |---|---|---|
 | `strategy` | `"summarization"` | `"truncation"` skips the summary and only drops older messages |
 | `threshold` | `0.85` | fraction of the window above which the fallback chain runs |
+| `threshold_tokens` | unset | tokens above which the fallback chain runs, in place of `threshold` |
 | `protected_tokens` | `50000` | tokens of the most recent messages never compacted |
 | `context_window` | unset | overrides the catalog when it is wrong or silent for your model |
 | `summarization_model` | unset | a cheaper model to write the summary; unset uses the one in use |
 | `background_compaction` | `false` | experimental: write the summary in the background before it is due ([below](#background-compaction-experimental)) |
-| `background_start` | `0.85` | experimental: with `background_compaction`, the fraction of `threshold` at which the background summary starts |
+| `background_start` | `0.85` | experimental: with `background_compaction`, the fraction of the trigger (`threshold`, or `threshold_tokens` when set) at which the background summary starts |
 
 The status row shows compact used/max context tokens, such as `128k/1m`.
 The maximum comes from the request's model or the `context_window` override.
@@ -2535,7 +2582,7 @@ Until a response in the conversation reports its usage, the used figure is an es
 from the text's length that leaves out most tool definitions, shown with `~`, such as `~13k/1m`.
 It usually reads low, so it can rise sharply once the first response arrives.
 
-The context figure turns yellow when a request still exceeds `threshold` after
+The context figure turns yellow when a request still exceeds `threshold` (or `threshold_tokens`) after
 compaction, for example because the protected tail is too large. For windows smaller
 than 50,000 tokens, redeclare the plugin with a smaller `protected_tokens` value;
 `/compact` does not override that protection. Run `/compact` to retry the chain,
@@ -2545,8 +2592,9 @@ refresh with the next request; `/compact` alone does not change them.
 #### Background compaction (experimental)
 
 With `background_compaction` set to `true` (in `/plugins configure compaction`), Pax starts the
-summary early instead of waiting for `threshold`. Once a request, or the end of a turn, passes
-`background_start` of the threshold (by default 85% of 85%, about 72% of the window), the summary is
+summary early instead of waiting for the trigger. Once a request, or the end of a turn, passes
+`background_start` of the trigger (by default 85% of 85%, about 72% of the window; with
+`threshold_tokens`, 85% of that count), the summary is
 written in the background. The turn keeps running, and the summary can finish while you read. A
 turn that ends already over the threshold starts none; the next request compacts as usual.
 
@@ -2840,14 +2888,7 @@ notice, until the next `/reload`; the coding tools still load.
 
 Skill commands are read on this machine. With a plugin that runs the agent in a
 sandbox, the model's catalog is read from the sandbox's workspace instead, so the
-two can differ. A plugin that adds a per-run capability function, such as
-`posthog` with browser sign-in, could supply a sandbox only after the catalog is
-read, so with one loaded the catalog is read from the project directory. In an
-untrusted folder ([Folder trust](#folder-trust)), those skills are then offered
-through `list_skills` and `load_skill`, which read the project directory even when
-the plugin runs the agent in a sandbox. In a trusted folder, if that plugin does run
-the agent in a sandbox, the skills' directories are paths on this machine that the
-sandbox may not reach.
+two can differ.
 
 ### Ask Pax about itself
 
@@ -3721,7 +3762,7 @@ Pax sends every tool, MCP tool, and output tool with strict mode off, whatever t
 provider, and relies on argument repair and retries instead. A `NativeOutput` schema keeps
 the provider's mode, as Anthropic and Bedrock only offer native output in strict mode. The built-in `compaction`
 plugin, [described in Compacting the conversation](#compacting-the-conversation), is on by default beside it:
-it summarises older messages before the context runs out and adds `/compact`.
+it summarises older messages before the context runs out and adds `/compact` and `/auto-compact`.
 The built-in `refinement` plugin adds `/refine`: the model reviews its last answer and gives it
 again, revised, as a turn of its own. Add words to say what to look at, such as
 `/refine check the error handling`. To have every answer reviewed without asking, add harness
@@ -4050,15 +4091,31 @@ To pass deps or plugins, write a launcher that calls `chat` (see
 ### Headless mode
 
 ```bash
-pax -p "Explain this repository" -m anthropic:claude-sonnet-4-6
+pax "Explain this repository" -m anthropic:claude-sonnet-4-6
 pax -p "Continue the task" --resume SESSION-ID
+pax -w -- "-v flags in the test runner: what do they do?"
+git diff | pax -p -a my_agents:reviewer
+pax -a my_agents:extractor --output-format json "List the cities in README.md"
 ```
 
-`-p` / `--prompt` requires prompt text as an argument, never reads stdin,
-and runs one turn through tools to completion. Only the final answer is printed
+`pax PROMPT` and `-p TEXT` / `--prompt TEXT` run one turn through tools to completion.
+A first word that is not `acp`, `config`, `plugins`, `sessions`, or `update` starts the prompt,
+and the words after it are joined with spaces; options may come before or between them.
+A lowercase near-miss of a subcommand, such as `pax plugin list`, fails with a suggestion
+instead; send it with `-p` or after `--` to run it as a prompt.
+A word that starts with `-` may be read as an option even when quoted, so `pax "-m means model"`
+does not run that prompt: put the prompt after `--`, as in `pax [OPTIONS] -- PROMPT...`,
+and every word after `--` is prompt text, with or without `-p` before it. `-w`, `--resume`, `--resume-claude`, and
+`--resume-codex` take the next word as their value when one follows, so a prompt directly
+after one of them needs `--` or `-p`: `pax -w "fix the bug"` takes `fix the bug` as the
+worktree name and opens the interactive shell. `-p` with no text, or the prompt `-`
+before any `--`, reads the prompt from stdin instead, and fails if stdin is a terminal. Only the final answer is printed
 to stdout, without Markdown rendering, wrapping, banners, thinking, or tool output.
+A string output prints as it is; any other output, such as an agent's
+`output_type=City` model, prints as JSON. `--output-format json` prints a JSON object
+with an `output` key for any output, string or not.
 Errors go to stderr with a nonzero exit status; Ctrl+C exits with status 130.
-The turn is saved and can be resumed. With `-p`, `--resume` requires an explicit
+The turn is saved and can be resumed. With a prompt, `--resume` requires an explicit
 session ID; the browser cannot open. `--continue`, `--session-id`, and `--fork-session` work as
 interactively. Prompt text is literal, not a slash command.
 

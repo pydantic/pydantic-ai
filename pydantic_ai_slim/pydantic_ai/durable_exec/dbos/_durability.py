@@ -13,7 +13,12 @@ from weakref import WeakKeyDictionary
 import anyio
 from dbos import DBOS, SetWorkflowID, SetWorkflowTimeout
 from dbos._context import DBOSContext, get_local_dbos_context
-from dbos._error import DBOSPatchNondeterminismError, DBOSWorkflowCancelledError, DBOSWorkflowConflictIDError
+from dbos._error import (
+    DBOSPatchNondeterminismError,
+    DBOSUnexpectedStepError,
+    DBOSWorkflowCancelledError,
+    DBOSWorkflowConflictIDError,
+)
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai._cancel import provide_run_deadline
@@ -53,7 +58,7 @@ from ._agent import DBOSParallelExecutionMode
 from ._function_toolset import ToolInstanceDefaultsGateToolset
 from ._operation_backend import DBOSBoundOperation, DBOSOperationBackend, DBOSOperationConfig
 from ._operation_names import DBOSOperationNamer
-from ._utils import ChildWorkflowConfig, StepConfig, guard_enqueue_in_workflow, in_workflow_code, using_durable_sleep
+from ._utils import ChildWorkflowConfig, StepConfig, guard_enqueue_in_workflow, in_workflow_code, sleep_in_workflow
 
 if TYPE_CHECKING:
     from dbos import StepReservation
@@ -121,6 +126,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         # aborted), and, since dbos 3.2, `DBOSWorkflowConflictIDError` when a step that was running as
         # the workflow was cancelled tries to record its result after the cancel handed ownership off.
         cancellation_error_types=(DBOSWorkflowCancelledError, DBOSWorkflowConflictIDError),
+        nondeterminism_error_types=(DBOSUnexpectedStepError,),
     )
     # No `tool_config_key`: DBOS takes no per-tool step config, and tool metadata other than
     # `{'dbos': {'child_workflow': ...}}` is ignored (as it was before this capability existed). It
@@ -277,6 +283,10 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
     @property
     def in_durable_context(self) -> bool:
         return in_workflow_code()
+
+    async def durable_sleep(self, seconds: float) -> None:
+        """Wait with `DBOS.sleep_async`, a recorded step, so recovery skips a completed wait."""
+        await sleep_in_workflow(seconds)
 
     @property
     def in_durable_unit(self) -> bool:
@@ -523,7 +533,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         *,
         handler: WrapRunHandler,
     ) -> AgentRunResult[Any]:
-        """Apply the configured parallel-execution mode, and make agent-graph waits durable in workflows."""
+        """Apply the configured parallel-execution mode to every run, inside a workflow or not."""
         agent = self._agent
         if agent is None:  # pragma: no cover
             return await handler()
@@ -540,7 +550,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         if reserve_events:
             self._event_step_reservations[key] = {}
         try:
-            with agent.parallel_tool_call_execution_mode(mode), using_durable_sleep():
+            with agent.parallel_tool_call_execution_mode(mode):
                 return await super().wrap_run(ctx, handler=handler)
         finally:
             if reserve_events:

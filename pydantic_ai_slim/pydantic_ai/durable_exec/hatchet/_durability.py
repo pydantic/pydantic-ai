@@ -15,7 +15,6 @@ from hatchet_sdk.engine_version import MinEngineVersion
 from pydantic import JsonValue, TypeAdapter
 from pydantic_core import to_json
 
-from pydantic_ai._agent_graph import set_agent_graph_sleep
 from pydantic_ai._cancel import provide_run_deadline
 from pydantic_ai._utils import aclose_if_supported
 from pydantic_ai.agent import EventStreamHandler
@@ -413,12 +412,6 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
                 f'{MinEngineVersion.DURABLE_EVICTION} or later.'
             )
 
-        async def durable_sleep(seconds: float) -> None:
-            # Hatchet takes seconds to wake a durable task even from a zero-length sleep, which waits for nothing.
-            if seconds <= 0:
-                return
-            await durable_ctx.aio_sleep_for(timedelta(seconds=seconds))
-
         # Recorded before the run spawns anything, so a replay starts its clock at the same time. A run with a
         # `timeout=` recorded it already, to count the deadline from.
         start = _run_start_times.get(durable_ctx, {}).pop(ctx.run_id, None) or await durable_ctx.aio_now()
@@ -426,11 +419,17 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
         # back in another order than they finished, and event IDs and event handler tasks are numbered by position.
         mode = 'sequential' if _parallel_execution_mode_ctx_var.get() == 'sequential' else 'parallel_ordered_events'
         with (
-            set_agent_graph_sleep(durable_sleep),
             durable_clock(start),
             ToolManager.parallel_execution_mode(mode),
         ):
             return await super().wrap_run(ctx, handler=handler)
+
+    async def durable_sleep(self, seconds: float) -> None:
+        """Wait with a durable Hatchet sleep, which survives a replay of the durable task."""
+        # Hatchet takes seconds to wake a durable task even from a zero-length sleep, which waits for nothing.
+        if seconds <= 0:
+            return
+        await self._durable_context().aio_sleep_for(timedelta(seconds=seconds))
 
     @contextmanager
     def _tool_run_context_scope(self, ctx: RunContext[AgentDepsT]) -> Generator[RunContext[AgentDepsT]]:
