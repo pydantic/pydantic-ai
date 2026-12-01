@@ -21,18 +21,27 @@ PACKAGES = {
     'pydantic_ai_pax': 'src/pydantic_ai_pax',
 }
 # Pax is an application whose stable public Python API is its package root, `app` entry points, `commands`, `config`,
-# and the plugin authoring modules (`plugins/__init__.py`, `plugins/keys.py`, `plugins/menus.py`, `plugins/sign_in.py`).
-# Internal shell modules (`builtin_plugins/`, `cli/`, `models/`, `runtime/`, `ui/`, and loader internals) are excluded.
+# the plugin authoring modules (`plugins/__init__.py`, `plugins/keys.py`, `plugins/menus.py`, `plugins/sign_in.py`),
+# and the defining modules of symbols re-exported by `pydantic_ai_pax.plugins.__all__` (Griffe reports findings at the
+# defining file path). Internal shell modules (`builtin_plugins/`, `cli/`, `models/`, `runtime/`, other `ui/` modules,
+# and loader internals) are excluded.
 INCLUDED_PATHS: dict[str, tuple[str, ...]] = {
     'pydantic_ai_pax': (
         'pydantic_ai_pax/__init__.py',
         'pydantic_ai_pax/app.py',
         'pydantic_ai_pax/commands.py',
         'pydantic_ai_pax/config/__init__.py',
+        'pydantic_ai_pax/config/api_keys.py',
+        'pydantic_ai_pax/config/features.py',
+        'pydantic_ai_pax/mcp/tokens.py',
+        'pydantic_ai_pax/pkce.py',
         'pydantic_ai_pax/plugins/__init__.py',
         'pydantic_ai_pax/plugins/keys.py',
         'pydantic_ai_pax/plugins/menus.py',
         'pydantic_ai_pax/plugins/sign_in.py',
+        'pydantic_ai_pax/ui/prompt/line_input.py',
+        'pydantic_ai_pax/ui/rendering/spinners.py',
+        'pydantic_ai_pax/ui/rendering/status.py',
     ),
 }
 # Run from its own tool environment: `griffe` 1.x, which `prefect` accepts, installs over `griffelib`'s `griffe`

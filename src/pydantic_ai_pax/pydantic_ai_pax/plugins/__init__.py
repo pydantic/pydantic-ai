@@ -1540,6 +1540,7 @@ _HANDLERS: dict[type[HostEvent], str] = {
 }
 
 
+# Re-exported lazily to avoid import cycles (e.g. `mcp` imports `plugins`) and keep UI/keyring/HTTP modules off startup.
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     'KeyReference': ('pydantic_ai_pax.config.api_keys', 'KeyReference'),
     'OAuthSignIn': ('pydantic_ai_pax.mcp.tokens', 'OAuthSignIn'),
