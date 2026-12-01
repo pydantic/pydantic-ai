@@ -467,19 +467,22 @@ async def test_a_nested_run_on_a_durable_case_model_is_answered_and_counted() ->
 
 
 async def test_each_nested_run_request_of_a_durable_case_is_counted_under_its_own_key() -> None:
-    """A second request is numbered, so a case pins how many its calls make, and a repeated one adds a key."""
+    """A second request is numbered, so a case pins how many its calls make, and a repeated one adds a key.
+
+    The two nested requests are identical, as `BrowserUse`'s browser agent's are, so only their order tells them apart.
+    """
     REQUESTS.clear()
 
     model = one_call_per_response((('ask', {}),))
 
     async def ask() -> str:
-        first = await Agent(model).run('nested')
-        second = await Agent(model).run('nested again')
+        first = await Agent(one_call_per_response(())).run('nested')
+        second = await Agent(one_call_per_response(())).run('nested')
         return f'{first.output} {second.output}'
 
     try:
         result = await Agent(model, tools=[ask]).run(PROMPT)
-        assert (result.output, REQUESTS) == ('done', {UNPROMPTED_REQUEST: 1, f'{UNPROMPTED_REQUEST}.2': 1})
+        assert (result.output, REQUESTS) == ('done', {'model.unprompted_request': 1, 'model.unprompted_request.2': 1})
     finally:
         REQUESTS.clear()
 
