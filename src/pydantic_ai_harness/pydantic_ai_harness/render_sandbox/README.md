@@ -6,6 +6,26 @@ Run your agent's commands and file edits in an isolated [Render sandbox](https:/
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: Render Sandbox: your agent's commands run in a Render sandbox
+    accDescr: On your machine, the model calls Coder, Shell or FileSystem tools like run_command. Via ctx.workspace, RenderSandbox hands the run a Render sandbox, created on first use over the Render API with RENDER_API_KEY and RENDER_WORKSPACE_ID. Later runs reattach with the WorkspaceRef in the message history or result.workspace.ref. destroy(ref) terminates the sandbox, and Render terminates it when sandbox_timeout runs out.
+    subgraph machine["Your machine"]
+        model(["model"])
+        tools["Coder, Shell or<br/>FileSystem tools,<br/>such as run_command"]
+        ref["WorkspaceRef<br/>in the message history,<br/>result.workspace.ref"]
+        render["RenderSandbox()<br/>hands the run<br/>a Render sandbox"]:::capability
+    end
+    sandbox["Render sandbox<br/>created on first use,<br/>terminated by destroy(ref)<br/>or sandbox_timeout"]:::external
+    model <-->|"tool call, result"| tools
+    tools -->|"ctx.workspace"| render
+    ref -.->|"a later run reattaches"| render
+    render <-->|"Render API,<br/>RENDER_API_KEY"| sandbox
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Install
 
 uv:
