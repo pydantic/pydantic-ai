@@ -317,7 +317,9 @@ async def test_a_code_configured_mcp_server_beside_a_lowered_capability_stays_in
 
     server = FastMCP('docs-server', instructions='Always search the docs first.')
     root = _DelegatingCombined([MCP(local=server, id='docs'), LocalWorkspace(tmp_path, authority='none')])
-    agent = Agent(FunctionModel(model_fn, profile=INLINE), instructions='Be brief.', capabilities=[root])
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE), deps_type=type(None), instructions='Be brief.', capabilities=[root]
+    )
     with warnings.catch_warnings():
         warnings.simplefilter('error')
         result = await agent.run('hi')
