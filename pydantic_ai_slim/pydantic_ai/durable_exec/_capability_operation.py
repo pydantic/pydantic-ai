@@ -241,8 +241,11 @@ def dispatches_as_durable_operation(function: Callable[..., object]) -> bool:
     if marker is None or not isinstance(capability, AbstractCapability):
         return False
     # As `_call_durable_operation` finds it: an explicit run context argument, else the ambient one.
-    ctx: RunContext[Any] | None = next((v for v in bound_args if isinstance(v, RunContext)), None)
-    ctx = ctx or get_current_run_context()
+    ctx: RunContext[Any] | None = get_current_run_context()
+    for value in bound_args:
+        if isinstance(value, RunContext):
+            ctx = cast(RunContext[Any], value)
+            break
     return ctx is not None and durable_operation_dispatch(ctx, capability.id, marker.name) is not None
 
 
