@@ -37,6 +37,11 @@ class _LazyAsyncClient:
         self._client: AsyncClient | None = None
         self._event_loop: asyncio.AbstractEventLoop | None = None
 
+    @property
+    def kwargs(self) -> dict[str, Any]:
+        """The arguments the client is created with."""
+        return self._kwargs
+
     def get_client(self) -> AsyncClient:
         running_loop: asyncio.AbstractEventLoop | None = None
         try:
@@ -118,7 +123,7 @@ class XaiProvider(Provider[AsyncClient]):
         """
         if self._lazy_client is None:
             return None
-        metadata = self._lazy_client._kwargs.get('metadata') or ()
+        metadata = self._lazy_client.kwargs.get('metadata') or ()
         other_metadata = tuple((name, value) for name, value in metadata if name.lower() != _CACHE_KEY_METADATA)
         if derived and len(other_metadata) < len(metadata):
             return None
@@ -127,7 +132,7 @@ class XaiProvider(Provider[AsyncClient]):
             clients.move_to_end(key)
         else:
             client = clients[key] = _LazyAsyncClient(
-                **{**self._lazy_client._kwargs, 'metadata': (*other_metadata, (_CACHE_KEY_METADATA, key))}
+                **{**self._lazy_client.kwargs, 'metadata': (*other_metadata, (_CACHE_KEY_METADATA, key))}
             )
             if len(clients) > _MAX_CACHE_KEY_CLIENTS:
                 clients.popitem(last=False)

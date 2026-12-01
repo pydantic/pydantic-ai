@@ -10,10 +10,9 @@ import re
 import weakref
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import TypedDict
 
 import pytest
-from typing_extensions import Unpack
+from typing_extensions import TypedDict, Unpack
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import NativeTool
@@ -269,7 +268,7 @@ async def test_preconfigured_client_sends_no_key(allow_model_requests: None):
     assert sent == [(), ()]
 
 
-class OtherProvider(Provider[AsyncClient]):
+class OtherProvider(Provider['AsyncClient']):
     """A provider for `XaiModel` other than `XaiProvider`."""
 
     def __init__(self, client: AsyncClient) -> None:
@@ -321,4 +320,4 @@ async def test_keyed_clients_are_reused_and_evicted(clients: Clients, monkeypatc
     assert evicted() is None
     assert client_for('a') is a
     assert client_for('c') is c
-    assert [kwargs['metadata'] for kwargs in clients.created] == [((CONV_ID, key),) for key in 'abc']
+    assert [kwargs.get('metadata') for kwargs in clients.created] == [((CONV_ID, key),) for key in 'abc']
