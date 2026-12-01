@@ -827,6 +827,8 @@ def test_call_tool_result_carries_every_tool_manager_control_flow_exception() ->
                 'model_name': None,
                 'model_id': None,
                 'timestamp': '2020-01-01T00:00:00Z',
+                'request_timestamp': None,
+                'duration': None,
                 'kind': 'response',
                 'provider_name': None,
                 'provider_url': None,

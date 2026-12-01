@@ -7451,6 +7451,8 @@ def test_azure_prompt_filter_error(allow_model_requests: None) -> None:
                 'model_name': 'gpt-5-mini',
                 'model_id': 'azure:gpt-5-mini',
                 'timestamp': IsStr(),
+                'request_timestamp': IsStr(),
+                'duration': IsStr(),
                 'kind': 'response',
                 'provider_name': 'azure',
                 'provider_url': None,
