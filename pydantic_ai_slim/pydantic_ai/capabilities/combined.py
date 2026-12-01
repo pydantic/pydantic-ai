@@ -301,6 +301,12 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             for capability in self._dispatch
         )
 
+    async def _hands_streamed_deferred_calls_to_handlers(self, ctx: RunContext[AgentDepsT]) -> bool:
+        for capability in self._dispatch:
+            if not await capability._hands_streamed_deferred_calls_to_handlers(ctx):
+                return False
+        return True
+
     @property
     def _can_supply_model(self) -> bool:
         return any(c.defer_loading is not True and c._can_supply_model for c in self._dispatch)

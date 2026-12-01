@@ -545,6 +545,14 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return type(self).handle_deferred_tool_calls is not AbstractCapability.handle_deferred_tool_calls
 
+    async def _hands_streamed_deferred_calls_to_handlers(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether `run_stream()` may give a deferred tool call it streamed to the handlers instead of ending the run on it.
+
+        Asked only when a handler can run. A durability capability answers `False` for a run its engine recorded
+        while `run_stream()` ended there, so the run replays as recorded.
+        """
+        return True
+
     @property
     def has_wrap_run_event_stream(self) -> bool:
         """Whether this capability (or any sub-capability) overrides wrap_run_event_stream."""
