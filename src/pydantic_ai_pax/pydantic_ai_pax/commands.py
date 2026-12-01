@@ -3,10 +3,11 @@
 import json
 import re
 import shlex
-from collections.abc import Awaitable, Callable, Iterable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 from pydantic import JsonValue, TypeAdapter
 from termflow.tui.completion import (
@@ -69,6 +70,34 @@ def expand_bare_command(text: str) -> str:
     return '/clear' if text.strip().lower() == 'clear' else text
 
 
+SubcommandHandler = Callable[[], str | Awaitable[str]]
+"""Handler for one subcommand (or the bare command) in `Command.subcommands`."""
+
+
+def _dispatch_subcommand(
+    args: list[str],
+    *,
+    table: Mapping[str, SubcommandHandler],
+    default: SubcommandHandler | None,
+    usage: str,
+) -> str | Awaitable[str]:
+    if not args:
+        if default is None:
+            raise ValueError(usage)
+        return default()
+    if len(args) == 1 and args[0] in table:
+        return table[args[0]]()
+    raise ValueError(usage)
+
+
+def _complete_subcommand(args: list[str], *, names: tuple[str, ...]) -> tuple[str, ...]:
+    if not args:
+        return names
+    if len(args) == 1:
+        return tuple(sub for sub in names if sub.startswith(args[0]))
+    return ()
+
+
 @dataclass(frozen=True, kw_only=True)
 class Command:
     """A command available to both dispatch and autocomplete."""
@@ -117,6 +146,53 @@ class Command:
     web UI shows this one in the page instead, so its edits must save and apply as the command's do.
     Built each time it is shown.
     """
+
+    @classmethod
+    def subcommands(
+        cls,
+        name: str,
+        description: str,
+        handlers: Mapping[str, SubcommandHandler],
+        *,
+        default: str | SubcommandHandler | None = None,
+        usage: str | None = None,
+        available: Callable[[], bool] = lambda: True,
+        during_turn: bool = False,
+        args_during_turn: bool = False,
+        during_turn_subcommands: tuple[str, ...] = (),
+        live: bool = False,
+        overridable: bool = False,
+        menu: 'Callable[[], SettingsMenu] | None' = None,
+    ) -> Self:
+        """Build a command that dispatches single-word subcommands with completion and a usage error.
+
+        `handlers` maps each subcommand name to a zero-argument sync or async handler. When `default`
+        is a subcommand name, bare `/NAME` runs that handler; when it is a callable, bare `/NAME` runs
+        it; when `None`, bare `/NAME` raises `ValueError` with the usage line.
+        """
+        table = dict(handlers)
+        if not table:
+            raise ValueError('Command.subcommands requires at least one subcommand.')
+        if isinstance(default, str) and default not in table:
+            raise ValueError(f'Unknown default subcommand {default!r}.')
+        names = tuple(table)
+        default_handler = table[default] if isinstance(default, str) else default
+        joined = ' | '.join(names)
+        default_usage = f'Usage: /{name} [{joined}]' if default_handler is not None else f'Usage: /{name} <{joined}>'
+        usage_text = default_usage if usage is None else usage
+        return cls(
+            name=name,
+            description=description,
+            handler=partial(_dispatch_subcommand, table=table, default=default_handler, usage=usage_text),
+            complete=partial(_complete_subcommand, names=names),
+            available=available,
+            during_turn=during_turn,
+            args_during_turn=args_during_turn,
+            during_turn_subcommands=during_turn_subcommands,
+            live=live,
+            overridable=overridable,
+            menu=menu,
+        )
 
 
 class Commands(Completer):

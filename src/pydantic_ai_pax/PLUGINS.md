@@ -3000,6 +3000,14 @@ named after something the user names, such as a skill, sets `overridable=True`:
 it gives way to any other command with its name, registered before or after it,
 and Pax prints one line saying which command is hidden.
 
+For a command with fixed single-word subcommands, `Command.subcommands(name, description, handlers, *, default=None, usage=None, ...)`
+builds the handler, Tab completion, and usage error from a mapping of subcommand
+names to zero-argument sync or async callables. Pass `default='status'` to run
+that subcommand on a bare `/NAME`, a callable to run it on bare `/NAME` (such as
+`self.configure`), or `None` to show the usage line. Other `Command` options such
+as `during_turn`, `args_during_turn`, `available`, `live`, `overridable`, and
+`menu` pass through as keyword arguments.
+
 A command whose bare form opens a menu can declare `menu=`, a zero-argument callable
 returning a `SettingsMenu` (see
 [Offer a settings menu](#offer-a-settings-menu-def-settings_menuself)) over what the
@@ -3632,6 +3640,16 @@ example. A `configure` menu of your own passes `TerminalDialogs()` from
 `pydantic_ai_pax.ui.menus.dialogs` and calls it through `plugin_keys.on_loop` from
 the menu's worker thread.
 
+When a plugin keeps its chosen key name in Pax's credential store rather than in
+plugin settings, `pydantic_ai_pax.plugins.keys.KeySlot(account, *, default_name, service, setup)`
+wraps that slot in the shape `/keys` checks before renaming: `.load()` reads the
+saved `KeyReference | None`, `.resolve()` resolves its current value (failing
+closed with `UserError` if deleted from `/keys`), `.save(ref)` saves a reference
+under the `/keys` lock, `.clear()` forgets the reference without touching `/keys`,
+`await .choose(dialogs)` runs `choose_key` and saves the picked reference, and
+`.note()` returns a short status string for a settings menu `FieldRow` (empty when
+unset or present in `/keys`, or noting a missing, invalid, or unreadable key).
+
 ### Sign in only when the user asks: `plugins.sign_in`
 
 Pax waits for every plugin to load before the first prompt, and a prompt waits
@@ -3646,7 +3664,9 @@ menu or a command, and runs use only what is already stored.
   the one for an MCP server with OAuth (FastMCP's flow, with tokens in the keyring
   as `/mcp` keeps them). Its `client()` builds a run's connection, which uses and
   refreshes the stored tokens and raises `SignInRequiredError` instead of opening a
-  browser.
+  browser. `await method.is_signed_in()` checks `signed_in()` off the event loop,
+  and `method.for_run(build)` returns a per-run capability function that returns
+  `None` while signed out and `build(method.client())` once signed in.
 - `await sign_in_now(method, dialogs)` signs in behind a waiting screen that shows
   what `sign_in` passes to `show` (a link, a code). Esc cancels it. It returns the
   message to show: signed in, cancelled, or why it failed. Pass the `Dialogs` your
@@ -3746,6 +3766,10 @@ session has its own directory. Resolve a relative path against `host.workspace`,
 and start a subprocess with `cwd=host.workspace`. A host built outside the shell,
 such as in a test, has the current directory, unless it was built with
 `workspace=`, a function returning another.
+
+`host.warn(message)` and `host.info(message)` print a themed warning or
+informational notice to `host.console` with Rich markup disabled, so untrusted
+text such as exception messages cannot inject markup tags.
 
 `host.status` is the footer's state: `context_tokens` and `context_window`
 render as compact used/max, such as `128k/1m`; `None` renders as `?`. Only set

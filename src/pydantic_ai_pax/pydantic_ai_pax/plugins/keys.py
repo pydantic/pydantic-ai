@@ -7,12 +7,24 @@ Browser sign-ins go through `pydantic_ai_pax.plugins.sign_in`.
 import asyncio
 import concurrent.futures
 from collections.abc import Callable, Coroutine
+from dataclasses import dataclass, field
 from functools import partial
 from typing import TypeVar
 
 from anyio import to_thread
+from pydantic import BaseModel, ValidationError
 
-from pydantic_ai_pax.config.api_keys import KeyExistsError, KeyReference, load_keys, save_key
+from pydantic_ai.exceptions import UserError
+from pydantic_ai_pax.config.api_keys import (
+    KeyExistsError,
+    KeyReference,
+    forget_connection,
+    load_keys,
+    resolve_key,
+    save_key,
+    save_key_connection,
+)
+from pydantic_ai_pax.config.credential_store import load_codex_credentials
 from pydantic_ai_pax.pkce import PKCESignIn, finish_write
 from pydantic_ai_pax.plugins.menus import Dialogs, Option
 from pydantic_ai_pax.plugins.sign_in import wait_for_sign_in
@@ -23,6 +35,83 @@ ResultT = TypeVar('ResultT')
 
 _ENTER = 'enter'
 """The picker's "type a new one" choice; saved key names are upper case, so none can be this."""
+
+
+class _SavedKeyRef(BaseModel):
+    """The credential-store JSON shape `api_keys.key_users` expects: `{"token": {"name": "..."}}`."""
+
+    token: KeyReference
+
+
+@dataclass(frozen=True)
+class KeySlot:
+    """One plugin's named `/keys` reference in the credential store, never the secret itself.
+
+    Stores `{"token": {"name": "..."}}` under `account` in the shape `api_keys.key_users` reads,
+    so `/keys` refuses to rename a key while the plugin uses it.
+    """
+
+    account: str
+    default_name: str = field(kw_only=True)
+    service: str = field(kw_only=True)
+    setup: str = field(kw_only=True)
+
+    def load(self) -> KeyReference | None:
+        """The saved `/keys` reference, or `None` when none has been chosen. Blocking."""
+        raw = load_codex_credentials(account=self.account)
+        if raw is None:
+            return None
+        try:
+            return _SavedKeyRef.model_validate_json(raw).token
+        except ValidationError:
+            raise UserError(f'The saved {self.service} key choice is invalid. {self.setup}') from None
+
+    def resolve(self) -> str | None:
+        """Resolve the saved key's current value, or `None` when no key is chosen.
+
+        Fails closed with `UserError` when the referenced key was deleted from `/keys`. Blocking.
+        """
+        reference = self.load()
+        if reference is None:
+            return None
+        return resolve_key(token=reference)
+
+    def save(self, ref: KeyReference) -> None:
+        """Remember `ref` in the credential store under the `/keys` lock so it cannot race a rename. Blocking."""
+        save_key_connection(account=self.account, token=ref, value=_SavedKeyRef(token=ref).model_dump_json())
+
+    def clear(self) -> None:
+        """Forget the saved key reference; the key itself stays in `/keys`. Blocking."""
+        forget_connection(account=self.account)
+
+    async def choose(
+        self,
+        dialogs: Dialogs,
+        *,
+        label: str | None = None,
+        check: Callable[[str], None] = lambda value: None,
+    ) -> KeyReference | None:
+        """Pick a saved key or enter a new masked one, save the reference, and return it; `None` means cancelled."""
+        prompt_label = label or f'{self.service} API key (saved in /keys as {self.default_name})'
+        reference = await choose_key(name=self.default_name, label=prompt_label, dialogs=dialogs, check=check)
+        if reference is None:
+            return None
+        await to_thread.run_sync(self.save, reference, abandon_on_cancel=True)
+        return reference
+
+    def note(self) -> str:
+        """Short status note for a settings menu `FieldRow`: empty when unset or present in `/keys`. Blocking."""
+        try:
+            reference = self.load()
+        except UserError:
+            return 'invalid; choose again'
+        if reference is None:
+            return ''
+        try:
+            keys = load_keys()
+        except UserError:
+            return '/keys is unreadable'
+        return '' if reference.name in keys else 'missing from /keys'
 
 
 async def choose_key(

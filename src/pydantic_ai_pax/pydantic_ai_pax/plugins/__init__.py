@@ -35,6 +35,7 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.plugin_requirements import Requirements, declared_requirements
 from pydantic_ai_pax.models import CLAI_PROVIDERS, LOGIN_ALIASES, LOGINS
 from pydantic_ai_pax.plugins.menus import SettingsMenu
+from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.spinners import Spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusSegment
 
@@ -1014,6 +1015,14 @@ class PluginHost(Generic[DepsT]):
         loaded it (once that one has closed, the oldest live session). Its other attributes, such as
         `conversation` and `status`, always name the session that loaded it.
         """
+
+    def warn(self, message: str) -> None:
+        """Print a warning to `console`, with Rich markup disabled so untrusted text is safe."""
+        self.console.print(message, style=theme.color(theme.WARNING), markup=False)
+
+    def info(self, message: str) -> None:
+        """Print an informational notice to `console`, with Rich markup disabled so untrusted text is safe."""
+        self.console.print(message, style=theme.color(theme.INFO), markup=False)
 
     async def resolve_model(self, name: str) -> Model | str:
         """Resolve a model ID, saved chain, or account through the session's providers.

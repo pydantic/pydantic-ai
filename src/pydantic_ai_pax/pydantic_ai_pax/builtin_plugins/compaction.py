@@ -55,7 +55,6 @@ from pydantic_ai_pax.runtime import agent_instrumentation
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import require_terminal
-from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import Status
 
 
@@ -402,9 +401,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         try:
             judge = await decision_model(self.host)
         except UserError as exc:  # Compaction keeps working without relevance compaction.
-            self.host.console.print(
-                f'Relevance compaction is off: {exc}', style=theme.color(theme.WARNING), markup=False
-            )
+            self.host.warn(f'Relevance compaction is off: {exc}')
             return
         if judge is not None:
             self.chain = build_chain(self.settings, judge=judge)

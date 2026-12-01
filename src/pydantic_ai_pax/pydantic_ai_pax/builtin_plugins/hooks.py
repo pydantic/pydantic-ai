@@ -30,7 +30,6 @@ from pydantic_ai_pax.config.settings_store import SettingsStore, file_sha256
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime import agent_instrumentation
 from pydantic_ai_pax.runtime.processes import kill_process_tree
-from pydantic_ai_pax.ui.rendering import theme
 
 BLOCK = 2
 """The exit code with which a `before_tool` command stops the call; the model gets its stderr as the result."""
@@ -289,7 +288,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
             headline = f'{event} hook failed'
             message = f'{headline}: {shown}: {done.stderr}'
         span.set_status(StatusCode.ERROR, message if content else headline)
-        self.host.console.print(message, style=theme.color(theme.WARNING), markup=False)
+        self.host.warn(message)
         self.host.console.print()
 
 

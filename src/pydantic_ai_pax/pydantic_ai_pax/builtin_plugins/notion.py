@@ -13,7 +13,6 @@ chosen key instead. The sign-in runs only from that menu or `/notion login`, nev
 """
 
 from collections.abc import Sequence
-from functools import partial
 from typing import Generic, Literal
 
 import anyio
@@ -24,21 +23,18 @@ from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness.notion import Notion
 from pydantic_ai_pax.commands import Command
-from pydantic_ai_pax.config.api_keys import KeyReference, resolve_key, save_key_connection
-from pydantic_ai_pax.config.credential_store import delete_credentials, load_codex_credentials
+from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
-from pydantic_ai_pax.plugins.keys import choose_key
+from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import (
-    SUBCOMMANDS,
-    run_subcommand,
     sign_in_now,
     sign_out_now,
+    status as sign_in_status,
     warn_if_signed_out,
 )
 from pydantic_ai_pax.ui.menus.field_menu import first_error
-from pydantic_ai_pax.ui.rendering import theme
 
 NOTION_MCP_URL = 'https://mcp.notion.com/mcp'
 KEY_NAME = 'NOTION_API_KEY'
@@ -71,24 +67,17 @@ class NotionSettings(BaseModel):
         return 'oauth' if value is None else value
 
 
-class _Selection(BaseModel):
-    token: KeyReference
+_KEY_SLOT = KeySlot(ACCOUNT, default_name=KEY_NAME, service='Notion', setup=SETUP)
 
 
 def selected_key() -> KeyReference | None:
     """The key chosen in the settings menu, or `None`. Only the name is stored."""
-    raw = load_codex_credentials(account=ACCOUNT)
-    if raw is None:
-        return None
-    try:
-        return _Selection.model_validate_json(raw).token
-    except ValidationError:
-        raise UserError(f'The saved Notion key selection is invalid. {SETUP}') from None
+    return _KEY_SLOT.load()
 
 
 def select_key(reference: KeyReference) -> None:
     """Remember `reference` as Notion's key, under the `/keys` lock so it cannot race a rename."""
-    save_key_connection(account=ACCOUNT, token=reference, value=_Selection(token=reference).model_dump_json())
+    _KEY_SLOT.save(reference)
 
 
 class NotionPlugin(Plugin[NotionSettings, DepsT]):
@@ -99,12 +88,12 @@ class NotionPlugin(Plugin[NotionSettings, DepsT]):
 
     def get_commands(self) -> Sequence[Command]:
         return (
-            Command(
-                name='notion',
-                description='Sign in to Notion in the browser, sign out, or show how it connects '
-                '(/notion login|logout|status).',
-                handler=self._command,
-                complete=lambda args: SUBCOMMANDS if len(args) <= 1 else (),
+            Command.subcommands(
+                'notion',
+                'Sign in to Notion in the browser, sign out, or show how it connects (/notion login|logout|status).',
+                {'login': lambda: sign_in_now(SIGN_IN), 'logout': self._logout, 'status': self._status},
+                default='status',
+                usage='Usage: /notion [login | logout | status] (settings and the key: /plugins configure notion)',
             ),
         )
 
@@ -122,17 +111,14 @@ class NotionPlugin(Plugin[NotionSettings, DepsT]):
         except UserError:
             return  # Each run reports the invalid selection.
         if reference is None:
-            self.host.console.print(
-                f'Notion has no key selected, so runs fail. {SETUP}', style=theme.color(theme.WARNING), markup=False
-            )
+            self.host.warn(f'Notion has no key selected, so runs fail. {SETUP}')
 
     async def _connect(self, _: RunContext[DepsT]) -> Notion[DepsT] | None:
         settings = self.settings
         if settings.auth == 'key':
-            reference = await anyio.to_thread.run_sync(selected_key, abandon_on_cancel=True)
-            if reference is None:
+            token = await anyio.to_thread.run_sync(_KEY_SLOT.resolve, abandon_on_cancel=True)
+            if token is None:
                 raise UserError(f'No Notion key is selected. {SETUP}')
-            token = await anyio.to_thread.run_sync(partial(resolve_key, token=reference), abandon_on_cancel=True)
             return Notion[DepsT](
                 defer_loading=True,
                 auth=token,
@@ -140,7 +126,7 @@ class NotionPlugin(Plugin[NotionSettings, DepsT]):
                 include_instructions=settings.include_instructions,
             )
         # Checked per run, so signing in from the menu or `/notion login` applies to the next prompt.
-        if not await anyio.to_thread.run_sync(SIGN_IN.signed_in, abandon_on_cancel=True):
+        if not await SIGN_IN.is_signed_in():
             return None
         return Notion[DepsT](
             defer_loading=True,
@@ -149,21 +135,17 @@ class NotionPlugin(Plugin[NotionSettings, DepsT]):
             include_instructions=settings.include_instructions,
         )
 
-    async def _command(self, args: list[str]) -> str:
-        if args == ['logout']:
-            await anyio.to_thread.run_sync(partial(delete_credentials, account=ACCOUNT), abandon_on_cancel=True)
-            return f'{await sign_out_now(SIGN_IN)} Cleared the selected key; the key itself stays in /keys.'
-        if args in ([], ['status']) and self.settings.auth == 'key':
+    async def _logout(self) -> str:
+        await anyio.to_thread.run_sync(_KEY_SLOT.clear, abandon_on_cancel=True)
+        return f'{await sign_out_now(SIGN_IN)} Cleared the selected key; the key itself stays in /keys.'
+
+    async def _status(self) -> str:
+        if self.settings.auth == 'key':
             reference = await anyio.to_thread.run_sync(selected_key, abandon_on_cancel=True)
             if reference is None:
                 return f'No Notion key is selected. {SETUP}'
             return f'Notion connects with {reference.name} from /keys.'
-        message = await run_subcommand(SIGN_IN, args)
-        if message is None:
-            raise ValueError(
-                'Usage: /notion [login | logout | status] (settings and the key: /plugins configure notion)'
-            )
-        return message
+        return await anyio.to_thread.run_sync(sign_in_status, SIGN_IN, abandon_on_cancel=True)
 
 
 _KEY = FieldRow(
@@ -257,7 +239,7 @@ class NotionSource(Generic[DepsT]):
     def reset(self, row: FieldRow) -> str:
         """Restore one option's default, or forget the chosen key (the key itself stays in `/keys`)."""
         if row.key == 'key':
-            delete_credentials(account=ACCOUNT)
+            _KEY_SLOT.clear()
             if self.settings.auth == 'key':
                 self.apply(_AUTH, 'oauth')
             return 'Notion no longer uses a saved key and uses the browser sign-in. The key itself stays in /keys.'
@@ -268,10 +250,9 @@ class NotionSource(Generic[DepsT]):
 
     async def pick_key(self, dialogs: Dialogs) -> list[str]:
         """The Key row: pick a saved key or save a new one in `/keys`, then switch Sign-in to key only."""
-        reference = await choose_key(name=KEY_NAME, label=KEY_LABEL, dialogs=dialogs)
+        reference = await _KEY_SLOT.choose(dialogs, label=KEY_LABEL)
         if reference is None:
             return []
-        await anyio.to_thread.run_sync(select_key, reference)
         messages = [f'Notion uses the saved key {reference.name}. Manage it in /keys.']
         # A chosen key is used only with key-only sign-in, so choosing one switches to it.
         if not await anyio.to_thread.run_sync(self._uses_key):
@@ -289,7 +270,7 @@ class NotionSource(Generic[DepsT]):
         if picked is None:
             return []
         saved = await anyio.to_thread.run_sync(self.apply, _AUTH, picked)
-        if picked != 'oauth' or await anyio.to_thread.run_sync(SIGN_IN.signed_in):
+        if picked != 'oauth' or await SIGN_IN.is_signed_in():
             return [saved]
         return [saved, await sign_in_now(SIGN_IN, dialogs)]
 

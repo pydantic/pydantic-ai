@@ -33,11 +33,10 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.ordinal import Ordinal
 from pydantic_ai_pax.commands import Command
-from pydantic_ai_pax.config.api_keys import KeyReference, load_keys, resolve_key, save_key_connection
-from pydantic_ai_pax.config.credential_store import delete_credentials, load_codex_credentials
+from pydantic_ai_pax.config.api_keys import KeyReference, load_keys, resolve_key
 from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
-from pydantic_ai_pax.plugins.keys import choose_key
+from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import (
     SUBCOMMANDS,
@@ -47,7 +46,6 @@ from pydantic_ai_pax.plugins.sign_in import (
     warn_if_signed_out,
 )
 from pydantic_ai_pax.ui.menus.field_menu import first_error
-from pydantic_ai_pax.ui.rendering import theme
 
 URL = 'https://app.tryordinal.com/mcp'
 """Harness `Ordinal`'s endpoint, which this plugin needs to build its own signed-in client."""
@@ -82,21 +80,12 @@ class OrdinalSettings(BaseModel):
         return 'browser' if value == 'auto' else value
 
 
-class KeyChoice(BaseModel):
-    """The `/keys` entry Ordinal uses, by name. `key_users` reads this so `/keys` cannot rename it away."""
-
-    token: KeyReference
+_KEY_SLOT = KeySlot(KEY_ACCOUNT, default_name=KEY_NAME, service='Ordinal', setup=SETUP)
 
 
 def saved_key() -> KeyReference | None:
     """The `/keys` entry chosen for Ordinal, or `None` when there is none."""
-    raw = load_codex_credentials(account=KEY_ACCOUNT)
-    if raw is None:
-        return None
-    try:
-        return KeyChoice.model_validate_json(raw).token
-    except ValidationError:
-        raise UserError(f'The saved Ordinal key choice is invalid. {SETUP}') from None
+    return _KEY_SLOT.load()
 
 
 def source(method: SignIn) -> KeyReference | Literal['environment', 'browser', 'none']:
@@ -139,7 +128,7 @@ class OrdinalAuth(Generic[DepsT]):
                 return Ordinal[DepsT](defer_loading=True, include_instructions=instructions)
             case 'browser':
                 # Each run builds its own client from the stored tokens, so a sign-out reaches the next run.
-                if not await to_thread.run_sync(SIGN_IN.signed_in, abandon_on_cancel=True):
+                if not await SIGN_IN.is_signed_in():
                     return None
                 return Ordinal[DepsT](defer_loading=True, client=SIGN_IN.client(), include_instructions=instructions)
             case 'none':  # pragma: no branch -- the cases cover every `source` result.
@@ -173,15 +162,14 @@ class OrdinalPlugin(Plugin[OrdinalSettings, DepsT]):
         return SettingsMenu(source=source, actions={METHOD.key: source.pick_method, KEY.key: source.pick_key})
 
     async def on_session_start(self, event: SessionStart) -> None:
-        console = self.host.console
         try:
             method = await to_thread.run_sync(source, self.settings.sign_in, abandon_on_cancel=True)
         except UserError as exc:
             # Loading anyway keeps the menu available to choose again; runs fail closed meanwhile.
-            console.print(str(exc), style=theme.color(theme.WARNING), markup=False)
+            self.host.warn(str(exc))
             return
         if method == 'browser':
-            await warn_if_signed_out(SIGN_IN, console)
+            await warn_if_signed_out(SIGN_IN, self.host.console)
 
     async def _command(self, args: list[str]) -> str:
         if args in ([], ['status']):
@@ -284,7 +272,7 @@ class OrdinalSource(Generic[DepsT]):
     def reset(self, row: FieldRow) -> str:
         """Restore an option's default, or stop using the `/keys` entry."""
         if row.key == KEY.key:
-            delete_credentials(account=KEY_ACCOUNT)
+            _KEY_SLOT.clear()
             return 'Ordinal uses no /keys entry.'
         data = self.settings.model_dump()
         del data[row.key]
@@ -305,26 +293,20 @@ class OrdinalSource(Generic[DepsT]):
         if picked is None:
             return []
         saved = await to_thread.run_sync(self.apply, METHOD, picked)
-        if picked != 'browser' or await to_thread.run_sync(SIGN_IN.signed_in):
+        if picked != 'browser' or await SIGN_IN.is_signed_in():
             return [saved]
         return [saved, await sign_in_now(SIGN_IN, dialogs)]
 
     async def pick_key(self, dialogs: Dialogs) -> list[str]:
         """The `/keys` entry row: pick a saved key or save a new one in `/keys`, then switch Sign-in to the key."""
-        reference = await choose_key(name=KEY_NAME, label=KEY_LABEL, dialogs=dialogs)
+        reference = await _KEY_SLOT.choose(dialogs, label=KEY_LABEL)
         if reference is None:
             return []
-        await to_thread.run_sync(self._choose, reference)
         messages = [f'Ordinal uses {reference.name} from /keys. Manage it there.']
         # A chosen key is used only with the key sign-in, so choosing one switches to it.
         if await to_thread.run_sync(self._switch_to_key):
             messages.append(f'Saved {METHOD.label}: {METHOD.display("key")}.')
         return messages
-
-    @staticmethod
-    def _choose(reference: KeyReference) -> None:
-        """Keep the key's name, never its value, in the credential store."""
-        save_key_connection(account=KEY_ACCOUNT, token=reference, value=KeyChoice(token=reference).model_dump_json())
 
     def _switch_to_key(self) -> bool:
         """Use the chosen key for runs; whether that changed the setting."""

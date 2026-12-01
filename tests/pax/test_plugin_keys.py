@@ -8,9 +8,11 @@ from pydantic import SecretStr
 from termflow.tui.menu import Menu, MenuResult
 from termflow.tui.textinput import TextInput, TextInputResult
 
+from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference
-from pydantic_ai_pax.plugins.keys import choose_key, on_loop
+from pydantic_ai_pax.config.credential_store import save_codex_credentials
+from pydantic_ai_pax.plugins.keys import KeySlot, choose_key, on_loop
 from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.field_menu import Runners
@@ -188,3 +190,41 @@ async def test_the_flows_result_is_returned() -> None:
         return 'done'
 
     assert await to_thread.run_sync(on_loop, answered, asyncio.get_running_loop()) == 'done'
+
+
+async def test_key_slot_lifecycle_and_notes() -> None:
+    slot = KeySlot('demo-slot', default_name='DEMO_TOKEN', service='Demo', setup='Run /demo setup.')
+    assert slot.load() is None
+    assert slot.resolve() is None
+    assert slot.note() == ''
+
+    # Cancelled choose saves nothing.
+    assert await slot.choose(ScriptedDialogs([Back()])) is None
+    assert slot.load() is None
+
+    # Choosing saves both the secret in `/keys` and the reference in the slot.
+    picked = await slot.choose(ScriptedDialogs([Type(text='secret-value')]))
+    assert picked == KeyReference(name='DEMO_TOKEN')
+    assert slot.load() == KeyReference(name='DEMO_TOKEN')
+    assert slot.resolve() == 'secret-value'
+    assert slot.note() == ''
+
+    # Deleting the key from `/keys` makes resolve fail closed and note report missing.
+    api_keys.delete_key(name='DEMO_TOKEN')
+    assert slot.note() == 'missing from /keys'
+    with pytest.raises(UserError, match='DEMO_TOKEN is missing'):
+        slot.resolve()
+
+    # Corrupt `/keys` bundle is reported by `note()` without raising.
+    save_codex_credentials(account='api-keys', value='not-json')
+    assert slot.note() == '/keys is unreadable'
+
+    # Clearing removes only the slot reference.
+    slot.clear()
+    assert slot.load() is None
+
+    # Corrupt slot payload raises `UserError` on `load()` and reports invalid in `note()`.
+    save_codex_credentials(account='demo-slot', value='{"token": "inline-secret"}')
+    assert slot.note() == 'invalid; choose again'
+    with pytest.raises(UserError, match=r'The saved Demo key choice is invalid\. Run /demo setup\.'):
+        slot.load()

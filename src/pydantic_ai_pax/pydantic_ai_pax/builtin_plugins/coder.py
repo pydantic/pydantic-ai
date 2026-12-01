@@ -46,7 +46,6 @@ from pydantic_ai_pax.runtime.session import ModelDefaults, SessionModels, resolv
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.tasks import REVIEW_AGENT_NAME, review_workspace
 from pydantic_ai_pax.ui.menus.field_menu import first_error
-from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
@@ -540,7 +539,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
 
     async def on_session_start(self, event: SessionStart) -> None:
         for notice in self._skill_notices:
-            self.host.console.print(terminal_text(notice), style=theme.color(theme.WARNING), markup=False)
+            self.host.warn(terminal_text(notice))
 
     def settings_menu(self) -> SettingsMenu:
         source = CoderSource(self.host)

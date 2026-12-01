@@ -276,7 +276,7 @@ class TestKeyAction:
         async def deleted(**_: object) -> api_keys.KeyReference:
             return api_keys.KeyReference(name='GONE')
 
-        monkeypatch.setattr(pylon, 'choose_key', deleted)
+        monkeypatch.setattr('pydantic_ai_pax.plugins.keys.choose_key', deleted)
         [message] = await pylon.pick_key(ScriptedDialogs([]))
         assert message.startswith('The selected API key no longer exists.')
         assert pylon.saved_key() is None

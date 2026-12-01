@@ -156,18 +156,15 @@ async def run_subcommand(method: SignInMethod, args: list[str], dialogs: Dialogs
 
 def sign_in_command(name: str, method: SignInMethod) -> Command:
     """`/NAME [login | logout | status]`, for a plugin whose command does nothing else."""
-
-    async def handle(args: list[str]) -> str:
-        message = await run_subcommand(method, args)
-        if message is None:
-            raise ValueError(f'Usage: /{name} [login | logout | status]')
-        return message
-
-    return Command(
-        name=name,
-        description=f'Sign in to {method.service} in the browser, sign out, or show the sign-in (/{name} login|logout).',
-        handler=handle,
-        complete=lambda args: SUBCOMMANDS if len(args) <= 1 else (),
+    return Command.subcommands(
+        name,
+        f'Sign in to {method.service} in the browser, sign out, or show the sign-in (/{name} login|logout).',
+        {
+            'login': lambda: sign_in_now(method),
+            'logout': lambda: sign_out_now(method),
+            'status': lambda: to_thread.run_sync(status, method, abandon_on_cancel=True),
+        },
+        default='status',
     )
 
 
