@@ -6,7 +6,7 @@ What every session shares, the declarations, the change lock, and process-scoped
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -210,6 +210,7 @@ class SessionPlugins(Generic[DepsT]):
         resolve_model: Callable[[str], Awaitable[Model | str]] | None = None,
         model_settings: Callable[[str], ModelSettings | None] | None = None,
         composer: ComposerAnswerer | None = None,
+        settings_overrides: Mapping[str, Mapping[str, JsonValue]] | None = None,
     ) -> None:
         """Join `process`, the plugins every live session of this Pax shares.
 
@@ -251,6 +252,9 @@ class SessionPlugins(Generic[DepsT]):
         self._resolve_model = resolve_model
         self._model_settings = model_settings
         self._composer = composer
+        self._settings_overrides: dict[str, dict[str, JsonValue]] = {
+            name: dict(values) for name, values in (settings_overrides or {}).items()
+        }
         self._project = canonical_plugin_declarations(project)
         self._entries: dict[str, PluginEntry[DepsT]] = {}
         self._loaded: dict[str, LoadedPlugin[DepsT]] = {}
@@ -632,24 +636,31 @@ class SessionPlugins(Generic[DepsT]):
         if self.holds(name, loaded):
             self._drop(self._entries[name])
 
+    def _with_override(self, name: str, declaration: PluginSettings) -> PluginSettings:
+        """Apply any host-level per-plugin settings override without mutating saved declarations."""
+        if (override := self._settings_overrides.get(name)) is None:
+            return declaration
+        return declaration.model_copy(update={'settings': {**declaration.settings, **override}})
+
     def _applied(self, entry: PluginEntry[DepsT]) -> tuple[PluginSettings, str | None]:
         """The declaration to load, without saved settings that need features this build lacks, and the notice.
 
         A dropped setting takes the shipped declaration's value, else the plugin's own default. Shipped
         and staged declarations are this build's own or the user's just now, so they are taken as they are.
+        Host-level `settings_overrides` merge last, after feature requirements are applied.
         """
         saved = entry.declaration
         if entry.name in self._process.staged or entry.shipped or not saved.settings:
-            return saved, None
+            return self._with_override(entry.name, saved), None
         shipped = self._project.get(entry.name) or self._process.builtin.get(entry.name)
         defaults = shipped.settings if shipped is not None and shipped.factory == saved.factory else {}
         requirements = stored_requirements(self._process.store.plugin_requirements(entry.name), saved.settings)
         applied = apply_requirements(saved.settings, requirements, defaults=defaults)
         if not applied.ignored:
-            return saved, None
+            return self._with_override(entry.name, saved), None
         # Validated again so the declaration's own defaults, such as `Coder`'s `sub_agents`, apply.
         declaration = PluginSettings.model_validate({**saved.model_dump(), 'settings': applied.settings})
-        return declaration, ignored_notice(entry.name, applied.ignored)
+        return self._with_override(entry.name, declaration), ignored_notice(entry.name, applied.ignored)
 
     def _save(
         self, entry: PluginEntry[DepsT], host: PluginHost[DepsT], settings: dict[str, JsonValue], *, launched: bool

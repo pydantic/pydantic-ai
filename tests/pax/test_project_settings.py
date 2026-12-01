@@ -399,7 +399,6 @@ APPROVED_ONLY: dict[str, JsonValue] = {
     'sessions.naming': False,
     'sessions.naming_model': 'test:namer',
     'run.decision_model': 'system-one:nimble',
-    'acp.sub_agents': True,
 }
 """A non-default value for each key that waits for approval, by `/set` key."""
 

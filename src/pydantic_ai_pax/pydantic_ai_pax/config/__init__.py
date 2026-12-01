@@ -355,6 +355,7 @@ USER_ONLY_SETTINGS = frozenset(
         'repo_context_autoload_symlink_roots',
         'worktree_remove_commands',
         'update_channel',
+        'acp_sub_agents',
     }
 )
 """`Settings` fields a project file cannot set, even with approval; a file that sets one stops startup."""

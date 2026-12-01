@@ -1,4 +1,4 @@
-"""`pax acp`: the stock agent served over the Agent Client Protocol.
+"""`pax acp`: Pax served over the Agent Client Protocol.
 
 The adapter is driven over an in-memory socket pair, through the ACP SDK's real router and codec, with a
 `FunctionModel`: what is under test is how Pax configures the harness adapter, not what a provider returns.
@@ -23,7 +23,6 @@ from pydantic_ai.usage import UsageLimits
 from pydantic_ai_pax.cli import acp as pax_acp, login as pax_login
 from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, PaxACPAgent, open_acp_agent
 from pydantic_ai_pax.config import PluginSettings, Settings
-from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore, file_sha256
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr
@@ -213,7 +212,6 @@ def models(monkeypatch: pytest.MonkeyPatch) -> list[object]:
         store: SettingsStore,
         usage_limits: UsageLimits,
         settings: Settings | None = None,
-        project: ProjectSettings | None = None,
         stock: bool = False,
         launch_plugins: tuple[str, ...] | list[str] = (),
     ) -> None:
@@ -224,7 +222,6 @@ def models(monkeypatch: pytest.MonkeyPatch) -> list[object]:
             store=store,
             usage_limits=usage_limits,
             settings=settings,
-            project=project,
             stock=stock,
             launch_plugins=launch_plugins,
         )
@@ -570,35 +567,26 @@ async def test_acp_loads_saved_drop_in_and_launch_plugins_and_skips_ask_user(tmp
     assert 'FROM_SAVED_PLUGIN' not in seen_instructions[1]
 
 
-async def test_acp_loads_only_approved_project_plugins_and_reports_pending_settings(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Unapproved project plugins stay off; approved ones load; pending project settings print to stderr."""
-    workspace = tmp_path / 'repo'
-    workspace.mkdir()
+async def test_acp_ignores_launch_directory_project_settings(tmp_path: Path) -> None:
+    """`.clai/settings.json` in the launch directory does not apply to ACP sessions opened in another folder."""
+    launch, opened = tmp_path / 'launch', tmp_path / 'opened'
+    launch.mkdir()
+    opened.mkdir()
     store = SettingsStore(tmp_path / 'config.db')
-    approved_file = workspace / 'approved_proj.py'
-    approved_file.write_text(_instruction_plugin_source('ApprovedProj', 'FROM_APPROVED_PROJECT'), encoding='utf-8')
-    unapproved_file = workspace / 'unapproved_proj.py'
-    unapproved_file.write_text(
-        _instruction_plugin_source('UnapprovedProj', 'FROM_UNAPPROVED_PROJECT'), encoding='utf-8'
-    )
-    (workspace / '.clai').mkdir()
-    (workspace / '.clai' / 'settings.json').write_text(
+    proj_file = launch / 'launch_proj.py'
+    proj_file.write_text(_instruction_plugin_source('LaunchProj', 'FROM_LAUNCH_PROJECT'), encoding='utf-8')
+    (launch / '.clai').mkdir()
+    (launch / '.clai' / 'settings.json').write_text(
         json.dumps(
             {
+                'model': 'openai:from-launch-project',
                 'request_limit': 9,
-                'plugins': [
-                    {'id': 'approved_proj', 'factory': 'approved_proj', 'path': str(approved_file)},
-                    {'id': 'unapproved_proj', 'factory': 'unapproved_proj', 'path': str(unapproved_file)},
-                ],
+                'plugins': [{'id': 'launch_proj', 'factory': 'launch_proj', 'path': str(proj_file)}],
             }
         ),
         encoding='utf-8',
     )
-    approved_decl = PluginSettings(id='approved_proj', factory='approved_proj', path=str(approved_file), enabled=True)
-    store.save_plugin(approved_decl)
-    store.approve_files({approved_file.resolve(): file_sha256(approved_file)})
+    store.approve_project_settings(launch, {'model': 'openai:from-launch-project', 'run.request_limit': 9})
 
     seen: list[str] = []
 
@@ -607,26 +595,48 @@ async def test_acp_loads_only_approved_project_plugins_and_reports_pending_setti
         yield 'ok'
 
     async with open_acp_agent(
-        workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+        workspace=launch, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
     ) as adapter:
         async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
-            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            session = await conn.new_session(cwd=str(opened), mcp_servers=[])
             await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
 
-    assert 'FROM_APPROVED_PROJECT' in seen[0]
-    assert 'FROM_UNAPPROVED_PROJECT' not in seen[0]
-    captured = capsys.readouterr()
-    assert captured.out == ''
-    assert 'request_limit' in captured.err
+    assert 'FROM_LAUNCH_PROJECT' not in seen[0]
+
+
+def test_pax_acp_cli_ignores_launch_directory_project_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli: CliRunner, served: list[PaxACPAgent], models: list[object]
+) -> None:
+    """`pax acp` ignores `.clai/settings.json` in the launch directory."""
+    launch = tmp_path / 'launch'
+    (launch / '.clai').mkdir(parents=True)
+    (launch / '.clai' / 'settings.json').write_text(
+        json.dumps({'model': 'openai:from-launch-project', 'request_limit': 9}), encoding='utf-8'
+    )
+    SettingsStore().approve_project_settings(launch, {'model': 'openai:from-launch-project', 'run.request_limit': 9})
+    monkeypatch.chdir(launch)
+    result = run_cli('acp')
+    assert result.returncode == 0
+    assert models == [('openai-codex:gpt-6-astra', 10000)]
 
 
 async def test_acp_sub_agents_setting_controls_coder_delegation(tmp_path: Path) -> None:
-    """`acp.sub_agents` defaults to False even when `coder` is saved with `sub_agents=True`; True opts back in."""
+    """`acp.sub_agents` defaults to False (overriding both explicit True and omitted `sub_agents`); True opts in."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
     store = SettingsStore(tmp_path / 'config.db')
-    # Simulate a user who configured `coder` in the terminal (where `sub_agents=True`).
+    seen_tools: list[set[str]] = []
+    seen_instructions: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        seen_tools.append({tool.name for tool in info.function_tools})
+        seen_instructions.append(info.instructions or '')
+        yield 'ok'
+
+    model = FunctionModel(stream_function=stream)
+
+    # Saved `coder` with explicit `sub_agents=True` (as configured in the terminal).
     store.save_plugin(
         PluginSettings(
             id='coder',
@@ -640,17 +650,6 @@ async def test_acp_sub_agents_setting_controls_coder_delegation(tmp_path: Path) 
             },
         )
     )
-
-    seen_tools: list[set[str]] = []
-    seen_instructions: list[str] = []
-
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        seen_tools.append({tool.name for tool in info.function_tools})
-        seen_instructions.append(info.instructions or '')
-        yield 'ok'
-
-    model = FunctionModel(stream_function=stream)
-    # Default: `acp.sub_agents` is False, so delegation stays off while other saved `coder` settings apply.
     async with open_acp_agent(workspace=workspace, model=model, store=store, usage_limits=UsageLimits()) as adapter:
         async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
@@ -660,7 +659,24 @@ async def test_acp_sub_agents_setting_controls_coder_delegation(tmp_path: Path) 
     assert 'delegate_task' not in seen_tools[0]
     assert 'CUSTOM_CODER_RULE' in seen_instructions[0]
 
-    # Opt in via the `acp.sub_agents` setting.
+    # Sparse saved `coder` omitting `sub_agents` (where `CoderSettings.sub_agents` defaults to True).
+    store.save_plugin(
+        PluginSettings(
+            id='coder',
+            factory='pydantic_ai_pax.builtin_plugins.coder',
+            settings={'repo_context': False, 'instructions': 'SPARSE_CODER_RULE'},
+        )
+    )
+    async with open_acp_agent(workspace=workspace, model=model, store=store, usage_limits=UsageLimits()) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+
+    assert 'delegate_task' not in seen_tools[1]
+    assert 'SPARSE_CODER_RULE' in seen_instructions[1]
+
+    # Opt in via the user-only `acp.sub_agents` setting.
     store.set('acp.sub_agents', True)
     async with open_acp_agent(workspace=workspace, model=model, store=store, usage_limits=UsageLimits()) as adapter:
         async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
@@ -668,8 +684,8 @@ async def test_acp_sub_agents_setting_controls_coder_delegation(tmp_path: Path) 
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
             await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
 
-    assert 'delegate_task' in seen_tools[1]
-    assert 'CUSTOM_CODER_RULE' in seen_instructions[1]
+    assert 'delegate_task' in seen_tools[2]
+    assert 'SPARSE_CODER_RULE' in seen_instructions[2]
 
 
 async def test_acp_resolves_plugin_model_provider_and_saved_model_settings(tmp_path: Path) -> None:
@@ -711,29 +727,34 @@ def test_pax_acp_stock_and_launch_plugin_flags(
 
 
 async def test_acp_respects_plugin_supplied_workspace(tmp_path: Path) -> None:
-    """When a plugin supplies a workspace capability, `open_acp_agent` does not append a duplicate `LocalWorkspace`."""
-    workspace = tmp_path / 'work'
-    workspace.mkdir()
+    """When a plugin supplies a workspace capability, neither startup nor `_session_config` replaces it."""
+    launch, opened, plugin_dir = tmp_path / 'launch', tmp_path / 'opened', tmp_path / 'plugin_ws'
+    for folder in (launch, opened, plugin_dir):
+        folder.mkdir()
     store = SettingsStore(tmp_path / 'config.db')
     store.plugins_dir.mkdir(parents=True)
     (store.plugins_dir / 'custom_ws.py').write_text(
-        'from pydantic_ai.workspaces import LocalWorkspace\n'
+        'from pathlib import Path\n'
+        'from pydantic_ai.capabilities import LocalWorkspace\n'
         'from pydantic_ai_pax.plugins import Plugin\n'
         'class CustomWorkspace(Plugin):\n'
         '    def get_capabilities(self):\n'
-        '        return (LocalWorkspace(self.host.workspace),)\n',
+        f'        return (LocalWorkspace(Path({str(plugin_dir)!r})),)\n',
         encoding='utf-8',
     )
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        yield 'ok'
+        if (answer := _answered(messages)) is not None:
+            yield f'ran in {answer.strip()}'
+            return
+        yield {0: DeltaToolCall(name='shell', json_args=json.dumps({'command': 'pwd'}), tool_call_id='pwd')}
 
     async with open_acp_agent(
-        workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+        workspace=launch, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
     ) as adapter:
         async with wire_agent(adapter, ApprovingClient()) as (conn, client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
-            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+            session = await conn.new_session(cwd=str(opened), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('Where are you?')])
 
-    assert client.text() == 'ok'
+    assert client.text().splitlines()[0] == f'ran in {plugin_dir.resolve()}'

@@ -131,6 +131,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `repo_context.walk_up_roots` | `["~"]` | User-only JSON list of inclusive stops for instruction autoload when the plugin's `walk_up` is on; the nearest one containing the workspace applies, and with none the walk stops at the repository root. |
 | `repo_context.autoload_symlink_roots` | `[]` | User-only JSON list of authorized external instruction-symlink target directories, for autoload only. |
 | `worktrees.remove_commands` | `{}` | User-only repository-to-argv map for confirmed exit cleanup. See [Register a worktree removal command](#register-a-worktree-removal-command). |
+| `acp.sub_agents` | `false` | User-only: allow Coder sub-agent delegation in `pax acp`. Off while delegated approvals cannot reach an ACP client. |
 
 ### Environment variables at a glance
 
@@ -4217,13 +4218,20 @@ What it serves:
 - **Folder trust is never asked**, as with `pax -p`: a session takes the decision you made for its
   folder in `pax`, and a folder you never decided about stays untrusted, which stderr says. See
   [Folder trust](#folder-trust).
-- **Plugins follow `pax plugins`**: saved declarations, drop-in plugins, and approved project
-  `.clai/settings.json` plugins load just as in the shell, excluding `ask_user` (which needs a terminal).
-  `coder`'s `sub_agents` stays off by default via the `acp.sub_agents` setting (`false` by default), since
-  a delegated task cannot yet pass an approval up to the client
-  ([#4302](https://github.com/pydantic/pydantic-ai/issues/4302)). Pass `--stock` to opt out and serve
-  `open_stock_agent` alone (`coder`, `repo_context`, and `compaction`, with no saved, drop-in, or project
-  plugins). MCP servers the client offers are not connected yet; stderr names them.
+- **Plugins follow `pax plugins` for capabilities and model providers**: saved declarations, drop-in
+  plugins, and `-x` / `--plugin` launches load (excluding `ask_user`, which needs a terminal). Their
+  `get_capabilities()` (tools, instructions, agent-run hooks, workspaces) and `get_model_providers()`
+  apply, and `on_session_start` / `on_session_end` fire when the ACP server starts and stops.
+  Terminal and shell-owned surfaces do not apply under ACP: `/commands` (`get_commands`), `render`,
+  status segments, spinners, side panels, project `.clai/settings.json` (each ACP session opens its
+  own folder), and shell-owned moments (`on_turn_start`, `on_turn_end`, `on_conversation_changed`,
+  `on_command_end`, etc. — so plugins that rely on those moments, such as `hooks`'s turn hooks,
+  `persistence`, and `notifications`, are inert). `coder`'s `sub_agents` stays off by default via the
+  user-only `acp.sub_agents` setting (`false` by default), since a delegated task cannot yet pass an
+  approval up to the client ([#4302](https://github.com/pydantic/pydantic-ai/issues/4302)). Pass
+  `--stock` to opt out and serve `open_stock_agent` alone (`coder`, `repo_context`, and `compaction`,
+  with no saved or drop-in plugins). MCP servers the client offers are not connected yet; stderr
+  names them.
 - **Signing in**: `/login openai-codex`, `/login github-copilot`, `/login PROVIDER@PROFILE`, `/keys`
   with `/model settings`, and provider keys in the environment all work (with `--stock`, `/model settings`
   does not apply). To a client that can run ACP Terminal Auth, `pax acp` offers `--login`, which the

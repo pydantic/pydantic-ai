@@ -26,8 +26,7 @@ from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import SETTING_FIELDS, Settings, resolve_settings
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
-from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
-from pydantic_ai_pax.config.settings_store import SettingsStore, canonical_plugin_declarations
+from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import SessionEndReason, SessionStart
@@ -99,11 +98,14 @@ def _runs_terminal_auth(capabilities: schema.ClientCapabilities | None) -> bool:
     return (capabilities.field_meta or {}).get('terminal-auth') is True
 
 
-async def _session_config(session: ACPSession, *, store: SettingsStore) -> ACPSessionConfig[None]:
+async def _session_config(
+    session: ACPSession, *, store: SettingsStore, configured: Sequence[AgentCapability[None]] = ()
+) -> ACPSessionConfig[None]:
     """Root a session's tools at the folder the client opened, with the trust you gave that folder before.
 
     Pax does not put its trust question to an ACP client, so, as with `pax -p`, a folder you never decided about
     stays untrusted, and stderr says so. The MCP servers a client offers are not connected yet; stderr names them.
+    If a loaded plugin already supplies a workspace, it is kept instead of replacing it with a local workspace.
     """
     folder = Path(session.cwd)
     trust = await to_thread.run_sync(lambda: WorkspaceTrust.saved(store, folder))
@@ -112,11 +114,11 @@ async def _session_config(session: ACPSession, *, store: SettingsStore) -> ACPSe
     if session.mcp_servers:
         names = ', '.join(server.name for server in session.mcp_servers)
         print(f'The MCP servers the client offered are not connected: {names}.', file=sys.stderr)
-    # With nothing configured beside it, this is the folder's `LocalWorkspace`, which replaces the launch directory's.
-    workspace: AgentCapability[None] | None = local_workspace([], folder, authority=trust.authority)
-    # Cannot fail: with `configured` empty, `local_workspace` always returns a `LocalWorkspace` (a `WindowsWorkspace`
-    # on Windows), never `None` or a capability function. The assert only narrows the declared return type.
-    assert workspace is not None and not callable(workspace)
+    workspace: AgentCapability[None] | None = local_workspace(configured, folder, authority=trust.authority)
+    if workspace is None:
+        return ACPSessionConfig(deps=None, capabilities=[])
+    # `local_workspace` returns a `LocalWorkspace` (or `WindowsWorkspace` / `DynamicCapability`), never a bare callable.
+    assert not callable(workspace)
     return ACPSessionConfig(deps=None, capabilities=[workspace])
 
 
@@ -133,33 +135,23 @@ async def _open_plugin_agent(
     model: Model | str | None,
     store: SettingsStore,
     settings: Settings | None,
-    project: ProjectSettings | None,
     launch_plugins: Sequence[str],
-) -> AsyncGenerator[StockAgent[None, str]]:
-    """Open the ACP agent with the shell's plugin loader (`ask_user` excluded, `coder.sub_agents` from `acp.sub_agents`)."""
+) -> AsyncGenerator[tuple[StockAgent[None, str], list[AgentCapability[None]]]]:
+    """Open the ACP agent with the shell's plugin loader (`ask_user` excluded, `coder.sub_agents` from `acp.sub_agents`).
+
+    Project `.clai/settings.json` files are not read: each ACP session opens a folder of its own.
+    """
     root = workspace.resolve()
-    resolved_project = (
-        project if project is not None else await to_thread.run_sync(lambda: load_project_settings(root, store=store))
-    )
-    if resolved_project.pending_notice is not None:
-        print(resolved_project.pending_notice, file=sys.stderr)
     effective = (
         settings
         if settings is not None
-        else await to_thread.run_sync(
-            lambda: resolve_settings(store.overrides() | resolved_project.overrides, stored=True)
-        )
+        else await to_thread.run_sync(lambda: resolve_settings(store.overrides(), stored=True))
     )
     console = Console(file=sys.stderr, force_terminal=False)
     builtins = STOCK_PLUGINS if effective.acp_sub_agents else DEFAULT_PLUGINS
     process = ProcessPlugins[None](store=store, builtin=builtins, launch=launch_plugins)
-    project_plugins = canonical_plugin_declarations(resolved_project.plugins)
     if launch_plugins:
-        process.check_launch(project_plugins, console=console)
-    if not effective.acp_sub_agents:
-        declared = process.declared(project_plugins, console=console)
-        if (coder := declared.get('coder')) is not None and coder.settings.get('sub_agents'):
-            process.staged['coder'] = coder.model_copy(update={'settings': {**coder.settings, 'sub_agents': False}})
+        process.check_launch({}, console=console)
 
     model_name = model if isinstance(model, str) else None
     session_settings = effective.model_copy(update={'model': model_name}) if model_name is not None else effective
@@ -174,23 +166,22 @@ async def _open_plugin_agent(
         console=console,
         commands=Commands(workspace=lambda: root),
         session_start=lambda: SessionStart(agent=template, settings=session_settings),
-        project=resolved_project.plugins,
         setting=lambda key: effective.model_dump()[SETTING_FIELDS[key]],
         workspace=lambda: root,
         resolve_model=models.resolve,
         model_settings=model_defaults.defaults,
+        settings_overrides=None if effective.acp_sub_agents else {'coder': {'sub_agents': False}},
     )
     models.plugins = loader.model_providers
     reason: SessionEndReason = 'error'
     try:
         await loader.load_all(exclude=('ask_user',))
+        plugin_capabilities = loader.run_capabilities()
         bound: list[AgentCapability[None]] = [
-            *loader.run_capabilities(),
+            *plugin_capabilities,
             Permissions[None]('read-only'),
             NON_STRICT_SCHEMAS,
         ]
-        if (local := local_workspace(bound, root)) is not None:
-            bound.append(local)
         agent = template.with_plugins(
             [
                 *bound,
@@ -201,7 +192,7 @@ async def _open_plugin_agent(
             model=model_name,
         )
         async with agent:
-            yield agent
+            yield agent, plugin_capabilities
         reason = 'exit'
     finally:
         with CancelScope(shield=True):
@@ -216,43 +207,47 @@ async def open_acp_agent(
     store: SettingsStore,
     usage_limits: UsageLimits,
     settings: Settings | None = None,
-    project: ProjectSettings | None = None,
     stock: bool = False,
     launch_plugins: Sequence[str] = (),
 ) -> AsyncGenerator[PaxACPAgent]:
     """The ACP adapter over Pax, open until the context exits.
 
-    `workspace` is where `pax acp` started; each session replaces it with the folder the client opens.
-    By default, loads the user's enabled, drop-in, and approved project plugins (excluding `ask_user`), with
-    `coder`'s `sub_agents` governed by the `acp.sub_agents` setting (off by default while delegated approvals
-    cannot reach an ACP client). Pass `stock=True` to opt out and serve `open_stock_agent` alone.
+    `workspace` is where `pax acp` started; each session replaces it with the folder the client opens unless a
+    loaded plugin supplies its own workspace. By default, loads the user's enabled, drop-in, and `-x` plugins
+    (excluding `ask_user`, and without reading `.clai/settings.json`), applying their capabilities and model
+    providers, with `coder`'s `sub_agents` governed by the `acp.sub_agents` setting (off by default while
+    delegated approvals cannot reach an ACP client). Pass `stock=True` to opt out and serve `open_stock_agent` alone.
 
     Every file write and shell command is held for approval, which the adapter asks the client for.
     """
-    agent_cm = (
-        open_stock_agent(
+    if stock:
+        async with open_stock_agent(
             workspace=workspace,
             model=model,
             capabilities=[Permissions[None]('read-only')],
             plugin_settings={'coder': {'sub_agents': False}},
-        )
-        if stock
-        else _open_plugin_agent(
-            workspace=workspace,
-            model=model,
-            store=store,
-            settings=settings,
-            project=project,
-            launch_plugins=launch_plugins,
-        )
-    )
-    async with agent_cm as agent:
+        ) as agent:
+            yield PaxACPAgent(
+                agent,
+                # The agent's identity, which a distribution of Pax replaces; the command that opens it may differ.
+                name=agent_name(),
+                version=installed().version,
+                session_config=lambda session: _session_config(session, store=store),
+                usage_limits=usage_limits,
+            )
+        return
+    async with _open_plugin_agent(
+        workspace=workspace,
+        model=model,
+        store=store,
+        settings=settings,
+        launch_plugins=launch_plugins,
+    ) as (agent, plugin_capabilities):
         yield PaxACPAgent(
             agent,
-            # The agent's identity, which a distribution of Pax replaces; the command that opens it may differ.
             name=agent_name(),
             version=installed().version,
-            session_config=lambda session: _session_config(session, store=store),
+            session_config=lambda session: _session_config(session, store=store, configured=plugin_capabilities),
             usage_limits=usage_limits,
         )
 
@@ -264,7 +259,6 @@ async def serve_acp(
     store: SettingsStore,
     usage_limits: UsageLimits,
     settings: Settings | None = None,
-    project: ProjectSettings | None = None,
     stock: bool = False,
     launch_plugins: Sequence[str] = (),
 ) -> None:
@@ -275,7 +269,6 @@ async def serve_acp(
         store=store,
         usage_limits=usage_limits,
         settings=settings,
-        project=project,
         stock=stock,
         launch_plugins=launch_plugins,
     ) as adapter:
