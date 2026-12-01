@@ -15,7 +15,7 @@ from typing import Annotated, Any, Literal, cast
 
 import pydantic_core
 import pytest
-from griffe import Docstring
+from griffe import Docstring, load
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, WithJsonSchema
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import PydanticSerializationError, core_schema
@@ -1310,6 +1310,19 @@ def test_parsing_a_tool_docstring_leaves_logging_alone(caplog: LogCaptureFixture
 
     assert caplog.messages == ['logged while another thread parses', 'griffe logged while another thread parses']
     assert logging.root.level == root_level
+
+
+def test_tool_func_context_docstring_usage_names_real_alias() -> None:
+    # These alias docstrings live in the module source, not on runtime objects: extract them with griffe.
+    docstring = load('pydantic_ai.tools').members['ToolFuncContext'].docstring
+    assert docstring is not None
+    assert 'Usage `ToolFuncContext[AgentDepsT, ToolParams]`.' in docstring.value
+
+
+def test_tool_func_plain_docstring_usage_names_real_alias() -> None:
+    docstring = load('pydantic_ai.tools').members['ToolFuncPlain'].docstring
+    assert docstring is not None
+    assert 'Usage `ToolFuncPlain[ToolParams]`.' in docstring.value
 
 
 async def missing_parameter_descriptions_docstring(foo: int, bar: str) -> str:  # pragma: no cover
