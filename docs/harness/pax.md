@@ -142,7 +142,7 @@ Type `/` to see every command, or `/help` for the full list.
 
 Pax reads `AGENTS.md` (or `CLAUDE.md`) from the folder you start it in and the folders above
 it, then a subfolder's as it works there, and follows what they say (not yet on Windows). If
-the folder (or a parent) has a `.env` file, Pax loads it once you trust the folder (below).
+the folder (or a parent in its repository) has a `.env` file, Pax loads it once you trust the folder (below).
 
 The first time you start Pax in a folder, it asks whether you trust the files in it, and lists
 the instruction files, skills, and agent folders it found there. Answer **Yes** for your own
@@ -409,7 +409,7 @@ A task Pax delegates to another model falls back the same way. Chains are built 
 
 For providers that use an API key, set the usual environment variable before you start
 Pax, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. You can also put them in a `.env`
-file. Pax loads the nearest `.env` from the folder you start in, or one of its parents, once
+file. Pax loads the nearest `.env` from the folder you start in, or one of its parents within the same repository, once
 you trust that folder: right after you answer **Yes** at the trust question, or at once for a
 folder you already trusted. `pax -p` loads it only for a folder you already trusted; for any
 other folder Pax skips the `.env` and says how to trust the folder. Variables already set in
