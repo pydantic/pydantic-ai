@@ -311,7 +311,7 @@ Guard exceptions propagate as-is: raise `InputBlocked`, `OutputBlocked`, `ToolBl
 
 ## Tool calls
 
-`InputGuardrail` screens only the user prompt, on a run's first model request, so tool arguments and results pass unchecked without a `ToolGuardrail`. A `ToolGuardrail`'s `guard` sees the validated arguments before the tool runs; `result_guard` sees the return value before the model does. `result_guard` also screens the message of a `ModelRetry` or `ToolFailed` raised while the tool runs, including inside `CodeMode`, since that text reaches the model; a screened failure stays a failure, while a `ToolGuardrail` `retry` verdict is never screened.
+`InputGuardrail` screens only the user prompt, on a run's first model request, so tool arguments and results pass unchecked without a `ToolGuardrail`. A `ToolGuardrail`'s `guard` sees the validated arguments before the tool runs; `result_guard` sees the return value before the model does. `result_guard` also screens the message of a `ModelRetry` or `ToolFailed` raised while the tool runs, including inside `CodeMode`, since that text reaches the model; a screened failure stays a failure. A `ToolGuardrail` `retry` verdict is the guard's own instruction, so it is never screened.
 
 ```python
 import re
@@ -521,7 +521,8 @@ The guard screens the event stream: `run_stream_events()`, the `event_stream_han
 
 - **`run_stream()`**: `stream_text()`, `stream_output()`, and `stream_response()` read the accumulated response, which never carries a replacement and can expose the start of a part before the guard decides. A `block` still ends the run with `OutputBlocked`.
 - **`ProcessEventStream` capabilities and `on_event` hooks**: both see each event before the guard.
-- **Message history and final output**: a replacement changes only the event stream. Add `OutputGuardrail` and `ToolGuardrail` to guard history and outputs.
+
+A replacement changes only what the event stream carries, not the message history or the run's output: add `OutputGuardrail` and `ToolGuardrail` for those.
 
 A [`ModelResponseRejectedEvent`](https://pydantic.dev/docs/ai/core-concepts/agent/#rejected-responses) passes with its response's text, thinking, and tool-call parts removed, and with its `provider_details` and retry feedback `content` left empty so they cannot quote screened content.
 
@@ -556,7 +557,7 @@ Tool spans add a `guardrail.tool` attribute. `approve` records `guardrail deferr
 - For a copy with changed text, the guard runs again on the original's text, so a guard with side effects or per-call cost runs twice for that request. Only a redaction from that call is written to the history; `allow` leaves the original, and `block` blocks the run before anything is rewritten.
 - For a request rebuilt with a new prompt part, only the part sent to the model is rewritten.
 
-`ToolGuardrail` is also `position='innermost'`: last among argument hooks, so it sees arguments after every other capability modified them, and first among result hooks, so it sees the raw result before a capability such as `ToolOutputLimits` truncates or offloads it. Its `result_guard` also screens `ModelRetry` messages from capabilities ordered inside it (other `position='innermost'` capabilities), except those raised by their error hooks; retries from capabilities ordered outside it are not screened.
+`ToolGuardrail` is also `position='innermost'`: last among argument hooks, so it sees arguments after every other capability modified them, and first among result hooks, so it sees the raw result before a capability such as `ToolOutputLimits` truncates or offloads it. Its `result_guard` also screens `ModelRetry` messages from capabilities ordered inside it (for example, another `position='innermost'` capability listed after it), except those raised by their error hooks; retries from capabilities ordered outside it are not screened.
 
 ## API
 
