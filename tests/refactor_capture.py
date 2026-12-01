@@ -2543,7 +2543,7 @@ def held_by_run(
 ) -> dict[str, object]:
     """All of `run`'s messages, how many are new, and its usage, each the error reading it raised when it can't be.
 
-    A run handed a usage holds none, since other runs can count into it while it runs.
+    A run handed a usage holds no usage, since other runs can count into it while it runs.
     """
     held: dict[str, object] = {
         'messages': recorded_value(run, lambda _: run.all_messages()),
