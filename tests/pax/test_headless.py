@@ -4,12 +4,14 @@ import io
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import cast
 
 import anyio
 import pytest
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, TextOutput
+from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -296,12 +298,16 @@ _AGENTS: dict[str, Agent[None, object]] = {
 }
 
 
+def _import_agent(name: str) -> agent_import.ImportedAgent:
+    return agent_import.ImportedAgent(agent=cast('AbstractAgent[object, object]', _AGENTS[name]))
+
+
 def run_cli(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *args: str
 ) -> tuple[int | str | None, str, str]:
     """Run `pax --database ... ARGS` in-process with `-a NAME` naming one of `_AGENTS`; the exit code, stdout, and stderr."""
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(agent_import, 'import_agent', lambda name: agent_import.ImportedAgent(agent=_AGENTS[name]))
+    monkeypatch.setattr(agent_import, 'import_agent', _import_agent)
     monkeypatch.setattr('sys.argv', ['pax', '--database', str(tmp_path / 'config.db'), *args])
     with pytest.raises(SystemExit) as exited:
         cli.run()
