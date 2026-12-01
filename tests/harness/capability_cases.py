@@ -348,7 +348,7 @@ def _check_step_persistence(merged: StepPersistence[None]) -> None:
 
 
 def _check_wrap_up_at_limits(merged: WrapUpAtLimits[None]) -> None:
-    assert merged.prompt == 'second'
+    assert (merged.prompt, merged.timeout_margin) == ('second', 30.0)
 
 
 def _check_summarizing(merged: SummarizingCompaction[None]) -> None:
@@ -560,7 +560,10 @@ CASES: dict[str, CapabilityCase] = {
     'WrapUpAtLimits': CapabilityCase(
         Combines(
             'one wrap-up prompt per final request; two would each add their own',
-            lambda: (WrapUpAtLimits[None](prompt='first'), WrapUpAtLimits[None](prompt='second')),
+            lambda: (
+                WrapUpAtLimits[None](prompt='first', timeout_margin=30.0),
+                WrapUpAtLimits[None](prompt='second', timeout_margin=None),
+            ),
             _check_wrap_up_at_limits,
         ),
     ),

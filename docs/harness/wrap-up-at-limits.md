@@ -41,7 +41,7 @@ When the run's [`UsageLimits`][pydantic_ai.usage.UsageLimits] leave room for one
 
 `WrapUpAtLimits` is opt-in: a run without it raises at its limits as before.
 
-Two `WrapUpAtLimits` on one agent combine into one, the later `prompt` winning; pass a distinct `id` to keep them apart.
+Two `WrapUpAtLimits` on one agent combine into one: the later `prompt` wins, and the larger `timeout_margin`, so neither reserve is cut short. Pass a distinct `id` to keep them apart.
 
 ## When the final request is made
 

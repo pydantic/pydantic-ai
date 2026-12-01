@@ -89,7 +89,10 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
     """
 
     id: str | None = field(default='wrap_up_at_limits', kw_only=True)
-    """Fixed, so two `WrapUpAtLimits` on one agent combine into one, the later `prompt` winning, rather than each adding a wrap-up prompt. Pass a distinct `id` to keep them apart."""
+    """Fixed, so two `WrapUpAtLimits` on one agent combine into one rather than each adding a wrap-up prompt.
+
+    Pass a distinct `id` to keep them apart.
+    """
 
     _last_remaining: float | None = field(default=None, init=False, repr=False, compare=False)
     """The seconds left before the deadline at this run's previous request."""
@@ -104,6 +107,22 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
         check_operator_text(self.prompt, what='`WrapUpAtLimits.prompt`')
         if self.timeout_margin is not None and self.timeout_margin < 0:
             raise UserError(f'`WrapUpAtLimits.timeout_margin` must not be negative, got {self.timeout_margin}.')
+
+    @classmethod
+    def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
+        """Combine `WrapUpAtLimits` sharing an id into one: the later `prompt` wins, and the larger `timeout_margin`.
+
+        The larger margin wraps up earlier, so neither instance's reserve is cut short. The combined one doesn't wrap up
+        for time only when no instance does.
+        """
+        merged = super().combine(capabilities)
+        assert isinstance(merged, WrapUpAtLimits)
+        margins = [
+            capability.timeout_margin
+            for capability in capabilities
+            if isinstance(capability, WrapUpAtLimits) and capability.timeout_margin is not None
+        ]
+        return replace(merged, timeout_margin=max(margins) if margins else None)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> WrapUpAtLimits[AgentDepsT]:
         """Return a fresh capability, so each run measures its own steps."""
