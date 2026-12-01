@@ -65,7 +65,7 @@ Every store implements the `MediaStore` protocol (`put`, `get`, `exists`, `publi
 
 `MongoMediaStore` requires the `mongodb` extra (`pymongo>=4.17.0`). Pass a shared `AsyncMongoClient` via `client=` or a connection string via `db_url=`; `database=` is always required. When using `db_url=`, the store owns the client and adds `pydantic-ai-harness` and its version to the MongoDB connection handshake metadata; call `await store.aclose()` to release it. A caller-provided `client=` is left as configured.
 
-Each blob is stored as SHA-256-addressed chunks in a `<collection>_chunks` collection with a manifest document (`_id = <digest>`) in `<collection>`, allowing blobs larger than MongoDB's 16 MiB BSON document limit. Chunks are keyed by chunk size, so concurrent writers using different `chunk_size_bytes` do not overwrite each other. `get` verifies reassembled bytes against the URI's SHA-256 digest and raises `ValueError` on missing or corrupt chunks.
+Each blob is stored as SHA-256-addressed chunks in a `<collection>_chunks` collection with a manifest document (`_id = <digest>`) in `<collection>`, allowing blobs larger than MongoDB's 16 MiB BSON document limit. Chunks are keyed by chunk size, so writers using different `chunk_size_bytes` (a retry after a crash, or two processes at once) do not overwrite each other's chunks. `get` verifies reassembled bytes against the URI's SHA-256 digest and raises `ValueError` on missing or corrupt chunks.
 
 There is no streaming API: `put` accepts the full payload as `bytes` and `get` reassembles all chunks into a single `bytearray`, so blobs must fit in process memory. `MediaContext.metadata` is stored inline in the manifest document without chunking, so keep per-blob metadata small.
 
