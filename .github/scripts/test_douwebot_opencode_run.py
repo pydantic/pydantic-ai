@@ -1078,7 +1078,11 @@ def test_classifier_reads_an_answer_after_prose(classify_env: Path, monkeypatch:
             'validation failed: extra_forbidden',
             id='extra-field',
         ),
-        pytest.param(classifier_answer('The category is bug.'), 'validation failed: json_invalid', id='prose'),
+        pytest.param(
+            classifier_answer('The category is bug.'),
+            'validation failed: json_invalid (expected value at line 1 column 1)',
+            id='prose',
+        ),
         pytest.param(REFUSED[:1], 'OpenCode review did not complete', id='incomplete'),
     ],
 )
