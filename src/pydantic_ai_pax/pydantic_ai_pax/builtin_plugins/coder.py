@@ -39,6 +39,7 @@ from pydantic_ai_pax.builtin_plugins.coder_folders import edit_agent_folders, is
 from pydantic_ai_pax.builtin_plugins.coder_skills import edit_skills
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.project_settings import repository_directories
+from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
@@ -403,13 +404,15 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         self._skill_workspace: LocalWorkspaceBackend | None = None
         self._skill_definitions: tuple[SkillDefinition, ...] = ()
         self._skill_notices: tuple[str, ...] = ()
+        self._saved_models: tuple[str, ...] = ()
 
     async def prepare(self) -> None:
-        """Read the skill folders once, for the `/skill-name` commands and the notices shown at load.
+        """Read the saved models and the skill folders once, for the delegate menu, the `/skill-name` commands, and load notices.
 
         The model's catalog is read again at the start of every run, so it lists a skill added since;
         its command arrives when the plugin loads again.
         """
+        self._saved_models = await self._offered_models()
         directory = self.host.workspace
         # The session's directory itself stays relative, resolved by the workspace as before.
         _, *parents = await anyio.to_thread.run_sync(repository_directories, directory)
@@ -442,9 +445,23 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         # the skill folders, so naming them at every launch would be a warning nobody can act on.
         self._skill_notices = tuple(skipped.message for skipped in catalog.skipped)
 
+    async def _offered_models(self) -> tuple[str, ...]:
+        """What `/model` lists, for delegation to offer, when it holds a model besides the active one.
+
+        Without a configured menu, so a configured menu is the only one. Read when the plugin loads, so the
+        menu in the tool schema changes only when the saved models do and `/reload` or a new session reads them.
+        """
+        database = self.host.settings_database
+        if self.settings.delegate_models or not self.settings.sub_agents or database is None:
+            return ()
+        names = await anyio.to_thread.run_sync(SettingsStore(database).models)
+        names = [name for name in names if name == name.strip() and name.isprintable()]
+        active = await self.host.default_model_name()
+        return tuple(names) if any(name != active for name in names) else ()
+
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings
-        custom_delegation = bool(settings.delegate_models) or settings.review_agent
+        custom_delegation = bool(settings.delegate_models) or bool(self._saved_models) or settings.review_agent
         coder = Coder[DepsT](
             instructions=settings.instructions,
             unrestricted_filesystem=settings.unrestricted_filesystem,
@@ -485,7 +502,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                     settings=ModelSettingsForm.model_validate(option.settings).to_model_settings(),
                 )
                 for key, option in settings.delegate_models.items()
-            }
+            } or {name: ModelOption(name) for name in self._saved_models}
             capabilities.append(
                 SubAgents[DepsT](
                     agents=agents,

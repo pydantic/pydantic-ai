@@ -2665,8 +2665,15 @@ activity, and failures each have their own role colour.
 
 #### Delegate models and review directory
 
-Enable **Sub-agents**, then configure **Delegate models** in `/plugins configure coder` to offer named model choices to
-`delegate_task`. An empty mapping keeps model inheritance unchanged. Each entry names a model
+With **Sub-agents** on and a saved model besides the active one, `delegate_task` takes an optional `model` argument,
+and the model can pick any model `/model` lists, by its `/model` name (`anthropic:claude-haiku-4-5`,
+`chain:cheap`), for a sub-agent. Ask for it in your prompt: "use `openai:gpt-5.6` for the review". There is no setting
+for this. Omitting `model` keeps the delegate's existing default, and with no other saved model nothing changes. The
+list is read when Pax starts or the plugin reloads, in name order, so it changes only when your saved models
+do: `/reload` after `/model add` offers a new one. It carries no descriptions; use **Delegate models** for those.
+
+To offer named choices of your own instead, configure **Delegate models** in `/plugins configure coder`. A configured
+mapping replaces the `/model` list. An empty mapping keeps model inheritance unchanged. Each entry names a model
 (`PROVIDER[@ACCOUNT]:MODEL`) or saved chain, with an optional description and model settings:
 
 ```json
