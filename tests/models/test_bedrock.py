@@ -119,11 +119,11 @@ with try_import() as imports_successful:
     from urllib3 import HTTPConnectionPool, HTTPResponse
     from urllib3.exceptions import ProtocolError as Urllib3ProtocolError, ReadTimeoutError as Urllib3ReadTimeoutError
 
+    from pydantic_ai.models._stale_thinking_block_warning import AnthropicStaleThinkingBlockWarning
     from pydantic_ai.models.bedrock import (
         BedrockConverseModel,
         BedrockModelName,
         BedrockModelSettings,
-        BedrockStaleThinkingBlockWarning,
         _support_tool_forcing,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
@@ -9978,7 +9978,7 @@ async def test_bedrock_retries_stale_thinking_block_with_drop_block(
         return output
 
     with _enforce_thinking_binding(bedrock_provider.client) as sent:
-        with pytest.warns(BedrockStaleThinkingBlockWarning, match='rejected a replayed thinking block'):
+        with pytest.warns(AnthropicStaleThinkingBlockWarning, match='rejected a replayed thinking block'):
             result = await agent.run(
                 'How many positive integers below 1000 are divisible by 7 but not by 11, and what is their sum? '
                 'Work it out carefully.'
@@ -9992,6 +9992,17 @@ async def test_bedrock_retries_stale_thinking_block_with_drop_block(
             {'prefix_mismatch_behavior': 'drop_block'},
         ]
     )
+    assert result.all_messages()[-1].provider_details == snapshot(
+        {
+            'finish_reason': 'end_turn',
+            'input_transformations': [{'type': 'thinking_dropped', 'reason': 'prefix_binding_mismatch'}],
+        }
+    )
+
+    # The run remembers the drop: a later request asks for it up front, so Bedrock has nothing to reject.
+    with _enforce_thinking_binding(bedrock_provider.client) as sent:
+        await agent.run('Check once more.', message_history=result.all_messages())
+    assert [thinking['block_binding'] for thinking in sent] == snapshot([{'prefix_mismatch_behavior': 'drop_block'}])
 
 
 @pytest.mark.parametrize(
