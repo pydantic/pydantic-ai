@@ -92,6 +92,12 @@ class AbsurdExternalEventWaiter(ExternalEventWaiter):
         answer = await task_ctx.step(f'{step_name}.ask', call_ask)
         if answer is not None:
             return answer
+        no_resolution = ExternalEventError(f'No resolution arrived within {timeout}.')
+        # Absurd doesn't checkpoint an event wait that timed out, so a later replay of the task would wait again, or
+        # take an event emitted after the timeout. This step is completed only when the timeout elapses.
+        timed_out = await task_ctx.begin_step(f'{step_name}.timed_out')
+        if timed_out.done:
+            raise no_resolution
         try:
             # Absurd takes whole seconds; rounding up never ends the wait before the timeout.
             event: object = await task_ctx.await_event(
@@ -100,7 +106,8 @@ class AbsurdExternalEventWaiter(ExternalEventWaiter):
                 timeout=None if timeout is None else math.ceil(timeout.total_seconds()),
             )
         except AbsurdTimeoutError:
-            raise ExternalEventError(f'No resolution arrived within {timeout}.') from None
+            await task_ctx.complete_step(timed_out, True)
+            raise no_resolution from None
         try:
             outcome = _event_adapter.validate_python(event)
         except ValidationError:

@@ -209,8 +209,9 @@ and no worker holds the task meanwhile, and the woken task replays its checkpoin
   [`ExternalEventError`](https://pydantic.dev/docs/ai/api/pydantic-ai/external_events/#pydantic_ai.external_events.ExternalEventError) instead of an answer.
 - **A `timeout` is the event wait's timeout**, rounded up to whole seconds, as Absurd takes them.
   When it expires, Absurd wakes the task, the wait raises `ExternalEventError`, and
-  `HandleDeferredToolCalls` denies the pending calls. Without a `timeout`, the task waits until
-  the event arrives.
+  `HandleDeferredToolCalls` denies the pending calls. A `{name}__external_event.{wait}.timed_out`
+  step records that, so a later attempt of the task doesn't wait again, even if the token was
+  resolved in the meantime. Without a `timeout`, the task waits until the event arrives.
 
 The event key is in the task's checkpoints and isn't a secret: anyone who can write to the Absurd
 database can emit the event and resolve the wait without going through your approval endpoint, so

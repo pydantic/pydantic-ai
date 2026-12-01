@@ -26,7 +26,7 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai_harness.absurd import AbsurdDurability, fail_external_event, resolve_external_event
 from pydantic_ai_harness.absurd._external_events import _EVENT_PREFIX  # pyright: ignore[reportPrivateUsage]
 
-from ._task import checkpoints, running_task_context, wake_sleeping_task
+from ._task import checkpoints, reenter_running_task, running_task_context, wake_sleeping_task
 
 
 @dataclass
@@ -127,6 +127,23 @@ async def test_a_timeout_denies_the_call(absurd: AsyncAbsurd) -> None:
     task_id = await _suspend_on_the_wait(absurd, agent)
 
     async with wake_sleeping_task(absurd, task_id, datetime.now(UTC) + timedelta(hours=1)):
+        result = await agent.run('delete a.txt')
+
+    assert result.output == 'denied: No decision on this tool call arrived: No resolution arrived within 0:05:00.'
+    assert records.asked_about == [['call-1']]
+    assert records.deleted == []
+
+
+async def test_a_replay_after_the_timeout_does_not_wait_again_or_take_a_late_resolution(absurd: AsyncAbsurd) -> None:
+    records = _Records()
+    agent = _agent(records, timeout=timedelta(minutes=5))
+    task_id = await _suspend_on_the_wait(absurd, agent)
+    async with wake_sleeping_task(absurd, task_id, datetime.now(UTC) + timedelta(hours=1)):
+        await agent.run('delete a.txt')
+
+    # The token is resolved after the wait timed out, and then the task is retried, as after a crash.
+    await resolve_external_event(absurd, records.tokens[0], {'approvals': {'call-1': True}})
+    async with reenter_running_task(absurd, task_id):
         result = await agent.run('delete a.txt')
 
     assert result.output == 'denied: No decision on this tool call arrived: No resolution arrived within 0:05:00.'
