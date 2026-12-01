@@ -1395,16 +1395,25 @@ def test_huggingface_zai_glm_5_3_inline_defs():
 
 @pytest.mark.skipif(not mistral_imports(), reason='mistral not installed')
 def test_mistral_zai_glm_5_3_flash_inline_defs():
-    """The `zai-glm-5-3` family match covers Flash with inline-defs transformation; unrelated ids are untouched."""
-    expected = snapshot(
+    """The `zai-glm-5-3` family match covers Flash with inline-defs transformation; unrelated ids are untouched.
+
+    Only GLM-5.3 itself is text-only on Mistral's API; Flash reads images.
+    """
+    assert _normalize(MistralProvider.model_profile('zai-glm-5-3')) == snapshot(
+        {
+            'tool_call_id_length': 9,
+            'supports_image_input': False,
+            'supports_inline_system_prompts': True,
+            'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+        }
+    )
+    assert _normalize(MistralProvider.model_profile('zai-glm-5-3-flash')) == snapshot(
         {
             'tool_call_id_length': 9,
             'supports_inline_system_prompts': True,
             'json_schema_transformer': InlineDefsJsonSchemaTransformer,
         }
     )
-    assert _normalize(MistralProvider.model_profile('zai-glm-5-3')) == expected
-    assert _normalize(MistralProvider.model_profile('zai-glm-5-3-flash')) == expected
     assert _normalize(MistralProvider.model_profile('zai-glm-5-30')) == snapshot(
         {
             'tool_call_id_length': 9,

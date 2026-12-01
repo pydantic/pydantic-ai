@@ -80,6 +80,8 @@ agent = Agent(model)
 ...
 ```
 
+The Mistral SDK applies the client's read timeout to every phase of each request, unless the [`timeout`][pydantic_ai.settings.ModelSettings.timeout] model setting sets another. A client that keeps httpx's default timeout, or has no read timeout, gets the SDK's own default instead.
+
 The Mistral provider also accepts a legacy `httpx.AsyncClient` during Pydantic AI v2, but emits a deprecation warning. Use `httpx2.AsyncClient` for new code; legacy HTTPX client support will be removed in Pydantic AI v3.
 
 ## Tool call IDs

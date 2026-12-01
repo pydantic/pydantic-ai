@@ -5,14 +5,14 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cached_property
-from typing import Any, Literal, assert_never, cast, get_args
+from typing import TYPE_CHECKING, Any, Literal, assert_never, cast, get_args
 
 import httpx2
 import pydantic_core
 
 from .. import _model_errors, _utils
 from .._file_input import TEXT_DOCUMENT_MEDIA_TYPES
-from .._http import HTTPTimeout
+from .._http import HTTPTimeout, legacy_httpx
 from .._run_context import RunContext
 from .._utils import (
     generate_tool_call_id as _generate_tool_call_id,
@@ -26,6 +26,7 @@ from ..exceptions import (
     ModelContextWindowExceededError,
     ModelEmptyResponseError,
     ModelHTTPError,
+    ModelNotFoundError,
 )
 from ..messages import (
     AudioUrl,
@@ -67,6 +68,7 @@ from . import (
     ModelRequestParameters,
     StreamedResponse,
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
+    _suggest_known_model_id_from_provider_error,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
@@ -79,7 +81,7 @@ from ._tool_choice import resolve_tool_choice
 from ._transport_errors import transport_error_message
 
 try:
-    from mistralai.client import Mistral
+    from mistralai.client import VERSION as MISTRAL_SDK_VERSION, Mistral
     from mistralai.client.errors import MistralError
     from mistralai.client.models import (
         AudioChunk as MistralAudioChunk,
@@ -127,6 +129,20 @@ except ImportError as e:  # pragma: lax no cover
         'you can use the `mistral` optional group — `pip install "pydantic-ai-slim[mistral]"`'
     ) from e
 
+# A deprecated legacy `httpx.AsyncClient` raises its own exceptions, which `mistralai` lets through unwrapped too.
+# TODO(v3): drop these, along with legacy `httpx.AsyncClient` support.
+if TYPE_CHECKING:
+    from httpx import (
+        HTTPStatusError as _LegacyHTTPStatusError,
+        TimeoutException as _LegacyTimeoutException,
+        TransportError as _LegacyTransportError,
+    )
+else:
+    # Without legacy `httpx` no error is one of its classes, so the `httpx2` ones, caught anyway, stand in.
+    _LegacyHTTPStatusError = legacy_httpx.HTTPStatusError if legacy_httpx is not None else httpx2.HTTPStatusError
+    _LegacyTransportError = legacy_httpx.TransportError if legacy_httpx is not None else httpx2.TransportError
+    _LegacyTimeoutException = legacy_httpx.TimeoutException if legacy_httpx is not None else httpx2.TimeoutException
+
 
 @contextmanager
 def _map_api_errors(model_name: str) -> Generator[None]:
@@ -138,7 +154,7 @@ def _map_api_errors(model_name: str) -> Generator[None]:
         if e.status_code >= 400:
             raise _map_status_error(e, model_name) from e
         raise ModelAPIError(model_name=model_name, message=e.message) from e
-    except httpx2.HTTPStatusError as e:
+    except (httpx2.HTTPStatusError, _LegacyHTTPStatusError) as e:
         # A retrying transport raises this for a status it gave up on, and `mistralai` lets it through unwrapped.
         body, _, text = _model_errors.transport_error_body(e.response)
         raise _status_error(
@@ -149,9 +165,9 @@ def _map_api_errors(model_name: str) -> Generator[None]:
             headers=dict(e.response.headers),
             text=text,
         ) from e
-    except httpx2.TransportError as e:
+    except (httpx2.TransportError, _LegacyTransportError) as e:
         # `mistralai` doesn't wrap connection errors and timeouts in its own exceptions.
-        timeout = isinstance(e, httpx2.TimeoutException)
+        timeout = isinstance(e, (httpx2.TimeoutException, _LegacyTimeoutException))
         raise _model_errors.connection_error(model_name, transport_error_message(e), e, timeout=timeout) from e
 
 
@@ -188,20 +204,26 @@ def _status_error(
     message = error_message if isinstance(error_message, str) else text
     # Mistral sends its numeric error codes as strings.
     code = str(code) if isinstance(code, str | int) else None
+    suggested_model_id = None
+    if error_type == 'invalid_model':
+        # Mistral rejects an unknown model name with a 400 of this type (code `'1500'`).
+        category = ModelNotFoundError
+        suggested_model_id = _suggest_known_model_id_from_provider_error('mistral', model_name)
     # Mistral sends a context window overflow with the type `invalid_request_prompt_too_long` (code `'3059'`).
     # `'3051'` is its generic invalid arguments code, so it only means an overflow when the message says so.
-    category = (
-        ModelContextWindowExceededError
-        if error_type == 'invalid_request_prompt_too_long'
-        or (code == '3051' and isinstance(error_message, str) and 'maximum context length' in error_message.lower())
-        else _model_errors.http_status_category(status_code, message)
-    )
+    elif error_type == 'invalid_request_prompt_too_long' or (
+        code == '3051' and isinstance(error_message, str) and 'maximum context length' in error_message.lower()
+    ):
+        category = ModelContextWindowExceededError
+    else:
+        category = _model_errors.http_status_category(status_code, message)
     return ModelHTTPError.for_category(
         category,
         status_code=status_code,
         model_name=model_name,
         body=body,
         headers=headers,
+        suggested_model_id=suggested_model_id,
         provider_error_code=code,
         provider_error_type=error_type if isinstance(error_type, str) else None,
     )
@@ -225,7 +247,7 @@ MistralModelName = str | LatestMistralModelNames
 
 Since Mistral supports a variety of date-stamped models, we explicitly list the most popular models but
 allow any name in the type hints.
-Since [the Mistral docs](https://docs.mistral.ai/getting-started/models/models_overview/) for a full list.
+See [the Mistral docs](https://docs.mistral.ai/models) for a full list.
 """
 
 _FINISH_REASON_MAP: dict[MistralFinishReason, FinishReason] = {
@@ -279,7 +301,7 @@ class MistralModel(Model[Mistral]):
     [API Documentation](https://docs.mistral.ai/)
     """
 
-    unsupported_settings = frozenset({'extra_body', 'extra_headers', 'logit_bias', 'service_tier', 'top_k'})
+    unsupported_settings = frozenset({'extra_body', 'logit_bias', 'service_tier', 'top_k'})
 
     json_mode_schema_prompt: str
 
@@ -414,7 +436,7 @@ class MistralModel(Model[Mistral]):
                 reasoning_effort=self._translate_thinking(model_request_parameters),
                 parallel_tool_calls=model_settings.get('parallel_tool_calls'),
                 prompt_cache_key=model_settings.get('mistral_prompt_cache_key', UNSET),
-                http_headers={'User-Agent': get_user_agent()},
+                http_headers=self._http_headers(model_settings),
             )
 
         assert response, 'An unexpected empty response from Mistral.'
@@ -466,10 +488,24 @@ class MistralModel(Model[Mistral]):
             reasoning_effort=reasoning_effort,
             parallel_tool_calls=model_settings.get('parallel_tool_calls'),
             prompt_cache_key=model_settings.get('mistral_prompt_cache_key', UNSET),
-            http_headers={'User-Agent': get_user_agent()},
+            http_headers=self._http_headers(model_settings),
         )
         assert response, 'An unexpected empty response from Mistral.'
         return response
+
+    @staticmethod
+    def _http_headers(model_settings: MistralModelSettings) -> dict[str, str]:
+        """The per-request headers: `extra_headers`, with one `user-agent`, the caller's if they set one, else ours.
+
+        The SDK's `CustomUserAgentHook` replaces a `user-agent` that doesn't start with its `mistral-client-python/`
+        label (and raises `IndexError` on one without a space), and a `user-agent` under another spelling would go
+        out as a second line next to it. So every spelling folds into one lowercase `user-agent` behind that label.
+        """
+        headers = dict(model_settings.get('extra_headers', {}))
+        user_agents = [headers.pop(name) for name in [*headers] if name.lower() == 'user-agent']
+        user_agent = user_agents[-1] if user_agents else get_user_agent()
+        headers['user-agent'] = f'mistral-client-python/{MISTRAL_SDK_VERSION} {user_agent}'
+        return headers
 
     def _get_tool_choice(
         self,
@@ -515,8 +551,17 @@ class MistralModel(Model[Mistral]):
         if not tool_defs:
             return None, None
 
+        # A profile's `json_schema_transformer` sets `strict` from the schema on every tool that leaves it unset,
+        # so on such a model `strict=True` needn't be the user's request: `zai-glm-5-3` would get strict mode on
+        # every tool unasked.
+        sends_strict = self.profile.get('json_schema_transformer') is None
         _tool_functions = [
-            MistralFunction(name=r.name, parameters=r.parameters_json_schema, description=r.description or '')
+            MistralFunction(
+                name=r.name,
+                parameters=r.parameters_json_schema,
+                description=r.description or '',
+                strict=True if sends_strict and r.strict is True else None,
+            )
             for r in tool_defs.values()
         ]
         tools = [MistralTool(function=f) for f in _tool_functions]
@@ -554,6 +599,8 @@ class MistralModel(Model[Mistral]):
         provider_details: dict[str, Any] = {'finish_reason': raw_finish_reason}
         if response.created:  # pragma: no branch
             provider_details['timestamp'] = number_to_datetime(response.created)
+        if (service_tier := _service_tier(response)) is not None:
+            provider_details['service_tier'] = service_tier
         finish_reason = _FINISH_REASON_MAP.get(raw_finish_reason)
 
         return ModelResponse(
@@ -975,6 +1022,9 @@ class MistralStreamedResponse(StreamedResponse):
         with _map_api_errors(self._model_name):
             if self._provider_timestamp is not None:  # pragma: no branch
                 self.provider_details = {'timestamp': self._provider_timestamp}
+            # The SDK ends a stream that breaks off before its terminal chunk silently, so it was cut off unless a
+            # chunk reports a finish reason.
+            self.state = 'incomplete'
             chunk: MistralCompletionEvent
             async for chunk in self._response:
                 for event in self._map_chunk(chunk.data):
@@ -989,6 +1039,9 @@ class MistralStreamedResponse(StreamedResponse):
         if chunk.id:  # pragma: no branch
             self.provider_response_id = chunk.id
 
+        if (service_tier := _service_tier(chunk)) is not None:
+            self.provider_details = {**(self.provider_details or {}), 'service_tier': service_tier}
+
         try:
             choice = chunk.choices[0]
         except IndexError:
@@ -997,6 +1050,7 @@ class MistralStreamedResponse(StreamedResponse):
         if raw_finish_reason := choice.finish_reason:
             self.provider_details = {**(self.provider_details or {}), 'finish_reason': raw_finish_reason}
             self.finish_reason = _FINISH_REASON_MAP.get(raw_finish_reason)
+            self.state = 'complete'
 
         # Handle the text part of the response
         content = choice.delta.content
@@ -1079,6 +1133,12 @@ def _map_usage(
         if k not in {'prompt_tokens', 'completion_tokens', 'total_tokens'}
         if isinstance(v, int)
     }
+    # genai-prices reads these into `output_reasoning_tokens` but not into `details`, which instrumentation reports.
+    # `prompt_tokens_details.cached_tokens` stays out: it already becomes `cache_read_tokens`.
+    completion_details = usage_data.get('completion_tokens_details')
+    reasoning_tokens = completion_details.get('reasoning_tokens') if _utils.is_str_dict(completion_details) else None
+    if isinstance(reasoning_tokens, int) and reasoning_tokens:
+        details['reasoning_tokens'] = reasoning_tokens
     return RequestUsage.extract(
         dict(model=model, usage=usage_data),
         provider=provider,
@@ -1086,6 +1146,12 @@ def _map_usage(
         provider_fallback='mistral',
         details=details or None,
     )
+
+
+def _service_tier(response: MistralChatCompletionResponse | MistralCompletionChunk) -> str | None:
+    """The tier that served the request, which Mistral reports in `usage`."""
+    service_tier = response.usage.service_tier if response.usage is not None else None
+    return service_tier if isinstance(service_tier, str) else None
 
 
 def _map_content(content: MistralOptionalNullable[MistralContent]) -> tuple[str | None, list[str]]:

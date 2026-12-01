@@ -112,9 +112,51 @@ def test_tool_call_id_length(model_name: str):
     assert MistralProvider.model_profile(model_name).get('tool_call_id_length') == 9
 
 
-def test_zai_glm_5_3_inlines_defs_for_tool_schemas():
-    """GLM-5.3 nested tool schemas must not use `$defs` references."""
-    assert mistral_model_profile('zai-glm-5-3').get('json_schema_transformer') == InlineDefsJsonSchemaTransformer
-    assert (
-        MistralProvider.model_profile('zai-glm-5-3').get('json_schema_transformer') == InlineDefsJsonSchemaTransformer
-    )
+@pytest.mark.parametrize('model_name', ['zai-glm-5-3', 'zai-glm-5', 'zai-glm-latest', 'glm-5-latest'])
+def test_zai_glm_5_3_inlines_defs_for_tool_schemas(model_name: str):
+    """GLM-5.3 nested tool schemas must not use `$defs` references, under its alias ids on Mistral's API too."""
+    assert mistral_model_profile(model_name).get('json_schema_transformer') == InlineDefsJsonSchemaTransformer
+    assert MistralProvider.model_profile(model_name).get('json_schema_transformer') == InlineDefsJsonSchemaTransformer
+
+
+_TEXT_ONLY_MODELS = [
+    'codestral-latest',
+    'codestral-2508',
+    'mistral-code-latest',
+    'mistral-code-fim-latest',
+    'voxtral-small-latest',
+    'voxtral-small-2507',
+    'zai-glm-5-3',
+    'zai-glm-5',
+    'zai-glm-latest',
+    'glm-5-latest',
+    'zai-glm-5-2',
+    'glm-5-2',
+]
+
+
+@pytest.mark.parametrize('model_name', _TEXT_ONLY_MODELS)
+def test_text_only_models_take_no_images(model_name: str):
+    """Mistral's API rejects images on these models, so a tool-returned image becomes a note instead of a 400.
+
+    Only the native provider says so: the shared profile is also used by other providers that serve some of
+    these models, where the rejection wasn't checked.
+    """
+    assert MistralProvider.model_profile(model_name).get('supports_image_input') is False
+    assert 'supports_image_input' not in mistral_model_profile(model_name)
+
+
+@pytest.mark.parametrize(
+    'model_name',
+    [
+        'zai-glm-5-3-flash',
+        'deepseek-v4-1-flash-1017',
+        'mistral-small-latest',
+        'mistral-large-latest',
+        'ministral-8b-latest',
+        'magistral-medium-latest',
+    ],
+)
+def test_vision_models_take_images(model_name: str):
+    """Models that read images on Mistral's API, GLM-5.3 Flash included, keep the default."""
+    assert 'supports_image_input' not in MistralProvider.model_profile(model_name)

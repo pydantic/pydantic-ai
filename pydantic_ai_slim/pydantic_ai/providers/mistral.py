@@ -3,6 +3,9 @@ from __future__ import annotations as _annotations
 import os
 from typing import overload
 
+# httpx2 exports no public name for the timeout a client gets when it is built without one.
+from httpx2._config import DEFAULT_TIMEOUT_CONFIG as _HTTPX_DEFAULT_TIMEOUT
+
 from pydantic_ai import ModelProfile
 from pydantic_ai._http import AsyncHTTPClient, create_async_httpx2_client, warn_if_legacy_httpx_client
 from pydantic_ai.exceptions import UserError
@@ -87,6 +90,19 @@ class MistralProvider(Provider[Mistral]):
                     mistral_reasoning_efforts=_LARGE_4_REASONING_EFFORTS,
                 ),
             )
+        # Text-only models on Mistral's API, which answers an image with a 400 ("Image input is not enabled for
+        # this model"), so an image a tool returns would end the run instead of being replaced by a note. GLM-5.3
+        # Flash (`zai-glm-5-3-flash`) does read images. Checked live 2026-12-01. Set here rather than in
+        # `mistral_model_profile`, which other providers that serve some of these models share.
+        if model_name.startswith(('codestral', 'mistral-code', 'voxtral')) or model_name in {
+            'zai-glm-5-3',
+            'zai-glm-5',
+            'zai-glm-latest',
+            'glm-5-latest',
+            'zai-glm-5-2',
+            'glm-5-2',
+        }:
+            profile = merge_profile(profile, ModelProfile(supports_image_input=False))
         return merge_profile(profile, ModelProfile(supports_inline_system_prompts=True))
 
     @overload
@@ -127,6 +143,7 @@ class MistralProvider(Provider[Mistral]):
                     'Set the `MISTRAL_API_KEY` environment variable or pass it via `MistralProvider(api_key=...)`'
                     ' to use the Mistral provider.'
                 )
+            timeout_ms: int | None = None
             if http_client is None:
                 http_client = create_async_httpx2_client()
                 self._own_http_client = http_client
@@ -134,12 +151,25 @@ class MistralProvider(Provider[Mistral]):
             else:
                 # 2 frames up from the helper: this `__init__` and the user's `MistralProvider(...)` call.
                 warn_if_legacy_httpx_client(http_client, consumer='the Mistral provider', stacklevel=2)
+                # The SDK sends a timeout with every request, its own default unless given `timeout_ms`, and it
+                # replaces the timeout of the client passed here. It sends one number, so the client's read
+                # timeout bounds every phase. As in the OpenAI SDK, a client that keeps httpx's default timeout
+                # keeps the SDK's default, so one passed only for a proxy or headers doesn't cut requests off at
+                # 5 seconds. A timeout set to exactly httpx's default looks the same; the `timeout` model setting
+                # covers that case. The SDK can't send no timeout, so a client without a read timeout keeps the
+                # SDK's default too. `as_dict()` also compares a legacy `httpx.Timeout` by value.
+                if (
+                    http_client.timeout.as_dict() != _HTTPX_DEFAULT_TIMEOUT.as_dict()
+                    and (read_timeout := http_client.timeout.read) is not None
+                ):
+                    timeout_ms = int(read_timeout * 1000)
 
             # `AsyncHTTPClient` also admits a deprecated legacy `httpx.AsyncClient`, which Mistral's `httpx2` annotations don't name.
             self._client = Mistral(
                 api_key=api_key,
                 async_client=http_client,  # pyright: ignore[reportArgumentType]
                 server_url=base_url,
+                timeout_ms=timeout_ms,
             )
 
     def _set_http_client(self, http_client: AsyncHTTPClient) -> None:

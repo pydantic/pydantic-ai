@@ -8,9 +8,10 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from enum import Enum
 from functools import cached_property
-from typing import Any, NotRequired, cast
+from typing import Any, Literal, NotRequired, cast
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import httpx2
 import pytest
 from cassetter import Cassette
@@ -51,13 +52,14 @@ from pydantic_ai.exceptions import (
     ModelConnectionError,
     ModelEmptyResponseError,
     ModelHTTPError,
+    ModelRateLimitError,
     ModelRetry,
     TransportPhase,
     UnexpectedModelBehavior,
 )
 from pydantic_ai.messages import BinaryImage
-from pydantic_ai.models import ModelRequestParameters, ToolDefinition
-from pydantic_ai.settings import ThinkingLevel
+from pydantic_ai.models import ModelRequestParameters, ToolDefinition, get_user_agent
+from pydantic_ai.settings import ModelSettings, ThinkingLevel
 from pydantic_ai.usage import RequestUsage, RunUsage
 
 from .._inline_snapshot import snapshot
@@ -74,7 +76,7 @@ from ..conftest import (
 from .mock_async_stream import MockAsyncStream
 
 with try_import() as imports_successful:
-    from mistralai.client import Mistral
+    from mistralai.client import VERSION as MISTRAL_SDK_VERSION, Mistral
     from mistralai.client.errors import HTTPValidationError, ResponseValidationError, SDKError
     from mistralai.client.models import (
         AssistantMessage as MistralAssistantMessage,
@@ -3182,25 +3184,70 @@ def _stream_breaking_off(request: httpx2.Request) -> httpx2.Response:
     )
 
 
+def _client(handler: Callable[[httpx2.Request], httpx2.Response]) -> Callable[[], httpx2.AsyncClient]:
+    return lambda: httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+
+
+def _legacy_connect_error(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError('connection refused', request=request)
+
+
+def _legacy_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.MockTransport(_legacy_connect_error))
+
+
+# The provider warns that it's deprecated when handed a legacy client.
+_LEGACY_CLIENT_DEPRECATED = pytest.mark.filterwarnings(
+    'ignore:`httpx.AsyncClient` support for the Mistral provider is deprecated'
+)
+
+
 @pytest.mark.parametrize(
-    ('handler', 'stream', 'message', 'cause', 'phase'),
+    ('http_client', 'stream', 'message', 'cause', 'phase'),
     [
-        pytest.param(_connect_error, False, 'connection refused', httpx2.ConnectError, 'connect', id='connect'),
-        pytest.param(_connect_error, True, 'connection refused', httpx2.ConnectError, 'connect', id='stream-connect'),
-        pytest.param(_stream_breaking_off, True, 'connection reset', httpx2.ReadError, 'read', id='mid-stream'),
+        pytest.param(
+            _client(_connect_error), False, 'connection refused', httpx2.ConnectError, 'connect', id='connect'
+        ),
+        pytest.param(
+            _client(_connect_error), True, 'connection refused', httpx2.ConnectError, 'connect', id='stream-connect'
+        ),
+        pytest.param(
+            _client(_stream_breaking_off), True, 'connection reset', httpx2.ReadError, 'read', id='mid-stream'
+        ),
+        pytest.param(
+            _legacy_client,
+            False,
+            'connection refused',
+            httpx.ConnectError,
+            'connect',
+            id='legacy-connect',
+            marks=_LEGACY_CLIENT_DEPRECATED,
+        ),
+        pytest.param(
+            _legacy_client,
+            True,
+            'connection refused',
+            httpx.ConnectError,
+            'connect',
+            id='legacy-stream-connect',
+            marks=_LEGACY_CLIENT_DEPRECATED,
+        ),
     ],
 )
 async def test_model_transport_error(
     allow_model_requests: None,
-    handler: Callable[[httpx2.Request], httpx2.Response],
+    http_client: Callable[[], httpx2.AsyncClient | httpx.AsyncClient],
     stream: bool,
     message: str,
     cause: type[Exception],
     phase: TransportPhase,
 ) -> None:
-    """`mistralai` doesn't wrap transport failures; a cassette can't replay one, so a mock transport raises it."""
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
-        provider = MistralProvider(api_key='test-key', http_client=http_client, base_url='http://localhost')
+    """`mistralai` doesn't wrap transport failures; a cassette can't replay one, so a mock transport raises it.
+
+    A deprecated legacy `httpx.AsyncClient` raises its own exceptions, which must be mapped the same way.
+    """
+    async with http_client() as client:
+        provider = MistralProvider(api_key='test-key', http_client=client, base_url='http://localhost')
         agent = Agent(MistralModel('mistral-small-latest', provider=provider))
         with pytest.raises(ModelAPIError) as exc_info:
             if stream:
@@ -3213,6 +3260,37 @@ async def test_model_transport_error(
     assert exc_info.value.phase == phase
     assert exc_info.value.message == message
     assert isinstance(exc_info.value.__cause__, cause)
+
+
+@_LEGACY_CLIENT_DEPRECATED
+@pytest.mark.parametrize('stream', [False, True], ids=['request', 'stream'])
+async def test_legacy_client_gave_up_status_error(allow_model_requests: None, stream: bool) -> None:
+    """A status a retrying transport on a legacy `httpx.AsyncClient` gave up on gets the category its body names.
+
+    The transport raises `httpx.HTTPStatusError`, which `mistralai` lets through unwrapped. A mock transport raises it,
+    since a cassette can't replay a raised exception.
+    """
+
+    def gave_up(request: httpx.Request) -> httpx.Response:
+        response = httpx.Response(
+            429, json={'object': 'error', 'message': 'Requests rate limit exceeded', 'type': 'rate_limited'}
+        )
+        raise httpx.HTTPStatusError('Error status 429', request=request, response=response)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gave_up)) as client:
+        provider = MistralProvider(api_key='test-key', http_client=client, base_url='http://localhost')
+        agent = Agent(MistralModel('mistral-small-latest', provider=provider))
+        with pytest.raises(ModelRateLimitError) as exc_info:
+            if stream:
+                async with agent.run_stream('hello') as result:
+                    # The error raises while the stream opens.
+                    await result.get_output()  # pragma: no cover
+            else:
+                await agent.run('hello')
+
+    assert isinstance(exc_info.value, ModelHTTPError)
+    assert (exc_info.value.status_code, exc_info.value.provider_error_type) == (429, 'rate_limited')
+    assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
 
 
 def test_model_status_error(allow_model_requests: None) -> None:
@@ -4261,6 +4339,63 @@ async def test_mistral_enum_member_docstrings_reach_the_wire(
     )
 
 
+class _MeetingSlot(BaseModel):
+    start: str
+    end: str
+
+
+@pytest.mark.vcr()
+async def test_mistral_glm_5_3_alias_gets_nested_tool_args_as_objects(
+    allow_model_requests: None, mistral_api_key: str, request_capture: RequestCapture
+):
+    """`zai-glm-latest` is GLM-5.3 on Mistral's API, which stringifies a nested argument whose schema is a `$ref`.
+
+    The tool schema goes out with `$defs` inlined, so the nested argument comes back as an object and validates.
+    See https://github.com/pydantic/pydantic-ai/issues/10243.
+    """
+    provider = MistralProvider(api_key=mistral_api_key, http_client=request_capture.client)
+    agent = Agent(MistralModel('zai-glm-latest', provider=provider), retries=0)
+    meetings: list[tuple[str, dict[str, str]]] = []
+
+    @agent.tool_plain
+    def schedule(title: str, slot: _MeetingSlot) -> str:
+        """Schedule a meeting in the given slot."""
+        meetings.append((title, slot.model_dump()))
+        return 'scheduled'
+
+    result = await agent.run(
+        'Schedule "Design review" on 2030-03-04 from 10:00 to 10:30 UTC. Call the tool, then reply done.'
+    )
+
+    assert result.output
+    assert meetings == snapshot([('Design review', {'start': '2030-03-04T10:00:00Z', 'end': '2030-03-04T10:30:00Z'})])
+    assert request_capture.body('/chat/completions')['tools'] == snapshot(
+        [
+            {
+                'function': {
+                    'name': 'schedule',
+                    'parameters': {
+                        'additionalProperties': False,
+                        'properties': {
+                            'title': {'type': 'string'},
+                            'slot': {
+                                'properties': {'start': {'type': 'string'}, 'end': {'type': 'string'}},
+                                'required': ['start', 'end'],
+                                'title': '_MeetingSlot',
+                                'type': 'object',
+                            },
+                        },
+                        'required': ['title', 'slot'],
+                        'type': 'object',
+                    },
+                    'description': 'Schedule a meeting in the given slot.',
+                },
+                'type': 'function',
+            }
+        ]
+    )
+
+
 def _tool_call_ids_on_the_wire(body: dict[str, Any]) -> list[tuple[str, list[str]]]:
     """Each message's role with the tool call IDs it carries: an assistant's calls, or a tool message's answer."""
     ids: list[tuple[str, list[str]]] = []
@@ -4373,6 +4508,58 @@ async def test_mistral_tool_result_tags_name_the_rewritten_tool_call_id(
     ]
 
 
+@pytest.mark.vcr()
+async def test_mistral_text_only_model_gets_a_note_for_a_tool_image(
+    allow_model_requests: None, mistral_api_key: str, request_capture: RequestCapture, image_content: BinaryImage
+):
+    """Codestral takes no images: Mistral's API answers one with a 400 ("Image input is not enabled for this model").
+
+    So the image a tool returned is replaced by a note in the request, and the run goes on.
+    `test_mistral_tool_result_tags_name_the_rewritten_tool_call_id` covers a model that is sent the image.
+    """
+    provider = MistralProvider(api_key=mistral_api_key, http_client=request_capture.client)
+    agent = Agent(MistralModel('codestral-latest', provider=provider))
+
+    @agent.tool_plain
+    def get_image() -> BinaryImage:
+        return image_content  # pragma: no cover
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Get the image.')]),
+        ModelResponse(parts=[ToolCallPart('get_image', {}, tool_call_id='aB3dE5gH9')]),
+        ModelRequest(parts=[ToolReturnPart('get_image', image_content, tool_call_id='aB3dE5gH9')]),
+    ]
+
+    result = await agent.run('Could you see the image? Answer in one sentence.', message_history=history)
+
+    assert result.output
+    assert request_capture.body('/chat/completions')['messages'] == snapshot(
+        [
+            {'content': 'Get the image.', 'role': 'user'},
+            {
+                'role': 'assistant',
+                'content': [],
+                'tool_calls': [
+                    {
+                        'function': {'name': 'get_image', 'arguments': '{}'},
+                        'id': 'aB3dE5gH9',
+                        'type': 'function',
+                        'index': 0,
+                    }
+                ],
+                'prefix': False,
+            },
+            {
+                'content': 'File 241a70 (image/jpeg, 98,572 bytes) was not sent: this model cannot read images.',
+                'role': 'tool',
+                'tool_call_id': 'aB3dE5gH9',
+            },
+            {'role': 'assistant', 'content': [{'text': 'OK', 'type': 'text'}], 'prefix': False},
+            {'content': 'Could you see the image? Answer in one sentence.', 'role': 'user'},
+        ]
+    )
+
+
 async def test_empty_choices_raise_model_empty_response_error(allow_model_requests: None):
     """A completion without choices is a model error, so `FallbackModel` falls back on it, rather than an `AssertionError`.
 
@@ -4429,3 +4616,223 @@ async def test_empty_stream_raises_model_empty_response_error(allow_model_reques
     with pytest.raises(ModelEmptyResponseError, match='Streamed response ended without content or tool calls'):
         async with Agent(model).run_stream('hello'):
             pass
+
+
+#####################
+## Usage details, service tier, headers, strict tools
+#####################
+
+
+async def _response_reporting(usage: MistralUsageInfo, *, stream: bool) -> ModelResponse:
+    """The response of a run whose model answers `'world'` and reports `usage`, streamed or not."""
+    if stream:
+        event = MistralCompletionEvent(
+            data=MistralCompletionChunk(
+                id='x',
+                choices=[
+                    MistralCompletionResponseStreamChoice(
+                        index=0, delta=MistralDeltaMessage(content='world', role='assistant'), finish_reason='stop'
+                    )
+                ],
+                created=1704067200,
+                model='mistral-small-latest',
+                object='chat.completion.chunk',
+                usage=usage,
+            )
+        )
+        mock_client = MockMistralAI.create_stream_mock([event])
+    else:
+        mock_client = MockMistralAI.create_mock(
+            completion_message(MistralAssistantMessage(content='world'), usage=usage)
+        )
+    agent = Agent(MistralModel('mistral-small-latest', provider=MistralProvider(mistral_client=mock_client)))
+    if stream:
+        async with agent.run_stream('hello') as streamed:
+            await streamed.get_output()
+        messages = streamed.all_messages()
+    else:
+        messages = (await agent.run('hello')).all_messages()
+    response = messages[-1]
+    assert isinstance(response, ModelResponse)
+    return response
+
+
+@pytest.mark.parametrize('stream', [False, True], ids=['request', 'stream'])
+@pytest.mark.parametrize(
+    ('reasoning_tokens', 'details'),
+    [pytest.param(152, {'reasoning_tokens': 152}, id='reasoned'), pytest.param(0, {}, id='no-reasoning')],
+)
+async def test_reasoning_tokens_in_usage_details(
+    allow_model_requests: None, stream: bool, reasoning_tokens: int, details: dict[str, int]
+):
+    """`completion_tokens_details.reasoning_tokens` lands in `details`, which instrumentation reports, unless it's 0.
+
+    Mocked: the claim is how one usage object maps, which needs no particular model output.
+    """
+    usage = MistralUsageInfo.model_validate(
+        {
+            'prompt_tokens': 30,
+            'completion_tokens': 158,
+            'total_tokens': 188,
+            'prompt_tokens_details': {'cached_tokens': 0},
+            'completion_tokens_details': {'reasoning_tokens': reasoning_tokens},
+        }
+    )
+
+    response = await _response_reporting(usage, stream=stream)
+
+    assert response.usage.details == details
+    assert response.usage.output_reasoning_tokens == reasoning_tokens
+
+
+@pytest.mark.parametrize('stream', [False, True], ids=['request', 'stream'])
+async def test_service_tier_in_provider_details(allow_model_requests: None, stream: bool):
+    """The tier that served the request, which Mistral reports in `usage`, lands in `provider_details`.
+
+    Mocked: the claim is how one usage object maps, which needs no particular model output.
+    """
+    usage = MistralUsageInfo.model_validate(
+        {'prompt_tokens': 30, 'completion_tokens': 4, 'total_tokens': 34, 'service_tier': 'standard'}
+    )
+
+    response = await _response_reporting(usage, stream=stream)
+
+    assert response.provider_details is not None
+    assert response.provider_details['service_tier'] == 'standard'
+
+
+CALLER_USER_AGENT = 'support-bot/1.0'
+
+
+@pytest.mark.parametrize('stream', [False, True], ids=['request', 'stream'])
+@pytest.mark.parametrize(
+    ('extra_headers', 'user_agent', 'sentinel'),
+    [
+        pytest.param(None, get_user_agent(), None, id='no extra_headers'),
+        pytest.param({'x-probe-sentinel': 'probe'}, get_user_agent(), 'probe', id='other header'),
+        pytest.param({'User-Agent': CALLER_USER_AGENT}, CALLER_USER_AGENT, None, id='User-Agent'),
+        pytest.param({'user-agent': CALLER_USER_AGENT}, CALLER_USER_AGENT, None, id='user-agent'),
+        pytest.param({'USER-AGENT': CALLER_USER_AGENT}, CALLER_USER_AGENT, None, id='USER-AGENT'),
+    ],
+)
+async def test_user_agent_and_extra_headers_on_the_wire(
+    allow_model_requests: None,
+    stream: bool,
+    extra_headers: dict[str, str] | None,
+    user_agent: str,
+    sentinel: str | None,
+):
+    """One user-agent line goes out, ours or the caller's from `extra_headers` in any spelling, after the SDK's label.
+
+    The SDK replaces a `user-agent` that doesn't start with its `mistral-client-python/` label, and fails on a
+    one-word one. Other `extra_headers` go out as given. Not recorded: the claim is about the request's header
+    lines, which no response bears on.
+    """
+    sent: list[httpx2.Headers] = []
+
+    def answer(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request.headers)
+        return httpx2.Response(400, json={'object': 'error', 'message': 'probe', 'type': 'probe'})
+
+    settings = ModelSettings(extra_headers=extra_headers) if extra_headers is not None else None
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(answer)) as client:
+        provider = MistralProvider(api_key='test-key', http_client=client, base_url='http://localhost')
+        agent = Agent(MistralModel('mistral-small-latest', provider=provider))
+        with pytest.raises(ModelHTTPError):
+            if stream:
+                async with agent.run_stream('hello', model_settings=settings) as result:
+                    # The error raises while the stream opens.
+                    await result.get_output()  # pragma: no cover
+            else:
+                await agent.run('hello', model_settings=settings)
+
+    [headers] = sent
+    assert [value.decode() for name, value in headers.raw if name.lower() == b'user-agent'] == [
+        f'mistral-client-python/{MISTRAL_SDK_VERSION} {user_agent}'
+    ]
+    assert headers.get('x-probe-sentinel') == sentinel
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'strict', 'sent'),
+    [
+        pytest.param('mistral-small-latest', True, True, id='strict'),
+        pytest.param('mistral-small-latest', None, None, id='unset'),
+        pytest.param('mistral-small-latest', False, None, id='not-strict'),
+        # The profile's `InlineDefsJsonSchemaTransformer` fills in `strict=True` for the tool, which didn't ask.
+        pytest.param('zai-glm-5-3', None, None, id='inferred-by-schema-transformer'),
+    ],
+)
+async def test_tool_strict_on_the_wire(
+    allow_model_requests: None, model_name: str, strict: bool | None, sent: bool | None
+):
+    """Only a tool's own `strict=True` reaches Mistral's `function.strict`.
+
+    Not recorded: the claim is the outgoing tool definition for each profile, and
+    `test_mistral_strict_tool_keeps_arguments_in_the_schema` records what Mistral does with it.
+    """
+    sent_strict: list[object] = []
+
+    def answer(request: httpx2.Request) -> httpx2.Response:
+        sent_strict.append(json.loads(request.read())['tools'][0]['function'].get('strict'))
+        return httpx2.Response(400, json={'object': 'error', 'message': 'probe', 'type': 'probe'})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(answer)) as client:
+        provider = MistralProvider(api_key='test-key', http_client=client, base_url='http://localhost')
+        agent = Agent(MistralModel(model_name, provider=provider))
+
+        @agent.tool_plain(strict=strict)
+        def paint(color: Literal['red', 'blue']) -> str:
+            """Paint the wall."""
+            return f'Painted the wall {color}.'  # pragma: no cover
+
+        with pytest.raises(ModelHTTPError):
+            await agent.run('Paint the wall.')
+
+    assert sent_strict == [sent]
+
+
+class Paint(BaseModel):
+    """Paint the wall."""
+
+    color: Literal['red', 'blue']
+
+
+@pytest.mark.vcr()
+async def test_mistral_strict_tool_keeps_arguments_in_the_schema(
+    allow_model_requests: None, mistral_api_key: str, request_capture: RequestCapture
+):
+    """With `strict=True`, Mistral keeps a tool's arguments to its schema, even when asked for a value outside it.
+
+    An output tool, so the call is forced (`tool_choice='any'`): a function tool the model may skip, and asked for
+    a color its schema doesn't allow, `mistral-small-latest` answered in text instead of calling it.
+    """
+    provider = MistralProvider(api_key=mistral_api_key, http_client=request_capture.client)
+    agent = Agent(
+        MistralModel('mistral-small-latest', provider=provider),
+        output_type=ToolOutput(Paint, name='paint', strict=True),
+    )
+
+    result = await agent.run('Call paint with color exactly "green". Do not use any other color.')
+
+    assert request_capture.body('/chat/completions')['tools'] == snapshot(
+        [
+            {
+                'function': {
+                    'name': 'paint',
+                    'parameters': {
+                        'properties': {'color': {'enum': ['red', 'blue'], 'type': 'string'}},
+                        'required': ['color'],
+                        'title': 'Paint',
+                        'type': 'object',
+                    },
+                    'description': 'Paint the wall.',
+                    'strict': True,
+                },
+                'type': 'function',
+            }
+        ]
+    )
+    assert result.output == snapshot(Paint(color='red'))
+    # One request: the first call already kept to the schema, so no validation retry was needed.
+    assert len(request_capture.bodies('/chat/completions')) == 1
