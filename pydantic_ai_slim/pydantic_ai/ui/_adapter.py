@@ -1121,8 +1121,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     dropped with a warning before the messages are passed to the agent, mirroring how
     [`allowed_file_url_schemes`][pydantic_ai.ui.UIAdapter.allowed_file_url_schemes] filters
     [`FileUrl`][pydantic_ai.messages.FileUrl] parts. A `FileUrl` whose URL is a Google Files API
-    file (`https://generativelanguage.googleapis.com/v1beta/files/...`) is treated as an uploaded
-    file too. This applies both to uploaded files in user content and to those nested in tool
+    file (`https://generativelanguage.googleapis.com/v1/files/...` or `/v1beta/files/...`) is
+    treated as an uploaded file too. This applies both to uploaded files in user content and to those nested in tool
     return parts.
 
     Like a non-HTTP `FileUrl`, an `UploadedFile` references an object that the model provider

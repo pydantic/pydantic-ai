@@ -754,8 +754,9 @@ _(This example is complete, it can be run "as is")_
 
     History saved by an earlier version has no such record. In it, a mapping shaped like a URL-based
     item is reconstructed only as an HTTP(S) URL with `force_download` reset, and only when it carries
-    `media_type`. A mapping shaped like an uploaded file or a non-HTTP URL stays a mapping, and so do
-    the uploaded files and non-HTTP URLs your tools returned before the upgrade. If that history's
+    `media_type`. A mapping shaped like an uploaded file, a Google Files API file URL or a non-HTTP URL
+    stays a mapping, and so do the uploaded files, Google Files API file URLs and non-HTTP URLs your tools
+    returned before the upgrade. If that history's
     tool results came only from your own code, not from data a third party wrote, such as a record an
     MCP server or an external API returned, load it with
     `ModelMessagesTypeAdapter.validate_json(data, context={'pydantic_ai': {'rebuild_unrecorded_tool_files': True}})`

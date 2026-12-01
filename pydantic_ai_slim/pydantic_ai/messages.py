@@ -1468,7 +1468,8 @@ def _check_file_provenance(value: Any) -> Any:
 
     History saved before records existed can't tell its files from mappings shaped like them. In it, such a
     mapping is rebuilt only into what a client-submitted file may be after `sanitize_messages`: an HTTP(S)
-    URL with `force_download` reset. An `UploadedFile` or a non-HTTP URL stays a mapping.
+    URL with `force_download` reset. An `UploadedFile`, a Google Files API file URL or a non-HTTP URL stays a
+    mapping.
     """
     record = _loaded_file_digests.get()
     if record is None or isinstance(record, _RebuildAll) or not isinstance(value, Mapping):
@@ -1477,7 +1478,9 @@ def _check_file_provenance(value: Any) -> Any:
     if isinstance(record, _Unrecorded):
         url = mapping.get('url')
         if mapping.get('kind') == 'uploaded-file' or not (
-            isinstance(url, str) and urlparse(url).scheme.lower() in ('http', 'https')
+            isinstance(url, str)
+            and urlparse(url).scheme.lower() in ('http', 'https')
+            and not _names_google_files_api_file(url)
         ):
             raise PydanticCustomError('unrecorded_file', 'Not a file this tool result recorded')
         if mapping.get('force_download', False) is not False:
@@ -7070,8 +7073,8 @@ def sanitize_messages(
     - [`UploadedFile`][pydantic_ai.messages.UploadedFile] items unless `allow_uploaded_files=True`.
       Like a non-HTTP `FileUrl`, an `UploadedFile` references an object the model provider fetches
       using the server-side IAM role. A [`FileUrl`][pydantic_ai.messages.FileUrl] whose URL is a
-      Google Files API file (`https://generativelanguage.googleapis.com/v1beta/files/...`) is treated
-      as an uploaded file. Applies to uploaded files in user content and those nested in tool return
+      Google Files API file (`https://generativelanguage.googleapis.com/v1/files/...` or
+      `/v1beta/files/...`) is treated as an uploaded file. Applies to uploaded files in user content and those nested in tool return
       parts.
     - [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref], resetting it
       to `None` (disable with `strip_workspace_refs=False`). The most recent reference in history is
@@ -7555,6 +7558,21 @@ def _sanitize_request_parts(
     return new_parts, stripped_system_prompt, dropped_capability_part
 
 
+def _names_google_files_api_file(url: str) -> bool:
+    """Whether a URL names a Google Files API file, under `v1` or `v1beta`.
+
+    The host is compared in any case, and the default port may be given.
+    """
+    if _utils.is_google_files_api_url(url):
+        return True
+    parsed = urlparse(url)
+    return (
+        parsed.scheme == 'https'
+        and parsed.netloc.lower() in ('generativelanguage.googleapis.com', 'generativelanguage.googleapis.com:443')
+        and parsed.path.startswith(('/v1/files', '/v1beta/files'))
+    )
+
+
 def _filter_user_content(
     content: Sequence[UserContent],
     allowed_file_url_schemes: set[str],
@@ -7581,7 +7599,7 @@ def _filter_user_content(
             if scheme and scheme not in allowed_file_url_schemes:
                 disallowed_schemes.add(scheme)
                 continue
-            if not allow_uploaded_files and _utils.is_google_files_api_url(item.url):
+            if not allow_uploaded_files and _names_google_files_api_file(item.url):
                 dropped_uploaded_file_providers.add('google')
                 continue
             item = _sanitize_file_url(item, allowed_file_url_force_download, reset_force_download_values)
@@ -7769,7 +7787,7 @@ def _sanitize_tool_return_item(
         if scheme and scheme not in allowed_file_url_schemes:
             disallowed_schemes.add(scheme)
             return False, item
-        if not allow_uploaded_files and _utils.is_google_files_api_url(item.url):
+        if not allow_uploaded_files and _names_google_files_api_file(item.url):
             dropped_uploaded_file_providers.add('google')
             return False, item
         return True, _sanitize_file_url(item, allowed_file_url_force_download, reset_force_download_values)
