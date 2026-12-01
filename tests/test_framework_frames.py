@@ -48,6 +48,7 @@ from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile, merge_profile
 from pydantic_ai.profiles.anthropic import anthropic_model_profile
+from pydantic_ai.profiles.moonshotai import moonshotai_model_profile
 from pydantic_ai.profiles.openai import openai_model_profile
 from pydantic_ai.settings import FramingAnnouncement, ModelSettings
 
@@ -1012,6 +1013,31 @@ def test_claude_sonnet_4_6_gets_each_turns_change_after_its_users_words():
         'How do I change my email?',
         f'{SEALED_SYSTEM_OPEN}Sign off with Beta.</system>',
     ]
+
+
+@pytest.mark.parametrize(
+    'model_name, sealed',
+    [pytest.param('kimi-k3', True, id='kimi-k3'), pytest.param('kimi-k2.5', False, id='kimi-k2.5')],
+)
+def test_kimi_k3_gets_each_turns_change_as_a_sealed_block_after_the_users_words(model_name: str, sealed: bool):
+    """Kimi K3's profile seals a mid-conversation system block and places it after the user's words; K2.5's doesn't."""
+    model = FunctionModel(
+        lambda _messages, _info: ModelResponse(parts=[TextPart('ok')]),
+        profile=merge_profile(moonshotai_model_profile(model_name), ModelProfile(supports_inline_system_prompts=False)),
+    )
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hi.')]),
+        ModelResponse(parts=[TextPart('Hello.')]),
+        ModelRequest(parts=[SystemPromptPart('Sign off with Beta.'), UserPromptPart('How do I change my email?')]),
+    ]
+
+    texts = request_texts(model.prepare_messages(messages, ModelRequestParameters())[-1:])
+
+    if sealed:
+        assert texts == ['How do I change my email?', f'{SEALED_SYSTEM_OPEN}Sign off with Beta.</system>']
+    else:
+        assert SEALED_SYSTEM_OPEN not in ''.join(texts)
+        assert any('Sign off with Beta.' in t for t in texts)
 
 
 def test_a_user_note_names_a_sealed_block_only_when_sealed():
