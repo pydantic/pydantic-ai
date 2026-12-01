@@ -509,6 +509,7 @@ class _ToolReturnWithRawContentResult(_RecordsContentFiles):
     _: KW_ONLY
     content: list[_ContentItem]
     metadata: Any = None
+    complete: bool | None = None
     tools: list[str] | None = None
 
 
@@ -540,6 +541,7 @@ def _record_tool_return(result: ToolReturn[Any]) -> _ToolReturn | _ToolReturnWit
             return_value=result.return_value,
             content=[item if isinstance(item, _USER_CONTENT_TYPES) else _RawContentItem(item) for item in content],
             metadata=result.metadata,
+            complete=result.complete,
             tools=result.tools,
         )
     )
@@ -550,6 +552,7 @@ def _tool_return_with_raw_content(result: _ToolReturnWithRawContentResult) -> To
         result.return_value,
         content=[item.value if isinstance(item, _RawContentItem) else item for item in result.content],
         metadata=result.metadata,
+        complete=result.complete,
         tools=result.tools,
     )
 

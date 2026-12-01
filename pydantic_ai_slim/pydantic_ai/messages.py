@@ -2806,7 +2806,7 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
         if isinstance(content, str):
             try:
                 content = pydantic_core.from_json(content)
-            except ValueError:
+            except (ValueError, TypeError):  # `TypeError` on a str holding a lone surrogate
                 return None
         if isinstance(content, dict):
             return cast('dict[str, Any]', content)
@@ -4629,12 +4629,14 @@ class BaseToolCallPart(Generic[ArgsT_co]):
         This is just for convenience with models that require dicts as input.
 
         Args:
-            raise_if_invalid: If `True`, a `ValueError` or `AssertionError`
-                caused by malformed or non-object JSON in `args` will be re-raised.  When
+            raise_if_invalid: If `True`, malformed JSON in `args` raises a `ValueError` (as
+                does a str holding a lone surrogate, which isn't valid UTF-8) and non-object
+                JSON an `AssertionError`.  When
                 `False` (the default), such JSON is handled gracefully by
                 returning `{'INVALID_JSON': '<raw args>'}` so that the value
                 can still be sent to a model API (e.g. during a retry flow)
-                without crashing.
+                without crashing. A lone surrogate stays in `<raw args>`, though, so
+                that value still can't be encoded as UTF-8 to send.
         """
         if not self.args:
             return {}
@@ -4646,10 +4648,13 @@ class BaseToolCallPart(Generic[ArgsT_co]):
             if not isinstance(args, dict):
                 raise AssertionError('args should be a dict')
             return cast(dict[str, Any], args)
-        except (ValueError, AssertionError):
-            if raise_if_invalid:
-                raise
-            return {INVALID_JSON_KEY: self.args}
+        except (ValueError, AssertionError, TypeError) as e:
+            if not raise_if_invalid:
+                return {INVALID_JSON_KEY: self.args}
+            if isinstance(e, TypeError):
+                # `from_json` raises `TypeError` on a str holding a lone surrogate, which isn't valid UTF-8.
+                raise ValueError('`args` holds a lone surrogate, which is not valid UTF-8') from e
+            raise
 
     def args_as_json_str(self) -> str:
         """Return the arguments as a JSON string.

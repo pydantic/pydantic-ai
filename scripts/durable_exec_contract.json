@@ -5147,6 +5147,18 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::wrap_tool_call_result"
       ]
     },
+    "ToolReturn.complete": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_record_tool_return",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_tool_return_with_raw_content"
+      ]
+    },
     "ToolReturn.content": {
       "engines": [
         "durable_exec"

@@ -440,7 +440,8 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         if new_value is None and content_text is None:
             return original
 
-        if _dropped_data(new_value, value_handle) or _dropped_data(content_text, content_handle):
+        # `complete` is about the return value; reduced `content` goes to the model separately, with its own marker.
+        if _dropped_data(new_value, value_handle):
             complete = False
 
         return self._assemble(

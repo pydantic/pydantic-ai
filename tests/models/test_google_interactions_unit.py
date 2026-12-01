@@ -12,6 +12,7 @@ import pytest
 from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai._context_size import context_input_tokens
+from pydantic_ai._http import DEFAULT_HTTP_TIMEOUT
 from pydantic_ai.direct import model_request, model_request_stream
 from pydantic_ai.exceptions import (
     ModelAPIError,
@@ -211,6 +212,94 @@ async def test_no_server_timeout_without_a_client_timeout(allow_model_requests: 
     await model_request(model, [ModelRequest.user_text_prompt('hello')])
 
     assert mock_google.headers[-1].get_list('x-server-timeout') == []
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize(
+    ('client_timeout', 'http_options_timeout_ms', 'settings_timeout', 'expected'),
+    [
+        pytest.param(30, None, None, 30, id='client-timeout'),
+        pytest.param(httpx2.Timeout(600, connect=5), None, None, 600, id='per-phase-client-timeout'),
+        pytest.param(None, None, None, DEFAULT_HTTP_TIMEOUT, id='no-client-timeout'),
+        pytest.param(30, 60_000, None, 60, id='http-options-timeout'),
+        pytest.param(30, None, 45, 45, id='settings-timeout'),
+    ],
+)
+async def test_caller_built_client_sends_numeric_timeouts(
+    allow_model_requests: None,
+    mock_google: MockGoogle,
+    stream: bool,
+    client_timeout: float | httpx2.Timeout | None,
+    http_options_timeout_ms: int | None,
+    settings_timeout: float | None,
+    expected: float,
+):
+    """A request through a caller's `Client` on an HTTPX2 client carries its timeout as numbers.
+
+    That is the `ModelSettings` or `HttpOptions` timeout when one is set, else the HTTPX2 client's read timeout, or the
+    default, in every phase. With none set, google-genai 2.x would build the request with legacy HTTPX's
+    `USE_CLIENT_DEFAULT`, which an HTTPX2 client rejects.
+    Not recorded: the claim is about the request's timeout extension.
+    """
+    timeouts: list[object] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        timeouts.append(request.extensions['timeout'])
+        return mock_google.handle(request)
+
+    client = Client(
+        api_key='test-key',
+        http_options=HttpOptions(
+            timeout=http_options_timeout_ms,
+            httpx_async_client=httpx2.AsyncClient(timeout=client_timeout, transport=httpx2.MockTransport(handle)),
+        ),
+    )
+    model = GoogleInteractionsModel('gemini-3.8-flash', provider=GoogleProvider(client=client))
+    messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hello')]
+    settings: GoogleInteractionsModelSettings = {} if settings_timeout is None else {'timeout': settings_timeout}
+    if stream:
+        mock_google.sse = [{'event_type': 'interaction.completed', 'interaction': {'status': 'completed'}}]
+        async with model_request_stream(model, messages, model_settings=settings) as streamed:
+            async for _ in streamed:
+                pass
+    else:
+        await model_request(model, messages, model_settings=settings)
+
+    assert timeouts == [{'connect': expected, 'read': expected, 'write': expected, 'pool': expected}]
+
+
+async def test_caller_built_legacy_client_keeps_its_own_timeouts(allow_model_requests: None, mock_google: MockGoogle):
+    """A caller's `Client` on a legacy HTTPX client keeps that client's own per-phase timeouts.
+
+    google-genai's legacy `USE_CLIENT_DEFAULT` works there, so the model sends no timeout of its own.
+    Not recorded: the claim is about the request's timeout extension.
+    """
+    timeouts: list[object] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        timeouts.append(request.extensions['timeout'])
+        return httpx.Response(200, json=mock_google.body)
+
+    http_client = httpx.AsyncClient(timeout=httpx.Timeout(600, connect=5), transport=httpx.MockTransport(handle))
+    client = Client(api_key='test-key', http_options=HttpOptions(httpx_async_client=http_client))
+    model = GoogleInteractionsModel('gemini-3.8-flash', provider=GoogleProvider(client=client))
+
+    await model_request(model, [ModelRequest.user_text_prompt('hello')])
+
+    assert timeouts == [{'connect': 5, 'read': 600, 'write': 600, 'pool': 600}]
+
+
+def test_google_genai_3_leaves_the_timeout_to_the_sdk(monkeypatch: pytest.MonkeyPatch):
+    """On google-genai 3.x, which sends HTTPX2's own `USE_CLIENT_DEFAULT`, the model adds no timeout for a caller's `Client`.
+
+    Not recorded, and through the private `_http_options`: the locked google-genai is 2.x, so a request would go out
+    with its legacy default.
+    """
+    monkeypatch.setattr('pydantic_ai.models.google_interactions._genai_version', '3.0.0')
+    client = Client(api_key='test-key', http_options=HttpOptions(httpx_async_client=httpx2.AsyncClient()))
+    model = GoogleInteractionsModel('gemini-3.8-flash', provider=GoogleProvider(client=client))
+
+    assert 'timeout' not in model._http_options({}, [])  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize(

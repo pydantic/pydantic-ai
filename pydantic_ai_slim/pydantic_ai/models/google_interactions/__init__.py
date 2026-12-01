@@ -16,6 +16,7 @@ from pydantic import ConfigDict, JsonValue, TypeAdapter
 from typing_extensions import TypedDict
 
 from ... import _model_errors, _utils
+from ..._http import DEFAULT_HTTP_TIMEOUT
 from ..._run_context import RunContext
 from ..._thinking_part import render_replayed_thinking
 from ...exceptions import ModelHTTPError, UnexpectedModelBehavior, UserError
@@ -79,7 +80,7 @@ from .. import (
 from .._tool_choice import resolve_tool_choice
 
 try:
-    from google.genai import Client, interactions as gi
+    from google.genai import Client, __version__ as _genai_version, interactions as gi
 
     # Interactions uses separate compatibility errors that the public google.genai.errors does not export.
     from google.genai._gaos.lib.compat_errors import APIConnectionError, APIError, APIStatusError, APITimeoutError
@@ -458,10 +459,24 @@ class GoogleInteractionsModel(Model[Client]):
             if caller_user_agents
             else f'{sdk_user_agent} {get_user_agent()}'
         )
+        http_options_timeout_ms = self.client._api_client._http_options.timeout  # pyright: ignore[reportPrivateUsage]
         # The Interactions SDK never sends `X-Server-Timeout`, so without this a long decode is cut off mid-stream.
-        _google_common.set_server_timeout(headers, self.client._api_client._http_options.timeout)  # pyright: ignore[reportPrivateUsage]
+        _google_common.set_server_timeout(headers, http_options_timeout_ms)
         options: _HttpOptions = {'extra_headers': headers}
-        if (timeout := settings.get('timeout')) is not None:
+        timeout = settings.get('timeout')
+        http_client = self.client.aio.interactions.sdk_configuration.async_client
+        # google-genai 2.x builds a request that sets no timeout with legacy HTTPX's `USE_CLIENT_DEFAULT`, which an
+        # HTTPX2 client rejects. Send the HTTPX2 client's read timeout, or the default, to every phase instead, as
+        # `BaseGoogleProvider._build_http_options` pins it for an `http_client`.
+        # TODO: remove once the `google` extra requires `google-genai>=3` (https://github.com/pydantic/pydantic-ai/issues/12732).
+        if (
+            timeout is None
+            and http_options_timeout_ms is None
+            and isinstance(http_client, httpx2.AsyncClient)
+            and int(_genai_version.split('.', 1)[0]) < 3
+        ):
+            timeout = http_client.timeout.read or DEFAULT_HTTP_TIMEOUT
+        if timeout is not None:
             # google-genai applies an `httpx.Timeout` to each request it continues a long decode in. A number would bound
             # the whole call instead, and a stream would check it before each event.
             options['timeout'] = (

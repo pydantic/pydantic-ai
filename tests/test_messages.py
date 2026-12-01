@@ -3413,6 +3413,19 @@ def test_args_as_dict_raise_if_invalid_non_dict_json():
         part.args_as_dict(raise_if_invalid=True)
 
 
+@pytest.mark.parametrize('args', [pytest.param('{"q": "\udce9"}', id='value'), pytest.param('{"\ud800": 1}', id='key')])
+def test_args_as_dict_lone_surrogate_is_malformed_json(args: str):
+    """A str holding a lone surrogate isn't valid UTF-8, so it's handled like any other malformed JSON.
+
+    `pydantic_core.from_json` raises `TypeError` on it, which `raise_if_invalid=True` turns into the documented `ValueError`.
+    """
+    part = ToolCallPart(tool_name='test_tool', args=args)
+    assert part.args_as_dict() == {INVALID_JSON_KEY: args}
+    with pytest.raises(ValueError, match='lone surrogate') as exc_info:
+        part.args_as_dict(raise_if_invalid=True)
+    assert isinstance(exc_info.value.__cause__, TypeError)
+
+
 def test_args_as_dict_rejects_non_dict_json_under_optimization():
     """Non-object JSON stays invalid when `python -O` strips `assert` statements.
 
@@ -3732,6 +3745,8 @@ def test_structured_content_returns_structured_json_or_none():
     assert ToolReturnPart(tool_name='t', tool_call_id='c4', content='not json').structured_content() is None
     assert ToolReturnPart(tool_name='t', tool_call_id='c5', content='"just a string"').structured_content() is None
     assert ToolReturnPart(tool_name='t', tool_call_id='c6', content=42).structured_content() is None
+    # A str holding a lone surrogate isn't valid UTF-8, so it isn't JSON either.
+    assert ToolReturnPart(tool_name='t', tool_call_id='c7', content='{"a": "\udce9"}').structured_content() is None
 
 
 def test_narrow_type_upgrades_json_string_content():
