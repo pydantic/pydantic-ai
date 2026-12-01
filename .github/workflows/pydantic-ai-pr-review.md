@@ -604,7 +604,9 @@ resolved before you started and are authoritative — do not re-derive them:
 - Head branch: `${{ needs.eligibility.outputs.head_ref }}`
 - Base branch: `${{ needs.eligibility.outputs.base_ref }}`
 
-The head commit above is checked out for you, so files you `Read` are the PR's versions.
+The head commit above is checked out for you, so files you `Read` are the PR's versions,
+except `.agents/`, `.github/`, `.pydantic-ai/` and the root `AGENTS.md`, which are the
+default branch's.
 
 Your review comments are pinned to that pull request for you; you do not pass a pull
 request number to `create_pull_request_review_comment` or `submit_pull_request_review`.
