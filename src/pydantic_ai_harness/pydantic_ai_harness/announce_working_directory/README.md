@@ -6,6 +6,24 @@ Tell the model the workspace's working directory, so it uses relative paths inst
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: Announce Working Directory: name the workspace's directory in the instructions
+    accDescr: Before the first model request, AnnounceWorkingDirectory asks the run's workspace for working_dir(), starting a sandbox that isn't running yet. The model's instructions then say the working directory is that path, so the model uses relative paths. Without a workspace, or with one that is gone, the line is left out.
+    announce["AnnounceWorkingDirectory()<br/>before the first request"]:::capability
+    workspace["run's workspace<br/>working_dir(), starts<br/>a sandbox if needed"]:::external
+    instructions["instructions: The working<br/>directory is /home/me/project"]
+    model(["model<br/>uses relative paths"])
+    missing["no workspace,<br/>or one that is gone:<br/>line left out"]:::blocked
+    announce <-->|"asks for its directory"| workspace
+    announce --> instructions
+    instructions --> model
+    announce -.-x missing
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Usage
 
 uv:
