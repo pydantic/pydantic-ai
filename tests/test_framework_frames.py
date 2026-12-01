@@ -2,7 +2,8 @@
 
 Frames are plain tags, so nothing about them is stored in history or carried through a UI client. These tests check
 where the announcement goes on a model with mid-conversation system messages, that nothing at all is added to a
-conversation that never needs it, that content goes out byte for byte, and that frames a capability writes get no
+conversation that never needs it, that content goes out byte for byte (except the tags of a `<system verified>` copy in
+the user's own prompt on a sealed model, which are escaped in the request), and that frames a capability writes get no
 lookalike note. The note for a `<pyai:context>` lookalike in particular, with its recorded case, is tested in
 `tests/models/test_context_lookalike_note.py`.
 """
