@@ -415,9 +415,12 @@ class OpenAIResponsesModelSettings(OpenAIChatModelSettings, total=False):
     """
 
     openai_include_web_search_sources: bool
-    """Whether to include the web search results in the response.
+    """Whether to include the sources of each web search in the response.
 
     Corresponds to the `web_search_call.action.sources` value of the `include` parameter in the Responses API.
+
+    For the text the model read, use
+    [`openai_include_web_search_results`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_include_web_search_results].
     """
 
     openai_include_web_search_results: bool
