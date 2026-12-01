@@ -4,6 +4,7 @@ from __future__ import annotations as _annotations
 
 import base64
 import json
+import re
 from collections.abc import Mapping
 from typing import Any, Literal, assert_never, cast, get_args
 
@@ -228,6 +229,10 @@ def map_web_search_call_for_replay(
     )
 
 
+_WEB_SEARCH_RESULT_REFS = re.compile(r'\ue200cite(?:\ue202\w+)+\ue201|(?<=ref_id\\":\\")turn\d+[a-z]+\d+')
+"""The refs to a result in the JSON of web search results: its citation marker, and the `ref_id` of a page opened from it."""
+
+
 def web_search_results_for_replay(item: NativeToolCallPart, message: ModelResponse) -> str | None:
     """The text of the results that `message` holds for a `WebSearchTool` call, or `None` if it holds none."""
     if item.tool_name != WebSearchTool.kind:
@@ -240,7 +245,9 @@ def web_search_results_for_replay(item: NativeToolCallPart, message: ModelRespon
             and (results := part.content.get('results'))
             and isinstance(results, list)
         ):
-            return to_json(results).decode()
+            # The API only resolves a ref in the response that ran the search. The model cites a ref it's shown, so
+            # sending one back puts a raw citation marker in its answer.
+            return _WEB_SEARCH_RESULT_REFS.sub('', to_json(results).decode())
     return None
 
 

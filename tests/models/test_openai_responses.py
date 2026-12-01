@@ -15756,7 +15756,8 @@ async def test_openai_responses_web_search_results_replay(allow_model_requests: 
     """A web search whose results are in the message history is replayed with them, and one without by its ID.
 
     The API ignores `results` on a `web_search_call` item and doesn't restore them from its ID, so they're sent as a
-    function call and its output. Mocked because the recorded tests can't make a search come back without results.
+    function call and its output, without the refs to them that OpenAI puts in the text: the API can't resolve a ref the
+    model copies into a later answer. Mocked because the recorded tests can't make a search come back without results.
 
     Test for https://github.com/pydantic/pydantic-ai/issues/10182
     """
@@ -15782,7 +15783,7 @@ async def test_openai_responses_web_search_results_replay(allow_model_requests: 
                     'type': 'text_result',
                     'url': 'https://example.com',
                     'title': 'Pydantic',
-                    'snippet': 'Données validées',
+                    'snippet': '\ue200cite\ue202turn2view0\ue201 Source: open({"ref_id":"turn1search0"}); Données validées',
                 }
             ],
         },
@@ -15811,7 +15812,7 @@ async def test_openai_responses_web_search_results_replay(allow_model_requests: 
                         'type': 'text_result',
                         'url': 'https://example.com',
                         'title': 'Pydantic',
-                        'snippet': 'Données validées',
+                        'snippet': '\ue200cite\ue202turn2view0\ue201 Source: open({"ref_id":"turn1search0"}); Données validées',
                     }
                 ],
             },
@@ -15851,7 +15852,7 @@ async def test_openai_responses_web_search_results_replay(allow_model_requests: 
             {
                 'type': 'function_call_output',
                 'call_id': 'ws_2',
-                'output': '[{"type":"text_result","url":"https://example.com","title":"Pydantic","snippet":"Données validées"}]',
+                'output': '[{"type":"text_result","url":"https://example.com","title":"Pydantic","snippet":" Source: open({\\"ref_id\\":\\"\\"}); Données validées"}]',
             },
             {'role': 'user', 'content': 'q'},
         ]
@@ -15869,7 +15870,7 @@ async def test_openai_responses_web_search_results_replay(allow_model_requests: 
             {
                 'type': 'function_call_output',
                 'call_id': 'ws_2',
-                'output': '[{"type":"text_result","url":"https://example.com","title":"Pydantic","snippet":"Données validées"}]',
+                'output': '[{"type":"text_result","url":"https://example.com","title":"Pydantic","snippet":" Source: open({\\"ref_id\\":\\"\\"}); Données validées"}]',
             },
             {'role': 'user', 'content': 'q'},
         ]
