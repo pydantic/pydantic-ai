@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from typing import Any
 
@@ -23,6 +24,7 @@ class ExternalToolset(AbstractToolset[AgentDepsT]):
     validate_args: bool
     """Whether the arguments of each tool call are checked against the tool's `parameters_json_schema`."""
     _id: str | None
+    _args_validators: dict[str, SchemaValidator | SchemaValidatorProt]
 
     def __init__(self, tool_defs: list[ToolDefinition], *, id: str | None = None, validate_args: bool = False):
         """Build a new `ExternalToolset`.
@@ -40,6 +42,7 @@ class ExternalToolset(AbstractToolset[AgentDepsT]):
         self.tool_defs = tool_defs
         self.validate_args = validate_args
         self._id = id
+        self._args_validators = {}
 
     @property
     def id(self) -> str | None:
@@ -59,12 +62,16 @@ class ExternalToolset(AbstractToolset[AgentDepsT]):
     def _args_validator(self, tool_def: ToolDefinition) -> SchemaValidator | SchemaValidatorProt:
         if not self.validate_args:
             return TOOL_SCHEMA_VALIDATOR
-        return json_schema_args_validator(
-            TOOL_SCHEMA_VALIDATOR,
-            tool_def.parameters_json_schema,
-            tool_name=tool_def.name,
-            what='`ExternalToolset(validate_args=True)`',
-        )
+        # Built once per schema, not at every step, as `get_tools` runs for each model request.
+        key = f'{tool_def.name}:{json.dumps(tool_def.parameters_json_schema, sort_keys=True)}'
+        if (validator := self._args_validators.get(key)) is None:
+            validator = self._args_validators[key] = json_schema_args_validator(
+                TOOL_SCHEMA_VALIDATOR,
+                tool_def.parameters_json_schema,
+                tool_name=tool_def.name,
+                what='`ExternalToolset(validate_args=True)`',
+            )
+        return validator
 
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
