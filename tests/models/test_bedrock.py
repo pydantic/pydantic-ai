@@ -123,6 +123,7 @@ with try_import() as imports_successful:
         BedrockConverseModel,
         BedrockModelName,
         BedrockModelSettings,
+        BedrockStaleThinkingBlockWarning,
         _support_tool_forcing,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
@@ -9908,3 +9909,132 @@ async def test_non_json_response_body_raises_model_api_error(
     assert exc_info.value.message.startswith(message)
     if call == 'stream':
         assert isinstance(exc_info.value.__cause__, EventStreamParserError)
+
+
+_STALE_THINKING_BLOCK_ERROR = (
+    'messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. '
+    'Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to "drop_block". '
+    'The `system` prompt differs from the one this block was created with.'
+)
+
+
+@contextmanager
+def _enforce_thinking_binding(client: BaseClient) -> Generator[list[dict[str, Any]]]:
+    """Make an account that doesn't enforce thinking block binding behave like one that does.
+
+    Sonnet 5.5 enforces the check by default only for accounts created on or after 2026-08-31, so a request that asks
+    for no `prefix_mismatch_behavior` of its own gets `'error'` here. Yields the `thinking` field of every request.
+    """
+    sent: list[dict[str, Any]] = []
+
+    def enforce(params: dict[str, Any], **_: object) -> None:
+        # Copies, since botocore hands over the caller's own dicts.
+        fields = dict(params.get('additionalModelRequestFields') or {})
+        thinking = dict(fields.get('thinking') or {'type': 'adaptive'})
+        if 'block_binding' not in thinking:
+            fields['anthropic_beta'] = ['thinking-binding-controls-2026-08-01']
+            thinking['block_binding'] = {'prefix_mismatch_behavior': 'error'}
+        fields['thinking'] = thinking
+        params['additionalModelRequestFields'] = fields
+        sent.append(thinking)
+
+    event = 'before-parameter-build.bedrock-runtime.Converse'
+    client.meta.events.register(event, enforce)
+    try:
+        yield sent
+    finally:
+        client.meta.events.unregister(event, enforce)
+
+
+@pytest.mark.moves_cache_prefix(
+    reason='the framing announcement joins the system prompt on the retry, which is the rejection'
+)
+async def test_bedrock_retries_stale_thinking_block_with_drop_block(
+    allow_model_requests: None, bedrock_provider: BedrockProvider
+):
+    """The framing announcement joins the system prompt on the retry, so Bedrock rejects the replayed thinking block.
+
+    The request is retried once with `prefix_mismatch_behavior='drop_block'`. https://github.com/pydantic/pydantic-ai/issues/14939
+    """
+
+    class Quote(BaseModel):
+        holds: bool
+
+    agent = Agent(
+        BedrockConverseModel('global.anthropic.claude-sonnet-5-5', provider=bedrock_provider),
+        output_type=Quote,
+        instructions='Check the quote.',
+        model_settings={'max_tokens': 4000, 'thinking': 'xhigh'},
+    )
+
+    attempts = 0
+
+    @agent.output_validator
+    def require_second_attempt(output: Quote) -> Quote:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ModelRetry('Check again.')
+        return output
+
+    with _enforce_thinking_binding(bedrock_provider.client) as sent:
+        with pytest.warns(BedrockStaleThinkingBlockWarning, match='rejected a replayed thinking block'):
+            result = await agent.run(
+                'How many positive integers below 1000 are divisible by 7 but not by 11, and what is their sum? '
+                'Work it out carefully.'
+            )
+
+    assert result.output == snapshot(Quote(holds=True))
+    assert [thinking['block_binding'] for thinking in sent] == snapshot(
+        [
+            {'prefix_mismatch_behavior': 'error'},
+            {'prefix_mismatch_behavior': 'error'},
+            {'prefix_mismatch_behavior': 'drop_block'},
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'message', 'fields'),
+    [
+        pytest.param('us.amazon.nova-micro-v1:0', _STALE_THINKING_BLOCK_ERROR, None, id='model-does-not-bind'),
+        pytest.param('global.anthropic.claude-sonnet-5-5', 'Some other validation error.', None, id='unrelated-400'),
+        pytest.param(
+            'global.anthropic.claude-sonnet-5-5',
+            _STALE_THINKING_BLOCK_ERROR,
+            {'thinking': {'type': 'adaptive', 'block_binding': {'prefix_mismatch_behavior': 'error'}}},
+            id='user-set-block-binding',
+        ),
+        pytest.param(
+            'global.anthropic.claude-sonnet-5-5',
+            _STALE_THINKING_BLOCK_ERROR,
+            {'thinking': {'type': 'between_tools'}},
+            id='non-adaptive-thinking',
+        ),
+    ],
+)
+async def test_bedrock_does_not_retry_other_rejections(
+    allow_model_requests: None, model_name: str, message: str, fields: dict[str, Any] | None
+):
+    """Only a binding model's stale thinking block rejection is retried, and not when the caller set the binding."""
+    provider = BedrockProvider(
+        region_name='us-east-1',
+        aws_access_key_id='AKIA6666666666666666',
+        aws_secret_access_key='6666666666666666666666666666666666666666',
+    )
+    model = BedrockConverseModel(model_name, provider=provider)
+    calls = 0
+
+    def reject(request: AWSPreparedRequest, **_: object) -> AWSResponse:
+        nonlocal calls
+        calls += 1
+        body = json.dumps({'message': message}).encode()
+        headers = HTTPHeaders()
+        headers['x-amzn-errortype'] = 'ValidationException'
+        return AWSResponse(request.url, 400, headers, HTTPResponse(body=io.BytesIO(body), preload_content=False))
+
+    model.client.meta.events.register_last('before-send.bedrock-runtime', reject)  # pyright: ignore[reportArgumentType]
+    settings = BedrockModelSettings(bedrock_additional_model_requests_fields=fields) if fields else None
+    with pytest.raises(ModelHTTPError):
+        await model.request([ModelRequest.user_text_prompt('Hello')], settings, ModelRequestParameters())
+    assert calls == 1

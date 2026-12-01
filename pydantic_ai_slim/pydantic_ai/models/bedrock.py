@@ -366,6 +366,64 @@ def _register_extra_headers(client: BedrockRuntimeClient) -> None:
             )
 
 
+# Models that bind thinking blocks to the prefix that produced them reject a replay once it changes, e.g. when the
+# framing announcement joins the system prompt on a retry. This is the same recovery `AnthropicModel` has, via the
+# `additionalModelRequestFields` Converse forwards to the model; see `anthropic/_thinking_binding.py`.
+_THINKING_BINDING_BETA = 'thinking-binding-controls-2026-08-01'
+_STALE_THINKING_BLOCK_MARKER = 'The block is bound to a different conversation'
+
+
+class BedrockStaleThinkingBlockWarning(Warning):
+    """Warning raised when Bedrock rejected a replayed thinking block and Pydantic AI retried without it.
+
+    Claude models that bind each thinking block to the conversation prefix that produced it reject a replay once that
+    prefix changes, which the framing announcement joining the system prompt on a retry does by design.
+    See [`AnthropicStaleThinkingBlockWarning`][pydantic_ai.models.anthropic.AnthropicStaleThinkingBlockWarning] for
+    which models enforce the check. The rejected request is retried once with
+    `thinking.block_binding.prefix_mismatch_behavior='drop_block'`, so the model no longer sees that turn's reasoning.
+    """
+
+
+def _drop_stale_thinking_blocks(
+    profile: ModelProfile, params: ConverseRequestTypeDef, error: ModelHTTPError
+) -> ConverseRequestTypeDef | None:
+    """The request to retry once after Bedrock rejected a replayed thinking block as bound to a different prefix.
+
+    `None` unless the model binds thinking blocks and the caller set no `block_binding` of their own: an explicit
+    `'error'` is a caller asking to fail. Anthropic accepts `block_binding` only alongside adaptive thinking.
+    """
+    body = error.body
+    message = cast('Mapping[str, Any]', body.get('Error') or {}).get('Message') if isinstance(body, Mapping) else None
+    if (
+        error.status_code != 400
+        or not profile.get('anthropic_binds_thinking_blocks', False)
+        or not isinstance(message, str)
+        or _STALE_THINKING_BLOCK_MARKER not in message
+    ):
+        return None
+    fields: dict[str, Any] = dict(params.get('additionalModelRequestFields') or {})
+    thinking: dict[str, Any] = dict(fields.get('thinking') or {})
+    if 'block_binding' in thinking or thinking.get('type', 'adaptive') != 'adaptive':
+        return None
+    fields['anthropic_beta'] = list(dict.fromkeys([*(fields.get('anthropic_beta') or []), _THINKING_BINDING_BETA]))
+    fields['thinking'] = {'type': 'adaptive', **thinking, 'block_binding': {'prefix_mismatch_behavior': 'drop_block'}}
+    return {**params, 'additionalModelRequestFields': fields}
+
+
+def _warn_stale_thinking_block_recovery(model_name: str) -> None:
+    warnings.warn(
+        f'{model_name!r} rejected a replayed thinking block: Claude binds each thinking block to the conversation '
+        'prefix that produced it, and that prefix changed between requests. Pydantic AI retried with '
+        "`prefix_mismatch_behavior='drop_block'`, so the run continued without that turn's reasoning. The cause is "
+        'something earlier in the request that is not byte-stable between turns, such as instructions carrying a '
+        'per-request value, or a tool added, removed or reordered mid-conversation. That same instability '
+        'invalidates the prompt cache. To keep the retry and silence this warning: '
+        "`warnings.simplefilter('ignore', BedrockStaleThinkingBlockWarning)`.",
+        BedrockStaleThinkingBlockWarning,
+        stacklevel=3,
+    )
+
+
 async def _call_bedrock(
     client: BedrockRuntimeClient,
     method: Callable[..., _BedrockCallResult],
@@ -1651,22 +1709,33 @@ class BedrockConverseModel(Model[BaseClient]):
 
         # One client object for both registration and the call, in case the property is reassigned mid-request.
         client = self.client
+        try:
+            return await self._send_converse(client, params, stream, settings)
+        except ModelHTTPError as e:
+            retry_params = _drop_stale_thinking_blocks(self.profile, params, e)
+            if retry_params is None:
+                raise
+        _warn_stale_thinking_block_recovery(self.model_name)
+        return await self._send_converse(client, retry_params, stream, settings)
+
+    async def _send_converse(
+        self,
+        client: BedrockRuntimeClient,
+        params: ConverseRequestTypeDef,
+        stream: bool,
+        settings: BedrockModelSettings,
+    ) -> ConverseResponseTypeDef | ConverseStreamResponseTypeDef:
         with _map_api_errors(
             self.model_name,
             self._provider.model_id_namespace,
             strict_schema_limits=self._classifies_schema_too_complex(),
         ):
             if stream:
-                model_response = await _call_bedrock(
-                    client, client.converse_stream, params, settings.get('extra_headers')
-                )
-            else:
-                model_response = await _call_bedrock(client, client.converse, params, settings.get('extra_headers'))
-                if 'output' not in model_response:
-                    raise ModelAPIError(
-                        model_name=self.model_name, message=_MISSING_RESPONSE_FIELD.format(field='output')
-                    )
-        return model_response
+                return await _call_bedrock(client, client.converse_stream, params, settings.get('extra_headers'))
+            model_response = await _call_bedrock(client, client.converse, params, settings.get('extra_headers'))
+            if 'output' not in model_response:
+                raise ModelAPIError(model_name=self.model_name, message=_MISSING_RESPONSE_FIELD.format(field='output'))
+            return model_response
 
     @staticmethod
     def _add_settings_params(params: ConverseRequestTypeDef, model_settings: BedrockModelSettings) -> None:

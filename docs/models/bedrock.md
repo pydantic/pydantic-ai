@@ -174,6 +174,10 @@ while it reasons. A `thinking` setting does not change this: `tool_choice='requi
 
 Claude's thinking signatures and redacted thinking are verified on every platform, so history from [`AnthropicModel`](anthropic.md#history-across-platforms), on the Anthropic API or any other client, continues on a Claude model here with its thinking, and the other way round: for Claude models, `BedrockConverseModel` has the `anthropic` [canonical system](../message-history.md#sending-history-to-another-provider). It recognizes them by the profile's `bedrock_thinking_variant`, which you can set to `'anthropic'` in `profile=` for a model the name doesn't identify, such as an [application inference profile](#using-aws-application-inference-profiles). Other models keep their reasoning to Bedrock. For an application inference profile that routes to GPT-5.6, GPT-6 or GPT-6.1 Sol, set it to `'openai_responses'`, so their encrypted reasoning isn't sent to Claude models on Bedrock.
 
+### Thinking block binding
+
+Claude Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable and Mythos bind each thinking block to the conversation prefix that produced it, and reject a replay once that prefix changes, as when the framing announcement joins the system prompt on a retry. See [Thinking block binding](anthropic.md#thinking-block-binding) for which models and accounts enforce the check. When Bedrock rejects the request for that reason, `BedrockConverseModel` retries it once with `thinking.block_binding.prefix_mismatch_behavior='drop_block'` in `additionalModelRequestFields`, as `AnthropicModel` does, and emits a [`BedrockStaleThinkingBlockWarning`][pydantic_ai.models.bedrock.BedrockStaleThinkingBlockWarning]. **The model no longer sees that turn's reasoning.** A `block_binding`, or a non-`adaptive` thinking type, in `bedrock_additional_model_requests_fields` opts out of the retry.
+
 ### Array constraints in structured output
 
 For Claude, GLM, Qwen, and Gemma models that support structured output, Pydantic AI moves array `contains`
