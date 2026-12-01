@@ -1383,6 +1383,7 @@ async def test_valid_tool_return_content_payload_is_unchanged() -> None:
                 },
             ],
             'metadata': None,
+            'complete': None,
             'tools': None,
             'kind': 'tool-return',
         },
