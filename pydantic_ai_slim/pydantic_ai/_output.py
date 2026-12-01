@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, NewType, Self, cast, ge
 
 import pydantic_core
 from pydantic import BaseModel, Json, TypeAdapter, ValidationError, create_model
+from pydantic._internal import _generics
 from pydantic_core import (
     ErrorDetails,
     InitErrorDetails,
@@ -31,6 +32,7 @@ from ._json_schema_validation import VALIDATING_PARTIAL_OUTPUT
 from ._run_context import AgentDepsT, RunContext
 from .exceptions import ModelRetry, ToolRetryError, UnexpectedModelBehavior, UserError
 from .output import (
+    DEFAULT_OUTPUT_TOOL_NAME,
     NativeOutput,
     OutputContext,
     OutputDataT,
@@ -84,7 +86,6 @@ Usage `OutputValidatorFunc[AgentDepsT, T]`.
 """
 
 
-DEFAULT_OUTPUT_TOOL_NAME = 'final_result'
 DEFAULT_OUTPUT_TOOL_DESCRIPTION = 'The final response which ends this conversation'
 
 
@@ -126,9 +127,23 @@ def _isinstance_maybe_generic(value: object, type_: type[Any] | NewType) -> bool
     `isinstance(x, list[Bar])` raises `TypeError`; we fall back to the generic origin
     (here `list`), so union output resolution still matches the collection type when the
     element type can't be checked at runtime. A `TypedDict`, generic or not, matches a `dict`,
-    and a `NewType` matches the type it wraps.
+    a `NewType` matches the type it wraps, a union matches what any of its members matches,
+    and a type alias matches what the type it aliases matches.
     """
     type_ = _utils.unwrap_annotated(type_)
+    if typing_objects.is_typealiastype(alias := get_origin(type_) or type_):
+        # `isinstance` can't check a type alias; its values are those of the type it aliases, with a subscripted
+        # generic alias's arguments substituted the way Pydantic substitutes them to validate it.
+        try:
+            return _isinstance_maybe_generic(
+                value, _generics.replace_types(alias.__value__, _generics.get_standard_typevars_map(type_))
+            )
+        except TypeError:
+            # The aliased type is one neither `isinstance` nor its origin can check, like `Final[int]`.
+            return False
+    if union_args := _utils.get_union_args(type_):
+        # `isinstance` can't check a union with a member it can't check, nor, on Python 3.11-3.13, its `Union` origin.
+        return any(_isinstance_maybe_generic(value, arg) for arg in union_args)
     if get_origin(type_) is Literal:
         # `isinstance` can't check a `Literal`, nor its origin; a value matches it if it's one of its values.
         return value in get_args(type_)
@@ -137,7 +152,7 @@ def _isinstance_maybe_generic(value: object, type_: type[Any] | NewType) -> bool
         try:
             return _isinstance_maybe_generic(value, type_.__supertype__)
         except TypeError:
-            # The wrapped type is one neither `isinstance` nor its origin can check, like a generic type alias.
+            # The wrapped type is one neither `isinstance` nor its origin can check, like `Final[int]`.
             return False
     if is_typeddict(get_origin(type_) or type_):
         # `isinstance` can't check a `TypedDict`, nor the origin of a parametrized generic one;

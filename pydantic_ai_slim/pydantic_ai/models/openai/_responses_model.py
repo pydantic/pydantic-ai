@@ -58,7 +58,6 @@ from typing_extensions import TypedDict
 from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span, get_instructions
-from ..._output import DEFAULT_OUTPUT_TOOL_NAME
 from ..._run_context import RunContext
 from ..._thinking_part import render_replayed_thinking
 from ..._utils import (
@@ -124,7 +123,7 @@ from ...native_tools import (
     WebSearchTool,
 )
 from ...native_tools._tool_search import ToolSearchTool
-from ...output import OutputObjectDefinition
+from ...output import DEFAULT_OUTPUT_TOOL_NAME, OutputObjectDefinition
 from ...profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ...profiles.openai import OpenAIModelProfile, OpenAISystemPromptRole
 from ...providers import Provider, infer_provider
@@ -2898,15 +2897,23 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         """Whether the OpenAI conversation holds `response`.
 
         OpenAI adds a response's input and output items to its conversation only once the response completes.
-        A response whose stream dropped or was cancelled before it finished may have completed anyway, or not,
-        so its output items are looked up among the conversation's newest items. One with no item IDs to look
-        up is taken as missing.
+        A response whose stream dropped, was cancelled, or ended before its terminal event may have completed
+        anyway, or not, so its output items are looked up among the conversation's newest items. With no item IDs
+        to look up, a dropped or cancelled response is taken as missing, and one whose stream ended before its
+        terminal event as held.
 
         Only the newest page, of up to 100 items, is read. The caller stops at the first response the
         conversation holds, so a held response is on that page unless something else added 100 or more items to
-        the conversation since.
+        the conversation since. When the page is full and lacks the response's items, a dropped or cancelled
+        response is taken as missing and sent again, and one whose stream ended before its terminal event as held.
+        Either guess fails the next request when it's wrong: OpenAI rejects the duplicate items of a response sent
+        again, and a tool result whose call the conversation lacks.
         """
-        if response.state != 'interrupted' or response.finish_reason is not None:
+        # A stream records a raw finish reason only from its terminal event, while a non-streamed response that's still
+        # pending records its status as one.
+        ended_early = response.state == 'incomplete' and 'finish_reason' not in (response.provider_details or {})
+        cut_off = response.state == 'interrupted' or ended_early
+        if not cut_off or response.finish_reason is not None:
             return True
         item_ids = {
             part.id
@@ -2914,13 +2921,13 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if not isinstance(part, NativeToolReturnPart | NativeToolSearchReturnPart) and part.id
         }
         if not item_ids:
-            return False
+            return ended_early
         extra_headers, timeout = self._build_request_options(model_settings)
         with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
             items = await with_max_retries(self.client, model_settings).conversations.items.list(
                 conversation_id, order='desc', limit=100, extra_headers=extra_headers, timeout=timeout
             )
-        return not item_ids.isdisjoint(item.id for item in items.data)
+        return not item_ids.isdisjoint(item.id for item in items.data) or (ended_early and items.has_more is True)
 
     async def _map_messages(
         self,

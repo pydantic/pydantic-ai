@@ -43,7 +43,6 @@ from pydantic_ai_pax.runtime.session import (
     ModelDefaults,
     SessionModels,
     StockAgent,
-    WorkspacelessCapability,
     local_workspace,
     resolve_model_name,
 )
@@ -57,7 +56,7 @@ from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 from pydantic_ai_pax.ui.stderr_relay import relay_stderr
-from pydantic_ai_pax.ui.telemetry_log import telemetry_log
+from pydantic_ai_pax.ui.telemetry_log import telemetry_log, unhandled_log
 from pydantic_ai_pax.ui.terminal_background import terminal_background
 
 DepsT = TypeVar('DepsT')
@@ -70,7 +69,7 @@ def _resumed_docs(ctx: RunContext[None]) -> ClaiDocs | None:
 
 def create_agent(model: str | None = None) -> Agent[None, str]:
     """Build the base Pax agent. The coding tools come from the built-in `coder` plugin, not from here."""
-    return Agent(model, deps_type=type(None), capabilities=[PaxDocs(), WorkspacelessCapability(_resumed_docs)])
+    return Agent(model, deps_type=type(None), capabilities=[PaxDocs(), _resumed_docs])
 
 
 def create_stock_agent(model: Model | str | None = None) -> StockAgent[None, str]:
@@ -82,7 +81,7 @@ def create_stock_agent(model: Model | str | None = None) -> StockAgent[None, str
         model,
         deps_type=type(None),
         output_type=str,
-        capabilities=[PaxDocs(), WorkspacelessCapability(_resumed_docs)],
+        capabilities=[PaxDocs(), _resumed_docs],
         name='clai2',
     )
 
@@ -253,6 +252,12 @@ async def chat(
     served: WebHandoff | None = None
     with (
         telemetry_log(shell.context.store.path.with_name('telemetry.log'), console=console),
+        unhandled_log(
+            shell.context.store.path.with_name('asyncio.log'),
+            ('asyncio',),
+            notice='The event loop reported problems, such as connections reset while closing',
+            console=console,
+        ),
         relay_stderr() if console.is_terminal else nullcontext(),
     ):
         async with agent:

@@ -13,6 +13,8 @@ from typing import Any
 
 import pytest
 import yaml
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 sys.path.insert(0, str(Path(__file__).parent))
 import issue_pr_attention_monitor as monitor
@@ -2904,33 +2906,35 @@ def _workflow_jobs() -> list[tuple[str, str, list[dict[str, Any]]]]:
 
 
 _SCRIPTS = Path(__file__).parent
-_LOCK_PIN = re.compile(r'^(\S+?)==(\S+)(?: \\\n +--hash=sha256:[0-9a-f]{64})+', re.M)
+# One locked requirement: its pin, its environment marker if any, and its hashes.
+_LOCK_PIN = re.compile(r'^(\S+?)==(\S+)((?: ; [^\\\n]+?)?)(?: \\\n +--hash=sha256:[0-9a-f]{64})+', re.M)
 
 
 def _lock_pins(stem: str) -> dict[str, str]:
-    """Each package `<stem>.txt` pins, with its version; every requirement line must carry its hashes."""
-    lock = (_SCRIPTS / f'{stem}.txt').read_text(encoding='utf-8')
+    """Each package `.github/<stem>.txt` pins, with its version; every requirement line must carry its hashes."""
+    lock = (_SCRIPTS.parent / f'{stem}.txt').read_text(encoding='utf-8')
     entries = _LOCK_PIN.findall(lock)
     assert [line for line in lock.splitlines() if line and not line.startswith((' ', '#'))] == [
-        f'{name}=={version} \\' for name, version in entries
+        f'{name}=={version}{marker} \\' for name, version, marker in entries
     ], stem
-    return dict(entries)
+    return {name: version for name, version, _ in entries}
 
 
-@pytest.mark.parametrize('stem', ['requirements', 'telemetry-requirements'])
+@pytest.mark.parametrize('stem', ['scripts/requirements', 'scripts/telemetry-requirements'])
 def test_each_requirements_lock_pins_and_hashes_every_package_of_its_input(stem: str):
     """`--require-hashes --no-deps` installs exactly a lock's lines, so each pins one version and carries its hashes."""
     pins = _lock_pins(stem)
-    for line in (_SCRIPTS / f'{stem}.in').read_text(encoding='utf-8').splitlines():
+    for line in (_SCRIPTS.parent / f'{stem}.in').read_text(encoding='utf-8').splitlines():
         if line and not line.startswith(('#', '-')):
-            name, _, version = line.partition('==')
+            requirement = Requirement(line)
+            name = canonicalize_name(requirement.name)
             assert name in pins, (stem, line)
-            assert version in ('', pins[name]), (stem, line)
+            assert requirement.specifier.contains(pins[name], prereleases=True), (stem, line)
 
 
 def test_the_telemetry_lock_adds_logfire_to_the_requirements_lock_at_the_same_pins():
-    telemetry = _lock_pins('telemetry-requirements')
-    assert _lock_pins('requirements').items() <= telemetry.items()
+    telemetry = _lock_pins('scripts/telemetry-requirements')
+    assert _lock_pins('scripts/requirements').items() <= telemetry.items()
     assert 'logfire' in telemetry
 
 
@@ -2942,12 +2946,17 @@ _INSTALL = re.compile(
     r'(?:\bpip3? install\b|\buv tool install\b|\buvx\b|\bpipx\b|\buv run\b[^\n;&|]*?--with[= ]|(?<!\S)--with[= ])'
     r'[^\n;&|]*'
 )
-# One of the two locks, from the checkout, from `setup-douwebot-tools`' own path, or from the copy
-# `publish-review` fetches.
+# One of the two script locks, from the checkout, from `setup-douwebot-tools`' own path, or from the copy
+# `publish-review` fetches; or the published engine definition's runtime lock: the copy its preinstall step
+# fetches by blob id, the copy `ci.yml` reads at the revision `shared/engine-zai.md` imports, or the checkout's.
 _LOCKED_INSTALL_FORM = re.compile(
     r'pip install (?:--quiet )?--require-hashes --no-deps (?:--(?:target \S+|user) )?-r '
     r'(?:\.github/scripts/(?:telemetry-)?requirements\.txt'
     r'|"\$GITHUB_ACTION_PATH/\.\./\.\./scripts/requirements\.txt"|"\$RUNNER_TEMP/requirements\.txt")'
+    r'|pip install --quiet --user --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r '
+    r'(?:"\$lock"|"\$RUNNER_TEMP/pydantic-ai-engine-requirements\.txt")'
+    r'|pip install --quiet --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r '
+    r'src/pydantic_ai_harness/gh-aw/requirements\.txt'
 )
 _LOCK_INSTALL_PATH = re.compile(r'-r (\.github/scripts/\S*requirements\.txt)')
 # Every install that takes no `.github/scripts` dependency, with why it installs by name. Each pattern matches
@@ -2955,22 +2964,15 @@ _LOCK_INSTALL_PATH = re.compile(r'-r (\.github/scripts/\S*requirements\.txt)')
 _UNLOCKED_INSTALLS: list[tuple[re.Pattern[str], str]] = [
     (
         re.compile(
-            r'pip install --quiet --user --disable-pip-version-check "pydantic-ai-harness\[coder\]==[^"]+"'
-            r' "pydantic-ai-pax==[^"]+" "pydantic-ai-slim\[[a-z,]+\]>=[^"]+" "cryptography>=[^"]+"'
-            r'(?: "logfire>=[^"]+")?'
+            r'pip install --quiet --user --disable-pip-version-check '
+            r'"pydantic-ai-harness\[coder\]==[^"]+" "pydantic-ai-pax==[^"]+"'
+            r' "pydantic-ai-slim\[[a-z,]+\]>=[^"]+" "cryptography>=[^"]+"'
         ),
-        'the gh-aw engine runtime, from the engine definition',
+        "the gh-aw engine runtime at a workflow's own `engine: version:`, from the engine definition",
     ),
     (
         re.compile(r'pip install --quiet --user --disable-pip-version-check "logfire>=[^"]+"'),
-        'Logfire for the gh-aw engine runtime, from the same engine definition',
-    ),
-    (
-        re.compile(
-            r"pip install --quiet --user --disable-pip-version-check 'pydantic-ai-slim\[logfire,retries\]>=[^']+'"
-            r" 'fastmcp-slim\[client\]>=[^']+' 'mcp>=[^']+' 'opentelemetry-exporter-otlp-json-file>=[^']+'"
-        ),
-        'the gh-aw shim runtime that stage-gh-aw-agent.sh stages',
+        'Logfire for the same engine runtime, from the same engine definition',
     ),
     (
         re.compile(
@@ -2995,7 +2997,6 @@ _UNLOCKED_INSTALLS: list[tuple[re.Pattern[str], str]] = [
         'the OpenSandbox server a live sandbox test starts',
     ),
     (re.compile(r'uv tool install pre-commit'), 'pre-commit, for the checks of the @claude job'),
-    (re.compile(r'uv tool install ripgrep --force --quiet'), 'ripgrep, for the agent sandbox'),
 ]
 
 
@@ -3120,7 +3121,7 @@ def test_weekly_digest_workflow_is_monday_or_manual_read_only_and_secret_isolate
     for job_name in ('notify', 'alert'):
         assert 'environment' not in jobs[job_name]
         action = jobs[job_name]['steps'][0]
-        assert action['uses'] == 'slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d'
+        assert action['uses'] == 'slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa'
         assert action['with']['webhook'] == '${{ secrets.PYDANTIC_AI_TRIAGE_SLACK_WEBHOOK_URL }}'
 
 

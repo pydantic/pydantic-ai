@@ -721,7 +721,8 @@ an ancestor's file is sent once as a workspace-sourced `ContextFilePart` (again 
 
 `nested_traversal=True` (the default) surfaces the instruction files between the working directory and
 whatever `FileSystem` reads, lists, writes or edits in, shallowest first, each directory once while its note is in the
-conversation (`nested_inject='contents'` by default, or `'pointer'`), in the message tail so the cached
+conversation, and again on a run's first traversal after the file a note inlined changed
+(`nested_inject='contents'` by default, or `'pointer'`), in the message tail so the cached
 prefix stays stable. Notes are workspace-sourced `DataCapabilityPart`s, `ContextFilePathPart`
 (`<context_file_path>`) or `ContextFilePart` (`<context_file path="...">`), from
 `pydantic_ai_harness.repo_context`; find them by type, and their `directory` field. With it on, the

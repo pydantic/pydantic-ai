@@ -177,6 +177,15 @@ class Settings(BaseModel):
     session_namer_model: str | None = Field(
         default=None, description='Naming model override; null uses the current model.'
     )
+    decision_model: str | None = Field(
+        default=None,
+        pattern=r'^system-one(@[^:]+)?:.+',
+        description=(
+            'System One decision model, such as system-one:nimble, that judges smart_search and relevance '
+            'compaction and answers the system_one tool; null turns them off. Its /model settings set its '
+            'base_url and api_key. Applies at next start or /reload.'
+        ),
+    )
     theme: str = Field(
         default='default',
         description='Keep Pax colours, readable on light and dark terminals, or select a bundled Termflow palette with /theme.',
@@ -212,7 +221,9 @@ class Settings(BaseModel):
     tool_calls: ToolCallDisplay = Field(
         default='detailed',
         description=(
-            'How tool calls print: detailed gives each call its own line with arguments; '
+            'How tool calls print: detailed gives each call its own line with arguments, and in the '
+            'interactive prompt collapses consecutive file reads, searches, and listings into one Explored '
+            'line Ctrl+O expands; '
             'grouped counts consecutive calls by tool on one live line. Grouped ignores display.tool_output '
             'and display.tool_arg_chars; file diffs still print.'
         ),
@@ -313,6 +324,7 @@ SETTING_FIELDS = {
     'accounts.pool': 'pool_accounts',
     'sessions.naming': 'session_namer',
     'sessions.naming_model': 'session_namer_model',
+    'run.decision_model': 'decision_model',
     'updates.channel': 'update_channel',
     'repo_context.walk_up_roots': 'repo_context_walk_up_roots',
     'repo_context.autoload_symlink_roots': 'repo_context_autoload_symlink_roots',
@@ -358,6 +370,9 @@ STRING_SETTINGS = frozenset(
     }
 )
 """Keys whose typed value is taken as text rather than parsed as JSON."""
+
+NULLABLE_STRING_SETTINGS = frozenset({'sessions.naming_model', 'run.decision_model'})
+"""Keys whose typed value is taken as text, except `null`, which resets them."""
 
 
 def resolve_settings(overrides: dict[str, JsonValue], *, stored: bool = False) -> Settings:

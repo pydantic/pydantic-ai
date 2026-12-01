@@ -1206,8 +1206,9 @@ settings using the former import paths are redirected to the new modules.
 | `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
 | `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.md`, else `CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
 | `persistence` | `pydantic_ai_pax.runtime.sessions` | `{}` | Harness step checkpoints for interrupted session recovery |
-| `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, and the context warning |
+| `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, `/auto-compact`, and the context warning |
 | `refinement` | `pydantic_ai_pax.builtin_plugins.refinement` | `{}` | `/refine`: the model reviews and revises its last answer |
+| `system_one` | `pydantic_ai_pax.builtin_plugins.system_one` | `{}` | while the `run.decision_model` setting names a decision model, the `system_one` tool and `smart_search` judged by it; nothing while unset; `compaction` reads the same setting on its own; see [A System One decision model](docs/reference.md#a-system-one-decision-model) |
 | `hooks` | `pydantic_ai_pax.builtin_plugins.hooks` | `{}` | runs your commands before and after tool calls and turns; see [lifecycle hooks](#lifecycle-hooks-commands-from-settings) |
 | `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/sandbox`: runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; see [Sandboxes](docs/reference.md#sandboxes-sandbox) and [Computer use](docs/reference.md#computer-use-computer-use) |
 | `slack` (off until enabled) | `pydantic_ai_pax.builtin_plugins.slack` | `{}` | Slack's hosted tools as you, read-only by default; see [below](#slack-your-slack-workspace-as-you) |
@@ -1351,14 +1352,9 @@ binds harness `Skills` with `missing_directories='skip'` and
 a file, a single skill package, or unreadable is skipped with a notice, and the
 earlier of two skills with one name wins. It reads the folders once when it
 loads, in `prepare`, for the `/skill-name` commands and the startup notices, and
-harness reads them again at the start of every turn for the model's catalog.
-With a plugin's capability function in the run, the run's workspace is chosen
-after `Skills` reads its catalog, so `coder` reads the catalog from the project
-directory. In an untrusted folder, those skills are then offered through
-`list_skills` and `load_skill`, which read the project directory too, even when
-the function supplies a sandbox. A `/skill-name` command reads them again when it
-runs, so it sends the current `SKILL.md`, and fails with a message when the
-skill is gone.
+harness reads them again at the start of every turn for the model's catalog. A
+`/skill-name` command reads them again when it runs, so it sends the current
+`SKILL.md`, and fails with a message when the skill is gone.
 Only skills with `user_invocable` (no `user-invocable: false`) get a command;
 harness leaves skills with `disable-model-invocation: true` out of the model's
 catalog. Frontmatter fields harness ignores, such as `allowed-tools`, belong to
@@ -1417,6 +1413,10 @@ workspace and its default filenames: one instruction file per directory,
 | `nested_traversal` | `true` | when the agent reads, lists, writes or edits in a directory, tell it about the instruction files of that directory and of every directory between it and the workspace |
 | `nested_inject` | `"contents"` | what nested traversal adds: `"contents"` (the file itself) or `"pointer"` (one line naming the file) |
 
+After a turn that sent the model a changed instruction file, `repo_context` adds
+`AGENTS.md updated` to the status row's `plugins` group until the next prompt; see
+[Status line](docs/reference.md#status-line).
+
 Under home, the walk-up reads every directory up to and including `~`, not just
 the repository. Add a root to `repo_context.walk_up_roots` to stop it elsewhere;
 avoid a root that other users can write to, such as `/tmp`, whose `AGENTS.md`
@@ -1451,8 +1451,9 @@ to bind its own history compaction, `compaction` would be greyed out the same wa
 so two compaction chains never run together.
 
 `compaction` directly registers harness `FallbackCompaction` with
-`max_fraction=threshold`; harness owns the automatic trigger. `/compact` runs the
-same chain unconditionally, with the protected-token target capped at half the
+`max_fraction=threshold`, or `max_tokens=threshold_tokens` when that is set; harness owns the
+automatic trigger. `/compact` runs the same chain unconditionally, with the protected-token
+target capped at half the
 conversation, and keeps the history unless the result is smaller, counted as the provider reported
 the tokens. Its optional
 focus is free text, not shell arguments:
@@ -1463,8 +1464,12 @@ propagate. With the experimental `background_compaction` on, the chain also gets
 `background_start`: it writes the summary in the background ahead of the threshold and swaps it in
 when compaction is due; `/compact` without a focus uses a held summary, with a focus drops it, and
 unloading the plugin cancels one still running. `/plugins disable compaction` turns automatic compaction,
-`/compact`, and its context warning off. `/plugins configure compaction` edits its
-settings (`strategy`, `threshold`, `protected_tokens`, `context_window`,
+`/compact`, and its context warning off. Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
+choices are shares of the window labelled with their tokens; bare `/auto-compact` opens that menu in the
+terminal through `host.plugins.edit_settings`, and `/auto-compact 150k` saves `threshold_tokens` and
+`/auto-compact 70%` saves `threshold` and clears `threshold_tokens`, through `host.plugins.save_settings`, so the
+plugin reloads for the next turn. `/plugins configure compaction` edits its
+settings (`threshold` and `threshold_tokens` as **Compact at**, `strategy`, `protected_tokens`, `context_window`,
 `summarization_model`, and the experimental `background_compaction` and `background_start`; see the
 [reference](docs/reference.md#compacting-the-conversation)) and reloads it for the next turn. A
 declaration under the same name changes them too:
@@ -3187,6 +3192,14 @@ An entry may also be a function that takes a `RunContext` and returns a
 capability (or `None`), for tools that should only exist in some runs, or that
 read settings saved since the plugin loaded.
 
+Such a function may return a workspace of its own, such as a sandbox, so Pax
+lets a workspace it returns take over from the session's directory. If yours
+never does, you can say so by wrapping it in `WorkspacelessCapability` from
+`pydantic_ai_pax.runtime.session`. Pax then attaches the session's directory up
+front, and a run whose function returns a workspace anyway fails instead of
+running somewhere else. A plain function works too; the wrapper only rules that
+case out.
+
 Markdown in streamed answers and thinking uses OSC 8 hyperlinks for link labels
 when writing to a terminal. The URL is also shown as text. Transcript replay keeps
 hyperlinks after resize, but does not replay clipboard, title, or palette commands.
@@ -3203,10 +3216,13 @@ diffs even with `display.tool_output` off. A finished shell command always adds 
 (`⎿ exit 0 · 23 lines`, red when it fails), and a failed or refused call
 whose result a renderer does not claim gets a red row with the reason. Other shell output and grep
 results are hidden from the terminal, not from the model; in the interactive prompt, Ctrl+O shows
-a command's returned output under its row. Set `/set display.tool_output true`
-to show those details; `display.shell_lines` and `display.grep_lines` then control
-preview lengths (20 lines each by default). This setting does not suppress file
-diffs, plugin renderers, or interactive questions. With `/set display.tool_calls grouped`,
+a command's returned output under its row. Consecutive calls of the read-only file tools
+(`read_file`, `file_info`, `list_directory`, `list_files`, `find_files`, `search_files`, and
+`grep`) that no renderer claims share one `● Explored …` line there, and Ctrl+O lists them
+under it. Set `/set display.tool_output true` to show those details; `display.shell_lines`
+and `display.grep_lines` then control preview lengths (20 lines each by default). This
+setting does not suppress file diffs, plugin renderers, or interactive questions. With
+`/set display.tool_calls grouped`,
 calls no renderer claims are counted by tool on one line instead, except `edit_file` and
 `write_file`, which still print their summary and diff; `display.tool_output`
 has no effect, and anything a renderer draws ends that line.
@@ -4670,9 +4686,11 @@ accepted request when a turn fails or is cancelled.
 
 ## Headless CLI runs
 
-`pax -p "PROMPT" [-m PROVIDER:NAME]` runs one saved turn without an editor.
-Session and turn hooks still run; stream renderers do not. Host console output
-is suppressed, and stdout contains only the final answer. Plugin load failures
+`pax PROMPT` or `pax -p "PROMPT"` (`-p` alone reads the prompt from stdin) runs one
+saved turn without an editor. Session and turn hooks still run; stream renderers do
+not. Host console output is suppressed, and stdout contains only the final answer:
+the output as it is when it is a string, otherwise as JSON, or a JSON object with an
+`output` key under `--output-format json`. Plugin load failures
 abort the run. The `ask_user` plugin is skipped even if saved settings enable or
 replace it; this does not change those settings. `host.full_screen()` raises in
 headless mode. Plugins must not bypass the host by reading terminal input or

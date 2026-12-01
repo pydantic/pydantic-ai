@@ -524,6 +524,10 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         return type(self).prepare_model_request is not AbstractCapability.prepare_model_request
 
     @property
+    def _has_after_model_request(self) -> bool:
+        return type(self).after_model_request is not AbstractCapability.after_model_request
+
+    @property
     def _has_compact_history(self) -> bool:
         return type(self).compact_history is not AbstractCapability.compact_history
 

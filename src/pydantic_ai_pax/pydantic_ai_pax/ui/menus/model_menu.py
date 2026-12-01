@@ -505,7 +505,7 @@ async def model_settings_command(context: CommandContext, args: list[str], *, ru
         messages = await _pick_model_settings(context, runners)
         return '\n'.join(messages) or 'No changes.'
     name = args[0]
-    if name not in context.store.models():
+    if name not in configurable_models(context):
         raise ValueError(f'Model not added: {name}. Use /model add {name} first.')
     messages = await run_settings_menu(
         model_settings_menu(context.store, name, settings_as=context.settings_model(name)), runners
@@ -525,9 +525,16 @@ def model_settings_menu(store: SettingsStore, model: str, *, settings_as: str | 
     )
 
 
+def configurable_models(context: CommandContext) -> list[str]:
+    """The saved models, and the decision model, which is never a chat model and so is configured without being added."""
+    names = context.store.models()
+    decision = context.settings.decision_model
+    return names if decision is None or decision in names else [*names, decision]
+
+
 def build_model_settings_picker(*, context: CommandContext, current: str | None) -> Menu:
     """Choose a model to configure without changing the active run model."""
-    names = context.store.models()
+    names = configurable_models(context)
 
     return (
         MenuBuilder('Model Settings - Select a Model')
@@ -571,7 +578,7 @@ async def _pick_model_settings(context: CommandContext, runners: Runners) -> lis
         if result.cancelled or result.item is None or not isinstance(result.item.value, str):
             return messages
         current = result.item.value
-        if current not in context.store.models():
+        if current not in configurable_models(context):
             return messages
         messages += await run_settings_menu(
             model_settings_menu(context.store, current, settings_as=context.settings_model(current)), runners
