@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import json
 from collections.abc import Iterator, Sequence
 from typing import assert_never
 
@@ -203,6 +204,10 @@ def _map_user_prompt(part: messages.UserPromptPart) -> Iterator[mcp_types.TextCo
     for chunk in chunks:
         if isinstance(chunk, str):
             yield mcp_types.TextContent(type='text', text=chunk)
+        elif isinstance(chunk, messages.TextContent):
+            yield mcp_types.TextContent(type='text', text=chunk.content)
+        elif isinstance(chunk, messages.StructuredContent):
+            yield mcp_types.TextContent(type='text', text=json.dumps(chunk.value))
         elif isinstance(chunk, messages.BinaryContent) and chunk.is_image:
             yield mcp_types.ImageContent.model_validate(
                 {'type': 'image', 'data': chunk.base64, 'mimeType': chunk.media_type}

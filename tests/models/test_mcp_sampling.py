@@ -483,3 +483,29 @@ A
 </pyai:context>
 A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
 """)
+
+
+def test_map_from_pai_messages_text_and_structured_content():
+    from pydantic_ai import _mcp
+    from pydantic_ai.messages import ModelRequest, StructuredContent, TextContent, UserPromptPart
+
+    _, sampling_messages = _mcp.map_from_pai_messages(
+        [
+            ModelRequest(
+                parts=[
+                    UserPromptPart(
+                        content=[
+                            'a',
+                            TextContent(content='x'),
+                            StructuredContent(value={'key': 'value'}),
+                        ]
+                    )
+                ]
+            )
+        ]
+    )
+    assert len(sampling_messages) == 3
+    assert sampling_messages[0].content.text == 'a'
+    assert sampling_messages[1].content.text == 'x'
+    assert sampling_messages[2].content.text == '{"key":"value"}'
+
