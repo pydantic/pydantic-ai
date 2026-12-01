@@ -211,6 +211,7 @@ from ._native_tools import (
     map_web_search_call_for_replay,
     map_web_search_tool_call,
     map_web_search_tool_param,
+    web_search_results_for_replay,
 )
 from ._reasoning import (
     drop_sampling_params_for_reasoning,
@@ -2292,6 +2293,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             include.append('code_interpreter_call.outputs')
         if model_settings.get('openai_include_web_search_sources'):
             include.append('web_search_call.action.sources')
+        if model_settings.get('openai_include_web_search_results'):
+            include.append('web_search_call.results')
         if model_settings.get('openai_include_file_search_results'):
             include.append('file_search_call.results')
         if model_settings.get('openai_logprobs'):
@@ -3368,13 +3371,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             # Text after the call starts a new message item.
             response_context.message_item = None
             return
-        # Hosted tool-search items carry their state inline, so they replay to any provider
-        # that accepts this one's stateless data; their IDs stay with the same provider.
-        if (
-            (from_same_provider or self.accepts_stateless_artifacts(response_context.message, item))
-            and item.tool_name == ToolSearchTool.kind
-            and item.tool_call_id
-        ):
+        # Hosted tool-search items and web search results carry their state inline, so they replay to any
+        # provider that accepts this one's stateless data; their IDs stay with the same provider.
+        replays_inline_state = from_same_provider or self.accepts_stateless_artifacts(response_context.message, item)
+        if replays_inline_state and item.tool_name == ToolSearchTool.kind and item.tool_call_id:
             call_id, status, _ = tool_search_replay_details(item)
             tool_search_call = responses.response_input_item_param.ToolSearchCall(
                 call_id=call_id,
@@ -3386,8 +3386,31 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if should_send_item_id and item.id:
                 tool_search_call['id'] = item.id
             context.openai_messages.append(tool_search_call)
+        elif replays_inline_state and (results := web_search_results_for_replay(item, response_context.message)):
+            self._map_web_search_with_results(item, results, response_context, context)
         elif should_send_item_id:  # pragma: no branch
             self._map_stateful_native_tool_call(item, response_context, context)
+
+    def _map_web_search_with_results(
+        self,
+        item: NativeToolCallPart,
+        results: str,
+        response_context: _ResponsesMapModelResponseContext,
+        context: _ResponsesMapMessagesContext,
+    ) -> None:
+        """Replay a web search call and its results as a function call and its output.
+
+        The API ignores results on a replayed `web_search_call` item, and doesn't restore them from its ID,
+        not even for a stored response.
+        """
+        call = ToolCallPart(tool_name=item.tool_name, args=item.args, tool_call_id=item.tool_call_id)
+        call_id = item.tool_call_id
+        context.openai_messages += [
+            self._map_function_call(call, call_id, None, context, should_send_item_id=False),
+            FunctionCallOutput(type='function_call_output', call_id=call_id, output=results),
+        ]
+        # The return part's status doesn't belong to an earlier call replayed by its ID.
+        response_context.web_search_item = None
 
     def _map_stateful_native_tool_call(
         self,

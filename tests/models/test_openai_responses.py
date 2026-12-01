@@ -15752,6 +15752,130 @@ async def test_web_search_call_action_find_in_page(allow_model_requests: None):
     )
 
 
+async def test_openai_responses_web_search_results_replay(allow_model_requests: None):
+    """A web search whose results are in the message history is replayed with them, and one without by its ID.
+
+    The API ignores `results` on a `web_search_call` item and doesn't restore them from its ID, so they're sent as a
+    function call and its output. Mocked because the recorded tests can't make a search come back without results.
+
+    Test for https://github.com/pydantic/pydantic-ai/issues/10182
+    """
+    search_without_results = construct_type(
+        type_=ResponseFunctionWebSearch,
+        value={
+            'id': 'ws_1',
+            'type': 'web_search_call',
+            'status': 'failed',
+            'action': {'type': 'open_page', 'url': 'https://example.com/missing'},
+            'results': [],
+        },
+    )
+    search_with_results = construct_type(
+        type_=ResponseFunctionWebSearch,
+        value={
+            'id': 'ws_2',
+            'type': 'web_search_call',
+            'status': 'completed',
+            'action': {'type': 'search', 'query': 'pydantic'},
+            'results': [
+                {
+                    'type': 'text_result',
+                    'url': 'https://example.com',
+                    'title': 'Pydantic',
+                    'snippet': 'Données validées',
+                }
+            ],
+        },
+    )
+    assert isinstance(search_without_results, ResponseFunctionWebSearch)
+    assert isinstance(search_with_results, ResponseFunctionWebSearch)
+    mock_client = MockOpenAIResponses.create_mock(
+        [
+            response_message([search_without_results, search_with_results]),
+            *[response_message([]) for _ in range(3)],
+        ]
+    )
+    model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=mock_client))
+    params = ModelRequestParameters(native_tools=[WebSearchTool()])
+    request = ModelRequest(parts=[UserPromptPart(content='q')])
+    include_results = OpenAIResponsesModelSettings(openai_include_web_search_results=True)
+    response = await model.request([request], include_results, params)
+
+    assert [part.content for part in response.parts if isinstance(part, NativeToolReturnPart)] == snapshot(
+        [
+            {'status': 'failed', 'results': []},
+            {
+                'status': 'completed',
+                'results': [
+                    {
+                        'type': 'text_result',
+                        'url': 'https://example.com',
+                        'title': 'Pydantic',
+                        'snippet': 'Données validées',
+                    }
+                ],
+            },
+        ]
+    )
+
+    # The setting only decides what a request asks for: results that are in the history are always sent back.
+    history: list[ModelMessage] = [request, response, request]
+    await model.request(history, include_results, params)
+    await model.request(history, OpenAIResponsesModelSettings(), params)
+    # Without item IDs, a call that can only be sent by its ID is left out.
+    await model.request(history, OpenAIResponsesModelSettings(openai_send_reasoning_ids=False), params)
+
+    searched, replayed, replayed_by_default, replayed_without_ids = get_mock_responses_kwargs(mock_client)
+    assert (searched['include'], replayed['include'], replayed_by_default['include']) == snapshot(
+        (
+            ['reasoning.encrypted_content', 'web_search_call.results'],
+            ['reasoning.encrypted_content', 'web_search_call.results'],
+            ['reasoning.encrypted_content'],
+        )
+    )
+    assert replayed['input'] == snapshot(
+        [
+            {'role': 'user', 'content': 'q'},
+            {
+                'id': 'ws_1',
+                'action': {'type': 'open_page', 'url': 'https://example.com/missing'},
+                'status': 'failed',
+                'type': 'web_search_call',
+            },
+            {
+                'name': 'web_search',
+                'arguments': '{"type":"search","query":"pydantic"}',
+                'call_id': 'ws_2',
+                'type': 'function_call',
+            },
+            {
+                'type': 'function_call_output',
+                'call_id': 'ws_2',
+                'output': '[{"type":"text_result","url":"https://example.com","title":"Pydantic","snippet":"Données validées"}]',
+            },
+            {'role': 'user', 'content': 'q'},
+        ]
+    )
+    assert replayed_by_default['input'] == replayed['input']
+    assert replayed_without_ids['input'] == snapshot(
+        [
+            {'role': 'user', 'content': 'q'},
+            {
+                'name': 'web_search',
+                'arguments': '{"type":"search","query":"pydantic"}',
+                'call_id': 'ws_2',
+                'type': 'function_call',
+            },
+            {
+                'type': 'function_call_output',
+                'call_id': 'ws_2',
+                'output': '[{"type":"text_result","url":"https://example.com","title":"Pydantic","snippet":"Données validées"}]',
+            },
+            {'role': 'user', 'content': 'q'},
+        ]
+    )
+
+
 async def test_openai_responses_system_prompts_ordering(allow_model_requests: None):
     """Test that system prompts are correctly ordered in mapped messages."""
     c = response_message(
