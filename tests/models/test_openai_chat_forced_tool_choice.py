@@ -38,14 +38,25 @@ class AutoOnlyApi:
     It calls `get_weather` until the conversation has its result, then `final_result` (the output tool).
     """
 
-    def __init__(self, rejection_message: str = 'only "auto" is supported for tool_choice') -> None:
+    def __init__(
+        self,
+        rejection_message: str = 'only "auto" is supported for tool_choice',
+        *,
+        accepts_allowed_tools_in_auto_mode: bool = False,
+    ) -> None:
         self.bodies: list[dict[str, Any]] = []
         self.rejection_message = rejection_message
+        self.accepts_allowed_tools_in_auto_mode = accepts_allowed_tools_in_auto_mode
+
+    def _accepts(self, tool_choice: Any) -> bool:
+        if tool_choice in (None, 'auto', 'none'):
+            return True
+        return self.accepts_allowed_tools_in_auto_mode and tool_choice['allowed_tools']['mode'] == 'auto'
 
     def handle(self, request: httpx2.Request) -> httpx2.Response:
         body = json.loads(request.content)
         self.bodies.append(body)
-        if body.get('tool_choice') not in (None, 'auto', 'none'):
+        if not self._accepts(body.get('tool_choice')):
             error = {'message': self.rejection_message, 'type': 'invalid_request_error', 'code': None}
             return httpx2.Response(400, json={'error': error})
         if any(message['role'] == 'tool' for message in body['messages']):
@@ -143,6 +154,27 @@ async def test_rejected_output_tool_forcing_is_sent_again_with_auto(allow_model_
     assert api.tool_choices == ['required', 'auto', 'auto']
 
 
+async def test_rejected_allowed_tools_forcing_is_sent_again_in_auto_mode(allow_model_requests: None) -> None:
+    """An `allowed_tools` choice Pydantic AI forced for the output tool is sent again in `auto` mode, keeping its tools."""
+    api = AutoOnlyApi(accepts_allowed_tools_in_auto_mode=True)
+    model = api.model(OpenAIModelProfile(openai_chat_supports_allowed_tools=True))
+    agent = _weather_agent(model, model_settings={'tool_choice': ToolOrOutput(function_tools=['get_weather'])})
+
+    @agent.tool_plain
+    def get_time() -> str:
+        return 'noon'  # pragma: no cover
+
+    result = await agent.run('Weather?')
+
+    assert result.output == Fruit(name='apple')
+    modes = [choice['allowed_tools']['mode'] for choice in api.tool_choices]
+    tools = [
+        sorted(tool['function']['name'] for tool in choice['allowed_tools']['tools']) for choice in api.tool_choices
+    ]
+    assert modes == ['required', 'auto', 'auto']
+    assert tools == [['final_result', 'get_weather']] * 3
+
+
 async def test_rejected_unrelated_400_is_not_sent_again(allow_model_requests: None) -> None:
     """A 400 that doesn't name `tool_choice` stays a plain request rejection."""
     api = AutoOnlyApi(rejection_message='Invalid value for `temperature`')
@@ -187,7 +219,7 @@ def test_feature_unsupported_is_not_a_for_category_category() -> None:
     """`ModelHTTPError.for_category` has no `feature` to give a feature rejection, so it refuses the category."""
     with pytest.raises(TypeError, match='ModelFeatureUnsupportedError is not an error category'):
         ModelHTTPError.for_category(
-            ModelFeatureUnsupportedError,  # pyright: ignore[reportArgumentType]
+            ModelFeatureUnsupportedError,
             status_code=400,
             model_name='llama-4',
         )
