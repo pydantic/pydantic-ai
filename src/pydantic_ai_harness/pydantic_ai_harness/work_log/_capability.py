@@ -29,6 +29,8 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import (
     CachePoint,
     ModelResponse,
+    NativeToolCallPart,
+    NativeToolReturnPart,
     TextContent,
     TextPart,
     ThinkingPart,
@@ -37,6 +39,7 @@ from pydantic_ai.messages import (
     is_multi_modal_content,
 )
 from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.output import OutputContext
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._combine import one_per_id
@@ -211,17 +214,46 @@ class WorkLog(AbstractCapability[AgentDepsT]):
         request_context: ModelRequestContext,
         response: ModelResponse,
     ) -> ModelResponse:
-        """Record the response's text, and its thinking when `record_thinking` is set."""
+        """Record the response's native tool calls with their results, its text, and its thinking when `record_thinking` is set."""
+        native_calls = {part.tool_call_id: part for part in response.parts if isinstance(part, NativeToolCallPart)}
         for index, part in enumerate(response.parts):
-            if isinstance(part, TextPart) and self.record_text:
-                kind: WorkLogEntryKind = 'text'
+            key = f'{ctx.run_id}:{ctx.run_step}:response:{index}'
+            if isinstance(part, NativeToolReturnPart):
+                call = native_calls.get(part.tool_call_id)
+                record = _record(
+                    ctx,
+                    key=key,
+                    kind='tool',
+                    content=_result_text(part.content),
+                    tool_name=part.tool_name,
+                    tool_call_id=part.tool_call_id,
+                    args=None if call is None else call.args_as_json_str(),
+                    outcome='failed' if part.outcome == 'failed' else 'success',
+                )
+            elif isinstance(part, TextPart) and self.record_text:
+                record = _record(ctx, key=key, kind='text', content=part.content)
             elif isinstance(part, ThinkingPart) and self.record_thinking:
-                kind = 'thinking'
+                record = _record(ctx, key=key, kind='thinking', content=part.content)
             else:
                 continue
-            key = f'{ctx.run_id}:{ctx.run_step}:response:{index}'
-            await self._append(ctx, _record(ctx, key=key, kind=kind, content=part.content))
+            await self._append(ctx, record)
         return response
+
+    async def after_output_process(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        output_context: OutputContext,
+        output: Any,
+    ) -> Any:
+        """Record an output tool's call with the output the model wrote, once it is final rather than partial.
+
+        Not `output`: an output function's return value goes to the application, never to the model, so it stays out
+        of a log the model can read.
+        """
+        if (call := output_context.tool_call) is not None and not ctx.partial_output:
+            await self._append(ctx, _tool_record(ctx, call, 'success', _result_text(call.args_as_dict())))
+        return output
 
     # --- durable operations ---
 
@@ -242,6 +274,27 @@ class WorkLog(AbstractCapability[AgentDepsT]):
         store, log_id = self._target(ctx)
         stamped: WorkLogRecord = {**record, 'timestamp': datetime.now(UTC).isoformat()}
         return await store.append(log_id, stamped)
+
+    @durable_operation('count_unlogged')
+    async def _count_unlogged(
+        self, ctx: RunContext[AgentDepsT], log_id: str, calls: list[tuple[str | None, str, str]]
+    ) -> int:
+        """How many of `calls`, each `(run_id, tool_call_id, tool_name)`, `log_id`'s log holds no tool entry for.
+
+        `ResetCompaction` asks before it clears the calls, so its notice doesn't promise the model entries the log lacks.
+        """
+        store = self.store
+        if isinstance(store, WorkspaceWorkLogStore):
+            if store.workspace is None and not ctx.workspace.attached:
+                # Outside a run, as in `compact_now`, there is no workspace to read the log from: none is confirmed.
+                return len(calls)
+            store = store.bind(ctx.workspace)
+        logged = {
+            (entry['run_id'], entry['tool_call_id'], entry['tool_name'])
+            for entry in await store.read(log_id)
+            if entry['kind'] == 'tool'
+        }
+        return sum(call not in logged for call in calls)
 
     @durable_operation('search')
     async def _search(
