@@ -469,7 +469,10 @@ class TestThroughAgent:
 
         assert returned == ['# First workspace', '# Second workspace']
 
-    async def test_runs_under_a_durable_engine_that_refuses_runtime_function_toolsets(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize('cache', [True, False])
+    async def test_runs_under_a_durable_engine_that_refuses_runtime_function_toolsets(
+        self, cache: bool, tmp_path: Path
+    ) -> None:
         """Each run's copy contributes the toolset the engine registered, and still memoizes pages for its run only."""
         hooks = tmp_path / 'docs' / 'hooks.md'
         hooks.parent.mkdir()
@@ -479,7 +482,7 @@ class TestThroughAgent:
             if len(messages) == 1:
                 return ModelResponse(parts=[ToolCallPart('read_pyai_docs', {'topic': 'hooks'})])
             if len(messages) == 3:
-                # The run's cache serves its second read, so this edit shows only in the next run.
+                # With caching, the run's cache serves its second read, so this edit shows only in the next run.
                 hooks.write_text('# Second run', encoding='utf-8')
                 return ModelResponse(parts=[ToolCallPart('read_pyai_docs', {'topic': 'hooks'})])
             return ModelResponse(parts=[TextPart('done')])
@@ -489,7 +492,7 @@ class TestThroughAgent:
             name='durable',
             capabilities=[
                 LocalWorkspace(tmp_path),
-                PydanticAIDocs(local_docs_path=Path('docs')),
+                PydanticAIDocs(local_docs_path=Path('docs'), cache=cache),
                 _FunctionToolsetRejectingDurability(),
             ],
         )
@@ -497,7 +500,7 @@ class TestThroughAgent:
         first = await agent.run('go')
         second = await agent.run('go')
 
-        assert _docs_returns(first.all_messages()) == ['# First run', '# First run']
+        assert _docs_returns(first.all_messages()) == ['# First run', '# First run' if cache else '# Second run']
         assert _docs_returns(second.all_messages()) == ['# Second run', '# Second run']
 
     async def test_concurrent_runs_keep_their_own_cache(self, tmp_path: Path) -> None:

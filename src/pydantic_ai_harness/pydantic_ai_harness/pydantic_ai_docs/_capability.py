@@ -88,7 +88,7 @@ class PydanticAIDocs(AbstractCapability[AgentDepsT]):
     """This run's in-memory doc cache, which the shared toolset reads from the run's copy of the capability."""
 
     _toolset: PydanticAIDocsToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
-    """The one `read_pyai_docs` toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
+    """The one `read_pyai_docs` toolset, shared with per-run copies so durable execution sees the leaf it registered."""
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:

@@ -81,7 +81,7 @@ The capability never runs git. Keep the local checkout current yourself.
 | `cache` | `True` | Memoize each returned doc for one agent run, so repeated reads within that run do not repeat workspace or network I/O. |
 | `remote_ref` | `None` | Git ref of `pydantic/pydantic-ai` the remote fetch reads. `None` uses the installed `pydantic_ai` release tag, or `main` for a dev build. Keyword-only. |
 
-Caching is isolated per run so content read from one workspace is not reused in another. Set `cache=False` to re-read or re-fetch on every call within a run.
+Caching is isolated per run so content read from one workspace is not reused in another. Set `cache=False` to re-read or re-fetch on every call within a run. A durable worker that calls the tool outside the run's own copy of the capability, as Temporal's activities do, re-reads on every call, since no run owns a cache there.
 
 ## Two of them
 
