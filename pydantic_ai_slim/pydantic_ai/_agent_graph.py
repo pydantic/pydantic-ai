@@ -3908,6 +3908,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                     ctx, state.response, record_usage=not state.usage_recorded, described=state.described_attempts
                 )
             return await self._build_retry_node(ctx, e)
+        except exceptions.UsageLimitExceeded:
+            await _settle_pending(state.pending, None)
+            self._keep_over_limit_response(ctx, state)
+            raise
         except BaseException:
             await _settle_pending(state.pending, None)
             raise
@@ -3921,6 +3925,18 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             described=state.described_attempts,
             attempt=self._serving_attempt,
         )
+
+    def _keep_over_limit_response(
+        self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]], state: _HandlerState
+    ) -> None:
+        """Commit the billed response a usage limit stopped the request on, as `'interrupted'`.
+
+        A continued response (Anthropic `pause_turn`, OpenAI background mode) is checked against the limits mid-chain
+        and once merged, before the step commits it. Its segments were billed, so it's kept like any response that
+        crosses a limit (see `_finish_handling`), and a run resumed from the history doesn't request it again.
+        """
+        if state.response is not None and state.usage_recorded:
+            self._append_response(ctx, replace(state.response, state='interrupted'), record_usage=False)
 
     async def _request_attempts(
         self,

@@ -473,6 +473,40 @@ async def test_cost_limit_mid_continuation_cancels_job(
 
 
 @pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize(
+    ('output_tokens_limit', 'expected_texts'),
+    [
+        pytest.param(150, ['a', 'b'], id='mid-chain'),
+        pytest.param(250, ['a', 'b', 'c'], id='completed-merge'),
+    ],
+)
+async def test_usage_limit_on_a_continuation_keeps_the_merged_response(
+    stream: bool, output_tokens_limit: int, expected_texts: list[str]
+) -> None:
+    """A continued response that crosses a token or cost limit is kept in the captured history, as `'interrupted'`.
+
+    Its segments were billed, so a run resumed from the captured messages doesn't request them again. It's
+    `'interrupted'`, not `'suspended'`, as the run cancelled the job and stopped before acting on it. The scripted
+    stream reports a segment's usage before its text, so the streamed response keeps only the text before the trip.
+    """
+    model = _continuation_model(stream, [RequestUsage(input_tokens=1, output_tokens=100)] * 3)
+    agent = Agent(model)
+    limits = UsageLimits(output_tokens_limit=output_tokens_limit)
+    with capture_run_messages() as messages, pytest.raises(UsageLimitExceeded, match='output_tokens_limit'):
+        if stream:
+            async with agent.run_stream('go', usage_limits=limits) as result:
+                await result.get_output()
+        else:
+            await agent.run('go', usage_limits=limits)
+
+    response = messages[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.state == 'interrupted'
+    texts = [part.content for part in response.parts if isinstance(part, TextPart)]
+    assert texts == (expected_texts[:-1] + [''] if stream else expected_texts)
+
+
+@pytest.mark.parametrize('stream', [False, True])
 async def test_carried_cost_is_checked_before_resuming_suspended_history(stream: bool) -> None:
     """A conversation whose carried usage is already over the limit is refused before the model is called again.
 
@@ -835,7 +869,8 @@ async def test_nonstream_usage_limit_mid_continuation_cancels_job() -> None:
 async def test_nonstream_usage_limit_mid_continuation_keeps_billed_usage(resumed: bool) -> None:
     """A continuation that trips a limit leaves the usage billed so far on the run's usage.
 
-    A resumed run counts only what it billed itself, not the suspended response it resumed from history.
+    A resumed run counts only what it billed itself, not the suspended response it resumed from history. The
+    response is kept in history, so it counts as the run's one request step.
     """
 
     def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -858,7 +893,7 @@ async def test_nonstream_usage_limit_mid_continuation_keeps_billed_usage(resumed
             usage_limits=UsageLimits(input_tokens_limit=5),
         )
 
-    assert usage == RunUsage(input_tokens=100, output_tokens=1)
+    assert usage == RunUsage(requests=1, input_tokens=100, output_tokens=1)
 
 
 async def test_nonstream_usage_limit_on_completed_merge_does_not_cancel() -> None:
