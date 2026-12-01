@@ -41,7 +41,7 @@ flowchart TB
     accDescr: The model calls slow_research(query) through BackgroundTools. BackgroundTools starts slow_research in the background and immediately returns a started message with a task ID, so the model continues with other calls or ends its turn. When slow_research finishes, BackgroundTools enqueues a BackgroundToolResultPart with the result and the same task ID for the next model request. If the run stops early, unfinished background tasks are cancelled.
     model(["model"])
     cap["BackgroundTools()"]:::capability
-    tool["slow_research<br/>runs in background"]:::external
+    tool["slow_research<br/>runs in background"]
     part["BackgroundToolResultPart<br/>result + same task ID"]:::capability
     cancelled["unfinished task cancelled<br/>on early stop"]:::blocked
 
@@ -136,13 +136,14 @@ for the next [`ModelRequest`][pydantic_ai.messages.ModelRequest].
   `<system>` is left in place with a note naming the tool as its author, so it can't close the
   frame early or speak as the application. [`ToolReturn.metadata`][pydantic_ai.messages.ToolReturn.metadata]
   is discarded.
-- **Errors and retries:** `ModelRetry`, `ToolFailed`, `ApprovalRequired`, `CallDeferred`, and
-  `ValidationError` (including from `before_tool_execute` or `after_tool_execute` hooks) are
-  delivered as failed follow-ups. `ModelRetry` and `ValidationError` count toward `retries` when
-  delivered, and a result resets the count (the started message does neither, so `ctx.retry` and
-  `ctx.last_attempt` match sequential tools). Unhandled exceptions, exhausted retries, and
-  `CancelledError` end the run at its next step after any in-flight model request finishes. A tool
-  can call `ctx.cancel()` to stop the run and its other background tools.
+- **Errors and retries:** `ModelRetry`, `ToolFailed`, `ApprovalRequired`, and `CallDeferred` raised
+  by the tool, plus those and `ValidationError` raised by a `before_tool_execute` or
+  `after_tool_execute` hook, are delivered as failed follow-ups. `ModelRetry` and `ValidationError`
+  count toward `retries` when delivered, and a result resets the count (the started message does
+  neither, so `ctx.retry` and `ctx.last_attempt` match sequential tools). Any other tool exception
+  ends the run with the original exception; exhausted retries and `CancelledError` also end the run
+  at its next step after any in-flight model request finishes. A tool can call `ctx.cancel()` to
+  stop the run and its other background tools.
 
 A run waits for its background tools to finish, also when it pauses for deferred tools. A pending call
 counts toward `tool_calls_limit`. At a deferred-tool pause, the results are added to the message history
