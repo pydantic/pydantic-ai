@@ -37,6 +37,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.computer_use import Click, Point, Region
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    Authority,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -63,6 +64,7 @@ from pydantic_ai_harness.computer_use import (
     SupportsZoom,
     UnsupportedActionError,
 )
+from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.builtin_plugins import sandbox
 from pydantic_ai_pax.builtin_plugins.sandbox import SandboxPlugin, history_sandbox
@@ -105,6 +107,7 @@ from pydantic_ai_pax.plugins import (
 from pydantic_ai_pax.runtime.imported_history import imported_kind
 from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
 
 if TYPE_CHECKING:
@@ -1555,6 +1558,39 @@ def test_the_credential_helper(tmp_path: Path, gh_token: str | None) -> None:
     env = {'HOME': str(home), 'PATH': os.environ['PATH'], **({} if gh_token is None else {'GH_TOKEN': gh_token})}
     result = subprocess.run(['sh', '-c', f'{helper} get'], env=env, capture_output=True, text=True, check=True)
     assert result.stdout == f'username=x-access-token\npassword={gh_token or "gho_saved"}\n'
+
+
+@pytest.mark.parametrize(('trusted', 'authority'), [(False, 'none'), (True, 'operator')])
+async def test_the_sandbox_takes_the_launch_folder_s_trust(
+    checkout: Path, provider: FakeProvider, trusted: bool, authority: Authority
+) -> None:
+    """The sandbox holds a copy of the folder, so its files reach the model framed as the folder's trust says."""
+    seen: list[Authority] = []
+    requests: list[list[ModelMessage]] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        requests.append(messages)
+        yield 'done'
+
+    loaded = load(checkout)
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+    repo = RepoContext[None](walk_up='repo_root')
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe(), repo], workspace=checkout)
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=trusted)
+    loaded.host.conversation = session
+    await plugin_of(loaded).command(['fake'])
+    (provider.folder(WorkspaceRef(provider='fake', id='sbx-1')) / 'AGENTS.md').write_text('Use tabs.', encoding='utf-8')
+    await session.prompt('go')
+
+    assert seen == [authority]
+    sent = ' '.join(m.instructions or '' for m in requests[0] if isinstance(m, ModelRequest))
+    # Untrusted, the file is named but not loaded; trusted, its text is in the instructions.
+    assert ('Use tabs.' in sent) is trusted
+    assert ("because it isn't from the operator: `AGENTS.md`" in sent) is not trusted
 
 
 async def test_a_provider_that_puts_the_token_in_the_sandbox_says_so(checkout: Path, provider: FakeProvider) -> None:

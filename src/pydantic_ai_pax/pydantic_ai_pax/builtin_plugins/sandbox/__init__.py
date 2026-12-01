@@ -37,6 +37,7 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.workspaces import (
+    AuthorityWorkspace,
     CommandResult,
     Workspace,
     WorkspaceBackend,
@@ -74,7 +75,7 @@ from pydantic_ai_pax.plugins import (
 )
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.runtime.imported_history import imported_context
-from pydantic_ai_pax.runtime.session import ConversationWorkspace, ShellLineWorkspace
+from pydantic_ai_pax.runtime.session import ConversationWorkspace, ShellLineWorkspace, run_folder_authority
 from pydantic_ai_pax.ui.menus.dialogs import RUNNERS, TerminalDialogs
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import StatusLink, StatusSegment
@@ -264,7 +265,9 @@ class _ConversationSandbox(ConversationWorkspace[None]):
         """The sandbox `ref` names, with the variables `request_env` gave it; agent runs and `!` lines both use it."""
         sandbox = self.plugin.sandbox(ref, messages)
         # The provider's backend stays unwrapped on `_Sandbox`, as `provider.close` keys its clients by it.
-        return _EnvWorkspace(Workspace(sandbox.open()), env=sandbox.env, ref=sandbox.ref)
+        env = _EnvWorkspace(Workspace(sandbox.open()), env=sandbox.env, ref=sandbox.ref)
+        # The sandbox holds a copy of the launch folder, so its files are as trusted as that folder is.
+        return AuthorityWorkspace(env, authority=run_folder_authority())
 
 
 class _EnvWorkspace(WrapperWorkspace):
