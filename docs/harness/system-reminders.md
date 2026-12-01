@@ -204,7 +204,7 @@ Use `LLMReminder` for a regular, model-written refresher of the goal, and `Traje
 
 ## Restating changed instructions
 
-An instruction with [`on_change='append'`](../agent.md#appending-instruction-changes) keeps its first value in the cached prefix and delivers each change later in the conversation. Some smaller models keep following the first value after it has changed, because the change arrives as a later system message and the first value is the one at the start. Frontier models generally don't need anything extra.
+An instruction with [`on_change='append'`](../agent.md#appending-instruction-changes) keeps its first value in the cached prefix and delivers each change later in the conversation. Some smaller models, such as Ministral on Mistral's API, keep following the first value after it has changed, because the change arrives as a later system message and the first value is the one at the start. Frontier models generally don't need anything extra.
 
 `RestateChangedInstructions` is an opt-in capability for those models. On each request it compares every appending instruction with the value it had when the conversation's instructions were last opened, and repeats the current text of each one that differs at the tail of the request, as written, in one request-scoped reminder. It repeats nothing before an instruction changes or once it is back to its first value, makes no model call, and is separate from `SystemReminders`:
 
