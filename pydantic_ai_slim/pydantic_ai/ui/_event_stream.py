@@ -15,6 +15,7 @@ from pydantic_ai import _utils
 from .._instrumentation import record_exception
 from ..exceptions import RunCancelled
 from ..messages import (
+    _OUTPUT_TOOL_PART_KIND,  # pyright: ignore[reportPrivateUsage]
     INTERRUPTED_TOOL_RETURN_CONTENT,
     AgentStreamEvent,
     CapabilityEvent,
@@ -67,6 +68,7 @@ from ..output import OutputDataT
 from ..run import AgentRunResult, AgentRunResultEvent
 from ..tools import AgentDepsT
 from ._utils import (
+    TOOL_INTERRUPTED_BY_ERROR,
     client_response_part,
     client_tool_return,
     return_ui_visibility,
@@ -611,11 +613,12 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         # the closeout honest on reload (a `'failed'` closeout would tell the model the tool
         # errored) and matches how cancellation records tool calls in message history.
         if content is None:
-            content = INTERRUPTED_TOOL_RETURN_CONTENT if cancelled else 'Tool execution was interrupted by an error.'
+            content = INTERRUPTED_TOOL_RETURN_CONTENT if cancelled else TOOL_INTERRUPTED_BY_ERROR
         error_part = ToolReturnPart(
             tool_call_id=tool_call_id,
             tool_name=tool_name,
             content=content,
+            tool_kind=_OUTPUT_TOOL_PART_KIND if kind == 'output' else None,
             outcome='interrupted' if cancelled else 'failed',
         )
         client_part = client_tool_return(
