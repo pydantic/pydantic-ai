@@ -1825,7 +1825,6 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         run_context: RunContext[DepsT],
     ) -> ModelRequestNode[DepsT, NodeRunEndT]:
         """Add this run's first request to the history: the system prompts it needs and the user prompt."""
-        # Re-evaluated together, so an appended change is compared against the latest value in either.
         reevaluated: list[_messages.ModelMessage] = [*messages]
         appended_system_prompts = await self._reevaluate_dynamic_prompts(reevaluated, run_context)
         messages[:] = reevaluated
