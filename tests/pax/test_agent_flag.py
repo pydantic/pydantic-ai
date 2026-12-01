@@ -54,6 +54,7 @@ def fixture_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         'any_deps_agent = Agent(TestModel(), deps_type=Any)\n'
         'listed_deps_agent = Agent(TestModel(), deps_type=list[Deps])\n'
         'callback_deps_agent = Agent(TestModel(), deps_type=Callable[[str], None])\n'
+        'either_deps_agent = Agent(TestModel(), deps_type=int | str)\n'
         'typing_optional_deps_agent = Agent(TestModel(), deps_type=Optional[Deps])\n'
         'def deps_agent_alone():\n'
         '    return deps_agent\n'
@@ -183,6 +184,7 @@ def test_import_agent_reports_a_launch_directory_target_named_like_an_installed_
         (f'{_MODULE}:deps_agent_alone', TypeError, 'the agent needs deps of type Deps'),
         (f'{_MODULE}:listed_deps_agent', TypeError, r'the agent needs deps of type list\[.*Deps\]'),
         (f'{_MODULE}:callback_deps_agent', TypeError, r'the agent needs deps of type typing.Callable'),
+        (f'{_MODULE}:either_deps_agent', TypeError, r'the agent needs deps of type int \| str'),
         ('clai_agent_flag_broken:agent', ModuleNotFoundError, 'clai_agent_flag_missing_dependency'),
     ],
 )
@@ -388,7 +390,7 @@ def test_cli_refuses_deps_agent_without_deps_before_any_request(
         ('with_deps', '{"read_key":"key is secret"}'),
         ('make_agent', 'built by factory'),
         ('tool_agent', '{"shout":"tool says A"}'),
-        ('structured_agent', "city='Utrecht'"),
+        ('structured_agent', '{"city":"Utrecht"}'),
     ],
 )
 def test_cli_prompt_runs_agent(fixture_module: Path, run_cli: CliRunner, attr: str, answer: str) -> None:
