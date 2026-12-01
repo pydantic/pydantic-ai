@@ -12,10 +12,12 @@ durable task publishes those again, so every message carries an ID that a replay
 
 from __future__ import annotations
 
+import time
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Generic, cast
 
+import anyio
 import grpc
 import pydantic
 from hatchet_sdk import Context, Hatchet
@@ -32,6 +34,18 @@ if TYPE_CHECKING:
     from hatchet_sdk.features.streams import StreamEvent
 
 __all__ = ('HatchetAgentRunEvents', 'HatchetEventStream')
+
+_RESUBSCRIBE_MIN_DELAY = 0.1
+"""Seconds to wait before subscribing again after a subscription ended at once without a message."""
+
+_RESUBSCRIBE_MAX_DELAY = 5.0
+"""The cap the wait doubles up to, while subscriptions keep ending at once without a message."""
+
+_IDLE_HANGUP_SECONDS = 5.0
+"""A subscription open this long before it ended without a message was hung up for being idle, not refused."""
+
+_MAX_EMPTY_SUBSCRIPTIONS = 20
+"""How many subscriptions in a row may end at once without a message before the iterator gives up."""
 
 
 def _default_topic(agent_name: str, workflow_run_id: str) -> str:
@@ -162,17 +176,27 @@ class HatchetAgentRunEvents(Generic[OutputDataT], AsyncIterator[AgentStreamEvent
     executes on a Hatchet worker. A run that fails publishes no result: the iterator then ends early, with the
     failure in `error`. A durable task that runs the agent more than once publishes a terminal event
     per run, so this iterator ends at the first; resume from its `cursor` to read the next run's events.
+
+    The server hangs up a subscription that has been idle, and the iterator subscribes again after the last
+    message read. A subscription that ends at once without a message, as when the tenant's durable streams are
+    turned off, is retried after a wait that doubles from 0.1 up to 5 seconds; after 20 in a row, the iterator
+    raises a [`UserError`][pydantic_ai.exceptions.UserError] naming the topic.
     """
 
     def __init__(
         self,
         subscribe: Callable[[str | None], AsyncIterator[StreamEvent]],
         *,
+        topic: str,
         output_type: type[OutputDataT],
         cursor: str | None = None,
     ) -> None:
         self._subscribe = subscribe
+        self._topic = topic
         self._subscription = subscribe(cursor)
+        self._subscribed_at = time.monotonic()
+        self._received = False
+        self._empty_subscriptions = 0
         self._adapter = cast(
             TypeAdapter[_StreamMessage[OutputDataT]], TypeAdapter(cast(Any, _StreamMessage)[output_type])
         )
@@ -212,8 +236,13 @@ class HatchetAgentRunEvents(Generic[OutputDataT], AsyncIterator[AgentStreamEvent
             except StopAsyncIteration:
                 # The server hangs up a subscription that has been idle, like one waiting on a long tool call, before
                 # the run ends: pick it up again after the last message read.
+                await self._before_resubscribing()
                 self._subscription = self._subscribe(self._cursor)
+                self._subscribed_at = time.monotonic()
+                self._received = False
                 continue
+            self._received = True
+            self._empty_subscriptions = 0
             self._cursor = item.cursor
             message = self._adapter.validate_json(item.payload)
             if message.id in self._seen:
@@ -232,6 +261,21 @@ class HatchetAgentRunEvents(Generic[OutputDataT], AsyncIterator[AgentStreamEvent
                 self._done = True
                 await self.aclose()
             return event
+
+    async def _before_resubscribing(self) -> None:
+        """Back off while subscriptions keep ending at once without a message, and give up after too many."""
+        if self._received or time.monotonic() - self._subscribed_at >= _IDLE_HANGUP_SECONDS:
+            self._empty_subscriptions = 0
+            return
+        self._empty_subscriptions += 1
+        if self._empty_subscriptions >= _MAX_EMPTY_SUBSCRIPTIONS:
+            await self.aclose()
+            raise UserError(
+                f'The Hatchet durable stream subscription to topic {self._topic!r} ended without a message '
+                f'{self._empty_subscriptions} times in a row. Check that durable streams are enabled for the tenant '
+                'and that the topic exists.'
+            )
+        await anyio.sleep(min(_RESUBSCRIBE_MIN_DELAY * 2 ** (self._empty_subscriptions - 1), _RESUBSCRIBE_MAX_DELAY))
 
     async def __aenter__(self) -> HatchetAgentRunEvents[OutputDataT]:
         return self

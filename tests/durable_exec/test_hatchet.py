@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import signal
 import threading
-from collections.abc import AsyncIterable, AsyncIterator, Iterator
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import anyio
@@ -82,6 +84,7 @@ with try_import() as imports_successful:
     from hatchet_sdk.clients.rest.models.v1_durable_event_log_entry import V1DurableEventLogEntry
     from hatchet_sdk.config import EmbeddedHatchetConfig
     from hatchet_sdk.exceptions import NonDeterminismError, TaskRunError
+    from hatchet_sdk.features.streams import StreamEvent
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -92,6 +95,7 @@ with try_import() as imports_successful:
         HatchetDurability,
         HatchetEventStream,
         HatchetRunContext,
+        _event_stream,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.durable_exec.hatchet._event_stream import task_event_stream_handler
     from pydantic_ai.durable_exec.hatchet._operation_backend import (
@@ -1551,6 +1555,78 @@ async def test_event_stream_resubscribes_when_the_server_hangs_up(app: App, monk
         resubscribed = [event async for event in scenario.durability.stream_agent_events(ref.workflow_run_id)]
     assert resubscribed == everything
     assert len(subscriptions) == len(everything)
+
+
+def _scripted_subscriptions(
+    script: list[list[str]], subscriptions: list[str | None]
+) -> Callable[[str | None], AsyncIterator[StreamEvent]]:
+    """A subscription factory whose Nth subscription yields the Nth script entry's message IDs, then ends.
+
+    An ID starting with `error` publishes a terminal error message, which ends the iterator.
+    """
+    remaining = iter(script)
+
+    async def subscription(ids: list[str]) -> AsyncIterator[StreamEvent]:
+        for message_id in ids:
+            message = {'id': message_id, 'error': 'Boom'} if message_id.startswith('error') else {'id': message_id}
+            yield StreamEvent(payload=json.dumps(message).encode(), cursor=f'cursor-{message_id}')
+
+    def subscribe(cursor: str | None) -> AsyncIterator[StreamEvent]:
+        subscriptions.append(cursor)
+        return subscription(next(remaining))
+
+    return subscribe
+
+
+def _record_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    sleeps: list[float] = []
+
+    async def sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(_event_stream, 'anyio', SimpleNamespace(sleep=sleep))
+    return sleeps
+
+
+async def test_event_stream_backs_off_while_subscriptions_end_without_a_message(monkeypatch: pytest.MonkeyPatch):
+    """A subscription that ends at once without a message is retried after a growing wait, reset by a message.
+
+    A subscription that delivered a message, even one already yielded, is picked up again at once, as before.
+    """
+    sleeps = _record_sleeps(monkeypatch)
+    subscriptions: list[str | None] = []
+    script = [[], [], [], [], ['seen'], ['seen'], [], [], ['error']]
+    events = HatchetAgentRunEvents(_scripted_subscriptions(script, subscriptions), topic='topic', output_type=str)
+    events._seen.add('seen')  # pyright: ignore[reportPrivateUsage]
+    assert [event async for event in events] == []
+    assert events.error == 'Boom'
+    assert sleeps == [0.1, 0.2, 0.4, 0.8, 0.1, 0.2]
+    assert subscriptions == [None] * 5 + ['cursor-seen'] * 4
+
+
+async def test_event_stream_gives_up_after_too_many_empty_subscriptions(monkeypatch: pytest.MonkeyPatch):
+    """Subscriptions that keep ending at once without a message, as when durable streams are off, raise an error."""
+    sleeps = _record_sleeps(monkeypatch)
+    subscriptions: list[str | None] = []
+    events = HatchetAgentRunEvents(_scripted_subscriptions([[]] * 20, subscriptions), topic='my-topic', output_type=str)
+    with pytest.raises(UserError, match="topic 'my-topic' ended without a message 20 times in a row"):
+        await anext(events)
+    assert sleeps == [0.1, 0.2, 0.4, 0.8, 1.6, 3.2] + [5.0] * 13
+    assert len(subscriptions) == 20
+    assert [event async for event in events] == []
+
+
+async def test_event_stream_idle_hang_up_without_a_message_is_not_backed_off(monkeypatch: pytest.MonkeyPatch):
+    """A subscription hung up for being idle, like one waiting on a long tool call, is picked up again at once."""
+    sleeps = _record_sleeps(monkeypatch)
+    monkeypatch.setattr(_event_stream, '_IDLE_HANGUP_SECONDS', 0.0)
+    subscriptions: list[str | None] = []
+    script = [[]] * 30 + [['error']]
+    events = HatchetAgentRunEvents(_scripted_subscriptions(script, subscriptions), topic='topic', output_type=str)
+    assert [event async for event in events] == []
+    assert events.error == 'Boom'
+    assert sleeps == []
+    assert len(subscriptions) == 31
 
 
 @pytest.mark.parametrize(

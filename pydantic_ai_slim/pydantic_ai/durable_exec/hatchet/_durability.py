@@ -556,7 +556,7 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
         def subscribe(after: str | None) -> AsyncIterator[StreamEvent]:
             return self.hatchet.streams.aio_subscribe(topic, namespace=config.namespace, cursor=after)
 
-        return HatchetAgentRunEvents(subscribe, output_type=output_type, cursor=cursor)
+        return HatchetAgentRunEvents(subscribe, topic=topic, output_type=output_type, cursor=cursor)
 
     def _stream_agent_name(self) -> str:
         """The agent whose topic `stream_agent_events` reads: this capability's, once it's attached to one agent."""
