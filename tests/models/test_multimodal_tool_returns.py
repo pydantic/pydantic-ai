@@ -1000,7 +1000,7 @@ async def test_s3_document_url_bedrock():
     document = DocumentUrl(
         url='s3://my-bucket/path/to/document.pdf?bucketOwner=123456789012', media_type='application/pdf'
     )
-    result = await BedrockConverseModel._map_file_to_content_block(document, count(1))  # pyright: ignore[reportPrivateUsage]
+    result = await BedrockConverseModel._map_file_to_content_block(document, count(1), model_name='nova')  # pyright: ignore[reportPrivateUsage]
 
     assert result is not None
     assert 'document' in result
@@ -1012,7 +1012,7 @@ async def test_s3_document_url_bedrock():
 async def test_s3_image_url_bedrock():
     """Test that S3 URLs are correctly parsed for Bedrock images."""
     image = ImageUrl(url='s3://my-bucket/images/photo.png', media_type='image/png')
-    result = await BedrockConverseModel._map_file_to_content_block(image, count(1))  # pyright: ignore[reportPrivateUsage]
+    result = await BedrockConverseModel._map_file_to_content_block(image, count(1), model_name='nova')  # pyright: ignore[reportPrivateUsage]
 
     assert result is not None
     assert 'image' in result
@@ -1024,7 +1024,7 @@ async def test_s3_image_url_bedrock():
 async def test_s3_video_url_bedrock():
     """Test that S3 URLs are correctly parsed for Bedrock videos."""
     video = VideoUrl(url='s3://my-bucket/videos/clip.mp4', media_type='video/mp4')
-    result = await BedrockConverseModel._map_file_to_content_block(video, count(1))  # pyright: ignore[reportPrivateUsage]
+    result = await BedrockConverseModel._map_file_to_content_block(video, count(1), model_name='nova')  # pyright: ignore[reportPrivateUsage]
 
     assert result is not None
     assert 'video' in result

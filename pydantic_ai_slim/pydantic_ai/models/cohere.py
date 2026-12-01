@@ -550,7 +550,7 @@ class CohereModel(Model[AsyncClientV2]):
         )
 
     @classmethod
-    def _map_user_message(cls, message: ModelRequest, *, model_name: str = 'cohere') -> Iterable[ChatMessageV2]:
+    def _map_user_message(cls, message: ModelRequest, *, model_name: str) -> Iterable[ChatMessageV2]:
         for part in _sendable_request_parts(message.parts):
             if isinstance(part, SystemPromptPart):
                 yield SystemChatMessageV2(role='system', content=part.content)

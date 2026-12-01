@@ -1338,10 +1338,6 @@ class _FeatureUnsupportedNotImplementedError(ModelFeatureUnsupportedError, NotIm
     """A `ModelFeatureUnsupportedError` that's also a `NotImplementedError`, for sites that raised one before."""
 
 
-class _FeatureUnsupportedValueError(ModelFeatureUnsupportedError, ValueError):
-    """A `ModelFeatureUnsupportedError` that's also a `ValueError`, for sites that raised one before."""
-
-
 class _HTTPModelRateLimitError(_CategorizedHTTPError, ModelRateLimitError):
     pass
 

@@ -1496,7 +1496,7 @@ async def test_hf_model_reasoning_field_thinking_part_round_trip(allow_model_req
 async def test_cache_point_filtering():
     """Test that CachePoint is filtered out in HuggingFace message mapping."""
     # Test the static method directly
-    msg = await HuggingFaceModel._map_user_prompt(UserPromptPart(content=['text', CachePoint()]))  # pyright: ignore[reportPrivateUsage]
+    msg = await HuggingFaceModel._map_user_prompt(UserPromptPart(content=['text', CachePoint()]), model_name='hf')  # pyright: ignore[reportPrivateUsage]
 
     # CachePoint should be filtered out
     assert msg['role'] == 'user'
@@ -1506,7 +1506,7 @@ async def test_cache_point_filtering():
 async def test_map_user_prompt_with_text_content():
     """Test that UserPromptPart with text content is mapped correctly."""
     msg = await HuggingFaceModel._map_user_prompt(  # pyright: ignore[reportPrivateUsage]
-        UserPromptPart(content=['hello', TextContent(content='there', metadata={'id': 'h01'})])
+        UserPromptPart(content=['hello', TextContent(content='there', metadata={'id': 'h01'})]), model_name='hf'
     )
 
     assert msg.content[0].text == snapshot('hello')  # pyright: ignore[reportAttributeAccessIssue, reportOptionalSubscript, reportUnknownMemberType]

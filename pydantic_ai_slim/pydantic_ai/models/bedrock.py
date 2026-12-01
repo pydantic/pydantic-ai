@@ -2231,7 +2231,7 @@ class BedrockConverseModel(Model[BaseClient]):
         document_count: Iterator[int],
         *,
         include_citations: bool = False,
-        model_name: str = 'bedrock',
+        model_name: str,
     ) -> ContentBlockUnionTypeDef:
         """Map a multimodal file directly to a Bedrock content block."""
         source: DocumentSourceTypeDef

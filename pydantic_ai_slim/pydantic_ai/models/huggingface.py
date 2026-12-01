@@ -578,7 +578,7 @@ class HuggingFaceModel(Model[AsyncInferenceClient]):
             yield await self._map_user_prompt(UserPromptPart(content=file_content), model_name=self.model_name)
 
     @staticmethod
-    async def _map_user_prompt(part: UserPromptPart, *, model_name: str = 'huggingface') -> ChatCompletionInputMessage:
+    async def _map_user_prompt(part: UserPromptPart, *, model_name: str) -> ChatCompletionInputMessage:
         content: str | list[ChatCompletionInputMessageChunk]
         if isinstance(part.content, str):
             content = part.content
