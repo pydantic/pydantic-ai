@@ -171,9 +171,15 @@ Then the plumbing, which the agent never calls directly:
    with a prompt to try a different approach, rather than ending the run. This covers every tool, `delegate_task`
    included, so consecutive delegate failures do not abort the parent. Running out on argument validation
    (see item 8) still ends the run, and usage limits still bound a model that never changes course.
-10. Prompt caching, the same as [`Caching()`](../capabilities/caching.md) unless the model, the agent, or a capability listed before
+10. [`DetectLoops`](detect-loops.md)`()`, which asks the model to change its approach when it repeats the same calls or
+   text without progress (see [Loops and usage limits](#loops-and-usage-limits)). It runs outermost, so it comes first in
+   `Coder().capabilities`. Pass `detect_loops=False` to leave it out, or your own `DetectLoops` to use it in its place.
+11. [`WrapUpAtLimits`](wrap-up-at-limits.md)`()`, which makes the last request a usage limit allows give a final answer
+   instead of the run raising `UsageLimitExceeded` (see [Loops and usage limits](#loops-and-usage-limits)). Pass
+   `wrap_up_at_limits=False` to leave it out, or your own `WrapUpAtLimits` to use it in its place.
+12. Prompt caching, the same as [`Caching()`](../capabilities/caching.md) unless the model, the agent, or a capability listed before
    `Coder` already sets `cache` (see below). Pass `caching=False` to leave it out.
-11. Strict mode off for `Coder`'s own tools (see below). Pass `strict=None` to leave it out.
+13. Strict mode off for `Coder`'s own tools (see below). Pass `strict=None` to leave it out.
 
 Every tool comes from `FileSystem`, `Shell`, or `SubAgents`; those pages document each one in full. Build the same
 agent from the pieces to change any setting, for example to keep content hashes, add `list_directory`,
@@ -353,6 +359,42 @@ agent = Agent(
 Provider-specific cache settings, such as `anthropic_cache`, take precedence over `cache` as usual.
 `Coder(caching=False)` leaves the default out.
 
+## Loops and usage limits
+
+`Coder` bundles two capabilities that keep a long autonomous run from failing badly. Neither makes a model call,
+and neither adds anything to a request or changes what the prompt cache sees until it acts, so a run that doesn't
+trigger them sends the same requests it would send without them.
+
+- [`DetectLoops`](detect-loops.md) notices when the agent repeats the same tool calls or text without making
+  progress, and adds a reminder to the conversation asking the model to change its approach. A false positive
+  costs one reminder, not the run.
+- [`WrapUpAtLimits`](wrap-up-at-limits.md) makes the run's last request a final answer when a `UsageLimits` limit,
+  or the run's `timeout=`, is about to stop the run. That request keeps the tool definitions but lets the model
+  call none of them, and asks it to answer with what it has and say what is left unfinished. Without it, the run
+  raises `UsageLimitExceeded` and its work is lost. `wrapped_up_by(result.new_messages())` names the limit that
+  ended a run early.
+
+Pass your own instance to configure either, or `False` to leave it out, for example when the agent binds its own:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai_harness import DetectLoops
+from pydantic_ai_harness.coder import Coder
+
+agent = Agent(
+    '{{ anthropic:large }}',
+    capabilities=[
+        LocalWorkspace('.'),
+        Coder(detect_loops=DetectLoops(action='error'), wrap_up_at_limits=False),
+    ],
+)
+```
+
+[`ReportRemainingBudget`](report-remaining-budget.md) is not bundled: it adds the remaining budget to every
+request, which costs tokens on every step of a run that is nowhere near its limits. Bind it next to `Coder` if
+the model should plan around its budget.
+
 ## Durable execution
 
 `Coder` works under Temporal, DBOS, and Prefect: attach it next to the workspace and the durability capability, as the [workspace guide](../workspace.md#durable-execution) shows with what works on each engine. On Temporal, `delegate_task` delegates to `self` only; see [delegation on Temporal](../durable_execution/temporal.md#harness-workspace-capabilities).
@@ -370,6 +412,8 @@ Pillow is now in the `coder` extra too, because `Coder` downscales the images `r
 `Coder`'s default instructions no longer ask for self-contained deliverables checked from a clean directory, or for a solution that uses every field of the provided data. Bind `BenchmarkInstructions()` next to `Coder` to keep them (see [Benchmarking](#benchmarking)).
 
 `Coder` now turns on prompt caching; pass `caching=False` or set `cache` yourself to keep the old behavior (see [Prompt caching](#prompt-caching)).
+
+`Coder` now bundles `DetectLoops` and `WrapUpAtLimits`: a run that repeats itself gets a reminder to change its approach, and a run that reaches a usage limit ends with a final answer instead of raising `UsageLimitExceeded`. Pass `detect_loops=False` and `wrap_up_at_limits=False` to keep the old behavior (see [Loops and usage limits](#loops-and-usage-limits)).
 
 `Coder` now turns off strict mode for its own tools; pass `strict=None` to keep the provider's default (see [Strict tool schemas](#strict-tool-schemas)).
 

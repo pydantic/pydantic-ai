@@ -165,6 +165,8 @@ remove it. Changes apply from your next prompt, with no restart.
 These are on from the start:
 
 - `coder`: the file and shell tools, delegating tasks to sub-agents, and Agent Skills.
+  It reminds the model to change course when it repeats itself, and a turn that reaches
+  `run.request_limit` ends with a final answer instead of an error.
   Configure a delegate model menu to select a model per call. Separately enable a read-only `Review`
   specialist to review another directory; see [delegate models](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#delegate-models-and-review-directory).
 - `ask_user`: questions from the model
