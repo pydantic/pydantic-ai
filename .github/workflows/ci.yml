@@ -483,9 +483,9 @@ jobs:
           UV_NO_SYNC: "1"
         run: make typecheck-changed
 
-      # MEASUREMENT for #15632, not for merge: runs stock pyright on the pull request as merge
-      # groups and `main` do (two workers, no `PYRIGHT_TIME_BUDGET`, so only `timeout-minutes`
-      # bounds a stall), with `--verbose`; the next step reports each Node process's cache flushes
+      # MEASUREMENT for #15632, not for merge: runs stock pyright on the pull request as one process
+      # (no `--threads`) with a 12 GB heap, and no `PYRIGHT_TIME_BUDGET`, so only `timeout-minutes`
+      # bounds a stall, with `--verbose`; the next step reports each Node process's cache flushes
       # and sampled heap and RSS peaks. The fix replaces this head.
       - name: Type-check with Pyright
         id: pyright
@@ -509,8 +509,8 @@ jobs:
           # out of memory. A 4 GB heap also fits three workers, but they empty the cache about 30
           # times a run, and one `--verbose` run then reported an `Unnecessary "# pyright: ignore"`
           # error that other runs did not. Whether two workers ever do that is not measured.
-          PYRIGHT_THREADS: '2'
-          NODE_OPTIONS: --max-old-space-size=6144
+          PYRIGHT_THREADS: ''
+          NODE_OPTIONS: --max-old-space-size=12288
           PYRIGHT: uv run pyright --verbose
           # MEASUREMENT: this head sets no budget; `timeout-minutes` bounds a stall. The text below is
           # the pull request budget the fix restores: it fails a passing pyright run that outlasts this
@@ -559,11 +559,12 @@ jobs:
           EOF
           export NODE_OPTIONS="$NODE_OPTIONS --require $RUNNER_TEMP/pid-prefix.js"
           echo "runner memory: $(free -m | awk '/^Mem:/{print $2}') MB, swap: $(free -m | awk '/^Swap:/{print $2}') MB"
-          # One sample a second: runner used memory and swap, then pid:RSS of each Node process (MB).
+          # One sample a second: runner used memory and swap, then pid:RSS of each Node process (MB),
+          # matched on the executable in `args`: `comm` does not read `node` for them on the runner.
           (
             while :; do
               echo "$(free -m | awk '/^Mem:/{print $3}') $(free -m | awk '/^Swap:/{print $3}')" \
-                "$(ps -eo pid=,rss=,comm= | awk '$3 ~ /node/ {printf "%s:%d ", $1, $2 / 1024}')"
+                "$(ps -eo pid=,rss=,args= | awk '$3 ~ /node/ {printf "%s:%d ", $1, $2 / 1024}')"
               sleep 1
             done
           ) > "$RUNNER_TEMP/pyright-memory.log" &
