@@ -1200,10 +1200,14 @@ def test_xai_grok_4_7():
 
 @pytest.mark.skipif(not mistral_imports(), reason='mistral not installed')
 def test_mistral_mistral_large():
+    """`mistral-large-latest` points at Large 4, which always reasons and takes graded efforts."""
     profile = MistralProvider.model_profile('mistral-large-latest')
     assert _normalize(profile) == snapshot(
         {
             'tool_call_id_length': 9,
+            'supports_thinking': True,
+            'thinking_always_enabled': True,
+            'mistral_reasoning_efforts': frozenset({'low', 'medium', 'high'}),
             'supports_inline_system_prompts': True,
         }
     )

@@ -1649,6 +1649,23 @@ CASES = [
         attrs={'status_code': 429, 'provider_error_code': 'organization_usage_limit_exceeded'},
     ),
     Case(
+        id='openai-chatgpt-usage-limit-reached',
+        model=_openai_responses,
+        handler=_json(
+            429,
+            {
+                'error': {
+                    'type': 'usage_limit_reached',
+                    'plan_type': 'plus',
+                    'resets_at': 1796100000,
+                    'limit_window_minutes': 300,
+                }
+            },
+        ),
+        categories={ModelHTTPError, ModelQuotaExceededError},
+        attrs={'status_code': 429, 'provider_error_type': 'usage_limit_reached'},
+    ),
+    Case(
         id='openai-too-many-requests',
         model=_openai,
         handler=_json(

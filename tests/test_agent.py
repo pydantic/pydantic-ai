@@ -55,6 +55,7 @@ from pydantic_ai import (
     RetryFeedbackPart,
     RetryInfo,
     RunContext,
+    SpeechPart,
     SystemPromptPart,
     TemplateStr,
     TextPart,
@@ -111,6 +112,7 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDef
 from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_graph import End
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.canonical_system_utils import StampedModel
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 if TYPE_CHECKING:
@@ -14696,6 +14698,77 @@ async def test_streamed_text_before_trailing_native_tool_call_is_output():
     assert result.output == 'It is sunny.'
     async with agent.run_stream('What is the weather?') as stream_result:
         assert await stream_result.get_output() == 'It is sunny.'
+
+
+@pytest.mark.parametrize(
+    'parts,expected',
+    [
+        pytest.param(
+            [TextPart('written '), SpeechPart(speaker='assistant', transcript='spoken')],
+            'written spoken',
+            id='text-speech',
+        ),
+        pytest.param(
+            [SpeechPart(speaker='assistant', transcript='spoken '), TextPart('written')],
+            'spoken written',
+            id='speech-text',
+        ),
+        pytest.param(
+            [
+                TextPart('Let me search.'),
+                *_native_web_search_parts(),
+                SpeechPart(speaker='assistant', transcript='spoken'),
+            ],
+            'spoken',
+            id='text-native-tool-speech',
+        ),
+    ],
+)
+async def test_streamed_speech_transcript_is_output(parts: list[ModelResponsePart], expected: str):
+    """Not a VCR test: no standard model adapter emits a `SpeechPart`, so a scripted model streams it."""
+    agent = Agent(StampedModel(lambda _: parts, canonical_system=None))
+
+    async def handle_events(ctx: RunContext, events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in events:
+            pass
+
+    result = await agent.run('What is the weather?', event_stream_handler=handle_events)
+    assert result.output == expected
+    async with agent.run_stream('What is the weather?') as stream_result:
+        assert await stream_result.get_output() == expected
+    async with agent.run_stream('What is the weather?') as stream_result:
+        outputs = [output async for output in stream_result.stream_output(debounce_by=None)]
+    assert outputs[-1] == expected
+
+
+class _SpokenWeather(BaseModel):
+    summary: str
+
+
+def _parse_spoken_weather(text: str) -> _SpokenWeather:
+    return _SpokenWeather.model_validate_json(text)
+
+
+@pytest.mark.parametrize(
+    'output_type',
+    [
+        pytest.param(PromptedOutput(_SpokenWeather), id='prompted-output'),
+        pytest.param(TextOutput(_parse_spoken_weather), id='text-output-function'),
+    ],
+)
+async def test_streamed_speech_transcript_is_not_parsed(output_type: OutputSpec[_SpokenWeather]):
+    """`run_stream()` can't retry, so a transcript doesn't join text that a schema or a `TextOutput` function parses.
+
+    Not a VCR test: no standard model adapter emits a `SpeechPart`, so a scripted model streams it.
+    """
+    parts: list[ModelResponsePart] = [
+        TextPart('{"summary": "sunny"}'),
+        SpeechPart(speaker='assistant', transcript='It is sunny.'),
+    ]
+    agent = Agent(StampedModel(lambda _: parts, canonical_system=None), output_type=output_type)
+
+    async with agent.run_stream('What is the weather?') as stream_result:
+        assert await stream_result.get_output() == _SpokenWeather(summary='sunny')
 
 
 def test_agent_native_tools_runtime_vs_agent_level():

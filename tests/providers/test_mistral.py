@@ -216,7 +216,7 @@ def test_mistral_provider_with_base_url() -> None:
 
 
 def test_mistral_provider_model_profile_sets_inline_flag():
-    profile = MistralProvider.model_profile('mistral-large-latest')
+    profile = MistralProvider.model_profile('codestral-latest')
     assert profile.get('supports_inline_system_prompts', False) is True
     assert profile.get('supports_thinking', False) is False
 
