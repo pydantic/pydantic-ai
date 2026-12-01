@@ -110,6 +110,21 @@ Gemini can flag an action for a person to approve. `ComputerUse` then asks for a
 so no hook can skip it. If your own hook already asked and the call was approved, that approval counts. See
 [Google](https://pydantic.dev/docs/ai/models/google/#actions-that-need-approval).
 
+## Events
+
+`ComputerUse` sends two [capability events](https://pydantic.dev/docs/ai/capabilities/overview/#capability-events) in the
+`computer_use` namespace, so your app can follow the screen. Each event's `tool_call_id` names its `computer` call.
+
+- [`ActionsPerformedEvent`][pydantic_ai_harness.computer_use.ActionsPerformedEvent]: a call finished with a screenshot.
+  Its `result` is the call's [`ComputerResult`][pydantic_ai.computer_use.ComputerResult].
+- [`DisplayRestartedEvent`][pydantic_ai_harness.computer_use.DisplayRestartedEvent]: the display restarted, so the
+  windows open on it are gone. It comes just before the `ActionsPerformedEvent` of the call that restarted it, or of the
+  next call that succeeds, whose result has `display_restarted` set. The model isn't told: it sees the new screen in
+  the screenshot.
+
+Every sandbox above but boxd reports restarts. Daytona reports one only when the same backend object saw the desktop
+running before, so in a durable run only a restart during a `computer` call. Your own display doesn't report them.
+
 ## Durable execution
 
 Use `TemporalDurability` or `PrefectDurability`; the deprecated `TemporalAgent`, `PrefectAgent` and `DBOSAgent` can't
@@ -159,6 +174,8 @@ For the `zoom` and `cursor_position` actions, also implement
 ::: pydantic_ai_harness.computer_use.ComputerUse
 
 ::: pydantic_ai_harness.computer_use.ActionsPerformedEvent
+
+::: pydantic_ai_harness.computer_use.DisplayRestartedEvent
 
 ::: pydantic_ai_harness.computer_use.Display
 

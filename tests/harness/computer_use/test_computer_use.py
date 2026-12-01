@@ -47,6 +47,7 @@ from pydantic_ai.computer_use import (
     MouseUp,
     Point,
     PressKeys,
+    Region,
     TypeText,
 )
 from pydantic_ai.exceptions import SkipToolValidation
@@ -67,13 +68,16 @@ from pydantic_ai_harness.computer_use import (
     ActionsPerformedEvent,
     ComputerUse,
     DisplayAction,
+    DisplayRestartedEvent,
+    SupportsDisplay,
     UnsupportedActionError,
 )
+from pydantic_ai_harness.computer_use._display import LazyDisplay
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._recording_durability import RecordingDurability
 
-from ...workspace_fakes import WorkspaceCapability
+from ...workspace_fakes import InMemoryProvider, ProviderBackend, WorkspaceCapability
 from .display_fakes import FAKE_DISPLAY_SIZE, FAKE_SCREENSHOT, DisplayOnlyBackend, ScreenBackend, ScreenProvider, png
 
 SCREENSHOT = BinaryImage(data=FAKE_SCREENSHOT, media_type='image/png')
@@ -248,6 +252,68 @@ class TestConfirmation:
         assert provider.actions == []
         (tool_return,) = _returns(resumed.all_messages())
         assert tool_return.outcome == 'denied'
+
+
+class _StoppableScreen:
+    """A screen whose X server can stop, driven by a `LazyDisplay` as a harness sandbox's is.
+
+    Starting it reports a restart when it starts the screen after an earlier one ran, as a sandbox's start script does.
+    """
+
+    def __init__(self, failing_screenshots: dict[int, bool]) -> None:
+        self.failing_screenshots = failing_screenshots
+        """The screenshots that fail, counted from 1: `True` when the screen stopped, `False` for a passing hiccup."""
+        self.screenshots = 0
+        self.launches = 0
+        self.up = False
+
+    async def start(self) -> bool:
+        if self.up:
+            return False
+        self.up = True
+        self.launches += 1
+        return self.launches > 1
+
+    async def display_size(self) -> tuple[int, int]:
+        return FAKE_DISPLAY_SIZE
+
+    async def screenshot(self) -> bytes:
+        self.screenshots += 1
+        if (stopped := self.failing_screenshots.get(self.screenshots)) is not None:
+            self.up = not stopped
+            raise WorkspaceError('the screenshot failed')
+        return FAKE_SCREENSHOT
+
+    async def act(self, action: DisplayAction) -> None:
+        pass
+
+    async def zoom(self, region: Region) -> bytes:
+        raise NotImplementedError
+
+    async def cursor_position(self) -> Point:
+        raise NotImplementedError
+
+
+class _StoppableScreenProvider(InMemoryProvider):
+    """Environments that share one `_StoppableScreen`, so every backend built for a durable step reaches it."""
+
+    def __init__(self, failing_screenshots: dict[int, bool]) -> None:
+        super().__init__()
+        self.screen = _StoppableScreen(failing_screenshots)
+        self.display = LazyDisplay(self.screen, self.screen.start)
+
+    def backend(self, ref: WorkspaceRef | None) -> _StoppableScreenBackend:
+        return _StoppableScreenBackend(self, ref)
+
+
+class _StoppableScreenBackend(ProviderBackend, SupportsDisplay):
+    def __init__(self, provider: _StoppableScreenProvider, ref: WorkspaceRef | None) -> None:
+        super().__init__(provider, ref)
+        self._display = provider.display
+
+    @property
+    def display(self) -> LazyDisplay:
+        return self._display
 
 
 class TestComputerUse:
@@ -598,6 +664,61 @@ The `computer` tool shows and controls this computer's screen.
         calls = [part.tool_call_id for message in messages for part in message.parts if isinstance(part, ToolCallPart)]
         assert [event.tool_call_id for event in events] == calls
         assert {event.kind for event in events} == {'computer_use.actions_performed'}
+
+    async def test_a_display_restart_is_sent_once_before_the_call_that_found_it(
+        self, durability: list[AbstractCapability[object]]
+    ) -> None:
+        # The second call's screenshot finds the screen stopped, so its retry starts a new one.
+        provider = _StoppableScreenProvider(failing_screenshots={2: True})
+        model = _scripted([{'type': 'screenshot'}], [{'type': 'click', 'x': 1, 'y': 1}], [{'type': 'screenshot'}])
+        agent = Agent(
+            model, name='computer', capabilities=[provider.capability(), ComputerUse(settle_seconds=0), *durability]
+        )
+        async with agent.run_stream_events('Go.') as stream:
+            events = [e async for e in stream if isinstance(e, ActionsPerformedEvent | DisplayRestartedEvent)]
+            messages = stream.all_messages()
+        assert provider.screen.launches == 2
+        first, restarted, last = [
+            part.tool_call_id for message in messages for part in message.parts if isinstance(part, ToolCallPart)
+        ]
+        assert [(event.kind, event.tool_call_id) for event in events] == [
+            ('computer_use.actions_performed', first),
+            ('computer_use.display_restarted', restarted),
+            ('computer_use.actions_performed', restarted),
+            ('computer_use.actions_performed', last),
+        ]
+        returns = [part for part in _returns(messages) if isinstance(part, ComputerReturnPart)]
+        assert [part.result for part in returns] == [
+            {'performed': 1},
+            {'performed': 1, 'display_restarted': True},
+            {'performed': 1},
+        ]
+        # The model isn't told: the call that found the restart reads as any other.
+        assert returns[1].content == returns[0].content
+
+    @pytest.mark.parametrize(
+        'failing_screenshots',
+        [
+            pytest.param({}, id='first-start'),
+            # The display is started again after the failure, and finds the screen still running.
+            pytest.param({2: False}, id='failure-on-a-running-screen'),
+        ],
+    )
+    async def test_no_display_restart_sends_no_event(
+        self, durability: list[AbstractCapability[object]], failing_screenshots: dict[int, bool]
+    ) -> None:
+        provider = _StoppableScreenProvider(failing_screenshots)
+        model = _scripted([{'type': 'screenshot'}], [{'type': 'click', 'x': 1, 'y': 1}])
+        agent = Agent(
+            model, name='computer', capabilities=[provider.capability(), ComputerUse(settle_seconds=0), *durability]
+        )
+        async with agent.run_stream_events('Go.') as stream:
+            events = [e async for e in stream if isinstance(e, ActionsPerformedEvent | DisplayRestartedEvent)]
+            messages = stream.all_messages()
+        assert provider.screen.launches == 1
+        assert {event.kind for event in events} == {'computer_use.actions_performed'}
+        results = [part.result for part in _returns(messages) if isinstance(part, ComputerReturnPart)]
+        assert results == [{'performed': 1}, {'performed': 1}]
 
     @pytest.mark.parametrize('native', [pytest.param(True, id='native-tool'), pytest.param(False, id='function-tool')])
     @pytest.mark.parametrize(

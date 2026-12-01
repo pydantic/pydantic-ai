@@ -436,6 +436,24 @@ async def test_an_x11_display_starts_xvfb_at_its_size() -> None:
     assert 'Xvfb' in argv[2] and argv[-1] == '8x6'
 
 
+async def test_an_x11_display_reports_a_start_that_replaced_an_earlier_x_server() -> None:
+    # The start script prints the marker when an X server ran in the environment before the one it started.
+    start_outputs = ['', f'{_x11.DISPLAY_RESTARTED}\n']
+
+    async def run(argv: list[str], /, *, env: Mapping[str, str], timeout: float) -> CommandResult:
+        stdout = start_outputs.pop(0) if 'Xvfb' in argv[2] else ''
+        return CommandResult(exit_code=0, stdout=stdout, stderr='')
+
+    display = _x11.x11_display(run, (8, 6), str)
+    assert display is not None
+    await display.act(MouseUp())
+    assert not display.take_restart()
+    display.mark_stopped()
+    await display.act(MouseUp())
+    assert display.take_restart()
+    assert not display.take_restart()
+
+
 async def test_a_display_marked_stopped_is_started_again_on_its_next_use() -> None:
     # A backend marks its display stopped when the sandbox restarted, which stops the X server, as Daytona's and boxd's do.
     sandbox = FakeDisplay()

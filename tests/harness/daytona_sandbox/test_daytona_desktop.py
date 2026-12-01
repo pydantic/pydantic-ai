@@ -43,6 +43,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.workspaces import WorkspaceError, WorkspaceRef, WorkspaceTimeoutError, WorkspaceUnavailableError
 from pydantic_ai_harness.computer_use import ComputerUse, DisplayAction, UnsupportedActionError
+from pydantic_ai_harness.computer_use._display import LazyDisplay
 from pydantic_ai_harness.daytona_sandbox import DaytonaSandbox, DaytonaSandboxBackend
 
 from ..computer_use.display_fakes import full_display, look_click_then_finish
@@ -464,11 +465,17 @@ async def test_chromium_gets_no_sandbox_only_where_its_sandbox_cannot_work(
 async def test_after_aclose_the_desktop_is_started_again_before_any_input(fake_daytona: FakeDaytona) -> None:
     """The sandbox may stop and start before a later run attaches to it again."""
     backend, sandbox = await _started(fake_daytona)
+    display = full_display(backend)
+    assert isinstance(display, LazyDisplay)
+    # The first start isn't a restart.
+    assert not display.take_restart()
     await backend.aclose()
     sandbox.computer_use.stop_with_sandbox()
 
-    await full_display(backend).act(Click(x=1, y=1))
+    await display.act(Click(x=1, y=1))
     assert sandbox.desktop_calls == ['start', 'click 1 1 left clicks=1 modifiers=[]']
+    # This backend saw the desktop running before, so starting it again is a restart.
+    assert display.take_restart()
 
 
 async def test_a_desktop_that_does_not_answer_in_time_is_a_timeout(

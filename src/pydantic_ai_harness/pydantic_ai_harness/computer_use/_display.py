@@ -68,13 +68,16 @@ class LazyDisplay:
     A call that only looks, such as a screenshot, is retried once after a failure, and the retry restarts a lost
     display. An action is never retried, so nothing is done twice.
 
+    `start_display` returns whether it replaced a display that ran before, so the windows open on it are gone. Starting
+    the first display, or finding one running, isn't a restart. `take_restart` reports a restart once.
+
     It implements [`Display`][pydantic_ai_harness.computer_use.Display], `SupportsZoom` and `SupportsCursorPosition`.
     """
 
     def __init__(
         self,
         driver: DisplayDriver,
-        start_display: Callable[[], Awaitable[None]],
+        start_display: Callable[[], Awaitable[bool]],
         *,
         operation: Callable[[], AbstractAsyncContextManager[object]] = nullcontext,
     ):
@@ -82,11 +85,20 @@ class LazyDisplay:
         self._start_display = start_display
         self._operation = operation
         self._running = False
+        self._restarted = False
         self._start_lock = anyio.Lock()
 
     def mark_stopped(self) -> None:
         """Forget that the display runs, so the next call starts it, such as after the environment restarted."""
         self._running = False
+
+    def take_restart(self) -> bool:
+        """Whether the display restarted since this was last asked. Asking again returns `False` until it restarts again.
+
+        `ComputerUse` asks when a call succeeds, and tells the application.
+        """
+        restarted, self._restarted = self._restarted, False
+        return restarted
 
     async def start(self) -> None:
         """Start the display, unless it is known to be running."""
@@ -97,7 +109,8 @@ class LazyDisplay:
         # One start at a time: two would both find no display and start two.
         async with self._start_lock:
             if not self._running:
-                await self._start_display()
+                if await self._start_display():
+                    self._restarted = True
                 self._running = True
 
     async def _run_on_driver(self, call: Callable[[DisplayDriver], Awaitable[T]], *, retry_once: bool) -> T:

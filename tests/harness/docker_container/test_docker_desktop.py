@@ -17,6 +17,7 @@ from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import WorkspaceError, WorkspaceRef, WorkspaceUnavailableError
 from pydantic_ai_harness.computer_use import ComputerUse
+from pydantic_ai_harness.computer_use._display import LazyDisplay
 from pydantic_ai_harness.computer_use._x11 import DESKTOP_PACKAGES
 from pydantic_ai_harness.docker_container import DESKTOP_DOCKERFILE, DockerContainer, DockerContainerBackend
 
@@ -196,6 +197,18 @@ async def test_a_display_that_went_away_is_started_again(docker: FakeDocker, con
     await workspace.act(Click(x=1, y=1))
 
     assert docker.xvfb_starts == 2
+    # The second start replaced the first X server, so it's a restart, reported once.
+    assert isinstance(workspace, LazyDisplay)
+    assert workspace.take_restart()
+    assert not workspace.take_restart()
+
+
+async def test_the_first_x_server_in_a_container_is_not_a_restart(docker: FakeDocker, container_dir: Path) -> None:
+    display = full_display(_desktop(container_dir, image='my-desktop'))
+    await display.display_size()
+    assert docker.xvfb_starts == 1
+    assert isinstance(display, LazyDisplay)
+    assert not display.take_restart()
 
 
 async def test_a_lock_left_by_a_stopped_container_does_not_stop_the_display(
