@@ -3,7 +3,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from copy import deepcopy
 from dataclasses import replace
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -2265,6 +2265,233 @@ async def test_history_processor_removes_message_after_resumed_request_excludes_
     # matching; only the messages after it are new.
     assert result.new_messages() == result.all_messages()[1:]
     assert not _user_request_present(result.new_messages())
+
+
+# Keyed by `change` alone: the new messages don't depend on reinjection, which only changes the usage, since the usage
+# counts the reinjected system prompt.
+RESUMED_TOOL_LOOP_NEW_MESSAGES: dict[str | None, list[ModelMessage]] = {
+    None: snapshot(
+        [
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='tool_call_1')],
+                usage=IsInstance(RequestUsage),
+                model_name='test',
+                model_id='function:test',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='my_tool', content='tool result', tool_call_id='tool_call_1', timestamp=IsDatetime()
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='done')],
+                usage=IsInstance(RequestUsage),
+                model_name='test',
+                model_id='function:test',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    ),
+    'remove_after': snapshot(
+        [
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='my_tool', content='tool result', tool_call_id='tool_call_1', timestamp=IsDatetime()
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='done')],
+                usage=IsInstance(RequestUsage),
+                model_name='test',
+                model_id='function:test',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    ),
+    'remove_ahead': snapshot(
+        [
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='tool_call_1')],
+                usage=IsInstance(RequestUsage),
+                model_name='test',
+                model_id='function:test',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='my_tool', content='tool result', tool_call_id='tool_call_1', timestamp=IsDatetime()
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='done')],
+                usage=IsInstance(RequestUsage),
+                model_name='test',
+                model_id='function:test',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    ),
+    'insert_after': snapshot(
+        [
+            ModelRequest(parts=[UserPromptPart(content='Note', timestamp=IsDatetime())]),
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='tool_call_1')],
+                usage=IsInstance(RequestUsage),
+                model_name='test',
+                model_id='function:test',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='my_tool', content='tool result', tool_call_id='tool_call_1', timestamp=IsDatetime()
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='done')],
+                usage=IsInstance(RequestUsage),
+                model_name='test',
+                model_id='function:test',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ('replace_existing', 'change'),
+    [
+        pytest.param(replace_existing, change, id=f'{label}-{change}')
+        for replace_existing, label in [(None, 'no_reinject'), (False, 'reinject'), (True, 'reinject_replace')]
+        for change in ['remove_after', 'remove_ahead', 'insert_after', None]
+        # `replace_existing=True` rebuilds the resumed request on every step, so a change after it lands on the
+        # same step as a rebuild, which none of the matches follows: https://github.com/pydantic/pydantic-ai/issues/15205
+        if not (replace_existing and change in ('remove_after', 'insert_after'))
+    ],
+)
+async def test_resumed_tool_loop_excludes_resumed_request_when_a_processor_removes_or_inserts_a_message(
+    replace_existing: bool | None, change: Literal['remove_after', 'remove_ahead', 'insert_after'] | None
+):
+    """
+    On the step after a tool call, a history processor removes the message after the resumed request (the
+    tool-call response), removes the one ahead of it, inserts one after it, or changes nothing. System-prompt
+    reinjection rebuilds the resumed request on the first step, so it's no longer the object the run resumed
+    from: the boundary has to follow the rebuilt request through a later change on either side of it.
+    Regression test for https://github.com/pydantic/pydantic-ai/issues/15039.
+
+    Not a VCR test: `new_messages()` depends only on how the run changes the history between model requests, which
+    no provider response affects.
+    """
+
+    call_count = 0
+
+    def model_function(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='tool_call_1')])
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    def change_history(messages: list[ModelMessage]) -> list[ModelMessage]:
+        # Once the tool result is back, the history is the greeting, the resumed request, the tool-call
+        # response and the tool result.
+        if len(messages) != 4:
+            return messages
+        if change == 'remove_after':
+            return [*messages[:2], *messages[3:]]
+        if change == 'remove_ahead':
+            return messages[1:]
+        if change == 'insert_after':
+            return [*messages[:2], ModelRequest(parts=[UserPromptPart(content='Note')]), *messages[2:]]
+        return messages
+
+    capabilities = [ProcessHistory(change_history)]
+    if replace_existing is not None:
+        capabilities = [ReinjectSystemPrompt(replace_existing=replace_existing), *capabilities]
+    agent = Agent(
+        model=FunctionModel(model_function, model_name='test'), system_prompt='Server prompt', capabilities=capabilities
+    )
+
+    @agent.tool
+    async def my_tool(_ctx: RunContext) -> str:
+        return 'tool result'
+
+    message_history: list[ModelMessage] = [
+        ModelResponse(parts=[TextPart(content='Hello!')]),
+        ModelRequest(parts=[UserPromptPart(content='Original prompt')]),
+    ]
+    result = await agent.run(message_history=message_history)
+
+    # Only the messages after the resumed request are new, an inserted one included.
+    new_messages = result.new_messages()
+    assert new_messages == RESUMED_TOOL_LOOP_NEW_MESSAGES[change]
+    resumed_request = result.all_messages()[-len(new_messages) - 1]
+    assert resumed_request.parts[-1] == UserPromptPart(content='Original prompt', timestamp=IsDatetime())
+
+
+@pytest.mark.parametrize('history_end', ['empty', 'response'])
+async def test_resumed_run_whose_hook_takes_the_resumed_request_out_of_history(history_end: str):
+    """
+    A `before_model_request` hook can take the resumed request out of the persistent history while the request
+    is still sent: here it leaves the history empty, or ending with the response ahead of the request. The
+    boundary then can't be located at a request, and every message the run adds is new.
+
+    Not a VCR test: `new_messages()` depends only on how the run changes the history between model requests, which
+    no provider response affects.
+    """
+
+    async def drop_from_history(ctx: RunContext, request_context: ModelRequestContext) -> ModelRequestContext:
+        request_context.messages = list(request_context.messages)
+        ctx.messages[:] = [] if history_end == 'empty' else ctx.messages[:-1]
+        return request_context
+
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart(content='done')])),
+        capabilities=[Hooks(before_model_request=drop_from_history)],
+    )
+    message_history: list[ModelMessage] = [
+        ModelResponse(parts=[TextPart(content='Hello!')]),
+        ModelRequest(parts=[UserPromptPart(content='Original prompt')]),
+    ]
+    result = await agent.run(message_history=message_history)
+
+    assert not _user_request_present(result.all_messages())
+    assert result.new_messages() == result.all_messages()[-1:]
 
 
 async def test_history_processor_insert_and_replace_resumed_request_excludes_resumed_request(

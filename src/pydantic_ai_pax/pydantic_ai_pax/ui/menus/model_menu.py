@@ -16,6 +16,8 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config.api_keys import load_keys
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import github_copilot, openrouter, vllm
+from pydantic_ai_pax.models.chains import chain_name
+from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.key_profiles import key_variables
 from pydantic_ai_pax.models.model_catalog import CatalogModel, catalog, github_copilot_models
 from pydantic_ai_pax.models.model_options import model_options, validate_model_options
@@ -95,6 +97,8 @@ class ModelSettingsSource:
         if self.model != self._settings_as:  # A chain, or a plugin model shown with another's controls.
             options.pop('base_url', None)
             options.pop('api_key', None)
+        if chain_name(self.model) is not None:  # Each model in a chain keeps its own window.
+            options.pop('context_window', None)
         if parse_model(self.model).profile == ALL:  # Each pooled account keeps its own key.
             options.pop('api_key', None)
         if self._offer_keys and 'api_key' in options:
@@ -252,11 +256,12 @@ class ModelMenu:
         if model is None:
             return ''
         overrides = self._context.store.model_settings(model.name)
+        window = saved_context_window(self._context.store, model.name) or model.context_window
         lines = [
             model.label,
             '',
             f'provider  {model.provider}',
-            f'context   {_tokens(model.context_window) or "unknown"}',
+            f'context   {_tokens(window) or "unknown"}',
             f'prices    {model.prices or "unknown"}',
             f'settings  {", ".join(f"{key}={shown(value)}" for key, value in overrides.items()) or "none"}',
         ]
@@ -500,7 +505,7 @@ async def model_settings_command(context: CommandContext, args: list[str], *, ru
         messages = await _pick_model_settings(context, runners)
         return '\n'.join(messages) or 'No changes.'
     name = args[0]
-    if name not in context.store.models():
+    if name not in configurable_models(context):
         raise ValueError(f'Model not added: {name}. Use /model add {name} first.')
     messages = await run_settings_menu(
         model_settings_menu(context.store, name, settings_as=context.settings_model(name)), runners
@@ -520,9 +525,16 @@ def model_settings_menu(store: SettingsStore, model: str, *, settings_as: str | 
     )
 
 
+def configurable_models(context: CommandContext) -> list[str]:
+    """The saved models, and the decision model, which is never a chat model and so is configured without being added."""
+    names = context.store.models()
+    decision = context.settings.decision_model
+    return names if decision is None or decision in names else [*names, decision]
+
+
 def build_model_settings_picker(*, context: CommandContext, current: str | None) -> Menu:
     """Choose a model to configure without changing the active run model."""
-    names = context.store.models()
+    names = configurable_models(context)
 
     return (
         MenuBuilder('Model Settings - Select a Model')
@@ -566,7 +578,7 @@ async def _pick_model_settings(context: CommandContext, runners: Runners) -> lis
         if result.cancelled or result.item is None or not isinstance(result.item.value, str):
             return messages
         current = result.item.value
-        if current not in context.store.models():
+        if current not in configurable_models(context):
             return messages
         messages += await run_settings_menu(
             model_settings_menu(context.store, current, settings_as=context.settings_model(current)), runners

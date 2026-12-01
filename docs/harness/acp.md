@@ -105,6 +105,8 @@ ACP clients launch the agent as a subprocess. In Zed, register it as an [externa
 
 Any ACP-compatible client works the same way -- point it at `python my_acp_agent.py`.
 
+To use a ready-made coding agent instead of writing one, [Pax](pax.md) serves its own over this adapter with `pax acp`, or `uvx pydantic-ai-pax acp` without installing it. See [Serving it over ACP](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#serving-it-over-acp) in the Pax reference.
+
 The provider environment must be available to the launched subprocess. GUI editors and SDK-based test wrappers may not source your interactive shell startup files. If a real-model agent exits before initialize or fails provider auth, first verify that the command's process can see variables such as `ANTHROPIC_API_KEY`.
 
 ## Rooting tools at the workspace

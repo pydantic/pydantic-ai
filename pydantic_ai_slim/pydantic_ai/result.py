@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Generic, Self, cast, overload
+from typing import TYPE_CHECKING, Any, Generic, Self, TypeAlias, cast, overload
 
 import anyio
 from pydantic import ValidationError
@@ -22,6 +22,7 @@ from ._output import (
     OutputSchema,
     OutputValidator,
     OutputValidatorFunc,
+    TextFunctionOutputProcessor,
     TextOutputSchema,
     are_tool_call_args_cut_off,
     incomplete_tool_call_message,
@@ -45,7 +46,7 @@ from .usage import RunUsage, UsageLimits
 from .workspaces import Workspace, WorkspaceRef
 
 if TYPE_CHECKING:
-    from ._agent_graph import GraphAgentState
+    from ._agent_graph import GraphAgentState, ResponseRejection
     from ._appended_messages import AppendedMessages
     from .capabilities.abstract import AbstractCapability
     from .run import AgentRunResult
@@ -57,6 +58,9 @@ __all__ = (
     'OutputValidatorFunc',
     'StreamedRunResultSync',
 )
+
+_ModelOrRejectionEvent: TypeAlias = ModelResponseStreamEvent | _messages.ModelResponseRejectedEvent
+"""An event of a request step's model stream, or the one reporting that its response was rejected."""
 
 
 @dataclass(kw_only=True)
@@ -90,6 +94,10 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
     _anext_lock: anyio.Lock = field(default_factory=anyio.Lock, init=False)
     _pull_scopes: set[anyio.CancelScope] = field(default_factory=lambda: set[anyio.CancelScope](), init=False)
 
+    _rejection: ResponseRejection | None = field(default=None, repr=False)
+    """Awaited once the model stream has finished or been abandoned, with what it streamed and whether it was cut
+    short, for the event reporting that its response was rejected, if it was."""
+
     # Set by `_abandon_model_stream()`: awaited for the response that replaces the abandoned model stream.
     _replacement_response: Callable[[], Awaitable[_messages.ModelResponse | None]] | None = field(
         default=None, init=False, repr=False
@@ -97,13 +105,19 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
     _model_pull_lock: anyio.Lock = field(default_factory=anyio.Lock, init=False)
     _model_pull_scope: anyio.CancelScope | None = field(default=None, init=False)
     _model_stream_finished: bool = field(default=False, init=False)
+    _response_usage_recorded: bool = field(default=False, init=False)
+    """Set once the request step has added this response's usage to the run's, as it does when the hooks have
+    passed their verdict on the finished stream."""
+    _initial_includes_response: bool = field(default=False, init=False)
+    """Whether `_initial_run_ctx_usage` was snapshotted after this response's usage was added to the run's."""
 
     def __post_init__(self):
         self._refresh_initial_run_ctx_usage()
 
     def _refresh_initial_run_ctx_usage(self) -> None:
-        """Snapshot the run's usage so far, which `usage` adds this response's usage on top of."""
+        """Snapshot the run's usage so far, which `usage` adds this response's usage on top of, unless it has it."""
         self._initial_run_ctx_usage = deepcopy(self._run_ctx.usage)
+        self._initial_includes_response = self._response_usage_recorded
         # The step being streamed is counted in the run's usage once its response is committed, after
         # the stream; count it here already so the stream's usage includes it.
         self._initial_run_ctx_usage.requests += 1  # usage-attribution: a deepcopy, for the live usage view
@@ -254,6 +268,8 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         # Mid-stream, `_raw_stream_response.usage` carries no cost yet (it's filled in when the response is
         # appended to history), so add a live best-effort estimate of this request's cost on top of the
         # earlier requests' cost. Once the cost has been filled in, `+` already accounts for it.
+        if self._initial_includes_response:
+            return deepcopy(self._initial_run_ctx_usage)
         usage = self._initial_run_ctx_usage + self._raw_stream_response.usage
         if self._raw_stream_response.usage.cost is None:
             price = best_effort_price(
@@ -358,7 +374,14 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         elif text_processor := self._output_schema.text_processor:
             return await self._validate_text_output(
                 text_processor,
-                _output_text(message),
+                # `run_stream()` can't retry, so a transcript joins only text that is itself the output, not text that a
+                # schema or a `TextOutput` function parses.
+                _output_text(
+                    message,
+                    include_speech=not isinstance(
+                        text_processor, BaseObjectOutputProcessor | TextFunctionOutputProcessor
+                    ),
+                ),
                 # Only text parsed against a schema, as for `NativeOutput` and `PromptedOutput`, names the limit.
                 cut_off=message.finish_reason == 'length' and isinstance(text_processor, BaseObjectOutputProcessor),
                 allow_partial=allow_partial,
@@ -552,6 +575,14 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 pass
         return True
 
+    async def _rejected(
+        self, streamed: _messages.ModelResponse, *, cut_short: bool
+    ) -> _messages.ModelResponseRejectedEvent | None:
+        """The event reporting that `streamed` was rejected, if it was."""
+        if self._rejection is None:
+            return None
+        return await self._rejection(streamed, cut_short, self._attempt)
+
     def _with_origin(self, event: ModelResponseStreamEvent) -> ModelResponseStreamEvent:
         """The event, stamped with the origin of the response it came from."""
         if (origin := self._origin) is None:
@@ -562,8 +593,12 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
             )
         return replace(event, origin=origin)
 
-    async def _model_events(self) -> AsyncIterator[ModelResponseStreamEvent]:
-        """The model stream's events, followed by its replacement's if the stream was abandoned, stamped with their origin."""
+    async def _model_events(self) -> AsyncIterator[_ModelOrRejectionEvent]:
+        """The model stream's events, followed by its replacement's if the stream was abandoned, stamped with their origin.
+
+        A rejection of the streamed response is reported between the two, or after the model stream's events
+        when nothing replaces them.
+        """
         events = aiter(self._raw_stream_response)
         while self._replacement_response is None:
             event: ModelResponseStreamEvent | None = None
@@ -577,10 +612,15 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 break
             if event is None:
                 self._model_stream_finished = True
+                if rejected := await self._rejected(self.response, cut_short=False):
+                    yield rejected
                 return
             yield self._with_origin(event)
 
+        streamed = self.response
         response = await self._replacement_response()
+        if rejected := await self._rejected(streamed, cut_short=True):
+            yield rejected
         if response is not None:
             # The replacement is another response at the request step, streamed as its next attempt.
             self._attempt += 1
@@ -624,7 +664,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
             ):
                 yield event
 
-    async def _events_iter(self, base_iter: AsyncIterator[ModelResponseStreamEvent]) -> AsyncIterator[AgentStreamEvent]:
+    async def _events_iter(self, base_iter: AsyncIterator[_ModelOrRejectionEvent]) -> AsyncIterator[AgentStreamEvent]:
         try:
             while True:
                 # Drain events emitted into the run's event buffer before each pull, so they interleave with the
@@ -878,9 +918,16 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
             yield self._run_result.output
             await self._marked_completed()
         elif self._stream_response is not None:
+            output: OutputDataT | None = None
             async for output in self._stream_response.stream_output(debounce_by=debounce_by):
                 yield output
             await self._marked_completed(self.response)
+            if isinstance(output, DeferredToolRequests):
+                # Calls a tool deferred while running join a `DeferredToolRequests` output only once the run has
+                # completed, so the final output is yielded again if they changed it.
+                processed = await self._stream_response.get_output()
+                if processed != output:
+                    yield processed
         else:
             raise ValueError('No stream response or run result provided')  # pragma: no cover
 
@@ -956,6 +1003,10 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
         elif self._stream_response is not None:
             output = await self._stream_response.get_output()
             await self._marked_completed(self.response)
+            if isinstance(output, DeferredToolRequests):
+                # Calls a tool deferred while running join a `DeferredToolRequests` output only once the run has
+                # completed, so read it again.
+                output = await self._stream_response.get_output()
             return output
         else:
             raise ValueError('No stream response or run result provided')  # pragma: no cover
@@ -1364,11 +1415,11 @@ class FinalResult(Generic[OutputDataT]):
 
 
 def _get_usage_checking_stream_response(
-    events: AsyncIterator[ModelResponseStreamEvent],
+    events: AsyncIterator[_ModelOrRejectionEvent],
     limits: UsageLimits | None,
     get_usage: Callable[[], RunUsage],
     get_request_input_tokens: Callable[[], int],
-) -> AsyncIterator[ModelResponseStreamEvent]:
+) -> AsyncIterator[_ModelOrRejectionEvent]:
     if limits is not None and limits.has_token_limits():
 
         async def _usage_checking_iterator():
@@ -1409,12 +1460,12 @@ def _get_deferred_tool_requests(
     return DeferredToolRequests(calls=calls, approvals=approvals)
 
 
-def _output_text(message: _messages.ModelResponse) -> str:
+def _output_text(message: _messages.ModelResponse, *, include_speech: bool) -> str:
     """The text of a streamed response that `AgentStream.validate_response_output` validates as output."""
     text = ''
     text_before_native_tool_call = ''
     for part in message.parts:
-        if isinstance(part, _messages.TextPart):
+        if isinstance(part, _messages.TextPart) or (include_speech and isinstance(part, _messages.SpeechPart)):
             text += part.content
         elif isinstance(part, _messages.NativeToolCallPart):
             # Text parts before a built-in tool call are essentially thoughts,

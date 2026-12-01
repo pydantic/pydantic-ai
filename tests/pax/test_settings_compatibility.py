@@ -30,6 +30,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import Commands, config_command
 from pydantic_ai_pax.config import DEFAULT_FOOTER_FIELDS, SETTING_FIELDS, PluginSettings, Settings, features
 from pydantic_ai_pax.config.api_keys import KeyReference
+from pydantic_ai_pax.config.input_bindings import InputBindings
 from pydantic_ai_pax.config.plugin_requirements import apply_requirements, stored_requirements
 from pydantic_ai_pax.config.project_settings import PROJECT_FILE, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
@@ -552,6 +553,20 @@ def test_session_naming_keeps_saved_choices(tmp_path: Path) -> None:
     # Explicit, not the default: naming then covers every session, as it did while it was opt-in.
     assert loaded.session_namer is True and 'session_namer' in loaded.model_fields_set
     assert 'session_namer' not in SettingsStore(tmp_path / 'fresh.db').load().model_fields_set
+
+
+def test_decision_model_is_unset_in_older_databases_and_survives_other_edits(tmp_path: Path) -> None:
+    path = tmp_path / 'config.db'
+    SettingsStore(path)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("INSERT INTO settings VALUES ('sessions.naming', 'false')")
+    store = SettingsStore(path)
+    loaded = store.load()
+    assert loaded.decision_model is None and 'decision_model' not in loaded.model_fields_set
+    assert loaded.session_namer is False
+    store.set('run.decision_model', 'system-one:nimble')
+    store.reset('sessions.naming')
+    assert SettingsStore(path).load().decision_model == 'system-one:nimble'
 
 
 def test_session_naming_is_on_by_default_unless_turned_off(tmp_path: Path) -> None:
@@ -1316,6 +1331,62 @@ async def test_saved_background_compaction_loads_in_builds_with_and_without_the_
 
 
 @pytest.mark.parametrize(
+    ('stored', 'supported', 'trigger'),
+    [
+        ('{"threshold": 0.7}', True, (None, 0.7)),
+        ('{"threshold": 0.7, "threshold_tokens": 150000}', True, (150_000, None)),
+        ('{"threshold": 0.7, "threshold_tokens": 150000}', False, (None, 0.7)),
+    ],
+    ids=['saved-before-threshold-tokens', 'this-build', 'build-without-threshold-tokens'],
+)
+async def test_saved_threshold_tokens_loads_in_builds_with_and_without_the_feature(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stored: str,
+    supported: bool,
+    trigger: tuple[int | None, float | None],
+) -> None:
+    """A build lacking the feature drops a saved `threshold_tokens` and compacts at `threshold` again."""
+    store = SettingsStore(tmp_path / 'settings.db')
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute(
+            'INSERT INTO plugins VALUES (?, ?)',
+            (
+                'compaction',
+                '{"id": "compaction", "factory": "pydantic_clai2.builtin_plugins.compaction", "enabled": true, '
+                f'"settings": {stored}}}',
+            ),
+        )
+    if 'threshold_tokens' in stored:
+        store.save_plugin(store.plugins()[0], requires={'threshold_tokens': frozenset({'compaction-threshold-tokens'})})
+    saved = store.plugins()
+    if not supported:
+        monkeypatch.setattr(
+            features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'compaction-threshold-tokens'}
+        )
+    loader: PluginLoader[None] = PluginLoader(
+        store=store,
+        console=Console(file=io.StringIO(), width=200),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+    )
+
+    await loader.load_all()
+
+    [entry] = [entry for entry in loader.entries() if entry.name == 'compaction']
+    assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
+    chain = entry.loaded.plugin.chain
+    assert (chain.max_tokens, chain.max_fraction) == trigger
+    assert entry.ignored == (
+        None
+        if supported
+        else 'compaction: ignored saved threshold_tokens (needs compaction-threshold-tokens); using defaults.'
+    )
+    assert store.plugins() == saved
+    await loader.close('exit')
+
+
+@pytest.mark.parametrize(
     ('stored', 'supported', 'titles'),
     [('{}', True, False), ('{"titles": true}', True, True), ('{"titles": true}', False, False)],
     ids=['saved-before-titles', 'this-build', 'build-without-titles'],
@@ -1934,3 +2005,44 @@ def test_database_from_before_folder_trust_keeps_its_settings_and_trusts_nothing
     with closing(sqlite3.connect(path)) as connection:
         assert connection.execute("SELECT value_json FROM settings WHERE key = 'future.setting'").fetchone() == ('1',)
         assert connection.execute('PRAGMA user_version').fetchone() == (1,)
+
+
+def test_input_preferences_roundtrip_and_unknown_settings_survive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SettingsStore(tmp_path / 'settings.db')
+    store.set('display.thinking', False)
+    previous = store.overrides()
+    assert previous == {'display.thinking': False}
+    assert store.load().input_bindings == InputBindings()
+    assert store.load().busy_delivery == 'after-turn'
+    assert store.load().question_placement == 'picker'
+    assert store.load().keyboard_labels == 'neutral', 'a store saved before input settings existed loads'
+    store.set('input.busy_delivery', 'next-checkpoint')
+    store.set('input.questions', 'composer')
+    store.set('input.keyboard_labels', 'mac')
+    store.set('input.question_submit', 'answer')
+    store.set('input.bindings', {'send': 'ctrl-s', 'steer': 'alt-enter', 'newline': 'shift-enter'})
+    reopened = SettingsStore(store.path)
+    assert reopened.load().keyboard_labels == 'mac'
+    assert reopened.load().question_submit == 'answer'
+    assert reopened.load().busy_delivery == 'next-checkpoint'
+    assert reopened.load().question_placement == 'composer'
+    assert reopened.load().input_bindings.send == 'ctrl-s'
+    saved = reopened.overrides()
+    with pytest.raises(ValidationError, match='collide'):
+        reopened.set('input.bindings', {'send': 'enter', 'newline': 'ctrl-enter'})
+    assert reopened.overrides() == saved
+    # An older build knows none of these names but must preserve their stored values.
+    older = {key: field for key, field in SETTING_FIELDS.items() if not key.startswith('input.')}
+    with monkeypatch.context() as build:
+        build.setattr('pydantic_ai_pax.config.SETTING_FIELDS', older)
+        build.setattr('pydantic_ai_pax.config.settings_store.SETTING_FIELDS', older)
+        older_store = SettingsStore(store.path)
+        assert older_store.overrides() == previous
+        older_store.set('display.thinking', True)
+        older_store.reset('display.thinking')
+        assert older_store.overrides() == {}
+    inputs = {key: value for key, value in saved.items() if key.startswith('input.')}
+    assert len(inputs) == 5
+    assert SettingsStore(store.path).overrides() == inputs
