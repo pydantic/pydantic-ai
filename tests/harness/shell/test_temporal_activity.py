@@ -78,10 +78,11 @@ def _activity(
     *,
     schedule_to_close: timedelta | None = None,
     scheduled_ago: timedelta = timedelta(0),
+    started_ago: timedelta = timedelta(0),
     attempt: int = 1,
     retry_policy: RetryPolicy | None = None,
 ) -> ActivityEnvironment:
-    """An activity attempt that started now and times out after `timeout`, if given.
+    """An activity attempt that started `started_ago` and times out `timeout` after that, if given.
 
     The activity was first scheduled `scheduled_ago`, and times out `schedule_to_close` after that, if given.
     """
@@ -89,7 +90,7 @@ def _activity(
     now = datetime.now(UTC)
     env.info = replace(
         env.info,
-        started_time=now,
+        started_time=now - started_ago,
         start_to_close_timeout=timeout,
         scheduled_time=now - scheduled_ago,
         schedule_to_close_timeout=schedule_to_close,
@@ -147,22 +148,28 @@ async def _cancel_while_waiting(
 
 
 @pytest.mark.parametrize(
-    'details',
+    'details, started_ago',
     [
-        pytest.param(ActivityCancellationDetails(timed_out=True), id='timed_out'),
-        pytest.param(ActivityCancellationDetails(not_found=True, timed_out=True), id='not_found'),
-        pytest.param(ActivityCancellationDetails(worker_shutdown=True), id='worker_shutdown'),
+        pytest.param(ActivityCancellationDetails(timed_out=True), None, id='timed_out'),
+        pytest.param(ActivityCancellationDetails(not_found=True, timed_out=True), None, id='not_found_timed_out'),
+        # The server timed the attempt out before the worker's own timer did.
+        pytest.param(
+            ActivityCancellationDetails(not_found=True), timedelta(minutes=6), id='not_found_past_start_to_close'
+        ),
+        pytest.param(ActivityCancellationDetails(worker_shutdown=True), None, id='worker_shutdown'),
     ],
 )
 async def test_an_abandoned_attempt_leaves_the_command_for_the_retry(
-    tmp_path: Path, details: ActivityCancellationDetails
+    tmp_path: Path, details: ActivityCancellationDetails, started_ago: timedelta | None
 ) -> None:
     # Temporal runs a timed-out or shut-down attempt again. The retry names the same job, so it attaches to the
     # command instead of finding it killed under it, or launching it a second time.
     toolset = _toolset()
-    backend = StatusPolls(tmp_path)
+    # An attempt past its timeout has no time to wait, so the call is held in its first poll to be cancelled there.
+    backend = StatusPolls(tmp_path, hang=started_ago is not None)
+    env = None if started_ago is None else _activity(timedelta(minutes=5), started_ago=started_ago)
     command = 'echo launch >> launches.txt; while [ ! -e release ]; do sleep 0.05; done; echo finished'
-    await _cancel_while_waiting(backend, toolset, command, details)
+    await _cancel_while_waiting(backend, toolset, command, details, env)
     jobs = list((tmp_path / '.pydantic-ai-harness' / 'shell').iterdir())
     assert len(jobs) == 1
     pid = int((jobs[0] / 'handle').read_text().split()[0])
@@ -180,6 +187,8 @@ async def test_an_abandoned_attempt_leaves_the_command_for_the_retry(
     [
         pytest.param(ActivityCancellationDetails(cancel_requested=True), 'any', id='cancel_requested'),
         pytest.param(ActivityCancellationDetails(paused=True), 'any', id='paused'),
+        # Before the start-to-close timeout, `not_found` alone means the workflow closed, as cancelling the run can.
+        pytest.param(ActivityCancellationDetails(not_found=True), 'any', id='not_found_before_start_to_close'),
         pytest.param(ActivityCancellationDetails(timed_out=True), 'last', id='last_attempt'),
         pytest.param(ActivityCancellationDetails(timed_out=True), 'past_schedule_to_close', id='schedule_to_close'),
     ],

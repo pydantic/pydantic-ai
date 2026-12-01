@@ -440,7 +440,9 @@ workspace calls it makes are still recorded as activities, steps or tasks.
   with an error rather than asking the model to call the tool again. Temporal retries the activity under its
   retry policy. Once the process has stopped, remove its files under `.pydantic-ai-harness/shell/`.
 - On Temporal, a `shell` call whose attempt timed out or whose worker shut down leaves its command running
-  while the retry policy has an attempt left, and the retry reattaches to it. Cancelling the run stops it.
+  while the retry policy has an attempt left, and the retry reattaches to it. Cancelling the run stops the
+  command, unless its workflow closes only after the attempt's start-to-close timeout has passed: Temporal
+  reports that as it does a timed-out attempt, so the command is left running with no retry to reattach to it.
 
 ### Settings belong on the capability
 

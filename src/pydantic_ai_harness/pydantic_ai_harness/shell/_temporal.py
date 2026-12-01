@@ -49,6 +49,12 @@ def _attempt_ends(info: Info) -> list[datetime]:
     ]
 
 
+def _start_to_close_passed(info: Info) -> bool:
+    """Whether the attempt's start-to-close timeout has passed, so the server may have timed it out."""
+    timeout = info.start_to_close_timeout
+    return bool(timeout) and info.started_time + timeout <= datetime.now(UTC)
+
+
 def unit_time_left(ctx: RunContext[Any]) -> float | None:
     """Seconds until Temporal times out the activity attempt running this tool call, or `None` outside one."""
     if (info := _activity_info(ctx)) is None or not (ends := _attempt_ends(info)):
@@ -59,9 +65,12 @@ def unit_time_left(ctx: RunContext[Any]) -> float | None:
 def unit_abandoned(ctx: RunContext[Any]) -> bool:
     """Whether Temporal cancelled the activity attempt running this tool call to run it again, rather than to stop it.
 
-    That is a timed-out attempt (`timed_out`, or `not_found` once the server has moved on) or a worker shutting down,
-    with an attempt left under the retry policy and time left before the schedule-to-close timeout. A cancellation the
-    workflow requested, as cancelling the run does, is not.
+    That is a timed-out attempt or a worker shutting down, with an attempt left under the retry policy and time left
+    before the schedule-to-close timeout. A cancellation the workflow requested, as cancelling the run does, is not.
+
+    Temporal reports `not_found` alone both when the server timed the attempt out before the worker did and when the
+    workflow has closed, so it counts as a timeout only once the attempt's start-to-close timeout has passed. A
+    workflow that closes after that is taken for a timeout too, and its command is left running.
     """
     if (info := _activity_info(ctx)) is None:
         return False
@@ -70,7 +79,7 @@ def unit_abandoned(ctx: RunContext[Any]) -> bool:
     details = activity.cancellation_details()
     if details is None or details.cancel_requested:
         return False
-    if not (details.timed_out or details.not_found or details.worker_shutdown):
+    if not (details.timed_out or details.worker_shutdown or (details.not_found and _start_to_close_passed(info))):
         return False
     policy = info.retry_policy
     if policy is not None and 0 < policy.maximum_attempts <= info.attempt:
