@@ -42,6 +42,9 @@ from ._model_names import OpenAIModelName
 from ._response_fields import add_reasoning_tokens_omitted_from_completion_tokens, map_usage
 from ._settings import OpenAIChatModelSettings
 
+_DEPRECATED_HOOKS = {'_validate_response': 'validate_response'}
+"""The hooks `OpenAIStreamedResponse` renamed from a private name, by their old name."""
+
 
 @dataclass
 class OpenAIStreamedResponse(StreamedResponse):
@@ -79,7 +82,7 @@ class OpenAIStreamedResponse(StreamedResponse):
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
-        alias_deprecated_hooks(cls, {'_validate_response': 'validate_response'})
+        alias_deprecated_hooks(cls, _DEPRECATED_HOOKS)
 
     async def close_stream(self) -> None:
         await self._response.source.close()
@@ -458,3 +461,6 @@ class OpenAIStreamedResponse(StreamedResponse):
     def timestamp(self) -> datetime:
         """Get the timestamp of the response."""
         return self._timestamp
+
+
+alias_deprecated_hooks(OpenAIStreamedResponse, _DEPRECATED_HOOKS)

@@ -251,6 +251,10 @@ def backfill_sent_thinking_field(
             message[sent_field] = ''
 
 
+_DEPRECATED_HOOKS = {'_validate_completion': 'validate_completion', '_streamed_response_cls': 'streamed_response_cls'}
+"""The hooks `OpenAIChatModel` renamed from a private name, by their old name."""
+
+
 @dataclass(init=False)
 class OpenAIChatModel(Model[AsyncOpenAI]):
     """A model that uses the OpenAI API.
@@ -276,9 +280,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
-        alias_deprecated_hooks(
-            cls, {'_validate_completion': 'validate_completion', '_streamed_response_cls': 'streamed_response_cls'}
-        )
+        alias_deprecated_hooks(cls, _DEPRECATED_HOOKS)
 
     def __init__(
         self,
@@ -1683,6 +1685,9 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             text=self._format_inlined_text_file(text, media_type=media_type, identifier=identifier),
             type='text',
         )
+
+
+alias_deprecated_hooks(OpenAIChatModel, _DEPRECATED_HOOKS)
 
 
 def _chat_extra_body(

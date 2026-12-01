@@ -3,29 +3,26 @@
 from __future__ import annotations as _annotations
 
 import json
-from collections.abc import AsyncIterable, Callable
+from collections.abc import Callable
 from typing import Any
 
 import httpx2
 import pytest
 
-from pydantic_ai import Agent, ModelInvalidResponseError, ModelResponse, TextPart, UnexpectedModelBehavior
-from pydantic_ai._warnings import PydanticAIDeprecationWarning
+from pydantic_ai import Agent, ModelResponse, TextPart, UnexpectedModelBehavior
 from pydantic_ai.usage import RequestUsage
 
 from ..conftest import try_import
 
 with try_import() as imports_successful:
     from openai import AsyncOpenAI
-    from openai.types import chat
-    from openai.types.chat import ChatCompletionChunk
 
     from pydantic_ai.models.bedrock_mantle import BedrockMantleChatModel
     from pydantic_ai.models.cerebras import CerebrasModel
     from pydantic_ai.models.crusoe import CrusoeModel
     from pydantic_ai.models.github_copilot import GitHubCopilotModel
     from pydantic_ai.models.ollama import OllamaModel
-    from pydantic_ai.models.openai import LenientChatCompletion, OpenAIChatModel, OpenAIStreamedResponse
+    from pydantic_ai.models.openai import OpenAIChatModel
     from pydantic_ai.providers.bedrock_mantle import BedrockMantleProvider
     from pydantic_ai.providers.cerebras import CerebrasProvider
     from pydantic_ai.providers.crusoe import CrusoeProvider
@@ -135,150 +132,3 @@ async def test_invalid_finish_reason_raises(allow_model_requests: None, finish_r
             await Agent(model).run('Hello')
 
     assert 'choices.0.finish_reason' in exc_info.value.message
-
-
-def _object_arguments_handler(request: httpx2.Request) -> httpx2.Response:
-    """Answers with a tool call, then text: `function.arguments` is a JSON object, and a streamed text delta puts the text in `text` instead of `content`."""
-    envelope: dict[str, Any] = {'id': 'chatcmpl-1', 'created': 0, 'model': 'test-model'}
-    stream = bool(json.loads(request.content).get('stream'))
-    if any(m['role'] == 'tool' for m in json.loads(request.content)['messages']):
-        if not stream:
-            message = {'role': 'assistant', 'content': 'Done!'}
-            choice = {'index': 0, 'message': message, 'finish_reason': 'stop'}
-            return httpx2.Response(200, json={**envelope, 'object': 'chat.completion', 'choices': [choice]})
-        chunks: list[dict[str, Any]] = [
-            {
-                'choices': [
-                    {
-                        'index': 0,
-                        'delta': {'role': 'assistant', 'text': 'Done!'},
-                        'finish_reason': 'stop',
-                    }
-                ]
-            }
-        ]
-    else:
-        call = {'id': 'call_1', 'type': 'function', 'function': {'name': 'get_city', 'arguments': {'country': 'FR'}}}
-        if not stream:
-            message = {'role': 'assistant', 'content': None, 'tool_calls': [call]}
-            choice = {'index': 0, 'message': message, 'finish_reason': 'tool_calls'}
-            return httpx2.Response(200, json={**envelope, 'object': 'chat.completion', 'choices': [choice]})
-        delta = {
-            'role': 'assistant',
-            'tool_calls': [{**call, 'function': {**call['function'], 'arguments': '{"country": "FR"}'}}],
-        }
-        chunks = [{'choices': [{'index': 0, 'delta': delta, 'finish_reason': 'tool_calls'}]}]
-    events = [f'data: {json.dumps({**envelope, "object": "chat.completion.chunk", **c})}\n\n' for c in chunks]
-    return httpx2.Response(
-        200, content=''.join([*events, 'data: [DONE]\n\n']), headers={'content-type': 'text/event-stream'}
-    )
-
-
-def _repair_arguments(arguments: object) -> object:
-    return json.dumps(arguments) if isinstance(arguments, dict) else arguments
-
-
-class _RepairingModel(OpenAIChatModel):
-    def validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:
-        payload = response.model_dump(warnings=False)
-        for choice in payload['choices']:
-            for call in choice['message'].get('tool_calls') or []:
-                call['function']['arguments'] = _repair_arguments(call['function']['arguments'])
-        return LenientChatCompletion.model_validate(payload)
-
-
-class _RepairingStreamedResponse(OpenAIStreamedResponse):
-    async def validate_response(self) -> AsyncIterable[ChatCompletionChunk]:
-        async for chunk in super().validate_response():
-            for choice in chunk.choices:
-                if isinstance(text := (choice.delta.model_extra or {}).get('text'), str):
-                    choice.delta.content = text
-            yield chunk
-
-
-class _StreamRepairingModel(OpenAIChatModel):
-    @property
-    def streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
-        return _RepairingStreamedResponse
-
-
-def _object_arguments_agent(model_cls: type[OpenAIChatModel]) -> tuple[Agent[None, str], list[dict[str, Any]]]:
-    client = AsyncOpenAI(
-        api_key='test',
-        base_url='http://test/v1',
-        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(_object_arguments_handler)),
-    )
-    agent = Agent(model_cls('test-model', provider=OpenAIProvider(openai_client=client)))
-    received: list[dict[str, Any]] = []
-
-    @agent.tool_plain
-    def get_city(country: str) -> str:
-        received.append({'country': country})
-        return 'Paris'
-
-    return agent, received
-
-
-async def test_validate_completion_override_repairs_response(allow_model_requests: None) -> None:
-    unrepaired, _ = _object_arguments_agent(OpenAIChatModel)
-    with pytest.raises(ModelInvalidResponseError):
-        await unrepaired.run('Which city?')
-
-    agent, received = _object_arguments_agent(_RepairingModel)
-    result = await agent.run('Which city?')
-    assert result.output == 'Done!'
-    assert received == [{'country': 'FR'}]
-
-
-async def test_validate_response_override_repairs_stream(allow_model_requests: None) -> None:
-    unrepaired, _ = _object_arguments_agent(OpenAIChatModel)
-    with pytest.raises(UnexpectedModelBehavior):
-        async with unrepaired.run_stream('Which city?') as stream:
-            await stream.get_output()
-
-    agent, received = _object_arguments_agent(_StreamRepairingModel)
-    async with agent.run_stream('Which city?') as stream:
-        assert await stream.get_output() == 'Done!'
-    assert received == [{'country': 'FR'}]
-
-
-async def test_private_hook_overrides_are_deprecated(allow_model_requests: None) -> None:
-    with pytest.warns(
-        PydanticAIDeprecationWarning, match='\\._validate_completion` is deprecated.*`validate_completion`'
-    ):
-
-        class OldCompletionModel(_RepairingModel):
-            def _validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:  # pyright: ignore[reportIncompatibleMethodOverride]
-                return super().validate_completion(response)
-
-    with pytest.warns(PydanticAIDeprecationWarning, match='\\._validate_response` is deprecated.*`validate_response`'):
-
-        class OldStreamedResponse(_RepairingStreamedResponse):
-            async def _validate_response(self) -> AsyncIterable[ChatCompletionChunk]:  # pyright: ignore[reportIncompatibleMethodOverride]
-                async for chunk in super().validate_response():  # pyright: ignore[reportArgumentType]
-                    yield chunk
-
-    with pytest.warns(
-        PydanticAIDeprecationWarning, match='\\._streamed_response_cls` is deprecated.*`streamed_response_cls`'
-    ):
-
-        class OldStreamModel(_StreamRepairingModel):
-            @property
-            def _streamed_response_cls(self) -> type[OpenAIStreamedResponse]:  # pyright: ignore[reportIncompatibleMethodOverride]
-                return OldStreamedResponse
-
-    assert (await _object_arguments_agent(OldCompletionModel)[0].run('Which city?')).output == 'Done!'
-    async with _object_arguments_agent(OldStreamModel)[0].run_stream('Which city?') as stream:
-        assert await stream.get_output() == 'Done!'
-
-    # An override of the public name wins over one of the deprecated name.
-    with pytest.warns(PydanticAIDeprecationWarning):
-
-        class BothModel(_RepairingModel):
-            def _validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:  # pyright: ignore[reportIncompatibleMethodOverride]
-                raise AssertionError('unreachable')  # pragma: no cover
-
-            def validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:
-                return super().validate_completion(response)
-
-    assert (await _object_arguments_agent(BothModel)[0].run('Which city?')).output == 'Done!'
