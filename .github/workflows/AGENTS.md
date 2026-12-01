@@ -499,6 +499,10 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
   in [`provider-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts) and
   `toSessionError` in
   [`to-session-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/to-session-error.ts).
+- The provider answered 410 Gone before the run's first step, which OpenCode 2.2.5 types
+  `provider.invalid-request`. OpenCode Go answered this way for `hy4-flash-free` once it stopped serving it
+  on 2026-11-30, so retrying that link could not serve. A 410 of any other type is handled like any other error
+  of that type.
 - The Coding Plan rate-limited the run after it took steps: the stream has a `step_finish` event, and its last
   `error` event is a `provider.rate-limit`. The job log says that model rate-limited the run after it took steps, and
   names the link that restarts it.

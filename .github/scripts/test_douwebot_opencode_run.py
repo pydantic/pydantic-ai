@@ -777,6 +777,44 @@ def test_zen_free_tier_refusal_hands_the_run_on(review_env: Path, monkeypatch: p
     assert_runs_on(invoked[1], replace(ZAI, declares_model=True))
 
 
+def test_retired_model_hands_the_run_on(
+    review_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A link whose model the provider has retired answers 410 before its first step, and the next link serves."""
+    gone = [REFUSED[0], {'type': 'error', 'error': {'type': 'provider.invalid-request', 'status': 410}}]
+    invoked = fake_opencode(monkeypatch, (gone, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
+    chain = [{'model': GO_HY4.model, 'secret': 'OPENCODE_API_KEY'}, {'model': GLM, 'secret': 'ZAI_API_KEY'}]
+    assert review_on(review_env, json.dumps(chain)) == replace(ZAI, declares_model=True)
+    assert_runs_on(invoked[0], GO_HY4)
+    assert_runs_on(invoked[1], replace(ZAI, declares_model=True))
+    go_hy4 = f'{GO_HY4.model} on {GO_HY4.plan}'
+    assert capsys.readouterr().out == (
+        f'OpenCode run on {go_hy4} failed with error type provider.invalid-request, status 410.\n'
+        f'{GO_HY4.model} is no longer served (status 410); retrying on {GLM} on {ZAI.plan}.\n'
+        f'OpenCode run served by {GLM} on {ZAI.plan}.\n'
+    )
+
+
+def test_a_retired_model_after_a_step_ends_the_chain(review_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 410 after the run took steps is not a retired model refusing it, so the chain stops there."""
+    gone_late = [*FINISHED, {'type': 'error', 'error': {'type': 'provider.invalid-request', 'status': 410}}]
+    invoked = fake_opencode(monkeypatch, (gone_late, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
+    chain = [{'model': GO_HY4.model, 'secret': 'OPENCODE_API_KEY'}, {'model': GLM, 'secret': 'ZAI_API_KEY'}]
+    with pytest.raises(subprocess.CalledProcessError):
+        review_on(review_env, json.dumps(chain))
+    assert len(invoked) == 1
+
+
+def test_a_410_of_another_type_ends_the_chain(review_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only a 410 that OpenCode types `provider.invalid-request` reads as a model the provider no longer serves."""
+    other = [REFUSED[0], {'type': 'error', 'error': {'type': 'provider.internal', 'status': 410}}]
+    invoked = fake_opencode(monkeypatch, (other, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
+    chain = [{'model': GLM, 'secret': 'ZAI_API_KEY'}, {'model': ZEN_HY4.model, 'secret': None}]
+    with pytest.raises(subprocess.CalledProcessError):
+        review_on(review_env, json.dumps(chain))
+    assert len(invoked) == 1
+
+
 def test_coding_plan_rate_limit_after_a_step_restarts_the_review_on_the_next_link(
     review_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
