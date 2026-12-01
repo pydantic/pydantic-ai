@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Generator
+from collections.abc import AsyncGenerator
 
 import anyio
 import pytest
@@ -18,7 +18,7 @@ from pydantic_ai_harness.ask_user import TOOL_NAME, AskUserAnswer, AskUserReques
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 try:
-    from dbos import DBOS, DBOSConfig, SetWorkflowID
+    from dbos import DBOS, DBOSConfig, SetWorkflowID, WorkflowHandleAsync
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability, resolve_external_event
 except ImportError:  # pragma: lax no cover
@@ -58,8 +58,16 @@ async def ask_user_workflow(prompt: str) -> str:
     return (await ask_user_agent.run(prompt)).output
 
 
+async def _result(handle: WorkflowHandleAsync[str], *, polling_interval_sec: float = 1.0) -> str:
+    """The workflow's result, failing instead of hanging if it never finishes."""
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        return await handle.get_result(polling_interval_sec=polling_interval_sec)
+
+
 @pytest.fixture(scope='module')
-def dbos(tmp_path_factory: pytest.TempPathFactory) -> Generator[DBOS]:
+async def dbos(tmp_path_factory: pytest.TempPathFactory) -> AsyncGenerator[DBOS]:
+    # An async module-scoped fixture keeps one event loop for the module: DBOS binds its async
+    # machinery to the loop it is launched under, and a per-test loop would leave it on a closed one.
     config: DBOSConfig = {
         'name': 'pydantic_ai_harness_ask_user_dbos',
         'system_database_url': f'sqlite:///{tmp_path_factory.mktemp("dbos") / "dbos.sqlite"}',
@@ -86,10 +94,10 @@ async def test_a_question_waits_for_the_answer_and_its_answerer_is_not_asked_aga
 
     response = AskUserResponse(answers=(AskUserAnswer(header='Scope', selected=('All',)),))
     await resolve_external_event(token, TypeAdapter(AskUserResponse).dump_python(response, mode='json'))
-    assert json.loads(await handle.get_result()) == {'Scope': ['All']}
+    assert json.loads(await _result(handle)) == {'Scope': ['All']}
 
     # A fork from the last step replays the question's wait from the recorded steps.
     steps = await dbos.list_workflow_steps_async(workflow_id)
     fork = await DBOS.fork_workflow_async(workflow_id, steps[-1]['function_id'])
-    assert json.loads(await fork.get_result(polling_interval_sec=0.01)) == {'Scope': ['All']}
+    assert json.loads(await _result(fork, polling_interval_sec=0.01)) == {'Scope': ['All']}
     assert _tokens == [token], 'the replay does not hand the question on again'

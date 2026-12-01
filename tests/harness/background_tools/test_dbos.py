@@ -223,6 +223,12 @@ async def _approval_workflow(prompt: str) -> str:
     return (await _APPROVAL_AGENT.run(prompt)).output
 
 
+async def _result(handle: WorkflowHandleAsync[str], *, polling_interval_sec: float = 1.0) -> str:
+    """The workflow's result, failing instead of hanging if it never finishes."""
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        return await handle.get_result(polling_interval_sec=polling_interval_sec)
+
+
 @pytest.fixture
 def dbos(tmp_path: Path) -> Generator[DBOS, None, None]:
     config: DBOSConfig = {
@@ -325,7 +331,7 @@ async def test_a_background_step_runs_through_an_approval_wait_and_recovery_does
     resumed = await DBOS.resume_workflow_async(workflow_id)
     await resolve_external_event(token, {'approvals': {'gated-call': True}})
     # The model only answers `'done'` once it has the background result, which comes with the approved call's.
-    assert await resumed.get_result(polling_interval_sec=0.01) == 'done'
+    assert await _result(resumed, polling_interval_sec=0.01) == 'done'
     assert _tokens == [token], 'the resumed workflow does not ask again'
     assert _investigate_calls == ['investigate'], 'the resumed workflow replays the background step'
     assert _gated_calls == ['gated']
@@ -345,6 +351,6 @@ async def test_a_background_step_runs_through_an_approval_wait_and_recovery_does
     # A fork from the last step replays the whole run, the background step and the wait included.
     _investigate_entered.append(anyio.Event())
     fork = await DBOS.fork_workflow_async(workflow_id, steps[-1]['function_id'])
-    assert await fork.get_result(polling_interval_sec=0.01) == 'done'
+    assert await _result(fork, polling_interval_sec=0.01) == 'done'
     assert _tokens == [token]
     assert _investigate_calls == ['investigate']

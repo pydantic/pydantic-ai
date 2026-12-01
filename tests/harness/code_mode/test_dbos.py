@@ -27,7 +27,7 @@ import pytest
 from pydantic import BaseModel
 
 try:
-    from dbos import DBOS, DBOSConfig, SetWorkflowID
+    from dbos import DBOS, DBOSConfig, SetWorkflowID, WorkflowHandleAsync
     from dbos._error import DBOSUnexpectedStepError
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability, resolve_external_event
@@ -63,6 +63,12 @@ pytestmark = pytest.mark.xdist_group(name='harness-dbos')
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
+
+
+async def _result(handle: WorkflowHandleAsync[str], *, polling_interval_sec: float = 1.0) -> str:
+    """The workflow's result, failing instead of hanging if it never finishes."""
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        return await handle.get_result(polling_interval_sec=polling_interval_sec)
 
 
 @pytest.fixture(scope='module')
@@ -553,7 +559,7 @@ async def test_a_nested_call_waits_for_approval_in_dbos_workflow(dbos_instance: 
     assert _deleted == []
 
     await resolve_external_event(token, {'approvals': {call_id: True}})
-    assert await handle.get_result() == 'done: deleted a.txt'
+    assert await _result(handle) == 'done: deleted a.txt'
     assert _deleted == ['a.txt']
 
     steps = await dbos_instance.list_workflow_steps_async(workflow_id)
@@ -570,7 +576,7 @@ async def test_a_nested_call_waits_for_approval_in_dbos_workflow(dbos_instance: 
         'DBOS.sleep',
     ]
     fork = await DBOS.fork_workflow_async(workflow_id, steps[-1]['function_id'])
-    assert await fork.get_result(polling_interval_sec=0.01) == 'done: deleted a.txt'
+    assert await _result(fork, polling_interval_sec=0.01) == 'done: deleted a.txt'
     assert _approval_tokens == [token], 'the replay does not ask again'
     # The approval is replayed from the recorded steps, but `delete` is a plain function tool, not a DBOS step, so the
     # fork runs it again.

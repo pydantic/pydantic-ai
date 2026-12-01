@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import AsyncIterator, Generator
+from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass, field
 from datetime import timedelta
 
@@ -156,7 +156,9 @@ async def two_approvals_workflow(prompt: str) -> str:
 
 
 @pytest.fixture(scope='module')
-def dbos(tmp_path_factory: pytest.TempPathFactory) -> Generator[DBOS]:
+async def dbos(tmp_path_factory: pytest.TempPathFactory) -> AsyncGenerator[DBOS]:
+    # An async module-scoped fixture keeps one event loop for the module: DBOS binds its async
+    # machinery to the loop it is launched under, and a per-test loop would leave it on a closed one.
     config: DBOSConfig = {
         'name': 'pydantic_ai_dbos_external_events',
         'system_database_url': f'sqlite:///{tmp_path_factory.mktemp("dbos") / "dbos.sqlite"}',
