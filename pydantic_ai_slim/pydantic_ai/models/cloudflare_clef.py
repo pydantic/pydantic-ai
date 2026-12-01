@@ -133,7 +133,6 @@ class CloudflareClefModel(DecisionModel[httpx2.AsyncClient]):
         self, request: DecisionRequest, model_settings: DecisionModelSettings
     ) -> tuple[dict[str, object], dict[str, DecisionQuestion]]:
         """The JSON body to send, and the questions it asks, which an `extra_body` can override."""
-        self._check_request_limits(image_count=len(request.images), question_count=len(request.questions))
         body: dict[str, object] = {
             'model': self._model_name.rsplit('/', 1)[-1],
             'state': request.state,

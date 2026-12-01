@@ -4,6 +4,7 @@ import sys
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from genai_prices.data_snapshot import get_snapshot
@@ -668,6 +669,33 @@ def test_missing_sdk_without_a_pax_extra_reports_core_error(monkeypatch: pytest.
     with pytest.raises(ValueError) as exc_info:
         model_catalog.check_installed('groq:llama')
     assert str(exc_info.value) == f'Cannot use groq:llama with the Python Pax runs on ({sys.executable}): {error}'
+
+
+def test_cloudflare_chat_checks_optional_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cloudflare keeps native decision imports independent from the optional chat SDK, which chat still needs.
+
+    A unit test, not a VCR test: `check_installed` makes no request, and a missing SDK can only be produced by
+    raising its import error here.
+    """
+
+    def missing_sdk(module: str):
+        assert module == 'pydantic_ai.models.cloudflare'
+        raise ImportError('Please install the OpenAI SDK')
+
+    monkeypatch.setattr('pydantic_ai_pax.models.model_catalog.import_module', missing_sdk)
+    with pytest.raises(ValueError, match='OpenAI SDK'):
+        model_catalog.check_installed('cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct')
+
+
+def test_cloudflare_clef_does_not_require_chat_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cloudflare keeps native decision imports independent from the optional chat SDK: Clef imports no chat module.
+
+    A unit test, not a VCR test: `check_installed` makes no request.
+    """
+    no_chat_import = Mock()
+    monkeypatch.setattr('pydantic_ai_pax.models.model_catalog.import_module', no_chat_import)
+    model_catalog.check_installed('cloudflare-decisions:@cf/cloudflare/clef-flash')
+    no_chat_import.assert_not_called()
 
 
 async def test_shell_registers_model_subcommands_and_deprecated_aliases(tmp_path: Path) -> None:

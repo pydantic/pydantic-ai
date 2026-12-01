@@ -12,7 +12,6 @@ _VERIFIED_TOOL_MODELS = (
     '@cf/meta/llama-4-scout-17b-16e-instruct',
     '@cf/qwen/qwen3-30b-a3b-fp8',
     '@cf/openai/gpt-oss-20b',
-    '@cf/openai/gpt-oss-120b',
 )
 
 
@@ -23,8 +22,6 @@ def cloudflare_model_profile(model_name: str) -> ModelProfile | None:
     capabilities Workers AI was verified to serve on top. Unlisted chat models accept text. Override the profile
     explicitly to enable additional capabilities.
     """
-    if model_name in _CLEF_CONTEXT_WINDOWS:
-        return cloudflare_clef_model_profile(model_name)
     vendor_model_name = model_name.removeprefix('@cf/')
     # `OpenAIJsonSchemaTransformer` is the fallback for the OpenAI-compatible API; a family's own transformer wins.
     return merge_profile(

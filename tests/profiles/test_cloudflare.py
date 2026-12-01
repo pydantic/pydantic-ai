@@ -2,7 +2,7 @@ import pytest
 
 from pydantic_ai.models import infer_model_profile
 from pydantic_ai.models.cloudflare_clef import CloudflareClefModel
-from pydantic_ai.profiles.cloudflare import cloudflare_model_profile
+from pydantic_ai.profiles.cloudflare import cloudflare_clef_model_profile, cloudflare_model_profile
 from pydantic_ai.profiles.decision import DecisionModelProfile
 from pydantic_ai.providers.cloudflare import CloudflareProvider
 
@@ -12,16 +12,20 @@ from pydantic_ai.providers.cloudflare import CloudflareProvider
     [('@cf/cloudflare/clef', 65_536), ('@cf/cloudflare/clef-flash', 24_576)],
 )
 def test_model_profile(model_name: str, context_window: int):
-    profile = cloudflare_model_profile(model_name)
-    assert profile is not None
+    profile = cloudflare_clef_model_profile(model_name)
     assert profile.get('context_window') == context_window
     assert profile.get('decision_max_choice_options') == 255
     assert profile.get('decision_max_score_levels') == 10
     assert profile.get('supports_tools') is True
     assert profile.get('supports_text_output') is False
     assert profile.get('supports_audio_input') is False
-    assert CloudflareProvider.model_profile(model_name) == profile
+    provider = CloudflareProvider(api_key='test-token', account_id='test-account')
+    model_profile = CloudflareClefModel(model_name, provider=provider).profile
+    assert {key: model_profile.get(key) for key in profile} == profile
     assert infer_model_profile(f'cloudflare-decisions:{model_name}') == profile
+    # `cloudflare:` builds a chat model, so a Clef ID there gets the chat profile of the endpoint it calls.
+    chat_profile = CloudflareProvider.model_profile(model_name)
+    assert chat_profile is not None and 'decision_max_choice_options' not in chat_profile
 
 
 def test_unknown_model():

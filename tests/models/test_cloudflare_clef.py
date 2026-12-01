@@ -434,6 +434,18 @@ async def test_extra_body_images_at_limit():
     assert json.loads(captured.requests[0].content)['images'] == images
 
 
+async def test_extra_body_images_override_within_limit():
+    """The limit applies to the images the request sends, after `extra_body` replaces them."""
+    captured = mock_model(response_body({'q': {'type': 'noul', 'noul': 0.9}}))
+    images = (BinaryContent(data=b'bytes', media_type='image/jpeg'),) * 5
+    override = ['data:image/png;base64,ZnJ1aXQ=']
+    await captured.model.decide(
+        DecisionRequest(state='state', questions={'q': NoulQuestion()}, images=images),
+        {'extra_body': {'images': override}},
+    )
+    assert json.loads(captured.requests[0].content)['images'] == override
+
+
 @pytest.mark.parametrize('media_type', ['image/gif', 'audio/wav'])
 async def test_direct_unsupported_media(media_type: str):
     captured = mock_model({})

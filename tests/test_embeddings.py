@@ -40,10 +40,11 @@ from pydantic_ai.embeddings import (
 from pydantic_ai.exceptions import ModelAPIError, ModelConnectionError, ModelHTTPError, UserError
 from pydantic_ai.models import override_allow_model_requests
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.providers.cloudflare import CloudflareProvider
 from pydantic_ai.usage import RequestUsage
 
 from ._inline_snapshot import snapshot
-from .conftest import IsDatetime, IsFloat, IsInt, IsList, IsStr, TestEnv, try_import
+from .conftest import IsDatetime, IsFloat, IsInt, IsList, IsStr, RequestCapture, TestEnv, try_import
 
 pytestmark = [
     pytest.mark.usefixtures('allow_model_requests'),
@@ -55,7 +56,7 @@ with try_import() as logfire_imports_successful:
 with try_import() as openai_imports_successful:
     from openai import AsyncOpenAI
 
-    from pydantic_ai.embeddings.cloudflare import CloudflareEmbeddingModelName
+    from pydantic_ai.embeddings.cloudflare import CloudflareEmbeddingModel, CloudflareEmbeddingModelName
     from pydantic_ai.embeddings.openai import LatestOpenAIEmbeddingModelNames, OpenAIEmbeddingModel
     from pydantic_ai.providers.openai import OpenAIProvider
 
@@ -2102,6 +2103,27 @@ class TestGoogle:
                 },
             }
         )
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='OpenAI not installed')
+@pytest.mark.vcr
+class TestCloudflare:
+    @pytest.mark.parametrize('model_name', ['@cf/baai/bge-small-en-v1.5', '@cf/baai/bge-m3'])
+    async def test_embed(self, model_name: str, request_capture: RequestCapture):
+        provider = CloudflareProvider(
+            api_key=os.getenv('CLOUDFLARE_API_TOKEN', 'test-token'),
+            account_id=os.getenv('CLOUDFLARE_ACCOUNT_ID', 'test-account'),
+            http_client=request_capture.client,
+        )
+        model = infer_embedding_model(f'cloudflare:{model_name}', provider_factory=lambda _: provider)
+        assert isinstance(model, CloudflareEmbeddingModel)
+        result = await Embedder(model).embed_documents(['An order has shipped.', 'A customer requested a refund.'])
+        assert len(result.embeddings) == 2
+        assert len(result.embeddings[0]) > 0
+        assert result.provider_name == 'cloudflare'
+        body = request_capture.body('/embeddings')
+        assert body['input'] == ['An order has shipped.', 'A customer requested a refund.']
+        assert body['model'] == model_name
 
 
 @pytest.mark.skipif(not sentence_transformers_installed, reason='SentenceTransformers not installed')
