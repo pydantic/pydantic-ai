@@ -26,7 +26,6 @@ from ...messages import (
     CompactionPart,
     DocumentUrl,
     FilePart,
-    FileUrl,
     ForceDownloadMode,
     ImageUrl,
     InstructionBaselinePart,
@@ -56,7 +55,6 @@ from ...messages import (
     UserContent,
     UserPromptPart,
     VideoUrl,
-    _multi_modal_content_identifier,  # pyright: ignore[reportPrivateUsage]
     _retry_feedback_speaks_for_the_harness,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
     narrow_message_parts,
@@ -91,6 +89,7 @@ from .._adapter import (
 from .._utils import (
     client_error_text,
     client_view,
+    custom_file_identifier,
     get_ui_message_id,
     set_ui_message_id,
     without_internal_text_metadata,
@@ -581,25 +580,19 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         """Load a tool part of an assistant `UIMessage` as its call and, once it has output, its return."""
         tool_name = part.tool_name if isinstance(part, DynamicToolUIPart) else part.type.removeprefix('tool-')
 
-        args: str | dict[str, Any] | None = part.input
-
-        if isinstance(args, str):
-            try:
-                parsed = json.loads(args)
-                if _is_str_dict(parsed):
-                    args = parsed
-            except (ValueError, RecursionError):  # also integers past the digit limit, and deeply nested JSON
-                pass
-        elif isinstance(args, dict) or args is None:
-            pass
-        else:
-            assert_never(args)
-
+        args = _tool_part_args(part)
         if part.provider_executed:
             cls._load_native_tool_part(part, tool_name, args, context.builder)
             return
 
-        provider_meta = load_provider_metadata(part.call_provider_metadata)
+        # The AI SDK keeps the `providerMetadata` of a `tool-input-error` chunk as the part's result metadata, so a
+        # call that chunk opened has its call metadata there, and the outcome claim the chunk carries is there too.
+        result_meta = (
+            load_provider_metadata(part.result_provider_metadata)
+            if isinstance(part, ToolOutputErrorPart | DynamicToolOutputErrorPart)
+            else {}
+        )
+        provider_meta = load_provider_metadata(part.call_provider_metadata) or result_meta
         provider_name = provider_meta.get('provider_name')
         tool_kind = _claimed_tool_kind(provider_meta)
         context.builder.add(
@@ -635,7 +628,11 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             # `'failed'` and `'retried'` share `output-error`, so the outcome
             # claim in the metadata channel is what tells a retry apart from a
             # definitive failure; without it the return reloads as `'failed'`.
-            retried = provider_meta.get('outcome') == 'retried'
+            # A call the run discarded is closed with `tool-input-error`, which
+            # also lands in `output-error`, so its `'success'` stub or
+            # `'interrupted'` closeout is restored from the same claim.
+            claimed_outcome = result_meta.get('outcome', provider_meta.get('outcome'))
+            retried = claimed_outcome == 'retried'
             structured = provider_meta.get('content') if retried else None
             context.pending_returns.append(
                 ToolReturnPart(
@@ -645,7 +642,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                     # ride the metadata channel as the list they are, so the
                     # provider is sent the same structure after a round-trip.
                     content=_validate_tool_output(structured) if isinstance(structured, list) else part.error_text,
-                    outcome='retried' if retried else 'failed',
+                    outcome=claimed_outcome if claimed_outcome in ('retried', 'success', 'interrupted') else 'failed',
                     retry=parse_tool_retry(provider_meta.get('retry')) if retried else None,
                     tool_kind=tool_kind,
                 )
@@ -1369,7 +1366,7 @@ def _convert_user_prompt_part(
                             # Google `video_metadata`); see `BinaryContent.vendor_metadata`.
                             provider_metadata=dump_provider_metadata(
                                 vendor_metadata=item.vendor_metadata,
-                                identifier=_custom_file_identifier(item),
+                                identifier=custom_file_identifier(item),
                             ),
                         )
                     )
@@ -1390,7 +1387,7 @@ def _convert_user_prompt_part(
                                 force_download=item.force_download or None,
                                 vendor_metadata=item.vendor_metadata,
                                 kind=None if media_type else item.kind,
-                                identifier=_custom_file_identifier(item),
+                                identifier=custom_file_identifier(item),
                             ),
                         )
                     )
@@ -1420,18 +1417,6 @@ def _convert_user_prompt_part(
         }
 
     return ui_parts
-
-
-def _custom_file_identifier(item: BinaryContent | FileUrl) -> str | None:
-    """The identifier `load_messages` could not compute again from the file's content, if any.
-
-    `_identifier` alone doesn't say: `BinaryContent.narrow_type` and a reload from JSON store the computed hash there.
-    """
-    identifier = item._identifier  # pyright: ignore[reportPrivateUsage]
-    if not identifier:
-        return None
-    content = item.data if isinstance(item, BinaryContent) else item.url
-    return None if identifier == _multi_modal_content_identifier(content) else identifier
 
 
 def _user_prompt_part(content: list[UserContent]) -> UserPromptPart:
@@ -1637,7 +1622,7 @@ def _place_model_settings_delta(context: _AssistantLoadContext, part: ModelSetti
 
 
 def _claimed_tool_kind(metadata: Mapping[str, object]) -> ToolPartKind | None:
-    """The `tool_kind` client-echoed metadata claims, if it's the id of a defined kind."""
+    """The `tool_kind` client-echoed metadata claims, if it's the id of a defined kind or the output kind `'output'`."""
     raw_tool_kind = metadata.get('tool_kind')
     return parse_tool_kind(raw_tool_kind) if isinstance(raw_tool_kind, str) else None
 
@@ -1657,6 +1642,27 @@ def _parse_json(value: object) -> object:
         return json.loads(value)
     except (ValueError, RecursionError):  # also integers past the digit limit, and deeply nested JSON
         return None
+
+
+def _tool_part_args(part: ToolUIPart | DynamicToolUIPart) -> str | dict[str, Any] | None:
+    """A tool part's call arguments, parsed from a JSON string when they are a JSON object."""
+    args: str | dict[str, Any] | None = part.input
+    if args is None and isinstance(part, ToolOutputErrorPart):
+        # The AI SDK keeps the input of a call closed by `tool-input-error` as `rawInput` only.
+        args = part.raw_input
+
+    if isinstance(args, str):
+        try:
+            parsed = json.loads(args)
+            if _is_str_dict(parsed):
+                args = parsed
+        except (ValueError, RecursionError):  # also integers past the digit limit, and deeply nested JSON
+            pass
+    elif isinstance(args, dict) or args is None:
+        pass
+    else:
+        assert_never(args)
+    return args
 
 
 def _retried_structured_content(tool_result: ToolReturnPart | None) -> list[Any] | None:
