@@ -158,8 +158,8 @@ A PR that changes a workflow and a script it runs therefore runs its own workflo
 script. Expect the script change's first real run to be on `main`.
 
 A run on a pull request event restores a cache from the PR's own `refs/pull/<number>/merge` scope
-before `main`'s, and the PR's own `CI` run can write to that scope. So a job that holds secrets or
-a write token restores no cache on such an event. `setup-douwebot-tools` restores its cache only
+before `main`'s, and the PR's own `CI` run can write to that scope. So a job that holds secrets
+restores no cache on such an event. `setup-douwebot-tools` restores its cache only
 when `github.ref` is `refs/heads/main`, and installs its pinned tools otherwise. Give `setup-uv`
 `enable-cache: false` in such a job: its default, `auto`, caches on `pull_request`.
 

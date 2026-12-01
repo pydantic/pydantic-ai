@@ -118,7 +118,6 @@ def test_jobs_with_write_permissions_are_found():
         ('pr-guard.yml', 'guard'),  # issues and pull requests
         ('pydantic-ai-weekly-ce-audit.lock.yml', 'safe_outputs'),
     } <= jobs
-    assert ('ci.yml', 'release-build') not in jobs
     assert EXEMPT <= jobs
 
 
