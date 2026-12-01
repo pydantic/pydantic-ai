@@ -23,7 +23,6 @@ from pydantic_ai.profiles.anthropic import (
 from pydantic_ai.providers import Provider, missing_api_key_error
 from pydantic_ai.providers._bedrock_model_names import split_bedrock_model_id
 from pydantic_ai.providers._model_deprecations import ANTHROPIC_MODEL_DEPRECATIONS
-from pydantic_ai.providers.gateway import is_gateway_provider
 
 from .._json_schema import JsonSchema, JsonSchemaTransformer
 from .._json_schema_keywords import Subschema, iter_subschemas
@@ -265,25 +264,6 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
             AnthropicModelProfile() if deprecation is None else AnthropicModelProfile(deprecation=deprecation),
         )
 
-    def _configured_model_profile(self, model_name: str) -> ModelProfile | None:
-        """The model profile, with draft-07 `definitions` moved under `$defs` in strict schemas on the Claude API.
-
-        The move is verified on the Claude API only, whose client is exactly `AsyncAnthropic`: the platform clients that
-        subclass it, like `AsyncAnthropicFoundry`, keep `AnthropicJsonSchemaTransformer`, and so does the Pydantic AI
-        Gateway's Anthropic route, which uses an `AsyncAnthropic` client. As for thinking-block binding, it's a
-        client-class boundary, not a base-URL one: an `AsyncAnthropic` client with a proxy's base URL gets the move.
-        A subclass of `AnthropicProvider` that picks another transformer keeps it.
-        """
-        profile = self.model_profile(model_name)
-        if (
-            profile is None
-            or profile.get('json_schema_transformer') is not AnthropicJsonSchemaTransformer
-            or type(self.client) is not AsyncAnthropic
-            or is_gateway_provider(self)
-        ):
-            return profile
-        return merge_profile(profile, AnthropicModelProfile(json_schema_transformer=_ClaudeAPIJsonSchemaTransformer))
-
     @overload
     def __init__(self, *, anthropic_client: AsyncAnthropicClient | None = None) -> None: ...
 
@@ -414,14 +394,14 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
         return schema
 
 
-class _ClaudeAPIJsonSchemaTransformer(AnthropicJsonSchemaTransformer):
+class _ClaudeAPIJsonSchemaTransformer(AnthropicJsonSchemaTransformer):  # pyright: ignore[reportUnusedClass]
     """Moves a root draft-07 `definitions` under `$defs` in strict schemas, for the Claude API.
 
     Anthropic's SDK `transform_schema()` keeps only `$defs`, so with `strict=True`, once a `$ref` outside `definitions`
     points into one of its entries, every entry is moved under `$defs` first. If the moved schema fails, the schema is
     transformed as written.
 
-    The move is verified on the Claude API only, so `AnthropicProvider` gives it to the Claude API's client alone.
+    The move is verified on the Claude API only, so `AnthropicModel` gives it to plain `AsyncAnthropic` clients alone.
     """
 
     def walk(self) -> JsonSchema:
@@ -431,6 +411,8 @@ class _ClaudeAPIJsonSchemaTransformer(AnthropicJsonSchemaTransformer):
         # every entry goes under `$defs`, as if the schema had been written with `$defs`, and an entry whose name
         # `$defs` already uses gets a fresh `<name>_<n>`. A `definitions` that nothing outside points into is left to
         # `transform_schema()`, which Anthropic accepts, while an untyped entry under `$defs` would make it raise.
+        # What Anthropic accepts and rejects, here and below, is from live requests to `claude-haiku-4-5`:
+        # https://github.com/pydantic/pydantic-ai/pull/15392
         definitions = self.schema.get('definitions')
         outside = {key: value for key, value in self.schema.items() if key != 'definitions'}
         defs = outside.get('$defs', {})

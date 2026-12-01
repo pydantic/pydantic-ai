@@ -293,8 +293,8 @@ def test_walk_resolves_every_ref(name: str, strict: bool | None):
     The exceptions are the corpus cases in `known_dangling`, by transformer and `strict`.
     """
     known_dangling: dict[tuple[str, bool | None], set[str]] = {
-        # Strict mode folds a root `definitions` into the description, and only the Claude API's client gets the
-        # transformer that moves it under `$defs` first.
+        # Strict mode folds a root `definitions` into the description, and only a plain `AsyncAnthropic` client gets
+        # the transformer that moves it under `$defs` first.
         ('pydantic_ai.providers.anthropic.AnthropicJsonSchemaTransformer', True): {
             'definitions-false',
             'definitions-plain',

@@ -497,6 +497,42 @@ def test_strict_true_draft07_definitions_name_collision():
     )
 
 
+def test_strict_true_draft07_definitions_escaped_name():
+    """A moved `definitions` entry whose name contains `/` and `~` keeps them escaped in its `$ref`s' JSON pointers.
+
+    A unit test: the `$ref`s are repointed in `walk()`, before any request is built.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {
+            'item': {'$ref': '#/definitions/a~1b~0c'},
+            'label': {'$ref': '#/definitions/a~1b~0c/properties/x'},
+        },
+        'required': ['item', 'label'],
+        'definitions': {'a/b~c': {'type': 'object', 'properties': {'x': {'type': 'string'}}, 'required': ['x']}},
+    }
+
+    assert _ClaudeAPIJsonSchemaTransformer(schema, strict=True).walk() == snapshot(
+        {
+            '$defs': {
+                'a/b~c': {
+                    'type': 'object',
+                    'properties': {'x': {'type': 'string'}},
+                    'additionalProperties': False,
+                    'required': ['x'],
+                }
+            },
+            'type': 'object',
+            'properties': {
+                'item': {'$ref': '#/$defs/a~1b~0c'},
+                'label': {'$ref': '#/$defs/a~1b~0c/properties/x'},
+            },
+            'additionalProperties': False,
+            'required': ['item', 'label'],
+        }
+    )
+
+
 def test_strict_true_unreferenced_draft07_definitions():
     """With strict=True, a root `definitions` that no `$ref` outside it points into is left to `transform_schema()`.
 

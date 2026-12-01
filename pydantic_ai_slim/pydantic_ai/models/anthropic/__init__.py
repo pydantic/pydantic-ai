@@ -87,7 +87,11 @@ from ...providers._bedrock_model_names import (
     bedrock_claude_supports_mid_conversation_effort,
     bedrock_lacks_claude_structured_output,
 )
-from ...providers.anthropic import AsyncAnthropicClient
+from ...providers.anthropic import (
+    AnthropicJsonSchemaTransformer,
+    AsyncAnthropicClient,
+    _ClaudeAPIJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
+)
 from ...providers.gateway import is_gateway_provider
 from ...settings import CacheConfig, CacheRetention, CacheSetting, ModelSettings, merge_model_settings
 from ...tools import AgentDepsT, ToolDefinition
@@ -131,6 +135,7 @@ try:
         NOT_GIVEN,
         APIConnectionError,
         APIStatusError,
+        AsyncAnthropic,
         AsyncAnthropicAWS,
         AsyncAnthropicBedrock,  # pyright: ignore[reportPrivateImportUsage]
         AsyncAnthropicBedrockMantle,  # pyright: ignore[reportPrivateImportUsage]
@@ -1130,6 +1135,11 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
 
         `deprecation` is dropped for the Bedrock, Bedrock Mantle and Vertex AI clients, whose platforms retire Claude
         models on their own schedules.
+
+        `json_schema_transformer` moves a strict schema's draft-07 `definitions` under `$defs` on plain `AsyncAnthropic`
+        clients, proxies and the Pydantic AI Gateway included. The move is verified on the Claude API only, so every
+        other client class, the `AsyncAnthropic` subclasses included, keeps `AnthropicJsonSchemaTransformer`, and so
+        does a provider whose profile sets another transformer.
         """
         client = self._provider.client
         if 'deprecation' in profile and isinstance(client, _OWN_DEPRECATION_SCHEDULE_CLIENTS):
@@ -1193,6 +1203,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 AnthropicModelProfile(
                     rejects_unpaired_tool_calls=not isinstance(client, _UNPAIRED_TOOL_CALLS_UNVERIFIED_CLIENTS)
                 ),
+            )
+        if type(client) is AsyncAnthropic and profile.get('json_schema_transformer') is AnthropicJsonSchemaTransformer:
+            profile = merge_profile(
+                profile, AnthropicModelProfile(json_schema_transformer=_ClaudeAPIJsonSchemaTransformer)
             )
         return profile
 

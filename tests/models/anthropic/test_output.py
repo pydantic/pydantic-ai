@@ -240,9 +240,9 @@ async def test_strict_tool_draft07_definitions(
 
 
 @pytest.mark.vcr(ignore_hosts=['*'])
-@pytest.mark.parametrize('client_id', ['api', 'bedrock', 'mantle', 'vertex', 'foundry', 'gateway'])
+@pytest.mark.parametrize('client_id', ['api', 'proxy', 'gateway', 'bedrock', 'mantle', 'vertex', 'foundry'])
 async def test_strict_tool_draft07_definitions_by_client(allow_model_requests: None, client_id: str):
-    """Only the Claude API's client moves a strict tool's `definitions` under `$defs`.
+    """Only a plain `AsyncAnthropic` client, a proxy's or the gateway's included, moves `definitions` under `$defs`.
 
     The others send the schema `transform_schema()` makes of it, where `definitions` folds into the description and the
     `$ref` dangles. A mock transport: what the request carries is the claim, and the other clients' platforms need
@@ -283,6 +283,14 @@ async def test_strict_tool_draft07_definitions_by_client(allow_model_requests: N
             'api': lambda: (
                 'claude-haiku-4-5',
                 AnthropicProvider(anthropic_client=AsyncAnthropic(api_key='x', http_client=http_client)),
+            ),
+            'proxy': lambda: (
+                'claude-haiku-4-5',
+                AnthropicProvider(
+                    anthropic_client=AsyncAnthropic(
+                        api_key='x', base_url='https://proxy.example', http_client=http_client
+                    )
+                ),
             ),
             'bedrock': lambda: (
                 'us.anthropic.claude-haiku-4-5-20251001-v1:0',
@@ -328,7 +336,7 @@ async def test_strict_tool_draft07_definitions_by_client(allow_model_requests: N
         )
         await agent.run('Save my address.')
 
-    if client_id == 'api':
+    if client_id in ('api', 'proxy', 'gateway'):
         input_schema: JsonSchema = {
             '$defs': {
                 'Address': {
