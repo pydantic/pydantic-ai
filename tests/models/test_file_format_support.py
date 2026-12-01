@@ -41,10 +41,10 @@ from ..conftest import try_import
 from .test_multimodal_tool_returns import (
     MODEL_CONFIGS,
     ProviderName,
-    api_keys,  # noqa: F401 (fixture)
+    api_keys,  # pyright: ignore[reportUnusedImport]  # noqa: F401 (fixture)
     create_model,
     is_provider_available,
-    vertex_provider,  # noqa: F401 (fixture)
+    vertex_provider,  # pyright: ignore[reportUnusedImport]  # noqa: F401 (fixture)
 )
 
 with try_import() as xai_available:
@@ -243,7 +243,9 @@ async def test_probe(
         profile=probe_profile,
         model_name=PROBE_MODELS[provider],
     )
-    outcomes = {fmt.file: await _probe(model, path, fmt, PROBE_SETTINGS.get(provider)) for fmt in FORMATS}
+    outcomes: dict[str, Outcome] = {
+        fmt.file: await _probe(model, path, fmt, PROBE_SETTINGS.get(provider)) for fmt in FORMATS
+    }
     key = _support_key(provider, path)
     if request.config.getoption('record_mode') not in (None, 'none'):  # pragma: no cover
         support = load_support()
