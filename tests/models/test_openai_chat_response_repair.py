@@ -50,14 +50,15 @@ def _object_arguments_handler(request: httpx2.Request) -> httpx2.Response:
             }
         ]
     else:
-        call = {'id': 'call_1', 'type': 'function', 'function': {'name': 'get_city', 'arguments': {'country': 'FR'}}}
+        function: dict[str, Any] = {'name': 'get_city', 'arguments': {'country': 'FR'}}
+        call: dict[str, Any] = {'id': 'call_1', 'type': 'function', 'function': function}
         if not stream:
             message = {'role': 'assistant', 'content': None, 'tool_calls': [call]}
             choice = {'index': 0, 'message': message, 'finish_reason': 'tool_calls'}
             return httpx2.Response(200, json={**envelope, 'object': 'chat.completion', 'choices': [choice]})
         delta = {
             'role': 'assistant',
-            'tool_calls': [{**call, 'function': {**call['function'], 'arguments': '{"country": "FR"}'}}],
+            'tool_calls': [{**call, 'function': {**function, 'arguments': '{"country": "FR"}'}}],
         }
         chunks = [{'choices': [{'index': 0, 'delta': delta, 'finish_reason': 'tool_calls'}]}]
     events = [f'data: {json.dumps({**envelope, "object": "chat.completion.chunk", **c})}\n\n' for c in chunks]
@@ -74,7 +75,8 @@ class _RepairingModel(OpenAIChatModel):
     def validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:
         payload = response.model_dump(warnings=False)
         for choice in payload['choices']:
-            for call in choice['message'].get('tool_calls') or []:
+            tool_calls: list[dict[str, Any]] = choice['message'].get('tool_calls') or []
+            for call in tool_calls:
                 call['function']['arguments'] = _repair_arguments(call['function']['arguments'])
         return LenientChatCompletion.model_validate(payload)
 
@@ -140,14 +142,14 @@ async def test_private_hook_overrides_are_deprecated(allow_model_requests: None)
     ):
 
         class OldCompletionModel(_RepairingModel):
-            def _validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:  # pyright: ignore[reportIncompatibleMethodOverride]
+            def _validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:
                 return super().validate_completion(response)
 
     with pytest.warns(PydanticAIDeprecationWarning, match='\\._validate_response` is deprecated.*`validate_response`'):
 
         class OldStreamedResponse(_RepairingStreamedResponse):
-            async def _validate_response(self) -> AsyncIterable[ChatCompletionChunk]:  # pyright: ignore[reportIncompatibleMethodOverride]
-                async for chunk in super().validate_response():  # pyright: ignore[reportArgumentType]
+            async def _validate_response(self) -> AsyncIterable[ChatCompletionChunk]:
+                async for chunk in super().validate_response():
                     yield chunk
 
     with pytest.warns(
@@ -156,7 +158,7 @@ async def test_private_hook_overrides_are_deprecated(allow_model_requests: None)
 
         class OldStreamModel(_StreamRepairingModel):
             @property
-            def _streamed_response_cls(self) -> type[OpenAIStreamedResponse]:  # pyright: ignore[reportIncompatibleMethodOverride]
+            def _streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
                 return OldStreamedResponse
 
     assert (await _object_arguments_agent(OldCompletionModel)[0].run('Which city?')).output == 'Done!'
@@ -167,7 +169,7 @@ async def test_private_hook_overrides_are_deprecated(allow_model_requests: None)
     with pytest.warns(PydanticAIDeprecationWarning):
 
         class BothModel(_RepairingModel):
-            def _validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:  # pyright: ignore[reportIncompatibleMethodOverride]
+            def _validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:
                 raise AssertionError('unreachable')  # pragma: no cover
 
             def validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:
@@ -181,17 +183,17 @@ async def test_deprecated_hook_overrides_can_call_the_parent_by_the_old_name(all
     with pytest.warns(PydanticAIDeprecationWarning) as warned:
 
         class OldWrappingModel(_RepairingModel):
-            def _validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:  # pyright: ignore[reportIncompatibleMethodOverride]
+            def _validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:
                 return super()._validate_completion(response)  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType,reportUnknownVariableType]
 
         class OldWrappingStreamedResponse(_RepairingStreamedResponse):
-            async def _validate_response(self) -> AsyncIterable[ChatCompletionChunk]:  # pyright: ignore[reportIncompatibleMethodOverride]
+            async def _validate_response(self) -> AsyncIterable[ChatCompletionChunk]:
                 async for chunk in super()._validate_response():  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType,reportUnknownVariableType]
-                    yield chunk  # pyright: ignore[reportUnknownArgumentType]
+                    yield chunk
 
         class OldWrappingStreamModel(OpenAIChatModel):
             @property
-            def _streamed_response_cls(self) -> type[OpenAIStreamedResponse]:  # pyright: ignore[reportIncompatibleMethodOverride]
+            def _streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
                 assert super()._streamed_response_cls is OpenAIStreamedResponse  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
                 return OldWrappingStreamedResponse
 
@@ -208,7 +210,7 @@ async def test_deprecated_hook_override_on_a_built_in_subclass_reaches_its_hook(
     with pytest.warns(PydanticAIDeprecationWarning):
 
         class OldOpenRouterModel(OpenRouterModel):
-            def _validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:  # pyright: ignore[reportIncompatibleMethodOverride]
+            def _validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:
                 validated = super()._validate_completion(response)  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType,reportUnknownVariableType]
                 assert validated is not None
                 validated_types.append(type(validated).__name__)  # pyright: ignore[reportUnknownArgumentType]
