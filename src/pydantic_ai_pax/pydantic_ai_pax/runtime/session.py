@@ -66,6 +66,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
 from pydantic_ai_pax.models.context_window import ContextWindowModel
 from pydantic_ai_pax.plugins import ConversationChanged
+from pydantic_ai_pax.runtime.agent_voice import AgentPrompt, agent_request
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
 from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checkout, project_identity
@@ -1247,12 +1248,30 @@ class Session(Generic[DepsT, OutputT]):
             workspace = 'new'
         return run_model, capabilities, workspace
 
-    async def prompt(self, text: str | None, *, images: Sequence[BinaryContent] = ()) -> AgentRunResult[OutputT]:
-        """Execute the complete native agent loop, including tool calls."""
+    def _submission(
+        self, text: str | None, images: Sequence[BinaryContent], source: str | None
+    ) -> tuple[str | Sequence[UserContent] | None, list[ModelRequest], list[AgentCapability[DepsT]]]:
+        """What a prompt starts a run from, the requests it adds to the conversation, and the voice it needs.
+
+        A prompt another agent wrote, from `source`, is saved as that agent's message, and the run gives it that voice.
+        """
+        if text is not None and source is not None:
+            return text, [agent_request(text, source, self._messages)], [AgentPrompt(text, source)]
+        content = self._prompt_content(text, images)
+        return content, [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else [], []
+
+    async def prompt(
+        self, text: str | None, *, images: Sequence[BinaryContent] = (), source: str | None = None
+    ) -> AgentRunResult[OutputT]:
+        """Execute the complete native agent loop, including tool calls.
+
+        With a `source`, `text` is a message another agent wrote, such as `'orchestrating agent'`: the run starts
+        from it as any run starts from its prompt, and the model reads it as that agent's message, data it can't
+        read as its user's words. It carries no images.
+        """
         if self._running:
             raise RuntimeError('A conversation can only run one prompt at a time')
-        content = self._prompt_content(text, images)
-        submitted = [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else []
+        content, submitted, voice = self._submission(text, images, source)
         self._running = True
         self._accepting_steering = True
         with session_context(self.summary.id), self._folder_authority():
@@ -1290,7 +1309,7 @@ class Session(Generic[DepsT, OutputT]):
                             message_history=previous,
                             conversation_id=self.summary.id,
                             run_id=run_id,
-                            capabilities=capabilities,
+                            capabilities=[*capabilities, *voice],
                             workspace=workspace,
                             usage_limits=self.usage_limits,
                             event_stream_handler=self._stream,

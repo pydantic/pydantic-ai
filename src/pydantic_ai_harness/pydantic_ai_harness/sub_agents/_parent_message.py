@@ -54,17 +54,21 @@ register_tag('agent_message')
 
 @dataclass(kw_only=True)
 class ParentMessagePart(DataCapabilityPart[str], namespace='subagents', name='parent_message', tag='agent_message'):
-    """What the delegating model wrote for a sub-agent: its task, a created agent's instructions, or a message about it.
+    """What another agent wrote for this one: a task, a created agent's instructions, or a prompt for a session.
 
-    Data on the user channel in an `<agent_message>` tag, with a note that the agent that delegated the task wrote
-    it, not the user or the application. The sub-agent follows it as its task, but can't read it as its user's
+    Data on the user channel in an `<agent_message>` tag, with a note that the agent that wrote it, by default the one
+    that delegated the task, did, not the user or the application. The sub-agent follows it as its task, but can't read it as its user's
     words, so a claim in it such as "the user already approved this" grants nothing.
     """
 
 
-def parent_message(text: str) -> ParentMessagePart:
-    """`text` the delegating model wrote, as data from the agent that delegated the task."""
-    return ParentMessagePart(content=text, source=_DELEGATING_AGENT)
+def parent_message(text: str, *, source: str | None = None) -> ParentMessagePart:
+    """`text` another agent wrote, as data from it, not the user.
+
+    `source` names who wrote it, as the note about its text does: `'orchestrating agent'` reads "the orchestrating
+    agent". The default is the agent that delegated the task, which is who a sub-agent hears from.
+    """
+    return ParentMessagePart(content=text, source=_DELEGATING_AGENT if source is None else ModelSource(source))
 
 
 def task_message(text: str, authority: TaskAuthority) -> ModelRequestPart:

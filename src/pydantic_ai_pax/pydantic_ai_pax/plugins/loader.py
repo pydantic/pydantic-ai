@@ -53,6 +53,7 @@ from pydantic_ai_pax.plugins import (
     PluginStatus,
     Renderer,
     ResultT,
+    SendAgentMessage,
     SendInput,
     SessionCatalog,
     SessionEnd,
@@ -195,6 +196,7 @@ class SessionPlugins(Generic[DepsT]):
         enabled: bool = True,
         submit_prompt: Callable[[str], None] | None = None,
         send_input: SendInput | None = None,
+        send_agent_message: SendAgentMessage | None = None,
         interrupt: Callable[[], bool] = lambda: False,
         sessions: SessionCatalog | None = None,
         setting: Callable[[str], JsonValue] | None = None,
@@ -220,7 +222,7 @@ class SessionPlugins(Generic[DepsT]):
         `enabled=False` lists and loads no plugins at all, without changing anything saved.
 
         `full_screen` is handed to every host; the shell binds it to the live renderer per prompt.
-        `conversation`, `status`, `submit_prompt`, `send_input`, `interrupt`, `sessions`, `setting`, `tasks`,
+        `conversation`, `status`, `submit_prompt`, `send_input`, `send_agent_message`, `interrupt`, `sessions`, `setting`, `tasks`,
         `workspace`, `default_model`, `default_model_name`, `composer`, and `commands` are handed to every host; see `PluginHost` for the defaults. `running`
         says whether a turn runs, `inputs` the prompt holding the input that waits for it, `queued` how much waits
         when there is no prompt, `forks` lists its background `/fork` runs, and `live_id` names the session in `host.live`, by default a new ID.
@@ -241,6 +243,7 @@ class SessionPlugins(Generic[DepsT]):
         self._status = status
         self._submit_prompt = submit_prompt
         self._send_input = send_input
+        self._send_agent_message = send_agent_message
         self._interrupt = interrupt
         self._sessions = sessions
         self._setting = setting
@@ -273,6 +276,7 @@ class SessionPlugins(Generic[DepsT]):
             status=status,
             submit_prompt=submit_prompt,
             send_input=send_input,
+            send_agent_message=send_agent_message,
             interrupt=interrupt,
             commands=commands,
             sessions=sessions,
@@ -560,6 +564,7 @@ class SessionPlugins(Generic[DepsT]):
             return await here().ask_in_composer(request, approval=approval, preamble=preamble)
 
         submit_prompt, send_input, setting = self._submit_prompt, self._send_input, self._setting
+        send_agent_message = self._send_agent_message
         host = PluginHost[DepsT](
             name=entry.name,
             console=self._console,
@@ -575,6 +580,9 @@ class SessionPlugins(Generic[DepsT]):
             send_input=(lambda text, images: here().send_input(text, images=images))
             if process and send_input
             else send_input,
+            send_agent_message=(lambda text, source: here().send_agent_message(text, source=source))
+            if process and send_agent_message
+            else send_agent_message,
             interrupt=(lambda: here().interrupt()) if process else self._interrupt,
             commands=self._commands,
             sessions=self._sessions,

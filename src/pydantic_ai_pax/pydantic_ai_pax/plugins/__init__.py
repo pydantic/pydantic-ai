@@ -288,10 +288,15 @@ class QueuedInput:
     """Stable while it waits, also when the terminal starts or stops showing the session."""
     text: str
     """The prompt or `/command`, as it will run."""
+    source: str | None = None
+    """Who wrote it when another agent did, as `PluginHost.send_agent_message` names it; `None` for the user's."""
 
 
 SendInput = Callable[[str, Sequence[BinaryContent]], None]
 """How a host enters input at its session's prompt: the text, and the images attached to it."""
+
+SendAgentMessage = Callable[[str, str], None]
+"""How a host enters another agent's message at its session's prompt: the text, and who wrote it."""
 
 
 PluginScope = Literal['session', 'process']
@@ -413,6 +418,10 @@ class LiveSession(Protocol):
 
     def send_input(self, text: str, /, *, images: Sequence[BinaryContent] = ()) -> None:
         """Enter `text` at the session's prompt, with `images` attached, as `PluginHost.send_input` does."""
+        ...
+
+    def send_agent_message(self, text: str, /, *, source: str) -> None:
+        """Enter `text`, which the agent `source` wrote, at the session's prompt, as `PluginHost.send_agent_message` does."""
         ...
 
     def interrupt(self) -> bool:
@@ -734,6 +743,8 @@ class TurnStart:
     text: str
     cancelled: bool = False
     cancel_reason: str | None = None
+    source: str | None = None
+    """Who wrote `text` when another agent did, as `PluginHost.send_agent_message` names it; `None` for the user's."""
 
     def cancel(self, reason: str | None = None) -> None:
         """Stop this turn before it starts; the reason is shown to the user."""
@@ -942,6 +953,7 @@ class PluginHost(Generic[DepsT]):
         requirements: Requirements | None = None,
         submit_prompt: Callable[[str], None] | None = None,
         send_input: SendInput | None = None,
+        send_agent_message: SendAgentMessage | None = None,
         interrupt: Callable[[], bool] = lambda: False,
         commands: Commands | None = None,
         sessions: SessionCatalog | None = None,
@@ -961,8 +973,8 @@ class PluginHost(Generic[DepsT]):
         `settings_database` is the settings store's exact path, if the host has one.
         `save_settings` writes changed settings back to the plugin's declaration; without it they
         last until the plugin unloads. `submit_prompt` runs a prompt as the next turn, and
-        `send_input` and `interrupt` drive the prompt as the keyboard does; see the methods of the
-        same names. `commands` is the shell's registry, which `complete` reads; `sessions` its saved
+        `send_input` and `interrupt` drive the prompt as the keyboard does, and `send_agent_message` as another
+        agent does; see the methods of the same names. `commands` is the shell's registry, which `complete` reads; `sessions` its saved
         conversations; `setting` reads its settings, as the method of the same name does; `plugins`
         is what `/plugins` manages; `tasks` returns what `/tasks` shows, and `workspace` the session's
         directory, each read each time, as the properties of the same names are. `live` is given to a
@@ -991,6 +1003,7 @@ class PluginHost(Generic[DepsT]):
         self._requirements: Requirements = dict(requirements or {})
         self._submit_prompt = submit_prompt
         self._send_input = send_input
+        self._send_agent_message = send_agent_message
         self._interrupt = interrupt
         self._commands = commands
         self.sessions = sessions
@@ -1081,6 +1094,21 @@ class PluginHost(Generic[DepsT]):
         if self._send_input is None:
             raise RuntimeError(f'Plugin {self.name!r} has no prompt to enter input at.')
         self._send_input(text, images)
+
+    def send_agent_message(self, text: str, /, *, source: str) -> None:
+        """Enter `text`, which another agent wrote, at the prompt, to run as a turn that starts from that agent's message.
+
+        For a plugin that drives the session with an agent, such as the web UI's orchestrator, where `send_input`
+        would give the model the agent's text as its user's own words. `source` names the agent, as the model's note
+        about the message does: `'orchestrating agent'` reads "the orchestrating agent". The model reads the text as
+        data from that agent, which can't grant what only its user can, and the first such message a session gets
+        is followed by the operator's line saying so. The text is never a `/command` or `!` line, whatever it says,
+        and carries no images; blank text does nothing. It queues behind a running turn or command, and is not
+        steered into one. Raises `RuntimeError` on a host whose shell reads no such input, as `send_input` does.
+        """
+        if self._send_agent_message is None:
+            raise RuntimeError(f'Plugin {self.name!r} has no prompt to enter input at.')
+        self._send_agent_message(text, source)
 
     async def default_model(self) -> Model | str | None:
         """The model a new session starts with: the saved `model` setting, resolved as `/model NAME` does.

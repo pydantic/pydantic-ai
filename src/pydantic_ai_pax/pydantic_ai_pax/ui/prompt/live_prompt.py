@@ -337,6 +337,10 @@ class LivePrompt:
         self.queue_changed()
 
     async def read(self) -> str:
+        """The text of `read_prompt`, for a reader that doesn't care who wrote it."""
+        return (await self.read_prompt()).text
+
+    async def read_prompt(self) -> QueuedPrompt:
         """Consume queued submissions in order, first showing the status the shell set up for this read.
 
         With nothing else queued the shell is idle, so a queued prompt being edited is just the draft now, unless an
@@ -362,7 +366,7 @@ class LivePrompt:
         self.paint()
         if isinstance(value, BaseException):
             raise value
-        return value.text
+        return value
 
     def paste(self, text: str | None) -> None:
         """Attach clipboard/path images, or insert a literal bracketed paste."""
@@ -520,7 +524,7 @@ class LivePrompt:
                 self.discard(entry)
                 self._queue_open = False
             case 's':
-                if self._steered(entry.text):
+                if self._steered(entry.text, source=entry.source):
                     self.discard(entry)
                 else:
                     self.notice = 'Cannot steer this input now. Commands and shell lines never steer.'
@@ -920,10 +924,13 @@ class LivePrompt:
         elif offset is not None:
             self._edit(self._recall_queue[offset] if -offset <= len(self._recall_queue) else None)
 
-    def _steered(self, text: str) -> bool:
-        """Hand prompt text to the active run; commands and shell lines never steer."""
+    def _steered(self, text: str, *, source: str | None = None) -> bool:
+        """Hand prompt text to the active run; commands, shell lines and another agent's messages never steer.
+
+        An agent's message steers only as that agent's, which the run's steering can't carry yet, so it waits its turn.
+        """
         command = expand_bare_command(text)
-        return self.steer is not None and can_steer(command) and self.steer(command)
+        return self.steer is not None and source is None and can_steer(command) and self.steer(command)
 
     def steer_draft(self) -> None:
         """Send the draft to the active run now, or accept it as Enter would when it cannot steer."""
@@ -967,7 +974,7 @@ class LivePrompt:
         if not self._submissions or self.steer is None:
             return
         head = self._submissions[0]
-        if not isinstance(head, QueuedPrompt) or not self._steered(head.text):
+        if not isinstance(head, QueuedPrompt) or not self._steered(head.text, source=head.source):
             telemetry.record('prompt steer', steered=False, source='queue')
             return
         self.output.view.follow()

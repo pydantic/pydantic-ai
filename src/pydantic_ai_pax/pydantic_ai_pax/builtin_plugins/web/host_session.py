@@ -111,6 +111,9 @@ class HostSession:
     def send_input(self, text: str, /, *, images: Sequence[BinaryContent] = ()) -> None:
         self._host.send_input(text, images=images)
 
+    def send_agent_message(self, text: str, /, *, source: str) -> None:
+        self._host.send_agent_message(text, source=source)
+
     def interrupt(self) -> bool:
         return self._host.interrupt()
 
