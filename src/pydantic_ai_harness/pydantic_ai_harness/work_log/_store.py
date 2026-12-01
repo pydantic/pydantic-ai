@@ -39,8 +39,8 @@ WorkLogOutcome = Literal['success', 'failed', 'retried']
 """How a recorded tool call ended, in `ToolReturnPart.outcome`'s terms."""
 
 
-class WorkLogRecord(TypedDict):
-    """One tool call, model reply or thought as `WorkLog` records it. JSON-serializable."""
+class UnstampedWorkLogRecord(TypedDict):
+    """A `WorkLogRecord` before `WorkLog`'s durable `append` stamps its `timestamp`."""
 
     key: str
     """Idempotency key: a store writes a record whose key the log already holds only once."""
@@ -62,6 +62,11 @@ class WorkLogRecord(TypedDict):
     """The tool's full result, its failure, or the reply's text."""
     chars: int
     """`len(content)`."""
+
+
+class WorkLogRecord(UnstampedWorkLogRecord):
+    """One tool call, model reply or thought as `WorkLog` records it. JSON-serializable."""
+
     timestamp: str
     """When it was recorded, in ISO 8601, UTC."""
 
