@@ -8,7 +8,6 @@ which patches the mime table so the type is a document on every platform.
 
 from __future__ import annotations as _annotations
 
-import copy
 import io
 import json
 import wave
@@ -290,9 +289,7 @@ async def test_openai_chat_sends_a_yaml_structured_suffix_document_as_a_file(
     allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
 ):
     """A `+yaml` type the mime table knows an extension for is a document, and is sent as a file part."""
-    mime_types = copy.deepcopy(_messages._mime_types)  # pyright: ignore[reportPrivateUsage]
-    mime_types.add_type('application/cwl+yaml', '.cwl.yaml')
-    monkeypatch.setattr(_messages, '_mime_types', mime_types)
+    monkeypatch.setitem(_messages.MEDIA_TYPE_EXTENSIONS, 'application/cwl+yaml', '.cwl.yaml')
     cwl_content = BinaryContent(data=b'cwlVersion: v1.2\n', media_type='application/cwl+yaml')
     assert cwl_content.is_document
     mock_client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='ok', role='assistant')))

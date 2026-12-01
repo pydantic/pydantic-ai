@@ -544,15 +544,11 @@ _url_formats = [
     ),
     pytest.param(DocumentUrl('foobar.ods'), 'application/vnd.oasis.opendocument.spreadsheet', 'ods', id='ods'),
     pytest.param(DocumentUrl('foobar.odp'), 'application/vnd.oasis.opendocument.presentation', 'odp', id='odp'),
-    # Known only to `mimetypes`
+    # Text and data types outside the known documents
     pytest.param(DocumentUrl('foobar.py'), 'text/x-python', 'py', id='py'),
     pytest.param(DocumentUrl('foobar.xml'), 'application/xml', 'xml', id='xml'),
+    pytest.param(DocumentUrl('foobar.md'), 'text/markdown', 'md', id='md'),
 ]
-if sys.version_info > (3, 11):  # pragma: no branch
-    # This solves an issue with MIMEType on MacOS + python < 3.12. mimetypes.py added the text/markdown in 3.12, but on
-    # versions of linux the knownfiles include text/markdown so it isn't an issue. The .md test is only consistent
-    # independent of OS on > 3.11.
-    _url_formats.append(pytest.param(DocumentUrl('foobar.md'), 'text/markdown', 'md', id='md'))
 
 
 @pytest.mark.parametrize('document_url,media_type,format', _url_formats)
