@@ -3108,10 +3108,31 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         # Server-side state is only sent back to the endpoint that created it. A part from this provider in a
         # response from another (or none) has no endpoint of its own, so it's judged by name as before.
         same_endpoint = message.provider_name != self.system or self.accepts_server_state(message)
+        provider_details = message.provider_details or {}
+        unresolvable_reasoning_ids: set[str] = set()
+        if (
+            # An interrupted response with a finish reason arrived complete: the run stopped before acting on it.
+            message.state == 'interrupted'
+            and message.finish_reason is None
+            and self.profile.get('openai_supports_encrypted_reasoning_content', False)
+            and not context.store_disabled
+            and not provider_details.get('background')
+            and provider_details.get('transport') != 'websocket'
+        ):
+            # OpenAI looks a reasoning item sent without encrypted content up by its ID, and answers 404 if the
+            # response it's from was never stored, as when its stream was cut off before the item was done.
+            # A reasoning item's parts share its ID, and only one of them holds its encrypted or raw content.
+            thinking_parts = [part for part in message.parts if isinstance(part, ThinkingPart)]
+            unresolvable_reasoning_ids = {part.id for part in thinking_parts if part.id} - {
+                part.id
+                for part in thinking_parts
+                if part.id and (part.signature or (part.provider_details or {}).get('raw_content'))
+            }
         response_context = _ResponsesMapModelResponseContext(
             message=message,
             same_endpoint=same_endpoint,
             response_start=len(context.openai_messages),
+            unresolvable_reasoning_ids=unresolvable_reasoning_ids,
         )
         response_parts: Sequence[ModelResponsePart] = message.parts
         if not self.profile.get('openai_responses_supports_interleaved_function_calls', True):
@@ -3546,6 +3567,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if (
             item.id
             and native_reasoning
+            and item.id not in response_context.unresolvable_reasoning_ids
             and (should_send_item_id or raw_content or (context.send_item_ids and signature))
         ):
             self._map_thinking_to_reasoning_item(item, item.id, signature, raw_content, response_context, context)
@@ -3793,6 +3815,8 @@ class _ResponsesMapModelResponseContext:
     message: ModelResponse
     same_endpoint: bool
     response_start: int
+    unresolvable_reasoning_ids: set[str]
+    """IDs of reasoning items OpenAI can't look up, which are sent as text instead."""
     message_item: responses.ResponseOutputMessageParam | None = None
     reasoning_item: responses.ResponseReasoningItemParam | None = None
     web_search_item: responses.ResponseFunctionWebSearchParam | None = None
