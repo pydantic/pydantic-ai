@@ -484,9 +484,11 @@ jobs:
         run: make typecheck-changed
 
       # MEASUREMENT for #15632, not for merge: runs stock pyright on the pull request as merge
-      # groups and `main` do (two workers, no budget), with `--verbose`, and reports each Node
-      # process's cache flushes, heap peak and RSS. The fix replaces this head.
+      # groups and `main` do (two workers, no `PYRIGHT_TIME_BUDGET`, so only `timeout-minutes`
+      # bounds a stall), with `--verbose`; the next step reports each Node process's cache flushes
+      # and sampled heap and RSS peaks. The fix replaces this head.
       - name: Type-check with Pyright
+        id: pyright
         if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' }}
         # Fail a pyright run that stalls. `PYRIGHT_TIME_BUDGET` below judges a run only once pyright
         # exits, and only on pull requests, so a stalled pyright held this step for over 44 minutes
@@ -544,42 +546,55 @@ jobs:
           PYRIGHT_TIME_BUDGET: ''
           UV_NO_SYNC: "1"
         run: |
-          # Workers log `--verbose` lines to stderr without saying which worker wrote them.
+          # Tag every line a Node process writes with its pid: workers log `--verbose` to stderr
+          # and the main process to stdout, neither saying which process wrote it.
           cat > "$RUNNER_TEMP/pid-prefix.js" <<'EOF'
-          const write = process.stderr.write.bind(process.stderr);
-          process.stderr.write = (chunk, ...rest) =>
-            write(String(chunk).replace(/^(?=.)/gm, `[pid ${process.pid}] `), ...rest);
+          for (const stream of [process.stdout, process.stderr]) {
+            const write = stream.write.bind(stream);
+            stream.write = (chunk, ...rest) =>
+              write(String(chunk).replace(/^(?=.)/gm, `[pid ${process.pid}] `), ...rest);
+          }
           EOF
           export NODE_OPTIONS="$NODE_OPTIONS --require $RUNNER_TEMP/pid-prefix.js"
-          stderr_log="$RUNNER_TEMP/pyright-stderr.log"
-          mem_log="$RUNNER_TEMP/pyright-memory.log"
           echo "runner memory: $(free -m | awk '/^Mem:/{print $2}') MB, swap: $(free -m | awk '/^Swap:/{print $2}') MB"
+          # One sample a second: runner used memory and swap, then pid:RSS of each Node process (MB).
           (
             while :; do
               echo "$(free -m | awk '/^Mem:/{print $3}') $(free -m | awk '/^Swap:/{print $3}')" \
                 "$(ps -eo pid=,rss=,comm= | awk '$3 ~ /node/ {printf "%s:%d ", $1, $2 / 1024}')"
-              sleep 2
+              sleep 1
             done
-          ) > "$mem_log" &
+          ) > "$RUNNER_TEMP/pyright-memory.log" &
           sampler=$!
           status=0
-          make typecheck-changed 2> "$stderr_log" || status=$?
+          make typecheck-changed 2> "$RUNNER_TEMP/pyright-stderr.log" | tee "$RUNNER_TEMP/pyright-stdout.log" || status=$?
           kill "$sampler"
-          echo "::group::pyright stderr"
-          cat "$stderr_log"
-          echo "::endgroup::"
-          echo "::group::pyright memory measurement"
-          echo "cache flushes per Node process:"
-          grep -oE '^\[pid [0-9]+\] Emptying type cache' "$stderr_log" | sort | uniq -c || true
-          echo "peak used heap per Node process (MB):"
-          awk '/Heap stats/ { match($0, /used_heap_size=[0-9]+/); v = substr($0, RSTART + 15, RLENGTH - 15) + 0;
-                p = $2; sub(/]/, "", p); if (v > m[p]) m[p] = v } END { for (p in m) print "pid", p, m[p] }' "$stderr_log"
-          echo "peak runner memory used, peak swap used, peak RSS per Node process (MB):"
-          awk '{ if ($1 > mu) mu = $1; if ($2 > ms) ms = $2;
-                for (i = 3; i <= NF; i++) { split($i, a, ":"); if (a[2] + 0 > r[a[1]]) r[a[1]] = a[2] + 0 } }
-               END { print "used", mu, "swap", ms; for (p in r) print "pid", p, r[p] }' "$mem_log"
-          echo "::endgroup::"
           exit "$status"
+
+      # MEASUREMENT for #15632, not for merge: runs after a stalled step too.
+      - name: Report pyright cache flushes and memory
+        if: ${{ !cancelled() && (steps.pyright.outcome == 'success' || steps.pyright.outcome == 'failure') }}
+        run: |
+          echo "::group::pyright stderr"
+          cat "$RUNNER_TEMP/pyright-stderr.log"
+          echo "::endgroup::"
+          # Heap stats are logged at most once a second, and memory sampled once a second, so
+          # every peak below is a sampled peak.
+          cat "$RUNNER_TEMP/pyright-stdout.log" "$RUNNER_TEMP/pyright-stderr.log" > "$RUNNER_TEMP/pyright-all.log"
+          echo "per Node process: cache flushes, sampled peak used heap (MB), sampled peak RSS (MB)"
+          awk 'FILENAME == ARGV[1] {
+                 for (i = 3; i <= NF; i++) { split($i, a, ":"); seen[a[1]] = 1; if (a[2] + 0 > rss[a[1]]) rss[a[1]] = a[2] + 0 }
+                 if ($1 > used) used = $1; if ($2 > swap) swap = $2; next
+               }
+               /^\[pid [0-9]+\] / {
+                 p = $2; sub(/]/, "", p); seen[p] = 1
+                 if (/Emptying type cache/) flushes[p]++
+                 if (/Heap stats/) { match($0, /used_heap_size=[0-9]+/); v = substr($0, RSTART + 15, RLENGTH - 15) + 0; if (v > heap[p]) heap[p] = v }
+               }
+               END {
+                 for (p in seen) printf "pid %s: %d flushes, heap %d MB, RSS %d MB\n", p, flushes[p], heap[p], rss[p]
+                 printf "runner: sampled peak used %d MB, sampled peak swap %d MB\n", used, swap
+               }' "$RUNNER_TEMP/pyright-memory.log" "$RUNNER_TEMP/pyright-all.log"
 
       # Run inside `quality checks`, which finishes several minutes before the test/coverage critical path.
       - name: Check public API compatibility with the latest release
