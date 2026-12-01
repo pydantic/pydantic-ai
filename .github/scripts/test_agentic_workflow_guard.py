@@ -825,11 +825,6 @@ def test_compiled_runner_contract_accepts_the_public_engine(tmp_path: Path):
     ('old', 'new'),
     [
         pytest.param(_ENGINE_INSTALL_STEP, '', id='no-locked-install'),
-        pytest.param(
-            _ENGINE_INSTALL_STEP,
-            '\n      - run: python3 -m pip install --quiet requests\n' + _ENGINE_INSTALL_STEP,
-            id='earlier-install',
-        ),
         pytest.param('lock_version=0.76.0', 'lock_version=0.77.0', id='by-name-branch'),
         pytest.param('--require-hashes ', '', id='no-hashes'),
         pytest.param(' --only-binary :all:', '', id='sdists'),
@@ -860,9 +855,62 @@ def test_engine_runtime_lock_requires_the_locked_install_first(tmp_path: Path, o
     ],
 )
 def test_engine_runtime_lock_fails_a_step_it_cannot_tokenize(tmp_path: Path, old: str, new: str):
-    """`shell_commands` reads an untokenizable script as no commands, which could hide an install."""
+    """`shell_commands` reads an untokenizable script as no commands."""
     lock = _write(tmp_path / 'w.lock.yml', _PUBLIC_ENGINE_LOCK.replace(old, new))
     assert [violation.check for violation in check_engine_runtime_lock(lock)] == ['engine-runtime-lock']
+
+
+@pytest.mark.parametrize(
+    ('command', 'installs'),
+    [
+        pytest.param('pip install requests', True, id='pip'),
+        pytest.param('pip3 install requests', True, id='pip3'),
+        pytest.param('pip3.12 install requests', True, id='pip3.12'),
+        pytest.param('"$HOME/venv/bin/pip" install requests', True, id='pip-path'),
+        pytest.param('pip -q --cache-dir /tmp/cache install requests', True, id='pip-flags'),
+        pytest.param('python -m pip install requests', True, id='python-m-pip'),
+        pytest.param('python3.12 -P -m pip --quiet install requests', True, id='python-m-pip-flags'),
+        pytest.param('python3 -mpip install requests', True, id='python-mpip'),
+        pytest.param('uv pip install requests', True, id='uv-pip'),
+        pytest.param('uv --quiet pip --no-progress install requests', True, id='uv-pip-flags'),
+        pytest.param('uv tool install ruff', True, id='uv-tool'),
+        pytest.param('uv --quiet tool --no-progress install ruff', True, id='uv-tool-flags'),
+        pytest.param('pipx install ruff', True, id='pipx'),
+        pytest.param('pipx --quiet install ruff', True, id='pipx-flags'),
+        pytest.param('python3 -m pip --version', False, id='pip-version'),
+        pytest.param('uv tool list', False, id='uv-tool-list'),
+        pytest.param('bash tools.sh install', False, id='other-install'),
+    ],
+)
+def test_engine_runtime_lock_counts_every_install_form(tmp_path: Path, command: str, installs: bool):
+    """A step before the locked install may not install a package, whichever installer it runs."""
+    lock = _write(
+        tmp_path / 'w.lock.yml',
+        _PUBLIC_ENGINE_LOCK.replace(
+            _ENGINE_INSTALL_STEP, f'\n      - run: |\n          {command}\n{_ENGINE_INSTALL_STEP}'
+        ),
+    )
+    assert bool(check_engine_runtime_lock(lock)) == installs
+
+
+@pytest.mark.parametrize(
+    ('job', 'step', 'accepted'),
+    [
+        pytest.param('0.76.0', '0.77.0', False, id='step-differs'),
+        pytest.param('0.76.0', "''", False, id='step-empty'),
+        pytest.param('0.77.0', '0.76.0', True, id='step-matches'),
+    ],
+)
+def test_engine_runtime_lock_reads_the_step_environment(tmp_path: Path, job: str, step: str, accepted: bool):
+    """The preinstall step's own `GH_AW_ENGINE_VERSION` takes precedence over the job's."""
+    lock = _write(
+        tmp_path / 'w.lock.yml',
+        _PUBLIC_ENGINE_LOCK.replace("GH_AW_ENGINE_VERSION: '0.76.0'", f"GH_AW_ENGINE_VERSION: '{job}'").replace(
+            '      - name: Preinstall Pydantic AI coder agent\n',
+            f'      - name: Preinstall Pydantic AI coder agent\n        env:\n          GH_AW_ENGINE_VERSION: {step}\n',
+        ),
+    )
+    assert (check_engine_runtime_lock(lock) == []) == accepted
 
 
 def test_compiled_runner_contract_rejects_the_clai2_command(tmp_path: Path):

@@ -154,9 +154,12 @@ ENGINE_RUNTIME_INSTALL = [
     *('--require-hashes', '--no-deps', '--only-binary', ':all:', '-r', '$lock'),
 ]
 ENGINE_RUNTIME_FETCH = ['python3', '-P', '-', '$lock', '$lock_blob', '$lock_sha256', '<<PYTHON']
-# The step's shell assignments that name the lock. It installs the lock only when the job's
+# The step's shell assignments that name the lock. It installs the lock only when the step's
 # `GH_AW_ENGINE_VERSION` equals `lock_version`; otherwise the same step installs the runtime by name.
 ENGINE_RUNTIME_VALUES = {'lock_version': r'\d+\.\d+\.\d+', 'lock_blob': '[0-9a-f]{40}', 'lock_sha256': '[0-9a-f]{64}'}
+# The program or module of a package install: pip under any name, `-m pip`, `uv pip` or pipx. `uv tool`
+# is the other form. Flags may stand anywhere in the command.
+PACKAGE_INSTALLER = re.compile(r'(?:-m)?pip[\d.]*|pipx')
 
 NEEDS_REFERENCE = re.compile(r'\bneeds\.([A-Za-z_][A-Za-z0-9_-]*)')
 EXPRESSION_BLOCK = re.compile(r'\$\{\{(.*?)\}\}', re.DOTALL)
@@ -788,24 +791,24 @@ def check_daily_aic_guardrail(lock: Path) -> list[Violation]:
 def check_engine_runtime_lock(lock: Path) -> list[Violation]:
     """The agent job's first package install must install the imported engine definition's runtime lock.
 
-    `shell_commands` reads a script it cannot tokenize as no commands, which could hide an install,
-    so such a step before the first install fails the check.
+    A step before the first install that `shell_commands` cannot tokenize fails the check.
     """
     workflow = _as_mapping(yaml.safe_load(lock.read_text(encoding='utf-8')))
     agent = _as_mapping(_as_mapping(workflow.get('jobs')).get('agent'))
-    steps = agent.get('steps')
-    runs = [
-        run
-        for raw_step in (steps if _is_object_sequence(steps) else ())
-        for run in [_as_mapping(raw_step).get('run')]
-        if isinstance(run, str) and run.strip()
-    ]
-    for commands in map(shell_commands, runs):
+    raw_steps = agent.get('steps')
+    for step in map(_as_mapping, raw_steps if _is_object_sequence(raw_steps) else ()):
+        run = step.get('run')
+        if not isinstance(run, str) or not run.strip():
+            continue
+        commands = shell_commands(run)
         installs = [
             index
             for index, command in enumerate(commands)
+            for names in [[token.rpartition('/')[2] for token in command]]
             if any(
-                token in {'pip', 'pip3'} and command[i + 1 : i + 2] == ['install'] for i, token in enumerate(command)
+                'install' in command[i + 1 :]
+                and (PACKAGE_INSTALLER.fullmatch(name) or (name == 'tool' and 'uv' in names[:i]))
+                for i, name in enumerate(names)
             )
         ]
         if commands and not installs:
@@ -814,6 +817,8 @@ def check_engine_runtime_lock(lock: Path) -> list[Violation]:
             name: [command[0].removeprefix(f'{name}=') for command in commands if command[0].startswith(f'{name}=')]
             for name in ENGINE_RUNTIME_VALUES
         }
+        # A step's own `env` takes precedence over the job's.
+        environment = {**_as_mapping(agent.get('env')), **_as_mapping(step.get('env'))}
         if (
             installs
             and commands[installs[0]] == ENGINE_RUNTIME_INSTALL
@@ -822,7 +827,7 @@ def check_engine_runtime_lock(lock: Path) -> list[Violation]:
                 len(found) == 1 and re.fullmatch(ENGINE_RUNTIME_VALUES[name], found[0])
                 for name, found in values.items()
             )
-            and values['lock_version'] == [str(_as_mapping(agent.get('env')).get('GH_AW_ENGINE_VERSION'))]
+            and values['lock_version'] == [str(environment.get('GH_AW_ENGINE_VERSION'))]
         ):
             return []
         break
@@ -833,8 +838,9 @@ def check_engine_runtime_lock(lock: Path) -> list[Violation]:
             'The agent job must first install the hash-locked runtime of the engine definition '
             "`shared/engine-zai.md` imports, with `--require-hashes --no-deps`, wheels only. The definition's "
             '`Preinstall Pydantic AI coder agent` step installs the lock its `lock_blob` and `lock_sha256` name '
-            "only when `engine.version` in `shared/engine-zai.md` equals the step's `lock_version`. Import a revision "
-            'of `src/pydantic_ai_harness/gh-aw/pydantic.md` whose `lock_version` is that version, and recompile. '
+            "only when the step's `GH_AW_ENGINE_VERSION`, the `engine.version` in `shared/engine-zai.md`, equals its "
+            '`lock_version`. Import a revision of `src/pydantic_ai_harness/gh-aw/pydantic.md` whose `lock_version` is '
+            'that version, and recompile. '
             'A step before that install that the guard cannot tokenize also fails this check.',
         )
     ]
