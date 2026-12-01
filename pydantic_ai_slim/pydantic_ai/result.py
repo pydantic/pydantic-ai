@@ -22,6 +22,7 @@ from ._output import (
     OutputSchema,
     OutputValidator,
     OutputValidatorFunc,
+    TextFunctionOutputProcessor,
     TextOutputSchema,
     are_tool_call_args_cut_off,
     incomplete_tool_call_message,
@@ -373,7 +374,14 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         elif text_processor := self._output_schema.text_processor:
             return await self._validate_text_output(
                 text_processor,
-                _output_text(message),
+                # `run_stream()` can't retry, so a transcript joins only text that is itself the output, not text that a
+                # schema or a `TextOutput` function parses.
+                _output_text(
+                    message,
+                    include_speech=not isinstance(
+                        text_processor, BaseObjectOutputProcessor | TextFunctionOutputProcessor
+                    ),
+                ),
                 # Only text parsed against a schema, as for `NativeOutput` and `PromptedOutput`, names the limit.
                 cut_off=message.finish_reason == 'length' and isinstance(text_processor, BaseObjectOutputProcessor),
                 allow_partial=allow_partial,
@@ -1452,12 +1460,12 @@ def _get_deferred_tool_requests(
     return DeferredToolRequests(calls=calls, approvals=approvals)
 
 
-def _output_text(message: _messages.ModelResponse) -> str:
+def _output_text(message: _messages.ModelResponse, *, include_speech: bool) -> str:
     """The text of a streamed response that `AgentStream.validate_response_output` validates as output."""
     text = ''
     text_before_native_tool_call = ''
     for part in message.parts:
-        if isinstance(part, _messages.TextPart):
+        if isinstance(part, _messages.TextPart) or (include_speech and isinstance(part, _messages.SpeechPart)):
             text += part.content
         elif isinstance(part, _messages.NativeToolCallPart):
             # Text parts before a built-in tool call are essentially thoughts,

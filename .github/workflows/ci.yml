@@ -319,6 +319,7 @@ jobs:
           .github/scripts/test_gh_aw_engine_pin_bump.py
           .github/scripts/test_clai2_web_bundle.py
           .github/scripts/test_release_path_caches.py
+          .github/scripts/test_write_permission_caches.py
           .github/scripts/test_shard_durations.py
           .github/scripts/test_ci_matrix.py
           scripts/test_gather_pydantic_ai_review_context.py
@@ -550,12 +551,29 @@ jobs:
         run: |
           # Exclude the tag being built: once its GitHub release exists, `gh release view`
           # would otherwise compare the release to itself and make this gate a no-op.
-          # Take the highest version, not the newest: a V1 maintenance release can be published last.
-          release_tag=$(gh release list --repo pydantic/pydantic-ai --limit 20 \
+          # Try the highest versions first, not the newest: a V1 maintenance release can be published last.
+          candidates=$(gh release list --repo pydantic/pydantic-ai --limit 1000 \
             --exclude-drafts --exclude-pre-releases --json tagName \
             | jq -r --arg current "$GITHUB_REF_NAME" \
               'map(select(.tagName != $current and (.tagName | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))))
-               | max_by(.tagName | ltrimstr("v") | split(".") | map(tonumber)).tagName // empty')
+               | sort_by(.tagName | ltrimstr("v") | split(".") | map(tonumber)) | reverse | .[].tagName')
+          # Compare against the highest release this commit contains. A release tagged at main's head is
+          # not in a branch cut before it, or in an older main commit re-run afterwards, and comparing
+          # those against it reports everything it added as removed. The shallow checkout lacks the
+          # history to answer that, so fetch just the commits (no trees or blobs) into a separate bare
+          # repository. Fetching them into the checkout would make it a partial clone, and the tag's
+          # trees that `check_api_compatibility.py` reads would then arrive one lazy fetch at a time.
+          ancestry="$RUNNER_TEMP/release-ancestry"
+          git init --quiet --bare "$ancestry"
+          git -C "$ancestry" fetch --quiet --filter=tree:0 --no-tags \
+            "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA" 'refs/tags/v*:refs/tags/v*'
+          release_tag=
+          for tag in $candidates; do
+            if git -C "$ancestry" merge-base --is-ancestor "$tag" "$GITHUB_SHA"; then
+              release_tag=$tag
+              break
+            fi
+          done
           if [ -z "$release_tag" ]; then
             echo '::error::Could not find a prior stable release for the API compatibility baseline.'
             exit 1
@@ -602,25 +620,24 @@ jobs:
       - name: Import the gh-aw shim on the pinned engine runtime
         if: ${{ !cancelled() }}
         run: |
-          version=$(yq --front-matter=extract '.engine.version' .github/workflows/shared/engine-zai.md)
-          # The step of `shared/engine-zai.md` that installs the runtime before the engine, from this
-          # checkout's lock rather than the default branch's.
+          # The workflows install the lock of the definition revision `shared/engine-zai.md` imports,
+          # which can be older than this checkout's.
+          revision=$(grep -oP '^  - pydantic/pydantic-ai/src/pydantic_ai_harness/gh-aw/pydantic\.md@\K[0-9a-f]{40}$' \
+            .github/workflows/shared/engine-zai.md)
+          git fetch --quiet --depth=1 origin "$revision"
+          git show "$revision:src/pydantic_ai_harness/gh-aw/requirements.txt" > "$RUNNER_TEMP/pydantic-ai-engine-requirements.txt"
+          # The install of that definition's "Preinstall Pydantic AI coder agent" step.
           python3 -P -m pip install --quiet --user --disable-pip-version-check \
-            --require-hashes --no-deps --only-binary :all: -r .github/workflows/shared/engine-zai-requirements.txt
+            --require-hashes --no-deps --only-binary :all: -r "$RUNNER_TEMP/pydantic-ai-engine-requirements.txt"
           # `install-sandbox-tools.sh` exposes this binary inside the agent sandbox.
           "$HOME/.local/bin/rg" --version
-          # Copied from the "Preinstall Pydantic AI coder agent" step of the engine definition revision
-          # `shared/engine-zai.md` imports, with the Logfire install that the workflows' OTLP endpoint
-          # turns on. Update it when that import changes. `--no-index` fails it when the lock above
-          # leaves out a package it would install.
-          python3 -P -m pip install --quiet --user --disable-pip-version-check --no-index \
-            "pydantic-ai-harness[coder]==$version" "pydantic-ai-pax==$version" \
-            "pydantic-ai-slim[anthropic,openai,mcp,spec]>=2.59.0" "cryptography>=48.0.1" "logfire>=4.39.0"
           bash .github/scripts/stage-gh-aw-agent.sh
           # The engine then imports the agent module `PAI_AGENT` names, with the environment
           # `shared/engine-zai.md` gives it: `PAI_OTEL_EXPORT_PATH` makes the import instrument HTTPX and MCP.
           PYTHONPATH=/tmp/gh-aw/workflow-python PAI_OTEL_EXPORT_PATH=/tmp/gh-aw/pydantic-ai-private-otel.jsonl \
             python3 -P -c 'import pydantic_ai_gh_aw_shim.agent'
+          # With `PAI_OTEL_EXPORT_PATH` set, the engine wrapper exports its spans through this module.
+          python3 -P -c 'import opentelemetry.exporter.otlp.json.file'
 
   # Fails when a change makes a function's cognitive complexity exceed the limit, or grow while above it.
   complexity:
