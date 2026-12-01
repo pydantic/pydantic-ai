@@ -203,5 +203,6 @@ def _catalog_entry(tool_def: ToolDefinition) -> dict[str, Any]:
     entry: dict[str, Any] = {'name': tool_def.name}
     if tool_def.description:
         entry['description'] = tool_def.description
-    entry['input_schema'] = tool_def.parameters_json_schema
+    # Sorted, so the same server's catalog reads the same whichever version of its library built the schema.
+    entry['input_schema'] = json.loads(json.dumps(tool_def.parameters_json_schema, sort_keys=True))
     return entry

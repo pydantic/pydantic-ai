@@ -1003,3 +1003,39 @@ class TestPermissionsTelemetry:
             ('allow', 'approved'),
             ('allow', 'remembered'),
         ]
+
+
+async def test_a_deny_rule_for_an_mcp_servers_tool_applies_behind_the_bridge() -> None:
+    """A server at `'none'` is called through one bridge tool, and a rule keyed on its tool's own name still denies it."""
+    fastmcp = pytest.importorskip('fastmcp')
+    from pydantic_ai.capabilities import MCP
+
+    server = fastmcp.FastMCP('docs-server')
+
+    @server.tool
+    def delete_all() -> str:
+        """Delete everything."""
+        raise AssertionError('denied before it runs')  # pragma: no cover
+
+    agent = Agent(
+        _calls(('docs_call_tool', {'tool_name': 'delete_all', 'args_json': '{}'})),
+        deps_type=type(None),
+        capabilities=[
+            MCP(local=server, id='docs').with_authority('none'),
+            Permissions(rules=[PermissionRule('deny', tools=['delete_all'], reason='No deleting.')]),
+        ],
+    )
+    result = await agent.run('go')
+
+    (bridge_return,) = [
+        part
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert (bridge_return.tool_name, bridge_return.outcome, 'No deleting.' in str(bridge_return.content)) == (
+        'docs_call_tool',
+        'failed',
+        True,
+    )

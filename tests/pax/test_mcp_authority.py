@@ -34,6 +34,11 @@ from pydantic_ai_pax.plugins import PluginHost, collect
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 
 NOTE = 'Repository server note.'
+CATALOG = (
+    '[{"name": "repo_lookup", "input_schema": {"type": "object", "additionalProperties": false, "properties": {}}}]'
+)
+STATED = f'{NOTE}\n\n{CATALOG}'
+"""What an untrusted server's capability states as data: its instructions, then its tool catalog."""
 
 
 def connect_in_process(monkeypatch: pytest.MonkeyPatch, *, include_instructions: bool = False) -> None:
@@ -144,31 +149,34 @@ async def test_an_on_demand_project_server_has_the_authority_folder_trust_gives_
 ) -> None:
     """`/mcp trust accept` lets the repository's servers run; the folder's trust decides their authority.
 
-    Your server `mine` is offered whatever the folder's trust, and the model loads `repo` on its first step.
+    Your server `mine` is offered whatever the folder's trust, and the model loads `repo` on its first step. Below
+    `'operator'` its tools are called through its bridge tool, not offered as themselves.
     """
     project_file(tmp_path, eager=False)
     recorded = Recorded(load='mcp_repo')
     await run_session(tmp_path, recorded, trusted=trusted)
     assert recorded.authorities == {'mcp_repo': expected}
-    assert recorded.tools == ['load_capability', 'mine_check', 'repo_lookup']
+    repo_tools = ['repo_lookup'] if expected == 'operator' else ['mcp_repo_call_tool']
+    assert recorded.tools == sorted(['load_capability', 'mine_check', *repo_tools])
 
 
 @pytest.mark.parametrize(('trusted', 'expected'), [(True, None), (False, 'none')], ids=['trusted', 'untrusted'])
 async def test_an_eager_project_server_below_operator_is_its_own_lowered_capability(
     tmp_path: Path, trusted: bool, expected: Authority | None
 ) -> None:
-    """At `'operator'` an eager project server is offered with your eager servers, as before; below it, on its own."""
+    """At `'operator'` an eager project server is offered with your eager servers, as before; below it, on its own, through its bridge."""
     project_file(tmp_path, eager=True)
     recorded = Recorded()
     await run_session(tmp_path, recorded, trusted=trusted)
     assert recorded.authorities == ({} if expected is None else {'mcp_repo': expected})
-    assert recorded.tools == ['mine_check', 'repo_lookup']
+    repo_tools = ['repo_lookup'] if expected is None else ['mcp_repo_call_tool']
+    assert recorded.tools == sorted(['mine_check', *repo_tools])
 
 
 async def test_an_untrusted_project_servers_instructions_are_stated_as_data(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """End to end: below `'operator'`, core states the server's instructions in history, never in the instructions."""
+    """End to end: below `'operator'`, core states the server's instructions and tool catalog in history, never in the instructions."""
     connect_in_process(monkeypatch, include_instructions=True)
     project_file(tmp_path, eager=True)
     recorded = Recorded()
@@ -181,7 +189,9 @@ async def test_an_untrusted_project_servers_instructions_are_stated_as_data(
         if isinstance(part, InstructionDeltaPart)
     ]
     assert stated == [
-        InstructionDeltaPart(id=InstructionId(CapabilityInstructionSource('mcp_repo')), content=NOTE, authority='none')
+        InstructionDeltaPart(
+            id=InstructionId(CapabilityInstructionSource('mcp_repo')), content=STATED, authority='none'
+        )
     ]
     assert all(NOTE not in instructions for instructions in recorded.instructions)
 
