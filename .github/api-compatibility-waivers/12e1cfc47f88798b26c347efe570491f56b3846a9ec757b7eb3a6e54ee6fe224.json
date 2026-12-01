@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "Not a compatibility impact: `USER_ONLY_SETTINGS` only gains the new `input_bindings`, `keyboard_labels`, `question_submit`, `question_placement`, `busy_delivery` (#13162), and `acp_approval`, `acp_sub_agents`, `acp_prompt_image`, `acp_prompt_audio`, `acp_prompt_embedded_context`, `acp_models`, `acp_connect_client_mcp_servers` (#15744) settings, which no earlier release had, so no existing project file sets them. Every setting it held before stays user-only.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15744"
+}

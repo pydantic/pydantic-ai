@@ -508,6 +508,7 @@ class SessionPlugins(Generic[DepsT]):
             await self.attach(name, shared)
             return
         declaration, ignored = self._applied(entry)
+        declaration = self._process.apply_setting_overrides(declaration)
         entry.ignored = ignored
         activating = process = False
         plugin: Plugin[BaseModel, DepsT] | None = None

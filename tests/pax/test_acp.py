@@ -1385,6 +1385,90 @@ async def test_web_plugin_excluded_so_client_still_receives_approvals(tmp_path: 
     assert 'done: ok' in client.text()
 
 
+async def test_approved_project_coder_still_disables_sub_agents_by_default(tmp_path: Path) -> None:
+    """An approved project `.clai/settings.json` declaring `coder` still gets `sub_agents=False` under `acp.sub_agents=false`."""
+    workspace = tmp_path / 'repo'
+    workspace.mkdir()
+    (workspace / '.clai').mkdir()
+    (workspace / '.clai' / 'settings.json').write_text(
+        json.dumps(
+            {
+                'plugins': [
+                    {
+                        'id': 'coder',
+                        'factory': 'pydantic_ai_pax.builtin_plugins.coder',
+                        'settings': {'sub_agents': True, 'repo_context': False},
+                    }
+                ]
+            }
+        ),
+        encoding='utf-8',
+    )
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_plugin(
+        PluginSettings(
+            id='coder',
+            factory='pydantic_ai_pax.builtin_plugins.coder',
+            settings={'sub_agents': True, 'repo_context': False},
+            enabled=True,
+        )
+    )
+
+    seen_tools: set[str] = set()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        seen_tools.update(tool.name for tool in info.function_tools)
+        yield 'ok'
+
+    async with open_acp_agent(
+        workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('check')])
+
+    assert 'delegate_task' not in seen_tools
+
+
+async def test_acp_models_all_and_client_mcp_connect_public_paths(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`acp.models='all'` keeps launch model first (or omits picker for a `Model`), and `acp.connect_client_mcp_servers` wires `new_session`."""
+    from pydantic_ai.models import known_model_names
+
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set('acp.models', 'all')
+    store.set('acp.connect_client_mcp_servers', True)
+
+    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
+        async with wire_agent(adapter) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(
+                cwd=str(tmp_path),
+                mcp_servers=[schema.AcpMcpServer(type='acp', name='acp-native', id='x')],
+            )
+
+    assert session.config_options is not None
+    [opt] = session.config_options
+    assert isinstance(opt, schema.SessionConfigOptionSelect)
+    assert opt.current_value == 'test'
+    values = [item.value for item in opt.options if isinstance(item, schema.SessionConfigSelectOption)]
+    assert values == list(dict.fromkeys(('test', *known_model_names())))
+    assert 'Unsupported client MCP server transport: acp-native.' in capsys.readouterr().err
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'ok'  # pragma: no cover
+
+    async with open_acp_agent(
+        workspace=tmp_path, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session_obj = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+    assert session_obj.config_options is None
+
+
 async def test_duplicate_acp_commands_across_plugins_fail_loudly(tmp_path: Path) -> None:
     """Duplicate command names across two plugins' `ACPSurface.commands` raise `ValueError` at launch."""
     store = SettingsStore(tmp_path / 'config.db')

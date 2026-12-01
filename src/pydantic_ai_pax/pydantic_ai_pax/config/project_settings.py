@@ -176,20 +176,6 @@ def with_current_approvals(project: ProjectSettings, *, store: SettingsStore | N
     )
 
 
-# Explicit ACP user-only fields kept separate from `USER_ONLY_SETTINGS` to preserve its v2.77.0 API baseline.
-PROJECT_USER_ONLY_SETTINGS: frozenset[str] = USER_ONLY_SETTINGS | frozenset(
-    {
-        'acp_approval',
-        'acp_sub_agents',
-        'acp_prompt_image',
-        'acp_prompt_audio',
-        'acp_prompt_embedded_context',
-        'acp_models',
-        'acp_connect_client_mcp_servers',
-    }
-)
-
-
 def load_project_settings(workspace: Path, *, store: SettingsStore | None = None) -> ProjectSettings:
     """Read and validate the project file for `workspace`.
 
@@ -208,7 +194,7 @@ def load_project_settings(workspace: Path, *, store: SettingsStore | None = None
             raise ValueError(
                 f'declare hooks with the `hooks` key, not as a plugin ({PROJECT_HOOKS} or {HOOKS_FACTORY})'
             )
-        for name in sorted(PROJECT_USER_ONLY_SETTINGS):
+        for name in sorted(USER_ONLY_SETTINGS):
             if name in raw:
                 raise ValueError(f'`{name}` is user-only and cannot be set in a project file')
         overrides = {SETTING_KEYS[name]: value for name, value in raw.items() if name in SETTING_KEYS}

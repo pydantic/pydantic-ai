@@ -33,13 +33,13 @@ from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import (
     SETTING_FIELDS,
     SETTING_KEYS,
+    USER_ONLY_SETTINGS,
     PluginSettings,
     Settings,
     resolve_settings,
 )
 from pydantic_ai_pax.config.project_settings import (
     PROJECT_FILE,
-    PROJECT_USER_ONLY_SETTINGS,
     SAFE_PROJECT_KEYS,
     ProjectSettings,
     find_project_file,
@@ -378,14 +378,14 @@ async def test_a_plugin_approval_saved_without_its_contents_is_asked_again(
     assert ran(tmp_path) == ['trusted']
 
 
-@pytest.mark.parametrize('field', sorted(PROJECT_USER_ONLY_SETTINGS))
+@pytest.mark.parametrize('field', sorted(USER_ONLY_SETTINGS))
 def test_user_only_settings_cannot_be_set_in_a_project_file(tmp_path: Path, field: str) -> None:
     write(tmp_path, {field: ['/']})
     with pytest.raises(ValueError, match=rf'`{field}` is user-only and cannot be set in a project file'):
         load_project_settings(tmp_path)
 
 
-USER_ONLY = {SETTING_KEYS[name] for name in PROJECT_USER_ONLY_SETTINGS}
+USER_ONLY = {SETTING_KEYS[name] for name in USER_ONLY_SETTINGS}
 """Rejected in a project file outright."""
 APPROVED_ONLY: dict[str, JsonValue] = {
     'model': 'test:project',
