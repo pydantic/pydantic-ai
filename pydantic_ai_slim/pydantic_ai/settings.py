@@ -612,6 +612,7 @@ class ModelSettings(TypedDict, total=False):
     * Anthropic
     * Google
     * Groq
+    * Mistral
     * Bedrock
     * Cerebras
     * Crusoe
