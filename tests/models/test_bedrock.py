@@ -8481,18 +8481,29 @@ async def test_bedrock_zai_native_output(allow_model_requests: None, bedrock_pro
 async def test_bedrock_ergo_native_output(allow_model_requests: None, bedrock_provider: BedrockProvider) -> None:
     class Answer(BaseModel):
         code: str
+        count: int = Field(ge=0, le=8, multiple_of=2)
+        codes: list[str] = Field(max_length=2)
 
     model = BedrockConverseModel('global.amazon.ergo-1.0', provider=bedrock_provider)
     agent = Agent(model, output_type=NativeOutput(Answer))
     with _capture_bedrock_request_bodies(model, 'Converse') as sent_requests:
-        result = await agent.run('Return the code ERGO-842.')
+        result = await agent.run('Return code ERGO-842, count 4, and a list of codes containing only ERGO.')
 
-    assert result.output == Answer(code='ERGO-842')
+    assert result.output == Answer(code='ERGO-842', count=4, codes=['ERGO'])
     [sent] = sent_requests
     text_format = sent['outputConfig']['textFormat']
     assert text_format['type'] == 'json_schema'
     assert json.loads(text_format['structure']['jsonSchema']['schema']) == snapshot(
-        {'properties': {'code': {'type': 'string'}}, 'required': ['code'], 'title': 'Answer', 'type': 'object'}
+        {
+            'properties': {
+                'code': {'type': 'string'},
+                'count': {'maximum': 8, 'minimum': 0, 'multipleOf': 2, 'type': 'integer'},
+                'codes': {'items': {'type': 'string'}, 'maxItems': 2, 'type': 'array'},
+            },
+            'required': ['code', 'count', 'codes'],
+            'title': 'Answer',
+            'type': 'object',
+        }
     )
 
 
