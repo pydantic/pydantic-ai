@@ -1113,14 +1113,17 @@ def get_first_param_type(callable_obj: Callable[..., Any]) -> Any | None:
     return type_hints.get(first_param_name)
 
 
-def get_function_type_hints(func: Any, *, include_keys: set[str] | None = None) -> dict[str, Any]:
+def get_function_type_hints(
+    func: Any, *, include_keys: set[str] | None = None, globalns: dict[str, object] | None = None
+) -> dict[str, Any]:
     """Resolve type hints for a function, including forward references.
 
     Wraps `pydantic._internal._typing_extra.get_function_type_hints` so callers
     don't need to import Pydantic internals directly. With `include_keys`, only
-    those annotations are resolved.
+    those annotations are resolved. With `globalns`, names resolve in that namespace
+    instead of the function's module.
     """
-    return _typing_extra.get_function_type_hints(func, include_keys=include_keys)
+    return _typing_extra.get_function_type_hints(func, include_keys=include_keys, globalns=globalns)
 
 
 def _update_mapped_json_schema_refs(s: dict[str, Any] | bool, name_mapping: dict[str, str]) -> None:
@@ -1224,15 +1227,21 @@ def _rename_shared_defs_with_renamed_refs(
 
 
 _MARKDOWN_FENCES_PATTERN = re.compile(r'```(?:\w+)?\r?\n(\{.*?\})\s*(?:\r?\n?```|\Z)', flags=re.DOTALL)
+_MARKDOWN_FENCE_OPENING_PATTERN = re.compile(r'```(?:\w+)?\r?\n\{')
 
 
 def strip_markdown_fences(text: str) -> str:
     if text.startswith('{'):
         return text
 
-    match = re.search(_MARKDOWN_FENCES_PATTERN, text)
-    if match:
-        return match.group(1)
+    # A search with the full pattern would scan to the end of the text from every opening that has no closing, which
+    # takes quadratic time. Matching at the first opening alone is linear and finds the same: whether a `}` ends the
+    # JSON doesn't depend on the opening, so any `}` that ends a later opening's JSON ends the first one's too.
+    opening = _MARKDOWN_FENCE_OPENING_PATTERN.search(text)
+    if opening:
+        match = _MARKDOWN_FENCES_PATTERN.match(text, opening.start())
+        if match:
+            return match.group(1)
 
     return text
 

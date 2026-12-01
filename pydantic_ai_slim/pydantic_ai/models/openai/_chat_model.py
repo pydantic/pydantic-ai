@@ -41,7 +41,6 @@ from pydantic import JsonValue, ValidationError
 from ... import _utils, usage
 from ..._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, TEXT_DOCUMENT_MEDIA_TYPES
 from ..._http import to_httpx2_timeout
-from ..._output import DEFAULT_OUTPUT_TOOL_NAME
 from ..._run_context import RunContext
 from ..._thinking_part import render_replayed_thinking
 from ..._utils import (
@@ -84,7 +83,7 @@ from ...messages import (
     VideoUrl,
 )
 from ...native_tools import SUPPORTED_NATIVE_TOOLS, AbstractNativeTool, WebSearchTool
-from ...output import OutputObjectDefinition
+from ...output import DEFAULT_OUTPUT_TOOL_NAME, OutputObjectDefinition
 from ...profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ...profiles.openai import OpenAIModelProfile, OpenAISystemPromptRole, validate_openai_profile
 from ...providers import Provider, infer_provider
@@ -407,6 +406,12 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         if not _profile.get('openai_chat_supports_web_search', False):
             new_tools = _profile.get('supported_native_tools', SUPPORTED_NATIVE_TOOLS) - {WebSearchTool}
             _profile = merge_profile(_profile, ModelProfile(supported_native_tools=new_tools))
+        if (provider := self.provider) is not None and (
+            provider.name == 'openai' or is_azure(provider.client, provider.name)
+        ):
+            # The OpenAI profile allows image output for models that generate images through the Responses API's image
+            # generation tool, which OpenAI's Chat Completions doesn't offer.
+            _profile = merge_profile(_profile, ModelProfile(supports_image_output=False))
         return cast(OpenAIModelProfile, _profile)
 
     def prepare_request(

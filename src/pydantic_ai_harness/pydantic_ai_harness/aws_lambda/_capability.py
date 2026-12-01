@@ -23,7 +23,12 @@ from datetime import timedelta
 from typing import Any, ClassVar
 
 from aws_durable_execution_sdk_python.config import CallbackConfig, Duration, StepConfig
-from aws_durable_execution_sdk_python.exceptions import CallbackError, ExecutionError
+from aws_durable_execution_sdk_python.exceptions import (
+    CallbackError,
+    ExecutionError,
+    NonDeterministicExecutionError,
+    SuspendExecution,
+)
 from pydantic import JsonValue
 from pydantic_core import from_json, to_json
 
@@ -36,6 +41,7 @@ from pydantic_ai.durable_exec import (
     DurableOperationBackend,
     ExternalEventError,
     ExternalEventWaiter,
+    conversation_id_from_run_id,
     external_event_scope,
 )
 from pydantic_ai.exceptions import UserError
@@ -67,7 +73,9 @@ class AWSLambdaDurability(BaseDurabilityCapability[AgentDepsT]):
     `ApprovalRequired`, `CallDeferred`, `ToolFailed`) cross the boundary as values rather than
     exceptions, so approval and deferred-tool flows work inside a durable execution. With a
     `HandleDeferredToolCalls` handler that takes a resume token or harness `AskUser` attached, a call
-    that needs an answer from outside waits on a Lambda callback instead of ending the run.
+    that needs an answer from outside waits on a Lambda callback instead of ending the run. The waits
+    between polls of a background response or a `BatchModelRequests` batch are durable Lambda waits,
+    which suspend the invocation until they're over.
 
     Example:
         ```python {test="skip"}
@@ -100,6 +108,9 @@ class AWSLambdaDurability(BaseDurabilityCapability[AgentDepsT]):
         sequential_tools_in_durable_context=True,
         unsupported_runtime_toolset_kinds=frozenset({'function', 'mcp', 'dynamic'}),
         tool_config_key=_TOOL_CONFIG_KEY,
+        control_flow_error_types=(SuspendExecution,),
+        # Raised by SDK 2.0 and later only; SDK 1.x does not check a replayed step's identity.
+        nondeterminism_error_types=(NonDeterministicExecutionError,),
     )
 
     def __init__(
@@ -133,6 +144,23 @@ class AWSLambdaDurability(BaseDurabilityCapability[AgentDepsT]):
     @property
     def in_durable_context(self) -> bool:
         return in_durable_context()
+
+    async def durable_sleep(self, seconds: float) -> None:
+        """Wait with a durable Lambda wait, which suspends the invocation until it's over.
+
+        Lambda times waits in whole seconds, at least one, so `seconds` is rounded up.
+        """
+        bridge = current_bridge()
+        # Only called in the durable context, which guarantees a bridge.
+        assert bridge is not None
+        await bridge.wait(f'{self.name}__sleep', Duration(seconds=max(1, math.ceil(seconds))))
+
+    def get_default_run_id(self) -> str | None:
+        bridge = current_bridge()
+        return bridge.next_run_id(self.name) if bridge is not None else None
+
+    def get_default_conversation_id(self, run_id: str) -> str | None:
+        return conversation_id_from_run_id(run_id) if self.in_durable_context else None
 
     def get_durable_operation_backend(self) -> DurableOperationBackend[StepConfig | None]:
         return AWSLambdaOperationBackend(
