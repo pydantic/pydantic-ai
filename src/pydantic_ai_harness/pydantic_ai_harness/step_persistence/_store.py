@@ -8,7 +8,6 @@ import os
 import re
 import sqlite3
 import threading
-import weakref
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
@@ -1279,8 +1278,8 @@ class SqliteStepStore:
             resolved = media_store
         self._media_store: MediaStore | None = resolved
         self._media_threshold_bytes = media_threshold_bytes
-        # Per run, the last snapshot's `seq` and weak references to its messages, for `save_snapshot`.
-        self._last_saved: OrderedDict[str, tuple[int, list[weakref.ref[ModelMessage]]]] = OrderedDict()
+        # Per run, the `seq` of the last snapshot saved incrementally, whose references the next may copy.
+        self._last_saved: OrderedDict[str, int] = OrderedDict()
 
     def _open(self) -> sqlite3.Connection:
         if self._connection is not None:
@@ -1495,16 +1494,30 @@ class SqliteStepStore:
         return [_event_from_row(row) for row in rows]
 
     async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
-        """Save `snapshot`, serializing only the messages the run's previous snapshot didn't hold.
+        await self._save(snapshot, 0, 0)
+        # Only an incremental save's snapshot may be built on, as `_save_snapshot_incremental` knows its prefix.
+        self._last_saved.pop(snapshot.run_id, None)
 
-        A leading message that is the same object as the one this store saved at that position of the
-        run's previous snapshot is recorded by copying that snapshot's reference rows, without being
-        serialized again. So pass messages you won't change afterwards, as `StepPersistence` does.
+    async def _save_snapshot_incremental(self, snapshot: ContinuableSnapshot, unchanged_prefix: int) -> None:
+        """Save `snapshot` whose first `unchanged_prefix` messages equal those of the run's previous save.
+
+        `StepPersistence` knows that exactly, and uses this instead of `save_snapshot` so a step serializes
+        only what it added. The prefix is referenced by copying the previous snapshot's reference rows, when
+        this store made that save; otherwise, or when those rows are gone, the full history is stored.
         """
-        shared, parent_seq = self._shared_prefix(snapshot)
+        parent_seq = self._last_saved.get(snapshot.run_id)
+        await self._save(snapshot, unchanged_prefix if parent_seq is not None else 0, parent_seq or 0)
+
+    async def _save(self, snapshot: ContinuableSnapshot, shared: int, parent_seq: int) -> None:
         messages_json = await self._serialize(snapshot.messages[shared:])
         seq = await anyio.to_thread.run_sync(self._sync_save_snapshot, snapshot, messages_json, shared, parent_seq)
-        self._remember_snapshot(snapshot, seq)
+        if seq is None:
+            self._last_saved.pop(snapshot.run_id, None)
+            return
+        self._last_saved[snapshot.run_id] = seq
+        self._last_saved.move_to_end(snapshot.run_id)
+        while len(self._last_saved) > _LAST_SAVED_RUNS:
+            self._last_saved.popitem(last=False)
 
     async def _serialize(self, messages: Sequence[ModelMessage]) -> object:
         messages_json: object = ModelMessagesTypeAdapter.dump_python(messages, mode='json')
@@ -1515,28 +1528,6 @@ class SqliteStepStore:
                 threshold_bytes=self._media_threshold_bytes,
             )
         return messages_json
-
-    def _shared_prefix(self, snapshot: ContinuableSnapshot) -> tuple[int, int]:
-        """The run's last saved snapshot, and how many leading messages are the very objects it holds."""
-        last = self._last_saved.get(snapshot.run_id)
-        if last is None:
-            return 0, 0
-        shared = 0
-        for ref, message in zip(last[1], snapshot.messages):
-            if ref() is not message:
-                break
-            shared += 1
-        return shared, last[0]
-
-    def _remember_snapshot(self, snapshot: ContinuableSnapshot, seq: int | None) -> None:
-        # Weak references, so the cache never keeps a finished run's history alive.
-        if seq is None:
-            self._last_saved.pop(snapshot.run_id, None)
-            return
-        self._last_saved[snapshot.run_id] = (seq, [weakref.ref(message) for message in snapshot.messages])
-        self._last_saved.move_to_end(snapshot.run_id)
-        while len(self._last_saved) > _LAST_SAVED_RUNS:
-            self._last_saved.popitem(last=False)
 
     def _sync_save_snapshot(
         self, snapshot: ContinuableSnapshot, messages_json: object, shared: int, parent_seq: int

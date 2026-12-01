@@ -26,7 +26,7 @@ from pydantic_ai_harness.step_persistence._context import (
 )
 from pydantic_ai_harness.step_persistence._events import SnapshotSavedEvent
 from pydantic_ai_harness.step_persistence._helpers import is_provider_valid
-from pydantic_ai_harness.step_persistence._store import InMemoryStepStore, StepStore
+from pydantic_ai_harness.step_persistence._store import InMemoryStepStore, SqliteStepStore, StepStore
 from pydantic_ai_harness.step_persistence._types import (
     ContinuableSnapshot,
     EventKind,
@@ -155,6 +155,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
     _event_sequence: int = field(default=0, init=False, repr=False)
     _snapshot_sequence: int = field(default=0, init=False, repr=False)
     _last_snapshot_messages: list[ModelMessage] | None = field(default=None, init=False, repr=False)
+    _unchanged_prefix: int = field(default=0, init=False, repr=False)
     _last_snapshot_step: int | None = field(default=None, init=False, repr=False)
     _open_tool_calls: set[int] = field(default_factory=set[int], init=False, repr=False)
     """`id()` of each call whose `started` effect this run wrote and no terminal hook has finished yet."""
@@ -347,25 +348,27 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         state: SnapshotState = 'complete',
         snapshot_index: int,
     ) -> None:
-        await self.store.save_snapshot(
-            ContinuableSnapshot(
-                run_id=run_id,
-                step_index=step_index,
-                messages=list(messages),
-                conversation_id=conversation_id,
-                parent_run_id=parent_run_id,
-                agent_name=agent_name,
-                timestamp=datetime.now(UTC),
-                state=state,
-                # The store scopes keys by run id. Within that scope the sequence distinguishes
-                # separate save calls, step_index identifies the graph position, and state keeps
-                # settled and interrupted histories distinct. `for_run` creates the capability
-                # instance that owns this zero-based counter, so each run starts at zero. Replay
-                # executes the same saves in order and regenerates the claimed key; a new save
-                # advances to a key no earlier write has used.
-                idempotency_key=f'{snapshot_index}:{step_index}:{state}',
-            )
+        snapshot = ContinuableSnapshot(
+            run_id=run_id,
+            step_index=step_index,
+            messages=list(messages),
+            conversation_id=conversation_id,
+            parent_run_id=parent_run_id,
+            agent_name=agent_name,
+            timestamp=datetime.now(UTC),
+            state=state,
+            # The store scopes keys by run id. Within that scope the sequence distinguishes
+            # separate save calls, step_index identifies the graph position, and state keeps
+            # settled and interrupted histories distinct. `for_run` creates the capability
+            # instance that owns this zero-based counter, so each run starts at zero. Replay
+            # executes the same saves in order and regenerates the claimed key; a new save
+            # advances to a key no earlier write has used.
+            idempotency_key=f'{snapshot_index}:{step_index}:{state}',
         )
+        if isinstance(self.store, SqliteStepStore):
+            await self.store._save_snapshot_incremental(snapshot, self._unchanged_prefix)  # pyright: ignore[reportPrivateUsage]
+        else:
+            await self.store.save_snapshot(snapshot)
 
     def _freeze(self, messages: list[ModelMessage]) -> list[ModelMessage]:
         """Copy `messages` so later changes to the live history can't reach the saved one.
@@ -381,6 +384,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
             if old != new:
                 break
             shared += 1
+        self._unchanged_prefix = shared
         return [*previous[:shared], *deepcopy(messages[shared:])]
 
     async def _save_snapshot(

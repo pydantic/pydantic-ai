@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gc
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -47,12 +46,17 @@ def _snapshot(messages: list[ModelMessage], step: int = 0, run_id: str = 'r1') -
     return ContinuableSnapshot(run_id=run_id, step_index=step, messages=messages)
 
 
+async def _save_incremental(store: SqliteStepStore, snapshot: ContinuableSnapshot, unchanged_prefix: int) -> None:
+    """Save the way `StepPersistence` does, which knows how many leading messages are unchanged."""
+    await store._save_snapshot_incremental(snapshot, unchanged_prefix)  # pyright: ignore[reportPrivateUsage]
+
+
 class TestIncrementalSnapshots:
     async def test_each_save_serializes_only_the_new_messages(self, tmp_path: Path, serialized: list[int]) -> None:
         store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
         histories = growing_histories(5)
         for step, history in enumerate(histories):
-            await store.save_snapshot(_snapshot(history, step))
+            await _save_incremental(store, _snapshot(history, step), 2 * step)
         assert serialized == [2, 2, 2, 2, 2]
         latest = await store.latest_snapshot(run_id='r1')
         assert latest is not None
@@ -62,30 +66,44 @@ class TestIncrementalSnapshots:
         incremental = SqliteStepStore(database=tmp_path / 'incremental.db')
         histories = growing_histories(4)
         for step, history in enumerate(histories):
-            await incremental.save_snapshot(_snapshot(history, step))
+            await _save_incremental(incremental, _snapshot(history, step), 2 * step)
         for step, history in enumerate(histories):
-            # A fresh store has nothing cached, so it serializes the whole history, as before.
+            # `save_snapshot` serializes the whole history.
             await SqliteStepStore(database=tmp_path / 'full.db').save_snapshot(_snapshot(history, step))
         assert _rows(tmp_path / 'incremental.db') == _rows(tmp_path / 'full.db')
 
-    async def test_a_message_that_is_not_the_saved_object_is_serialized_again(
+    async def test_save_snapshot_serializes_everything_and_sees_in_place_changes(
         self, tmp_path: Path, serialized: list[int]
     ) -> None:
         store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
-        history = growing_histories(3)[-1]
-        await store.save_snapshot(_snapshot(history[:4]))
-        replaced = [*history[:3], ModelResponse(parts=[TextPart(content='changed')]), *history[4:]]
-        await store.save_snapshot(_snapshot(replaced, 1))
-        assert serialized == [4, 3]
+        history = growing_histories(2)[-1]
+        await store.save_snapshot(_snapshot(history))
+        last = history[-1]
+        assert isinstance(last, ModelResponse)
+        last.parts = [TextPart(content='changed in place')]
+        await store.save_snapshot(_snapshot(history, 1))
+        assert serialized == [4, 4]
         latest = await store.latest_snapshot(run_id='r1')
         assert latest is not None
-        assert latest.messages == replaced
+        assert latest.messages == history
+        assert isinstance(latest.messages[-1], ModelResponse)
+        assert latest.messages[-1].parts == [TextPart(content='changed in place')]
+
+    async def test_a_direct_save_in_between_makes_the_next_incremental_save_full(
+        self, tmp_path: Path, serialized: list[int]
+    ) -> None:
+        store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
+        first, second, third = growing_histories(3)
+        await _save_incremental(store, _snapshot(first), 0)
+        await store.save_snapshot(_snapshot(second, 1))
+        await _save_incremental(store, _snapshot(third, 2), 4)
+        assert serialized == [2, 4, 6]
 
     async def test_saves_survive_the_previous_snapshot_being_pruned(self, tmp_path: Path) -> None:
         store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None, max_snapshots_per_run=1)
         histories = growing_histories(4)
         for step, history in enumerate(histories):
-            await store.save_snapshot(_snapshot(history, step))
+            await _save_incremental(store, _snapshot(history, step), 2 * step)
         latest = await store.latest_snapshot(run_id='r1')
         assert latest is not None
         assert latest.messages == histories[-1]
@@ -96,11 +114,11 @@ class TestIncrementalSnapshots:
         db = tmp_path / 'runs.db'
         store = SqliteStepStore(database=db, media_store=None)
         first, second = growing_histories(2)
-        await store.save_snapshot(_snapshot(first))
+        await _save_incremental(store, _snapshot(first), 0)
         with closing(sqlite3.connect(db)) as conn:
             conn.execute('DELETE FROM snapshots')
             conn.commit()
-        await store.save_snapshot(_snapshot(second, 1))
+        await _save_incremental(store, _snapshot(second, 1), 2)
         latest = await store.latest_snapshot(run_id='r1')
         assert latest is not None
         assert latest.messages == second
@@ -108,9 +126,8 @@ class TestIncrementalSnapshots:
     async def test_a_snapshot_never_borrows_another_runs_messages(self, tmp_path: Path) -> None:
         store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
         first, second = growing_histories(2)
-        await store.save_snapshot(_snapshot(first, run_id='a'))
-        # `b`'s save starts with no cached snapshot, however many messages it shares with `a`'s.
-        await store.save_snapshot(_snapshot(second, run_id='b'))
+        await _save_incremental(store, _snapshot(first, run_id='a'), 0)
+        await _save_incremental(store, _snapshot(second, run_id='b'), 2)
         latest = await store.latest_snapshot(run_id='b')
         assert latest is not None
         assert latest.messages == second
@@ -120,10 +137,11 @@ class TestIncrementalSnapshots:
     ) -> None:
         store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
         first, second = growing_histories(2)
-        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=first, idempotency_key='k'))
-        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=first, idempotency_key='k'))
-        await store.save_snapshot(_snapshot(second, 1))
-        assert serialized == [2, 4]  # the retry stored nothing, so the next save trusted no cache entry
+        retried = ContinuableSnapshot(run_id='r1', step_index=0, messages=first, idempotency_key='k')
+        await _save_incremental(store, retried, 0)
+        await _save_incremental(store, retried, 0)
+        await _save_incremental(store, _snapshot(second, 1), 2)
+        assert serialized == [2, 4]  # the retry stored nothing, so the next save trusted no earlier snapshot
         latest = await store.latest_snapshot(run_id='r1')
         assert latest is not None
         assert latest.messages == second
@@ -131,20 +149,12 @@ class TestIncrementalSnapshots:
     async def test_the_store_remembers_a_bounded_number_of_runs(self, tmp_path: Path, serialized: list[int]) -> None:
         store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
         history = growing_histories(1)[0]
-        for run in range(store_module._LAST_SAVED_RUNS + 1):  # pyright: ignore[reportPrivateUsage]
-            await store.save_snapshot(_snapshot(history, run_id=f'run-{run}'))
-        await store.save_snapshot(_snapshot(history, 1, run_id='run-0'))  # forgotten: serialized in full
-        await store.save_snapshot(_snapshot(history, 1, run_id=f'run-{store_module._LAST_SAVED_RUNS}'))  # pyright: ignore[reportPrivateUsage]
+        runs = store_module._LAST_SAVED_RUNS  # pyright: ignore[reportPrivateUsage]
+        for run in range(runs + 1):
+            await _save_incremental(store, _snapshot(history, run_id=f'run-{run}'), 0)
+        await _save_incremental(store, _snapshot(history, 1, run_id='run-0'), 2)  # forgotten: serialized in full
+        await _save_incremental(store, _snapshot(history, 1, run_id=f'run-{runs}'), 2)
         assert serialized[-2:] == [2, 0]
-
-    async def test_a_finished_run_s_history_is_not_kept_alive(self, tmp_path: Path, serialized: list[int]) -> None:
-        store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
-        history = growing_histories(1)[0]
-        await store.save_snapshot(_snapshot(list(history)))
-        del history
-        gc.collect()
-        await store.save_snapshot(_snapshot(growing_histories(1)[0], 1))
-        assert serialized == [2, 2]
 
     @pytest.mark.parametrize(
         ('edit', 'expected'),
