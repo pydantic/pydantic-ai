@@ -763,11 +763,6 @@ class LoweredInstructions:
 
     _fold: _state.KeyedValues[InstructionId] = field(default_factory=_state.KeyedValues[InstructionId], repr=False)
 
-    @property
-    def values(self) -> dict[InstructionId, tuple[str, Authority]]:
-        """Each block's text and authority, by id. A withdrawn block isn't in it."""
-        return self._fold.live()
-
     @classmethod
     def of(cls, messages: Sequence[ModelMessage]) -> LoweredInstructions:
         """The values at the end of `messages`."""
