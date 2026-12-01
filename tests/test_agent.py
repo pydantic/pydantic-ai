@@ -14725,6 +14725,7 @@ async def test_streamed_text_before_trailing_native_tool_call_is_output():
     ],
 )
 async def test_streamed_speech_transcript_is_output(parts: list[ModelResponsePart], expected: str):
+    """Not a VCR test: no standard model adapter emits a `SpeechPart`, so a scripted model streams it."""
     agent = Agent(StampedModel(lambda _: parts, canonical_system=None))
 
     async def handle_events(ctx: RunContext, events: AsyncIterable[AgentStreamEvent]) -> None:
@@ -14756,7 +14757,10 @@ def _parse_spoken_weather(text: str) -> _SpokenWeather:
     ],
 )
 async def test_streamed_speech_transcript_is_not_parsed(output_type: OutputSpec[_SpokenWeather]):
-    """`run_stream()` can't retry, so a transcript doesn't join text that a schema or a `TextOutput` function parses."""
+    """`run_stream()` can't retry, so a transcript doesn't join text that a schema or a `TextOutput` function parses.
+
+    Not a VCR test: no standard model adapter emits a `SpeechPart`, so a scripted model streams it.
+    """
     parts: list[ModelResponsePart] = [
         TextPart('{"summary": "sunny"}'),
         SpeechPart(speaker='assistant', transcript='It is sunny.'),
