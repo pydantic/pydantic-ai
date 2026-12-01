@@ -216,18 +216,27 @@ async def test_no_server_timeout_without_a_client_timeout(allow_model_requests: 
 
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize(
-    ('client_timeout', 'expected'),
+    ('client_timeout', 'http_options_timeout_ms', 'settings_timeout', 'expected'),
     [
-        pytest.param(30, 30, id='client-timeout'),
-        pytest.param(None, DEFAULT_HTTP_TIMEOUT, id='no-client-timeout'),
+        pytest.param(30, None, None, 30, id='client-timeout'),
+        pytest.param(None, None, None, DEFAULT_HTTP_TIMEOUT, id='no-client-timeout'),
+        pytest.param(30, 60_000, None, 60, id='http-options-timeout'),
+        pytest.param(30, None, 45, 45, id='settings-timeout'),
     ],
 )
-async def test_client_built_without_a_timeout_sends_the_http_client_timeout(
-    allow_model_requests: None, mock_google: MockGoogle, stream: bool, client_timeout: float | None, expected: float
+async def test_caller_built_client_sends_numeric_timeouts(
+    allow_model_requests: None,
+    mock_google: MockGoogle,
+    stream: bool,
+    client_timeout: float | None,
+    http_options_timeout_ms: int | None,
+    settings_timeout: float | None,
+    expected: float,
 ):
-    """A request through a caller's `Client` that sets no timeout carries the HTTPX2 client's own timeout as numbers.
+    """A request through a caller's `Client` on an HTTPX2 client carries its timeout as numbers.
 
-    google-genai 2.x would build it with legacy HTTPX's `USE_CLIENT_DEFAULT`, which an HTTPX2 client rejects.
+    That is the `ModelSettings` or `HttpOptions` timeout when one is set, else the HTTPX2 client's own. With none set,
+    google-genai 2.x would build the request with legacy HTTPX's `USE_CLIENT_DEFAULT`, which an HTTPX2 client rejects.
     Not recorded: the claim is about the request's timeout extension.
     """
     timeouts: list[object] = []
@@ -239,18 +248,20 @@ async def test_client_built_without_a_timeout_sends_the_http_client_timeout(
     client = Client(
         api_key='test-key',
         http_options=HttpOptions(
-            httpx_async_client=httpx2.AsyncClient(timeout=client_timeout, transport=httpx2.MockTransport(handle))
+            timeout=http_options_timeout_ms,
+            httpx_async_client=httpx2.AsyncClient(timeout=client_timeout, transport=httpx2.MockTransport(handle)),
         ),
     )
     model = GoogleInteractionsModel('gemini-3.8-flash', provider=GoogleProvider(client=client))
     messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hello')]
+    settings: GoogleInteractionsModelSettings = {} if settings_timeout is None else {'timeout': settings_timeout}
     if stream:
         mock_google.sse = [{'event_type': 'interaction.completed', 'interaction': {'status': 'completed'}}]
-        async with model_request_stream(model, messages) as streamed:
+        async with model_request_stream(model, messages, model_settings=settings) as streamed:
             async for _ in streamed:
                 pass
     else:
-        await model_request(model, messages)
+        await model_request(model, messages, model_settings=settings)
 
     assert timeouts == [{'connect': expected, 'read': expected, 'write': expected, 'pool': expected}]
 

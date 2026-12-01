@@ -131,10 +131,6 @@ _NATIVE_TOOLS = TypeAdapter(list[gi.ToolParam], config=ConfigDict(arbitrary_type
 _VIDEO_RESOLUTION = TypeAdapter(MediaResolution)
 _CONTENT_RESOLUTION = TypeAdapter(gi.MediaResolution)
 
-# TODO: remove once the `google` extra requires `google-genai>=3` (https://github.com/pydantic/pydantic-ai/issues/12732).
-_SDK_SENDS_LEGACY_CLIENT_DEFAULT = int(_genai_version.split('.', 1)[0]) < 3
-"""google-genai 2.x builds an Interactions request that sets no timeout with legacy HTTPX's `USE_CLIENT_DEFAULT`."""
-
 
 class GoogleInteractionsModelSettings(ModelSettings, total=False):
     """Settings for Google's Interactions API.
@@ -469,14 +465,16 @@ class GoogleInteractionsModel(Model[Client]):
         options: _HttpOptions = {'extra_headers': headers}
         timeout = settings.get('timeout')
         http_client = self.client.aio.interactions.sdk_configuration.async_client
+        # google-genai 2.x builds a request that sets no timeout with legacy HTTPX's `USE_CLIENT_DEFAULT`, which an
+        # HTTPX2 client rejects. Send the client's own timeout instead, as `BaseGoogleProvider._build_http_options`
+        # pins it for an `http_client`.
+        # TODO: remove once the `google` extra requires `google-genai>=3` (https://github.com/pydantic/pydantic-ai/issues/12732).
         if (
             timeout is None
             and client_timeout_ms is None
             and isinstance(http_client, httpx2.AsyncClient)
-            and _SDK_SENDS_LEGACY_CLIENT_DEFAULT
+            and int(_genai_version.split('.', 1)[0]) < 3
         ):
-            # An HTTPX2 client rejects legacy HTTPX's `USE_CLIENT_DEFAULT`, so send the client's own timeout, as
-            # `GoogleProvider` pins it for a client it's given.
             timeout = http_client.timeout.read or DEFAULT_HTTP_TIMEOUT
         if timeout is not None:
             # google-genai applies an `httpx.Timeout` to each request it continues a long decode in. A number would bound
