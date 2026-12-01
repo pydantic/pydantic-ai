@@ -4,7 +4,7 @@ stdout carries the protocol alone, so anything else Pax says goes to stderr.
 """
 
 import sys
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, is_dataclass, replace
 from functools import partial
@@ -18,7 +18,14 @@ from anyio import CancelScope, to_thread
 from rich.console import Console
 
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CombinedCapability, WrapperCapability
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    CapabilityFunc,
+    CombinedCapability,
+    DynamicCapability,
+    WrapperCapability,
+)
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models import Model, infer_model_profile
@@ -151,9 +158,10 @@ def _compose_surface(
     """Compose plugin `ACPSurface`s with `acp.*` settings and validate against the ACP schema before `initialize`.
 
     Presenters chain in load order ahead of `default_coding_presenter`. `prompt_capabilities` are OR-merged
-    field-by-field across `acp.prompt.*` settings and every plugin surface. An explicit `acp.models` user
-    override wins over `ACPSurface.models`; otherwise the first non-`None` plugin value wins for `models`,
-    `commands`, and `usage`.
+    field-by-field across `acp.prompt.*` settings and every plugin surface. `commands` from every plugin
+    surface are concatenated in load order (duplicate names fail loudly at launch). An explicit `acp.models`
+    user override wins over `ACPSurface.models`; otherwise the first non-`None` plugin value wins for `models`
+    and `usage`.
     """
     prompt_caps = _merge_prompt_capabilities(settings, surfaces)
     mcp_caps = schema.McpCapabilities(http=True, sse=True) if settings.acp_connect_client_mcp_servers else None
@@ -164,8 +172,9 @@ def _compose_surface(
         default_model=default_model,
         explicit_models_setting=explicit_models_setting,
     )
-    raw_commands = next((s.commands for s in surfaces if s.commands is not None), None)
-    registry = _validate_commands(() if raw_commands is None else raw_commands)
+    registry = _validate_commands(
+        [cmd for surface in surfaces if surface.commands is not None for cmd in surface.commands]
+    )
     presenters = [s.tool_presenter for s in surfaces if s.tool_presenter is not None]
     tool_presenter = chain_presenters(*presenters, default_coding_presenter) if presenters else default_coding_presenter
     usage = next((s.usage for s in surfaces if s.usage is not None), None)
@@ -307,6 +316,8 @@ def _strip_approval_handler(capability: AbstractCapability[AgentDepsT]) -> Abstr
         return None
     if isinstance(capability, WrapperCapability):
         return _strip_wrapped_approval_handler(capability)
+    if isinstance(capability, DynamicCapability):
+        return replace(capability, capability_func=_wrap_capability_factory(capability.capability_func))
     if isinstance(capability, CombinedCapability):
         kept = [c for child in capability.capabilities if (c := _strip_approval_handler(child)) is not None]
         if len(kept) == len(capability.capabilities) and all(
@@ -318,11 +329,8 @@ def _strip_approval_handler(capability: AbstractCapability[AgentDepsT]) -> Abstr
 
 
 def _wrap_capability_factory(
-    factory: Callable[
-        [RunContext[AgentDepsT]],
-        AbstractCapability[AgentDepsT] | Awaitable[AbstractCapability[AgentDepsT] | None] | None,
-    ],
-) -> AgentCapability[AgentDepsT]:
+    factory: CapabilityFunc[AgentDepsT],
+) -> CapabilityFunc[AgentDepsT]:
     async def _filtered(ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
         produced = factory(ctx)
         resolved = await produced if isawaitable(produced) else produced

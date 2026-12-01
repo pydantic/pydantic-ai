@@ -205,7 +205,8 @@ class ACPSurface:
     - `tool_presenter`s chain ahead of `default_coding_presenter`.
     - `prompt_capabilities` are OR-merged field-by-field across `acp.prompt.*` settings and every plugin surface.
     - `models`: an explicit `acp.models` user override wins; otherwise the first non-`None` plugin list wins.
-    - `commands` and `usage`: the first non-`None` value wins.
+    - `commands`: concatenated in load order across all plugin surfaces (duplicate names raise `ValueError`).
+    - `usage`: the first non-`None` value wins.
     """
 
     prompt_capabilities: 'acp_schema.PromptCapabilities | None' = None

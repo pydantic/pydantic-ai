@@ -637,7 +637,7 @@ async def test_acp_surface_composition_precedence_and_presenter_chaining(tmp_pat
         '            prompt_capabilities=schema.PromptCapabilities(embedded_context=True),\n'
         '            tool_presenter=lambda call: ToolCallPresentation(kind="execute", title="Second presenter shell") '
         'if call.tool_name == "shell" else None,\n'
-        '            commands=(Command(name="ignored", description="Ignored", handler=lambda _: "no"),),\n'
+        '            commands=(Command(name="second", description="From second", handler=lambda _: "from second"),),\n'
         '            usage=lambda _: schema.UsageUpdate(session_update="usage_update", used=0, size=1),\n'
         '        )\n',
         encoding='utf-8',
@@ -655,6 +655,7 @@ async def test_acp_surface_composition_precedence_and_presenter_chaining(tmp_pat
             init = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
             cmd_resp = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('/ping world')])
+            second_resp = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('/second')])
             turn_resp = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('run shell')])
 
     assert init.agent_capabilities is not None
@@ -662,12 +663,17 @@ async def test_acp_surface_composition_precedence_and_presenter_chaining(tmp_pat
     assert init.agent_capabilities.prompt_capabilities == schema.PromptCapabilities(
         image=True, audio=True, embedded_context=True
     )
-    # First non-None commands wins, advertised via AvailableCommandsUpdate, and dispatched on /ping.
+    # Commands from every loaded plugin merge in load order and dispatch over ACP.
     cmd_updates = [u for u in client.updates if isinstance(u, schema.AvailableCommandsUpdate)]
     assert len(cmd_updates) == 1
-    assert [(c.name, c.description) for c in cmd_updates[0].available_commands] == [('ping', 'Reply pong')]
+    assert [(c.name, c.description) for c in cmd_updates[0].available_commands] == [
+        ('ping', 'Reply pong'),
+        ('second', 'From second'),
+    ]
     assert cmd_resp.stop_reason == 'end_turn'
+    assert second_resp.stop_reason == 'end_turn'
     assert 'pong world' in client.text()
+    assert 'from second' in client.text()
     # Second presenter chained after first and presented `shell`.
     assert client.asked == ['Second presenter shell']
     assert turn_resp.stop_reason == 'end_turn'
@@ -1285,3 +1291,50 @@ def test_strip_approval_handler_unwraps_wrapped_combined_capability() -> None:
     stripped_plain = _strip_approval_handler(_PlainWrapper(combined))
     assert isinstance(stripped_plain, CombinedCapability)
     assert list(stripped_plain.capabilities) == [keep]
+
+
+async def test_strip_approval_handler_filters_dynamic_capability() -> None:
+    """`_strip_approval_handler` filters `ApprovalHandler` returned from (even nested) `DynamicCapability`."""
+    import inspect
+
+    from pydantic_ai.capabilities import DynamicCapability
+    from pydantic_ai.models.test import TestModel
+    from pydantic_ai.tools import RunContext
+    from pydantic_ai.usage import RunUsage
+    from pydantic_ai_pax.cli.acp import _strip_approval_handler  # pyright: ignore[reportPrivateUsage]
+    from pydantic_ai_pax.runtime.permissions import ApprovalHandler
+
+    async def _noop(*_args: object) -> None:  # pragma: no cover
+        return None
+
+    inner = DynamicCapability[None](lambda _ctx: ApprovalHandler[None](_noop))
+    outer = DynamicCapability[None](lambda _ctx: inner)
+    stripped = _strip_approval_handler(outer)
+    assert isinstance(stripped, DynamicCapability)
+
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    first = stripped.capability_func(ctx)
+    resolved = await first if inspect.isawaitable(first) else first
+    assert isinstance(resolved, DynamicCapability)
+    second = resolved.capability_func(ctx)
+    leaf = await second if inspect.isawaitable(second) else second
+    assert leaf is None
+
+
+async def test_duplicate_acp_commands_across_plugins_fail_loudly(tmp_path: Path) -> None:
+    """Duplicate command names across two plugins' `ACPSurface.commands` raise `ValueError` at launch."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    for name in ('first_dup', 'second_dup'):
+        (store.plugins_dir / f'{name}.py').write_text(
+            'from pydantic_ai_pax.commands import Command\n'
+            'from pydantic_ai_pax.plugins import ACPSurface, Plugin\n'
+            f'class {name.title().replace("_", "")}(Plugin):\n'
+            '    def get_acp_surface(self) -> ACPSurface:\n'
+            '        return ACPSurface(commands=(Command(name="clash", description="Dup", handler=lambda _: "x"),))\n',
+            encoding='utf-8',
+        )
+
+    with pytest.raises(ValueError, match='clash'):
+        async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()):
+            pass  # pragma: no cover

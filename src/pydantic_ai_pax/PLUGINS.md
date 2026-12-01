@@ -3854,9 +3854,10 @@ with Pax's `acp.*` settings and validates the result before `initialize`:
   loaded plugin's surface, so neither a setting nor another plugin's enabled capability is dropped.
 - `models`: an explicit `acp.models` user setting wins; otherwise the first non-`None` plugin
   `models` list wins.
-- `commands` and `usage`: the first non-`None` value wins. Only commands listed in
-  `ACPSurface.commands` (not terminal `get_commands()`) are advertised via `availableCommandsUpdate`
-  and dispatched over ACP. `usage` receives the turn's full `RunUsage`.
+- `commands`: concatenated in load order across every loaded plugin's surface (duplicate command
+  names fail loudly at launch). Only commands listed in `ACPSurface.commands` (not terminal
+  `get_commands()`) are advertised via `availableCommandsUpdate` and dispatched over ACP.
+- `usage`: the first non-`None` value wins and receives the turn's full `RunUsage`.
 
 ```python
 from acp import schema
