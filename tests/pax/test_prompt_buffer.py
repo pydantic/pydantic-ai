@@ -151,7 +151,7 @@ def test_rows_wrap_at_word_boundaries_with_character_fallback() -> None:
     assert overlong.rows(width=40, limit=8) == ['x' * 40, 'x' * 5 + '\x1b[7m \x1b[27m']
 
     moved = PromptBuffer(text=text, cursor=text.index('multi'))
-    assert moved.rows(width=40, limit=8)[1] == '\x1b[7mm\x1b[27multi-agent app '
+    assert moved.rows(width=40, limit=8)[1] == '\x1b[7mm\x1b[27multi-agent app'
 
 
 @pytest.mark.parametrize('key', ['backspace', 'ctrl-w', 'x'])
@@ -444,3 +444,12 @@ def test_a_history_walk_after_an_empty_undo_can_still_be_undone() -> None:
     assert buffer.text == 'older'
     buffer.undo()
     assert buffer.text == 'kept'
+
+
+def test_rows_keep_unpainted_end_and_cursor_newline_structure() -> None:
+    """The trailing blank only paints under the cursor, and a newline under it still ends its row."""
+    away = PromptBuffer(text='one abcdef', cursor=0)
+    assert away.rows(width=10, limit=1) == ['\x1b[7mo\x1b[27mne abcdef']
+
+    on_newline = PromptBuffer(text='ab\ncd', cursor=2)
+    assert on_newline.rows(width=10, limit=4) == ['ab\x1b[7m \x1b[27m', 'cd']
