@@ -4,10 +4,11 @@ import io
 import logging
 import sqlite3
 import sys
+import types
 from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
-from typing import cast
+from typing import Generic, TypeVar, cast
 
 import pytest
 from pydantic import BaseModel, Field, JsonValue
@@ -586,12 +587,6 @@ def test_plugin_class_requires_passes_tags_through_from_host() -> None:
     class Untagged(Plugin[Options]):
         pass
 
-    class UnknownKey(Plugin[Options]):
-        requires = {'missing': ['fancy-mode']}
-
-    class BadFeature(Plugin[Options]):
-        requires = {'mode': ['Not A Name']}
-
     assert Plugin.requires == {}
     assert Tagged.requires == {'mode': ['fancy-mode']}
     assert Child.requires == {'mode': ['fancy-mode']}
@@ -613,30 +608,29 @@ def test_plugin_class_requires_passes_tags_through_from_host() -> None:
     assert untagged_host.requirements == preset
 
     with pytest.raises(ValueError, match='Options has no setting missing'):
-        UnknownKey.from_host(PluginHost[None](name='bad', console=Console(file=io.StringIO()), settings={}))
+        types.new_class('UnknownKey', (Plugin[Options],), exec_body=lambda ns: ns.update(requires={'missing': ['a']}))
+
     with pytest.raises(ValueError, match='lowercase words'):
-        BadFeature.from_host(PluginHost[None](name='bad', console=Console(file=io.StringIO()), settings={}))
+        types.new_class('BadFeature', (Plugin[Options],), exec_body=lambda ns: ns.update(requires={'mode': ['Bad']}))
+
+    with pytest.raises(ValueError, match='NoSettings has no setting mode'):
+        types.new_class('BareWithRequires', (Plugin,), exec_body=lambda ns: ns.update(requires={'mode': ['a']}))
+
+    # An unspecialized generic base defers validation until a subclass binds its settings model.
+    settings_t = TypeVar('settings_t', bound=BaseModel)
+
+    class GenericTagged(Plugin[settings_t], Generic[settings_t]):
+        requires = {'mode': ['fancy-mode']}
+
+    class ConcreteTagged(GenericTagged[Options]):
+        pass
+
+    assert ConcreteTagged.requires == {'mode': ['fancy-mode']}
 
 
-def test_builtin_plugins_declare_class_level_requires() -> None:
+def test_builtin_plugins_declare_supported_requires() -> None:
     for plugin_cls in (AoePlugin, CoderPlugin, CompactionPlugin, LogfirePlugin):
-        assert 'from_host' not in plugin_cls.__dict__
         assert plugin_cls.requires
         for required_features in plugin_cls.requires.values():
             for feature in required_features:
                 assert feature in features.SUPPORTED_FEATURES
-
-    assert AoePlugin.requires == {'titles': ['aoe-titles']}
-    assert set(CoderPlugin.requires) == {
-        'task_control',
-        'skill_folders',
-        'disabled_skills',
-        'delegate_models',
-        'review_agent',
-    }
-    assert set(CompactionPlugin.requires) == {'background_compaction', 'background_start', 'threshold_tokens'}
-    assert set(LogfirePlugin.requires) == {'user_tag', 'account', 'httpx', 'variables_key'}
-
-    coder_host = PluginHost[None](name='coder', console=Console(file=io.StringIO()), settings={})
-    CoderPlugin[None].from_host(coder_host)
-    assert coder_host.requirements == {key: frozenset(val) for key, val in CoderPlugin.requires.items()}

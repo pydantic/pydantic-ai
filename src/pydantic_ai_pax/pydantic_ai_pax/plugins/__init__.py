@@ -1187,14 +1187,7 @@ class PluginHost(Generic[DepsT]):
         its default. Keys are the saved names (aliases included); see `PLUGINS.md`.
         """
         if requires is not None:
-            declared = declared_requirements(requires)
-            known = {name for key, info in model.model_fields.items() for name in (key, info.alias) if name}
-            unknown = declared.keys() - known
-            if unknown:
-                raise ValueError(
-                    f'{model.__name__} has no setting {", ".join(sorted(unknown))} to require features for.'
-                )
-            self._requirements = declared
+            self._requirements = _validate_requires(model, requires)
         return model.model_validate(self._settings)
 
     def save_settings(self, settings: BaseModel, /) -> None:
@@ -1256,6 +1249,15 @@ def _as_model(argument: object) -> type[BaseModel] | None:
     return argument if isinstance(argument, type) and issubclass(argument, BaseModel) else None
 
 
+def _validate_requires(model: type[BaseModel], requires: Mapping[str, Iterable[str]]) -> Requirements:
+    declared = declared_requirements(requires)
+    known = {name for key, info in model.model_fields.items() for name in (key, info.alias) if name}
+    unknown = declared.keys() - known
+    if unknown:
+        raise ValueError(f'{model.__name__} has no setting {", ".join(sorted(unknown))} to require features for.')
+    return declared
+
+
 _RENAMED_HANDLERS = {'on_task_event': 'on_task_progress', 'on_update_progress': 'on_install_progress'}
 """Deprecated `on_*` names a plugin may still define, each routed to the hook that replaced it."""
 
@@ -1291,11 +1293,13 @@ class Plugin(Generic[SettingsT, DepsT]):
     """
 
     def __init_subclass__(cls, **kwargs: object) -> None:
-        """Record the settings model named in `Plugin[SettingsModel, ...]`."""
+        """Record the settings model named in `Plugin[SettingsModel, ...]` and validate `requires`."""
         super().__init_subclass__(**kwargs)
         settings = _as_model(_settings_argument(cls))
         if settings is not None:
             cls.settings_type = settings
+        if cls.requires and (settings is not None or not getattr(cls, '__parameters__', ())):
+            _validate_requires(cls.settings_type, cls.requires)
         for old, new in _RENAMED_HANDLERS.items():
             # The nearest class defining either name decides, so a legacy handler a mixin brings is routed too.
             owner = next(base for base in cls.__mro__ if old in base.__dict__ or new in base.__dict__)
