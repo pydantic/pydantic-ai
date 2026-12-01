@@ -511,8 +511,9 @@ def test_replay_divergence_in_nested_call_fails_the_workflow(dbos_instance: DBOS
 
 def test_elapsed_time_limit_is_off_in_dbos_workflow(dbos_instance: DBOS) -> None:
     """DBOS replays `run_code`, so an elapsed-time limit could make a replay take another path."""
-    with SetWorkflowID(str(uuid.uuid4())):
-        output = run_spin_agent('Spin.')
+    with pytest.warns(UserWarning, match='`max_duration_seconds` is ignored under DBOS'):
+        with SetWorkflowID(str(uuid.uuid4())):
+            output = run_spin_agent('Spin.')
 
     assert output == 'done: 1000000'
 
