@@ -86,7 +86,10 @@ async def _run(env: WorkflowEnvironment, *capabilities: AgentCapability[None]) -
     SpillWorkflow.agent = agent
     SpillWorkflow.__pydantic_ai_agents__ = [agent]
     runner = SandboxedWorkflowRunner(
-        restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types', 'coverage')
+        # `ag_ui`: `ToolOutputLimits` imports it lazily when it records a spill's metadata.
+        restrictions=SandboxRestrictions.default.with_passthrough_modules(
+            __name__, 'annotated_types', 'coverage', 'ag_ui'
+        )
     )
     client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
     async with Worker(client, task_queue='capability-storage', workflows=[SpillWorkflow], workflow_runner=runner):
