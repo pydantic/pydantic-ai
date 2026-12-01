@@ -510,14 +510,13 @@ def _reload_shell(
         held = settings.model_dump(exclude_unset=True)
         saved = last.context.store.load().model_dump(exclude_unset=True)
         starting = settings_for(last.context.project).model_dump(exclude_unset=True)
-        # A key the session holds as saved keeps its value, also one `/set` chose over a launch flag.
-        settings = Settings.model_validate(
-            {
-                field: values[field]
-                for field in SETTING_FIELDS.values()
-                if field in (values := held if held.get(field, ...) == saved.get(field, ...) else starting)
-            }
-        )
+        updated: dict[str, object] = {}
+        for field in SETTING_FIELDS.values():
+            # A key the session holds as saved keeps its value, also one `/set` chose over a launch flag.
+            values = held if held.get(field, ...) == saved.get(field, ...) else starting
+            if field in values:
+                updated[field] = values[field]
+        settings = Settings.model_validate(updated)
         usage_limits = replace(usage_limits or UsageLimits(), request_limit=settings.request_limit)
     return reload_clai(
         lambda shell=last: create_shell(

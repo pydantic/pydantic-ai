@@ -4323,8 +4323,8 @@ After editing `pydantic_ai_pax` source, run `/reload` without arguments. It uses
 and session with the updated code. The Python process, agent, dependencies passed
 to `chat`, conversation messages, and the settings the session runs with, `/set`
 changes included, are kept. A setting saved since the session applied it, with
-`/config set`, `pax config set`, or `/set model` in another live session, applies as
-it would at a restart: a launch flag such as `--model`, or the project file, still
+`/config set`, `pax config set`, or `/set model` or `/set run.*` in another live
+session, applies as it would at a restart: a launch flag such as `--model`, or the project file, still
 wins. `/reload` keeps the project settings file it read at launch; a restart reads
 it again.
 The retained transcript is kept too, including when upgrading a running session
