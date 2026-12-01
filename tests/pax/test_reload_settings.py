@@ -14,7 +14,7 @@ from pydantic_ai.usage import UsageLimits
 from pydantic_ai_pax import app
 from pydantic_ai_pax.cli import cli
 from pydantic_ai_pax.config import Settings
-from pydantic_ai_pax.config.project_settings import ProjectSettings
+from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime
 from tests.pax.test_app_edges import inputs
@@ -43,6 +43,8 @@ class Case:
     """The `--model` flag Pax was launched with."""
     project: dict[str, bool] = field(default_factory=dict[str, bool])
     """What the project file sets, all of it safe display keys, which apply without approval."""
+    request_limit: int | None = None
+    """A cap the caller passes in `usage_limits` instead of the settings' `run.request_limit`."""
 
 
 CASES = [
@@ -63,6 +65,13 @@ CASES = [
         commands=['/config set run.request_limit 7'],
         read=_request_limit,
         expected=7,
+    ),
+    Case(
+        id='caller-request-limit-kept',
+        request_limit=5,
+        commands=['/config set model openai:gpt-5'],
+        read=_request_limit,
+        expected=5,
     ),
     Case(
         id='launch-flag-beats-saved',
@@ -113,7 +122,7 @@ async def test_reload_applies_saved_settings(tmp_path: Path, monkeypatch: pytest
     await app.chat(
         Agent(TestModel()),
         deps=None,
-        usage_limits=UsageLimits(request_limit=settings.request_limit),
+        usage_limits=UsageLimits(request_limit=case.request_limit or settings.request_limit),
         settings=settings,
         settings_for=settings_for,
         console=Console(file=io.StringIO()),
@@ -145,3 +154,37 @@ async def test_reload_keeps_the_settings_a_caller_supplied(tmp_path: Path, monke
     )
     [shell] = rebuilt
     assert _model(shell) == ('test', True)
+
+
+async def test_reload_checks_project_permissions_against_the_saved_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A project `permissions` applied at launch, no wider than the user's mode then, waits for approval once the saved mode narrows."""
+    rebuilt: list[SessionRuntime[None, str]] = []
+
+    def rebuild(build: Callable[[], SessionRuntime[None, str]]) -> SessionRuntime[None, str]:
+        rebuilt.append(build())
+        return rebuilt[-1]
+
+    monkeypatch.setattr(app, 'reload_clai', rebuild)
+    inputs(monkeypatch, ['/permissions read-only', '/config set run.permissions auto', '/reload', '/exit'])
+    (tmp_path / '.clai').mkdir()
+    (tmp_path / '.clai' / 'settings.json').write_text('{"permissions": "full"}')
+    store = SettingsStore(tmp_path / 'config.db')
+    project = load_project_settings(tmp_path, store=store)
+    assert project.overrides == {'run.permissions': 'full'}
+    settings_for = cli._settings_for(store, model=None, request_limit=None)  # pyright: ignore[reportPrivateUsage]
+    await app.chat(
+        Agent(TestModel()),
+        deps=None,
+        settings=settings_for(project),
+        settings_for=settings_for,
+        console=Console(file=io.StringIO()),
+        store=store,
+        builtin_plugins=[],
+        project=project,
+    )
+    [shell] = rebuilt
+    # As at a restart: the project's `full` is wider than the saved `auto`, so the saved mode applies.
+    assert shell.context.settings.permissions == 'auto'
+    assert shell.context.project.pending == {'run.permissions': 'full'}

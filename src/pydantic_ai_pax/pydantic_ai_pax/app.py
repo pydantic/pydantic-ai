@@ -517,7 +517,9 @@ def _reload_shell(
             if field in values:
                 updated[field] = values[field]
         settings = Settings.model_validate(updated)
-        usage_limits = replace(usage_limits or UsageLimits(), request_limit=settings.request_limit)
+        # A caller's own cap stays unless the reload changes the limit.
+        if settings.request_limit != last.context.settings.request_limit:
+            usage_limits = replace(usage_limits or UsageLimits(), request_limit=settings.request_limit)
     return reload_clai(
         lambda shell=last: create_shell(
             rebuild_stock(()) if rebuild_stock is not None else agent,
