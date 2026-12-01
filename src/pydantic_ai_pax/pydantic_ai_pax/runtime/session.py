@@ -129,7 +129,7 @@ async def authority_of_ancestor_file(path: Path) -> Authority:
     """
     if (folder := _RUN_FOLDER.get()) is None:
         return 'operator'
-    ancestors = {str(path.parent): 'operator'}
+    ancestors: dict[str, Authority] = {str(path.parent): 'operator'}
     return await AuthorityWorkspace(folder, authority='operator', path_authority=ancestors).authority_of(str(path))
 
 

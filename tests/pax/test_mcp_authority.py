@@ -112,7 +112,8 @@ class Elsewhere(AbstractCapability[None]):
         self.directory = directory
 
     def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
-        return LocalWorkspaceBackend(self.directory)
+        backend = LocalWorkspaceBackend(self.directory)
+        return backend if ref is None or ref == backend.ref else None
 
 
 async def run_session(
