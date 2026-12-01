@@ -718,6 +718,9 @@ class Workspace(WorkspaceBackend):
         with `os.replace`, which is atomic within one filesystem. Without it, it copies through the file methods,
         as [`copy`][pydantic_ai.workspaces.Workspace.copy] does, and then removes `src`, which is not atomic. It
         never runs a command.
+
+        Under durable execution, a move that finished before its result was recorded runs again on retry, finds
+        `src` gone and raises `FileNotFoundError`, though the move worked.
         """
         source, destination = await self.resolve(src), await self.resolve(dst)
         backend = self._backend
