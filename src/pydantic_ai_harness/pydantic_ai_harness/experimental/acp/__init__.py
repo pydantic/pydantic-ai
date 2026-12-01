@@ -23,12 +23,13 @@ from pydantic_ai_harness.experimental.acp._presentation import (
     default_coding_presenter,
 )
 from pydantic_ai_harness.experimental.acp._server import run_acp_stdio, run_acp_stdio_sync
-from pydantic_ai_harness.experimental.acp._session import ACPSession, ACPSessionConfig, McpServer
+from pydantic_ai_harness.experimental.acp._session import ACPCommand, ACPSession, ACPSessionConfig, McpServer
 from pydantic_ai_harness.experimental.acp._store import InMemorySessionStore, SessionStore, StoredSession
 
 warn_experimental('acp')
 
 __all__ = [
+    'ACPCommand',
     'ACPFileSystemToolset',
     'ACPSession',
     'ACPSessionConfig',

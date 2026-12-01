@@ -3,8 +3,6 @@
 stdout carries the protocol alone, so anything else Pax says goes to stderr.
 """
 
-import asyncio
-import contextlib
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -29,6 +27,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.experimental.acp import (
+    ACPCommand,
     ACPSession,
     ACPSessionConfig,
     McpServer,
@@ -37,13 +36,11 @@ from pydantic_ai_harness.experimental.acp import (
     chain_presenters,
     default_coding_presenter,
 )
-from pydantic_ai_harness.experimental.acp._content import PromptContentBlock
-from pydantic_ai_harness.experimental.acp._session import McpServers, SessionConfigFunc
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_pax.app import open_stock_agent
 from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
-from pydantic_ai_pax.commands import Command, Commands, is_command_input
+from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import SETTING_FIELDS, Settings, resolve_settings
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
@@ -154,9 +151,9 @@ def _compose_surface(
     """Compose plugin `ACPSurface`s with `acp.*` settings and validate against the ACP schema before `initialize`.
 
     Presenters chain in load order ahead of `default_coding_presenter`. `prompt_capabilities` are OR-merged
-    with `acp.prompt.*` settings so a plugin can enable a capability without disabling what the user set.
-    An explicit `acp.models` user override wins over `ACPSurface.models`; otherwise the first non-`None`
-    plugin value wins for `models`, `commands`, and `usage`.
+    field-by-field across `acp.prompt.*` settings and every plugin surface. An explicit `acp.models` user
+    override wins over `ACPSurface.models`; otherwise the first non-`None` plugin value wins for `models`,
+    `commands`, and `usage`.
     """
     prompt_caps = _merge_prompt_capabilities(settings, surfaces)
     mcp_caps = schema.McpCapabilities(http=True, sse=True) if settings.acp_connect_client_mcp_servers else None
@@ -189,6 +186,20 @@ def _context_window(store: SettingsStore, model: Model | str | None) -> int | No
     if isinstance(model, Model):
         return model.context_window
     return None
+
+
+def _acp_commands(registry: Commands) -> tuple[ACPCommand, ...]:
+    """Map Pax `Command`s onto harness `ACPCommand`s, surfacing usage errors as message text."""
+
+    async def _dispatch(text: str) -> str:
+        try:
+            return await registry.execute_async(text)
+        except (ValueError, UserError) as exc:
+            return str(exc)
+
+    return tuple(
+        ACPCommand(name=cmd.name, description=cmd.description, handler=_dispatch) for cmd in registry if cmd.available()
+    )
 
 
 def _connect_mcp_servers(servers: Sequence[McpServer], folder: Path) -> list[AbstractToolset[None]]:
@@ -229,95 +240,11 @@ def _connect_mcp_servers(servers: Sequence[McpServer], folder: Path) -> list[Abs
 
 
 class PaxACPAgent(PydanticAIACPAgent[None, str]):
-    """Harness's ACP adapter with Terminal Auth, slash commands, and usage updates.
+    """Harness's ACP adapter, offering Terminal Auth to a client that supports it.
 
     The client runs `pax acp --login` (or `pax --login`) in a terminal: the sign-in picker, which exits when done.
     `authenticate` stays harness's no-op: credentials are read when a turn runs.
     """
-
-    def __init__(
-        self,
-        agent: AbstractAgent[None, str],
-        *,
-        name: str | None = None,
-        version: str = '0.1.0',
-        session_config: SessionConfigFunc[None] | None = None,
-        prompt_capabilities: schema.PromptCapabilities | None = None,
-        mcp_capabilities: schema.McpCapabilities | None = None,
-        tool_presenter: ToolCallPresenter | None = None,
-        models: Sequence[str] | Literal['all'] | None = None,
-        usage_limits: UsageLimits | None = None,
-        commands: Commands | None = None,
-        usage_builder: Callable[[RunUsage], schema.UsageUpdate] | None = None,
-        context_window: Callable[[str | None], int | None] | None = None,
-    ) -> None:
-        super().__init__(
-            agent,
-            name=name,
-            version=version,
-            session_config=session_config,
-            prompt_capabilities=prompt_capabilities,
-            mcp_capabilities=mcp_capabilities,
-            tool_presenter=tool_presenter,
-            models=models,
-            usage_limits=usage_limits,
-        )
-        self._commands = commands or Commands()
-        self._usage_builder = usage_builder
-        self._context_window = context_window
-        self._session_tasks: dict[str, set[asyncio.Task[None]]] = {}
-
-    def _available_commands(self) -> list[schema.AvailableCommand]:
-        return [
-            schema.AvailableCommand(name=cmd.name, description=cmd.description)
-            for cmd in self._commands
-            if cmd.available()
-        ]
-
-    def _schedule_available_commands(self, session_id: str) -> None:
-        available = self._available_commands()
-        if not available or self._conn is None:
-            return
-        conn = self._conn
-        update = schema.AvailableCommandsUpdate(
-            session_update='available_commands_update',
-            available_commands=available,
-        )
-
-        async def _send() -> None:
-            if session_id not in self._sessions:
-                return
-            try:
-                await conn.session_update(session_id=session_id, update=update)
-            except (acp.RequestError, ConnectionError, BrokenPipeError, asyncio.CancelledError):
-                pass
-            except Exception as exc:  # noqa: BLE001
-                print(f'Failed to send availableCommandsUpdate: {exc}', file=sys.stderr)
-
-        loop = asyncio.get_running_loop()
-
-        def _start() -> None:
-            if session_id not in self._sessions:
-                return
-            task = loop.create_task(_send())
-            bucket = self._session_tasks.setdefault(session_id, set())
-            bucket.add(task)
-            task.add_done_callback(bucket.discard)
-
-        loop.call_soon(_start)
-
-    async def _cancel_session_tasks(self, session_id: str) -> None:
-        tasks = list(self._session_tasks.pop(session_id, ()))
-        for task in tasks:
-            task.cancel()
-        for task in tasks:
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-
-    async def close_background_tasks(self) -> None:
-        """Cancel and await any pending notification tasks before the adapter closes."""
-        for session_id in list(self._session_tasks):
-            await self._cancel_session_tasks(session_id)
 
     async def initialize(
         self,
@@ -341,125 +268,6 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
             args=TERMINAL_AUTH_ARGS,
         )
         return response.model_copy(update={'auth_methods': [method]})
-
-    async def new_session(
-        self,
-        cwd: str,
-        additional_directories: list[str] | None = None,
-        mcp_servers: McpServers = None,
-        **kwargs: object,
-    ) -> schema.NewSessionResponse:
-        response = await super().new_session(
-            cwd=cwd,
-            additional_directories=additional_directories,
-            mcp_servers=mcp_servers,
-            **kwargs,
-        )
-        self._schedule_available_commands(response.session_id)
-        return response
-
-    async def load_session(
-        self,
-        cwd: str,
-        session_id: str,
-        mcp_servers: McpServers = None,
-        additional_directories: list[str] | None = None,
-        **kwargs: object,
-    ) -> schema.LoadSessionResponse | None:
-        response = await super().load_session(
-            cwd=cwd,
-            session_id=session_id,
-            mcp_servers=mcp_servers,
-            additional_directories=additional_directories,
-            **kwargs,
-        )
-        self._schedule_available_commands(session_id)
-        return response
-
-    async def close_session(self, session_id: str, **kwargs: object) -> schema.CloseSessionResponse | None:
-        await self._cancel_session_tasks(session_id)
-        return await super().close_session(session_id=session_id, **kwargs)
-
-    async def _run_command_turn(self, session_id: str, text: str) -> schema.PromptResponse:
-        try:
-            output = await self._commands.execute_async(text)
-        except (ValueError, UserError) as exc:
-            output = str(exc)
-        if output and self._conn is not None and session_id in self._sessions:
-            await self._conn.session_update(session_id=session_id, update=acp.update_agent_message_text(output))
-        return schema.PromptResponse(stop_reason='end_turn')
-
-    async def _dispatch_command(
-        self, session_id: str, prompt: list[PromptContentBlock]
-    ) -> schema.PromptResponse | None:
-        if len(prompt) != 1 or not isinstance(prompt[0], schema.TextContentBlock):
-            return None
-        text = prompt[0].text.strip()
-        if not is_command_input(text):
-            return None
-        name = text.split(maxsplit=1)[0][1:]
-        if self._commands.get(name) is None:
-            return None
-        state = self._sessions.get(session_id)
-        if state is None:
-            raise acp.RequestError.invalid_params({'session_id': session_id})
-        async with state.lock:
-            if self._sessions.get(session_id) is not state:
-                raise acp.RequestError.invalid_params(
-                    {'session_id': session_id, 'reason': 'session was closed while the command was queued'}
-                )
-            state.cancel_requested = False
-            turn = asyncio.ensure_future(self._run_command_turn(session_id, text))
-            state.active_turn = turn
-            try:
-                return await asyncio.shield(turn)
-            except asyncio.CancelledError:
-                if turn.done() and state.cancel_requested:
-                    return schema.PromptResponse(stop_reason='cancelled')
-                if state.cancel_requested:
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await asyncio.shield(turn)
-                    raise
-                turn.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await turn
-                raise
-            finally:
-                state.active_turn = None
-                state.cancel_requested = False
-
-    def _build_usage_update(self, session_id: str, usage: schema.Usage) -> schema.UsageUpdate | None:
-        if self._usage_builder is not None:
-            run_usage = self.session_last_usage(session_id)
-            return None if run_usage is None else self._usage_builder(run_usage)
-        if self._context_window is None:
-            return None
-        option = self.session_model_option(session_id)
-        size = self._context_window(option.current_value if option is not None else None)
-        if size is None or size <= 0:
-            return None
-        history = self.session_history(session_id) or ()
-        last_response = next((msg for msg in reversed(history) if isinstance(msg, ModelResponse)), None)
-        used = (
-            last_response.usage.input_tokens + last_response.usage.output_tokens
-            if last_response is not None
-            else usage.input_tokens + usage.output_tokens
-        )
-        return schema.UsageUpdate(session_update='usage_update', used=max(0, used), size=size)
-
-    async def prompt(
-        self,
-        session_id: str,
-        prompt: list[PromptContentBlock],
-        **kwargs: object,
-    ) -> schema.PromptResponse:
-        if (command_response := await self._dispatch_command(session_id, prompt)) is not None:
-            return command_response
-        response = await super().prompt(session_id=session_id, prompt=prompt, **kwargs)
-        if response.usage is not None and self._conn is not None:
-            if (usage_update := self._build_usage_update(session_id, response.usage)) is not None:
-                await self._conn.session_update(session_id=session_id, update=usage_update)
-        return response
 
 
 def _runs_terminal_auth(capabilities: schema.ClientCapabilities | None) -> bool:
@@ -655,7 +463,25 @@ def _build_pax_adapter(
     usage_limits: UsageLimits,
     configured_capabilities: Sequence[AgentCapability[None]] = (),
 ) -> PaxACPAgent:
-    return PaxACPAgent(
+    adapter: PaxACPAgent
+
+    def _usage_update(session_id: str, usage: RunUsage) -> schema.UsageUpdate | None:
+        if composed.usage is not None:
+            return composed.usage(usage)
+        option = adapter.session_model_option(session_id)
+        size = _context_window(store, (option.current_value if option is not None else None) or model)
+        if size is None or size <= 0:
+            return None
+        history = adapter.session_history(session_id) or ()
+        last_response = next((msg for msg in reversed(history) if isinstance(msg, ModelResponse)), None)
+        used = (
+            last_response.usage.input_tokens + last_response.usage.output_tokens
+            if last_response is not None
+            else usage.input_tokens + usage.output_tokens
+        )
+        return schema.UsageUpdate(session_update='usage_update', used=max(0, used), size=size)
+
+    adapter = PaxACPAgent(
         agent,
         # The agent's identity, which a distribution of Pax replaces; the command that opens it may differ.
         name=agent_name(),
@@ -671,10 +497,10 @@ def _build_pax_adapter(
         tool_presenter=composed.tool_presenter,
         models=composed.models,
         usage_limits=usage_limits,
-        commands=composed.commands,
-        usage_builder=composed.usage,
-        context_window=lambda selected: _context_window(store, selected or model),
+        commands=_acp_commands(composed.commands),
+        usage_update=_usage_update,
     )
+    return adapter
 
 
 @asynccontextmanager
@@ -714,7 +540,7 @@ async def open_acp_agent(
             capabilities=[permissions, KeepDelegatesChecked[None](permissions=permissions)],
             plugin_settings={'coder': {'sub_agents': effective.acp_sub_agents}},
         ) as agent:
-            adapter = _build_pax_adapter(
+            yield _build_pax_adapter(
                 agent,
                 composed=composed,
                 effective=effective,
@@ -722,10 +548,6 @@ async def open_acp_agent(
                 model=model,
                 usage_limits=usage_limits,
             )
-            try:
-                yield adapter
-            finally:
-                await adapter.close_background_tasks()
         return
 
     async with _open_plugin_agent(
@@ -743,7 +565,7 @@ async def open_acp_agent(
             default_model=model,
             explicit_models_setting=explicit_models_setting,
         )
-        adapter = _build_pax_adapter(
+        yield _build_pax_adapter(
             agent,
             composed=composed,
             effective=effective,
@@ -752,10 +574,6 @@ async def open_acp_agent(
             usage_limits=usage_limits,
             configured_capabilities=plugin_capabilities,
         )
-        try:
-            yield adapter
-        finally:
-            await adapter.close_background_tasks()
 
 
 async def serve_acp(

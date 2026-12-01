@@ -2746,3 +2746,69 @@ class TestSessionLastUsage:
         limited_last = limited.session_last_usage(limited_session.session_id)
         assert limited_last is not None
         assert limited_last.requests == 0
+
+
+class TestCommandsAndUsageUpdate:
+    async def test_commands_advertise_dispatch_and_cancel_and_usage_update_emits(self, tmp_path: Path) -> None:
+        from pydantic_ai_harness.experimental.acp import ACPCommand
+
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def slow(_text: str) -> str:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return 'never'  # pragma: no cover
+
+        seen_usage: list[RunUsage] = []
+
+        def build_usage(_session_id: str, usage: RunUsage) -> schema.UsageUpdate:
+            seen_usage.append(usage)
+            return schema.UsageUpdate(session_update='usage_update', used=usage.input_tokens, size=100_000)
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(
+            Agent(TestModel(custom_output_text='hello')),
+            commands=(
+                ACPCommand(name='echo', description='Echo text', handler=lambda text: f'got: {text}'),
+                ACPCommand(name='slow', description='Wait', handler=slow),
+            ),
+            usage_update=build_usage,
+        )
+        client = FakeClient()
+        adapter.on_connect(client)
+        await adapter.initialize(protocol_version=1)
+        session = await adapter.new_session(cwd=str(tmp_path))
+
+        echo_resp = await adapter.prompt(prompt=[acp.text_block('/echo hi')], session_id=session.session_id)
+        assert echo_resp.stop_reason == 'end_turn'
+        cmd_updates = [u for u in client.updates if isinstance(u, schema.AvailableCommandsUpdate)]
+        assert len(cmd_updates) == 1
+        assert [(c.name, c.description) for c in cmd_updates[0].available_commands] == [
+            ('echo', 'Echo text'),
+            ('slow', 'Wait'),
+        ]
+        assert any(
+            isinstance(u, schema.AgentMessageChunk)
+            and isinstance(u.content, schema.TextContentBlock)
+            and u.content.text == 'got: /echo hi'
+            for u in client.updates
+        )
+
+        slow_task = asyncio.create_task(adapter.prompt(prompt=[acp.text_block('/slow')], session_id=session.session_id))
+        await started.wait()
+        await adapter.cancel(session_id=session.session_id)
+        slow_resp = await slow_task
+        assert cancelled.is_set()
+        assert slow_resp.stop_reason == 'cancelled'
+
+        turn_resp = await adapter.prompt(prompt=[acp.text_block('normal')], session_id=session.session_id)
+        assert turn_resp.stop_reason == 'end_turn'
+        assert len(seen_usage) == 1
+        assert seen_usage[0].requests == 1
+        usage_updates = [u for u in client.updates if isinstance(u, schema.UsageUpdate)]
+        assert len(usage_updates) == 1
+        assert usage_updates[0].size == 100_000

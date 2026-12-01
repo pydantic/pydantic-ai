@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Hashable, Sequence
+from collections.abc import Awaitable, Callable, Hashable, Sequence
 from dataclasses import dataclass, field
 from typing import Generic, Protocol, TypeAlias
 
@@ -38,6 +38,19 @@ SessionUpdate: TypeAlias = (
     | schema.SessionInfoUpdate
     | schema.UsageUpdate
 )
+
+
+@dataclass(frozen=True, kw_only=True)
+class ACPCommand:
+    """A slash command advertised via `availableCommandsUpdate` and dispatched in `prompt`.
+
+    `handler` receives the full prompt text (e.g. `'/ping world'`) and returns the response text (or empty
+    string for no output), sync or async.
+    """
+
+    name: str
+    description: str
+    handler: Callable[[str], str | Awaitable[str]]
 
 
 @dataclass(frozen=True, kw_only=True)
