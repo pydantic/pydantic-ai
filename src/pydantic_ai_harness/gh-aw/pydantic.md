@@ -19,8 +19,8 @@ pre-agent-steps:
       # bytes it installs. `src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py`
       # rewrites them with the lock.
       lock_version=0.77.0
-      lock_blob=365f769e14ac7aca853190d357c815a2c4b3b924
-      lock_sha256=7955d8ab1192793b5e0a16e8c2d3e4b4cfe710e24c3a5d85bfeb9b40c2899a65
+      lock_blob=078cf69873d9c72d27d06c3afbcd499f450fb6c8
+      lock_sha256=b3a72a218d23184705333ef4e4a4121019beaba6d4f3c3e8498d47ddf68291f9
       # Only the lock request reads the token, and only on github.com: on another
       # host, such as GitHub Enterprise Server, `github.token` is that host's.
       lock_token=""

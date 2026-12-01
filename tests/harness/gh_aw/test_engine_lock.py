@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.util
 import re
@@ -11,6 +12,8 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 import pytest
+import yaml
+from pydantic import BaseModel, Field
 
 ROOT = Path(__file__).parents[3]
 ENGINE = ROOT / 'src' / 'pydantic_ai_harness' / 'gh-aw'
@@ -297,3 +300,45 @@ members = []
 def test_the_committed_lock_meets_the_root_projects_requirements(engine_lock: _EngineLockModule) -> None:
     root_project = (ROOT / 'pyproject.toml').read_text()
     assert engine_lock.outside_root_requirements(root_project, (ENGINE / 'requirements.txt').read_bytes()) == []
+
+
+class _Behaviors(BaseModel):
+    harness_script: str = Field(alias='harness-script')
+
+
+class _Engine(BaseModel):
+    behaviors: _Behaviors
+
+
+class _Definition(BaseModel):
+    engine: _Engine
+
+
+def test_the_lock_pins_every_distribution_the_launcher_imports_for_telemetry() -> None:
+    """A distribution the lock leaves out is not installed, so the launcher's import of it fails."""
+    # Maps each module the launcher imports on its telemetry path to its distribution.
+    distributions = {
+        'logfire': 'logfire',
+        'opentelemetry.context': 'opentelemetry-api',
+        'opentelemetry.exporter.otlp.json.file': 'opentelemetry-exporter-otlp-json-file',
+        'opentelemetry.propagate': 'opentelemetry-api',
+        'opentelemetry.sdk.trace.export': 'opentelemetry-sdk',
+    }
+    _, frontmatter, _ = (ENGINE / 'pydantic.md').read_text().split('---\n', 2)
+    harness_script = _Definition.model_validate(yaml.safe_load(frontmatter)).engine.behaviors.harness_script
+    launcher = re.search(r'const LAUNCHER = `(.*?)`;', harness_script, re.S)
+    assert launcher is not None
+    telemetry = next(
+        node
+        for node in ast.walk(ast.parse(launcher[1]))
+        if isinstance(node, ast.If)
+        and 'telemetry_path' in {name.id for name in ast.walk(node.test) if isinstance(name, ast.Name)}
+    )
+    imported = {alias.name for node in ast.walk(telemetry) if isinstance(node, ast.Import) for alias in node.names}
+    imported |= {node.module for node in ast.walk(telemetry) if isinstance(node, ast.ImportFrom) and node.module}
+    # A new import fails here until `distributions` names its distribution.
+    assert {module for module in imported if module.partition('.')[0] not in sys.stdlib_module_names} == set(
+        distributions
+    )
+    pinned = set(re.findall(r'^([a-z0-9][a-z0-9._-]*)==', (ENGINE / 'requirements.txt').read_text(), re.M))
+    assert {module: name for module, name in distributions.items() if name not in pinned} == {}
