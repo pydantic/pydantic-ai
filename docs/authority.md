@@ -77,7 +77,7 @@ An instruction that becomes true partway through a conversation stays where it w
 - Where the API accepts a system message inside the conversation, it's sent as one, in the application's voice.
 - Everywhere else it's a `<system>`-tagged user message at the same position, and the instructions get a short announcement of what the tag means, so the model can tell the application's blocks from text that merely looks like one.
 
-Text below `'operator'` authority never takes either form. [Mid-conversation system prompts](message-history.md#mid-conversation-system-prompts) has the details, and [What each rendering gives up](message-history.md#what-each-rendering-gives-up) the trade-offs between them.
+Pydantic AI renders text below `'operator'` authority in neither form, apart from the exceptions noted above. [Mid-conversation system prompts](message-history.md#mid-conversation-system-prompts) has the details, and [What each rendering gives up](message-history.md#what-each-rendering-gives-up) the trade-offs between them.
 
 ## Lookalikes
 
