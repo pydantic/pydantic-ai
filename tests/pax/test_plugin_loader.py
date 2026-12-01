@@ -1781,7 +1781,7 @@ async def test_save_settings_preserves_saved_values_under_settings_overrides(tmp
         '        return [Command(name="save_label", description="save", handler=_save)]\n'
     )
 
-    # Case 1: no stored declaration yet — overridden key is omitted rather than persisted as False.
+    # Case 1: no stored declaration yet. The overridden key is omitted rather than persisted as False.
     dir_a = tmp_path / 'a'
     dir_a.mkdir()
     first = Harness(dir_a, settings_overrides={'saver': {'sub_agents': False}})
@@ -1792,7 +1792,7 @@ async def test_save_settings_preserves_saved_values_under_settings_overrides(tmp
     assert first.store.plugins()[0].settings == {'label': 'fresh'}
     await first.loader.close('exit')
 
-    # Case 2: existing stored declaration with sub_agents=True — overridden key stays True on save.
+    # Case 2: existing stored declaration with sub_agents=True. The overridden key stays True on save.
     dir_b = tmp_path / 'b'
     dir_b.mkdir()
     second = Harness(dir_b, settings_overrides={'saver': {'sub_agents': False}})
