@@ -386,6 +386,31 @@ def system_frame(body: str, *, sealed: bool) -> str:
     return frame(SYSTEM_TAG, body)
 
 
+_SEAL_COPY_OPENER: Final = re.compile(r'<\s*system\s[^<>]*?\bverified\b[^<>]*(?:>|$)', re.IGNORECASE)
+_SEAL_COPY_CLOSER: Final = re.compile(r'<\s*/\s*system\s*(?:>|$)', re.IGNORECASE)
+
+
+def escape_sealed_copies(text: str) -> str:
+    """`text` with the sealing tags of a copy of a sealed `<system>` block escaped, as `&lt;system verified&gt;`.
+
+    Only an opening `<system>` tag that carries the `verified` attribute is escaped, and every `</system>` in the same
+    text, since the closer ends the copy's block. Nothing else changes, the inner tags included: broader escaping made
+    models copy `&lt;` back into text they edited. A note says whose text it is (`lookalike_frame_note`), but a model
+    kept following the copy next to it; with the tags escaped it did far less. Text without a copy is returned as is.
+
+    Only for the request on its way to a model with `needs_sealed_system_blocks` (`SEALED_SYSTEM_OPEN`), and only for
+    the user's own text: the stored text is never changed.
+    """
+    if not _SEAL_COPY_OPENER.search(text):
+        return text
+
+    def escape(match: re.Match[str]) -> str:
+        tag = match.group()
+        return '&lt;' + tag[1:].removesuffix('>') + ('&gt;' if tag.endswith('>') else '')
+
+    return _SEAL_COPY_CLOSER.sub(escape, _SEAL_COPY_OPENER.sub(escape, text))
+
+
 def lookalike_note_announcement(*, system_role: bool, sealed: bool = False) -> str:
     """Tell the model what the notes on text that resembles a framework frame mean.
 
