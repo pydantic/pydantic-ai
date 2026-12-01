@@ -234,8 +234,24 @@ result, as a standard run does
 from policy or by asking a person from inside the handler, or move that workflow to a standard agent
 run.
 
-Tools registered with `defer_loading=True` are rejected in a realtime session for a related reason;
-see [Deferred capability loading](capabilities.md#deferred-capability-loading).
+## Tools revealed mid-session
+
+A tool registered with `defer_loading=True` is hidden until [tool search](../tools-advanced.md#tool-search)
+reveals it, and a tool can reveal others by returning [`ToolReturn.tools`][pydantic_ai.messages.ToolReturn],
+as in a standard run. On a model that takes new tools mid-session, the session sends the provider the
+revealed tools ahead of the result that reveals them, so the model can call them from its next response.
+Loading a [deferred capability](capabilities.md#deferred-capability-loading) reveals its tools the same
+way, and that page lists the models that take new tools.
+
+A model that keeps the tools the session opened with can't be given a hidden tool later, so opening a
+session there with a `defer_loading=True` tool raises [`UserError`][pydantic_ai.exceptions.UserError] before
+connecting, unless the [seeded](history.md#seeding-a-session) history already revealed it. A tool that only
+appears after the session opens, such as from a [dynamically built toolset](../toolsets.md#dynamically-building-a-toolset), can still be
+revealed there; the session then warns that the model can't call it.
+
+The tools change mid-session only by a reveal: a dynamic toolset or `prepare_tools` hook that changes the tools
+between turns changes which calls the session accepts, not what the model is offered
+([#7251](https://github.com/pydantic/pydantic-ai/issues/7251)).
 
 ## Enqueuing prompts
 
@@ -287,6 +303,10 @@ use [`send(..., respond=False)`](turns.md#text-turns) instead. Delivered turns w
 [injecting messages mid-run](../message-history.md#injecting-messages-mid-run). A message of user
 prompt parts that holds `TextContent` is recorded as those parts, so their metadata, which isn't sent
 to the model, stays in history for the code that recognizes it, such as a background task's report.
+
+Until it's delivered, queued content can be [dequeued or given a new priority](../message-history.md#dequeuing-a-message-or-changing-its-priority)
+by its `enqueue_id`, with [`RealtimeSession.dequeue()`][pydantic_ai.realtime.RealtimeSession.dequeue] and
+[`RealtimeSession.set_enqueue_priority()`][pydantic_ai.realtime.RealtimeSession.set_enqueue_priority].
 
 `enqueue()` does not replace `send()`: it waits for the response in flight to finish, while
 [`send()`][pydantic_ai.realtime.RealtimeSession.send] delivers immediately, even while a tool call or

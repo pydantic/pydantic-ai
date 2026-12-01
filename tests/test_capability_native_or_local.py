@@ -742,6 +742,19 @@ class TestMCPCapability:
         assert isinstance(native_sse, MCPServerTool)
         assert native_sse.id == 'server1.example.com'
 
+    def test_mcp_id_from_ipv6_url(self):
+        """An IPv6 host's `:`s are spelled `-`, as for `MCPToolset`, since `:` delimits instruction ids."""
+        from pydantic_ai.mcp import MCPToolset
+
+        url = 'http://[::1]:8000/mcp'
+        cap = MCP(url=url, native=True)
+        Agent(TestModel(), capabilities=[cap])
+        native = cap.get_native_tools()[0]
+        assert isinstance(native, MCPServerTool)
+        local = cap.local
+        assert isinstance(local, MCPToolset)
+        assert cap.id == native.id == local.id == MCPToolset(url).id == '--1'
+
     def test_mcp_capabilities_on_one_host_need_explicit_ids(self):
         """Two servers on one host derive the same id, so the agent asks for an explicit one on each."""
         with pytest.raises(
@@ -1074,10 +1087,10 @@ class TestMCPCapability:
                     """\
 Be brief.
 
-<context id="toolset:docs">
+<pyai:context id="toolset:docs">
 Always search the docs first.
-</context>
-A later <context> element with the same id replaces the earlier one and stays in effect until replaced again.\
+</pyai:context>
+A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
 """
                 ]
             )
@@ -1600,7 +1613,7 @@ also from spec\
         )
 
     async def test_run_with_spec_model_as_fallback(self):
-        """Spec model is used as fallback when no run-time model is provided."""
+        """Spec model is used as fallback when no run-time model is provided, and never over the run's own `model=`."""
         agent = Agent(None)  # No model set
 
         result = await agent.run('hello', spec={'model': 'test'})
@@ -1626,8 +1639,11 @@ also from spec\
             ]
         )
 
+        result = await agent.run('hello', spec={'model': 'test'}, model=_text_model('from-run-arg'))
+        assert result.output == 'from-run-arg'
+
     async def test_run_with_spec_model_settings_merged(self):
-        """Spec model_settings are merged with run model_settings."""
+        """Spec model_settings are merged under run model_settings: the run's value wins on a key both set."""
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             max_tokens = info.model_settings.get('max_tokens') if info.model_settings else None
@@ -1638,7 +1654,7 @@ also from spec\
 
         result = await agent.run(
             'hello',
-            spec={'model_settings': {'max_tokens': 100}},
+            spec={'model_settings': {'max_tokens': 100, 'temperature': 0.1}},
             model_settings={'temperature': 0.5},
         )
         assert 'max_tokens=100' in result.output
@@ -1769,7 +1785,7 @@ from-spec\
         )
 
     async def test_run_with_spec_metadata_merged(self):
-        """Spec metadata is merged with run metadata."""
+        """Spec metadata is merged under run metadata: the run's value wins on a key both set."""
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             return make_text_response('ok')
@@ -1778,13 +1794,13 @@ from-spec\
 
         result = await agent.run(
             'hello',
-            spec={'metadata': {'spec_key': 'spec_val'}},
-            metadata={'run_key': 'run_val'},
+            spec={'metadata': {'spec_key': 'spec_val', 'source': 'spec'}},
+            metadata={'run_key': 'run_val', 'source': 'run'},
         )
         assert result.output == 'ok'
-        # Run metadata should take precedence, spec metadata should be present
-        assert result.metadata is not None
-        assert result.metadata == snapshot({'agent_key': 'agent_val', 'spec_key': 'spec_val', 'run_key': 'run_val'})
+        assert result.metadata == snapshot(
+            {'agent_key': 'agent_val', 'spec_key': 'spec_val', 'source': 'run', 'run_key': 'run_val'}
+        )
         assert result.all_messages() == snapshot(
             [
                 ModelRequest(
