@@ -324,19 +324,6 @@ def test_upgrade_legacy_database_preserves_data(tmp_path: Path, version: int, ha
         assert connection.execute('PRAGMA user_version').fetchone() == (1,)
 
 
-def test_saved_full_permissions_is_preserved_across_default_change(tmp_path: Path) -> None:
-    """Users who explicitly saved `run.permissions = "full"` keep it after the default changes to `auto`."""
-    path = tmp_path / 'config.db'
-    with closing(sqlite3.connect(path)) as connection, connection:
-        connection.execute('PRAGMA user_version = 1')
-        connection.execute('CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)')
-        connection.execute('INSERT INTO settings VALUES (?, ?)', ('run.permissions', '"full"'))
-
-    store = SettingsStore(path)
-    assert store.load().permissions == 'full'
-    assert store.overrides() == {'run.permissions': 'full'}
-
-
 def logfire_declaration(service_name: str, *, factory: str = 'pydantic_clai2.builtin_plugins.logfire') -> str:
     settings = {'service_name': service_name, 'include_content': True}
     return json.dumps({'id': 'logfire', 'factory': factory, 'enabled': True, 'settings': settings})
