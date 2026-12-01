@@ -751,6 +751,7 @@ async def test_request_native_with_arguments_dict_response(allow_model_requests:
                         tool_name='final_result',
                         args={'city': 'paris', 'country': 'france'},
                         tool_call_id='123',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=1, output_tokens=2),
@@ -774,6 +775,7 @@ async def test_request_native_with_arguments_dict_response(allow_model_requests:
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='123',
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -829,6 +831,7 @@ async def test_request_native_with_arguments_str_response(allow_model_requests: 
                         tool_name='final_result',
                         args='{"city": "paris", "country": "france"}',
                         tool_call_id='123',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=1, output_tokens=1),
@@ -852,6 +855,7 @@ async def test_request_native_with_arguments_str_response(allow_model_requests: 
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='123',
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -901,9 +905,7 @@ async def test_request_output_type_with_arguments_str_response(allow_model_reque
             ModelResponse(
                 parts=[
                     ToolCallPart(
-                        tool_name='final_result',
-                        args='{"response": 42}',
-                        tool_call_id='123',
+                        tool_name='final_result', args='{"response": 42}', tool_call_id='123', tool_kind='output'
                     )
                 ],
                 usage=RequestUsage(input_tokens=1, output_tokens=1),
@@ -927,6 +929,7 @@ async def test_request_output_type_with_arguments_str_response(allow_model_reque
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='123',
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -1086,10 +1089,19 @@ async def test_stream_structured_output_tool_call(allow_model_requests: None):
             (
                 PartStartEvent(
                     index=0,
-                    part=ToolCallPart(tool_name='final_result', args='{"city": "Paris", "coun', tool_call_id='c1'),
+                    part=ToolCallPart(
+                        tool_name='final_result', args='{"city": "Paris", "coun', tool_call_id='c1', tool_kind='output'
+                    ),
                 ),
                 ModelResponse(
-                    parts=[ToolCallPart(tool_name='final_result', args='{"city": "Paris", "coun', tool_call_id='c1')],
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"city": "Paris", "coun',
+                            tool_call_id='c1',
+                            tool_kind='output',
+                        )
+                    ],
                     usage=RequestUsage(output_tokens=1, input_tokens=1),
                     model_name='gpt-4',
                     model_id='mistral:mistral-large-latest',
@@ -1104,7 +1116,14 @@ async def test_stream_structured_output_tool_call(allow_model_requests: None):
             (
                 FinalResultEvent(tool_name='final_result', tool_call_id='c1'),
                 ModelResponse(
-                    parts=[ToolCallPart(tool_name='final_result', args='{"city": "Paris", "coun', tool_call_id='c1')],
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"city": "Paris", "coun',
+                            tool_call_id='c1',
+                            tool_kind='output',
+                        )
+                    ],
                     usage=RequestUsage(output_tokens=1, input_tokens=1),
                     model_name='gpt-4',
                     model_id='mistral:mistral-large-latest',
@@ -1121,7 +1140,10 @@ async def test_stream_structured_output_tool_call(allow_model_requests: None):
                 ModelResponse(
                     parts=[
                         ToolCallPart(
-                            tool_name='final_result', args='{"city": "Paris", "country": "Fr', tool_call_id='c1'
+                            tool_name='final_result',
+                            args='{"city": "Paris", "country": "Fr',
+                            tool_call_id='c1',
+                            tool_kind='output',
                         )
                     ],
                     usage=RequestUsage(output_tokens=2, input_tokens=2),
@@ -1140,7 +1162,10 @@ async def test_stream_structured_output_tool_call(allow_model_requests: None):
                 ModelResponse(
                     parts=[
                         ToolCallPart(
-                            tool_name='final_result', args='{"city": "Paris", "country": "France"}', tool_call_id='c1'
+                            tool_name='final_result',
+                            args='{"city": "Paris", "country": "France"}',
+                            tool_call_id='c1',
+                            tool_kind='output',
                         )
                     ],
                     usage=RequestUsage(output_tokens=3, input_tokens=3),
@@ -1159,13 +1184,19 @@ async def test_stream_structured_output_tool_call(allow_model_requests: None):
                 PartEndEvent(
                     index=0,
                     part=ToolCallPart(
-                        tool_name='final_result', args='{"city": "Paris", "country": "France"}', tool_call_id='c1'
+                        tool_name='final_result',
+                        args='{"city": "Paris", "country": "France"}',
+                        tool_call_id='c1',
+                        tool_kind='output',
                     ),
                 ),
                 ModelResponse(
                     parts=[
                         ToolCallPart(
-                            tool_name='final_result', args='{"city": "Paris", "country": "France"}', tool_call_id='c1'
+                            tool_name='final_result',
+                            args='{"city": "Paris", "country": "France"}',
+                            tool_call_id='c1',
+                            tool_kind='output',
                         )
                     ],
                     usage=RequestUsage(output_tokens=3, input_tokens=3),
@@ -1183,7 +1214,14 @@ async def test_stream_structured_output_tool_call(allow_model_requests: None):
         ]
     )
     assert run.result.response.parts == snapshot(
-        [ToolCallPart(tool_name='final_result', args='{"city": "Paris", "country": "France"}', tool_call_id='c1')]
+        [
+            ToolCallPart(
+                tool_name='final_result',
+                args='{"city": "Paris", "country": "France"}',
+                tool_call_id='c1',
+                tool_kind='output',
+            )
+        ]
     )
 
 
@@ -1536,6 +1574,27 @@ async def test_stream_structured_dict_list_form_items(allow_model_requests: None
 
     async with agent.run_stream('User prompt value') as result:
         assert await result.get_output() == snapshot({'pair': ['a', 1]})
+
+
+async def test_stream_structured_dict_type_list(allow_model_requests: None):
+    """Streamed text output whose schema gives `type` as a list of types loads, rather than failing on the list (#12889).
+
+    It needs the model to stream text instead of calling the output tool, which a recording can't reliably trigger.
+    """
+    schema = {
+        'type': 'object',
+        'properties': {
+            'name': {'type': ['string', 'null']},
+            'tags': {'type': 'array', 'items': {'type': ['string', 'integer']}},
+        },
+        'required': ['name', 'tags'],
+    }
+    mock_client = MockMistralAI.create_stream_mock([text_chunk('{"name": null, "tags": ["a", 1]}'), chunk([])])
+    model = MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=mock_client))
+    agent = Agent(model, output_type=StructuredDict(schema, name='Tagged'))
+
+    async with agent.run_stream('User prompt value') as result:
+        assert await result.get_output() == snapshot({'name': None, 'tags': ['a', 1]})
 
 
 async def test_stream_result_type_basemodel_with_default_params(allow_model_requests: None):
@@ -1989,9 +2048,7 @@ async def test_request_tool_call_with_result_type(allow_model_requests: None):
             ModelResponse(
                 parts=[
                     ToolCallPart(
-                        tool_name='final_result',
-                        args='{"lat": 51, "lng": 0}',
-                        tool_call_id='1',
+                        tool_name='final_result', args='{"lat": 51, "lng": 0}', tool_call_id='1', tool_kind='output'
                     )
                 ],
                 usage=RequestUsage(input_tokens=2, output_tokens=1),
@@ -2015,6 +2072,7 @@ async def test_request_tool_call_with_result_type(allow_model_requests: None):
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='1',
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -2139,7 +2197,9 @@ async def test_stream_tool_call_with_return_type(allow_model_requests: None):
                 conversation_id=IsStr(),
             ),
             ModelResponse(
-                parts=[ToolCallPart(tool_name='final_result', args='{"won": true}', tool_call_id='1')],
+                parts=[
+                    ToolCallPart(tool_name='final_result', args='{"won": true}', tool_call_id='1', tool_kind='output')
+                ],
                 usage=RequestUsage(input_tokens=2, output_tokens=2),
                 model_name='gpt-4',
                 model_id='mistral:mistral-large-latest',
@@ -2161,6 +2221,7 @@ async def test_stream_tool_call_with_return_type(allow_model_requests: None):
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='1',
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -3836,7 +3897,7 @@ async def test_reasoning_effort_not_sent_for_unsupported_model(allow_model_reque
     """`thinking` is silently ignored on models without adjustable reasoning, so `reasoning_effort` stays UNSET."""
     c = completion_message(MistralAssistantMessage(content='hello', role='assistant'))
     mock_client = MockMistralAI(completions=c)
-    m = MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=cast(Mistral, mock_client)))
+    m = MistralModel('mistral-large-2512', provider=MistralProvider(mistral_client=cast(Mistral, mock_client)))
     agent = Agent(m)
 
     result = await agent.run('hello', model_settings=MistralModelSettings(thinking='high'))
