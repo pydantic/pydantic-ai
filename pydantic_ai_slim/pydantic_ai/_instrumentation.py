@@ -73,8 +73,8 @@ MODEL_SETTING_ATTRIBUTES: tuple[
 )
 
 # Response headers that carry the provider's request ID: OpenAI, Azure OpenAI and others use `x-request-id`, Anthropic `request-id`.
-PROVIDER_REQUEST_ID_HEADERS = ('x-request-id', 'request-id')
-PROVIDER_REQUEST_ID_ATTRIBUTE = 'pydantic_ai.provider.request_id'
+_PROVIDER_REQUEST_ID_HEADERS = ('x-request-id', 'request-id')
+_PROVIDER_REQUEST_ID_ATTRIBUTE = 'pydantic_ai.provider.request_id'
 
 ANY_ADAPTER = TypeAdapter[Any](Any)
 _BASE64_ANY_ADAPTER = TypeAdapter[Any](Any, config=ConfigDict(ser_json_bytes='base64'))
@@ -1115,9 +1115,9 @@ def record_provider_request_id(span: Span) -> Generator[None]:
         yield
     except ModelHTTPError as error:
         if error.headers and (
-            request_id := next((error.headers[h] for h in PROVIDER_REQUEST_ID_HEADERS if h in error.headers), None)
+            request_id := next((error.headers[h] for h in _PROVIDER_REQUEST_ID_HEADERS if h in error.headers), None)
         ):
-            span.set_attribute(PROVIDER_REQUEST_ID_ATTRIBUTE, request_id)
+            span.set_attribute(_PROVIDER_REQUEST_ID_ATTRIBUTE, request_id)
         raise
 
 
