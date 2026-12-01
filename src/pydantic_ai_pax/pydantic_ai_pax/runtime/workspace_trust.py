@@ -12,7 +12,9 @@ submodule, a clone) gets its own. Outside a repository it is kept for the folder
 home folder, or the filesystem root, it holds for the session only, so Pax asks again next time.
 
 Harness `RepoContext` and `Skills` read `Workspace.authority`: an untrusted folder's instruction files and skills
-reach the model as the repository's, not in the instructions. TODO(#11839): disk sub-agents don't read it yet, so an
+reach the model as the repository's, not in the instructions, except your own files in your home (your `~` skill and
+agent folders, `~/AGENTS.md`, `~/CLAUDE.md`), which `Session.operator_paths` keeps at `'operator'` through the
+workspace's `path_authority`. TODO(#11839): disk sub-agents don't read it yet, so an
 untrusted folder's agents still load as before. TODO: a `/sandbox` conversation's workspace comes from the sandbox
 plugin, which doesn't take this decision yet.
 """
@@ -29,7 +31,7 @@ from pydantic_ai_pax.config.project_settings import PROJECT_FILE, repository_dir
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
-_INSTRUCTION_FILES = ('AGENTS.md', 'CLAUDE.md')
+INSTRUCTION_FILES = ('AGENTS.md', 'CLAUDE.md')
 """What `repo_context` loads from each folder: the first of these it finds there."""
 _SKILL_FOLDERS = (Path('.agents') / 'skills', Path('.claude') / 'skills')
 _AGENT_FOLDERS = (Path('.agents') / 'agents', Path('.claude') / 'agents', Path('.codex') / 'agents')
@@ -233,7 +235,7 @@ def repository_files(directory: Path) -> RepositoryFiles:
     agents: list[str] = []
     for folder in repository_directories(start):
         # Each folder contributes its first instruction file, as `repo_context` loads it.
-        name = next((name for name in _INSTRUCTION_FILES if os.path.isfile(folder / name)), None)
+        name = next((name for name in INSTRUCTION_FILES if os.path.isfile(folder / name)), None)
         trusted += [] if name is None else [_label(folder / name, start)]
         found = _folders(folder, _AGENT_FOLDERS, start)
         trusted += [*_folders(folder, _SKILL_FOLDERS, start), *found]

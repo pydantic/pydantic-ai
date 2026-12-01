@@ -5,7 +5,7 @@ import os
 import sqlite3
 import sys
 import weakref
-from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -498,10 +498,12 @@ def local_workspace(
     messages: Sequence[ModelMessage] = (),
     *,
     authority: Authority = 'operator',
+    path_authority: Mapping[str, Authority] | None = None,
 ) -> AgentCapability[DepsT] | None:
     """The workspace at `directory` that Pax adds beside `configured`; `None` when it adds none.
 
-    That is a `LocalWorkspace`, or a `WindowsWorkspace` on Windows, whose files have `authority`. None is
+    That is a `LocalWorkspace`, or a `WindowsWorkspace` on Windows, whose files have `authority`, except the
+    paths `path_authority` gives their own level. None is
     added when a capability loaded up front supplies the workspace of a run continuing `messages`, such as a
     sandbox. When only a capability function might, the local one defers to it.
     """
@@ -514,9 +516,11 @@ def local_workspace(
     )
     if _supplies_workspace(configured):
         # No id: a function's `LocalWorkspace` shares the default id and would replace this whole.
-        fallback = fallback_type(directory, env=_command_env(), id=None, authority=authority)
+        fallback = fallback_type(
+            directory, env=_command_env(), id=None, authority=authority, path_authority=path_authority
+        )
         return DynamicCapability[DepsT](lambda ctx: fallback)
-    return local(directory, env=_command_env(), authority=authority)
+    return local(directory, env=_command_env(), authority=authority, path_authority=path_authority)
 
 
 def interrupted_history(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
@@ -726,6 +730,11 @@ class Session(Generic[DepsT, OutputT]):
         """Whether you trust `workspace`, which sets the `authority` of the `LocalWorkspace` Pax adds to each run.
 
         `None` gives the folder's files `'operator'` authority, for a host that decides that itself.
+        """
+        self.operator_paths: Callable[[], Sequence[str]] = lambda: ()
+        """Your own files that stay at `'operator'` authority when `trust` makes the folder's `'none'`.
+
+        They are your home's skill and agent folders and instruction files: yours whatever folder you work in.
         """
         self.resolve_trust: Callable[[Path], Awaitable[WorkspaceTrust]] | None = None
         """Looks up the process-shared `WorkspaceTrust` when the session moves to another directory."""
@@ -1205,7 +1214,15 @@ class Session(Generic[DepsT, OutputT]):
         configured = [*(agent_capabilities(self.agent) or ()), *self.plugins]
         authority: Authority = 'operator' if self.trust is None else self.trust.authority
         _FOLDER_AUTHORITY.set((self.workspace, authority))
-        if (local := local_workspace(configured, self.workspace, self._messages, authority=authority)) is None:
+        # Only files below the folder's level need naming: a trusted folder's are all `'operator'` already.
+        path_authority: dict[str, Authority] = (
+            {path: 'operator' for path in self.operator_paths()} if authority != 'operator' else {}
+        )
+        if (
+            local := local_workspace(
+                configured, self.workspace, self._messages, authority=authority, path_authority=path_authority
+            )
+        ) is None:
             return False
         capabilities.append(local)
         return True

@@ -13,11 +13,13 @@ from acp import schema
 from anyio import to_thread
 
 from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.messages import Authority
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.experimental.acp import ACPSession, ACPSessionConfig, PydanticAIACPAgent
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_pax.app import open_stock_agent
+from pydantic_ai_pax.builtin_plugins.coder import CoderSettings, operator_paths
 from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -95,8 +97,14 @@ async def _session_config(session: ACPSession, *, store: SettingsStore) -> ACPSe
     if session.mcp_servers:
         names = ', '.join(server.name for server in session.mcp_servers)
         print(f'The MCP servers the client offered are not connected: {names}.', file=sys.stderr)
+    # The stock `coder`'s settings, which `open_stock_agent` loads: yours stay at `'operator'` in an untrusted folder.
+    personal_files: dict[str, Authority] = {
+        path: 'operator' for path in operator_paths(CoderSettings(), home=Path.home())
+    }
     # With nothing configured beside it, this is the folder's `LocalWorkspace`, which replaces the launch directory's.
-    workspace: AgentCapability[None] | None = local_workspace([], folder, authority=trust.authority)
+    workspace: AgentCapability[None] | None = local_workspace(
+        [], folder, authority=trust.authority, path_authority=personal_files if not trust.trusted else None
+    )
     # Cannot fail: with `configured` empty, `local_workspace` always returns a `LocalWorkspace` (a `WindowsWorkspace`
     # on Windows), never `None` or a capability function. The assert only narrows the declared return type.
     assert workspace is not None and not callable(workspace)
