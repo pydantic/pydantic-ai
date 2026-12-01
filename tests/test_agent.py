@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any, Final, Generic, Literal, NewType, Optional, Self, TypeVar, Union
 
 import anyio
+import anyio.lowlevel
 import pytest
 from dirty_equals import IsJson
 from pydantic import AliasChoices, AliasPath, BaseModel, Field, TypeAdapter, ValidationError, field_validator
@@ -11463,6 +11464,54 @@ async def test_provider_aexit_without_aenter_then_async_with():
         assert provider._own_http_client is not None  # pyright: ignore[reportPrivateUsage]
         assert not provider._own_http_client.is_closed  # pyright: ignore[reportPrivateUsage]
     assert provider._own_http_client.is_closed  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_agent_exit_in_cancelled_scope_closes_what_it_entered():
+    """An agent whose exit runs inside a cancelled scope still exits its model, and a later entry starts over.
+
+    The exit's lock acquire is a cancellation checkpoint. If the cancellation lands there, the agent counts as
+    entered for good, so no later pair enters or exits its model.
+    """
+    events: list[str] = []
+
+    class RecordingModel(TestModel):
+        async def __aenter__(self) -> Self:
+            events.append('enter')
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            await anyio.lowlevel.checkpoint()
+            events.append('exit')
+
+    agent = Agent(RecordingModel())
+
+    with anyio.CancelScope() as scope:
+        async with agent:
+            scope.cancel()
+    assert events == ['enter', 'exit']
+
+    async with agent:
+        assert events == ['enter', 'exit', 'enter']
+    assert events == ['enter', 'exit', 'enter', 'exit']
+
+
+@requires_openai
+async def test_provider_exit_in_cancelled_scope_closes_client():
+    """A provider whose exit runs inside a cancelled scope still closes its client, and a later entry builds a new one."""
+    provider = OpenAIProvider(api_key='test-key')
+
+    with anyio.CancelScope() as scope:
+        async with provider:
+            first_client = provider.client._client  # pyright: ignore[reportPrivateUsage]
+            assert not first_client.is_closed
+            scope.cancel()
+    assert first_client.is_closed
+
+    async with provider:
+        second_client = provider.client._client  # pyright: ignore[reportPrivateUsage]
+        assert second_client is not first_client
+        assert not second_client.is_closed
+    assert second_client.is_closed
 
 
 @requires_openai

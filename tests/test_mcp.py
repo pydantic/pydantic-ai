@@ -789,6 +789,23 @@ class TestMCPToolsetIntegration:
         with pytest.raises(ValueError, match='called more times than'):
             await toolset.__aexit__(None, None, None)
 
+    async def test_exit_in_cancelled_scope_closes_session(self, fastmcp_server: FastMCP[None]):
+        """A toolset whose exit runs inside a cancelled scope still closes its session, and a later entry reconnects."""
+        toolset = MCPToolset(fastmcp_server)
+
+        with anyio.CancelScope() as scope:
+            async with toolset:
+                assert toolset.client.is_connected()
+                scope.cancel()
+        assert not toolset.is_running
+        assert not toolset.client.is_connected()
+
+        async with toolset:
+            assert toolset.client.is_connected()
+            assert await toolset.list_tools()
+        assert not toolset.is_running
+        assert not toolset.client.is_connected()
+
     @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
     @pytest.mark.parametrize('entered', [True, False], ids=['entered', 'plain'])
     async def test_stdio_server_stops_once_agent_and_toolset_are_dropped(self, entered: bool):

@@ -7,8 +7,10 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, timedelta
 from decimal import Decimal
-from typing import Any, Literal, cast
+from typing import Any, Literal, Self, cast
 
+import anyio
+import anyio.lowlevel
 import httpx2
 import pytest
 from dirty_equals import IsJson, IsOneOf
@@ -71,6 +73,7 @@ from pydantic_ai.models import (
 from pydantic_ai.models.fallback import FallbackModel, ResponseRejected
 from pydantic_ai.models.function import AgentInfo, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings, InstrumentedModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.native_tools._tool_search import ToolSearchTool
 from pydantic_ai.output import OutputObjectDefinition
@@ -3198,6 +3201,32 @@ async def test_fallback_model_instrumented_lifecycle():
         assert not provider2._own_http_client.is_closed  # pyright: ignore[reportPrivateUsage]
     assert provider1._own_http_client.is_closed  # pyright: ignore[reportPrivateUsage]
     assert provider2._own_http_client.is_closed  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_fallback_model_exit_in_cancelled_scope_exits_sub_models():
+    """A `FallbackModel` whose exit runs inside a cancelled scope still exits its models, and a later entry starts over."""
+    events: list[str] = []
+
+    class RecordingModel(TestModel):
+        async def __aenter__(self) -> Self:
+            events.append('enter')
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            await anyio.lowlevel.checkpoint()
+            events.append('exit')
+
+    fallback = FallbackModel(RecordingModel(), RecordingModel())
+
+    with anyio.CancelScope() as scope:
+        async with fallback:
+            scope.cancel()
+    assert events == ['enter', 'enter', 'exit', 'exit']
+
+    events.clear()
+    async with fallback:
+        assert events == ['enter', 'enter']
+    assert events == ['enter', 'enter', 'exit', 'exit']
 
 
 @requires_openai
