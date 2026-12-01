@@ -239,9 +239,8 @@ class SupportsRealpath(Protocol):
 class SupportsMove(Protocol):
     """Optional native move, for [`Workspace.move`][pydantic_ai.workspaces.Workspace.move].
 
-    Without it, `Workspace.move` runs `mv` in the backend's shell, and on a backend without commands it
-    copies through the file methods and then removes the source, which is not atomic. Implement it when
-    the provider can rename, and make it atomic where the environment allows.
+    Without it, `Workspace.move` copies through the file methods and then removes the source, which is not
+    atomic. Implement it when the provider's file API can rename, and make it atomic where the environment allows.
     """
 
     async def move(self, src: str, dst: str) -> None:
@@ -258,8 +257,8 @@ class SupportsMove(Protocol):
 class SupportsCopy(Protocol):
     """Optional native copy, for [`Workspace.copy`][pydantic_ai.workspaces.Workspace.copy].
 
-    Without it, `Workspace.copy` runs `cp` in the backend's shell, and on a backend without commands it
-    copies through the file methods.
+    Without it, `Workspace.copy` copies through the file methods, moving each file into place with the
+    backend's [`SupportsMove`][pydantic_ai.workspaces.SupportsMove] when it has one.
     """
 
     async def copy(self, src: str, dst: str) -> None:

@@ -1,21 +1,20 @@
-"""`Workspace.move` and `Workspace.copy`: the backend's own, `mv` and `cp` in its shell, or built from file methods.
+"""`Workspace.move` and `Workspace.copy`: the backend's own, or built from its file methods.
 
-Not VCR tests: nothing here talks to a model provider. Most tests run each way over a real directory, so all
-three agree on what lands where and what they refuse.
+Not VCR tests: nothing here talks to a model provider. Most tests run each way over a real directory (the local
+backend's own, and built from a commands-only or a filesystem-only backend's file methods), so all three agree on
+what lands where and what they refuse.
 """
 
 from __future__ import annotations
 
 import errno
 import os
-from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Literal
 
 import pytest
 
 from pydantic_ai.workspaces import (
-    CommandResult,
     LocalWorkspaceBackend,
     Workspace,
     WorkspaceReadOnlyError,
@@ -27,15 +26,15 @@ from .workspace_fakes import FakeWorkspace, FilesystemOnlyWorkspaceBackend, RunO
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
 
-Mode = Literal['native', 'shell', 'composed']
-modes = pytest.mark.parametrize('mode', ['native', 'shell', 'composed'])
+Mode = Literal['native', 'commands-only', 'filesystem-only']
+modes = pytest.mark.parametrize('mode', ['native', 'commands-only', 'filesystem-only'])
 
 
 def _workspace(root: Path, mode: Mode) -> Workspace:
     backend = LocalWorkspaceBackend(root)
     if mode == 'native':
         return Workspace(backend)
-    if mode == 'shell':
+    if mode == 'commands-only':
         return Workspace(RunOnlyWorkspaceBackend(backend))
     return Workspace(FilesystemOnlyWorkspaceBackend(backend))
 
@@ -194,32 +193,43 @@ async def test_local_copy_leaves_no_partial_copy_when_it_fails(
     assert _tree(tmp_path) == before
 
 
-@pytest.mark.parametrize('cleanup_fails', [False, True])
-async def test_shell_copy_removes_an_interrupted_copy(tmp_path: Path, cleanup_fails: bool) -> None:
+async def test_composed_move_and_copy_replace_a_symlink_rather_than_its_target(tmp_path: Path) -> None:
+    """Otherwise moving `a.txt` onto a link to it would write through the link and then delete the only copy."""
     (tmp_path / 'a.txt').write_text('a')
-    cleanups: list[str] = []
+    (tmp_path / 'b.txt').write_text('b')
+    (tmp_path / 'to_a').symlink_to('a.txt')
+    (tmp_path / 'to_b').symlink_to('b.txt')
+    workspace = _workspace(tmp_path, 'commands-only')
 
-    class InterruptedBackend(RunOnlyWorkspaceBackend):
-        async def run(
-            self,
-            command: str | Sequence[str],
-            *,
-            shell: bool = False,
-            env: Mapping[str, str] | None = None,
-            timeout: float | None = None,
-        ) -> CommandResult:
-            if isinstance(command, str) and command.startswith('rm -rf -- '):
-                cleanups.append(command)
-                if cleanup_fails:
-                    raise RuntimeError('cleanup failed')
-            if isinstance(command, str) and 'cp -R' in command:
-                raise RuntimeError('copy interrupted')
-            return await super().run(command, shell=shell, env=env, timeout=timeout)
+    await workspace.copy('a.txt', 'to_b')
+    await workspace.move('a.txt', 'to_a')
 
-    with pytest.raises(RuntimeError, match='copy interrupted'):
-        await Workspace(InterruptedBackend(LocalWorkspaceBackend(tmp_path))).copy('a.txt', 'b.txt')
+    assert not (tmp_path / 'to_a').is_symlink()
+    assert not (tmp_path / 'to_b').is_symlink()
+    assert _tree(tmp_path) == {'b.txt': 'b', 'to_a': 'a', 'to_b': 'a'}
 
-    assert cleanups == [IsStr(regex=r"rm -rf -- .*/\.pydantic-ai-\w+\.tmp'?")]
+
+async def test_composed_copy_refuses_a_symlinked_directory_in_the_tree(tmp_path: Path) -> None:
+    """`src/loop` leads back to `src`, so copying what it leads to would never end."""
+    (tmp_path / 'src').mkdir()
+    (tmp_path / 'src' / 'loop').symlink_to('.')
+
+    with pytest.raises(OSError, match='a symlink to a directory'):
+        await _workspace(tmp_path, 'commands-only').copy('src', 'dst')
+
+    assert os.path.islink(tmp_path / 'src' / 'loop')
+
+
+async def test_a_backend_with_commands_moves_and_copies_without_running_one() -> None:
+    """A file operation never becomes a command, which a sandbox or a command approval policy would see."""
+    backend = FakeWorkspace('commands', {'/workspace/a.txt': b'a'})
+    workspace = Workspace(backend)
+
+    await workspace.copy('a.txt', 'b.txt')
+    await workspace.move('a.txt', 'c.txt')
+
+    assert backend.files == {'/workspace/b.txt': b'a', '/workspace/c.txt': b'a'}
+    assert backend.commands == []
 
 
 class _MovingBackend(FilesystemOnlyWorkspaceBackend):
