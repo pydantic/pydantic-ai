@@ -38,8 +38,8 @@ flowchart TB
 ## Usage
 
 `KeenableSearch` is a [capability](../capabilities/overview.md) that adds
-`web_search` and `get_page`, caps what each returns, and adds short research
-guidance to the system prompt. Keenable's endpoints are keyless by default, and
+`web_search` and `get_page`, caps what each returns, and puts short research
+guidance in the system prompt. Keenable's endpoints are keyless by default, and
 the capability talks to them over `httpx2` (already a dependency of
 `pydantic-ai-harness`), so nothing extra needs to be installed or configured.
 The examples use an Anthropic model, so set `ANTHROPIC_API_KEY` for them.
