@@ -5298,6 +5298,7 @@ class CloudflareGenerateCase:
     prompt: str
     multipart: bool
     raw_fragments: tuple[bytes, ...]
+    media_type: str
 
 
 CLOUDFLARE_GENERATE_CASES = [
@@ -5307,6 +5308,7 @@ CLOUDFLARE_GENERATE_CASES = [
         prompt='A simple blue circle on a white background.',
         multipart=False,
         raw_fragments=(),
+        media_type='image/jpeg',
     ),
     CloudflareGenerateCase(
         model_name='@cf/black-forest-labs/flux-2-klein-4b',
@@ -5314,6 +5316,7 @@ CLOUDFLARE_GENERATE_CASES = [
         prompt='A simple blue circle on a white background.',
         multipart=True,
         raw_fragments=(b'name="prompt"', b'name="width"'),
+        media_type='image/jpeg',
     ),
     CloudflareGenerateCase(
         model_name='@cf/leonardo/lucid-origin',
@@ -5321,6 +5324,7 @@ CLOUDFLARE_GENERATE_CASES = [
         prompt='A scenic landscape with rolling green hills and a clear blue sky.',
         multipart=False,
         raw_fragments=(),
+        media_type='image/jpeg',
     ),
     CloudflareGenerateCase(
         model_name='@cf/leonardo/phoenix-1.0',
@@ -5328,6 +5332,7 @@ CLOUDFLARE_GENERATE_CASES = [
         prompt='A scenic landscape with rolling green hills and a clear blue sky.',
         multipart=False,
         raw_fragments=(),
+        media_type='image/jpeg',
     ),
     CloudflareGenerateCase(
         model_name='@cf/stabilityai/stable-diffusion-xl-base-1.0',
@@ -5335,6 +5340,7 @@ CLOUDFLARE_GENERATE_CASES = [
         prompt='A simple blue circle on a white background.',
         multipart=False,
         raw_fragments=(),
+        media_type='image/png',
     ),
 ]
 
@@ -5349,7 +5355,7 @@ async def test_cloudflare_generate(
     )
     assert isinstance(model, CloudflareImageGenerationModel)
     result = await ImageGenerator(model).generate(case.prompt, settings=case.settings)
-    assert result.image.media_type in ('image/png', 'image/jpeg', 'image/webp')
+    assert result.image.media_type == case.media_type
     assert result.image.data
     assert result.model_name == case.model_name
     assert result.provider_name == 'cloudflare'
@@ -5372,6 +5378,7 @@ async def test_cloudflare_edit(
         'Paint the fruit in watercolor.', images=[image_content], settings={'dimensions': (256, 256)}
     )
     assert result.image.data
+    assert result.image.media_type == 'image/jpeg'
     assert b'name="input_image_0"' in request_capture.raw_bodies[-1]
 
 
