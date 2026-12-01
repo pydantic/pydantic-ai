@@ -201,7 +201,7 @@ type as unknown ([#15632](https://github.com/pydantic/pydantic-ai/issues/15632))
 with `NODE_OPTIONS`: 6 GB for each of a pull request's three workers, and 12 GB for each of the two
 parts on merge groups and `main`. On CI's runners, one process over the whole project with a 12 GB
 limit still emptied its cache 46 to 51 times, two workers with 6 GB each did 11 to 44 times, and
-neither of the two parts ever did: the larger one peaked at about 8 GB.
+neither of the two parts ever did: the larger one peaked at 8.4 GB.
 
 ## Documentation Changes
 

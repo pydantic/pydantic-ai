@@ -488,21 +488,21 @@ jobs:
         # Fail a pyright run that stalls. `PYRIGHT_TIME_BUDGET` below judges a run only once pyright
         # exits, and only on pull requests, so a stalled pyright held this step for over 44 minutes
         # (#15192), with nothing to stop it before GitHub's 6-hour job limit. A merge group or `main`
-        # push makes two runs here, then one for `.github/scripts`; together they took 294 and 373 s
-        # on #15641, and 20 minutes is about 3x the slower.
+        # push makes two runs here, then one for `.github/scripts`; together they took 294 to 373 s
+        # on #15641, and 20 minutes is about 3x the slowest.
         timeout-minutes: 20
         env:
           # A pyright process empties its type cache once its heap passes about 86% of Node's limit,
           # even in the middle of a file, and can then report a used `import a.b` as unused or a
           # type as unknown (#15632). So merge groups and `main` pushes check the root project as two
           # single-process runs, one after the other, each over half of pyright's file list, with a
-          # 12 GB heap (`PYRIGHT_PARTS`). Two samples of each layout, on different runners (#15641);
-          # wall is the sum of pyright's own times, `.github/scripts` included:
+          # 12 GB heap (`PYRIGHT_PARTS`). Two samples of each layout and three of the halves, on
+          # different runners (#15641); wall is the sum of pyright's own times, `.github/scripts` included:
           #
           #   layout                              cache flushes  heap                      runner peak      wall
           #   two workers in parallel, 6 GB heap  11 and 44      5.4 to 5.7 GB at flush    12.8 to 13.1 GB  317 and 327 s
           #   one process, 12 GB heap             46 and 51      10.7 to 11.2 GB at flush  13.0 GB          319 and 328 s
-          #   two halves in turn, 12 GB heap      0              8.0 and 6.1 GB at most    9.7 GB           294 and 373 s
+          #   two halves in turn, 12 GB heap      0              8.4 and 6.2 GB at most    9.7 GB           294 to 373 s
           #
           # Three workers in parallel fill the runner's 16 GB. A pull request gets here only when
           # pyright-rs did not pass, and keeps them with a 6 GB heap, and with that the risk of
