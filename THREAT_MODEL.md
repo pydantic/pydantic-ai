@@ -25,13 +25,13 @@ A vulnerability in a third-party dependency or in CPython belongs to that projec
 
 ## What we treat as a vulnerability
 
-A security advisory, and the CVE that comes with it, is for a broken security boundary that Pydantic AI documents, with a clear and realistic path for an attacker to exploit it. Everything else that is wrong is a bug or a hardening change: we fix it in a public pull request and list it in the release notes, and users get the fix by staying on the latest release. The same bar applies whoever finds the problem, our own reviews included.
+A security advisory, and the CVE that comes with it, is for a broken security boundary that Pydantic AI documents, with a clear and realistic path for an attacker to exploit it. Everything else that is wrong is a bug or a hardening change: we fix it in a public pull request and list it in the release notes, and users get the fix by upgrading to a release that has it (V1 gets security fixes for the period the [version policy](docs/version-policy.md) gives). The same bar applies whoever finds the problem, our own reviews included.
 
 The exploitation path decides. When we can't describe how a realistic attacker, in a deployment the documentation supports, gets from input they control to a consequence they shouldn't have, we harden the code as a bug rather than publish an advisory, even when the defect is real and the affected code is security-related. This is a judgment we make deliberately: an advisory asks every user to act, so we keep advisories for the problems that warrant it.
 
 A report is a vulnerability when all four of these hold:
 
-1. This document or the component's documentation states the control as a security guarantee, in a launched package and a published release.
+1. This document or the component's documentation states the control as a security guarantee, in a published release of a package that isn't in beta (see the beta packages in [Scope and deployment profiles](#scope-and-deployment-profiles)).
 2. Pydantic AI's code breaks that guarantee in a configuration the documentation supports. A report that needs the application to turn off a secure default, override a documented control, or configure against the documentation describes a configuration, not a vulnerability.
 3. Input an attacker controls reaches the broken control: a network request, client-submitted history or protocol fields, a URL, fetched content, a tool or MCP result, or model output that any of these steers. See [Assets and adversaries](#assets-and-adversaries). A report that needs the attacker to already know a secret, such as a credential or an unguessable identifier like a provider's random file ID, has no such path: an unguessable identifier is itself a secret.
 4. The consequence reaches infrastructure, credentials, or other people's data: a request to an internal or cloud-metadata address, code or file access outside a documented sandbox, a credential or another user's data reaching an audience the application did not choose, or an action that skips an authorization check the library enforces.
@@ -59,9 +59,9 @@ We fix these as bugs or hardening, with the priority their impact deserves.
 - **Prompt injection, including of the application's voice**, unless it gets past a control listed above. See [Tool actions, approvals, and prompt injection](#tool-actions-approvals-and-prompt-injection).
 - **Filters that are not boundaries.** `ToolCallJudge`, `ApprovalReviewer`, `Permissions` rules, shell command filters, and file-tool path checks in `LocalWorkspace`, `WindowsWorkspace` and `BubblewrappedWorkspace`.
 - **Documentation that says more than the code does.** A claim the code does not meet is a bug in the code or the documentation. It is a vulnerability only when the documentation clearly promises the behavior as a security property and the report has a realistic exploitation path that meets all four conditions above.
-- Reports against unlaunched packages, examples and documentation snippets, dependencies and CPython, and the repository's own CI workflows, as described above and in [Repository CI and agentic workflows](#repository-ci-and-agentic-workflows).
+- Reports against a beta package's own code, examples and documentation snippets, dependencies and CPython, and the repository's own CI workflows, as described in [Scope and deployment profiles](#scope-and-deployment-profiles) and in [Repository CI and agentic workflows](#repository-ci-and-agentic-workflows).
 
-When unsure, report privately anyway. A maintainer moves a report that falls outside this bar to a public issue or pull request.
+When unsure, report privately anyway. A maintainer closes a report that falls outside this bar and asks the reporter to open a public issue, or opens one with the reporter's agreement, or fixes it in a public pull request.
 
 ## Assets and adversaries
 

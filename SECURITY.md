@@ -25,13 +25,13 @@ When there is no clear exploitation path, we harden the code as a bug instead, e
 - reports that need the attacker to already hold a secret, such as an unguessable identifier;
 - reports that need a secure default turned off, or a configuration the documentation advises against.
 
-[THREAT_MODEL.md](THREAT_MODEL.md#what-we-treat-as-a-vulnerability) has the full bar and the boundaries it applies to. If you are not sure, report privately; we will move a report that falls outside the bar to a public issue.
+[THREAT_MODEL.md](THREAT_MODEL.md#what-we-treat-as-a-vulnerability) has the full bar and the boundaries it applies to. If you are not sure, report privately. If a report falls outside the bar, we close it and ask you to open a public issue, or open one ourselves with your agreement.
 
 ## Advisories and CVEs
 
 The same bar applies to every report, including problems we find ourselves. We publish a GitHub security advisory once patched releases are available, and Pydantic's CVE Numbering Authority assigns its CVE. Where several problems in one feature are fixed in the same release, we publish one advisory that covers them and credit every reporter.
 
-Fixes, for vulnerabilities and bugs alike, ship in new releases. Stay on the latest release to receive them; the [version policy](docs/version-policy.md) describes how releases are versioned.
+Fixes, for vulnerabilities and bugs alike, ship in new V2 releases: upgrade to the latest release to receive them. V1 receives security fixes for at least 6 months after V2's stable release, as the [version policy](docs/version-policy.md) describes.
 
 ## Severity
 
