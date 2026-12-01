@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-import functools
 import inspect
 import logging
 import operator
 import warnings
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import MagicMock
 
 import pytest
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, InstructionChangePolicy, RunContext
 from pydantic_ai.capabilities import AbstractCapability, Hooks, ProcessHistory
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -2064,7 +2064,10 @@ class TestEndToEnd:
 class TestRestateChangedInstructions:
     @staticmethod
     def _agent(
-        rules: dict[str, str], *, capability: RestateChangedInstructions[None] | None = None, on_change: Any = 'append'
+        rules: dict[str, str],
+        *,
+        capability: RestateChangedInstructions[None] | None = None,
+        on_change: InstructionChangePolicy = 'append',
     ) -> tuple[Agent[None, str], list[list[ModelMessage]]]:
         """An agent with one instruction function per rule, plus the requests its model was sent."""
         seen: list[list[ModelMessage]] = []
@@ -2077,8 +2080,13 @@ class TestRestateChangedInstructions:
         agent = Agent[None, str](
             model, deps_type=type(None), capabilities=[capability or RestateChangedInstructions[None]()]
         )
+
+        def read(name: str) -> Callable[[], str]:
+            # Not a `functools.partial` of `dict.__getitem__`, which has no signature on Python 3.11.
+            return lambda: rules[name]
+
         for name in rules:
-            agent.instructions(name=name, on_change=on_change)(functools.partial(rules.__getitem__, name))
+            agent.instructions(name=name, on_change=on_change)(read(name))
         return agent, seen
 
     def test_restates_a_changed_instruction_until_it_changes_back(self):
@@ -2165,7 +2173,7 @@ class TestRestateChangedInstructions:
         class Source(AbstractCapability[None]):
             id = 'source'
 
-            def get_instructions(self) -> Any:
+            def get_instructions(self):
                 return lambda: InstructionPart(content=text['value'], name='cap', on_change='append')
 
         seen: list[list[ModelMessage]] = []
