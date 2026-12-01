@@ -1953,10 +1953,14 @@ def test_bedrock_minimax():
 
 @pytest.mark.skipif(not bedrock_imports(), reason='bedrock not installed')
 def test_bedrock_deepseek_v3_2():
-    """DeepSeek V3.2 via Bedrock: Bedrock-specific thinking override on top of upstream `deepseek_model_profile`."""
+    """DeepSeek V3.2 via Bedrock: Bedrock-specific thinking override and inline tool schemas on top of upstream `deepseek_model_profile`.
+
+    `test_bedrock_deepseek_v3_2_sends_object_tool_arguments_as_objects` covers the request this sends (#12273).
+    """
     profile = BedrockProvider.model_profile('deepseek.v3.2')
     assert _normalize(profile) == snapshot(
         {
+            'json_schema_transformer': InlineDefsJsonSchemaTransformer,
             'supports_thinking': True,
             'bedrock_thinking_variant': 'deepseek',
             'bedrock_supports_stop_sequences': False,
