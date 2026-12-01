@@ -1632,8 +1632,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
     `async with` when driving the toolset directly.
 
     Page text is extracted with Playwright itself (`inner_text`), across the main
-    frame and any child frames, and every textual result is truncated to
-    `max_content_tokens`; no HTML-to-Markdown dependency is pulled in. `screenshot`
+    frame and the child frames the session does not withhold, and every textual
+    result is truncated to `max_content_tokens`; no HTML-to-Markdown dependency is pulled in. `screenshot`
     returns a `ToolReturn` carrying `BinaryContent` so vision models see the image
     natively instead of a base64 string bloating the text context.
 

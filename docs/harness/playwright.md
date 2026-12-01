@@ -437,7 +437,9 @@ three places:
 
 - Tools that return page text (`navigate`, `click`, `get_text` without a
   selector, and the rest) append the text of each child frame that has any,
-  inside the same token budget.
+  inside the same token budget. With `cdp_context='default'`, a frame outside the
+  web is left out, as [Reusing the default context](#reusing-the-default-context)
+  describes.
 - `wait_for` watches the page and every child frame at once; the first match
   wins.
 - `snapshot` includes frame content, and its refs carry the frame they came
