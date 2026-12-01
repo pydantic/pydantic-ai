@@ -526,7 +526,7 @@ The guard screens the event stream: `run_stream_events()`, the `event_stream_han
 
 A replacement changes only what the event stream carries, not the message history or the run's output: add `OutputGuardrail` and `ToolGuardrail` for those.
 
-A [`ModelResponseRejectedEvent`](../agent.md#rejected-responses) passes with its response's text, thinking, and tool-call parts removed, and with its `provider_details` and retry feedback `content` left empty so they cannot quote screened content.
+A [`ModelResponseRejectedEvent`](../agent.md#rejected-responses) passes with its response's text, thinking, and tool-call parts removed, since the stream already carried what the guard released of them. Its `provider_details` and retry feedback `content`, which could quote those parts, are left empty.
 
 Adding `StreamGuardrail` makes `run()` and `run_sync()` stream every model request, so the guard runs (and `block` raises) even when nothing reads the events. A model that cannot stream fails with `UserError`.
 
