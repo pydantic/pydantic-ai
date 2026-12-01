@@ -8478,19 +8478,22 @@ async def test_bedrock_zai_native_output(allow_model_requests: None, bedrock_pro
     assert not any(isinstance(part, ToolCallPart) for message in result.all_messages() for part in message.parts)
 
 
-async def test_bedrock_ergo_native_output(
-    allow_model_requests: None, bedrock_provider: BedrockProvider, vcr: Cassette
-) -> None:
+async def test_bedrock_ergo_native_output(allow_model_requests: None, bedrock_provider: BedrockProvider) -> None:
     class Answer(BaseModel):
         code: str
 
     model = BedrockConverseModel('global.amazon.ergo-1.0', provider=bedrock_provider)
     agent = Agent(model, output_type=NativeOutput(Answer))
-    result = await agent.run('Return the code ERGO-842.')
+    with _capture_bedrock_request_bodies(model, 'Converse') as sent_requests:
+        result = await agent.run('Return the code ERGO-842.')
 
     assert result.output == Answer(code='ERGO-842')
-    sent = single_request_body(vcr)
-    assert sent['outputConfig']['textFormat']['type'] == 'json_schema'
+    [sent] = sent_requests
+    text_format = sent['outputConfig']['textFormat']
+    assert text_format['type'] == 'json_schema'
+    assert json.loads(text_format['structure']['jsonSchema']['schema']) == snapshot(
+        {'properties': {'code': {'type': 'string'}}, 'required': ['code'], 'title': 'Answer', 'type': 'object'}
+    )
 
 
 class _NestedInner(BaseModel):
