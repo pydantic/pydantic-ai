@@ -592,9 +592,9 @@ def _bedrock_error(code: str, message: str, status_code: int) -> ClientError:
             id='connection',
         ),
         pytest.param(
-            lambda: CredentialRetrievalError(provider='container-role', error_msg='Read timed out'),
-            set[type[ModelAPIError]](),
-            {'message': 'Error when retrieving credentials from container-role: Read timed out'},
+            lambda: CredentialRetrievalError(provider='container-role', error_msg='response body'),
+            {ModelConnectionError},
+            {'phase': None, 'message': 'Failed to retrieve AWS credentials (CredentialRetrievalError)'},
             id='credential-retrieval',
         ),
     ],

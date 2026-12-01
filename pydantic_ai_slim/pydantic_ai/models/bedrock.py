@@ -233,9 +233,11 @@ def _map_api_errors(
         timeout = isinstance(e, (ReadTimeoutError, ConnectTimeoutError))
         raise _model_errors.connection_error(model_name, str(e), e, timeout=timeout) from e
     except (CredentialRetrievalError, MetadataRetrievalError) as e:
-        # botocore refreshes temporary credentials while it signs a request. `TokenRetrievalError` stays raw with
-        # `UnauthorizedSSOTokenError`: botocore raises one or the other for an expired SSO login, by profile format.
-        raise ModelAPIError(model_name=model_name, message=str(e)) from e
+        # botocore refreshes temporary credentials while it signs a request. Its message can hold a credential
+        # command's stderr or the metadata endpoint's response body, so it stays on `__cause__`.
+        # `TokenRetrievalError` stays raw: botocore does not tell a dead SSO login from a transient sso-oidc failure.
+        message = f'Failed to retrieve AWS credentials ({type(e).__name__})'
+        raise _model_errors.connection_error(model_name, message, e, timeout=False) from e
     except Urllib3HTTPError as e:
         # botocore reads an event stream straight from the urllib3 response, so a connection that breaks off or
         # times out mid-stream raises the raw urllib3 error rather than a botocore one.

@@ -869,12 +869,14 @@ async def test_bedrock_credential_refresh_error_falls_back(
 ):
     """botocore refreshes expired credentials while it signs the request, so a failed refresh surfaces from the API call.
 
+    botocore's message, which can hold a credential command's stderr, stays out of the failed attempt in the history.
+
     Not a VCR test: the refresh fails before a request is sent.
     """
     env.remove('AWS_BEARER_TOKEN_BEDROCK')
 
     def refresh() -> dict[str, str]:
-        raise CredentialRetrievalError(provider='container-role', error_msg='Read timed out')
+        raise CredentialRetrievalError(provider='custom-process', error_msg='stderr of the credential command')
 
     credentials = RefreshableCredentials(
         access_key='test-access-key',
@@ -882,7 +884,7 @@ async def test_bedrock_credential_refresh_error_falls_back(
         token='test-token',
         expiry_time=datetime.now(UTC) - timedelta(minutes=1),
         refresh_using=refresh,
-        method='container-role',
+        method='custom-process',
     )
     mocker.patch.object(BotocoreSession, 'get_credentials', return_value=credentials)
     model = BedrockConverseModel('us.amazon.nova-micro-v1:0', provider=BedrockProvider(region_name='us-east-1'))
@@ -892,9 +894,13 @@ async def test_bedrock_credential_refresh_error_falls_back(
         async with agent.run_stream('hi') as result:
             output = await result.get_output()
     else:
-        output = (await agent.run('hi')).output
+        result = await agent.run('hi')
+        output = result.output
 
     assert output == 'from fallback'
+    assert [attempt.error for attempt in result.response.failed_attempts or []] == snapshot(
+        ['ModelConnectionError: Failed to retrieve AWS credentials (CredentialRetrievalError)']
+    )
 
 
 def _bedrock_arn(resource: str) -> str:

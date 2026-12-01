@@ -698,8 +698,10 @@ class BedrockEmbeddingModel(EmbeddingModel):
             timeout = isinstance(e, (ReadTimeoutError, ConnectTimeoutError))
             raise _model_errors.connection_error(self.model_name, str(e), e, timeout=timeout) from e
         except (CredentialRetrievalError, MetadataRetrievalError) as e:
-            # botocore refreshes temporary credentials while it signs a request.
-            raise ModelAPIError(model_name=self.model_name, message=str(e)) from e
+            # botocore refreshes temporary credentials while it signs a request. Its message can hold a credential
+            # command's stderr or the metadata endpoint's response body, so it stays on `__cause__`.
+            message = f'Failed to retrieve AWS credentials ({type(e).__name__})'
+            raise _model_errors.connection_error(self.model_name, message, e, timeout=False) from e
 
         # Extract input token count from HTTP headers
         input_tokens = int(
