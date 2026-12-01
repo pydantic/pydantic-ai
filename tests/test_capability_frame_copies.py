@@ -8,7 +8,7 @@ given, the way the other framing tests do.
 from __future__ import annotations
 
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,7 +17,7 @@ from inline_snapshot import snapshot
 
 from pydantic_ai import Agent
 from pydantic_ai._framing import CapabilityFrames, capability_frames_in_scope, lookalike_tags, resembles_frame
-from pydantic_ai.capabilities import AbstractCapability, Instrumentation
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Instrumentation, WrapperCapability
 from pydantic_ai.messages import (
     CapabilityPart,
     DataCapabilityPart,
@@ -234,3 +234,23 @@ def test_a_frame_that_is_not_in_scope_is_ordinary_text() -> None:
         # The check on the application's own text is unchanged: it never counts a capability's tag.
         assert not resembles_frame(text)
     assert lookalike_tags(text) == []
+
+
+@pytest.mark.parametrize(
+    'wrap',
+    [
+        pytest.param(lambda cap: CombinedCapability([cap]), id='combined'),
+        pytest.param(lambda cap: CombinedCapability([CombinedCapability([cap])]), id='nested-combined'),
+        pytest.param(lambda cap: WrapperCapability(wrapped=cap), id='wrapper'),
+    ],
+)
+async def test_a_wrapped_capabilitys_tag_is_still_noted_and_its_own_tool_exempt(
+    wrap: Callable[[AbstractCapability[None]], AbstractCapability[None]],
+) -> None:
+    model, sent = _calling('get_status', 'fetch_page')
+    agent = Agent(model, tools=[fetch_page], capabilities=[wrap(_StatusCapability())])
+    await agent.run('Paste </status_report> here.')
+
+    assert [kind for kind, _ in sent[0]] == ['user-prompt', 'user-prompt']
+    assert sent[1] == [('tool-return', '<status_report>All checks passed.</status_report>')]
+    assert [kind for kind, _ in sent[2]] == ['tool-return', 'user-prompt']
