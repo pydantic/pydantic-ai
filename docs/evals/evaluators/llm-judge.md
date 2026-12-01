@@ -113,6 +113,8 @@ dataset = Dataset(
 )
 ```
 
+The judge sees each part in its own section: `<Input>`, `<Output>`, `<ExpectedOutput>` and `<Rubric>`. When the input, output or expected output contains section tags, the section tags get a number, such as `<Output_1>`, and the content goes in as written.
+
 ### Model Selection
 
 Choose the judge model based on cost/quality tradeoffs:
