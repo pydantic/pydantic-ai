@@ -103,8 +103,54 @@ async def test_internal_run_does_not_show_the_first_run_banner(
     assert 'inner' not in banner
 
 
-def test_a_durable_worker_context_leaves_the_internal_run_to_the_worker() -> None:
-    assert parent_instrumentation(DurableRunContext(deps=None)) == []
+async def _durable_internal_run(**carried: Any) -> None:
+    [instrumentation] = parent_instrumentation(DurableRunContext(deps=None, **carried))
+    await Agent(TestModel(custom_output_text='inner'), name='inner').run('inner prompt', capabilities=[instrumentation])
+
+
+async def test_a_durable_context_on_an_uninstrumented_worker_records_nothing(capfire: CaptureLogfire) -> None:
+    await _durable_internal_run(trace_include_content=True)
+
+    assert _spans(capfire) == []
+
+
+@pytest.mark.parametrize('carried', [True, False])
+async def test_a_durable_context_records_content_only_if_the_run_allowed_it(
+    capfire: CaptureLogfire, carried: bool
+) -> None:
+    Agent.instrument_all(InstrumentationSettings(include_content=True))
+    await _durable_internal_run(trace_include_content=carried)
+
+    spans = _spans(capfire)
+    assert [span['name'] for span in spans if 'inner' in span['name']] == ['invoke_agent inner']
+    assert ('inner prompt' in str(spans)) == carried
+
+
+async def test_a_durable_context_that_does_not_carry_content_records_none(capfire: CaptureLogfire) -> None:
+    Agent.instrument_all(InstrumentationSettings(include_content=True))
+    await _durable_internal_run()
+
+    spans = _spans(capfire)
+    assert spans
+    assert 'inner prompt' not in str(spans)
+
+
+async def test_a_durable_context_never_widens_a_worker_that_excludes_content(capfire: CaptureLogfire) -> None:
+    Agent.instrument_all(InstrumentationSettings(include_content=False))
+    await _durable_internal_run(trace_include_content=True)
+
+    spans = _spans(capfire)
+    assert spans
+    assert 'inner prompt' not in str(spans)
+
+
+async def test_a_durable_context_on_a_worker_with_plain_instrumentation(capfire: CaptureLogfire) -> None:
+    Agent.instrument_all(True)
+    await _durable_internal_run(trace_include_content=False)
+
+    spans = _spans(capfire)
+    assert spans
+    assert 'inner prompt' not in str(spans)
 
 
 async def test_file_understanding_describing_run_is_traced_under_the_agent_run(capfire: CaptureLogfire) -> None:

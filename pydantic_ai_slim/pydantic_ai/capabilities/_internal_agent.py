@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+from copy import copy
 from functools import cache
 from typing import TYPE_CHECKING, Any
 
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import RunContext
 
 from .abstract import AbstractCapability
 from .instrumentation import Instrumentation
 
 if TYPE_CHECKING:
+    from pydantic_ai.durable_exec import DurableRunContext
     from pydantic_ai.models.instrumented import InstrumentationSettings
 
 
@@ -25,14 +28,16 @@ def parent_instrumentation(ctx: RunContext[Any]) -> list[AbstractCapability[Any]
 
     An uninstrumented parent gets settings that record nothing rather than none at all: an agent run without
     instrumentation settings shows Pydantic AI's first-run banner, which would then describe the internal agent
-    instead of the agent the user wrote. A durable engine's worker doesn't carry the run's capabilities, so there
-    the empty list leaves the internal agent to the worker's own instrumentation.
+    instead of the agent the user wrote. A durable engine's worker doesn't carry the run's capabilities, so
+    there the internal agent follows the worker's own instrumentation (`Agent.instrument_all`), recording content
+    only if the run allowed it too: `ctx.trace_include_content`, which counts as `False` when the context doesn't
+    carry it. A worker without instrumentation records nothing.
     """
     # Imported here: `durable_exec` imports `pydantic_ai`, which imports this package.
     from pydantic_ai.durable_exec._run_context import DurableRunContext
 
     if isinstance(ctx, DurableRunContext):
-        return []
+        return _worker_instrumentation(ctx)
     for capability in ctx.capabilities.values():
         if isinstance(capability, Instrumentation):
             return [Instrumentation(settings=capability.settings)]
@@ -47,3 +52,23 @@ def _uninstrumented() -> InstrumentationSettings:
     from pydantic_ai.models.instrumented import InstrumentationSettings
 
     return InstrumentationSettings(tracer_provider=NoOpTracerProvider(), meter_provider=NoOpMeterProvider())
+
+
+def _worker_instrumentation(ctx: DurableRunContext[Any]) -> list[AbstractCapability[Any]]:
+    """The worker's own instrumentation for an internal agent, with content only if the run allowed it."""
+    from pydantic_ai.agent import Agent
+    from pydantic_ai.models.instrumented import InstrumentationSettings
+
+    default = Agent._instrument_default  # pyright: ignore[reportPrivateUsage]
+    if default is False:
+        return [Instrumentation(settings=_uninstrumented())]
+    try:
+        run_include_content = ctx.trace_include_content
+    except UserError:  # a custom serializer that doesn't carry the field
+        run_include_content = False
+    if default is True:
+        return [Instrumentation(settings=InstrumentationSettings(include_content=run_include_content))]
+    # A shallow copy: the tracer and meters are shared, and `include_content` is read at use time.
+    settings = copy(default)
+    settings.include_content = default.include_content and run_include_content
+    return [Instrumentation(settings=settings)]

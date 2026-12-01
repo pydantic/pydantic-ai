@@ -226,7 +226,7 @@ Per-run state (the request counter and per-reminder fire counts) is isolated via
 
 ## Telemetry
 
-An `LLMReminder`'s generation is an agent run named `system_reminders`, traced under the reminded run's instrumentation and `include_content` setting, whether that comes from `Agent.instrument_all()`, `agent.instrument` or an `Instrumentation` capability, and not traced when the run isn't instrumented. Inside a durable engine worker, such as a Temporal activity, the run's capabilities are not available, so the generation follows the worker's own instrumentation. `SystemReminders` adds no spans of its own: see [Observing reminders](#observing-reminders) for `ReminderFiredEvent`.
+An `LLMReminder`'s generation is an agent run named `system_reminders`, traced under the reminded run's instrumentation and `include_content` setting, whether that comes from `Agent.instrument_all()`, `agent.instrument` or an `Instrumentation` capability, and not traced when the run isn't instrumented. Inside a durable engine worker, such as a Temporal activity, the run's capabilities are not available, so the generation follows the worker's own instrumentation, recording content only if the run allowed it. `SystemReminders` adds no spans of its own: see [Observing reminders](#observing-reminders) for `ReminderFiredEvent`.
 
 ## Caching
 

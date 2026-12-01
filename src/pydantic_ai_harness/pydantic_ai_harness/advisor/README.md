@@ -150,7 +150,7 @@ Invalid option combinations fail when `Advisor` is constructed, or when merging 
 
 ## Telemetry
 
-`Advisor` emits no spans of its own. A local consultation appears as an agent run named `advisor`, traced under the executor run's instrumentation and `include_content` setting, whether that comes from `Agent.instrument_all()`, `agent.instrument` or an `Instrumentation` capability, and not traced when the executor run isn't. Inside a durable engine worker, such as a Temporal activity, the run's capabilities are not available, so the consultation follows the worker's own instrumentation. A native consultation is part of the executor's model request.
+`Advisor` emits no spans of its own. A local consultation appears as an agent run named `advisor`, traced under the executor run's instrumentation and `include_content` setting, whether that comes from `Agent.instrument_all()`, `agent.instrument` or an `Instrumentation` capability, and not traced when the executor run isn't. Inside a durable engine worker, such as a Temporal activity, the run's capabilities are not available, so the consultation follows the worker's own instrumentation, recording content only if the run allowed it. A native consultation is part of the executor's model request.
 
 ## Composition
 
