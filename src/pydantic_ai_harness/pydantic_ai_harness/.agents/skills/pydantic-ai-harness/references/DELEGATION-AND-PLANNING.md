@@ -185,7 +185,8 @@ Gotchas:
   call, and resume with `deferred_tool_results=delegated_results(result.output, answers)`: the child continues from
   its history. Approving the delegate call itself approves none of the child's calls: it reruns the task. The child's history waits
   server-side in `deferred_state_store` (in memory per instance when unset; pass a shared store to resume in
-  another process). Durable
+  another process). A resume runs the sub-agent and tools registered under the same delegate and tool
+  names at resume time, even if a later deployment replaced their implementation. Durable
   execution and `task_control` refuse it.
 - `SubAgent(keep_partial_output=True)` appends the child's last text response, framed as
   `<partial_output>`, to the steering message when its timeout or own usage budget stops it. The text
@@ -371,6 +372,8 @@ models; `True` makes them follow the parent run's resolved model, e.g. after a p
 `resource_limits=None` (backstop 256 MB, no time cap; dict merges, `'unlimited'` disables),
 `call_scheduler=None` (a `(RunContext) -> WorkflowCallScheduler` factory, called once per `run_workflow`
 call, for integrations that decide when sub-agent calls start; not called under `DBOSDurability`),
+`monty_sandbox=None` (a Monty server root URL, or a function returning an `AsyncMontyRemote` such as
+`logfire.agent_sandboxes`, to run the script on a remote worker; same values as Code Mode's),
 `id`/`description`/`defer_loading`.
 
 Gotchas:
@@ -391,6 +394,9 @@ Gotchas:
   budget...', 'last_error': ..., 'completed': [...]}`; later calls in that run are refused.
 - Children do not inherit the parent's workspace: give each its own workspace capability. Children
   gathered in parallel on one checkout can overwrite each other's edits.
+- With `monty_sandbox`, setup errors (bad URL or credentials, a failing pool function) reach the caller;
+  a worker crash or lost connection becomes a model retry listing completed sub-agent results. Under
+  Temporal the script runs in workflow code, so the worker must be reachable on replay.
 - `defer_loading=True` requires a stable `id`. `workflow.reveal(agent)` adds a sub-agent mid-run.
 - A `WorkflowCallScheduler` gets each call as a `WorkflowCall` (`agent_name`, `start`) and must release
   held calls in `flush`. Under `AWSLambdaDurability` a released call has to await `call.start()`
@@ -512,6 +518,11 @@ Gotchas:
 - Delivered results skip tool-result/tool-error hooks; an unexpected tool failure shows the model only the error type.
 - Sequential tools and realtime sessions run normally. Do not call `ctx.enqueue()` inside a durable
   activity.
+- A run that executes tools sequentially (AWS Lambda in every durable run, Absurd and pgtask by default,
+  DBOS with a workspace attached and no child-workflow toolsets) runs background tools in the foreground,
+  gives the model no background instructions, and emits one `UserWarning` per run naming the affected tools.
+  With DBOS child-workflow toolsets, every other tool is marked `sequential` and runs in the foreground with
+  no warning.
 
 ## See also
 
