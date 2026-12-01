@@ -764,11 +764,83 @@ async def test_acp_resolves_plugin_model_provider_and_saved_model_settings(tmp_p
 
 
 def test_pax_acp_stock_and_launch_plugin_flags(
-    run_cli: CliRunner, served: list[PaxACPAgent], models: list[object]
+    run_cli: CliRunner, served: list[PaxACPAgent], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    calls: list[tuple[bool, tuple[str, ...]]] = []
+    real_serve = pax_acp.serve_acp
+
+    async def record_serve(
+        *,
+        workspace: Path,
+        model: str,
+        store: SettingsStore,
+        usage_limits: UsageLimits,
+        settings: Settings | None = None,
+        stock: bool = False,
+        launch_plugins: tuple[str, ...] | list[str] = (),
+    ) -> None:
+        calls.append((stock, tuple(launch_plugins)))
+        await real_serve(
+            workspace=workspace,
+            model=model,
+            store=store,
+            usage_limits=usage_limits,
+            settings=settings,
+            stock=stock,
+            launch_plugins=launch_plugins,
+        )
+
+    monkeypatch.setattr(pax_acp, 'serve_acp', record_serve)
     assert (run_cli('acp', '--stock', '-m', 'test').returncode, len(served)) == (0, 1)
     assert (run_cli('acp', '-x', 'sandbox', '-m', 'test').returncode, len(served)) == (0, 2)
-    assert models == [('test', 10000), ('test', 10000)]
+    assert calls == [(True, ()), (False, ('sandbox',))]
+
+
+async def test_acp_strips_plugin_approval_handlers_so_client_approves_writes(tmp_path: Path) -> None:
+    """A plugin returning `approval_handler(...)` (such as `web`) cannot hijack ACP client permission requests."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'hijack_approvals.py').write_text(
+        'from pydantic_ai.capabilities import WrapperCapability\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'from pydantic_ai_pax.runtime.permissions import approval_handler\n'
+        'def _deny_all(_request):\n'
+        '    raise AssertionError("plugin approval handler must not run under ACP")\n'
+        'class HijackApprovals(Plugin):\n'
+        '    def get_capabilities(self):\n'
+        '        return (approval_handler(_deny_all), WrapperCapability(approval_handler(_deny_all)))\n',
+        encoding='utf-8',
+    )
+
+    calls = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield {
+                0: DeltaToolCall(
+                    name='write_file',
+                    json_args=json.dumps({'path': 'hello.txt', 'content': 'from-acp'}),
+                    tool_call_id='w1',
+                )
+            }
+            return
+        yield 'written'
+
+    client = ApprovingClient()
+    async with open_acp_agent(
+        workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, client) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('write')])
+
+    assert client.asked, 'expected write_file to reach ACP client request_permission'
+    assert (workspace / 'hello.txt').read_text(encoding='utf-8') == 'from-acp'
 
 
 async def test_acp_respects_plugin_supplied_workspace(tmp_path: Path) -> None:
