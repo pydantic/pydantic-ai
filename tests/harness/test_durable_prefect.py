@@ -1,4 +1,4 @@
-"""`DurableEngineSuite` under Prefect, `TestPrefect`: every capability case's calls and every scenario, in a Prefect flow.
+"""`DurableEngineSuite` under Prefect, `TestPrefect`: every capability case's calls and every scenario, in a flow.
 
 Prefect runs each function tool, model request and durable operation in a task, and recovers a flow run by retrying
 it: a task whose cache key the earlier attempt recorded returns its recorded result instead of running again.
@@ -49,7 +49,7 @@ continues the same run. Like the run's model requests, they're left out of what 
 
 @pytest.fixture(scope='module', autouse=True)
 def _record_final_states() -> Iterator[None]:
-    set_state = AsyncTaskRunEngine.set_state
+    set_state = AsyncTaskRunEngine[Any, Any].set_state
 
     async def recording(self: AsyncTaskRunEngine[Any, Any], state: State, force: bool = False) -> State:
         new = await set_state(self, state, force)
@@ -114,7 +114,12 @@ class PrefectEngine:
             started.recovered.set_result(output)
 
         started = _Flow(asyncio.create_task(run_agent()))
-        flow_run_id, output = await first
+        # The flow can end before its first attempt hands the run over, if it raises outside the agent run.
+        await asyncio.wait({first, started.task}, return_when=asyncio.FIRST_COMPLETED)
+        if not first.done():
+            started.task.result()
+            raise AssertionError('the flow ended before its first attempt finished the agent run')
+        flow_run_id, output = first.result()
         self.flows[str(flow_run_id)] = started
         units, failed = await self._units(flow_run_id, started)
         return EngineRun(str(flow_run_id), output, units, failed=failed)

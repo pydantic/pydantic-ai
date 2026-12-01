@@ -24,7 +24,10 @@ from .. import capability_cases as core
 from .._inline_snapshot import snapshot
 from ..append_only import discover_capabilities
 from ..capability_cases import (
+    DURABLE_ABSURD,
+    DURABLE_AWS_LAMBDA,
     DURABLE_DBOS,
+    DURABLE_PREFECT,
     DURABLE_TEMPORAL,
     ENGINE_CAPABILITIES,
     ENGINE_SUPPORT_MODULES,
@@ -196,12 +199,20 @@ def test_the_d1_exemptions_are_the_cases_a_table_refuses_or_breaks() -> None:
 
     It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
     """
-    contracts: dict[Engine, Contract] = {'dbos': DURABLE_DBOS, 'temporal': DURABLE_TEMPORAL}
+    contracts: dict[Engine, Contract] = {
+        'dbos': DURABLE_DBOS,
+        'temporal': DURABLE_TEMPORAL,
+        'prefect': DURABLE_PREFECT,
+        'aws_lambda': DURABLE_AWS_LAMBDA,
+        'absurd': DURABLE_ABSURD,
+    }
     for engine, contract in contracts.items():
         cells = _table(engine).support
         exempt = {name for name, cell in cells.items() if name in CASES and cell.level in ('refused', 'broken')}
         assert (set(contract.exempt), len(contract.exempt)) == (exempt, len(exempt))
     assert DURABLE_TEMPORAL.exempt['Planning'].reason.endswith('https://github.com/pydantic/pydantic-ai/issues/7971')
+    assert DURABLE_PREFECT.exempt['Toolset'].reason.endswith('https://github.com/pydantic/pydantic-ai/issues/13345')
+    assert DURABLE_AWS_LAMBDA.exempt['Coder'].reason.endswith('https://github.com/pydantic/pydantic-ai/issues/7971')
 
 
 _check: Callable[[EngineRun], None] = lambda run: None  # noqa: E731
