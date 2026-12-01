@@ -137,15 +137,15 @@ for the next [`ModelRequest`][pydantic_ai.messages.ModelRequest].
   Text that looks like the frame's own tag or an application frame such as `<system>` is left in
   place with a note naming the tool as its author, so it can't close the frame early or speak as
   the application. [`ToolReturn.metadata`][pydantic_ai.messages.ToolReturn.metadata] is discarded.
-- **Errors and retries:** `ModelRetry`, `ToolFailed`, `ApprovalRequired`, and `CallDeferred` raised
-  by the tool, plus those and `ValidationError` raised by a `before_tool_execute` or
-  `after_tool_execute` hook, are delivered as failed follow-ups. `ModelRetry` and `ValidationError`
-  count toward `retries` when delivered, and a result resets the count (the started message does
-  neither, so `ctx.retry` and `ctx.last_attempt` match sequential tools). Any other tool exception
-  ends the run with the original exception; running out of retries or raising `CancelledError` also
-  ends the run. In all three cases, the run ends at its next step, so a model request already in
-  progress finishes first. A tool can call `ctx.cancel()` to stop the run and its other background
-  tools.
+- **Errors and retries:** `ModelRetry`, `ToolFailed`, `ApprovalRequired`, and `CallDeferred` are
+  delivered as failed follow-ups, whether the tool raises them or a `before_tool_execute` or
+  `after_tool_execute` hook does. A `ValidationError` from such a hook is delivered the same way.
+  `ModelRetry` and `ValidationError` count toward `retries` when delivered, and a result resets the
+  count (the started message does neither, so `ctx.retry` and `ctx.last_attempt` match sequential
+  tools). Any other tool exception ends the run with the original exception; running out of retries
+  or raising `CancelledError` also ends the run. In all three cases, the run ends at its next step,
+  so a model request already in progress finishes first. A tool can call `ctx.cancel()` to stop the
+  run and its other background tools.
 
 A run waits for its background tools to finish, also when it pauses for deferred tools. A pending call
 counts toward `tool_calls_limit`. At a deferred-tool pause, the results are added to the message history
