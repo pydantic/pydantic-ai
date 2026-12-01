@@ -183,7 +183,10 @@ jobs:
           # `test-clai2-clipboard` runs on macOS and Windows runners, so only for a change that reaches
           # `pydantic-ai-pax` or the job itself.
           is_clai2_input() {
-            is_clai2 "$1" || [ "$1" = .github/workflows/ci.yml ]
+            is_clai2 "$1" || case "$1" in
+              .github/workflows/ci.yml|.github/actions/setup-uv/*) return 0 ;;
+              *) return 1 ;;
+            esac
           }
 
           # The Linux web job follows its reusable workflow, the action that builds the web UI, and the
@@ -260,6 +263,11 @@ jobs:
     needs: classify
     if: needs.classify.outputs.content_only != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    # Pyright's step has its own limit, but any other step that stalls would otherwise hold the job
+    # until GitHub's 6-hour limit, and a merge group until the `main` ruleset's status-check timeout.
+    # From 2026-11-28 to 30 the job passed in at most 15.4 minutes on pull requests, 16.7 in merge
+    # groups and 18.8 on `main` pushes; 30 is about 1.6x that maximum.
+    timeout-minutes: 30
     # `pull-requests: read` is for the lock-regeneration guard's PR file listing. Reading
     # it works today on `contents: read` alone only because this repo is public; declaring
     # it keeps the step working on a private fork or mirror.
@@ -271,7 +279,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -446,6 +454,9 @@ jobs:
         id: pyright-rs
         if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' }}
         continue-on-error: true
+        # A step that times out fails, so a stalled download hands the check to pyright like any other
+        # failure here. From 2026-11-28 to 30 this step took at most 2 s on pull requests.
+        timeout-minutes: 2
         env:
           PYRIGHT_RS_RELEASE: v1.1.414-1
           PYRIGHT_RS_SHA256: 8eacc246abfabff2bfc1d2735b756050047471b1468cb29a7ddcf42c56ae3cdc
@@ -471,16 +482,21 @@ jobs:
         id: pyright-rs-check
         if: ${{ !cancelled() && steps.pyright-rs.outputs.path != '' }}
         continue-on-error: true
+        # As above: a stall hands the check to pyright instead of failing the pull request at the job's
+        # limit. From 2026-11-28 to 30 this step took at most 58 s on pull requests.
+        timeout-minutes: 5
         env:
           PYRIGHT: ${{ steps.pyright-rs.outputs.path }}
-          # A failure here only hands the check to pyright and its own budget below, so a slowdown
-          # fails the pull request only when pyright shows it too. On 2026-11-12 eight runners each
-          # checked one pull request with both (https://github.com/pydantic/pydantic-ai/actions/runs/43321752660):
-          # pyright-rs took 35.3 to 47.6 s (median 40.0 s), and pyright 6.0 to 6.6 times as long. 55
-          # is pyright's 370 s budget divided by the highest of those ratios, so a pyright-rs run that
-          # points to a pyright run over that budget hands the check to pyright. It is about 1.15x the
-          # slowest of those pyright-rs runs, and a run 1.5x their median exceeds it.
-          PYRIGHT_TIME_BUDGET: "55"
+          # A failure here only hands the check to pyright and its own budget below, so a slowdown fails
+          # the pull request only when pyright shows it too. The budget is about 1.5x the median
+          # pyright-rs run, so a 1.5x jump, which a new generic signature that is slow to solve can
+          # cause (#8177), exceeds it. Over 319 pull request runs from 2026-11-28 to 30, pyright-rs took
+          # 40 s at the 10th percentile, 47 s at the median, 55 s at the 90th and 59 s at most. The
+          # earlier 55 s budget was pyright's 370 s divided by pyright's 6.6x ratio, measured on
+          # 2026-11-12, so a pass here implied a pyright run within its budget. The code has grown
+          # since: pyright-rs runs of 55 to 59 s fell back to pyright runs of 378 to 504 s, which all
+          # passed with no errors but failed that budget. A pass of up to 70 s no longer implies one.
+          PYRIGHT_TIME_BUDGET: "70"
           UV_NO_SYNC: "1"
         run: make typecheck-changed
 
@@ -656,7 +672,7 @@ jobs:
           # on a push or a merge group, the commit before it on the branch.
           fetch-depth: 2
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: complexity
@@ -682,7 +698,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: mypy
@@ -703,7 +719,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: docs-assets
@@ -756,7 +772,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -910,7 +926,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1008,10 +1024,11 @@ jobs:
   # module size). The REST fetch costs about 20 calls from the repository's `GITHUB_TOKEN` budget,
   # so only the first `main` push run of each UTC hour makes it, and caches the result; every other
   # run restores the newest cached baseline, which costs no REST calls, and fetches only when there
-  # is none. Keep the shard counts in step with `SPLITS` in the jobs below. It runs alongside
-  # `classify`, not after it, to stay off the critical path, so it also runs (and its result goes
-  # unused) on content-only and clai2-only changes, where the sharded jobs are skipped. That costs a
-  # few API calls; don't add `needs: classify` to save them.
+  # is none. Keep the shard counts in step with `SPLITS` in the jobs below (3.11's is briefly
+  # behind; see the fetch step). It runs alongside `classify`, not after it, to stay off the
+  # critical path, so it also runs (and its result goes unused) on content-only and clai2-only
+  # changes, where the sharded jobs are skipped. That costs a few API calls; don't add
+  # `needs: classify` to save them.
   test-durations-baseline:
     name: fetch test durations baseline
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
@@ -1063,6 +1080,9 @@ jobs:
           baselines=()
           for python in 3.11 3.12 3.13 3.14 3.15; do
             all_extras_shards=2
+            # 3.11 runs four shards, but `fetch` merges every shard it finds once these are in, so three
+            # also accepts the three-shard `main` runs from before the split. It also accepts a run
+            # whose fourth shard is still going; raise this to 4 once `main` has four-shard runs.
             if [[ "$python" == 3.11 ]]; then all_extras_shards=3; fi
             baselines+=(--prefix "test-durations-$python-all-extras-"
               --shards "$all_extras_shards" --output "test-durations/$python-all-extras.json")
@@ -1096,12 +1116,14 @@ jobs:
   # `all-extras` is the slowest install shape by a wide margin -- it alone pulls in every
   # optional dependency -- so it gets its own job, split into shards, instead of sharing the
   # `test` job's timeout budget with the three much lighter install shapes.
+  # 3.11's legacy coverage tracer makes it the slowest version, and in merge groups its shards were
+  # the last jobs to finish, so it gets four shards to the other versions' two.
   # A `pydantic-ai-harness`-only change runs just `tests/harness` and `tests/pax` here, keeping
-  # three shards on 3.11 for its legacy coverage tracer and one shard on every other version.
+  # three shards on 3.11 and one shard on every other version.
   test-all-extras:
     name: >-
       test on ${{ matrix.python-version }} (all-extras, shard ${{ matrix.shard }}/${{
-        matrix.python-version == '3.11' && 3 || needs.classify.outputs.harness_only == 'true' && 1 || 2
+        matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || needs.classify.outputs.harness_only == 'true' && 1 || 2
       }})
     needs: [classify, test-durations-baseline]
     if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
@@ -1118,18 +1140,18 @@ jobs:
         # so a pull request skips only 3.12 (see the `test` job's matrix).
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
         include: >-
-          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 2}, {"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}]') }}
+          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 2}, {"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}, {"python-version": "3.11", "shard": 4}]') }}
         exclude:
           - pull_request: "true"
             python-version: "3.12"
     env:
       CI: true
       # Collect 3.14 for fast coverage and 3.11 for branches and extras unavailable on 3.14.
-      # The 3.11 legacy tracer needs a third shard to stay within the job timeout.
+      # The 3.11 legacy tracer needs more shards than the other versions; see the comment above the job.
       COLLECT_COVERAGE: ${{ matrix.python-version == '3.14' || matrix.python-version == '3.11' }}
       # Computed from `classify`'s output, so passed to the shell through the environment.
       SHARD: ${{ matrix.shard }}
-      SPLITS: ${{ matrix.python-version == '3.11' && 3 || needs.classify.outputs.harness_only == 'true' && 1 || 2 }}
+      SPLITS: ${{ matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || needs.classify.outputs.harness_only == 'true' && 1 || 2 }}
       TEST_PATHS: ${{ needs.classify.outputs.harness_only == 'true' && 'tests/harness tests/pax' || '' }}
       DURATIONS_PREFIX: test-durations-${{ matrix.python-version }}-all-extras-
       DURATIONS_BASELINE: test-durations-baseline/${{ matrix.python-version }}-all-extras.json
@@ -1197,7 +1219,7 @@ jobs:
             exit 1
           fi
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1268,8 +1290,9 @@ jobs:
       # install shape, keeps pace with the rest of the matrix. `shard_durations.py select` assigns
       # whole test modules to shards by the `test-durations-baseline` durations and `--ignore`s the
       # other shards' modules, so a shard's workers never collect them (`pytest-split` would have
-      # every worker collect the whole suite, then deselect most of it). The 3.11 cells use three
-      # shards; every test module runs in exactly one shard per version.
+      # every worker collect the whole suite, then deselect most of it). The 3.11 cells use four
+      # shards (three on a harness-only change); every test module runs in exactly one shard per
+      # version.
       # Everything under `tests/durable_exec` and every test marked `temporal` runs in
       # `test-durable-exec` instead: those tests pin xdist groups around real local servers, so
       # the chains they form would otherwise be this job's critical-path floor.
@@ -1445,7 +1468,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1520,7 +1543,7 @@ jobs:
         if: env.RENDER_LOCAL_RUNTIME == 'true'
         shell: bash
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/render-cli.zip" \
+          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/render-cli.zip" \
             "https://github.com/render-oss/cli/releases/download/v${RENDER_CLI_VERSION}/cli_${RENDER_CLI_VERSION}_linux_amd64.zip"
           echo "${RENDER_CLI_SHA256}  $RUNNER_TEMP/render-cli.zip" | sha256sum --check --quiet
           unzip -q "$RUNNER_TEMP/render-cli.zip" "cli_v${RENDER_CLI_VERSION}" -d "$RUNNER_TEMP/render-cli"
@@ -1600,7 +1623,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1718,7 +1741,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.11"
           enable-cache: true
@@ -1764,7 +1787,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1792,7 +1815,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -1856,7 +1879,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -1897,7 +1920,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -1975,7 +1998,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -2090,7 +2113,7 @@ jobs:
         run: |
           H=src/pydantic_ai_harness
           # `Makefile` because the jobs below run its `integration-*` targets.
-          shared=(pyproject.toml uv.lock Makefile "$H/pyproject.toml" .github/workflows/ci.yml)
+          shared=(pyproject.toml uv.lock Makefile "$H/pyproject.toml" .github/workflows/ci.yml .github/actions/setup-uv)
           detect() {
             local name=$1; shift
             if git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- "$@" "${shared[@]}"; then
@@ -2142,7 +2165,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2189,7 +2212,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2228,7 +2251,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2266,7 +2289,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2311,7 +2334,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2349,7 +2372,7 @@ jobs:
           GOBIN: ${{ github.workspace }}/.bin
           GOTOOLCHAIN: auto
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2379,7 +2402,7 @@ jobs:
       - name: Install bubblewrap and socat
         uses: ./.github/actions/install-subprocess-isolation-deps
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2437,7 +2460,7 @@ jobs:
           merge-multiple: true
           path: .coverage
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: dev

@@ -380,6 +380,13 @@ class OpenAIModelProfile(ModelProfile, total=False):
     openai_chat_supports_web_search: bool
     """Whether the model supports web search in Chat Completions API. Default: `False`."""
 
+    openai_chat_url_citation_content_offsets: bool
+    """Whether a Chat Completions `url_citation` annotation's offsets span the cited text. Default: `False`.
+
+    The Chat Completions counterpart of
+    [`openai_responses_url_citation_content_offsets`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_responses_url_citation_content_offsets].
+    """
+
     openai_chat_audio_input_encoding: Literal['base64', 'uri']
     """The encoding to use for audio input in Chat Completions requests. Default: `'base64'`.
 

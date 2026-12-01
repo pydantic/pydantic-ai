@@ -196,8 +196,10 @@ def merge_responses(existing: ModelResponse, new: ModelResponse) -> ModelRespons
     snapshot. Otherwise accumulate parts and usage, and use other fields from the new response.
 
     Either way, `provider_details` and `metadata` accumulate across the turn's segments (latest-wins)
-    so turn-scoped data a later segment omits isn't lost — see below — and `failed_attempts` are
-    concatenated.
+    so turn-scoped data a later segment omits isn't lost — see below — `failed_attempts` are
+    concatenated. The turn keeps the first segment's `request_timestamp`. Its `duration` adds up the segments' when
+    they accumulate, is the new response's own when it replaces the turn with a fresh one, and is unknown (`None`)
+    when it polls a server-side job: the job runs between the polls, which only time each round trip.
     """
     mode = merge_mode(existing, new)
     if mode == 'replace-same-id':
@@ -235,6 +237,21 @@ def merge_responses(existing: ModelResponse, new: ModelResponse) -> ModelRespons
     # before the one that suspended) belong to the turn as a whole, so they are kept in order.
     if existing.failed_attempts:
         merged = replace(merged, failed_attempts=[*existing.failed_attempts, *(merged.failed_attempts or [])])
+    if mode == 'replace-new':
+        # A fresh response from the start: it took its own request's time, which it was sent at.
+        duration = new.duration
+        request_timestamp = new.request_timestamp
+    else:
+        # The job ran on the server between the polls, which only time each round trip, so its duration is unknown. An
+        # accumulated turn took its requests' time together, unknown when a segment's is, like one recorded before
+        # responses carried it.
+        duration = (
+            None
+            if mode == 'replace-same-id' or existing.duration is None or new.duration is None
+            else existing.duration + new.duration
+        )
+        request_timestamp = existing.request_timestamp
+    merged = replace(merged, duration=duration, request_timestamp=request_timestamp)
 
     # Pop the transient `replace_previous_response` marker now that it's been honored above, so it
     # doesn't persist into history where it would wrongly force a later legitimate `pause_turn`
