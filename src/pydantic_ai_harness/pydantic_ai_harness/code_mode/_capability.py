@@ -336,10 +336,13 @@ class CodeMode(AbstractCapability[AgentDepsT]):
 
     def __post_init__(self) -> None:
         # Converted once here, so the per-run copies and the toolsets built from this do not warn again.
-        self.os_access = as_os_handler(self.os_access)
-        self.monty_sandbox = monty_sandbox_from_url(self.monty_sandbox, self.monty_sandbox_url, 'CodeMode')
+        # One more frame than the defaults expect: `positional_args_deprecated`'s wrapper around `__init__`.
+        self.os_access = as_os_handler(self.os_access, stacklevel=5)
+        self.monty_sandbox = monty_sandbox_from_url(
+            self.monty_sandbox, self.monty_sandbox_url, 'CodeMode', stacklevel=6
+        )
         self.monty_sandbox_url = None
-        self.resource_limits = renamed_duration_limit(self.resource_limits, 'CodeMode')
+        self.resource_limits = renamed_duration_limit(self.resource_limits, 'CodeMode', stacklevel=5)
         check_external_modules(self.external_modules or {})
         if isinstance(self.speculate, str) and self.speculate != 'declared':
             raise UserError(
@@ -376,7 +379,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         """
         return cls(
             tools,
-            max_retries,
+            max_retries=max_retries,
             id=id,
             description=description,
             defer_loading=defer_loading,

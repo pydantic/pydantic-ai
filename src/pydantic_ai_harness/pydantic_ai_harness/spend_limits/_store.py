@@ -208,7 +208,7 @@ def as_batch_store(store: SpendStore | BatchSpendStore) -> BatchSpendStore:
         'that cannot consult the durable journal has no store-side protection against applying a response twice. '
         'Implement `get_many` and `add_many` (`BatchSpendStore`) to get both.',
         HarnessDeprecationWarning,
-        stacklevel=4,
+        stacklevel=5,  # this function, `__post_init__`, `__init__`, its deprecation shim, then the caller
     )
     return _LegacyStoreAdapter(store)
 

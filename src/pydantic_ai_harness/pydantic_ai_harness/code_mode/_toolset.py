@@ -130,14 +130,17 @@ _DURABLE_TURNS_PATCH = 'pydantic_ai_harness.code_mode.durable_turns'
 
 
 def monty_sandbox_from_url(
-    monty_sandbox: MontySandbox | None, monty_sandbox_url: str | None, owner: str
+    monty_sandbox: MontySandbox | None, monty_sandbox_url: str | None, owner: str, *, stacklevel: int = 5
 ) -> MontySandbox | None:
-    """The `monty_sandbox` to use, moving the deprecated `monty_sandbox_url` into it."""
+    """The `monty_sandbox` to use, moving the deprecated `monty_sandbox_url` into it.
+
+    `stacklevel` defaults to reporting the caller of a dataclass `__post_init__` that calls this.
+    """
     if monty_sandbox_url is None:
         return monty_sandbox
     if monty_sandbox is not None:
         raise UserError('Pass `monty_sandbox` only; `monty_sandbox_url` is its deprecated form.')
-    warn_argument_renamed(owner, 'monty_sandbox_url', 'monty_sandbox', stacklevel=5)
+    warn_argument_renamed(owner, 'monty_sandbox_url', 'monty_sandbox', stacklevel=stacklevel)
     return monty_sandbox_url
 
 
@@ -167,11 +170,12 @@ def _binds(signature: inspect.Signature, *args: object, **kwargs: object) -> boo
     return True
 
 
-def as_os_handler(os_access: CodeModeOS | None) -> AbstractOS | OsHandler | None:
+def as_os_handler(os_access: CodeModeOS | None, *, stacklevel: int = 4) -> AbstractOS | OsHandler | None:
     """Return `os_access` in the keyword-only shape Monty calls, warning once for the positional form.
 
     Called from the `__post_init__` of the dataclasses that take `os_access`, which store the result:
     their per-run copies re-run `__post_init__` and then see a handler that needs no warning.
+    `stacklevel` defaults to reporting the caller of that `__post_init__`.
     """
     if os_access is None or _is_os_handler(os_access):
         return os_access
@@ -180,7 +184,7 @@ def as_os_handler(os_access: CodeModeOS | None) -> AbstractOS | OsHandler | None
         'instead, as `pydantic_monty.OsHandler` does: `def handler(*, name, args, kwargs, **_): ...`. '
         'The positional form will be removed in the next breaking release.',
         category=HarnessDeprecationWarning,
-        stacklevel=4,  # this function, `__post_init__`, the dataclass `__init__`, then the caller
+        stacklevel=stacklevel,
     )
     callback: Callable[..., object] = os_access
 
