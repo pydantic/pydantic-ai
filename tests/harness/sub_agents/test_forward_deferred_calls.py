@@ -574,11 +574,29 @@ class TestSubAgentsForwardDeferredCalls:
             message_history=first.all_messages(), deferred_tool_results=routed
         )
         assert second.output == 'parent saw: mail handled'
+        assert sorted(mailer.sent) == ['ann@example.com', 'cc@example.com']
         # The resumed state is deleted, so the same answers can't resume it twice.
         with pytest.raises(UserError, match='it was already resumed'):
             await _parent(mailer.agent, store=store).run(
                 message_history=first.all_messages(), deferred_tool_results=routed
             )
+
+    async def test_a_resume_runs_the_child_registered_at_resume_time(self) -> None:
+        store = InMemoryDeferredStateStore()
+        original = _Mailer()
+        first = await _parent(original.agent, store=store).run('go')
+        assert isinstance(first.output, DeferredToolRequests)
+        routed = delegated_results(first.output, DeferredToolResults(approvals={'c1:e1': True, 'c1:e2': True}))
+
+        # Approvals resolve by sub-agent and tool name, so a child registered under the same names in its place runs them.
+        replacement = _Mailer()
+        second = await _parent(replacement.agent, store=store).run(
+            message_history=first.all_messages(), deferred_tool_results=routed
+        )
+
+        assert second.output == 'parent saw: mail handled'
+        assert sorted(replacement.sent) == ['ann@example.com', 'cc@example.com']
+        assert (original.sent, replacement.lookups) == ([], 0)
 
     async def test_incomplete_state_is_rejected(self) -> None:
         mailer = _Mailer()
