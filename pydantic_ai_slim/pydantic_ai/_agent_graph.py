@@ -5696,8 +5696,8 @@ def _has_no_actionable_output(response: _messages.ModelResponse) -> bool:
 
 
 @dataclasses.dataclass
-class _ResponseOutput:
-    """The output a model response carries, gathered from its parts by `_response_output`."""
+class _GatheredOutput:
+    """The output a model response carries, gathered from its parts by `_gather_output`."""
 
     text: str = ''
     text_before_native_tool_call: str = ''
@@ -5706,7 +5706,7 @@ class _ResponseOutput:
     files: list[_messages.BinaryContent] = field(default_factory=list[_messages.BinaryContent])
 
 
-def _set_aside_text_before_native_tool_call(output: _ResponseOutput) -> None:
+def _set_aside_text_before_native_tool_call(output: _GatheredOutput) -> None:
     """Set the text gathered so far aside, unless it's empty, and start gathering text again.
 
     Text parts before a native tool call are essentially thoughts, not part of the final result output.
@@ -5715,8 +5715,8 @@ def _set_aside_text_before_native_tool_call(output: _ResponseOutput) -> None:
     output.text = ''
 
 
-def _response_output(response: _messages.ModelResponse) -> _ResponseOutput:
-    output = _ResponseOutput()
+def _gather_output(response: _messages.ModelResponse) -> _GatheredOutput:
+    output = _GatheredOutput()
     for part in response.parts:
         match part:
             case _messages.TextPart():
@@ -5914,7 +5914,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             # tells the model which kinds of output are actually valid (text, tool call,
             # and/or image) rather than assuming text is always an option.
 
-        output = _response_output(self.model_response)
+        output = _gather_output(self.model_response)
         try:
             # We generally prioritize at least executing tool calls if they are present.
             # This accounts for cases like Anthropic returns that might contain a text response
