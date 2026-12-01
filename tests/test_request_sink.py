@@ -64,6 +64,13 @@ with try_import() as google_imports_successful:
     from pydantic_ai.models.google import GoogleModel
     from pydantic_ai.providers.google import GoogleProvider
 
+with try_import() as xai_imports_successful:
+    from google.protobuf.json_format import MessageToDict
+    from xai_sdk.proto import chat_pb2
+
+    from pydantic_ai.models.xai import XaiModel
+    from pydantic_ai.providers.xai import XaiProvider
+
 OPERATOR = ('OPERATOR-agent', 'OPERATOR-static', 'OPERATOR-dynamic')
 """What the application and an `'operator'` capability say: in the system voice, wherever the provider has one."""
 
@@ -264,6 +271,24 @@ async def _google(history: list[ModelMessage], parameters: ModelRequestParameter
     return _sent(body, config.get('tools'))
 
 
+async def _xai(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool | None) -> Sent:
+    """xAI's messages are protobuf, so the system voice is read off each message's `role`, not off a key."""
+    client = type('Chat', (), {'create': lambda *_args, **kwargs: (_ for _ in ()).throw(_Captured(kwargs))})
+    provider = XaiProvider(xai_client=cast(Any, type('Client', (), {'chat': client()})()))
+    model = XaiModel('grok-5', provider=provider, profile=_profile(inline))
+    kwargs = await _through_request(model, history, parameters)
+    messages = cast('list[chat_pb2.Message]', kwargs['messages'])
+    system = [
+        item.text
+        for message in messages
+        if message.role == chat_pb2.MessageRole.ROLE_SYSTEM
+        for item in message.content
+        if item.text
+    ]
+    dump = lambda items: [MessageToDict(item, preserving_proto_field_name=True) for item in items or []]  # noqa: E731
+    return Sent({'messages': dump(messages), 'tools': dump(kwargs['tools'])}, system, dump(kwargs['tools']))
+
+
 def _mapper(case_id: str) -> Callable[[list[ModelMessage], ModelRequestParameters, bool | None], Awaitable[Sent]]:
     case = next(case for case in MAPPER_CASES if case.id == case_id)
 
@@ -291,6 +316,7 @@ REQUEST = {
     'openai-responses': Capture('request', _openai_responses, _needs(openai_imports_successful, 'openai')),
     'anthropic': Capture('request', _anthropic, _needs(anthropic_imports_successful, 'anthropic')),
     'google': Capture('request', _google, _needs(google_imports_successful, 'google-genai')),
+    'xai': Capture('request', _xai, _needs(xai_imports_successful, 'xai-sdk')),
 }
 MAPPER = {case.id: Capture('mapper', _mapper(case.id), case.marks) for case in MAPPER_CASES if case.id not in REQUEST}
 
