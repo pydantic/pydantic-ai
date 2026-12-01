@@ -52,9 +52,10 @@ matching path wins, relative paths resolve against the working directory, and a 
 listed. `await workspace.authority_of(path)` gives one file's level, following symlinks and taking the lower of the
 link's and the target's level. A capability that puts file text it reads from the workspace in instructions asks
 `authority_of` per file when it reads it, keeps that level with the text, and sends the text with no more authority
-(no built-in capability reads it yet). It is not access control: tools still reach every path, and a file read with a
-tool is tool output whatever its level. To disable workspace access
-for a run on purpose, pass `workspace=UnavailableWorkspace(reason=...)`: its operations raise
+(the harness `RepoContext` and `Skills` do; `Memory` attributes a snapshot from such a file to its author,
+`CapabilityCreation` refuses such a directory, and `SubAgents` skips such a disk agent definition). It is not access
+control: tools still reach every path, and a file read with a tool is tool output whatever its level. To disable
+workspace access for a run on purpose, pass `workspace=UnavailableWorkspace(reason=...)`: its operations raise
 `WorkspaceUnavailableError` with that reason, which a tool can catch as a `WorkspaceError`.
 
 `run(..., cwd=path)` starts one command in another existing directory (relative to the working directory)
@@ -83,7 +84,8 @@ while old ones continue where they started. A history ref that no capability rec
 `UserError` (pass `workspace='new'` to start fresh), unless the agent has no workspace capability at
 all (a summarizer given the history), which ignores it. With no ref and no supplier the run gets an
 `UnavailableWorkspace` whose operations raise `WorkspaceUnavailableError` explaining how to attach one.
-`get_workspace` runs before `for_run` (a capability that only a `for_run` contributes is asked
+`get_workspace` runs before `for_run` (when nothing else supplies one, the run calls its capability
+functions first and asks what they return; a capability that only a `for_run` contributes is asked
 afterwards, and `for_run` may not change a selection made before it), is synchronous, and must have
 no side effects or I/O. A capability must return `None` for references it does not own. A
 workspace capability can't be deferred: `defer_loading=True` on one raises `UserError`.

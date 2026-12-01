@@ -193,7 +193,9 @@ async def test_output_model(allow_model_requests: None, typesafe_model: TypeSafe
     result = await agent.run('rm -rf ./build')
 
     assert result.output == snapshot(Handling(verdict=Verdict.ask, irreversible=True))
-    assert result.response.parts == [ToolCallPart('final_result', result.output.model_dump(), tool_call_id=IsStr())]
+    assert result.response.parts == [
+        ToolCallPart('final_result', result.output.model_dump(), tool_call_id=IsStr(), tool_kind='output')
+    ]
     assert result.response.model_name == snapshot('jev-1.13.0')
     assert result.response.provider_name == 'typesafe'
     assert result.response.provider_url == 'https://api.typesafe.ai'
@@ -1980,6 +1982,7 @@ def choose(label: str, seen: list[dict[str, Any]] | None = None) -> Callable[[ht
             2,
             {'0': 'Bottom.', '1': 'Middle.', '2': ''},
             id='a level with no meaning',
+            marks=pytest.mark.filterwarnings('ignore::pydantic_ai.PartialRubricWarning'),
         ),
         pytest.param(
             Annotated[Literal[tuple(range(11))], rubric(*((level, f'Level {level}.') for level in range(11)))],
@@ -2285,6 +2288,7 @@ async def test_none_of_these_leaves_a_default_to_apply(allow_model_requests: Non
             'final_result',
             {'named': None, 'fallback': None, 'queue': 'billing', 'placement': {}},
             tool_call_id=IsStr(),
+            tool_kind='output',
         )
     ]
 
@@ -2348,6 +2352,7 @@ async def test_none_of_these_leaves_a_nested_model_default_to_apply(allow_model_
             'final_result',
             {'queued': {'queue': 'billing'}, 'placed': {}, 'placement': {}},
             tool_call_id=IsStr(),
+            tool_kind='output',
         )
     ]
 
@@ -2366,6 +2371,7 @@ async def test_none_of_these_leaves_a_nested_model_default_to_apply_in_a_union_m
             'final_result_Escalated',
             {'queued': {'queue': 'billing'}, 'placed': {}, 'placement': {}},
             tool_call_id=IsStr(),
+            tool_kind='output',
         )
     ]
 
@@ -2841,11 +2847,27 @@ async def test_a_streamed_fallback_takes_the_proposed_step(allow_model_requests:
     ]
 
 
-async def test_fallback_does_not_skip_a_user_error(allow_model_requests: None, typesafe_model: TypeSafeModel):
-    """An agent Jev cannot serve at all fails loudly, rather than quietly running on the next model every time."""
+async def test_fallback_moves_past_jev_when_the_output_needs_text(
+    allow_model_requests: None, typesafe_model: TypeSafeModel, request_capture: RequestCapture
+):
+    """An output Jev can't write, plain text, moves a fallback on to the next model, without sending Jev anything.
+
+    Jev's refusal is a `ModelFeatureUnsupportedError`, recorded on the answering response as a failed attempt.
+    """
     agent = Agent(FallbackModel(typesafe_model, TestModel()))
-    with pytest.raises(UserError, match='Text output is not supported'):
-        await agent.run('anything')
+    result = await agent.run('anything')
+    assert result.response.model_name == 'test'
+    assert request_capture.bodies() == []
+    assert [
+        (attempt.model_name, attempt.outcome, attempt.error) for attempt in result.response.failed_attempts or []
+    ] == [
+        (
+            'jev-latest',
+            'error',
+            'ModelFeatureUnsupportedError: Text output is not supported by this model. Give the agent one structured '
+            '`output_type`, such as a `BaseModel`, without `str`, `NativeOutput` or `PromptedOutput`.',
+        )
+    ]
 
 
 @pytest.mark.parametrize(

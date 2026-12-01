@@ -5,11 +5,12 @@ import inspect
 import sys
 import textwrap
 from collections.abc import AsyncIterable, Awaitable, Callable
-from dataclasses import dataclass, fields
-from typing import Any, cast
+from dataclasses import dataclass, fields, replace
+from datetime import UTC, datetime, timedelta
+from typing import Annotated, Any, cast
 
 import pytest
-from pydantic import TypeAdapter, ValidationError
+from pydantic import Discriminator, TypeAdapter, ValidationError
 
 from pydantic_ai import (
     Agent,
@@ -17,7 +18,9 @@ from pydantic_ai import (
     DeferredToolRequests,
     DeferredToolResults,
     FunctionToolset,
+    ModelRequestAttempt,
     ModelResponse,
+    ModelResponseRejectedEvent,
     RunContext,
     TextPart,
     Tool,
@@ -58,6 +61,7 @@ from pydantic_ai.durable_exec._toolset import (
     _CallDeferred,  # pyright: ignore[reportPrivateUsage]
     _ModelRetry,  # pyright: ignore[reportPrivateUsage]
     _RunCancelled,  # pyright: ignore[reportPrivateUsage]
+    _ToolContentResult,  # pyright: ignore[reportPrivateUsage]
     _ToolFailed,  # pyright: ignore[reportPrivateUsage]
     _ToolReturn,  # pyright: ignore[reportPrivateUsage]
     _ValidationError,  # pyright: ignore[reportPrivateUsage]
@@ -77,16 +81,21 @@ from pydantic_ai.messages import (
     CapabilityLoadDeltaEvent,
     CapabilityLoadDeltaPart,
     CapabilityPart,
+    CompactionEndEvent,
     CompactionPart,
+    CompactionRecord,
+    CompactionStartEvent,
     CustomEvent,
     DataCapabilityPart,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
+    DocumentUrl,
     EnqueuedMessagesEvent,
     FilePart,
     FinalResultEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
+    ImageUrl,
     InstructionBaselinePart,
     InstructionDeltaPart,
     InstructionPart,
@@ -130,9 +139,11 @@ from pydantic_ai.messages import (
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolCallPartDelta,
+    ToolReturn,
     ToolReturnPart,
     ToolSearchCallPart,
     ToolSearchReturnPart,
+    UploadedFile,
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
@@ -142,7 +153,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets._dynamic import DynamicToolset
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 
 from ..manifests import union_members
@@ -847,6 +858,7 @@ def test_call_tool_result_carries_every_tool_manager_control_flow_exception() ->
                     'metadata': None,
                     'timeout': None,
                     'durable': None,
+                    'ui_visibility': None,
                     'defer_loading': False,
                     'unless_native': None,
                     'with_native': None,
@@ -960,6 +972,9 @@ def test_model_request_context_projection_is_exhaustive() -> None:
         # The live wrapper a capability's `get_wrapper_model` built around `model`, with the model it wraps; the
         # durable unit re-applies the hook to the model it rebuilds, so it's never carried across.
         '_serving_wrapper',
+        # The live model a `RetryModelRequest`'s string was resolved to, which tells caller-side whether `model_id`
+        # still names `model`; only that string crosses.
+        '_model_id_resolved_to',
         # The request's messages as the hooks left them, set caller-side after every hook has run, for readers of
         # the request (such as `TrajectoryJudge`) in `after_model_request`; a durable hook never sees it.
         '_hooked_messages',
@@ -1047,7 +1062,8 @@ def test_every_stream_event_and_message_part_round_trips_through_the_json_codec(
     request context projection, the returned `ModelResponse`). A new union member with a field the
     codec can't serialize or rebuild breaks every durable run that produces it. The coverage asserts
     fail until a new member has an instance below, so it is round-tripped too. Not a VCR test: the
-    round trip happens between engine and worker, never on a provider request.
+    round trip happens between engine and worker, never on a provider request. Each capability part's source,
+    authority and frame through every engine's serializer is checked in `test_capability_part_serializers.py`.
     """
     request_parts: list[ModelRequestPart] = [
         SystemPromptPart('system'),
@@ -1096,10 +1112,45 @@ def test_every_stream_event_and_message_part_round_trips_through_the_json_codec(
         ToolAvailabilityDeltaEvent(part=ToolAvailabilityDeltaPart()),
         CapabilityLoadDeltaEvent(part=CapabilityLoadDeltaPart(loaded=['refunds'])),
         ModelSettingsDeltaEvent(part=ModelSettingsDeltaPart(settings={'thinking': 'high'})),
+        CompactionStartEvent(
+            reason='manual', focus='decisions', model_name='m', provider_name='p', messages_before=4, cancelled=True
+        ),
+        CompactionEndEvent(
+            record=CompactionRecord(
+                part=CompactionPart(content='summary'),
+                handler='summarize',
+                reason='threshold',
+                model_name='m',
+                provider_name='p',
+                messages_before=4,
+                messages_after=2,
+                kept_from=1,
+                part_message_index=0,
+                part_index=0,
+            ),
+            usage=RequestUsage(input_tokens=100, output_tokens=10),
+        ),
         OutputToolCallEvent(part=ToolCallPart('final_result', tool_call_id='output')),
         OutputToolResultEvent(part=ToolReturnPart('final_result', 'done', tool_call_id='output')),
         DeferredToolRequestsEvent(requests=DeferredToolRequests(calls=[ToolCallPart('tool', tool_call_id='call')])),
         DeferredToolResultsEvent(results=DeferredToolResults(calls={'call': 'result'})),
+        ModelResponseRejectedEvent(
+            response=ModelResponse(parts=[TextPart('rejected')]),
+            reason=RetryFeedbackPart(content='try again', retry=RetryInfo(cause='model_retry')),
+            run_step=1,
+            attempt=1,
+        ),
+        ModelResponseRejectedEvent(
+            response=ModelResponse(parts=[TextPart('replaced')]),
+            reason=ModelRequestAttempt(
+                model_name='model',
+                outcome='rejected',
+                timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+                duration=timedelta(seconds=1),
+            ),
+            run_step=1,
+            attempt=2,
+        ),
         RealtimeTurnCompleteEvent(),
         RealtimeInputSpeechStartEvent(),
         RealtimeInputSpeechEndEvent(),
@@ -1240,3 +1291,327 @@ async def test_run_cancelled_crosses_call_tool_result_boundary(exc_type: type[Ru
     with pytest.raises(exc_type, match='the sub-agent stopped') as exc_info:
         unwrap_recorded_tool_call_result(payload)
     assert type(exc_info.value) is exc_type
+
+
+_NON_USER_CONTENT_ITEMS = [
+    pytest.param({'kind': 'image-url', 'url': 'https://example.com/a.png'}, id='image-url'),
+    pytest.param(
+        {'kind': 'image-url', 'url': 'https://example.com/a.png', 'force_download': True}, id='image-url-download'
+    ),
+    pytest.param(
+        {'kind': 'image-url', 'url': 'https://example.com/a.png', 'force_download': False}, id='image-url-no-download'
+    ),
+    pytest.param({'kind': 'document-url', 'url': 'https://example.com/a.pdf'}, id='document-url'),
+    pytest.param({'kind': 'uploaded-file', 'file_id': 'file-abc', 'provider_name': 'openai'}, id='uploaded-file'),
+]
+
+
+@pytest.mark.parametrize('item', _NON_USER_CONTENT_ITEMS)
+async def test_durable_run_rejects_non_user_content_tool_return_content_like_plain_run(item: dict[str, Any]) -> None:
+    """A durable run rejects a `ToolReturn.content` item that isn't `UserContent` the same way a plain run does.
+
+    The recorded result keeps the item as the tool returned it, so the run checks the same `content`. Not a VCR
+    test: `TestModel` and an in-process journal pin journal and validation behavior no provider request carries.
+    """
+
+    def tool() -> ToolReturn:
+        return ToolReturn('ok', content=[cast(Any, item)])
+
+    with pytest.raises(ValueError) as plain:
+        await Agent(TestModel(), name='compat', toolsets=[FunctionToolset([tool], id='functions')]).run('go')
+
+    durability = JournalDurability()
+    with pytest.raises(ValueError) as durable:
+        await Agent(
+            TestModel(), name='compat', toolsets=[FunctionToolset([tool], id='functions')], capabilities=[durability]
+        ).run('go')
+
+    assert type(durable.value) is type(plain.value) is ValueError
+    assert str(durable.value) == str(plain.value)
+    assert str(plain.value).startswith('`UserPromptPart.content[0]` must be a `UserContent` item, got `dict`.')
+    assert durability.recorded_names[-1] == 'compat__function_toolset__functions.call_tool:tool'
+
+
+async def test_valid_tool_return_content_payload_is_unchanged() -> None:
+    """A `ToolReturn` whose `content` is all `UserContent` records the payload it did before raw items were kept.
+
+    Not a VCR test: the recorded `CallToolResult` is internal to the durable journal and never reaches a
+    provider request, so no cassette could catch a change to it.
+    """
+
+    async def tool() -> ToolReturn:
+        return ToolReturn(
+            'ok',
+            content=[
+                'text',
+                ImageUrl('https://example.com/a.png', force_download=True),
+                DocumentUrl('https://example.com/a.pdf'),
+                UploadedFile(file_id='file-abc', provider_name='openai'),
+            ],
+        )
+
+    payload = JSON_CODEC.dump(CallToolResult, await wrap_tool_call_result(tool()))
+
+    assert payload == {
+        'result': {
+            'return_value': 'ok',
+            'content': [
+                'text',
+                {
+                    'url': 'https://example.com/a.png',
+                    'force_download': True,
+                    'vendor_metadata': None,
+                    'kind': 'image-url',
+                    'media_type': 'image/png',
+                    'identifier': 'b86daf',
+                },
+                {
+                    'url': 'https://example.com/a.pdf',
+                    'force_download': False,
+                    'vendor_metadata': None,
+                    'kind': 'document-url',
+                    'media_type': 'application/pdf',
+                    'identifier': '390e3c',
+                },
+                {
+                    'file_id': 'file-abc',
+                    'provider_name': 'openai',
+                    'vendor_metadata': None,
+                    'kind': 'uploaded-file',
+                    'media_type': 'application/octet-stream',
+                    'identifier': 'a40aeb',
+                },
+            ],
+            'metadata': None,
+            'tools': None,
+            'kind': 'tool-return',
+        },
+        'kind': 'tool_return',
+        'content_file_digests': [
+            '2291a684072cc7df0374fd268a33c1bbd709bb1baa9dfcc7c2ed0549ef081190',
+            'cf02548c20cb09be0ba635500d901345ee3216a54282a4a945acd7d625272639',
+            'd3de7927d7c91630bdc6c64d48402fe9425e5286a16af0c6af005984b50759ad',
+        ],
+    }
+    assert unwrap_tool_call_result(JSON_CODEC.load(CallToolResult, payload)) == await tool()
+
+
+def test_recorded_tool_return_content_loads_unchanged() -> None:
+    """A `tool_return` result recorded before raw content items were kept still loads as it did.
+
+    Not a VCR test: it loads a recorded journal payload, which no provider request carries.
+    """
+    recorded: dict[str, Any] = {
+        'result': {
+            'return_value': 'ok',
+            'content': [{'kind': 'image-url', 'url': 'https://example.com/a.png', 'force_download': True}],
+            'metadata': None,
+            'tools': None,
+            'kind': 'tool-return',
+        },
+        'kind': 'tool_return',
+        'content_file_digests': [],
+    }
+
+    loaded = JSON_CODEC.load(CallToolResult, recorded)
+
+    expected = ToolReturn('ok', content=[ImageUrl('https://example.com/a.png', force_download=True)])
+    assert unwrap_tool_call_result(loaded) == expected
+    assert unwrap_recorded_tool_call_result(loaded) == expected
+
+
+class _RepairToolReturnContent(AbstractCapability[Any]):
+    """Replaces each dict in a `ToolReturn`'s `content` with the `ImageUrl` it names."""
+
+    def __init__(self) -> None:
+        self.seen: list[str] = []
+
+    async def after_tool_execute(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any, result: Any
+    ) -> Any:
+        assert isinstance(result, ToolReturn)
+        tool_return = cast(ToolReturn[Any], result)
+        content = cast(list[ImageUrl | dict[str, str]], tool_return.content)
+        self.seen.extend(type(item).__name__ for item in content)
+        return replace(
+            tool_return, content=[ImageUrl(item['url']) if isinstance(item, dict) else item for item in content]
+        )
+
+
+class _RecoverFromToolError(AbstractCapability[Any]):
+    def __init__(self) -> None:
+        self.errors: list[str] = []
+
+    async def on_tool_execute_error(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any, error: Exception
+    ) -> Any:
+        # The tests using this assert the hook is never called.
+        self.errors.append(type(error).__name__)  # pragma: no cover
+        return 'recovered'  # pragma: no cover
+
+
+def _mixed_content_tool() -> ToolReturn:
+    return ToolReturn(
+        'ok',
+        content=[
+            ImageUrl('https://example.com/kept.png'),
+            cast(Any, {'kind': 'image-url', 'url': 'https://example.com/a.png'}),
+        ],
+    )
+
+
+async def test_after_tool_execute_sees_tool_return_content_as_returned_in_durable_run() -> None:
+    """A durable run hands the tool-execution hooks the `ToolReturn.content` the tool returned, as a plain run does.
+
+    Not a VCR test: `TestModel` and an in-process journal pin hook behavior no provider request carries.
+    """
+
+    async def run(*capabilities: AbstractCapability[Any]) -> tuple[list[str], list[ModelMessage]]:
+        repair = _RepairToolReturnContent()
+        agent = Agent(
+            TestModel(),
+            name='compat',
+            toolsets=[FunctionToolset([_mixed_content_tool], id='functions')],
+            capabilities=[repair, *capabilities],
+        )
+        result = await agent.run('go')
+        return repair.seen, result.all_messages()
+
+    plain_seen, plain_messages = await run()
+    durable_seen, durable_messages = await run(JournalDurability())
+
+    assert plain_seen == durable_seen == ['ImageUrl', 'dict']
+    user_parts = [
+        [part.content for part in message.parts if isinstance(part, UserPromptPart)]
+        for messages in (plain_messages, durable_messages)
+        for message in messages
+        if isinstance(message, ModelRequest) and any(isinstance(part, ToolReturnPart) for part in message.parts)
+    ]
+    expected = [[ImageUrl('https://example.com/kept.png'), ImageUrl('https://example.com/a.png')]]
+    assert user_parts == [expected, expected]
+
+
+async def test_on_tool_execute_error_is_not_called_for_tool_return_content_in_durable_run() -> None:
+    """`content` that isn't `UserContent` is rejected after the tool-execution hooks in both runs, so none sees it.
+
+    Not a VCR test: `TestModel` and an in-process journal pin hook behavior no provider request carries.
+    """
+
+    async def run(*capabilities: AbstractCapability[Any]) -> tuple[list[str], str]:
+        recover = _RecoverFromToolError()
+        agent = Agent(
+            TestModel(),
+            name='compat',
+            toolsets=[FunctionToolset([_mixed_content_tool], id='functions')],
+            capabilities=[recover, *capabilities],
+        )
+        with pytest.raises(ValueError) as exc_info:
+            await agent.run('go')
+        return recover.errors, str(exc_info.value)
+
+    plain_errors, plain_message = await run()
+    durable_errors, durable_message = await run(JournalDurability())
+
+    assert plain_errors == durable_errors == []
+    assert durable_message == plain_message
+    assert plain_message.startswith('`UserPromptPart.content[1]` must be a `UserContent` item, got `dict`.')
+
+
+async def test_tool_return_with_non_user_content_payload_golden() -> None:
+    """A `ToolReturn` whose `content` holds an item that isn't `UserContent` records it as returned.
+
+    Not a VCR test: the recorded `CallToolResult` is internal to the durable journal and never reaches a
+    provider request, so no cassette could catch a change to it.
+    """
+    payload = JSON_CODEC.dump(CallToolResult, await wrap_tool_call_result(_async_value(_mixed_content_tool())))
+
+    assert payload == {
+        'result': {
+            'return_value': 'ok',
+            'content': [
+                {
+                    'url': 'https://example.com/kept.png',
+                    'force_download': False,
+                    'vendor_metadata': None,
+                    'kind': 'image-url',
+                    'media_type': 'image/png',
+                    'identifier': '4845bf',
+                },
+                {'value': {'kind': 'image-url', 'url': 'https://example.com/a.png'}, 'kind': 'raw_content_item'},
+            ],
+            'metadata': None,
+            'tools': None,
+        },
+        'kind': 'tool_return_with_raw_content',
+        'content_file_digests': ['121350cdb00ce0673d307818fd6600c69b6a889c5329d44defba578cd3e6a849'],
+    }
+    for codec in (JSON_CODEC, IDENTITY_CODEC):
+        recorded = codec.load(
+            CallToolResult, codec.dump(CallToolResult, await wrap_tool_call_result(_async_value(_mixed_content_tool())))
+        )
+        assert unwrap_tool_call_result(recorded) == _mixed_content_tool()
+        assert unwrap_recorded_tool_call_result(recorded) == _mixed_content_tool()
+
+    # A worker predating this variant fails to decode it rather than reading it as something else.
+    earlier_call_tool_result = Annotated[
+        _ApprovalRequired
+        | _CallDeferred
+        | _ModelRetry
+        | _ValidationError
+        | _ToolReturn
+        | _ToolContentResult
+        | _ToolFailed
+        | _RunCancelled,
+        Discriminator('kind'),
+    ]
+    with pytest.raises(ValidationError):
+        JSON_CODEC.load(earlier_call_tool_result, payload)
+
+
+async def test_tool_return_with_raw_content_rebuilds_only_files_its_return_value_held() -> None:
+    """A mapping in `return_value` shaped like a file in `content` or `metadata` loads as the mapping, as on `ToolReturn`.
+
+    Not a VCR test: the recorded `CallToolResult` is internal to the durable journal and never reaches a
+    provider request, so no cassette could catch a change to it.
+    """
+    file = UploadedFile(file_id='file-abc', provider_name='openai', media_type='image/png')
+    file_shaped = JSON_CODEC.dump(UploadedFile, file)
+    returned = ToolReturn(file_shaped, content=[file, cast(Any, {'x': 1})], metadata={'file': file})
+
+    payload = JSON_CODEC.dump(CallToolResult, await wrap_tool_call_result(_async_value(returned)))
+
+    assert payload['kind'] == 'tool_return_with_raw_content'
+    assert unwrap_recorded_tool_call_result(JSON_CODEC.load(CallToolResult, payload)) == ToolReturn(
+        file_shaped, content=[file, cast(Any, {'x': 1})], metadata={'file': file_shaped}
+    )
+
+
+async def _async_value(value: Any) -> Any:
+    return value
+
+
+def test_the_json_codec_leaves_out_what_a_compaction_replaced() -> None:
+    """A JSON-mode durable operation crosses its boundary through `JSON_CODEC`, which leaves out `replaced`.
+
+    DBOS and Prefect durability pass objects (`IDENTITY_CODEC`); DBOS's pickling of a run result is covered by
+    `test_a_pickled_result_leaves_out_what_a_compaction_replaced`.
+    """
+    record = CompactionRecord(
+        part=CompactionPart(content='summary'),
+        handler='summarize',
+        reason='manual',
+        model_name='m',
+        provider_name='p',
+        messages_before=1,
+        messages_after=1,
+        kept_from=1,
+        part_message_index=0,
+        part_index=0,
+        replaced=[ModelRequest(parts=[UserPromptPart('the replaced history')])],
+    )
+    event = CompactionEndEvent(record=record)
+    assert 'replaced' not in JSON_CODEC.dump(CompactionRecord, record)
+    assert 'replaced' not in JSON_CODEC.dump(AgentStreamEvent, event)['record']
+    loaded = JSON_CODEC.load(AgentStreamEvent, JSON_CODEC.dump(AgentStreamEvent, event))
+    assert isinstance(loaded, CompactionEndEvent)
+    assert loaded.record == record and loaded.record.replaced is None

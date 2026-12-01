@@ -5540,6 +5540,25 @@ def test_optional_builtin_dropped_with_empty_corpus():
     assert prepared.native_tools == []
 
 
+async def test_named_strategy_builtin_kept_in_agent_request_with_empty_corpus():
+    """A named strategy's `ToolSearchTool` is not optional, so an agent run keeps it in the request even when no
+    deferred tool gives it a corpus."""
+    native_tools_seen: list[list[AbstractNativeTool]] = []
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        native_tools_seen.append(list(info.model_request_parameters.native_tools))
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_function), capabilities=[ToolSearch(strategy='bm25')])
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:  # pragma: no cover
+        return f'Weather in {city}'
+
+    await agent.run('hello')
+    assert native_tools_seen == [[ToolSearchTool(strategy='bm25')]]
+
+
 def test_narrow_type_promotes_builtin_call_to_tool_search() -> None:
     """Direct construction of `NativeToolCallPart` with `tool_kind='tool-search'`
     promotes to `NativeToolSearchCallPart` via the narrowing registry."""
@@ -5800,7 +5819,7 @@ async def test_local_tool_search_dispatch_produces_typed_parts() -> None:
     agent = Agent(FunctionModel(model_function), toolsets=[toolset], capabilities=[ToolSearch()])
     result = await agent.run('find a mortgage tool')
 
-    # The framework-promoted call part is typed (via `_narrow_tool_call_parts` post-hook).
+    # The framework-promoted call part is typed (via `_apply_tool_defs_to_call_parts` post-hook).
     search_calls = [
         part
         for part in iter_message_parts(result.all_messages(), ModelResponse, ToolCallPart)

@@ -40,6 +40,7 @@ from ...messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelResponsePart,
     ModelSettingsDeltaPart,
     NativeToolCallPart,
     NativeToolReturnPart,
@@ -56,6 +57,7 @@ from ...messages import (
     ToolPartKind,
     ToolReturnContent,
     ToolReturnPart,
+    ToolUIVisibility,
     UploadedFile,
     UserContent,
     UserPromptPart,
@@ -89,7 +91,14 @@ from .._adapter import (
     tool_availability_delta_payload,
     warn_dropped_tool_results,
 )
-from .._utils import MCP_APPS_UI_TYPE, client_error_text, get_ui_message_id, mcp_app_ui_payload, set_ui_message_id
+from .._utils import (
+    MCP_APPS_UI_TYPE,
+    client_error_text,
+    client_view,
+    get_ui_message_id,
+    mcp_app_ui_payload,
+    set_ui_message_id,
+)
 
 try:
     from ag_ui.core import (
@@ -281,7 +290,7 @@ def _binary_input_to_user_content(
             constructor = media_type_constructors.get(part.mime_type.split('/', 1)[0], DocumentUrl)
             return constructor(url=part.url, media_type=part.mime_type)
     if part.data:
-        return BinaryContent(data=b64decode(part.data), media_type=part.mime_type)
+        return BinaryContent.narrow_type(BinaryContent(data=b64decode(part.data), media_type=part.mime_type))
     raise ValueError('BinaryInputContent must have either a `url` or `data` field.')
 
 
@@ -463,6 +472,7 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         preserve_file_data: bool = False,
         manage_system_prompt: Literal['server', 'client'] = 'server',
         manage_message_history: Literal['client', 'server'] = 'client',
+        default_ui_visibility: ToolUIVisibility = 'public',
         conversation_store: ConversationStore | None = None,
         conversation_scope: str | None = None,
         allowed_file_url_schemes: frozenset[str] = frozenset({'http', 'https'}),
@@ -480,6 +490,7 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
             preserve_file_data=preserve_file_data,
             manage_system_prompt=manage_system_prompt,
             manage_message_history=manage_message_history,
+            default_ui_visibility=default_ui_visibility,
             conversation_store=conversation_store,
             conversation_scope=conversation_scope,
             allowed_file_url_schemes=allowed_file_url_schemes,
@@ -649,6 +660,10 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
             if not isinstance(msg, ActivityMessage):
                 chat_message_target = target
 
+        for message in builder.messages:
+            if isinstance(message, ModelResponse):
+                message.parts = _native_returns_before_function_calls(message.parts)
+
         # Parts above are built as base `ToolCallPart`/`ToolReturnPart`/`NativeTool*Part` carrying a
         # `tool_kind` claim; promote them to their typed subclasses in one best-effort pass.
         return narrow_message_parts(builder.messages)
@@ -780,8 +795,13 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         *,
         ag_ui_version: str = DEFAULT_AG_UI_VERSION,
         preserve_file_data: bool = False,
+        default_ui_visibility: ToolUIVisibility = 'public',
     ) -> list[Message]:
-        """Transform Pydantic AI messages into AG-UI messages.
+        """Transform Pydantic AI messages into AG-UI messages, as the client is to be sent them.
+
+        A tool's calls and returns are dumped by their `ui_visibility` stamp: neither for a `'private'` tool, and a
+        `'redacted'` tool's calls with a placeholder instead of each result. See
+        [Tool visibility](../../ui/overview.md#tool-visibility).
 
         Note: The round-trip `dump_messages` -> `load_messages` is not fully lossless:
 
@@ -832,8 +852,9 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
           instead. Provider adapters emit compaction parts outside call/return pairs, so this only
           affects hand-constructed histories.
         - `CachePoint` and `UploadedFile` content items are dropped (unless `preserve_file_data=True`).
-        - `FileUrl.force_download` is dropped when `ag_ui_version < '0.1.15'` (before typed
-          multimodal content gained a metadata carrier) on an installed `ag-ui-protocol < 1.0`.
+        - `FileUrl.force_download` and a custom `identifier` on a `FileUrl` or `BinaryContent` are dropped
+          when `ag_ui_version < '0.1.15'` (before typed multimodal content gained a metadata carrier) on an
+          installed `ag-ui-protocol < 1.0`; the file then reloads with its computed identifier.
         - `ThinkingPart` is dropped when `ag_ui_version='0.1.10'`.
         - `FilePart` is silently dropped unless `preserve_file_data=True`.
         - `UploadedFile` in a multi-item `UserPromptPart` is split into a separate activity message
@@ -855,10 +876,15 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
             ag_ui_version: AG-UI protocol version controlling `ThinkingPart` emission.
             preserve_file_data: Whether to include `FilePart` and `UploadedFile` items as `ActivityMessage`s.
                 (Multimodal tool-return files always ride inline in `ToolMessage.content` and are unaffected.)
+            default_ui_visibility: What the client is sent for a tool part with no `ui_visibility` stamp, as
+                [`UIAdapter.default_ui_visibility`][pydantic_ai.ui.UIAdapter.default_ui_visibility]. A stamped
+                part is dumped by its stamp, so this only reaches history without stamps, such as one from an
+                earlier version or a run that didn't set a default.
 
         Returns:
             A list of AG-UI Message objects.
         """
+        messages = client_view(messages, default_ui_visibility)
         result: list[Message] = []
 
         if parse_ag_ui_version(ag_ui_version) < ENCRYPTED_VALUE_VERSION and any(
@@ -1065,6 +1091,27 @@ def _load_tool_message(tool_msg: ToolMessage, context: _LoadMessagesContext) -> 
                 retry=retry,
             )
         )
+
+
+def _native_returns_before_function_calls(parts: Sequence[ModelResponsePart]) -> list[ModelResponsePart]:
+    """`parts` with each `NativeToolReturnPart` moved ahead of the function `ToolCallPart`s directly before it.
+
+    An `AssistantMessage` lists all of a response's tool calls before the `ToolMessage`s that answer
+    them, so a native tool return otherwise loads after a function call that followed its native call.
+    A function call ends the model's turn, and Anthropic rejects a server tool result after a `tool_use`.
+    """
+    ordered: list[ModelResponsePart] = []
+    function_calls: list[ModelResponsePart] = []
+    for part in parts:
+        if isinstance(part, ToolCallPart):
+            function_calls.append(part)
+        else:
+            if not isinstance(part, NativeToolReturnPart):
+                ordered.extend(function_calls)
+                function_calls.clear()
+            ordered.append(part)
+    ordered.extend(function_calls)
+    return ordered
 
 
 def _tool_return_content_from_parts(parts: list[UserContent]) -> ToolReturnContent:
