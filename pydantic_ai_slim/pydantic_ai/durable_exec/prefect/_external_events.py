@@ -169,7 +169,8 @@ async def resolve_external_event(token: str, payload: object) -> None:
     handed to its `ask`, such as the handler of
     [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls]. It names the flow run,
     which this creates a flow run input for, under a key of the wait's own. Call it from the endpoint your
-    approval UI posts to, in any process with access to the Prefect API the flow run uses.
+    approval UI posts to, in any process with access to the Prefect API the flow run uses. Whoever holds the
+    token decides the pending calls, so authorize the approver in your endpoint before calling this.
 
     `payload` is converted to its JSON form, as it would be in process. The first resolution ends the wait.
     Once the wait ended, because it was already resolved or timed out, resolving it again has no effect.

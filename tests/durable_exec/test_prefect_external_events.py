@@ -4,6 +4,9 @@ The run draws the wait's key in a task, and calls the handler with a token that 
 that caches its answer. When the handler answers, the run continues. Otherwise the flow looks for the flow run
 input a test creates with `resolve_external_event` or `fail_external_event`, until the timeout elapses, and a
 retried flow replays the cached tasks without asking again.
+
+Not VCR tests: what's under test is which Prefect tasks run, what they cache and what a retried flow replays,
+which no recorded provider exchange shows, so they run a `FunctionModel` against the Prefect test server.
 """
 
 from __future__ import annotations
@@ -265,6 +268,7 @@ async def test_a_retried_flow_keeps_the_denial_after_a_late_answer(monkeypatch: 
     assert await approval_flow() == denied
     assert outputs == [denied] * 2
     assert records.deleted == []
+    assert len(records.tokens) == 1, 'the retry reuses the cached ask instead of asking again'
 
 
 async def test_a_retried_flow_keeps_the_approval_that_arrived_in_time() -> None:
