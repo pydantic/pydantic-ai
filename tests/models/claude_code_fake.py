@@ -99,9 +99,9 @@ class FakeClaudeCode:
     discoveries: list[FakeSession] = field(default_factory=list['FakeSession'])
     """The processes started only to find the user's own MCP servers."""
     exit_on_history: bool = False
+    """Each process exits when it's sent history to replay."""
     exit_once_on_history: bool = False
     """The next process exits when it's sent history to replay, and the ones after it don't."""
-    """Each process exits when it's sent history to replay."""
     mcp_servers: list[str] = field(default_factory=list[str])
     """The user's own MCP servers and connectors, which Claude Code offers when MCP config isn't strict."""
     pending_polls: int = 0
@@ -140,9 +140,9 @@ class FakeSession(Transport):
         self.system_prompt: str | None = None
         """The system prompt Claude Code read from its file when it started."""
         self.system_prompt_mode: int | None = None
+        """The permission bits of that file."""
         self.unkept: list[str] = []
         """The transcript of a session Claude Code keeps none of, which no later session can fork."""
-        """The permission bits of that file."""
         self.write_error: BaseException | None = None
         """Writing to the process fails with this error, as when it fails between requests."""
         self._outbox: asyncio.Queue[dict[str, Any] | BaseException | None] = asyncio.Queue()
