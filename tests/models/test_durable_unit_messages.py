@@ -42,6 +42,7 @@ from pydantic_ai.tools import ToolDefinition
 from ..conftest import try_import
 
 with try_import() as imports_successful:
+    from anthropic import AsyncAnthropic
     from anthropic.types.beta import BetaTextBlock, BetaUsage
     from openai.types.responses import ResponseOutputMessage, ResponseOutputText
     from openai.types.responses.response_output_message import Content
@@ -268,7 +269,7 @@ def _sent(model: Model) -> list[dict[str, Any]]:
     if isinstance(model, OpenAIResponsesModel):
         return get_mock_responses_kwargs(model.client)
     assert isinstance(model, AnthropicModel)
-    return get_mock_chat_completion_kwargs(model.client)
+    return get_mock_chat_completion_kwargs(cast(AsyncAnthropic, model.client))
 
 
 @pytest.mark.parametrize('case', [pytest.param(case, id=case.id) for case in CASES])
@@ -298,7 +299,9 @@ def test_trim_is_idempotent_and_keeps_the_standing_prompt():
     model = _anthropic_model()
     history = _history('anthropic')
     durable = model._durable_unit_messages(history, None)  # pyright: ignore[reportPrivateUsage]
-    assert durable[0] == ModelRequest(parts=[history[0].parts[0]], instructions='Answer in English.')
+    opening = history[0]
+    assert isinstance(opening, ModelRequest)
+    assert durable[0] == ModelRequest(parts=[opening.parts[0]], instructions='Answer in English.')
     assert model._durable_unit_messages(durable, None) == durable  # pyright: ignore[reportPrivateUsage]
 
 
