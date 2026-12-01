@@ -291,7 +291,7 @@ class TestClientLifecycle:
         close = client.aclose
 
         async def recording_close() -> None:
-            done_at_close.append((tmp_path / 'done').exists())
+            done_at_close.append(await anyio.Path(tmp_path / 'done').exists())
             await close()
 
         monkeypatch.setattr(client, 'aclose', recording_close)
