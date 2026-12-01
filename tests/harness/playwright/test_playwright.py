@@ -182,15 +182,23 @@ class _HangingFrame(_FakeFrameContent):
 
 
 class _NavigatingFrame(_FakeFrameContent):
-    """A frame that moves to another URL while its text is read."""
+    """A frame that moves to another URL while its text is read or waited on."""
 
-    def __init__(self, *, url: str, moves_to: str) -> None:
-        super().__init__(url=url)
+    def __init__(
+        self, *, url: str, moves_to: str, wait_for_error: PlaywrightError | None = None, wait_delay: float = 0.0
+    ) -> None:
+        super().__init__(url=url, wait_for_error=wait_for_error, wait_delay=wait_delay)
         self._moves_to = moves_to
 
     async def inner_text(self, selector: str, *, timeout: float | None = None) -> str:
         self.url = self._moves_to
         return await super().inner_text(selector, timeout=timeout)
+
+    async def wait_for_selector(
+        self, selector: str, *, timeout: float | None = None, state: str | None = None
+    ) -> object:
+        self.url = self._moves_to
+        return await super().wait_for_selector(selector, timeout=timeout, state=state)
 
 
 class _FakeConsoleMessage:
@@ -2893,6 +2901,32 @@ class TestPlaywrightBrowserLifecycle:
         session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
         async with session:
             assert await _toolset(page, session=session).get_text() == 'Page text'
+
+    async def test_default_context_wait_for_skips_a_frame_outside_the_web(self) -> None:
+        page = _FakePage(wait_for_error=PlaywrightTimeoutError('Timeout 5000ms exceeded.'))
+        page.frames.append(_NavigatingFrame(url='about:blank', moves_to=_EXTENSION_FRAME))
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        async with session:
+            result = await _toolset(page, session=session).wait_for(selector='.menu')
+        assert result.startswith('Error: wait_for timed out')
+
+    async def test_default_context_wait_for_gone_skips_a_frame_outside_the_web(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(toolset_module, '_WAIT_FRAME_CHECK_MS', 1)
+        page = _FakePage(body='Page text')
+        page.frames.append(
+            _NavigatingFrame(
+                url='about:blank',
+                moves_to=_EXTENSION_FRAME,
+                wait_for_error=PlaywrightTimeoutError('Timeout 5000ms exceeded.'),
+                wait_delay=5,
+            )
+        )
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        async with session:
+            result = await _toolset(page, session=session).wait_for(selector='.menu', gone=True)
+        assert result == "Gone '.menu'.\n\nPage text"
 
     async def test_default_context_lists_and_counts_only_the_tabs_it_adopts(
         self, monkeypatch: pytest.MonkeyPatch

@@ -437,15 +437,16 @@ three places:
 
 - Tools that return page text (`navigate`, `click`, `get_text` without a
   selector, and the rest) append the text of each child frame that has any,
-  inside the same token budget. With `cdp_context='default'`, a frame outside the
-  web is left out, as [Reusing the default context](#reusing-the-default-context)
-  describes.
+  inside the same token budget.
 - `wait_for` watches the page and every child frame at once; the first match
   wins.
 - `snapshot` includes frame content, and its refs carry the frame they came
   from (`f1e4` rather than `e4`). Passing such a ref to `click`, `type_text`,
   `hover` or `get_text` resolves inside that frame -- the one handle that reaches
   embedded content.
+
+With `cdp_context='default'`, page text and `wait_for` leave out a frame outside
+the web, as [Reusing the default context](#reusing-the-default-context) describes.
 
 The sweep over child frames is bounded, so one unresponsive embed cannot consume
 the action's deadline; whatever the other frames returned is kept.

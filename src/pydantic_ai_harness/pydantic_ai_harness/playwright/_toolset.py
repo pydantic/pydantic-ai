@@ -216,6 +216,9 @@ The check runs on every tool call, so the wait is kept short: a frame still load
 costs each call at most this long before the call is refused as one to retry.
 """
 
+_WAIT_FRAME_CHECK_MS: int = 100
+"""How often `wait_for` checks whether the session withholds a child frame it waits on."""
+
 _DOCUMENT_CHECK_DEADLINE_MS: int = 5_000
 """Bound on one call's check of the default context's loaded documents, all frames together.
 
@@ -2441,7 +2444,7 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         """
         state: _WaitState = 'hidden' if gone else 'visible'
         waits = [page.wait_for_selector(query, timeout=timeout_ms, state=state)]
-        waits.extend(frame.wait_for_selector(query, timeout=timeout_ms, state=state) for frame in page.frames[1:])
+        waits.extend(self._wait_in_child_frame(frame, query, timeout_ms, state) for frame in page.frames[1:])
         tasks = [asyncio.ensure_future(wait) for wait in waits]
         if gone:
             try:
@@ -2463,6 +2466,25 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
             for task in tasks:
                 task.cancel()
         raise failure
+
+    async def _wait_in_child_frame(self, frame: _Frame, query: str, timeout_ms: int, state: _WaitState) -> None:
+        """Wait for `query` in `frame` for as long as the session does not withhold the frame.
+
+        A withheld frame holds no match: a wait for one to appear fails, and a wait for one
+        to go is done. The frame can navigate during the wait, so its URL is checked throughout.
+        """
+        wait = asyncio.ensure_future(frame.wait_for_selector(query, timeout=timeout_ms, state=state))
+        try:
+            while not self._session.withholds_subframe(frame.url):
+                if wait.done():
+                    wait.result()
+                    return
+                await asyncio.wait([wait], timeout=_WAIT_FRAME_CHECK_MS / 1000)
+        finally:
+            wait.cancel()
+            await asyncio.gather(wait, return_exceptions=True)
+        if state == 'visible':
+            raise PlaywrightTimeoutError(f'Timeout {timeout_ms}ms exceeded.')
 
     @staticmethod
     def _finished_waits_failure(done: Iterable[asyncio.Task[object]], failure: BaseException) -> BaseException | None:
