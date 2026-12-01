@@ -234,6 +234,8 @@ from pydantic_ai import Agent
 agent = Agent.from_file('agent.yaml')
 ```
 
+A spec has the authority of the code that loads it. For a spec that came from someone else, pass `authority='user'` or `authority='none'` to `Agent.from_file` / `Agent.from_spec` (or `spec_authority=` with `spec=` on `run()` and `override()`): its instructions, and its capabilities' instructions, then reach the model as framed data at that authority instead of in the application's voice. This is best-effort and does not yet refuse a spec's side effects, so keep checking its capabilities and their arguments.
+
 ### Realtime (speech-to-speech) sessions
 
 For voice models that stream audio over a persistent connection (OpenAI Realtime, Azure OpenAI,

@@ -99,6 +99,7 @@ from ..capabilities import (
     AbstractCapability,
     AgentCapability,
     AgentModel,
+    Capability,
     CombinedCapability,
     ModelSelection,
     ModelSelector,
@@ -1311,6 +1312,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         spec: dict[str, Any] | AgentSpec,
         *,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        authority: _messages.Authority = 'operator',
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1337,6 +1339,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        authority: _messages.Authority = 'operator',
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1362,6 +1365,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         spec: dict[str, Any] | AgentSpec,
         *,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        authority: _messages.Authority = 'operator',
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1389,6 +1393,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        authority: _messages.Authority = 'operator',
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1415,6 +1420,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         deps_type: type[Any] = type(None),
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        authority: _messages.Authority = 'operator',
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[Any] = str,
         instructions: AgentInstructions[Any] = None,
@@ -1447,6 +1453,13 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 compiled and validated against this type.
             custom_capability_types: Additional capability classes to make available
                 beyond the built-in defaults.
+            authority: The [authority][pydantic_ai.messages.Authority] the spec carries, which is where it came from:
+                `'operator'` (the default) for a spec the application's own code wrote or vetted. Below that, the
+                spec's `instructions` and capabilities are capped at that authority, the way
+                [`with_authority`][pydantic_ai.capabilities.AbstractCapability.with_authority] caps a capability: they
+                reach the model as framed data at that authority, never in the application's voice. This is
+                best-effort voice, not a security boundary, and does not yet refuse a spec's side effects.
+                The `instructions` argument and the other arguments stay the application's.
             model: Override the model from the spec.
             output_type: The type of the output data, defaults to `str`.
             instructions: Instructions for the agent.
@@ -1482,11 +1495,14 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             effective_output_type = str
 
         # Merge instructions from spec and arg
-        merged_instructions = _instructions.normalize_instructions(validated_spec.instructions)
+        # Below `'operator'`, the spec's instructions ride in a capability at the spec's authority instead.
+        merged_instructions = (
+            _instructions.normalize_instructions(validated_spec.instructions) if authority == 'operator' else []
+        )
         merged_instructions.extend(_instructions.normalize_instructions(instructions))
 
         all_capabilities: list[AgentCapability[Any]] = list(
-            _capabilities_from_spec(validated_spec, custom_capability_types, template_context)
+            _capabilities_from_spec(validated_spec, custom_capability_types, template_context, authority)
         )
         if capabilities:
             all_capabilities.extend(capabilities)
@@ -1526,6 +1542,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         fmt: Literal['yaml', 'json'] | None = None,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        authority: _messages.Authority = 'operator',
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1553,6 +1570,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         fmt: Literal['yaml', 'json'] | None = None,
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        authority: _messages.Authority = 'operator',
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1579,6 +1597,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         fmt: Literal['yaml', 'json'] | None = None,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        authority: _messages.Authority = 'operator',
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1607,6 +1626,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         fmt: Literal['yaml', 'json'] | None = None,
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        authority: _messages.Authority = 'operator',
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1634,6 +1654,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         fmt: Literal['yaml', 'json'] | None = None,
         deps_type: type[Any] = type(None),
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        authority: _messages.Authority = 'operator',
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[Any] = str,
         instructions: AgentInstructions[Any] = None,
@@ -1667,6 +1688,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             spec,
             deps_type=deps_type,
             custom_capability_types=custom_capability_types,
+            authority=authority,
             model=model,
             output_type=output_type,
             instructions=instructions,
@@ -1809,6 +1831,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AbstractAsyncContextManager[AgentRun[AgentDepsT, OutputDataT]]: ...
 
     @overload
@@ -1838,6 +1861,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AbstractAsyncContextManager[AgentRun[AgentDepsT, RunOutputDataT]]: ...
 
     @asynccontextmanager
@@ -1867,6 +1891,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AsyncGenerator[AgentRun[AgentDepsT, Any]]:
         """A contextmanager which can be used to iterate over the agent graph's nodes as they are executed.
 
@@ -1971,6 +1996,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             workspace: Optional [workspace](../workspace.md) for this run: a backend or `Workspace` to use as is, a `WorkspaceRef` to continue in, or `'new'` for a fresh one instead of the one in `message_history`.
             compact: Compact the message history before the run's first model request: `True`, or a [`CompactionOptions`][pydantic_ai.agent.CompactionOptions] dict with a `reason` and a `focus`. See [requesting compaction](../capabilities/compaction.md#requesting-compaction).
             spec: Optional agent spec to apply for this run. At run time, spec values are additive.
+            spec_authority: The [authority][pydantic_ai.messages.Authority] the `spec` carries. Below `'operator'`, the spec's instructions and capabilities reach the model as framed data at that authority, never in the application's voice (best-effort).
 
         Returns:
             The result of the run.
@@ -2014,6 +2040,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 compact=compact,
                 compaction_only=compaction_only,
                 spec=spec,
+                spec_authority=spec_authority,
             )
             async with prepared.open() as agent_run:
                 yield agent_run
@@ -2047,6 +2074,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         compact: bool | CompactionOptions = False,
         compaction_only: bool = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> _PreparedAgentRun[AgentDepsT, Any]:
         # Consume the pending `AgentRunEvents` binding before ANY user-supplied code (capability /
         # toolset `for_run()` hooks below) runs in this context: a hook that starts a nested agent
@@ -2068,7 +2096,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         base_capability, base_is_override = self._base_run_capability()
 
         # Resolve spec contributions (additive at run time)
-        resolved = self._resolve_spec(spec)
+        resolved = self._resolve_spec(spec, authority=spec_authority)
         model, instructions, model_settings, metadata = _merge_spec_run_arguments(
             resolved, model=model, instructions=instructions, model_settings=model_settings, metadata=metadata
         )
@@ -2824,6 +2852,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         self,
         spec: dict[str, Any] | AgentSpec | None,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        authority: _messages.Authority = 'operator',
     ) -> _ResolvedSpec | None:
         """Validate and instantiate capabilities from a spec, returning contributions.
 
@@ -2834,7 +2863,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         validated_spec, template_context = _validate_spec(spec, self._deps_type)
 
-        capabilities = list(_capabilities_from_spec(validated_spec, custom_capability_types, template_context))
+        capabilities = list(
+            _capabilities_from_spec(validated_spec, custom_capability_types, template_context, authority)
+        )
         combined = CombinedCapability(capabilities) if capabilities else None
 
         retry_overrides = _retry_overrides_from_spec(validated_spec)
@@ -2853,7 +2884,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         return _ResolvedSpec(
             capability=combined,
             instructions=_instructions.normalize_instructions(validated_spec.instructions)
-            if validated_spec.instructions
+            if validated_spec.instructions and authority == 'operator'
             else [],
             model=validated_spec.model,
             model_settings=cast(ModelSettings, validated_spec.model_settings)
@@ -2881,6 +2912,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         model_settings: AgentModelSettings[AgentDepsT] | _utils.Unset = _utils.UNSET,
         retries: int | AgentRetries | _utils.Unset = _utils.UNSET,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
         workspace: WorkspaceBackend | Workspace | WorkspaceRef | Literal['new'] | _utils.Unset = _utils.UNSET,
     ) -> Generator[None]:
         """Context manager to temporarily override agent configuration.
@@ -2918,6 +2950,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 over spec values. When the spec includes `capabilities`, they replace (not merge with)
                 the agent's existing capabilities. To add capabilities without replacing, pass `spec`
                 to `run()` or `iter()` instead.
+            spec_authority: The [authority][pydantic_ai.messages.Authority] the `spec` carries. Below `'operator'`, the spec's instructions and capabilities reach the model as framed data at that authority, never in the application's voice (best-effort).
         """
         # A bare `int` overrides both budgets; a partial `retries={'tools': ...}` / `{'output': ...}`
         # dict overrides only the named budget, so an unset budget still falls through to the run
@@ -2926,7 +2959,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         override_output_retries: int | _utils.Unset = retry_overrides.get('output', _utils.UNSET)
         override_tool_retries: int | _utils.Unset = retry_overrides.get('tools', _utils.UNSET)
 
-        resolved = self._resolve_spec(spec)
+        resolved = self._resolve_spec(spec, authority=spec_authority)
 
         # A capability override replaces the agent's root capability for the duration of the
         # override. Build it before resolving an overridden model so custom model IDs can
@@ -6292,10 +6325,13 @@ def _capabilities_from_spec(
     spec: AgentSpec,
     custom_capability_types: Sequence[type[AbstractCapability[Any]]],
     template_context: dict[str, Any],
+    authority: _messages.Authority = 'operator',
 ) -> list[AbstractCapability[Any]]:
     """Instantiate capabilities from an AgentSpec using the capability registry.
 
-    Shared by `Agent.from_spec()` and `Agent._resolve_spec()`.
+    Shared by `Agent.from_spec()` and `Agent._resolve_spec()`. Below `'operator'` authority, every capability is
+    capped at `authority`, and the spec's instructions come first as a capability of their own at that authority:
+    framed data, never the application's voice.
     """
     from pydantic_ai.agent import spec as _agent_spec
 
@@ -6323,6 +6359,12 @@ def _capabilities_from_spec(
                 instantiate=_instantiate_cap,
             )
             capabilities.append(capability)
+        if authority != 'operator':
+            capabilities = [capability.with_authority(authority) for capability in capabilities]
+            if spec_instructions := _instructions.normalize_instructions(spec.instructions):
+                capabilities.insert(
+                    0, Capability(id='agent_spec', instructions=spec_instructions).with_authority(authority)
+                )
         return capabilities
     finally:
         _agent_spec.capability_spec_context.reset(token)

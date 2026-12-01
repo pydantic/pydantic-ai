@@ -1,0 +1,207 @@
+"""The `authority=` a spec is loaded with: where the spec came from, which caps its text.
+
+Below `'operator'`, the spec's instructions and its capabilities' instructions go out the way a lowered capability's do
+(see `test_lowered_instructions.py`): framed data at that authority, never in the application's voice. The default
+`'operator'` leaves every existing caller as it was.
+"""
+
+from __future__ import annotations as _annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.messages import (
+    Authority,
+    CapabilityInstructionSource,
+    InstructionDeltaPart,
+    InstructionId,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    SystemPromptPart,
+    TextContent,
+    TextPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.profiles import ModelProfile
+
+from ._inline_snapshot import snapshot
+from .conftest import try_import
+
+with try_import() as imports_successful:
+    import pydantic_handlebars  # noqa: F401
+
+INLINE = ModelProfile(supports_inline_system_prompts=True)
+
+
+@dataclass
+class SpecNotes(AbstractCapability[Any]):
+    """A capability a spec names, with instructions of its own."""
+
+    text: str = 'Capability note.'
+
+    @classmethod
+    def get_serialization_name(cls) -> str:
+        return 'SpecNotes'
+
+    def get_instructions(self) -> str:
+        return self.text
+
+
+SPEC: dict[str, Any] = {
+    'instructions': 'Spec instructions.',
+    'capabilities': [{'SpecNotes': {'text': 'Capability note.'}}],
+}
+
+
+@dataclass
+class Received:
+    instructions: list[str | None]
+    messages: list[list[ModelMessage]]
+
+
+def model_and_received() -> tuple[FunctionModel, Received]:
+    received = Received([], [])
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.instructions.append(info.instructions)
+        received.messages.append(messages)
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    return FunctionModel(model_fn, profile=INLINE), received
+
+
+def statements(messages: list[ModelMessage]) -> list[InstructionDeltaPart]:
+    return [
+        part
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart)
+    ]
+
+
+def last_request_texts(messages: list[ModelMessage]) -> list[str]:
+    request = messages[-1]
+    assert isinstance(request, ModelRequest)
+    return [
+        part.content
+        if isinstance(part.content, str)
+        else ''.join(item.content if isinstance(item, TextContent) else '' for item in part.content)
+        for part in request.parts
+        if isinstance(part, SystemPromptPart | UserPromptPart)
+    ]
+
+
+@pytest.mark.parametrize('authority', ['none', 'user'])
+async def test_below_operator_a_specs_text_is_framed_data_at_its_authority(authority: Authority):
+    model, received = model_and_received()
+    agent = Agent.from_spec(
+        SPEC,
+        model=model,
+        instructions='Application instructions.',
+        custom_capability_types=[SpecNotes],
+        authority=authority,
+    )
+    result = await agent.run('Hi')
+
+    # Only the application's own instructions are in its voice.
+    assert received.instructions == ['Application instructions.']
+    assert [(s.id, s.content, s.authority) for s in statements(result.all_messages())] == [
+        (InstructionId(CapabilityInstructionSource('agent_spec')), 'Spec instructions.', authority),
+        (InstructionId(CapabilityInstructionSource(''), name='spec_notes'), 'Capability note.', authority),
+    ]
+    texts = last_request_texts(received.messages[-1])
+    assert 'Hi' in texts
+    assert '<capability_instructions>Spec instructions.</capability_instructions>' in texts
+    assert '<capability_instructions>Capability note.</capability_instructions>' in texts
+    request = received.messages[-1][-1]
+    assert isinstance(request, ModelRequest)
+    # The body of each block is on the user channel, never a system prompt part carrying the spec's text.
+    assert not any(
+        isinstance(part, SystemPromptPart) and 'Spec instructions.' in str(part.content) for part in request.parts
+    )
+
+
+@pytest.mark.parametrize('authority', [None, 'operator'])
+async def test_the_default_authority_keeps_the_spec_in_the_applications_voice(authority: Authority | None):
+    model, received = model_and_received()
+    kwargs: dict[str, Any] = {} if authority is None else {'authority': authority}
+    agent = Agent.from_spec(
+        SPEC,
+        model=model,
+        instructions='Application instructions.',
+        custom_capability_types=[SpecNotes],
+        **kwargs,
+    )
+    result = await agent.run('Hi')
+
+    assert received.instructions == snapshot(
+        [
+            """\
+Spec instructions.
+
+Application instructions.
+
+Capability note.\
+"""
+        ]
+    )
+    assert statements(result.all_messages()) == []
+
+
+def test_from_file_takes_the_authority(tmp_path: Path):
+    path = tmp_path / 'agent.yaml'
+    path.write_text('instructions: Spec instructions.\n')
+    model, received = model_and_received()
+
+    result = Agent.from_file(path, model=model, authority='none').run_sync('Hi')
+
+    assert received.instructions == [None]
+    assert [(s.content, s.authority) for s in statements(result.all_messages())] == [('Spec instructions.', 'none')]
+
+
+@pytest.mark.skipif(not imports_successful(), reason='pydantic-handlebars not installed')
+async def test_a_template_in_a_lowered_specs_instructions_renders_against_deps():
+    model, received = model_and_received()
+    agent = Agent.from_spec(
+        {'instructions': 'You are helping {{name}}.'}, deps_type=dict[str, str], model=model, authority='none'
+    )
+    await agent.run('Hi', deps={'name': 'Ada'})
+
+    assert received.instructions == [None]
+    assert '<capability_instructions>You are helping Ada.</capability_instructions>' in last_request_texts(
+        received.messages[-1]
+    )
+
+
+async def test_a_run_spec_takes_a_spec_authority():
+    model, received = model_and_received()
+    agent = Agent(model, instructions='Application instructions.', capabilities=[])
+
+    result = await agent.run('Hi', spec={'instructions': 'Spec instructions.'}, spec_authority='none')
+
+    assert received.instructions == ['Application instructions.']
+    assert [(s.content, s.authority) for s in statements(result.all_messages())] == [('Spec instructions.', 'none')]
+
+    received.instructions.clear()
+    result = await agent.run('Hi', spec={'instructions': 'Spec instructions.'})
+    assert received.instructions == ['Application instructions.\n\nSpec instructions.']
+    assert statements(result.all_messages()) == []
+
+
+async def test_an_override_spec_takes_a_spec_authority():
+    model, received = model_and_received()
+    agent = Agent(model, instructions='Application instructions.')
+
+    with agent.override(spec={'instructions': 'Spec instructions.'}, spec_authority='user'):
+        result = await agent.run('Hi')
+
+    assert [(s.content, s.authority) for s in statements(result.all_messages())] == [('Spec instructions.', 'user')]
+    assert 'Spec instructions.' not in (received.instructions[0] or '')
