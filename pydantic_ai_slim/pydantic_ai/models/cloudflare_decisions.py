@@ -67,7 +67,7 @@ class CloudflareDecisionsModel(DecisionModel[httpx2.AsyncClient]):
         profile: ModelProfileSpec | None = None,
         settings: ModelSettings | None = None,
     ):
-        """Initialize a Cloudflare Clef model.
+        """Initialize a Cloudflare Decisions model.
 
         Args:
             model_name: The full Workers AI model ID, such as `@cf/cloudflare/clef-flash`.

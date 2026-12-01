@@ -1,5 +1,7 @@
 # `pydantic_ai.models.cloudflare_decisions`
 
-For authentication and model selection, see [Cloudflare configuration](../../models/cloudflare.md).
+## Setup
+
+For details on how to set up authentication with this model, see [model configuration for Cloudflare](../../models/cloudflare.md#decisions).
 
 ::: pydantic_ai.models.cloudflare_decisions
