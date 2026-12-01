@@ -470,7 +470,7 @@ This installs [`pydantic-ai-slim`](https://ai.pydantic.dev/install/) with it, so
 
 We welcome capability contributions:
 
-1. **Start with an issue.** [Open a feature request](https://github.com/pydantic/pydantic-ai/issues/new?template=feature-request.yaml) so we can discuss approach and priority before code is written.
+1. **Start with an issue.** [Open a capability request](https://github.com/pydantic/pydantic-ai/issues/new?template=capability-request.yaml) so we can discuss approach and priority before code is written.
 2. **Then open a PR** and link the issue. We review based on community interest; upvotes on both count.
 3. **Don't chase green CI.** Get the approach working and let us know; we may push to your branch or follow up, and you'll be credited as the original author. (See the [Pydantic AI contributing guide](https://github.com/pydantic/pydantic-ai/blob/main/CONTRIBUTING.md).)
 
