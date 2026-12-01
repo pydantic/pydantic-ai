@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import io
 import tempfile
 import warnings
 from collections.abc import Callable
@@ -34,11 +35,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pydantic_ai_harness
-from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, RawToolArgs
+from pydantic_ai import Agent, BinaryContent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, RawToolArgs, Toolset
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness import (
     Advisor,
     AnnounceCurrentTime,
@@ -151,6 +154,7 @@ from ._mcp_server import MCPServer
 from .computer_use.display_fakes import ScreenProvider
 
 if TYPE_CHECKING:
+    from pydantic_ai_harness.convert_files import ConvertFiles
     from pydantic_ai_harness.kubernetes_sandbox import KubernetesSandbox
 
 
@@ -198,6 +202,31 @@ def _workspace_steps(calls: int) -> tuple[str, ...]:
 def _workspace(build: Callable[[], AbstractCapability[None]]) -> Fixture:
     """The capability plus a local workspace in the test's directory, for capabilities that need one."""
     return lambda tmp_path: [build(), LocalWorkspace(tmp_path)]
+
+
+def _convert_files_pair() -> tuple[AbstractCapability[None], AbstractCapability[None]]:
+    from pydantic_ai_harness.convert_files import ConvertFiles
+
+    return ConvertFiles[None](max_cached=1), ConvertFiles[None](max_cached=2)
+
+
+def _check_convert_files(merged: ConvertFiles[None]) -> None:
+    assert merged.max_cached == 2
+
+
+def snapshot() -> BinaryContent:
+    """A BMP, an image type the case's model profile leaves out."""
+    from PIL import Image
+
+    output = io.BytesIO()
+    Image.new('RGB', (8, 8), (200, 30, 30)).save(output, format='BMP')
+    return BinaryContent(output.getvalue(), media_type='image/bmp')
+
+
+def _convert_files(_: Path) -> list[AbstractCapability[None]]:
+    from pydantic_ai_harness.convert_files import ConvertFiles
+
+    return [ConvertFiles[None](), Toolset(FunctionToolset([snapshot], id='snapshot'))]
 
 
 def _repo_context(tmp_path: Path) -> list[AbstractCapability[None]]:
@@ -774,6 +803,25 @@ CASES: dict[str, CapabilityCase] = {
             lambda: (LabelCrossModelHistory[None](notice='first'), LabelCrossModelHistory[None](notice='second')),
             _check_label_cross_model_history,
         )
+    ),
+    'ConvertFiles': CapabilityCase(
+        Combines(
+            'one conversion policy per agent; two would convert the same image twice',
+            _convert_files_pair,
+            _check_convert_files,
+        ),
+        requires='pillow_heif',
+        calls=Calls(
+            (('snapshot', {}),),
+            _convert_files,
+            durable_steps=DurableSteps(
+                dbos=('capability__convert_files.convert',),
+                temporal=('toolset__snapshot__call_tool', 'capability__convert_files__convert'),
+            ),
+            model_profile=ModelProfile(
+                supported_image_media_types=frozenset({'image/jpeg', 'image/png'}), supports_image_input=True
+            ),
+        ),
     ),
     # -- Several of these is the normal case, so they stay anonymous. --
     'RepairToolArguments': CapabilityCase(

@@ -90,7 +90,7 @@ async def temporal(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterator[_T
         assert case.calls is not None
         try:
             _AGENTS[name] = Agent(
-                one_call_per_response(case.calls.made),
+                one_call_per_response(case.calls.made, case.calls.model_profile),
                 name=f'{name}_agent',
                 deps_type=type(None),
                 capabilities=[

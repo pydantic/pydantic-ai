@@ -85,6 +85,8 @@ The conversion applies to the request only. The message history keeps the origin
 
 A model whose profile has no `supported_image_media_types` reads any image, so nothing is converted for it. A model with `supports_image_input=False` is skipped too: it needs `FileUnderstanding` or the tool-result note, not a different image type. If an image fails to convert, for example corrupt bytes labelled `image/heic`, it is sent as it was and the run continues.
 
+Only raster formats are decoded: HEIF, AVIF, BMP, TIFF, GIF, JPEG, PNG, and WebP. Pillow identifies a file by its content, not by the media type it is labelled with, so a file in any other format Pillow can open, such as EPS, is left as it is. An image with more than `max_pixels` pixels (width times height, `25_000_000` by default) is sent as it is, without being decoded, and so is one Pillow rejects as a decompression bomb.
+
 ## What it does not do
 
 - Files given by URL are not converted: only bytes are, since converting a URL would mean downloading it.
@@ -112,7 +114,7 @@ With `ModelFallback`, each candidate is judged on its own profile, so one that r
 
 ## Caching
 
-History sends the original image on every turn, so converted images are kept in a bounded cache, keyed by a hash of the media type and bytes plus the target type. `max_cached` (default `128`) is the number of converted images to keep; the least recently used is dropped first. The cache lives on the `ConvertFiles` instance, so one instance shared by several runs shares its cache.
+History sends the original image on every turn, so converted images are kept in a bounded cache, keyed by a hash of the media type and bytes plus the target type. `max_cached` (default `128`) is the number of converted images to keep; the least recently used is dropped first, and `0` keeps none. The cache lives on the `ConvertFiles` instance, so one instance shared by several runs shares its cache. It is not used under a durable execution engine; see Durable execution below.
 
 ## Telemetry
 
@@ -126,7 +128,11 @@ A failed conversion records the exception on the span and sends the original. Th
 
 ## Durable execution
 
-Conversion is CPU work done in `prepare_model_request`, on the event loop thread, so converting many large images delays other tasks in the same process. It is deterministic for a given Pillow version, so a replayed run produces the same bytes. The cache is in memory and is not restored on replay; the images are converted again.
+Under a durable execution engine, each conversion runs as a durable operation named `convert`, under the capability's `id` (`convert_files` by default). The conversions of one request are scheduled together. The engine records each result once and does not compute it again on replay, so a replay does not depend on the Pillow or codec build, and the work runs in an activity or step rather than in workflow code, so Temporal's workflow task deadline does not apply to it. A recorded operation is part of the run's history, so `id` must stay the same for a run to replay.
+
+The image goes through the engine's payloads as base64, into the operation and back out as the converted image. On Temporal, the payload size limit applies, so an image larger than about 1.5 MB, or one whose converted copy is, fails the operation. History sends the original each turn, so the operation runs again on every request that carries the image, and the instance cache described above is not used: whether an operation is scheduled depends only on the messages, so a replay on another worker makes the same calls.
+
+Outside a durable engine, the conversion runs in a worker thread, so it does not block the event loop.
 
 
 See the [source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/convert_files/).

@@ -4,6 +4,10 @@ import io
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
+import pytest
+
+pytest.importorskip('pillow_heif')
+
 from PIL import Image
 
 from pydantic_ai import Agent, BinaryContent, ImageUrl
@@ -29,7 +33,7 @@ if TYPE_CHECKING:
 _JPEG_AND_PNG = frozenset({'image/jpeg', 'image/png'})
 
 
-def _image(fmt: str, color: tuple[int, int, int] = (200, 30, 30), mode: str = 'RGB') -> bytes:
+def _image(fmt: str, color: tuple[int, ...] = (200, 30, 30), mode: str = 'RGB') -> bytes:
     output = io.BytesIO()
     Image.new(mode, (16, 16), color).save(output, format=fmt)
     return output.getvalue()
@@ -139,6 +143,20 @@ class TestConvertFiles:
 
         assert _images(recorder.requests[0])[0] is png
         assert _images(recorder.requests[1])[0] is png
+
+    async def test_supported_tool_image_stays_beside_a_converted_prompt_image(self) -> None:
+        recorder = _Recorder(_profile('image/png', 'image/jpeg'), call_tool='snapshot')
+        png = BinaryContent(_image('PNG'), media_type='image/png')
+        agent = Agent(recorder.model, capabilities=[ConvertFiles()])
+
+        @agent.tool_plain
+        def snapshot() -> BinaryContent:
+            return png
+
+        await agent.run(['look', BinaryContent(_image('BMP'), media_type='image/bmp')])
+
+        assert [image.media_type for image in _images(recorder.requests[1])] == ['image/png', 'image/png']
+        assert _images(recorder.requests[1])[1] is png
 
     async def test_profile_without_image_media_types_converts_nothing(self) -> None:
         recorder = _Recorder(ModelProfile())
@@ -289,4 +307,73 @@ class TestConvertFiles:
             return [a['convert_files.cache_hit'] for a in _convert_spans(capfire)]
 
         assert await hits(2) == [False, False, True, True]
-        assert await hits(1) == [False, False, False, False]
+        # The two images of a request are converted together, so which one the single slot keeps is not fixed.
+        one = await hits(1)
+        assert one[:2] == [False, False]
+        assert sorted(one[2:]) == [False, True]
+
+    async def test_format_outside_the_raster_allowlist_is_sent_unchanged(self, capfire: CaptureLogfire) -> None:
+        recorder = _Recorder(_profile('image/jpeg', 'image/png'))
+        # Pillow opens a PPM, but it is not a format `ConvertFiles` decodes, whatever media type it is labelled with.
+        ppm = BinaryContent(_image('PPM'), media_type='image/heic')
+
+        result = await Agent(
+            recorder.model, capabilities=[ConvertFiles(), Instrumentation(settings=InstrumentationSettings())]
+        ).run(['look', ppm])
+
+        assert result.output == 'done'
+        assert _images(recorder.requests[0])[0] is ppm
+        (span,) = [s for s in capfire.exporter.exported_spans_as_dict() if s['name'] == 'convert_file']
+        assert [event['name'] for event in span['events']] == ['exception']
+
+    async def test_image_over_max_pixels_is_sent_unchanged(self) -> None:
+        recorder = _Recorder(_profile('image/jpeg', 'image/png'))
+        bmp = BinaryContent(_image('BMP'), media_type='image/bmp')
+
+        await Agent(recorder.model, capabilities=[ConvertFiles(max_pixels=255)]).run(['look', bmp])
+
+        assert _images(recorder.requests[0])[0] is bmp
+
+    async def test_image_at_max_pixels_is_converted(self) -> None:
+        recorder = _Recorder(_profile('image/jpeg', 'image/png'))
+        bmp = BinaryContent(_image('BMP'), media_type='image/bmp')
+
+        await Agent(recorder.model, capabilities=[ConvertFiles(max_pixels=256)]).run(['look', bmp])
+
+        assert _images(recorder.requests[0])[0].media_type == 'image/png'
+
+    async def test_decompression_bomb_is_sent_unchanged(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(Image, 'MAX_IMAGE_PIXELS', 10)
+        recorder = _Recorder(_profile('image/jpeg', 'image/png'))
+        bmp = BinaryContent(_image('BMP'), media_type='image/bmp')
+
+        result = await Agent(recorder.model, capabilities=[ConvertFiles()]).run(['look', bmp])
+
+        assert result.output == 'done'
+        assert _images(recorder.requests[0])[0] is bmp
+
+    @pytest.mark.parametrize('max_cached', [0, -1])
+    async def test_max_cached_zero_or_less_keeps_nothing(self, capfire: CaptureLogfire, max_cached: int) -> None:
+        recorder = _Recorder(_profile('image/jpeg', 'image/png'), call_tool='noop')
+        capability = ConvertFiles(max_cached=max_cached)
+        agent = Agent(recorder.model, capabilities=[capability, Instrumentation(settings=InstrumentationSettings())])
+
+        @agent.tool_plain
+        def noop() -> str:
+            return 'ok'
+
+        await agent.run(['look', _heic()])
+
+        assert [a['convert_files.cache_hit'] for a in _convert_spans(capfire)] == [False, False]
+        assert _format(_images(recorder.requests[1])[0]) == 'JPEG'
+
+    async def test_same_image_twice_in_a_request_is_converted_once(self, capfire: CaptureLogfire) -> None:
+        recorder = _Recorder(_profile('image/jpeg', 'image/png'))
+        first, second = _heic(), _heic()
+
+        await Agent(
+            recorder.model, capabilities=[ConvertFiles(), Instrumentation(settings=InstrumentationSettings())]
+        ).run(['look', first, second])
+
+        assert len(_convert_spans(capfire)) == 1
+        assert [item.media_type for item in _images(recorder.requests[0])] == ['image/jpeg', 'image/jpeg']
