@@ -160,7 +160,7 @@ async def test_session_titles_metadata(recorded: RecordingClient, tmp_path: Path
     assert recorded.reports[-1] == ('tab.rename', {'label': 'My conversation'})
     await loaded.dispatch(TurnEnd(text='hello', outcome='completed'))
     metadata = [params for method, params in recorded.reports if method == 'pane.report_metadata'][-1]
-    assert metadata['applies_to_source'] == 'clai2'
+    assert metadata['applies_to_source'] == 'pax'
     assert metadata['title'] == 'My conversation'
     assert metadata['ttl_ms'] == 86_400_000
     assert metadata['tokens'] == {
@@ -433,8 +433,34 @@ def test_socket_delivery_and_release(server: Server) -> None:
     params = requests[0]['params']
     assert isinstance(params, dict)
     assert params['pane_id'] == 'w1:p1'
-    assert params['source'] == 'clai2'
-    assert params['agent'] == 'clai2'
+    assert params['source'] == 'pax'
+    assert params['agent'] == 'pax'
+
+
+@pytest.mark.parametrize('name', [None, 'code-puppy'])
+async def test_reported_agent_name(name: str | None, server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Herdr shows `agent_name()`, which a distribution replaces as it does `command_name`; the source stays `pax`."""
+    if name is not None:
+        monkeypatch.setattr(herdr_client, 'agent_name', lambda: name)
+    monkeypatch.setenv('HERDR_ENV', '1')
+    monkeypatch.setenv('HERDR_SOCKET_PATH', server.path)
+    monkeypatch.setenv('HERDR_PANE_ID', 'w1:p1')
+    monkeypatch.delenv('HERDR_TAB_ID', raising=False)
+    loaded = load_plugin(herdr.HerdrPlugin, make_host())
+    try:
+        await loaded.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings()))
+        # Unloading discards queued reports, so let the worker deliver them first.
+        await anyio.to_thread.run_sync(server.wait, 'pane.report_metadata')
+    finally:
+        await loaded.dispatch(SessionEnd(reason='exit'))
+    pane = [request['params'] for request in server.requests if str(request['method']).startswith('pane.')]
+    assert [request['method'] for request in server.requests] == [
+        'pane.report_agent',
+        'pane.report_metadata',
+        'pane.release_agent',
+    ]
+    assert all(isinstance(params, dict) and params['source'] == 'pax' for params in pane)
+    assert all(isinstance(params, dict) and params['agent'] == (name or 'pax') for params in pane)
 
 
 def test_missing_socket_is_nonfatal(tmp_path: Path) -> None:
