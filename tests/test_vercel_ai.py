@@ -88,6 +88,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UnknownCustomEvent,
     UploadedFile,
+    UserContent,
     UserPromptPart,
     VideoUrl,
     WebCitationSource,
@@ -8975,6 +8976,34 @@ async def test_adapter_drops_uploaded_file_from_provider_metadata():
         preserved = preserve_adapter.sanitize_messages(preserve_adapter.messages)
     preserved_part = message_part(preserved, UserPromptPart)
     assert any(isinstance(item, UploadedFile) for item in preserved_part.content)
+
+
+def test_adapter_reloaded_files_api_urls_follow_allow_uploaded_files():
+    """Google Files API file URLs dumped to the client and loaded back are kept only with `allow_uploaded_files=True`."""
+    files_api_url = 'https://generativelanguage.googleapis.com/v1beta/files/abc123'
+    other_url = ImageUrl('https://example.com/ok.png')
+    content: list[UserContent] = [
+        'Look at these.',
+        ImageUrl(files_api_url, media_type='image/png'),
+        AudioUrl(files_api_url, media_type='audio/mpeg'),
+        DocumentUrl(files_api_url, media_type='application/pdf'),
+        VideoUrl(files_api_url, media_type='video/mp4'),
+        other_url,
+    ]
+    ui_messages = VercelAIAdapter.dump_messages([ModelRequest(parts=[UserPromptPart(content)])])
+    run_input = SubmitMessage(trigger='submit-message', id='req_1', messages=ui_messages)
+    agent: Agent[None, str] = Agent(model=TestModel())
+
+    adapter = VercelAIAdapter(agent=agent, run_input=run_input)
+    with pytest.warns(UserWarning, match=r"uploaded file\(s\) for provider\(s\) \['google'\]"):
+        sanitized = adapter.sanitize_messages(adapter.messages)
+    assert message_part(sanitized, UserPromptPart).content == ['Look at these.', other_url]
+
+    preserve_adapter = VercelAIAdapter(agent=agent, run_input=run_input, allow_uploaded_files=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        preserved = preserve_adapter.sanitize_messages(preserve_adapter.messages)
+    assert message_part(preserved, UserPromptPart).content == content
 
 
 async def test_adapter_sanitize_messages_keeps_ui_message_ids_and_app_metadata():
