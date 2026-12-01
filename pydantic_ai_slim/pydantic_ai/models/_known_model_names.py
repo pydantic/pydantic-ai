@@ -80,7 +80,6 @@ KnownModelName = TypeAliasType(
         'cloudflare-decisions:@cf/cloudflare/clef-flash',
         'cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct',
         'cloudflare:@cf/openai/gpt-oss-20b',
-        'cloudflare:@cf/qwen/qwen3-30b-a3b-fp8',
         'cohere:command-a-03-2025',
         'cohere:command-a-plus-05-2026',
         'cohere:command-a-reasoning-08-2025',

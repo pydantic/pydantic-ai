@@ -91,7 +91,7 @@ def test_catalog_only_suggests_supported_cloudflare_models(monkeypatch: pytest.M
     assert {model.name for model in priced if model.provider == 'cloudflare'} == supported
     assert {model.name for model in priced if model.provider == 'cloudflare-decisions'} == decisions
     assert 'openai:catalog-only' in {model.name for model in priced}
-    suggested = supported | {'cloudflare:@cf/qwen/qwen3-30b-a3b-fp8', 'cloudflare:@cf/openai/gpt-oss-20b'}
+    suggested = supported | {'cloudflare:@cf/openai/gpt-oss-20b'}
     assert {model.name for model in catalog() if model.provider == 'cloudflare'} == suggested
     custom = 'cloudflare:custom-model'
     assert {model.name for model in catalog(include=[custom]) if model.provider == 'cloudflare'} == suggested | {custom}

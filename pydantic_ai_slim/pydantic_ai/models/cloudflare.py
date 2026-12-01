@@ -13,7 +13,6 @@ __all__ = ('CloudflareChatModel', 'CloudflareChatModelName')
 CloudflareChatModelName = (
     Literal[
         '@cf/meta/llama-4-scout-17b-16e-instruct',
-        '@cf/qwen/qwen3-30b-a3b-fp8',
         '@cf/openai/gpt-oss-20b',
     ]
     | str

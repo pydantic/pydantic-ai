@@ -19,6 +19,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.exceptions import ModelFeatureUnsupportedError
 from pydantic_ai.models import infer_model
 from pydantic_ai.providers.cloudflare import CloudflareProvider
 
@@ -54,8 +55,6 @@ class ExpectedChat:
 EXPECTED_CHATS: dict[tuple[str, bool], ExpectedChat] = {
     ('@cf/meta/llama-4-scout-17b-16e-instruct', False): ExpectedChat('Hi', 22, 2),
     ('@cf/meta/llama-4-scout-17b-16e-instruct', True): ExpectedChat('Hi', 22, 2),
-    ('@cf/qwen/qwen3-30b-a3b-fp8', False): ExpectedChat('\n\nHi there!', 20, 87),
-    ('@cf/qwen/qwen3-30b-a3b-fp8', True): ExpectedChat('Hi there!', 20, 87),
     ('@cf/openai/gpt-oss-20b', False): ExpectedChat('Hi!', 80, 56),
     ('@cf/openai/gpt-oss-20b', True): ExpectedChat('Hello!', 80, 82),
 }
@@ -66,7 +65,6 @@ EXPECTED_CHATS: dict[tuple[str, bool], ExpectedChat] = {
     'model_name',
     [
         '@cf/meta/llama-4-scout-17b-16e-instruct',
-        '@cf/qwen/qwen3-30b-a3b-fp8',
         '@cf/openai/gpt-oss-20b',
     ],
 )
@@ -228,6 +226,18 @@ async def test_tool_roundtrip(cloudflare_provider: CloudflareProvider, request_c
             ),
         ]
     )
+
+
+async def test_unlisted_model_rejects_tool_output(
+    cloudflare_provider: CloudflareProvider, request_capture: RequestCapture
+):
+    """An unlisted model is accepted, but not assumed to support tool output."""
+    model = infer_model('cloudflare:@cf/example/new-model', provider_factory=lambda _: cloudflare_provider)
+    agent = Agent(model, output_type=bool)
+
+    with pytest.raises(ModelFeatureUnsupportedError, match='Tool output is not supported by this model'):
+        await agent.run('Production is down; all API calls return 503.')
+    assert request_capture.paths == []
 
 
 async def test_structured_output(cloudflare_provider: CloudflareProvider, request_capture: RequestCapture):

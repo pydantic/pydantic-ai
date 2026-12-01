@@ -42,8 +42,7 @@ def test_unknown_model():
     ('model_name', 'vision', 'tools', 'native_output'),
     [
         ('@cf/meta/llama-4-scout-17b-16e-instruct', True, True, True),
-        ('@cf/qwen/qwen3-30b-a3b-fp8', False, True, False),
-        ('@cf/openai/gpt-oss-20b', False, True, False),
+        ('@cf/openai/gpt-oss-20b', False, False, False),
         ('@cf/example/new-model', False, False, False),
     ],
 )
