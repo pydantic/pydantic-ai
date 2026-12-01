@@ -400,6 +400,9 @@ class OpenSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
                 mode = await self._file_mode()
             elif info.entry_type == 'directory':
                 raise IsADirectoryError(path)
+            elif info.entry_type != 'file':
+                # execd would wait on a FIFO without a reader, even after the client gives up.
+                raise OSError(f'not a regular file: {path}')
             else:
                 # execd sets the mode it is given, so an existing file's is passed back, `0` included: execd
                 # leaves the mode alone for `0`.

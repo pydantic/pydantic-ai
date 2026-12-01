@@ -733,6 +733,12 @@ async def test_workspace_filesystem_contract_preserves_symlinks_and_errors(
     await backend.run(['ln', '-s', 'sub', 'sublink'])
     assert [entry.name for entry in await workspace.list_dir('sublink')] == []
 
+    await backend.run(['mkfifo', 'pipe'])
+    with pytest.raises(OSError, match='not a regular file'):
+        await workspace.write_bytes('pipe', b'x')
+    with pytest.raises(OSError, match='not a regular file'):
+        await workspace.read_bytes('pipe')
+
     with pytest.raises(FileNotFoundError):
         await workspace.read_bytes('missing.bin')
     with pytest.raises(IsADirectoryError):

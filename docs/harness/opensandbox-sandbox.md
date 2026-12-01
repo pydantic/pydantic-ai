@@ -352,7 +352,7 @@ The sandbox is as isolated as the server's runtime makes it. A Docker container 
 
 <span id="how-commands-run"></span>
 
-- Each command takes about a fifth of a second. File operations use the sandbox's file API instead, so reading or writing a file is a single request. A path containing `$`, which that API would expand, goes through commands.
+- Each command takes about a fifth of a second. File operations use the sandbox's file API, so a file's size no longer adds commands; a write, listing or removal still runs one command to resolve symlinks. A path containing `$`, which that API would expand, goes through commands.
 - Creating the sandbox, including pulling the image, isn't bounded by a command's `timeout`.
 - On a timeout or cancellation, the command and the processes it started are stopped.
 - The OpenSandbox SDK needs asyncio. Under Trio, the capability raises `UserError`.
