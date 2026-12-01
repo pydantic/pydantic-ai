@@ -204,9 +204,9 @@ async def _probe(model: Model, path: FilePath, fmt: Format, settings: ModelSetti
         )
     except ModelHTTPError:
         return 'rejected_by_provider'
-    except ModelAPIError:  # pragma: no cover
+    except ModelAPIError:
         # Any other API error, such as Pydantic AI refusing the request for a reason that isn't the file, needs a look.
-        raise
+        raise  # pragma: no cover
     # Adapters refuse a type they can't encode with one of these: Bedrock raises `ValueError` for an unknown media type,
     # and OpenAI Chat's audio mapping asserts the format.
     except (UserError, NotImplementedError, RuntimeError, ValueError, AssertionError):
