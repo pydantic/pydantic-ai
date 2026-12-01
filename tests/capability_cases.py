@@ -8,8 +8,9 @@ or why it can't run offline (`Unbuildable`). The suites that run over every capa
 here: `tests/test_history_append_only.py` and `tests/test_capability_combine.py`, and their Harness twins. A case
 whose `calls` run its tools is also run by the `CONTRACTS` at the end of this module, which
 `tests/harness/test_capability_contracts.py` checks, and under each durable engine, by
-`tests/harness/test_durable_tool_io.py` (DBOS), `tests/harness/test_durable_temporal_replay.py` (Temporal) and
-`tests/harness/test_durable_prefect.py` (Prefect), which check the units its calls record against its `durable_steps`. A case whose capability contributes a toolset
+`tests/harness/test_durable_tool_io.py` (DBOS), `tests/harness/test_durable_temporal_replay.py` (Temporal),
+`tests/harness/test_durable_prefect.py` (Prefect) and `tests/harness/test_durable_aws_lambda.py` (AWS Lambda), which
+check the units its calls record against its `durable_steps`. A case whose capability contributes a toolset
 or a tool hook declares `calls`, or an exemption from `DECLARES_CALLS` with its reason. A public capability's calls
 are defined once, in `pydantic_ai.capabilities.conformance.CALLS` (`pydantic_ai_harness.conformance.CALLS` for
 Pydantic AI Harness), which a third-party durable engine's suite runs, and its case refers to them; only a case
@@ -183,8 +184,8 @@ class Unbuildable:
 class DurableSteps:
     """The durable units a case's calls record under each engine, in the order they record them.
 
-    The names are persisted: a workflow recorded by one release replays by them in the next, so `DURABLE_DBOS` and
-    `DURABLE_TEMPORAL` and `DURABLE_PREFECT` fail when a case records anything else. The run's own model requests are left out, as
+    The names are persisted: a workflow recorded by one release replays by them in the next, so `DURABLE_DBOS`,
+    `DURABLE_TEMPORAL`, `DURABLE_PREFECT` and `DURABLE_AWS_LAMBDA` fail when a case records anything else. The run's own model requests are left out, as
     every case makes one per call, one per follow-up its calls' `follow_ups` counts, and one to answer. A case
     whose tools do no I/O through a durable unit records nothing, which is checked too.
     """
@@ -200,6 +201,10 @@ class DurableSteps:
     """Prefect task names, without the suffix that names a run of one: `Call Tool: <tool name>` for a function tool,
     `<agent name>__capability__<id>__<operation>` for a `durable_operation`, and `Call MCP Tool: <tool name>` for an
     MCP server."""
+    aws_lambda: tuple[str, ...] = ()
+    """AWS Lambda step names, without the `<agent name>__` prefix: `function_toolset__<toolset id>.call_tool:<tool
+    name>` for a function tool, `capability__<id>.<operation>` for a `durable_operation` or a workspace call, and
+    `mcp_server__<toolset id>.<operation>` for an MCP server."""
     streams: bool = False
     """Whether the run's model requests are streamed units (`model.request_stream`, `model_request_stream`), as they
     are when a capability listens for events. The unit's name is persisted like the others, so a case whose model
@@ -352,9 +357,13 @@ def _no_op_tool() -> str:
     return 'ok'  # pragma: no cover
 
 
-ECHO_STEPS = DurableSteps(temporal=('toolset__echo__call_tool',), prefect=('Call Tool: echo',))
+ECHO_STEPS = DurableSteps(
+    temporal=('toolset__echo__call_tool',),
+    prefect=('Call Tool: echo',),
+    aws_lambda=('function_toolset__echo.call_tool:echo',),
+)
 """What a call to the `echo` tool records under each durable engine: `echo` does no I/O, so only the activity Temporal
-and the task Prefect run it in."""
+runs it in, the task Prefect does, and the step AWS Lambda does."""
 
 
 def _keep_history(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -625,6 +634,7 @@ CASES: dict[str, CapabilityCase] = {
             dbos=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
             temporal=('mcp_server__extra__get_tools', 'mcp_server__extra__call_tool'),
             prefect=('Get MCP Tools: extra', 'Call MCP Tool: extra_tool'),
+            aws_lambda=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
         ),
     ),
     'Toolset': CapabilityCase(
@@ -939,7 +949,7 @@ generator (`scripts/durable_exec_support.py`) read them. An engine that doesn't 
 measured elsewhere. Importing a table imports its engine's SDK, through its package.
 """
 
-PENDING_ENGINES: tuple[Engine, ...] = ('aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render')
+PENDING_ENGINES: tuple[Engine, ...] = ('absurd', 'pgtask', 'azure_durable_task', 'render')
 """The engines that don't run `DurableEngineSuite` yet, whose tables list only what is measured elsewhere.
 
 It may only shrink, which `test_every_durability_capability_has_a_suite` pins: a new engine joins with a suite.
@@ -1061,6 +1071,18 @@ Its exemptions are the cases Prefect's support table marks `refused` or `broken`
 
 Prefect, like Temporal, runs a function tool in a task named after its toolset's `id`, and what a retry runs again is
 the flow code around the tasks: hooks, instructions and flow-side tools.
+"""
+
+DURABLE_AWS_LAMBDA = Contract(
+    'durable_aws_lambda', applies=lambda _, case: case.calls is not None, exempt=_EngineExemptions('aws_lambda')
+)
+"""D1: in an AWS Lambda durable execution, a case's calls record the steps its `durable_steps.aws_lambda` lists, and
+replaying the recorded checkpoints, as a re-invocation does, serves their results without a request. `TestAWSLambda`
+(`tests/harness/test_durable_aws_lambda.py`) checks it. Its exemptions are the cases AWS Lambda's support table marks
+`refused` or `broken`.
+
+AWS Lambda, like DBOS, runs a function tool in orchestrator code that a re-invocation runs again, so a request the
+tool makes outside a `durable_operation` or a workspace call is made again on every replay.
 """
 
 DEFAULT_ID_MATCHES_COMBINE = Contract('default_id_matches_combine', applies=lambda _name, _case: True)
