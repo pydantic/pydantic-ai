@@ -208,10 +208,10 @@ Each kind of text a capability sends the model has a default authority, set by w
 
 | Text | Written by | Reaches the model as |
 |---|---|---|
-| Static `Reminder` content, a `str` a dynamic reminder returns, and `GoalReanchor` text | You, or the library's fixed wording | System voice, as operator text |
+| Static `Reminder` content, a `str` a dynamic reminder returns, and `GoalReanchor` text | You, or the library's fixed wording | In the application's voice, as operator text |
 | An `LLMReminder`'s generated text | The reminder model | Data on the user channel, framed as written by the reminder model (authority `'none'`) |
 | A [`TrajectoryJudge`](trajectory-judge.md)'s feedback | The judge model, after reading the run's tool results | Data on the user channel, framed as written by the trajectory judge (authority `'none'`) |
-| The note that a judge steered | The library's fixed wording | System voice, as operator text |
+| The note that a judge steered | The library's fixed wording | In the application's voice, as operator text |
 
 These are defaults, not settings: this release has no option to raise or lower the authority of a kind of text. See [Trajectory Judge](trajectory-judge.md#authority-by-kind-of-text) for the model-judging capabilities as a whole.
 
