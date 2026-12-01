@@ -7,6 +7,9 @@ elapses, and the woken task replays its checkpoints without asking again.
 
 A test's `resolve` callback runs beside the task, once `ask` has handed out the token. The signal may land before
 or after the task suspends on the wait: pgtask delivers one emitted before it, so the outcome is the same.
+
+These run a real pgtask worker against PostgreSQL rather than recorded requests: what is under test is pgtask's own
+signal delivery, suspension and replay, and its database-clock timeouts, which no recorded HTTP exchange can stand in for.
 """
 
 from __future__ import annotations
