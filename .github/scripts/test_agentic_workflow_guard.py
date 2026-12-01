@@ -145,6 +145,18 @@ def test_ci_review_stale_preflight_writes_noop_before_safe_outputs_setup(tmp_pat
     assert safe_outputs.read_bytes() == original
 
 
+_AGENT_SETUP_STEPS = [
+    'Setup Python',
+    'Setup uv',
+    'Install the engine runtime from its hash-locked requirements',
+    'Setup Node.js',
+    'Install AWF binary',
+    'Preinstall Pydantic AI coder agent',
+    'Install repository workflow policy',
+    'Install tools for AWF sandbox (ripgrep)',
+]
+
+
 def test_ci_review_checks_out_the_pr_after_every_setup_step():
     """The agent job starts on the default branch, then checks out the PR head and restores agent config from base."""
     lock = yaml.safe_load((WORKFLOWS_DIR / 'pydantic-ai-pr-review.lock.yml').read_text(encoding='utf-8'))
@@ -152,15 +164,8 @@ def test_ci_review_checks_out_the_pr_after_every_setup_step():
     checkouts = [step['with']['ref'] for step in steps if step.get('uses', '').startswith('actions/checkout@')]
     names = [step.get('name') for step in steps]
     head = names.index('Check out the PR head')
-    setup = [
-        'Setup Python',
-        'Setup uv',
-        'Setup Node.js',
-        'Install AWF binary',
-        'Install tools for AWF sandbox (ripgrep)',
-    ]
 
-    assert all(names.index(name) < head for name in setup)
+    assert all(names.index(name) < head for name in _AGENT_SETUP_STEPS)
     assert checkouts == ['${{ github.event.repository.default_branch }}']
     assert names[head : head + 3] == [
         'Check out the PR head',
@@ -1004,19 +1009,7 @@ def test_agent_setup_checkout_rejects_the_pr_branch_in_every_workflow(tmp_path: 
     assert '`Setup Node.js`' in message
 
 
-@pytest.mark.parametrize(
-    'name',
-    [
-        'Setup Python',
-        'Setup uv',
-        'Setup Node.js',
-        'Install the engine runtime from its hash-locked requirements',
-        'Install AWF binary',
-        'Preinstall Pydantic AI coder agent',
-        'Install repository workflow policy',
-        'Install tools for AWF sandbox (ripgrep)',
-    ],
-)
+@pytest.mark.parametrize('name', _AGENT_SETUP_STEPS)
 def test_agent_setup_checkout_rejects_each_setup_step_after_the_pr_head(tmp_path: Path, name: str):
     events, steps = _agent_steps('pydantic-ai-pr-review.lock.yml')
     moved = steps.pop(_step_index(steps, name))
