@@ -883,7 +883,7 @@ class PlaywrightBrowserSession:
         self._storage_state = storage_state
         self._cdp_url_function = None if cdp_url is None or isinstance(cdp_url, str) else cdp_url
         self._cdp_url = cdp_url if isinstance(cdp_url, str) else None
-        self._cdp_context = cdp_context
+        self._cdp_context: CdpContextMode = cdp_context
         self._auto_install_chromium = auto_install_chromium
         self._chromium_sandbox = chromium_sandbox
         self._launch_timeout_ms = launch_timeout_ms
@@ -1235,6 +1235,11 @@ class PlaywrightBrowserSession:
             if withheld:
                 return frame.url
         return None
+
+    @property
+    def cdp_context(self) -> CdpContextMode:
+        """Which browser context the session uses."""
+        return self._cdp_context
 
     def withholds_subframe(self, url: str) -> bool:
         """Whether the session keeps a subframe showing `url` from the agent.
@@ -2444,7 +2449,10 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         """
         state: Literal['hidden', 'visible'] = 'hidden' if gone else 'visible'
         waits = [page.wait_for_selector(query, timeout=timeout_ms, state=state)]
-        waits.extend(self._wait_in_child_frame(frame, query, timeout_ms, state) for frame in page.frames[1:])
+        if self._session.cdp_context == 'default':
+            waits.extend(self._wait_in_child_frame(frame, query, timeout_ms, state) for frame in page.frames[1:])
+        else:
+            waits.extend(frame.wait_for_selector(query, timeout=timeout_ms, state=state) for frame in page.frames[1:])
         tasks = [asyncio.ensure_future(wait) for wait in waits]
         if gone:
             try:

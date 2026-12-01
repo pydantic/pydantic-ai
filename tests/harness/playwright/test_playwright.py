@@ -20,6 +20,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from typing import Literal, Protocol, get_args
+from unittest.mock import Mock
 
 import anyio
 import pytest
@@ -3916,6 +3917,23 @@ class TestEmbeddedFrames:
         page = _FakePage(body='Versions')
         page.frames.append(_FakeFrameContent(url='chrome://version/', text='Chromium 158'))
         assert await _toolset(page).get_text() == 'Versions\n\n[frame chrome://version/]\nChromium 158'
+
+    @pytest.mark.parametrize('gone', [pytest.param(False, id='appear'), pytest.param(True, id='gone')])
+    async def test_wait_for_of_a_new_context_checks_no_frame_url(
+        self, gone: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Only the default context withholds a frame, so no other context's waits look at a frame's URL.
+        timeout = PlaywrightTimeoutError('Timeout 5000ms exceeded.')
+        page = _FakePage(wait_for_error=timeout)
+        frame = _FakeFrameContent(wait_for_error=timeout)
+        page.frames.append(frame)
+        session = PlaywrightBrowserSession()
+        withholds_subframe = Mock(return_value=False)
+        monkeypatch.setattr(session, 'withholds_subframe', withholds_subframe)
+        result = await _toolset(page, session=session).wait_for(selector='.menu', gone=gone)
+        assert result.startswith('Error: wait_for timed out')
+        assert frame.wait_states == ['hidden' if gone else 'visible']
+        withholds_subframe.assert_not_called()
 
     async def test_blank_frame_is_left_out(self) -> None:
         page = _FakePage(body='Conference')
