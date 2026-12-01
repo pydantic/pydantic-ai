@@ -5706,6 +5706,15 @@ class _ResponseOutput:
     files: list[_messages.BinaryContent] = field(default_factory=list[_messages.BinaryContent])
 
 
+def _set_aside_text_before_native_tool_call(output: _ResponseOutput) -> None:
+    """Set the text gathered so far aside, unless it's empty, and start gathering text again.
+
+    Text parts before a native tool call are essentially thoughts, not part of the final result output.
+    """
+    output.text_before_native_tool_call = output.text or output.text_before_native_tool_call
+    output.text = ''
+
+
 def _response_output(response: _messages.ModelResponse) -> _ResponseOutput:
     output = _ResponseOutput()
     for part in response.parts:
@@ -5717,11 +5726,8 @@ def _response_output(response: _messages.ModelResponse) -> _ResponseOutput:
             case _messages.FilePart():
                 output.files.append(part.content)
             case _messages.NativeToolCallPart():
-                # Text parts before a native tool call are essentially thoughts,
-                # not part of the final result output, so we reset the accumulated text.
                 # The part itself was already surfaced through `PartStartEvent` / `PartDeltaEvent`.
-                output.text_before_native_tool_call = output.text or output.text_before_native_tool_call
-                output.text = ''
+                _set_aside_text_before_native_tool_call(output)
             case _messages.NativeToolReturnPart():
                 # Already surfaced through `PartStartEvent` / `PartDeltaEvent`.
                 pass
@@ -5927,7 +5933,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
                     async for event in events:
                         yield event
                 return
-            self._next_node = await self._handle_response_output(ctx, text=output.text, files=output.files)
+            self._next_node = await self._handle_non_tool_response(ctx, text=output.text, files=output.files)
         except ToolRetryError as e:
             _raise_if_cut_off_output(
                 self.model_response, e, output_schema=output_schema, max_tokens=ctx.state.last_max_tokens
@@ -5974,7 +5980,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
         )
         return self._handle_final_result(ctx, result.FinalResult(cast(NodeRunEndT, result_data)), [])
 
-    async def _handle_response_output(
+    async def _handle_non_tool_response(
         self,
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
         *,
