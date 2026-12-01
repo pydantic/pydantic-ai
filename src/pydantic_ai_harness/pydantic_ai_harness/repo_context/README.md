@@ -319,7 +319,7 @@ RepoContext(
 
 ## Scope
 
-`RepoContext` locates and loads instruction files and assistant assets; it does not parse skill or sub-agent frontmatter or hook bodies, and it does not modify assets. Strategy 1 reads its files once per run, so mid-run edits to those files are not reloaded.
+`RepoContext` loads instruction files and locates assistant assets; it does not parse skill or sub-agent frontmatter or hook bodies, and it does not modify assets. Strategy 1 reads its files once per run, so mid-run edits to those files are not reloaded.
 
 ## Upgrading
 
