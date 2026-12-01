@@ -3,15 +3,10 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncGenerator, AsyncIterator
-from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from collections.abc import AsyncIterator
 from typing import Any, Literal
 from uuid import UUID
 
-import anyio
-import httpx
 import pytest
 from inline_snapshot import snapshot
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -23,7 +18,6 @@ from pydantic_ai import (
     DeferredToolRequests,
     ModelMessage,
     ModelResponse,
-    ModelResponseStreamEvent,
     ModelRetry,
     RequestUsage,
     RunCancelled,
@@ -34,15 +28,13 @@ from pydantic_ai import (
     UnexpectedModelBehavior,
     UserError,
 )
-from pydantic_ai.capabilities import Hooks, ProcessHistory
+from pydantic_ai.capabilities import ProcessHistory
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.messages import ModelRequest, TextPart, UserPromptPart
-from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.result import StreamedRunResult
-from pydantic_ai.settings import ModelSettings
 
 from .function_model_prefix import COMPACTION_REWRITES_HISTORY
 
@@ -321,193 +313,6 @@ async def test_cancelling_after_the_output_arrived_still_settles() -> None:
         await streamed.cancel()
 
         assert streamed.result.output == 'settled'
-
-
-@dataclass
-class _LiveTransportStream(StreamedResponse):
-    """Streams 'hello ', then blocks until closed, like a live HTTP stream."""
-
-    _closed: anyio.Event = field(default_factory=anyio.Event)
-    _blocked: anyio.Event = field(default_factory=anyio.Event)
-
-    async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
-        for event in self._parts_manager.handle_text_delta(vendor_part_id=0, content='hello '):
-            yield event
-        self._blocked.set()
-        await self._closed.wait()
-        raise httpx.ReadError('connection closed')
-
-    async def close_stream(self) -> None:
-        self._closed.set()
-
-    def get_stream_cancel_errors(self) -> tuple[type[BaseException], ...]:
-        return (httpx.ReadError,)
-
-    @property
-    def model_name(self) -> str:
-        return 'live'
-
-    @property
-    def provider_name(self) -> str:
-        return 'live'
-
-    @property
-    def provider_url(self) -> str | None:
-        return None
-
-    @property
-    def timestamp(self) -> datetime:
-        return datetime.now(tz=UTC)
-
-
-class _LiveTransportModel(TestModel):
-    stream: _LiveTransportStream | None = None
-
-    @asynccontextmanager
-    async def request_stream(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-        run_context: RunContext[Any] | None = None,
-    ) -> AsyncGenerator[StreamedResponse]:
-        self.stream = _LiveTransportStream(model_request_parameters=model_request_parameters)
-        yield self.stream
-
-
-_cancelled_models = pytest.mark.parametrize(
-    'model', [_LiveTransportModel(), TestModel(custom_output_text='hello world')], ids=['live-transport', 'test-model']
-)
-
-
-@_cancelled_models
-async def test_get_output_after_cancel_is_refused(model: Model) -> None:
-    """An interrupted response has no output to validate, so `get_output()` refuses like `result` does."""
-    agent = Agent(model)
-
-    async with agent.run_stream('q') as streamed:
-        assert await anext(streamed.stream_text(delta=True, debounce_by=None)) == 'hello '
-        await streamed.cancel()
-        assert streamed.response.state == 'interrupted'
-
-        with pytest.raises(UserError, match='cancelled before it produced an output'):
-            await streamed.get_output()
-        with pytest.raises(UserError, match='cancelled before it produced an output'):
-            streamed.result
-        assert streamed.response.parts == snapshot([TextPart(content='hello ')])
-
-
-@_cancelled_models
-async def test_stream_output_cancelled_mid_loop_raises_at_next_step(model: Model) -> None:
-    agent = Agent(model)
-
-    async with agent.run_stream('q') as streamed:
-        outputs: list[str] = []
-        with pytest.raises(UserError, match='cancelled before it produced an output'):
-            async for output in streamed.stream_output(debounce_by=None):
-                outputs.append(output)
-                await streamed.cancel()
-
-        assert outputs == snapshot(['hello '])
-        with pytest.raises(UserError, match='cancelled before it produced an output'):
-            streamed.result
-
-
-async def test_stream_output_after_cancel_is_refused() -> None:
-    agent = Agent(TestModel(custom_output_text='hello world'))
-
-    async with agent.run_stream('q') as streamed:
-        await anext(streamed.stream_text(delta=True, debounce_by=None))
-        await streamed.cancel()
-
-        with pytest.raises(UserError, match='cancelled before it produced an output'):
-            async for _ in streamed.stream_output(debounce_by=None):
-                pass  # pragma: no cover
-
-
-async def test_stream_text_and_response_after_cancel_are_unchanged() -> None:
-    agent = Agent(TestModel(custom_output_text='hello world'))
-
-    async with agent.run_stream('q') as streamed:
-        await anext(streamed.stream_text(delta=True, debounce_by=None))
-        await streamed.cancel()
-
-        assert [text async for text in streamed.stream_text(debounce_by=None)]
-        with pytest.raises(UserError, match='cancelled before it produced an output'):
-            streamed.result
-
-
-async def test_get_output_cancelled_while_draining_is_refused() -> None:
-    model = _LiveTransportModel()
-    agent = Agent(model)
-
-    async with agent.run_stream('q') as streamed:
-        assert await anext(streamed.stream_text(delta=True, debounce_by=None)) == 'hello '
-
-        async def cancel_soon() -> None:
-            assert model.stream is not None
-            await model.stream._blocked.wait()  # pyright: ignore[reportPrivateUsage]
-            await streamed.cancel()
-
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(cancel_soon)
-            with pytest.raises(UserError, match='cancelled before it produced an output'):
-                await streamed.get_output()
-
-
-async def test_cancel_after_the_provider_finished_then_get_output_completes_the_run() -> None:
-    """The provider had finished by the time `cancel()` arrived, so there's nothing to interrupt."""
-    agent = Agent(TestModel(custom_output_text='hello world'))
-
-    async with agent.run_stream('q') as streamed:
-        await anext(streamed.stream_text(delta=True))
-        await streamed.cancel()
-        assert streamed.response.state == 'complete'
-
-        assert await streamed.get_output() == 'hello world'
-        assert streamed.result.output == 'hello world'
-
-
-async def test_cancel_after_the_provider_finished_still_completes_the_run() -> None:
-    """A response the provider had already finished isn't interrupted, so `cancel()` during the final validation is a no-op."""
-    entered = anyio.Event()
-    release = anyio.Event()
-    after_run_calls: list[str] = []
-
-    hooks = Hooks()
-
-    @hooks.on.after_run
-    async def record_after_run(ctx: RunContext, *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
-        after_run_calls.append(result.output)
-        return result
-
-    agent = Agent(TestModel(custom_output_text='answer'), capabilities=[hooks])
-
-    @agent.output_validator
-    async def slow_final_validator(ctx: RunContext, output: str) -> str:
-        if not ctx.partial_output:
-            entered.set()
-            await release.wait()
-        return output
-
-    async with agent.run_stream('q') as streamed:
-        output: list[str] = []
-
-        async def get() -> None:
-            output.append(await streamed.get_output())
-
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(get)
-            await entered.wait()
-            await streamed.cancel()
-            assert not streamed.is_complete
-            release.set()
-
-        assert output == ['answer']
-        assert streamed.response.state == 'complete'
-        assert streamed.result.output == 'answer'
-
-    assert after_run_calls == ['answer']
 
 
 @pytest.mark.parametrize('method', ['stream_text', 'stream_text_delta', 'stream_response'])

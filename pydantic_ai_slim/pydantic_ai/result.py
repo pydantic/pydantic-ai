@@ -321,8 +321,9 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         """The validated output and the name of the output tool that produced it, if any.
 
         Every path that consumes a stream to the end validates the response and caches the result,
-        so by then `_cached_output` holds it. Cancelling does not: it marks the stream complete
-        without a final response, and there is no output to settle on.
+        so by then `_cached_output` holds it. Cancelling an unfinished response does not: it marks the
+        stream complete without a final output, and there is no output to settle on. A response the provider had
+        already finished isn't affected.
         """
         if self._cached_output is None and self.cancelled:
             raise _cancelled_stream_error()
@@ -1143,7 +1144,9 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
         Whether this stops remote generation or closes the underlying transport depends on the provider SDK.
 
         The interrupted response state is recorded in the message history so that
-        `all_messages()` includes it.
+        `all_messages()` includes it. If the provider had already finished the response when `cancel()` arrived,
+        there is nothing to interrupt: `cancel()` doesn't mark the run complete or record the response. It is
+        recorded, and `result` becomes available, once the stream is consumed (e.g. with `get_output()`).
 
         This stops only the current model response; the run continues. To end the whole run,
         use [`AgentRun.cancel()`][pydantic_ai.run.AgentRun.cancel] or
