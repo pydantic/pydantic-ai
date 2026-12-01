@@ -2911,7 +2911,7 @@ async def test_instrumented_model_http_error_records_provider_request_id(
             model_settings: ModelSettings | None,
             model_request_parameters: ModelRequestParameters,
             run_context: RunContext[Any] | None = None,
-        ) -> AsyncIterator[StreamedResponse]:
+        ) -> AsyncGenerator[StreamedResponse]:
             raise ModelHTTPError(500, 'gpt-4o', body='boom', headers=headers)
             yield  # pragma: no cover
 
