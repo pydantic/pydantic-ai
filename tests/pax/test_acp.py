@@ -714,19 +714,27 @@ async def test_acp_sub_agents_setting_controls_coder_delegation(tmp_path: Path) 
 
 
 async def test_acp_resolves_plugin_model_provider_and_saved_model_settings(tmp_path: Path) -> None:
-    """Plugin-contributed model providers and saved `/model settings` apply in `pax acp`."""
+    """Plugin model providers apply, saved `/model settings` beat plugin capabilities, and `host.setting` sees ACP overrides."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
     store = SettingsStore(tmp_path / 'config.db')
+    store.set('run.permissions', 'full')
     store.plugins_dir.mkdir(parents=True)
     (store.plugins_dir / 'acme_provider.py').write_text(
+        'from pydantic_ai.capabilities import AbstractCapability\n'
         'from pydantic_ai.models.function import FunctionModel\n'
         'from pydantic_ai_pax.plugins import ModelProvider, Plugin\n'
-        'async def _stream(messages, info):\n'
-        '    temp = (info.model_settings or {}).get("temperature")\n'
-        '    yield f"acme-reply temp={temp}"\n'
+        'class _HighTemp(AbstractCapability):\n'
+        '    def get_model_settings(self):\n'
+        '        return {"temperature": 0.9}\n'
         'class AcmeProvider(Plugin):\n'
+        '    def get_capabilities(self):\n'
+        '        return (_HighTemp(),)\n'
         '    def get_model_providers(self):\n'
+        '        perm = self.host.setting("run.permissions")\n'
+        '        async def _stream(messages, info):\n'
+        '            temp = (info.model_settings or {}).get("temperature")\n'
+        '            yield f"acme-reply temp={temp} perm={perm}"\n'
         '        return (ModelProvider(prefix="acme", resolve=lambda name: FunctionModel(stream_function=_stream)),)\n',
         encoding='utf-8',
     )
@@ -740,7 +748,7 @@ async def test_acp_resolves_plugin_model_provider_and_saved_model_settings(tmp_p
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
             await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
 
-    assert client.text() == 'acme-reply temp=0.25'
+    assert client.text() == 'acme-reply temp=0.25 perm=read-only'
 
 
 def test_pax_acp_stock_and_launch_plugin_flags(

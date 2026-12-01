@@ -7,6 +7,7 @@ import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
@@ -15,9 +16,16 @@ from acp import schema
 from anyio import CancelScope, to_thread
 from rich.console import Console
 
+from pydantic_ai import RunContext
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.agent.wrapper import WrapperAgent
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capability, DynamicCapability
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    Capability,
+    CapabilityOrdering,
+    DynamicCapability,
+)
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
@@ -202,7 +210,32 @@ async def _session_config(
     return ACPSessionConfig(deps=None, capabilities=capabilities)
 
 
-def _model_settings(store: SettingsStore, loader: SessionPlugins[None], name: str) -> ModelSettings | None:
+@dataclass
+class _SavedModelOverrides(AbstractCapability[None]):
+    """Saved `/model settings` overrides for the requested model, innermost so they win over plugin capabilities."""
+
+    overrides: Callable[[str], ModelSettings | None]
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='innermost', wrapped_by=[AbstractCapability])
+
+    def get_model_settings(self) -> Callable[[RunContext[None]], ModelSettings]:
+        return lambda ctx: self.overrides(ctx.model_id or ctx.model.model_name) or ModelSettings()
+
+
+def _family_defaults(store: SettingsStore, selected_model: str | None) -> Callable[[str], ModelSettings | None]:
+    """Family defaults for a model, preserving the selected model/chain row's defaults as in the shell."""
+    from pydantic_ai_pax.models.model_settings import default_model_settings
+
+    def defaults(name: str) -> ModelSettings | None:
+        selected = store.model_settings(selected_model) if selected_model is not None else {}
+        saved = selected if name == selected_model else store.model_settings(name)
+        return default_model_settings(model=name, saved=saved, selected=selected)
+
+    return defaults
+
+
+def _saved_overrides(store: SettingsStore, loader: SessionPlugins[None], name: str) -> ModelSettings | None:
     from pydantic_ai_pax.models.model_settings import model_settings_from_json
 
     return model_settings_from_json(store.model_settings(name), model=loader.settings_model(name)).to_model_settings()
@@ -223,13 +256,15 @@ async def _open_session_agent(
     folder = Path(session.cwd).resolve()
     models = ModelResolver(console=console, store=store, pool_accounts=lambda: effective.pool_accounts)
     loader: SessionPlugins[None]
-    model_defaults = ModelDefaults[None](lambda name: _model_settings(store, loader, name))
+    model_defaults = ModelDefaults[None](_family_defaults(store, model_name))
     loader = SessionPlugins[None](
         process=process,
         console=console,
         commands=Commands(workspace=lambda: folder),
         session_start=lambda: SessionStart(agent=template, settings=session_settings),
-        setting=lambda key: effective.model_dump(mode='json', include={SETTING_FIELDS[key]})[SETTING_FIELDS[key]],
+        setting=lambda key: session_settings.model_dump(mode='json', include={SETTING_FIELDS[key]})[
+            SETTING_FIELDS[key]
+        ],
         workspace=lambda: folder,
         resolve_model=models.resolve,
         model_settings=model_defaults.defaults,
@@ -253,6 +288,7 @@ async def _open_session_agent(
             *([] if not effective.instructions else [Capability[None](instructions=effective.instructions)]),
             SavedContextWindows[None](partial(saved_context_window, store)),
             model_defaults,
+            _SavedModelOverrides(lambda name: _saved_overrides(store, loader, name)),
         ]
         session_agent = template.with_plugins(bound, model=selected_model)
         await stack.enter_async_context(session_agent)
@@ -341,7 +377,10 @@ async def open_acp_agent(
         process.check_launch({}, console=console)
 
     model_name = model if isinstance(model, str) else None
-    session_settings = effective.model_copy(update={'model': model_name}) if model_name is not None else effective
+    acp_updates: dict[str, object] = {'permissions': 'read-only'}
+    if model_name is not None:
+        acp_updates['model'] = model_name
+    session_settings = effective.model_copy(update=acp_updates)
     template = StockAgent(
         model if isinstance(model, Model) else None,
         deps_type=type(None),
@@ -393,10 +432,11 @@ async def open_acp_agent(
         reason = 'exit'
     finally:
         with CancelScope(shield=True):
-            for _agent, loader, stack in list(sessions.values()):
-                await stack.aclose()
-                await loader.close(reason)
-            sessions.clear()
+            async with AsyncExitStack() as cleanup:
+                for _agent, loader, stack in list(sessions.values()):
+                    cleanup.push_async_callback(loader.close, reason)
+                    cleanup.push_async_callback(stack.aclose)
+                sessions.clear()
 
 
 async def serve_acp(
