@@ -4743,7 +4743,7 @@ def test_from_schema_strict():
     }
 
     def foobar(**kwargs: Any) -> int:
-        return kwargs['x']
+        return kwargs['x']  # pragma: no cover
 
     tool = Tool.from_schema(
         foobar,
@@ -4764,10 +4764,10 @@ def test_from_schema_accepts_tool_options():
     }
 
     def foobar(**kwargs: Any) -> int:
-        return kwargs['x']
+        return kwargs['x']  # pragma: no cover
 
     async def prepare(ctx: RunContext[int], tool_def: ToolDefinition) -> ToolDefinition:
-        return tool_def
+        return tool_def  # pragma: no cover
 
     bare = Tool.from_schema(foobar, name='foobar', description='Foobar', json_schema=json_schema)
     assert bare.strict is None
