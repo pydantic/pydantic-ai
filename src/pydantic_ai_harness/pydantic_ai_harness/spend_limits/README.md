@@ -119,7 +119,7 @@ SpendLimits[Account](
 )
 ```
 
-The callable is typed against the agent's `deps` like `scope` (the `Ceiling` type alias names the accepted forms) and is called with it whenever the budget is read, more than once per request, so keep it to reading what the application loaded before the run. `None` means no ceiling on that partition. Unlike a plain ceiling, a resolved zero or less is accepted: nothing is allowed, so the partition reads as exhausted and its requests raise `SpendLimitExceeded`. The refusal and `warn_at` use the resolved ceiling, as do `BudgetStatus.usd_limit`, `token_limit` and `SpendRecordedEvent`; `BudgetStatus.budget` stays as configured. If the callable raises, the response is still accrued, but neither `SpendRecordedEvent` nor `on_spend` reports it, and the run fails with that error. The counter key does not include the ceiling, so a partition's spend carries over when its allowance changes.
+The callable is typed against the agent's `deps` like `scope` (the `Ceiling` type alias names the accepted forms) and is called with it whenever the budget is read, more than once per request, so keep it to reading what the application loaded before the run. `None` means no ceiling on that partition. Unlike a plain ceiling, a resolved zero or less is accepted: nothing is allowed, so the partition reads as exhausted and its requests raise `SpendLimitExceeded`. The refusal and `warn_at` use the resolved ceiling, as do `BudgetStatus.usd_limit`, `token_limit` and `SpendRecordedEvent`; `BudgetStatus.budget` stays as configured. If the callable raises, the response is still accrued, but `SpendRecordedEvent` does not report it, and the run fails with that error. The counter key does not include the ceiling, so a partition's spend carries over when its allowance changes.
 
 A budget with no ceiling counts and reports but never refuses, for per-tenant accounting with no cap:
 
@@ -154,9 +154,7 @@ async def show(ctx, event):
     print(f'{event.model} cost ${event.usd}')
 ```
 
-`SpendRecordedEvent` carries the response usage and serializable budget readings. It is emitted after each response `SpendLimits` records, including one `on_unpriced='raise'` is about to reject. A response a `FallbackModel` or the `ModelFallback` capability rejected gets its own event (`failed_attempt=True`) and `on_spend` call with that attempt's model and usage; see [Composition](#composition). Under durable execution an event can be delivered again although the journaled accrual ran once, so keep listeners that write audit or billing records idempotent.
-
-`on_spend` is deprecated but still works, with the same idempotency requirement; move its body to a `SpendRecordedEvent` subscription.
+`SpendRecordedEvent` carries the response usage and serializable budget readings. It is emitted after each response `SpendLimits` records, including one `on_unpriced='raise'` is about to reject. A response a `FallbackModel` or the `ModelFallback` capability rejected gets its own event (`failed_attempt=True`) with that attempt's model and usage; see [Composition](#composition). Under durable execution an event can be delivered again although the journaled accrual ran once, so keep listeners that write audit or billing records idempotent.
 
 `status()` reads the same numbers outside a run, for a cost display in a UI:
 
@@ -327,8 +325,6 @@ Any object with `get_many` and `add_many` (`BatchSpendStore`) works, so a Dynamo
 - skip an entry whose `token` was already applied to that key, or recovery outside the durable journal can count one response twice.
 - apply the whole call or none of it, or it brings back the split write (day counted, month not) that the batch call exists to prevent.
 
-`SpendStore`, the single-key `get` and `add` pair from 0.17.0, is deprecated. Such a store still works, one window per call, and `SpendLimits` emits one `HarnessDeprecationWarning` at construction naming both losses: windows are applied one at a time, and the token is dropped, so recovery that cannot consult the durable journal has no store-side deduplication. `get` and `add` on `InMemorySpendStore` and `RedisSpendStore` are deprecated too and warn when called. A subclass overriding `get` or `add` but not the batch pair is warned at construction: `SpendLimits` never calls those overrides, so whatever they added (an audit, a mirrored write) stops happening until moved onto `get_many` or `add_many`.
-
 ## Pricing
 
 When `price` is unset or returns `None`, each complete response is priced on its own with [genai-prices](https://github.com/pydantic/genai-prices) via [`ModelResponse.cost()`](https://pydantic.dev/docs/ai/api/messages/); cache and tier pricing are per request, so pricing summed usage would be wrong. For a response with omitted usage, any known `response.usage.cost` subtotal is recorded instead.
@@ -343,7 +339,7 @@ from pydantic_ai_harness import SpendLimits
 SpendLimits(price=lambda response: Decimal('0.002') if response.model_name == 'internal-7b' else None)
 ```
 
-`price` is called first, and a finite, non-negative amount is the complete response price, even when usage is incomplete. Any other amount (negative, `NaN` or infinite), or an exception from `price`, fails the run with `UserError`: a credit would move a budget away from its ceiling, and a `NaN` or infinity is a broken pricing function. The provider billed the response either way, so its tokens and request count are accrued and `on_spend` fires first. When one lifecycle committed several provider responses, an error accruing one response (pricing, reporting, or the store write) waits until the rest accrue.
+`price` is called first, and a finite, non-negative amount is the complete response price, even when usage is incomplete. Any other amount (negative, `NaN` or infinite), or an exception from `price`, fails the run with `UserError`: a credit would move a budget away from its ceiling, and a `NaN` or infinity is a broken pricing function. The provider billed the response either way, so its tokens and request count are accrued and its `SpendRecordedEvent` is emitted first. When one lifecycle committed several provider responses, an error accruing one response (pricing, reporting, or the store write) waits until the rest accrue.
 
 `None` falls through to the registry. With incomplete usage, a known cost subtotal is recorded but the response stays unpriced, since its full cost is unknown. `on_unpriced` then applies: `'zero'` (the default) increments `Spent.unpriced_requests` and continues; `'raise'` fails the run with `UnpricedModelError` after recording the subtotal. With `'zero'` and a `usd` budget, `UnpricedModelWarning` is emitted once per model with no complete price. If callers choose the model, prefer `'raise'` or supply `price`.
 
@@ -376,7 +372,7 @@ A response a `FallbackModel` rejected with a `fallback_on` response handler was 
 
 Attach the durability capability to the same agent as `SpendLimits`. Without `TemporalDurability`, a `SpendLimits` agent run inside a Temporal workflow reads the clock in workflow orchestration, and the sandbox error is translated into advice to attach durability.
 
-The journal covers replay while its records are available. The store token covers recovery that presents the same `SpendEntry` without consulting the recorded accrual, applying it once within `dedup_retain`. A deprecated `SpendStore` drops the token and cannot provide this second layer, and `InMemorySpendStore` provides it only within one process, so use a shared `BatchSpendStore`, such as `RedisSpendStore` or `PostgresSpendStore`, when recovery can land on another worker.
+The journal covers replay while its records are available. The store token covers recovery that presents the same `SpendEntry` without consulting the recorded accrual, applying it once within `dedup_retain`. `InMemorySpendStore` provides it only within one process, so use a shared `BatchSpendStore`, such as `RedisSpendStore` or `PostgresSpendStore`, when recovery can land on another worker.
 
 `exhausted()` is a workflow admission check that needs no `RunContext`:
 
@@ -414,14 +410,14 @@ A refusal emits a `spend budget exhausted` span with `spend.budget` and `spend.w
     on_unpriced: raise
 ```
 
-`store`, `price`, `on_spend`, `clock`, a budget's `scope`, and a callable `usd` or `tokens` take callables or live objects; a spec naming them is rejected, not ignored.
+`store`, `price`, `clock`, a budget's `scope`, and a callable `usd` or `tokens` take callables or live objects; a spec naming them is rejected, not ignored.
 
 `SpendLimits.from_spec` names these fields in its signature, from which Pydantic AI generates the spec's JSON schema, so an editor following the `$schema` line completes and validates them. `BudgetSpec` is the exported entry shape for building a spec in code.
 
 ## API
 
-`SpendLimits`, `Budget`, `Ceiling`, `SpendSnapshot`, `BudgetStatus`, `Spent`, `BatchSpendStore`, `SpendEntry`,
-`SpendStore`, `InMemorySpendStore`, `RedisSpendStore`, `PostgresSpendStore`, `SpendLimitExceeded`,
+`SpendLimits`, `Budget`, `Ceiling`, `BudgetStatus`, `Spent`, `BatchSpendStore`, `SpendEntry`,
+`InMemorySpendStore`, `RedisSpendStore`, `PostgresSpendStore`, `SpendLimitExceeded`,
 `UnpricedModelError`, and `UnpricedModelWarning` are exported from `pydantic_ai_harness.spend_limits`.
 Signatures and defaults are rendered from the source on the
 [docs page](https://pydantic.dev/docs/ai/harness/spend/).

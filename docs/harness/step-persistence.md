@@ -611,8 +611,6 @@ An application that copies a conversation may set `ConversationSummary.forked_fr
 
 The database is created owner-only where supported and is not encrypted. There is no automatic conversation TTL or media garbage collection.
 
-`pydantic_ai_harness.step_persistence.naming` is deprecated and emits `HarnessDeprecationWarning` on import: its naming prompt, queue bounds, and failure policy are Pax resume-browser policy, not a Harness primitive, and Pax now has its own copy. Copy what you use before the module is removed in a future release; the conversation store is unaffected. Until then, `SessionNamer` users must join the worker before closing its model clients or storage, and failed or timed-out naming requests may still incur provider usage.
-
 ## Earlier checkpoints and notifications
 
 `capture_frontier=True` also saves accepted request histories before model requests and the model response frontier before tool execution. It defaults to `False` to keep the existing checkpoint frequency; Pax enables it. A failed first model request then keeps its prompt, and a process killed mid-tool-cycle keeps the proposed calls and arguments before the cycle settles.
