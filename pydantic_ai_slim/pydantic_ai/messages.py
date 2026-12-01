@@ -7074,8 +7074,8 @@ def sanitize_messages(
       Like a non-HTTP `FileUrl`, an `UploadedFile` references an object the model provider fetches
       using the server-side IAM role. A [`FileUrl`][pydantic_ai.messages.FileUrl] whose URL is a
       Google Files API file (`https://generativelanguage.googleapis.com/v1/files/...` or
-      `/v1beta/files/...`) is treated as an uploaded file. Applies to uploaded files in user content and those nested in tool return
-      parts.
+      `/v1beta/files/...`) is treated as an uploaded file. Applies to uploaded files in user content
+      and those nested in tool return parts.
     - [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref], resetting it
       to `None` (disable with `strip_workspace_refs=False`). The most recent reference in history is
       otherwise offered to a capability's `get_workspace`, so a client that can set it could point a
@@ -7561,7 +7561,8 @@ def _sanitize_request_parts(
 def _names_google_files_api_file(url: str) -> bool:
     """Whether a URL names a Google Files API file, under `v1` or `v1beta`.
 
-    The host is compared in any case, and the default port may be given.
+    The host is compared in any case, and the default port may be given. Matches every URL that
+    `is_google_files_api_url` does.
     """
     if _utils.is_google_files_api_url(url):
         return True

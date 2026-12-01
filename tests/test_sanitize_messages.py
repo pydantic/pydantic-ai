@@ -584,11 +584,12 @@ def test_sanitize_messages_files_api_url_forms(url: str, kept: bool):
     item = DocumentUrl(url, media_type='application/pdf')
     messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(['look', item])])]
 
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore')
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
         sanitized = sanitize_messages(messages)
 
     assert message_part(sanitized, UserPromptPart).content == (['look', item] if kept else ['look'])
+    assert any("provider(s) ['google']" in str(warning.message) for warning in caught) is not kept
 
 
 def test_sanitize_messages_keeps_application_metadata_silently():
