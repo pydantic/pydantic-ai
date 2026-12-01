@@ -77,11 +77,11 @@ alice = Agent('anthropic:claude-opus-5-5', capabilities=[Peers(connection, inbox
 
 `InMemoryPeerNetwork` is an in-process example, not a cross-process transport. Its members stay joined, and their handles taken, for the network's lifetime; to retire a session, set its inbox's `accepting` to `False`.
 
-For sessions across processes or machines, implement `PeerConnection` in the host. The host owns peer identity, routing, authentication, and user-visible notifications; the model supplies only the recipient, text, and optional `reply_to` ID:
+For sessions across processes or machines, implement `PeerConnection` in the host. The host owns peer identity, routing, authentication, and user-visible notifications; the model supplies only the recipient, text, and optional `reply_to` ID. Implement:
 
 - `peers()` returns other peers as `PeerInfo` objects.
 - `send()` builds a `PeerMessage` whose `sender` is a `PeerSender` taken from the host's authenticated identity, never from the model's tool arguments. It delivers the message, returns a `PeerDelivery` (`delivered`, `queued`, or `refused`), and raises `LookupError` for a peer that disappeared.
-- `send()` also receives an idempotency `key` for the sending tool call; a retried send with the same key must not deliver a second message.
+- `send()` also receives an idempotency `key` for the sending tool call; a retried send with the same key must not deliver a second message. `InMemoryPeerNetwork` derives the message ID from `key`, so `LocalPeerInbox` drops a repeat that is still pending or among its last `max_pending` acknowledged messages; custom transports pairing with `LocalPeerInbox` should derive the message ID from `key` the same way.
 
 `LocalPeerInbox(path=...)` saves pending messages to an atomically replaced JSON file at a host-chosen per-recipient path. Use a private directory for that path. An inbox without `path` keeps messages only in memory. Use `LocalPeerInbox(accepting=False)` to refuse new messages, or change its `accepting` flag later; pending messages are retained. A file-backed inbox does not provide a network or coordinate simultaneous writers across processes. Pass the same inbox to the recipient's transport endpoint and `Peers(connection, inbox=...)`; without an inbox bound to `Peers`, the capability provides sending tools but does not read a recipient inbox.
 
