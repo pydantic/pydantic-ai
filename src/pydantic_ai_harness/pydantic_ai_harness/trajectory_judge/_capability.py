@@ -402,7 +402,8 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
                 conversation_id=ctx.conversation_id,
                 usage=ctx.usage,
                 usage_limits=usage_limits,
-                capabilities=parent_instrumentation(ctx),
+                # The built-in judge is traced under the run's instrumentation; a caller-supplied `agent` keeps its own.
+                capabilities=parent_instrumentation(ctx) if self.agent is None else None,
             )
         return result.output, secrets.token_hex(8)
 

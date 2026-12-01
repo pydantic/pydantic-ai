@@ -168,7 +168,7 @@ A judge without an `id` is rejected with `UserError` before the first model requ
 
 ## Telemetry
 
-Each evaluation is an agent run traced under the judged run's instrumentation and `include_content` setting, and not traced when the judged run isn't. Inside a durable engine worker, such as a Temporal activity, the run's capabilities are not available, so the evaluation follows the worker's own instrumentation.
+Each evaluation by the built-in judge is an agent run named `trajectory_judge`, traced under the judged run's instrumentation and `include_content` setting, and not traced when the judged run isn't. A judge `agent` you pass keeps its own instrumentation. Inside a durable engine worker, such as a Temporal activity, the run's capabilities are not available, so the evaluation follows the worker's own instrumentation.
 
 `on_verdict` is called with each verdict after it is processed (after any steering has been enqueued):
 
