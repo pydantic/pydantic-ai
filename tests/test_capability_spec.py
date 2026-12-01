@@ -15,7 +15,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, Self, TypeVar, cast, get_args
+from typing import Any, Self, TypeVar, cast, get_args, get_type_hints
 from unittest.mock import AsyncMock, patch
 
 import httpx2
@@ -33,6 +33,7 @@ from pydantic_ai.agent.spec import (
     AgentSpec,
     _builtin_provider_class,  # pyright: ignore[reportPrivateUsage]
     _provider_client_types,  # pyright: ignore[reportPrivateUsage]
+    _provider_spec_target,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.capabilities import (
     CAPABILITY_TYPES,
@@ -1233,18 +1234,19 @@ def test_provider_takes_secret_str() -> None:
 
 
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
-def test_credential_not_typed_secret_str_is_still_env_only(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An `api_key` is a credential whatever its type, so a spec can only take it from an environment variable."""
-    # Unit (not VCR): building the model from a spec sends no request.
-    monkeypatch.setenv('MY_OTARI_KEY', 'otari-key')
-    otari = _builtin_provider_class('otari')
-    assert 'SecretStr' not in str(otari.__init__.__annotations__.get('api_key'))
-    agent = Agent.from_spec(_model_spec({'Otari': {'api_key': {'env': 'MY_OTARI_KEY'}}}, 'otari:some-model'))
-    provider = agent.model._provider  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
-    assert provider.client.api_key == 'otari-key'  # pyright: ignore[reportUnknownMemberType]
-
-    with pytest.raises(UserError, match='is a secret, so a spec can only reference an environment variable'):
-        Agent.from_spec(_model_spec({'Otari': {'api_key': 'inline-key'}}, 'otari:some-model'))
+def test_every_spec_provider_api_key_takes_secret_str() -> None:
+    """Every built-in provider a spec takes marks its `api_key` as a secret, so a spec can only reference an env var."""
+    # Unit (not VCR): this reads provider signatures.
+    missing: list[str] = []
+    for name in _PROVIDER_CLASS_KEYS:
+        try:
+            target = _provider_spec_target(_builtin_provider_class(name))
+        except ImportError:  # pragma: no cover
+            continue
+        hints = get_type_hints(target)
+        if 'api_key' in hints and SecretStr not in get_args(hints['api_key']):
+            missing.append(name)
+    assert missing == []
 
 
 def test_provider_client_types_unknown() -> None:

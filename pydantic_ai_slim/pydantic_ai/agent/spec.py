@@ -581,13 +581,12 @@ def _load_provider(spec: ProviderSpec, custom_provider_types: Sequence[type[Prov
 
     custom_registry = _get_custom_provider_registry(custom_provider_types)
     target: Callable[..., Provider[Any]]
-    params_target: Callable[..., Any]
     if name in custom_registry:
         target = custom_registry[name].from_spec
-        params_target = _provider_spec_target(custom_registry[name])
+        params = _provider_spec_params(_provider_spec_target(custom_registry[name]))
     elif name.startswith('gateway/'):
         target = functools.partial(_gateway_provider_from_spec, name.removeprefix('gateway/'))
-        params_target = _gateway_provider_from_spec
+        params = _provider_spec_params(_gateway_provider_from_spec)
     else:
         provider_name = name if name in _PROVIDER_CLASS_KEYS else _provider_name_for_class_key(name)
         if provider_name is None:
@@ -598,8 +597,7 @@ def _load_provider(spec: ProviderSpec, custom_provider_types: Sequence[type[Prov
             )
         provider_class = _builtin_provider_class(provider_name)
         target = provider_class.from_spec
-        params_target = _provider_spec_target(provider_class)
-    params = _provider_spec_params(params_target)
+        params = _provider_spec_params(_provider_spec_target(provider_class))
 
     kwargs = {
         param: _resolve_env_var(name, param, value, secret=param in params and _is_secret_type(params[param][0]))
@@ -610,12 +608,6 @@ def _load_provider(spec: ProviderSpec, custom_provider_types: Sequence[type[Prov
         kwargs = TypeAdapter(params_typed_dict).validate_python(kwargs)
     except ValidationError as e:
         raise UserError(f'Invalid arguments for provider {name!r}: {e}') from e
-    # A credential whose parameter doesn't take a `SecretStr` gets the plain value the environment variable holds.
-    plain = _plain_credentials(params_target)
-    kwargs = {
-        param: value.get_secret_value() if param in plain and isinstance(value, SecretStr) else value
-        for param, value in kwargs.items()
-    }
     return target(**kwargs)
 
 
@@ -730,20 +722,6 @@ def _is_secret_type(tp: Any) -> bool:
     return tp is SecretStr or SecretStr in get_args(tp)
 
 
-_CREDENTIAL_PARAMS = frozenset({'api_key'})
-"""Parameters that hold a credential, so a spec may only reference an environment variable for them.
-
-This covers providers whose parameter isn't typed as a `SecretStr`, such as an API key that may also be a callable,
-so an inline key can't slip into a spec, and from there into a file `AgentSpec.to_file` writes.
-"""
-
-
-def _plain_credentials(target: Callable[..., Any]) -> set[str]:
-    """The credential parameters of a provider's spec target that don't take a `SecretStr`."""
-    hints = get_function_type_hints(target)
-    return {name for name in _CREDENTIAL_PARAMS if name in hints and not _is_secret_type(hints[name])}
-
-
 def _has_json_schema(tp: Any) -> bool:
     try:
         TypeAdapter(tp).json_schema()
@@ -764,9 +742,6 @@ def _provider_spec_params(target: Callable[..., Any]) -> dict[str, tuple[Any, bo
         if p.name == 'self' or p.kind in (p.POSITIONAL_ONLY, p.VAR_POSITIONAL, p.VAR_KEYWORD) or p.name not in hints:
             continue
         tp = hints[p.name]
-        if p.name in _CREDENTIAL_PARAMS and not _is_secret_type(tp):
-            # Read from an environment variable like a `SecretStr` parameter; `_load_provider` passes the plain value.
-            tp = SecretStr | None if type(None) in get_args(tp) else SecretStr
         if _is_secret_type(tp) or _has_json_schema(tp):
             params[p.name] = (tp, p.default is p.empty)
     return params
