@@ -420,14 +420,16 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   review job also leaves out a finding on a file outside its check or on a line the pull request did
   not add or remove, and its result keeps only how many it dropped of each severity.
 - `publish` validates every finding against its check's files, and drops a finding on a line outside
-  GitHub's patch for its file. The job log counts every dropped finding. A dropped `critical` or
-  `high` finding marks its check `INCOMPLETE`, including one on a file whose patch GitHub omitted. A
-  dropped `medium` finding leaves the verdict unchanged.
+  GitHub's patch for its file, unless GitHub returned no patch for that file, such as a diff too
+  large to show. The review body carries every finding on such a file. The job log counts every
+  dropped finding. A dropped `critical` or `high` finding marks its check `INCOMPLETE`. A dropped
+  `medium` finding leaves the verdict unchanged.
   When there are findings, it posts one `COMMENT` review with each check's usage and the receipt
   `<!-- pr-review-checks run=… head=… -->`, which douwebot's clean approval gate does not count as a
-  douwebot finding. Each inline finding carries a hidden key built from its check, path, side,
-  line text, severity and body. The review leaves out a finding whose key an earlier run already
-  posted, and says how many it left out; the status still counts it. The job summary always carries
+  douwebot finding. Each finding carries a hidden key built from its check, path, side, line text,
+  severity and body. A file without a patch has no line text, so its key uses the line number. The
+  review leaves out a finding whose key an earlier run already posted, inline or in a review body,
+  and says how many it left out; the status still counts it. The job summary always carries
   the usage table. A `critical` or `high` finding,
   an `INCOMPLETE` check, or a check without a result fails the status. `medium` findings do not.
   The artifact service can list a finalized upload seconds late, so when every review job
@@ -1051,7 +1053,7 @@ provider-health check, an operator may deliberately enable a disabled workflow.
 | `awf-binary-version` | an installer pin differing from the bundled version or generated schema URL | The compiler installs AWF directly. Its binary must match the configuration schema. |
 | `ai-credits-accounting` | an AWF provider overlay with unverified prices or per-million values in per-token fields | GLM accounting uses verified Z.ai API rates. Z.ai published no GLM-5.4 API price as of 2026-11-23, so GLM-5.4 uses GLM-5.3's. GLM-5.3-Flash, the overload fallback, uses its own. Provider overlays use USD per token; default pricing uses USD per million. AWF retains its fixed 10,000-credit cap independently of configurable budgets. |
 | `daily-aic-guardrail` | a lock that compiles gh-aw's daily AI-credits guardrail step, matched by the script it runs (`check_daily_aic_workflow_guardrail.cjs`) | On every activation the guardrail lists the artifacts of each run from the past 24h to total their AI credits: about 700 REST calls per CI Review activation in [run 39522281523](https://github.com/pydantic/pydantic-ai/actions/runs/39522281523). That spend exhausted the repo's `GITHUB_TOKEN` rate limit. AI credits do not measure the Z.AI Coding Plan quota; provider health gates that quota. Disable the guardrail with `max-daily-ai-credits: -1` in each source's own frontmatter. gh-aw removes the guardrail only for that value. A `-1` in an import such as `shared/engine-zai.md` only drops `GH_AW_MAX_DAILY_AI_CREDITS`: the scan step compiles but skips, and the conclusion job's `if: always()` cache restore, write, save and `aic-usage-cache` upload still run whenever the conclusion job runs. |
-| `engine-runtime-lock` | an agent job whose first package install is not the hash-locked engine runtime install in `shared/engine-zai.md`, or does not read the lock from the default branch | The engine definition installs its runtime by name. That install must find every package already installed, which holds only when the locked install runs first. |
+| `engine-runtime-lock` | an agent job whose first package install is not the hash-locked engine runtime install in `shared/engine-zai.md`, or does not read the lock from the default branch | The engine definition revision `shared/engine-zai.md` imports installs its runtime by name. That install must find every package already installed, which holds only when the locked install runs first. |
 | `engine-sys-path-order` | a compiled engine wrapper (`AGENT_MODULE`) with a `sys.path.insert(0, ...)` statement, or a lock with no engine wrapper | The wrapper comes from the engine revision `shared/engine-zai.md` imports. #10347 imported one from before #12818, so every lock put the checkout ahead of installed packages on `sys.path` (#12815). |
 | `logfire-import` / `logfire-compiled` / `logfire-network` | a Z.AI source missing `shared/otel-logfire.md`, a lock missing the compiled OTLP settings, or a compiled firewall missing any of the six Logfire ingest hosts | Three Z.AI workflows reached `main` without trace export (#19). The import and compiled settings enable export; the firewall must allow the ingest hosts or it silently blocks traces. |
 | `lock-not-regenerated` | a changed `*.md` (or `shared/*.md` import) without its recompiled lock | Enforces the rule above. Checks that source and lock changed *together*, not that the lock was actually recompiled — `gh aw compile` is still on you. |
