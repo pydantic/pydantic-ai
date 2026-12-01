@@ -222,11 +222,11 @@ def _normalized_field_value(obj: object, name: str, value: Any, *, is_framework:
         return '<framework-generated>'
     if (
         name == 'capability_id'
-        and isinstance(obj, CapabilityPart | CapabilitySource)
+        and isinstance(obj, CapabilityPart | CapabilitySource | ToolDefinition)
         and _SYNTHETIC_CAPABILITY_ID.fullmatch(value)
     ):
-        # Stamped on a capability part, or its source, by a capability with no `id`: it never reaches the model, and
-        # only tells that run's capabilities apart.
+        # Stamped on a capability part, its source, or a tool it contributes by a capability with no `id`: it never
+        # reaches the model, and only tells that run's capabilities apart.
         return '<unnamed-capability>'
     return value
 
