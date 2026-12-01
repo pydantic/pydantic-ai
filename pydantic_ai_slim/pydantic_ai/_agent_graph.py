@@ -1356,7 +1356,10 @@ class GraphAgentState:
     last_max_tokens: int | None = None
     """Last-resolved `max_tokens` from model settings, used only in error messages."""
     last_model_request_parameters: models.ModelRequestParameters | None = None
-    """Last-resolved model request parameters, used for OTel span attributes."""
+    """The model request parameters of the latest request attempt, before the model's own `prepare_request`.
+
+    Nothing in Pydantic AI reads them.
+    """
     default_output_modes: dict[str, StructuredOutputMode] = dataclasses.field(
         default_factory=dict[str, StructuredOutputMode]
     )
@@ -1704,7 +1707,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         default_factory=dict[str, _system_prompt.SystemPromptRunner[DepsT]]
     )
 
-    async def run(  # noqa: C901
+    async def run(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     ) -> ModelRequestNode[DepsT, NodeRunEndT] | CallToolsNode[DepsT, NodeRunEndT]:
         try:
@@ -1733,13 +1736,8 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         messages[:] = _repair_interrupted_tail(messages, has_new_prompt=self.user_prompt is not None)
         _check_compactable(ctx, messages, answered_at_pause)
 
-        next_message: _messages.ModelRequest | None = None
-        is_resuming_without_prompt = False
-
-        run_context: RunContext[DepsT] | None = None
-
-        if messages and (last_message := messages[-1]):
-            if answered_at_pause is not None and isinstance(last_message, _messages.ModelRequest):
+        match messages[-1] if messages else None:
+            case _messages.ModelRequest() if answered_at_pause is not None:
                 # The history ends on what a run that paused for deferred tool calls wrote after its response.
                 # Run the response's unanswered calls again, as a history ending on the response would, so
                 # deferred ones pause the run again.
@@ -1747,73 +1745,98 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
                 assert index is not None  # `_answered_at_pause` found it.
                 response, _ = await self._adopt_resumed_response(ctx, messages, index)
                 return CallToolsNode[DepsT, NodeRunEndT](response, _answered_calls=answered_at_pause)
-            if isinstance(last_message, _messages.ModelRequest) and self.user_prompt is None:
-                # Drop last message from history and reuse its parts
-                messages.pop()
-                next_message = _resumed_request(last_message)
-                is_resuming_without_prompt = True
+            case _messages.ModelRequest() as request if self.user_prompt is None:
+                return await self._trailing_request_node(ctx, messages, request)
+            case _messages.ModelResponse() as response:
+                return await self._continue_from_response(ctx, messages, response)
+            case _:
+                return await self._new_request_node(ctx, messages, build_run_context(ctx))
 
-                if (prompt := _request_prompt(last_message)) is not None:
-                    ctx.deps.prompt = prompt
-            elif isinstance(last_message, _messages.ModelResponse):
-                if last_message.state == 'suspended' and self.user_prompt is None:
-                    # The history ends in a turn a provider paused mid-flight (Anthropic
-                    # `pause_turn`, OpenAI background mode) and persisted. Resume it in
-                    # `ModelRequestNode`, which re-issues the suspended turn and stitches the
-                    # continuation into a single response with hooks firing once around the chain.
-                    # `request` is an empty placeholder to satisfy `ModelRequestNode`'s dataclass:
-                    # it is intentionally NOT appended to history (the suspended response is the real
-                    # tail that gets echoed back), and nothing is sent for it. `_resume_suspended`
-                    # drives `_prepare_resume_request` instead of the normal `_prepare_request` path.
-                    return ModelRequestNode[DepsT, NodeRunEndT](
-                        request=_messages.ModelRequest(parts=[]), _resume_suspended=last_message
-                    )
-                if self.user_prompt is None:
-                    last_message, run_context = await self._adopt_resumed_response(ctx, messages, len(messages) - 1)
-                    if last_message.tool_calls:
-                        # Pending tool calls must be processed before any new ModelRequest, regardless
-                        # of instructions.  Instructions will be applied by ModelRequestNode.run() on
-                        # the subsequent request after tool results are collected.
-                        return CallToolsNode[DepsT, NodeRunEndT](last_message)
-                    if not await _continues_with_a_request(ctx, run_context):
-                        # No pending tool calls and no instructions — nothing new to send to the model.
-                        return CallToolsNode[DepsT, NodeRunEndT](last_message)
-                elif last_message.state == 'suspended':
-                    # A new prompt on top of a suspended turn would abandon it, leaking the provider's
-                    # server-side job (e.g. an OpenAI background run). Resume it first (run with this
-                    # history and no new prompt) before starting a new turn.
-                    raise exceptions.UserError(
-                        'Cannot provide a new user prompt when the message history ends in a suspended response. '
-                        'Resume it by running the agent with this message history and no new prompt.'
-                    )
-                elif last_message.tool_calls:
-                    # An interrupted response's calls were already closed out by `_repair_interrupted_tail`.
-                    raise _new_prompt_on_unprocessed_calls_error()
-
-        if not run_context:
-            run_context = build_run_context(ctx)
+    async def _trailing_request_node(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        messages: list[_messages.ModelMessage],
+        request: _messages.ModelRequest,
+    ) -> ModelRequestNode[DepsT, NodeRunEndT]:
+        """Send the history's trailing request, given no new prompt, as this run's first request."""
+        # Drop last message from history and reuse its parts
+        messages.pop()
+        next_message = _resumed_request(request)
+        if (prompt := _request_prompt(request)) is not None:
+            ctx.deps.prompt = prompt
+        run_context = build_run_context(ctx)
 
         # Re-evaluated together, so an appended change is compared against the latest value in either.
-        reevaluated: list[_messages.ModelMessage] = [*messages, *([next_message] if next_message else [])]
+        reevaluated: list[_messages.ModelMessage] = [*messages, next_message]
         appended_system_prompts = await self._reevaluate_dynamic_prompts(reevaluated, run_context)
-        if next_message:
-            messages[:] = reevaluated[:-1]
-            next_message = cast(_messages.ModelRequest, reevaluated[-1])
-            if appended_system_prompts:
-                next_message = _with_system_prompt_statements(next_message, appended_system_prompts)
-        else:
-            messages[:] = reevaluated
-            parts: list[_messages.ModelRequestPart] = [*appended_system_prompts]
-            if not messages:
-                parts.extend(await self._sys_parts(run_context))
+        messages[:] = reevaluated[:-1]
+        next_message = cast(_messages.ModelRequest, reevaluated[-1])
+        if appended_system_prompts:
+            next_message = _with_system_prompt_statements(next_message, appended_system_prompts)
+        return ModelRequestNode[DepsT, NodeRunEndT](request=next_message, is_resuming_without_prompt=True)
 
-            if self.user_prompt is not None:
-                parts.append(_messages.UserPromptPart(self.user_prompt))
+    async def _continue_from_response(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        messages: list[_messages.ModelMessage],
+        response: _messages.ModelResponse,
+    ) -> ModelRequestNode[DepsT, NodeRunEndT] | CallToolsNode[DepsT, NodeRunEndT]:
+        """Continue a history that ends in a response: resume it, run its tool calls, or send a request after it."""
+        if self.user_prompt is not None:
+            if response.state == 'suspended':
+                # A new prompt on top of a suspended turn would abandon it, leaking the provider's
+                # server-side job (e.g. an OpenAI background run). Resume it first (run with this
+                # history and no new prompt) before starting a new turn.
+                raise exceptions.UserError(
+                    'Cannot provide a new user prompt when the message history ends in a suspended response. '
+                    'Resume it by running the agent with this message history and no new prompt.'
+                )
+            if response.tool_calls:
+                # An interrupted response's calls were already closed out by `_repair_interrupted_tail`.
+                raise _new_prompt_on_unprocessed_calls_error()
+            return await self._new_request_node(ctx, messages, build_run_context(ctx))
+        if response.state == 'suspended':
+            # The history ends in a turn a provider paused mid-flight (Anthropic
+            # `pause_turn`, OpenAI background mode) and persisted. Resume it in
+            # `ModelRequestNode`, which re-issues the suspended turn and stitches the
+            # continuation into a single response with hooks firing once around the chain.
+            # `request` is an empty placeholder to satisfy `ModelRequestNode`'s dataclass:
+            # it is intentionally NOT appended to history (the suspended response is the real
+            # tail that gets echoed back), and nothing is sent for it. `_resume_suspended`
+            # drives `_prepare_resume_request` instead of the normal `_prepare_request` path.
+            return ModelRequestNode[DepsT, NodeRunEndT](
+                request=_messages.ModelRequest(parts=[]), _resume_suspended=response
+            )
+        response, run_context = await self._adopt_resumed_response(ctx, messages, len(messages) - 1)
+        if response.tool_calls:
+            # Pending tool calls must be processed before any new ModelRequest, regardless
+            # of instructions.  Instructions will be applied by ModelRequestNode.run() on
+            # the subsequent request after tool results are collected.
+            return CallToolsNode[DepsT, NodeRunEndT](response)
+        if not await _continues_with_a_request(ctx, run_context):
+            # No pending tool calls and no instructions — nothing new to send to the model.
+            return CallToolsNode[DepsT, NodeRunEndT](response)
+        return await self._new_request_node(ctx, messages, run_context)
 
-            next_message = _added_request(ctx, parts)
+    async def _new_request_node(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        messages: list[_messages.ModelMessage],
+        run_context: RunContext[DepsT],
+    ) -> ModelRequestNode[DepsT, NodeRunEndT]:
+        """Add this run's first request to the history: the system prompts it needs and the user prompt."""
+        reevaluated: list[_messages.ModelMessage] = [*messages]
+        appended_system_prompts = await self._reevaluate_dynamic_prompts(reevaluated, run_context)
+        messages[:] = reevaluated
+        parts: list[_messages.ModelRequestPart] = [*appended_system_prompts]
+        if not messages:
+            parts.extend(await self._sys_parts(run_context))
+
+        if self.user_prompt is not None:
+            parts.append(_messages.UserPromptPart(self.user_prompt))
 
         return ModelRequestNode[DepsT, NodeRunEndT](
-            request=next_message, is_resuming_without_prompt=is_resuming_without_prompt
+            request=_added_request(ctx, parts), is_resuming_without_prompt=False
         )
 
     def _history_to_run(
@@ -1866,43 +1889,33 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         if not messages:
             raise exceptions.UserError('Tool call results were provided, but the message history is empty.')
 
-        # A resumed pause can leave several requests after the response, such as ones with different instructions.
-        requests_after_response: list[_messages.ModelRequest] = []
-        last_model_response: _messages.ModelResponse | None = None
-        response_index: int | None = None
-        for index in range(len(messages) - 1, -1, -1):
-            message = messages[index]
-            if isinstance(message, _messages.ModelRequest):
-                requests_after_response.append(message)
-            elif isinstance(message, _messages.ModelResponse):  # pragma: no branch
-                last_model_response = message
-                response_index = index
-                break
-
-        if not last_model_response:
+        response_index = last_response_index(messages)
+        if response_index is None:
             raise exceptions.UserError(
                 'Tool call results were provided, but the message history does not contain a `ModelResponse`.'
             )
+        last_model_response = messages[response_index]
+        assert isinstance(last_model_response, _messages.ModelResponse)
         if not last_model_response.tool_calls:
             raise exceptions.UserError(
                 'Tool call results were provided, but the message history does not contain any unprocessed tool calls.'
             )
 
-        assert response_index is not None
         last_model_response = replace(last_model_response)
         messages[response_index] = last_model_response
 
         tool_call_results: dict[str, DeferredToolResult | Literal['skip']] = {}
         tool_call_results.update(deferred_tool_results.to_tool_call_results())
-
-        for request in requests_after_response:
+        # A resumed pause can leave several requests after the response, such as ones with different instructions.
+        for request in reversed(messages[response_index + 1 :]):
             for part in request.parts:
-                if _is_tool_result_part(part):
-                    if part.tool_call_id in tool_call_results:
-                        raise exceptions.UserError(
-                            f'Tool call {part.tool_call_id!r} was already executed and its result cannot be overridden.'
-                        )
-                    tool_call_results[part.tool_call_id] = 'skip'
+                if not _is_tool_result_part(part):
+                    continue
+                if part.tool_call_id in tool_call_results:
+                    raise exceptions.UserError(
+                        f'Tool call {part.tool_call_id!r} was already executed and its result cannot be overridden.'
+                    )
+                tool_call_results[part.tool_call_id] = 'skip'
 
         # Skip ModelRequestNode and go directly to CallToolsNode
         return CallToolsNode[DepsT, NodeRunEndT](
@@ -2360,35 +2373,7 @@ async def _prepare_request_parameters(
             function_tools.append(tool_def)
 
     run_context = build_run_context(ctx)
-
-    raw_native_tools: list[AgentNativeTool[DepsT]] = list(ctx.deps.native_tools)
-
-    # resolve dynamic native tools
-    native_tools: list[AbstractNativeTool] = []
-    if raw_native_tools:
-        for tool in raw_native_tools:
-            if isinstance(tool, AbstractNativeTool):
-                native_tools.append(tool)
-            else:
-                t = await _resolve_native_tool_factory(tool, run_context)
-                native_tool_factories.append((tool, t))
-                if t is not None:
-                    native_tools.append(t)
-
-    # Drop the auto-injected `ToolSearchTool` native tool when the search corpus is empty —
-    # the toolset has nothing to manage, so emitting the native tool would waste a tool slot
-    # and surface an inert native tool in `ModelRequestParameters` snapshots. `prepare_request`
-    # applies the same drop during resolution, but instrumentation and durable-execution
-    # payloads observe the parameters BEFORE resolution, so filtering here too is what keeps
-    # the observed request shape honest. Non-optional `ToolSearchTool` instances (user-passed)
-    # are preserved so the request still fails loudly on unsupported models.
-    has_tool_search_corpus = any(t.with_native == ToolSearchTool.kind for t in function_tools)
-    if not has_tool_search_corpus:
-        # Confine the corpus-empty drop to `ToolSearchTool`: other optional native tools
-        # (e.g. a hypothetical `WebSearchTool(optional=True)`) don't have a corpus and
-        # shouldn't be dropped here — they only get dropped on the unsupported-on-this-model
-        # path in `Model.prepare_request`.
-        native_tools = [t for t in native_tools if not (isinstance(t, ToolSearchTool) and t.optional)]
+    native_tools = await _resolve_native_tools(ctx, run_context, function_tools, native_tool_factories)
 
     deferred_capability_ids = {
         capability_id
@@ -2420,6 +2405,39 @@ async def _prepare_request_parameters(
         instruction_visibility={str(part.id): 'via_history' for part in loaded_instruction_parts if part.id is not None}
         or None,
     )
+
+
+async def _resolve_native_tools(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+    run_context: RunContext[DepsT],
+    function_tools: list[ToolDefinition],
+    native_tool_factories: list[_NativeToolFactoryResult[DepsT]],
+) -> list[AbstractNativeTool]:
+    """The step's native tools, with each factory resolved and recorded in `native_tool_factories`."""
+    native_tools: list[AbstractNativeTool] = []
+    for tool in list(ctx.deps.native_tools):
+        if isinstance(tool, AbstractNativeTool):
+            native_tools.append(tool)
+            continue
+        t = await _resolve_native_tool_factory(tool, run_context)
+        native_tool_factories.append((tool, t))
+        if t is not None:
+            native_tools.append(t)
+
+    # Drop the auto-injected `ToolSearchTool` native tool when the search corpus is empty —
+    # the toolset has nothing to manage, so emitting the native tool would waste a tool slot
+    # and surface an inert native tool in `ModelRequestParameters` snapshots. `prepare_request`
+    # applies the same drop during resolution, but instrumentation and durable-execution
+    # payloads observe the parameters BEFORE resolution, so filtering here too is what keeps
+    # the observed request shape honest. Non-optional `ToolSearchTool` instances (user-passed)
+    # are preserved so the request still fails loudly on unsupported models.
+    if any(t.with_native == ToolSearchTool.kind for t in function_tools):
+        return native_tools
+    # Confine the corpus-empty drop to `ToolSearchTool`: other optional native tools
+    # (e.g. a hypothetical `WebSearchTool(optional=True)`) don't have a corpus and
+    # shouldn't be dropped here — they only get dropped on the unsupported-on-this-model
+    # path in `Model.prepare_request`.
+    return [t for t in native_tools if not (isinstance(t, ToolSearchTool) and t.optional)]
 
 
 def _request_instruction_parts(
@@ -4449,121 +4467,145 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         original_request_context.model_id = processed_context.model_id
         request_context = original_request_context
 
-        messages = request_context.messages
         request_context.model_settings = request_context.model_settings or None
-
         if self._resume_suspended is None:
-            if not messages:
-                raise exceptions.UserError('Processed history cannot be empty.')
-
-            if not isinstance(messages[-1], _messages.ModelRequest):
-                raise exceptions.UserError('Processed history must end with a `ModelRequest`.')
-
-            # Fill in framework metadata the history processors may have left unset on a new `ModelRequest`.
-            fill_run_metadata(messages[-1], run_id=ctx.state.run_id, conversation_id=ctx.state.conversation_id)
-            if ctx.state.message_history and isinstance(
-                persistent_request := ctx.state.message_history[-1], _messages.ModelRequest
-            ):
-                fill_run_metadata(
-                    persistent_request,
-                    run_id=ctx.state.run_id,
-                    conversation_id=ctx.state.conversation_id,
-                )
-
-            # Loads a `before_model_request` hook made from code go on this request, ahead of the instructions
-            # resolved below, so the request states the capabilities' instructions as after any other load.
-            if loads := _enqueue.run_queue(run_context).pop_capability_loads():
-                for target in _history_recording_targets(ctx, messages):
-                    target.parts = [*target.parts, *loads]
-                self._capability_load_records.extend(loads)
-            self._emit_capability_load_records(ctx)
-            # Diff the tools this request will actually carry — after the hooks, which may have changed them —
-            # and record newcomers where both this request and the persisted history will carry them.
-            request_context.model_request_parameters = _record_tool_population_changes(
-                ctx, request_context.model_request_parameters, messages, _history_recording_targets(ctx, messages)
+            await self._finish_new_request_step(
+                ctx,
+                run_context,
+                request_context,
+                persistent_messages_before_processing=persistent_messages_before_processing,
+                persistent_messages_after_processing=persistent_messages_after_processing,
             )
-
-            await self._record_instructions_and_settings(ctx, run_context, request_context)
-
-            if self.is_resuming_without_prompt:
-                # No separate user-prompt request this run: the trailing request that arrived via
-                # `message_history` *is* the request being sent, so it's prior context, not new. Track it
-                # two ways so `_first_new_message_index` can exclude it however capabilities/processors
-                # mutate the list: by object (identity/value, survives reordering and removal) and by
-                # position (survives an in-place rebuild that changes its fields). It's the last message the
-                # before-chain left, ahead of any `'asap'` content delivered after it.
-                ctx.deps.resumed_request = self.request
-                ctx.deps.resumed_request_index = persistent_messages_after_processing - 1
-            elif ctx.deps.resumed_request_index is not None:
-                # Later steps (e.g. a tool-call loop) may prepend/truncate/rebuild messages ahead of the
-                # resumed request, shifting it. Translate the pinned index by the net count change; drop
-                # it (falling back to object/value matching, then run_id) if processing removed the
-                # resumed request itself. The object reference is left untouched — it points at the request
-                # as the resuming step left it, so identity/value matching keeps working across steps.
-                shifted = ctx.deps.resumed_request_index - (
-                    persistent_messages_before_processing - persistent_messages_after_processing
-                )
-                ctx.deps.resumed_request_index = shifted if shifted >= 0 else None
-
-            # The before-chain may have added or removed `load_capability` exchanges in the persistent
-            # history, which is what the rest of the step reads availability from. Refresh so the
-            # execution gate agrees with the reveal state `_with_outgoing_reveal_state` derives per
-            # attempt; `ToolManager.for_run_step` re-resolves off this set at dispatch, so a capability
-            # that became active here still governs its own tools through `prepare_tools`.
-            _refresh_loaded_capability_ids(ctx)
-
-            ctx.deps.new_message_index = _first_new_message_index(
-                ctx.state.message_history,
-                ctx.state.run_id,
-                resumed_request=ctx.deps.resumed_request,
-                resumed_request_index=ctx.deps.resumed_request_index,
-            )
-            self._track_resumed_request(ctx)
         else:
-            if not (
-                messages
-                and isinstance(suspended := messages[-1], _messages.ModelResponse)
-                and suspended.state == 'suspended'
-            ):
-                raise exceptions.UserError('Processed history must end with a suspended `ModelResponse` to resume.')
-
-            # A continuation completes a turn the provider already has, so nothing is appended to it.
-            request_context.model_request_parameters = _record_tool_population_changes(
-                ctx, request_context.model_request_parameters, messages, ()
-            )
-
-            # A processor may have deliberately rewritten persistent history from the request
-            # view, putting the suspended continuation seed back at the tail. Trim the live
-            # persistent history, never `request_context.messages`: request-only hook changes
-            # must not cross the persistence boundary during resume bookkeeping.
-            persistent_messages = ctx.state.message_history
-            if (
-                persistent_messages
-                and isinstance(persistent_tail := persistent_messages[-1], _messages.ModelResponse)
-                and persistent_tail.state == 'suspended'
-            ):
-                _set_resumed_history(ctx, persistent_messages[:-1])
-            else:
-                _set_resumed_history(ctx, persistent_messages)
-
-            # Same reason as in the non-resume branch: processing may have changed which capabilities
-            # the durable history shows as loaded, and the tool calls this continuation comes back
-            # with are dispatched against that history.
-            _refresh_loaded_capability_ids(ctx)
-
-            instructions_target = (
-                _get_history_instructions_source(ctx.state.message_history) or ctx.deps.resumed_request
-            )
-            if instructions_target is not None:
-                _apply_instruction_parts(
-                    instructions_target,
-                    request_context.model_request_parameters.instruction_parts,
-                    ctx.state.message_history,
-                )
+            self._finish_resumed_step(ctx, request_context)
 
         self.last_request_context = original_request_context
 
         return request_context
+
+    async def _finish_new_request_step(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        run_context: RunContext[DepsT],
+        request_context: ModelRequestContext,
+        *,
+        persistent_messages_before_processing: int,
+        persistent_messages_after_processing: int,
+    ) -> None:
+        """Check the request the before-chain left, and record what it carries on it and in history."""
+        messages = request_context.messages
+        if not messages:
+            raise exceptions.UserError('Processed history cannot be empty.')
+
+        if not isinstance(messages[-1], _messages.ModelRequest):
+            raise exceptions.UserError('Processed history must end with a `ModelRequest`.')
+
+        # Fill in framework metadata the history processors may have left unset on a new `ModelRequest`.
+        fill_run_metadata(messages[-1], run_id=ctx.state.run_id, conversation_id=ctx.state.conversation_id)
+        if ctx.state.message_history and isinstance(
+            persistent_request := ctx.state.message_history[-1], _messages.ModelRequest
+        ):
+            fill_run_metadata(
+                persistent_request,
+                run_id=ctx.state.run_id,
+                conversation_id=ctx.state.conversation_id,
+            )
+
+        # Loads a `before_model_request` hook made from code go on this request, ahead of the instructions
+        # resolved below, so the request states the capabilities' instructions as after any other load.
+        if loads := _enqueue.run_queue(run_context).pop_capability_loads():
+            for target in _history_recording_targets(ctx, messages):
+                target.parts = [*target.parts, *loads]
+            self._capability_load_records.extend(loads)
+        self._emit_capability_load_records(ctx)
+        # Diff the tools this request will actually carry — after the hooks, which may have changed them —
+        # and record newcomers where both this request and the persisted history will carry them.
+        request_context.model_request_parameters = _record_tool_population_changes(
+            ctx, request_context.model_request_parameters, messages, _history_recording_targets(ctx, messages)
+        )
+
+        await self._record_instructions_and_settings(ctx, run_context, request_context)
+
+        if self.is_resuming_without_prompt:
+            # No separate user-prompt request this run: the trailing request that arrived via
+            # `message_history` *is* the request being sent, so it's prior context, not new. Track it
+            # two ways so `_first_new_message_index` can exclude it however capabilities/processors
+            # mutate the list: by object (identity/value, survives reordering and removal) and by
+            # position (survives an in-place rebuild that changes its fields). It's the last message the
+            # before-chain left, ahead of any `'asap'` content delivered after it.
+            ctx.deps.resumed_request = self.request
+            ctx.deps.resumed_request_index = persistent_messages_after_processing - 1
+        elif ctx.deps.resumed_request_index is not None:
+            # Later steps (e.g. a tool-call loop) may prepend/truncate/rebuild messages ahead of the
+            # resumed request, shifting it. Translate the pinned index by the net count change; drop
+            # it (falling back to object/value matching, then run_id) if processing removed the
+            # resumed request itself. The object reference is left untouched — it points at the request
+            # as the resuming step left it, so identity/value matching keeps working across steps.
+            shifted = ctx.deps.resumed_request_index - (
+                persistent_messages_before_processing - persistent_messages_after_processing
+            )
+            ctx.deps.resumed_request_index = shifted if shifted >= 0 else None
+
+        # The before-chain may have added or removed `load_capability` exchanges in the persistent
+        # history, which is what the rest of the step reads availability from. Refresh so the
+        # execution gate agrees with the reveal state `_with_outgoing_reveal_state` derives per
+        # attempt; `ToolManager.for_run_step` re-resolves off this set at dispatch, so a capability
+        # that became active here still governs its own tools through `prepare_tools`.
+        _refresh_loaded_capability_ids(ctx)
+
+        ctx.deps.new_message_index = _first_new_message_index(
+            ctx.state.message_history,
+            ctx.state.run_id,
+            resumed_request=ctx.deps.resumed_request,
+            resumed_request_index=ctx.deps.resumed_request_index,
+        )
+        self._track_resumed_request(ctx)
+
+    def _finish_resumed_step(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        request_context: ModelRequestContext,
+    ) -> None:
+        """Check the suspended response the before-chain left, and set up the history its continuation resumes."""
+        messages = request_context.messages
+        if not (
+            messages
+            and isinstance(suspended := messages[-1], _messages.ModelResponse)
+            and suspended.state == 'suspended'
+        ):
+            raise exceptions.UserError('Processed history must end with a suspended `ModelResponse` to resume.')
+
+        # A continuation completes a turn the provider already has, so nothing is appended to it.
+        request_context.model_request_parameters = _record_tool_population_changes(
+            ctx, request_context.model_request_parameters, messages, ()
+        )
+
+        # A processor may have deliberately rewritten persistent history from the request
+        # view, putting the suspended continuation seed back at the tail. Trim the live
+        # persistent history, never `request_context.messages`: request-only hook changes
+        # must not cross the persistence boundary during resume bookkeeping.
+        persistent_messages = ctx.state.message_history
+        if (
+            persistent_messages
+            and isinstance(persistent_tail := persistent_messages[-1], _messages.ModelResponse)
+            and persistent_tail.state == 'suspended'
+        ):
+            _set_resumed_history(ctx, persistent_messages[:-1])
+        else:
+            _set_resumed_history(ctx, persistent_messages)
+
+        # Same reason as in `_finish_new_request_step`: processing may have changed which capabilities
+        # the durable history shows as loaded, and the tool calls this continuation comes back
+        # with are dispatched against that history.
+        _refresh_loaded_capability_ids(ctx)
+
+        instructions_target = _get_history_instructions_source(ctx.state.message_history) or ctx.deps.resumed_request
+        if instructions_target is not None:
+            _apply_instruction_parts(
+                instructions_target,
+                request_context.model_request_parameters.instruction_parts,
+                ctx.state.message_history,
+            )
 
     def _track_resumed_request(self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]) -> None:
         """On the step that resumes from history, track the resumed request as the before-chain left it.
@@ -4853,61 +4895,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 _clean_message_history(adapted, repair_last_response=True) if adapted is not messages else adapted
             )
             request_context.messages = messages
-
-            if ctx.deps.usage_limits.count_tokens_before_request:
-                # Copy to avoid modifying the original usage object with the counted usage.
-                usage = deepcopy(ctx.state.usage)
-                outgoing_request = next(
-                    message for message in reversed(messages) if isinstance(message, _messages.ModelRequest)
-                )
-                raw_outgoing_namespace_before = (outgoing_request.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
-                outgoing_namespace_before: dict[str, Any] = (
-                    dict(raw_outgoing_namespace_before) if is_str_dict(raw_outgoing_namespace_before) else {}
-                )
-                # The request this counts warns about ignored settings when it's sent.
-                with set_current_run_context(run_context), suppress_unsupported_setting_warnings():
-                    counted_usage = await model.count_tokens(messages, model_settings, model_request_parameters)
-
-                # Counting models may persist framework-only state on the request they counted. When
-                # normalization merged consecutive requests, that request is temporary, so copy only keys
-                # added or changed by `count_tokens()` back to the durable trailing request. Application
-                # metadata keeps the existing normalization contract and is never propagated this way.
-                outgoing_namespace = (outgoing_request.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
-                updates = (
-                    {
-                        key: value
-                        for key, value in outgoing_namespace.items()
-                        if key not in outgoing_namespace_before or outgoing_namespace_before[key] != value
-                    }
-                    if is_str_dict(outgoing_namespace)
-                    else {}
-                )
-                if updates:
-                    durable_request = next(
-                        message
-                        for message in reversed(ctx.state.message_history)
-                        if isinstance(message, _messages.ModelRequest)
-                    )
-                    if durable_request is not outgoing_request:
-                        durable_request.metadata = durable_request.metadata or {}
-                        durable_namespace = durable_request.metadata.get(_PYDANTIC_AI_METADATA_KEY)
-                        if not is_str_dict(durable_namespace):
-                            durable_namespace = {}
-                            durable_request.metadata[_PYDANTIC_AI_METADATA_KEY] = durable_namespace
-                        durable_namespace.update(updates)
-                # Price this request's input tokens so the accumulated cost reflects them. Output tokens don't
-                # exist yet, so this is a lower bound: it only catches a request whose input alone exceeds the limit.
-                counted_price = best_effort_price(
-                    counted_usage,
-                    model_name=model.model_name,
-                    provider_api_url=model.base_url,
-                    provider_name=model.system,
-                )
-                counted_usage.cost = counted_price.total_price if counted_price is not None else None
-                usage.incr(counted_usage)  # usage-attribution: a deepcopy, to check a limit before the request
-                ctx.deps.usage_limits.check_per_request_input_tokens(counted_usage.input_tokens)
-                # The step-start check in `_prepare_request` ran before this request's tokens were counted.
-                ctx.deps.usage_limits.check_before_request(usage)
+            await self._check_counted_tokens(ctx, run_context, request_context)
         else:
             model_request_parameters = _with_outgoing_reveal_state(model_request_parameters, list(messages))
             request_context.model_request_parameters = model_request_parameters
@@ -4928,6 +4916,46 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         ctx.state.last_model_request_parameters = model_request_parameters
 
         self.last_request_context = request_context
+
+    async def _check_counted_tokens(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        run_context: RunContext[DepsT],
+        request_context: ModelRequestContext,
+    ) -> None:
+        """With `count_tokens_before_request`, count the request's input tokens and check the limits against them."""
+        if not ctx.deps.usage_limits.count_tokens_before_request:
+            return
+        model = request_context.model
+        messages = request_context.messages
+        # Copy to avoid modifying the original usage object with the counted usage.
+        usage = deepcopy(ctx.state.usage)
+        outgoing_request = next(
+            message for message in reversed(messages) if isinstance(message, _messages.ModelRequest)
+        )
+        raw_outgoing_namespace_before = (outgoing_request.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
+        outgoing_namespace_before: dict[str, Any] = (
+            dict(raw_outgoing_namespace_before) if is_str_dict(raw_outgoing_namespace_before) else {}
+        )
+        # The request this counts warns about ignored settings when it's sent.
+        with set_current_run_context(run_context), suppress_unsupported_setting_warnings():
+            counted_usage = await model.count_tokens(
+                messages, request_context.model_settings, request_context.model_request_parameters
+            )
+        _copy_counted_metadata_to_history(outgoing_request, outgoing_namespace_before, ctx.state.message_history)
+        # Price this request's input tokens so the accumulated cost reflects them. Output tokens don't
+        # exist yet, so this is a lower bound: it only catches a request whose input alone exceeds the limit.
+        counted_price = best_effort_price(
+            counted_usage,
+            model_name=model.model_name,
+            provider_api_url=model.base_url,
+            provider_name=model.system,
+        )
+        counted_usage.cost = counted_price.total_price if counted_price is not None else None
+        usage.incr(counted_usage)  # usage-attribution: a deepcopy, to check a limit before the request
+        ctx.deps.usage_limits.check_per_request_input_tokens(counted_usage.input_tokens)
+        # The step-start check in `_prepare_request` ran before this request's tokens were counted.
+        ctx.deps.usage_limits.check_before_request(usage)
 
     async def _compact_attempt(
         self,
@@ -5684,6 +5712,69 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
 
 
 @dataclasses.dataclass
+class _GatheredOutput:
+    """The output a model response carries, gathered from its parts by `_gather_output`."""
+
+    text: str = ''
+    text_before_native_tool_call: str = ''
+    compaction_text: str = ''
+    tool_calls: list[_messages.ToolCallPart] = field(default_factory=list[_messages.ToolCallPart])
+    files: list[_messages.BinaryContent] = field(default_factory=list[_messages.BinaryContent])
+
+
+def _set_aside_text_before_native_tool_call(output: _GatheredOutput) -> None:
+    """Set the text gathered so far aside, unless it's empty, and start gathering text again.
+
+    Text parts before a native tool call are essentially thoughts, not part of the final result output.
+    """
+    output.text_before_native_tool_call = output.text or output.text_before_native_tool_call
+    output.text = ''
+
+
+def _gather_output(response: _messages.ModelResponse) -> _GatheredOutput:
+    output = _GatheredOutput()
+    for part in response.parts:
+        match part:
+            case _messages.TextPart():
+                output.text += part.content
+            case _messages.ToolCallPart():
+                output.tool_calls.append(part)
+            case _messages.FilePart():
+                output.files.append(part.content)
+            case _messages.NativeToolCallPart():
+                # The part itself was already surfaced through `PartStartEvent` / `PartDeltaEvent`.
+                _set_aside_text_before_native_tool_call(output)
+            case _messages.NativeToolReturnPart():
+                # Already surfaced through `PartStartEvent` / `PartDeltaEvent`.
+                pass
+            case _messages.ThinkingPart():
+                pass
+            case _messages.CompactionPart():
+                if part.content:
+                    output.compaction_text += part.content
+            case _messages.SpeechPart():
+                # No standard model produces realtime audio parts, but a custom model (e.g. a
+                # `FunctionModel` bridging one) can. Its transcript is the response's text —
+                # `ModelResponse.text` already reads it that way — so treat it like a `TextPart`
+                # rather than judging the response empty and forcing a retry.
+                output.text += part.content
+            case _:
+                assert_never(part)
+
+    # Unless no text or function tool call follows the last native tool call: Gemini reports the searches
+    # that grounded its text in metadata after that text, so their calls come last. With function tool calls,
+    # the text is still commentary that `end_strategy='early'` mustn't take as the output.
+    if not output.tool_calls:
+        output.text = output.text or output.text_before_native_tool_call
+
+    # Use compaction content as text fallback when the response has no other
+    # actionable text (e.g. Anthropic pause_after_compaction=True)
+    if not output.text and output.compaction_text:
+        output.text = output.compaction_text
+    return output
+
+
+@dataclasses.dataclass
 class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
     """The node that processes a model response, and decides whether to end the run or make a new request."""
 
@@ -5783,179 +5874,12 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             )
         return self._wrapped_events_iterator
 
-    async def _run_stream(  # noqa: C901
+    async def _run_stream(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     ) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
         # `_wrapped_stream` builds this generator once per node, so there is no caching to do here.
-        output_schema = ctx.deps.output_schema
-
-        async def _run_stream() -> AsyncGenerator[_messages.AgentStreamEvent, None]:  # noqa: C901
-            if self.model_response.state == 'suspended' and output_schema.allows_pending_model_response:
-                # The provider is still working on the response, and the run was asked to end rather than wait.
-                pending = PendingModelResponse(response=self.model_response)
-                self._next_node = self._handle_final_result(ctx, result.FinalResult(cast(NodeRunEndT, pending)), [])
-                return
-            if self.model_response.state == 'suspended':
-                # A suspended turn is not a completed response to handle: its partial parts could
-                # match an output schema and end the run on mid-turn output while the provider's
-                # server-side job keeps running. This is reachable when a consumer detaches a
-                # streamed background run under `agent.iter` and then keeps driving the graph, handing
-                # this node the suspended response. Symmetric with `UserPromptNode`'s suspended guard.
-                raise exceptions.UserError(
-                    'Cannot handle a suspended model response as a completed turn. '
-                    'Resume it by running the agent with this message history and no new prompt.'
-                )
-
-            if has_no_actionable_output(self.model_response):
-                # No actionable output was returned by the model.
-
-                # Don't retry if the token limit was exceeded, possibly during thinking.
-                if self.model_response.finish_reason == 'length':
-                    raise exceptions.OutputTokenLimitExceeded(
-                        f'Model token limit ({ctx.state.last_max_tokens or "provider default"}) exceeded before any response was generated. Increase the `max_tokens` model setting, or simplify the prompt to result in a shorter response that will fit within the limit.'
-                    )
-
-                # A refusal can arrive after the model has already emitted thinking (e.g. Anthropic's
-                # `stop_reason: 'refusal'`), so a thinking-only response is filtered too. Re-prompting it
-                # would only repeat the refused request.
-                if self.model_response.finish_reason == 'content_filter':
-                    body = _messages.ModelMessagesTypeAdapter.dump_json([self.model_response]).decode()
-                    message = _content_filter.content_filter_message(self.model_response.provider_details)
-                    raise exceptions.ContentFilterError(message, body=body)
-
-                # If the output type allows `None`, a response with no text output is a valid result:
-                # it signals that the model has nothing to say. Some models emit only thinking after
-                # completing the task via a tool call, and forcing a retry just makes them produce
-                # unnecessary follow-up text.
-                if output_schema.allows_none:
-                    run_context = _build_output_run_context(ctx)
-                    try:
-                        result_data = await _output.run_none_process_hooks(
-                            capability=ctx.deps.root_capability,
-                            run_context=run_context,
-                            schema=output_schema,
-                            output_validators=ctx.deps.output_validators,
-                        )
-                        self._next_node = self._handle_final_result(
-                            ctx, result.FinalResult(cast(NodeRunEndT, result_data)), []
-                        )
-                    except ToolRetryError as e:
-                        yield self._reject_response(ctx, e)
-                        ctx.state.consume_output_retry(ctx.deps.max_output_retries, error=e, feedback=e.tool_retry)
-                        self._next_node = ModelRequestNode[DepsT, NodeRunEndT](
-                            _messages.ModelRequest(parts=[e.tool_retry])
-                        )
-                    return
-
-                # For responses with no text output, fall through to the normal retry prompt
-                # below. That prompt is built from the output schema and available tools, so it
-                # tells the model which kinds of output are actually valid (text, tool call,
-                # and/or image) rather than assuming text is always an option.
-
-            text = ''
-            text_before_native_tool_call = ''
-            compaction_text = ''
-            tool_calls: list[_messages.ToolCallPart] = []
-            files: list[_messages.BinaryContent] = []
-
-            for part in self.model_response.parts:
-                if isinstance(part, _messages.TextPart):
-                    text += part.content
-                elif isinstance(part, _messages.ToolCallPart):
-                    tool_calls.append(part)
-                elif isinstance(part, _messages.FilePart):
-                    files.append(part.content)
-                elif isinstance(part, _messages.NativeToolCallPart):
-                    # Text parts before a native tool call are essentially thoughts,
-                    # not part of the final result output, so we reset the accumulated text.
-                    # The part itself was already surfaced through `PartStartEvent` / `PartDeltaEvent`.
-                    text_before_native_tool_call = text or text_before_native_tool_call
-                    text = ''
-                elif isinstance(part, _messages.NativeToolReturnPart):
-                    # Already surfaced through `PartStartEvent` / `PartDeltaEvent`.
-                    pass
-                elif isinstance(part, _messages.ThinkingPart):
-                    pass
-                elif isinstance(part, _messages.CompactionPart):
-                    if part.content:
-                        compaction_text += part.content
-                elif isinstance(part, _messages.SpeechPart):
-                    # No standard model produces realtime audio parts, but a custom model (e.g. a
-                    # `FunctionModel` bridging one) can. Its transcript is the response's text —
-                    # `ModelResponse.text` already reads it that way — so treat it like a `TextPart`
-                    # rather than judging the response empty and forcing a retry.
-                    text += part.content
-                else:
-                    assert_never(part)
-
-            # Unless no text or function tool call follows the last native tool call: Gemini reports the searches
-            # that grounded its text in metadata after that text, so their calls come last. With function tool calls,
-            # the text is still commentary that `end_strategy='early'` mustn't take as the output.
-            if not tool_calls:
-                text = text or text_before_native_tool_call
-
-            # Use compaction content as text fallback when the response has no other
-            # actionable text (e.g. Anthropic pause_after_compaction=True)
-            if not text and compaction_text:
-                text = compaction_text
-
-            try:
-                # We generally prioritize at least executing tool calls if they are present.
-                # This accounts for cases like Anthropic returns that might contain a text response
-                # and a tool call response, where the text response just indicates the tool call will happen.
-                # The exception is `end_strategy='early'`: if the response also carries a valid non-tool
-                # output (schema-validated text, or an image) alongside plain function tool calls, that
-                # output is already the final result, so `_handle_tool_calls` skips those tools and ends the
-                # run — matching the way `'early'` skips function tools once an output tool call succeeds.
-                # (Output tool calls and deferred tool calls are left to normal processing, so a co-emitted
-                # one still wins/surfaces rather than being preempted by the text.)
-                alternatives: list[str] = []
-                if tool_calls:
-                    response_output = (text, files) if ctx.deps.end_strategy == 'early' else None
-                    async with aclosing(
-                        self._handle_tool_calls(ctx, tool_calls, response_output=response_output)
-                    ) as events:
-                        async for event in events:
-                            yield event
-                    return
-                elif output_schema.toolset:
-                    alternatives.append(_messages._NO_OUTPUT_USE_OUTPUT_TOOL)  # pyright: ignore[reportPrivateUsage]
-                elif ctx.deps.tool_manager.tools is None or ctx.deps.tool_manager.tools:
-                    # tools is None when the tool manager is unprepared (e.g. UserPromptNode
-                    # skips to CallToolsNode, bypassing for_run_step); in that case we
-                    # default to suggesting tools to be safe
-                    alternatives.append(_messages._NO_OUTPUT_CALL_A_TOOL)  # pyright: ignore[reportPrivateUsage]
-
-                if output_schema.allows_image:
-                    if image := next((file for file in files if isinstance(file, _messages.BinaryImage)), None):
-                        self._next_node = await self._handle_image_response(ctx, image)
-                        return
-                    alternatives.append(_messages._NO_OUTPUT_RETURN_IMAGE)  # pyright: ignore[reportPrivateUsage]
-
-                if text_processor := output_schema.text_processor:
-                    if text:
-                        self._next_node = await self._handle_text_response(ctx, text, text_processor)
-                        return
-                    alternatives.insert(0, _messages._NO_OUTPUT_RETURN_TEXT)  # pyright: ignore[reportPrivateUsage]
-
-                # handle responses with only parts that don't constitute output.
-                # This can happen with models that support thinking mode when they don't provide
-                # actionable output alongside their thinking content. so we tell the model to try again.
-                m = _messages.RetryFeedbackPart(
-                    content=_messages._no_output_feedback_text(alternatives),  # pyright: ignore[reportPrivateUsage]
-                    retry=_messages.RetryInfo(cause='no_output'),
-                )
-                raise ToolRetryError(m)
-            except ToolRetryError as e:
-                _raise_if_cut_off_output(
-                    self.model_response, e, output_schema=output_schema, max_tokens=ctx.state.last_max_tokens
-                )
-                yield self._reject_response(ctx, e)
-                ctx.state.consume_output_retry(ctx.deps.max_output_retries, error=e, feedback=e.tool_retry)
-                self._next_node = ModelRequestNode[DepsT, NodeRunEndT](_messages.ModelRequest(parts=[e.tool_retry]))
-
         try:
-            async with aclosing(self._events_for_response(ctx, _run_stream)) as events:
+            async with aclosing(self._events_for_response(ctx)) as events:
                 async for event in events:
                     self.model_response.workspace_ref = ctx.deps.workspace_ref
                     yield event
@@ -5968,6 +5892,150 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             self._stream_error = e
             ctx.deps.failed_tool_nodes[id(self)] = self
             raise
+
+    async def _handle_response(
+        self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
+    ) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
+        """Run the response's tool calls, end the run on its output, or retry it, setting the next node."""
+        output_schema = ctx.deps.output_schema
+        if self.model_response.state == 'suspended' and output_schema.allows_pending_model_response:
+            # The provider is still working on the response, and the run was asked to end rather than wait.
+            pending = PendingModelResponse(response=self.model_response)
+            self._next_node = self._handle_final_result(ctx, result.FinalResult(cast(NodeRunEndT, pending)), [])
+            return
+        if self.model_response.state == 'suspended':
+            # A suspended turn is not a completed response to handle: its partial parts could
+            # match an output schema and end the run on mid-turn output while the provider's
+            # server-side job keeps running. This is reachable when a consumer detaches a
+            # streamed background run under `agent.iter` and then keeps driving the graph, handing
+            # this node the suspended response. Symmetric with `UserPromptNode`'s suspended guard.
+            raise exceptions.UserError(
+                'Cannot handle a suspended model response as a completed turn. '
+                'Resume it by running the agent with this message history and no new prompt.'
+            )
+
+        if has_no_actionable_output(self.model_response):
+            try:
+                end = await self._end_without_output(ctx)
+            except ToolRetryError as e:
+                yield self._reject_response(ctx, e)
+                ctx.state.consume_output_retry(ctx.deps.max_output_retries, error=e, feedback=e.tool_retry)
+                self._next_node = ModelRequestNode[DepsT, NodeRunEndT](_messages.ModelRequest(parts=[e.tool_retry]))
+                return
+            if end is not None:
+                self._next_node = end
+                return
+            # For responses with no text output, fall through to the normal retry prompt
+            # below. That prompt is built from the output schema and available tools, so it
+            # tells the model which kinds of output are actually valid (text, tool call,
+            # and/or image) rather than assuming text is always an option.
+
+        output = _gather_output(self.model_response)
+        try:
+            # We generally prioritize at least executing tool calls if they are present.
+            # This accounts for cases like Anthropic returns that might contain a text response
+            # and a tool call response, where the text response just indicates the tool call will happen.
+            # The exception is `end_strategy='early'`: if the response also carries a valid non-tool
+            # output (schema-validated text, or an image) alongside plain function tool calls, that
+            # output is already the final result, so `_handle_tool_calls` skips those tools and ends the
+            # run — matching the way `'early'` skips function tools once an output tool call succeeds.
+            # (Output tool calls and deferred tool calls are left to normal processing, so a co-emitted
+            # one still wins/surfaces rather than being preempted by the text.)
+            if output.tool_calls:
+                response_output = (output.text, output.files) if ctx.deps.end_strategy == 'early' else None
+                async with aclosing(
+                    self._handle_tool_calls(ctx, output.tool_calls, response_output=response_output)
+                ) as events:
+                    async for event in events:
+                        yield event
+                return
+            self._next_node = await self._handle_non_tool_response(ctx, text=output.text, files=output.files)
+        except ToolRetryError as e:
+            _raise_if_cut_off_output(
+                self.model_response, e, output_schema=output_schema, max_tokens=ctx.state.last_max_tokens
+            )
+            yield self._reject_response(ctx, e)
+            ctx.state.consume_output_retry(ctx.deps.max_output_retries, error=e, feedback=e.tool_retry)
+            self._next_node = ModelRequestNode[DepsT, NodeRunEndT](_messages.ModelRequest(parts=[e.tool_retry]))
+
+    async def _end_without_output(
+        self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
+    ) -> End[result.FinalResult[NodeRunEndT]] | None:
+        """End the run on a response with no actionable output, if the output type allows `None`.
+
+        Returns `None` when the response is to be retried instead. Raises when the response can't be retried, and
+        `ToolRetryError` when a `None` output hook or validator asks for a retry.
+        """
+        # Don't retry if the token limit was exceeded, possibly during thinking.
+        if self.model_response.finish_reason == 'length':
+            raise exceptions.OutputTokenLimitExceeded(
+                f'Model token limit ({ctx.state.last_max_tokens or "provider default"}) exceeded before any response was generated. Increase the `max_tokens` model setting, or simplify the prompt to result in a shorter response that will fit within the limit.'
+            )
+
+        # A refusal can arrive after the model has already emitted thinking (e.g. Anthropic's
+        # `stop_reason: 'refusal'`), so a thinking-only response is filtered too. Re-prompting it
+        # would only repeat the refused request.
+        if self.model_response.finish_reason == 'content_filter':
+            body = _messages.ModelMessagesTypeAdapter.dump_json([self.model_response]).decode()
+            message = _content_filter.content_filter_message(self.model_response.provider_details)
+            raise exceptions.ContentFilterError(message, body=body)
+
+        # If the output type allows `None`, a response with no text output is a valid result:
+        # it signals that the model has nothing to say. Some models emit only thinking after
+        # completing the task via a tool call, and forcing a retry just makes them produce
+        # unnecessary follow-up text.
+        output_schema = ctx.deps.output_schema
+        if not output_schema.allows_none:
+            return None
+        run_context = _build_output_run_context(ctx)
+        result_data = await _output.run_none_process_hooks(
+            capability=ctx.deps.root_capability,
+            run_context=run_context,
+            schema=output_schema,
+            output_validators=ctx.deps.output_validators,
+        )
+        return self._handle_final_result(ctx, result.FinalResult(cast(NodeRunEndT, result_data)), [])
+
+    async def _handle_non_tool_response(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        *,
+        text: str,
+        files: list[_messages.BinaryContent],
+    ) -> ModelRequestNode[DepsT, NodeRunEndT] | End[result.FinalResult[NodeRunEndT]]:
+        """End the run on the output of a response without tool calls: an image, then text.
+
+        Raises `ToolRetryError` when that output is rejected, or when the response carries neither, with feedback
+        naming the kinds of output the model can give.
+        """
+        output_schema = ctx.deps.output_schema
+        alternatives: list[str] = []
+        if output_schema.toolset:
+            alternatives.append(_messages._NO_OUTPUT_USE_OUTPUT_TOOL)  # pyright: ignore[reportPrivateUsage]
+        elif ctx.deps.tool_manager.tools is None or ctx.deps.tool_manager.tools:
+            # tools is None when the tool manager is unprepared (e.g. UserPromptNode
+            # skips to CallToolsNode, bypassing for_run_step); in that case we
+            # default to suggesting tools to be safe
+            alternatives.append(_messages._NO_OUTPUT_CALL_A_TOOL)  # pyright: ignore[reportPrivateUsage]
+
+        if output_schema.allows_image:
+            if image := next((file for file in files if isinstance(file, _messages.BinaryImage)), None):
+                return await self._handle_image_response(ctx, image)
+            alternatives.append(_messages._NO_OUTPUT_RETURN_IMAGE)  # pyright: ignore[reportPrivateUsage]
+
+        if text_processor := output_schema.text_processor:
+            if text:
+                return await self._handle_text_response(ctx, text, text_processor)
+            alternatives.insert(0, _messages._NO_OUTPUT_RETURN_TEXT)  # pyright: ignore[reportPrivateUsage]
+
+        # handle responses with only parts that don't constitute output.
+        # This can happen with models that support thinking mode when they don't provide
+        # actionable output alongside their thinking content. so we tell the model to try again.
+        m = _messages.RetryFeedbackPart(
+            content=_messages._no_output_feedback_text(alternatives),  # pyright: ignore[reportPrivateUsage]
+            retry=_messages.RetryInfo(cause='no_output'),
+        )
+        raise ToolRetryError(m)
 
     def _reject_response(
         self,
@@ -5986,17 +6054,15 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
         return _rejected_response_event(ctx, self.model_response, feedback, attempt=self._attempt)
 
     def _events_for_response(
-        self,
-        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
-        handle_response: Callable[[], AsyncGenerator[_messages.AgentStreamEvent, None]],
+        self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     ) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
         """Handle the response, unless output was submitted outside a tool call, which ends the run instead.
 
-        A suspended response is always left to `handle_response`, which ends the run on it or refuses it.
+        A suspended response is always left to `_handle_response`, which ends the run on it or refuses it.
         """
         submission = ctx.deps.run_submission
         if self.model_response.state == 'suspended' or submission is None or submission.status != 'accepted':
-            return handle_response()
+            return self._handle_response(ctx)
         return self._end_with_run_submission(ctx, submission.output)
 
     async def _end_with_run_submission(
@@ -6644,21 +6710,31 @@ def _record_tool_population_changes(
 
     announced = [name for name in introduced if name not in discovered]
     if announced and requests:
-        delta = _messages.ToolAvailabilityDeltaPart(tools_added=announced)
-        targets = list(requests)
-        window = _messages.post_compaction_window(messages)
-        if not any(message is target for message in window for target in targets):
-            # A hook added a compaction after the persisted tail without persisting it, so a delta there
-            # would be outside what the model works from: put it on the outgoing tail too.
-            outgoing = messages[-1]
-            assert isinstance(outgoing, _messages.ModelRequest)
-            targets.append(outgoing)
-        for request in targets:
-            request.parts = [*request.parts, delta]
-        ctx.state.event_stream_buffer.append(_messages.ToolAvailabilityDeltaEvent(part=delta))
-        # Shared by reference with the run's `RunContext`s, so tool calls this step dispatches see the reveal.
-        ctx.deps.discovered_tool_names.update(announced)
+        _record_tool_availability_delta(ctx, announced, messages, requests)
     return replace(parameters, introduced_tool_names=set(introduced))
+
+
+def _record_tool_availability_delta(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
+    announced: list[str],
+    messages: list[_messages.ModelMessage],
+    requests: Sequence[_messages.ModelRequest],
+) -> None:
+    """Append a `ToolAvailabilityDeltaPart` naming `announced` to `requests`, emit its event and reveal the tools."""
+    delta = _messages.ToolAvailabilityDeltaPart(tools_added=announced)
+    targets = list(requests)
+    window = _messages.post_compaction_window(messages)
+    if not any(message is target for message in window for target in targets):
+        # A hook added a compaction after the persisted tail without persisting it, so a delta there
+        # would be outside what the model works from: put it on the outgoing tail too.
+        outgoing = messages[-1]
+        assert isinstance(outgoing, _messages.ModelRequest)
+        targets.append(outgoing)
+    for request in targets:
+        request.parts = [*request.parts, delta]
+    ctx.state.event_stream_buffer.append(_messages.ToolAvailabilityDeltaEvent(part=delta))
+    # Shared by reference with the run's `RunContext`s, so tool calls this step dispatches see the reveal.
+    ctx.deps.discovered_tool_names.update(announced)
 
 
 def _record_model_settings_changes(
@@ -6740,6 +6816,41 @@ def _with_outgoing_reveal_state(
             loaded_capability_ids=parse_loaded_capabilities(messages),
         ),
     )
+
+
+def _copy_counted_metadata_to_history(
+    outgoing_request: _messages.ModelRequest,
+    namespace_before: dict[str, Any],
+    history: list[_messages.ModelMessage],
+) -> None:
+    """Copy the framework metadata `count_tokens()` stored on the request it counted to the history's last request.
+
+    Counting models may persist framework-only state on the request they counted. When normalization merged
+    consecutive requests, that request is temporary, so copy only keys added or changed by `count_tokens()` back
+    to the durable trailing request. Application metadata keeps the existing normalization contract and is never
+    propagated this way.
+    """
+    outgoing_namespace = (outgoing_request.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
+    updates = (
+        {
+            key: value
+            for key, value in outgoing_namespace.items()
+            if key not in namespace_before or namespace_before[key] != value
+        }
+        if is_str_dict(outgoing_namespace)
+        else {}
+    )
+    if not updates:
+        return
+    durable_request = next(message for message in reversed(history) if isinstance(message, _messages.ModelRequest))
+    if durable_request is outgoing_request:
+        return
+    durable_request.metadata = durable_request.metadata or {}
+    durable_namespace = durable_request.metadata.get(_PYDANTIC_AI_METADATA_KEY)
+    if not is_str_dict(durable_namespace):
+        durable_namespace = {}
+        durable_request.metadata[_PYDANTIC_AI_METADATA_KEY] = durable_namespace
+    durable_namespace.update(updates)
 
 
 def _resumed_instruction_parts(

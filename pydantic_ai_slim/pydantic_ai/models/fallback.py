@@ -35,6 +35,7 @@ from .._fallback import (
     stamp_continuation_pin,
 )
 from .._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
+from .._utils import acquire_shielded
 from ..exceptions import ModelAPIError, UserError
 from ..messages import (
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -171,7 +172,10 @@ class FallbackModel(Model):
         exc_tb: TracebackType | None,
     ) -> bool | None:
         """Exit all sub-models, closing their providers' HTTP clients."""
-        async with self._enter_lock:
+        if self._entered_count == 0:
+            # No matching `__aenter__` - keep this a no-op so the model can be entered cleanly.
+            return None
+        async with acquire_shielded(self._enter_lock):
             self._entered_count -= 1
             if self._entered_count == 0:
                 await self._exit_stack.aclose()

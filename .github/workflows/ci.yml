@@ -183,7 +183,10 @@ jobs:
           # `test-clai2-clipboard` runs on macOS and Windows runners, so only for a change that reaches
           # `pydantic-ai-pax` or the job itself.
           is_clai2_input() {
-            is_clai2 "$1" || [ "$1" = .github/workflows/ci.yml ]
+            is_clai2 "$1" || case "$1" in
+              .github/workflows/ci.yml|.github/actions/setup-uv/*) return 0 ;;
+              *) return 1 ;;
+            esac
           }
 
           # The Linux web job follows its reusable workflow, the action that builds the web UI, and the
@@ -260,6 +263,11 @@ jobs:
     needs: classify
     if: needs.classify.outputs.content_only != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    # Pyright's step has its own limit, but any other step that stalls would otherwise hold the job
+    # until GitHub's 6-hour limit, and a merge group until the `main` ruleset's status-check timeout.
+    # From 2026-11-28 to 30 the job passed in at most 15.4 minutes on pull requests, 16.7 in merge
+    # groups and 18.8 on `main` pushes; 30 is about 1.6x that maximum.
+    timeout-minutes: 30
     # `pull-requests: read` is for the lock-regeneration guard's PR file listing. Reading
     # it works today on `contents: read` alone only because this repo is public; declaring
     # it keeps the step working on a private fork or mirror.
@@ -271,7 +279,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -318,6 +326,7 @@ jobs:
           .github/scripts/test_ci_content_classifier.py
           .github/scripts/test_gh_aw_engine_pin_bump.py
           .github/scripts/test_clai2_web_bundle.py
+          .github/scripts/test_write_permission_caches.py
           .github/scripts/test_shard_durations.py
           .github/scripts/test_ci_matrix.py
           scripts/test_gather_pydantic_ai_review_context.py
@@ -445,6 +454,9 @@ jobs:
         id: pyright-rs
         if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' }}
         continue-on-error: true
+        # A step that times out fails, so a stalled download hands the check to pyright like any other
+        # failure here. From 2026-11-28 to 30 this step took at most 2 s on pull requests.
+        timeout-minutes: 2
         env:
           PYRIGHT_RS_RELEASE: v1.1.414-1
           PYRIGHT_RS_SHA256: 8eacc246abfabff2bfc1d2735b756050047471b1468cb29a7ddcf42c56ae3cdc
@@ -470,16 +482,21 @@ jobs:
         id: pyright-rs-check
         if: ${{ !cancelled() && steps.pyright-rs.outputs.path != '' }}
         continue-on-error: true
+        # As above: a stall hands the check to pyright instead of failing the pull request at the job's
+        # limit. From 2026-11-28 to 30 this step took at most 58 s on pull requests.
+        timeout-minutes: 5
         env:
           PYRIGHT: ${{ steps.pyright-rs.outputs.path }}
-          # A failure here only hands the check to pyright and its own budget below, so a slowdown
-          # fails the pull request only when pyright shows it too. On 2026-11-12 eight runners each
-          # checked one pull request with both (https://github.com/pydantic/pydantic-ai/actions/runs/43321752660):
-          # pyright-rs took 35.3 to 47.6 s (median 40.0 s), and pyright 6.0 to 6.6 times as long. 55
-          # is pyright's 370 s budget divided by the highest of those ratios, so a pyright-rs run that
-          # points to a pyright run over that budget hands the check to pyright. It is about 1.15x the
-          # slowest of those pyright-rs runs, and a run 1.5x their median exceeds it.
-          PYRIGHT_TIME_BUDGET: "55"
+          # A failure here only hands the check to pyright and its own budget below, so a slowdown fails
+          # the pull request only when pyright shows it too. The budget is about 1.5x the median
+          # pyright-rs run, so a 1.5x jump, which a new generic signature that is slow to solve can
+          # cause (#8177), exceeds it. Over 319 pull request runs from 2026-11-28 to 30, pyright-rs took
+          # 40 s at the 10th percentile, 47 s at the median, 55 s at the 90th and 59 s at most. The
+          # earlier 55 s budget was pyright's 370 s divided by pyright's 6.6x ratio, measured on
+          # 2026-11-12, so a pass here implied a pyright run within its budget. The code has grown
+          # since: pyright-rs runs of 55 to 59 s fell back to pyright runs of 378 to 504 s, which all
+          # passed with no errors but failed that budget. A pass of up to 70 s no longer implies one.
+          PYRIGHT_TIME_BUDGET: "70"
           UV_NO_SYNC: "1"
         run: make typecheck-changed
 
@@ -487,25 +504,29 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' && steps.pyright-rs-check.outcome != 'success' }}
         # Fail a pyright run that stalls. `PYRIGHT_TIME_BUDGET` below judges a run only once pyright
         # exits, and only on pull requests, so a stalled pyright held this step for over 44 minutes
-        # (#15192), with nothing to stop it before GitHub's 6-hour job limit. From 2026-11-28 to 30 the
-        # step passed in 4.1 to 8.8 minutes over 32 merge-group runs and 4.2 to 11.1 over 30 `main`
-        # pushes; 20 is about 1.8x that maximum.
+        # (#15192), with nothing to stop it before GitHub's 6-hour job limit. A merge group or `main`
+        # push makes two runs here, then one for `.github/scripts`; together they took 294 to 373 s
+        # on #15641, and 20 minutes is about 3x the slowest.
         timeout-minutes: 20
         env:
-          # The `Makefile` leaves pyright single-process by default, for laptops where a worker
-          # per core swaps. A runner has the memory, and this step is the longest in the job, so
-          # CI opts back in. Each worker is its own Node process holding most of the project's
-          # types, and empties its whole type cache whenever its heap passes 90% of Node's limit,
-          # then re-evaluates everything it still needs, which a 6 GB heap makes rarer. Three
-          # workers with it no longer fit the runner's 16 GB: on 2026-11-27 they filled its memory
-          # and swap, which matches the runners merge groups lost mid-pyright. Two fit with 3 GB to
-          # spare. They take up to about 370 s, the pull request budget below, so a pull request,
-          # which gets here only when pyright-rs did not pass, keeps three and the risk of running
-          # out of memory. A 4 GB heap also fits three workers, but they empty the cache about 30
-          # times a run, and one `--verbose` run then reported an `Unnecessary "# pyright: ignore"`
-          # error that other runs did not. Whether two workers ever do that is not measured.
-          PYRIGHT_THREADS: ${{ github.event_name == 'pull_request' && '3' || '2' }}
-          NODE_OPTIONS: --max-old-space-size=6144
+          # A pyright process empties its type cache once its heap passes about 86% of Node's limit,
+          # even in the middle of a file, and can then report a used `import a.b` as unused or a
+          # type as unknown (#15632). So merge groups and `main` pushes check the root project as two
+          # single-process runs, one after the other, each over half of pyright's file list, with a
+          # 12 GB heap (`PYRIGHT_PARTS`). Two samples of each layout and three of the halves, on
+          # different runners (#15641); wall is the sum of pyright's own times, `.github/scripts` included:
+          #
+          #   layout                              cache flushes  heap                      runner peak      wall
+          #   two workers in parallel, 6 GB heap  11 and 44      5.4 to 5.7 GB at flush    12.8 to 13.1 GB  317 and 327 s
+          #   one process, 12 GB heap             46 and 51      10.7 to 11.2 GB at flush  13.0 GB          319 and 328 s
+          #   two halves in turn, 12 GB heap      0              8.4 and 6.2 GB at most    9.7 GB           294 to 373 s
+          #
+          # Three workers in parallel fill the runner's 16 GB. A pull request gets here only when
+          # pyright-rs did not pass, and keeps them with a 6 GB heap, and with that the risk of
+          # running out of memory and of flushing: the halves took up to 373 s, over its 370 s budget.
+          PYRIGHT_THREADS: ${{ github.event_name == 'pull_request' && '3' || '' }}
+          PYRIGHT_PARTS: ${{ github.event_name != 'pull_request' && '2' || '' }}
+          NODE_OPTIONS: ${{ github.event_name == 'pull_request' && '--max-old-space-size=6144' || '--max-old-space-size=12288' }}
           # Fail a passing pyright run that outlasts this many seconds, so a change that makes
           # pyright itself slow fails its own PR instead of `main`. #8077 made pyright slow and
           # nothing caught it (see #8177): pyright ran 328 to 490 s over the five `main` runs
@@ -549,12 +570,29 @@ jobs:
         run: |
           # Exclude the tag being built: once its GitHub release exists, `gh release view`
           # would otherwise compare the release to itself and make this gate a no-op.
-          # Take the highest version, not the newest: a V1 maintenance release can be published last.
-          release_tag=$(gh release list --repo pydantic/pydantic-ai --limit 20 \
+          # Try the highest versions first, not the newest: a V1 maintenance release can be published last.
+          candidates=$(gh release list --repo pydantic/pydantic-ai --limit 1000 \
             --exclude-drafts --exclude-pre-releases --json tagName \
             | jq -r --arg current "$GITHUB_REF_NAME" \
               'map(select(.tagName != $current and (.tagName | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))))
-               | max_by(.tagName | ltrimstr("v") | split(".") | map(tonumber)).tagName // empty')
+               | sort_by(.tagName | ltrimstr("v") | split(".") | map(tonumber)) | reverse | .[].tagName')
+          # Compare against the highest release this commit contains. A release tagged at main's head is
+          # not in a branch cut before it, or in an older main commit re-run afterwards, and comparing
+          # those against it reports everything it added as removed. The shallow checkout lacks the
+          # history to answer that, so fetch just the commits (no trees or blobs) into a separate bare
+          # repository. Fetching them into the checkout would make it a partial clone, and the tag's
+          # trees that `check_api_compatibility.py` reads would then arrive one lazy fetch at a time.
+          ancestry="$RUNNER_TEMP/release-ancestry"
+          git init --quiet --bare "$ancestry"
+          git -C "$ancestry" fetch --quiet --filter=tree:0 --no-tags \
+            "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA" 'refs/tags/v*:refs/tags/v*'
+          release_tag=
+          for tag in $candidates; do
+            if git -C "$ancestry" merge-base --is-ancestor "$tag" "$GITHUB_SHA"; then
+              release_tag=$tag
+              break
+            fi
+          done
           if [ -z "$release_tag" ]; then
             echo '::error::Could not find a prior stable release for the API compatibility baseline.'
             exit 1
@@ -601,25 +639,24 @@ jobs:
       - name: Import the gh-aw shim on the pinned engine runtime
         if: ${{ !cancelled() }}
         run: |
-          version=$(yq --front-matter=extract '.engine.version' .github/workflows/shared/engine-zai.md)
-          # The step of `shared/engine-zai.md` that installs the runtime before the engine, from this
-          # checkout's lock rather than the default branch's.
+          # The workflows install the lock of the definition revision `shared/engine-zai.md` imports,
+          # which can be older than this checkout's.
+          revision=$(grep -oP '^  - pydantic/pydantic-ai/src/pydantic_ai_harness/gh-aw/pydantic\.md@\K[0-9a-f]{40}$' \
+            .github/workflows/shared/engine-zai.md)
+          git fetch --quiet --depth=1 origin "$revision"
+          git show "$revision:src/pydantic_ai_harness/gh-aw/requirements.txt" > "$RUNNER_TEMP/pydantic-ai-engine-requirements.txt"
+          # The install of that definition's "Preinstall Pydantic AI coder agent" step.
           python3 -P -m pip install --quiet --user --disable-pip-version-check \
-            --require-hashes --no-deps --only-binary :all: -r .github/workflows/shared/engine-zai-requirements.txt
+            --require-hashes --no-deps --only-binary :all: -r "$RUNNER_TEMP/pydantic-ai-engine-requirements.txt"
           # `install-sandbox-tools.sh` exposes this binary inside the agent sandbox.
           "$HOME/.local/bin/rg" --version
-          # Copied from the "Preinstall Pydantic AI coder agent" step of the engine definition revision
-          # `shared/engine-zai.md` imports, with the Logfire install that the workflows' OTLP endpoint
-          # turns on. Update it when that import changes. `--no-index` fails it when the lock above
-          # leaves out a package it would install.
-          python3 -P -m pip install --quiet --user --disable-pip-version-check --no-index \
-            "pydantic-ai-harness[coder]==$version" "pydantic-ai-pax==$version" \
-            "pydantic-ai-slim[anthropic,openai,mcp,spec]>=2.59.0" "cryptography>=48.0.1" "logfire>=4.39.0"
           bash .github/scripts/stage-gh-aw-agent.sh
           # The engine then imports the agent module `PAI_AGENT` names, with the environment
           # `shared/engine-zai.md` gives it: `PAI_OTEL_EXPORT_PATH` makes the import instrument HTTPX and MCP.
           PYTHONPATH=/tmp/gh-aw/workflow-python PAI_OTEL_EXPORT_PATH=/tmp/gh-aw/pydantic-ai-private-otel.jsonl \
             python3 -P -c 'import pydantic_ai_gh_aw_shim.agent'
+          # With `PAI_OTEL_EXPORT_PATH` set, the engine wrapper exports its spans through this module.
+          python3 -P -c 'import opentelemetry.exporter.otlp.json.file'
 
   # Fails when a change makes a function's cognitive complexity exceed the limit, or grow while above it.
   complexity:
@@ -635,7 +672,7 @@ jobs:
           # on a push or a merge group, the commit before it on the branch.
           fetch-depth: 2
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: complexity
@@ -661,7 +698,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: mypy
@@ -682,7 +719,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: docs-assets
@@ -735,7 +772,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -789,7 +826,9 @@ jobs:
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     strategy:
-      fail-fast: false
+      # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
+      # requests run every leg.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         # `latest-versions-canary.yml` runs the endpoints of this list; update it alongside.
         # Growing this or any other test matrix grows the tracked-job count that
@@ -887,7 +926,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1085,7 +1124,9 @@ jobs:
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 20
     strategy:
-      fail-fast: false
+      # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
+      # requests run every leg.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
         shard: ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[1]' || '[1, 2]') }}
@@ -1172,7 +1213,7 @@ jobs:
             exit 1
           fi
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1348,7 +1389,9 @@ jobs:
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     strategy:
-      fail-fast: false
+      # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
+      # requests run every leg.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
         resolution: [locked, lowest]
@@ -1418,7 +1461,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1493,7 +1536,7 @@ jobs:
         if: env.RENDER_LOCAL_RUNTIME == 'true'
         shell: bash
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/render-cli.zip" \
+          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/render-cli.zip" \
             "https://github.com/render-oss/cli/releases/download/v${RENDER_CLI_VERSION}/cli_${RENDER_CLI_VERSION}_linux_amd64.zip"
           echo "${RENDER_CLI_SHA256}  $RUNNER_TEMP/render-cli.zip" | sha256sum --check --quiet
           unzip -q "$RUNNER_TEMP/render-cli.zip" "cli_v${RENDER_CLI_VERSION}" -d "$RUNNER_TEMP/render-cli"
@@ -1536,7 +1579,9 @@ jobs:
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     strategy:
-      fail-fast: false
+      # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
+      # requests run every leg.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         # No 3.15: our declared minimums (pydantic-core 2.41, numpy 2.3, tiktoken 0.12, ...) have no 3.15 wheels.
         python-version: ["3.11", "3.12", "3.13", "3.14"]
@@ -1571,7 +1616,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1689,7 +1734,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.11"
           enable-cache: true
@@ -1714,7 +1759,9 @@ jobs:
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     strategy:
-      fail-fast: false
+      # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
+      # requests run every leg.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         # No 3.15: the examples need duckdb and datasets, which are skipped there (see `examples/pyproject.toml`).
         python-version: ["3.11", "3.12", "3.13", "3.14"]
@@ -1733,7 +1780,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1761,7 +1808,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -1806,7 +1853,9 @@ jobs:
     runs-on: ${{ matrix.os == 'ubuntu-latest' && vars.CI_LINUX_RUNNER || matrix.os }}
     timeout-minutes: 15
     strategy:
-      fail-fast: false
+      # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
+      # requests run every leg.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     env:
@@ -1823,7 +1872,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -1864,7 +1913,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -1920,7 +1969,9 @@ jobs:
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     strategy:
-      fail-fast: false
+      # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
+      # requests run every leg.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         fastmcp:
           # The `[mcp]` extra's floor. `pydantic-ai-pax` requires FastMCP 3.4.0 or later.
@@ -1940,7 +1991,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -2055,7 +2106,7 @@ jobs:
         run: |
           H=src/pydantic_ai_harness
           # `Makefile` because the jobs below run its `integration-*` targets.
-          shared=(pyproject.toml uv.lock Makefile "$H/pyproject.toml" .github/workflows/ci.yml)
+          shared=(pyproject.toml uv.lock Makefile "$H/pyproject.toml" .github/workflows/ci.yml .github/actions/setup-uv)
           detect() {
             local name=$1; shift
             if git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- "$@" "${shared[@]}"; then
@@ -2107,7 +2158,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2154,7 +2205,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2193,7 +2244,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2231,7 +2282,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2276,7 +2327,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2314,7 +2365,7 @@ jobs:
           GOBIN: ${{ github.workspace }}/.bin
           GOTOOLCHAIN: auto
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2344,7 +2395,7 @@ jobs:
       - name: Install bubblewrap and socat
         uses: ./.github/actions/install-subprocess-isolation-deps
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2402,7 +2453,7 @@ jobs:
           merge-multiple: true
           path: .coverage
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: dev
@@ -2430,7 +2481,212 @@ jobs:
         env:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage
 
+  # A merge group's `check` waits for every job it needs, so a failure would otherwise hold the queue
+  # until the slowest job ends, and the queue keeps every build slot until then. Each job `check`
+  # needs, directly or through another job, has a `cancel-after-` job that cancels the run once it
+  # fails or times out in a merge group. `check` runs `if: always()`, so it then reports the failure
+  # at once and the queue rebuilds the groups behind it. A failed job's dependents end skipped, which
+  # their own companions don't act on, so the jobs they need get companions too. Only `classify` has
+  # none: its failure skips every other job. Each matrix job fails fast in a merge group, so its
+  # companion acts on the first failed leg, so a second failure elsewhere shows only on a re-run.
+  # These jobs run no repository code, so they alone hold `actions: write`.
+  # A run that is already cancelled skips them. Pull requests skip them and run every job.
+
+  cancel-after-quality:
+    needs: quality
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.quality.result == 'failure' || needs.quality.result == 'cancelled') }}
+    runs-on: &cancel-runner ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    permissions: &cancel-permissions
+      actions: write
+    steps: &cancel-steps
+      - name: Cancel the merge group run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+
+  cancel-after-complexity:
+    needs: complexity
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.complexity.result == 'failure' || needs.complexity.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-mypy:
+    needs: mypy
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.mypy.result == 'failure' || needs.mypy.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-docs-assets:
+    needs: docs-assets
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.docs-assets.result == 'failure' || needs.docs-assets.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-docs-only:
+    needs: docs-only
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.docs-only.result == 'failure' || needs.docs-only.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-content-checks:
+    needs: content-checks
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.content-checks.result == 'failure' || needs.content-checks.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-test:
+    needs: test
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test.result == 'failure' || needs.test.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-test-all-extras:
+    needs: test-all-extras
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-all-extras.result == 'failure' || needs.test-all-extras.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-test-durable-exec:
+    needs: test-durable-exec
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-durable-exec.result == 'failure' || needs.test-durable-exec.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-test-lowest-versions:
+    needs: test-lowest-versions
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-lowest-versions.result == 'failure' || needs.test-lowest-versions.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-test-temporal-latest:
+    needs: test-temporal-latest
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-temporal-latest.result == 'failure' || needs.test-temporal-latest.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-test-examples:
+    needs: test-examples
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-examples.result == 'failure' || needs.test-examples.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-test-fastmcp-3:
+    needs: test-fastmcp-3
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-fastmcp-3.result == 'failure' || needs.test-fastmcp-3.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-test-harness-browser-use:
+    needs: test-harness-browser-use
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-harness-browser-use.result == 'failure' || needs.test-harness-browser-use.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-test-clai2-clipboard:
+    needs: test-clai2-clipboard
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-clai2-clipboard.result == 'failure' || needs.test-clai2-clipboard.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-test-windows-workspace:
+    needs: test-windows-workspace
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-windows-workspace.result == 'failure' || needs.test-windows-workspace.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-test-clai2-web:
+    needs: test-clai2-web
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-clai2-web.result == 'failure' || needs.test-clai2-web.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-harness-localstack-integration:
+    needs: harness-localstack-integration
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.harness-localstack-integration.result == 'failure' || needs.harness-localstack-integration.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-harness-mongodb-integration:
+    needs: harness-mongodb-integration
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.harness-mongodb-integration.result == 'failure' || needs.harness-mongodb-integration.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-harness-postgres-integration:
+    needs: harness-postgres-integration
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.harness-postgres-integration.result == 'failure' || needs.harness-postgres-integration.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-harness-redis-integration:
+    needs: harness-redis-integration
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.harness-redis-integration.result == 'failure' || needs.harness-redis-integration.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-harness-azure-durable-task-integration:
+    needs: harness-azure-durable-task-integration
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.harness-azure-durable-task-integration.result == 'failure' || needs.harness-azure-durable-task-integration.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-harness-kubernetes-integration:
+    needs: harness-kubernetes-integration
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.harness-kubernetes-integration.result == 'failure' || needs.harness-kubernetes-integration.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-harness-bubblewrap-integration:
+    needs: harness-bubblewrap-integration
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.harness-bubblewrap-integration.result == 'failure' || needs.harness-bubblewrap-integration.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
   # https://github.com/marketplace/actions/alls-green#why used for branch protection checks
+  cancel-after-test-durations-baseline:
+    needs: test-durations-baseline
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-durations-baseline.result == 'failure' || needs.test-durations-baseline.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-harness-integration-changes:
+    needs: harness-integration-changes
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.harness-integration-changes.result == 'failure' || needs.harness-integration-changes.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-coverage:
+    needs: coverage
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.coverage.result == 'failure' || needs.coverage.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
   check:
     if: always()
     needs:
