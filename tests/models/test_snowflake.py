@@ -364,7 +364,7 @@ async def test_snowflake_function_tools_unsupported_family(allow_model_requests:
 
     Not a VCR test: the request is rejected before any request is made.
     """
-    from pydantic_ai.exceptions import UserError
+    from pydantic_ai.exceptions import ModelFeatureUnsupportedError
 
     agent = Agent(SnowflakeModel('llama4-maverick', provider=provider))
 
@@ -372,8 +372,9 @@ async def test_snowflake_function_tools_unsupported_family(allow_model_requests:
     def get_capital() -> str:
         return 'Mexico City'  # pragma: no cover
 
-    with pytest.raises(UserError, match='Tools are not supported by this model'):
+    with pytest.raises(ModelFeatureUnsupportedError, match='Tools are not supported by this model') as exc_info:
         await agent.run('The capital of Mexico')
+    assert exc_info.value.feature == 'function_tools'
 
 
 def test_snowflake_withheld_tools_unsupported_family(provider: SnowflakeProvider):
