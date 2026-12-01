@@ -434,11 +434,27 @@ async def test_dbos_agent_rejects_a_durable_unsupported_run_capability_in_its_wo
     with pytest.raises(
         UserError,
         match=(
-            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be passed to a run of '
+            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
             'the deprecated `DBOSAgent` inside a DBOS workflow: it holds live state that a replay cannot restore'
         ),
     ):
         await dbos_agent.run('Hello', capabilities=[DurableUnsupportedCapability()])
+
+
+async def test_dbos_agent_rejects_a_durable_unsupported_override_capability_in_its_workflow(dbos: DBOS) -> None:
+    """An `override(capabilities=...)` addition is bound against the wrapped agent too, so it's refused like a per-run one."""
+    agent = Agent(TestModel(), name='dbos_agent_override_capability')
+    dbos_agent = DBOSAgent(agent)  # pyright: ignore[reportDeprecated]
+
+    with pytest.raises(
+        UserError,
+        match=(
+            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
+            'the deprecated `DBOSAgent` inside a DBOS workflow: it holds live state that a replay cannot restore'
+        ),
+    ):
+        with dbos_agent.override(capabilities=[*agent.root_capability.capabilities, DurableUnsupportedCapability()]):
+            await dbos_agent.run('Hello')
 
 
 class Deps(BaseModel):

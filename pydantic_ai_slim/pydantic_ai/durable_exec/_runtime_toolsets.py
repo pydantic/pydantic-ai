@@ -17,7 +17,7 @@ the same blind spot the constructor-time `dbosify`/`prefectify`/`temporalize` wr
 unknown leaf types.
 
 The deprecated durable wrapper agents also check their agent's capabilities here at construction time, in
-`reject_durable_unsupported_capabilities`, and the capabilities passed to a run inside their workflow or flow, in
+`reject_durable_unsupported_capabilities`, and the capabilities a run inside their workflow or flow adds, in
 `reject_durable_unsupported_run_capabilities`, since they add no durability capability for one to refuse.
 """
 
@@ -96,20 +96,28 @@ def reject_durable_unsupported_capabilities(agent: AbstractAgent[Any, Any], *, w
 
 
 def reject_durable_unsupported_run_capabilities(
-    capabilities: Sequence[AgentCapability[Any]] | None, *, wrapper: str, container_noun: str
+    agent: AbstractAgent[Any, Any],
+    capabilities: Sequence[AgentCapability[Any]] | None,
+    *,
+    wrapper: str,
+    container_noun: str,
 ) -> None:
     """Reject a per-run capability that cannot run durably inside a deprecated wrapper agent's workflow or flow.
 
-    The run binds it against the wrapped agent, which has no durability capability for it to refuse. A capability
-    function resolves only once the run starts, so it isn't checked.
+    The run binds it, and any capability an active `override(capabilities=...)` on the wrapped `agent` adds,
+    against the wrapped agent, which has no durability capability for it to refuse. A capability function
+    resolves only once the run starts, so it isn't checked.
     """
+    from ..agent import Agent
+
     run_capabilities: list[AbstractCapability[Any]] = [
-        capability for capability in capabilities or () if isinstance(capability, AbstractCapability)
+        *(capability for capability in capabilities or () if isinstance(capability, AbstractCapability)),
+        *(agent._override_added_capabilities() if isinstance(agent, Agent) else ()),  # pyright: ignore[reportPrivateUsage]
     ]
     if unsupported := _durable_unsupported(run_capabilities):
         name, reason = unsupported
         raise UserError(
-            f'`{name}` does not support durable execution, so it cannot be passed to a run of the deprecated '
+            f'`{name}` does not support durable execution, so it cannot be added to a run of the deprecated '
             f'`{wrapper}` inside a {container_noun}: {reason}. Use it on an agent that runs outside the {container_noun}.'
         )
 

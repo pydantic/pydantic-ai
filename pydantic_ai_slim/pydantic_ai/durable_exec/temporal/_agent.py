@@ -1382,7 +1382,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
                 tool_config_key='temporal',
             )
             reject_durable_unsupported_run_capabilities(
-                capabilities, wrapper='TemporalAgent', container_noun='Temporal workflow'
+                self.wrapped, capabilities, wrapper='TemporalAgent', container_noun='Temporal workflow'
             )
 
             resolved_model = None

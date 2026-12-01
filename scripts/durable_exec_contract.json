@@ -1849,6 +1849,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_logfire.py::_default_setup_logfire"
       ]
     },
+    "Agent._override_added_capabilities": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_runtime_toolsets.py::reject_durable_unsupported_run_capabilities"
+      ]
+    },
     "Agent._resolve_instrumentation_settings": {
       "engines": [
         "durable_exec"
@@ -2622,7 +2633,9 @@
     },
     "WrapperAgent.wrapped": {
       "engines": [
+        "dbos",
         "durable_exec",
+        "prefect",
         "temporal"
       ],
       "kinds": [
@@ -2630,9 +2643,12 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::construction_toolsets",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_agent.py::DBOSAgent.iter",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_agent.py::PrefectAgent.iter",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent.__init__",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent.__init__.event_stream_handler_activity",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent.__init__.temporalize_toolset"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent.__init__.temporalize_toolset",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent.iter"
       ]
     }
   },

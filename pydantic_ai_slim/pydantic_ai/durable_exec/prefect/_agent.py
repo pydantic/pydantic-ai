@@ -1257,7 +1257,7 @@ class PrefectAgent(WrapperAgent[AgentDepsT, OutputDataT]):
 
         if FlowRunContext.get() is not None:
             reject_durable_unsupported_run_capabilities(
-                capabilities, wrapper='PrefectAgent', container_noun='Prefect flow'
+                self.wrapped, capabilities, wrapper='PrefectAgent', container_noun='Prefect flow'
             )
             capabilities = [*(capabilities or ()), _reject_workspace_in_flow]
         with self._prefect_overrides(toolsets):

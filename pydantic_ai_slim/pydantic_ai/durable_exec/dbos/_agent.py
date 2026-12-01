@@ -1413,7 +1413,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
         self._reject_unsupported_runtime_toolsets(toolsets)
         if DBOS.workflow_id is not None and DBOS.step_id is None:
             reject_durable_unsupported_run_capabilities(
-                capabilities, wrapper='DBOSAgent', container_noun='DBOS workflow'
+                self.wrapped, capabilities, wrapper='DBOSAgent', container_noun='DBOS workflow'
             )
             capabilities = [*(capabilities or ()), _reject_workspace_in_workflow]
         with self._dbos_overrides(toolsets):

@@ -571,11 +571,31 @@ async def test_prefect_agent_rejects_a_durable_unsupported_run_capability_inside
     with pytest.raises(
         UserError,
         match=(
-            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be passed to a run of '
+            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
             'the deprecated `PrefectAgent` inside a Prefect flow: it holds live state that a replay cannot restore'
         ),
     ):
         await run_agent()
+
+
+async def test_prefect_agent_rejects_a_durable_unsupported_override_capability_inside_a_flow() -> None:
+    """An `override(capabilities=...)` addition is bound against the wrapped agent too, so it's refused like a per-run one."""
+
+    @flow
+    async def run_agent() -> None:
+        await simple_prefect_agent.run('Hello')
+
+    with pytest.raises(
+        UserError,
+        match=(
+            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
+            'the deprecated `PrefectAgent` inside a Prefect flow: it holds live state that a replay cannot restore'
+        ),
+    ):
+        with simple_prefect_agent.override(
+            capabilities=[*simple_agent.root_capability.capabilities, DurableUnsupportedCapability()]
+        ):
+            await run_agent()
 
 
 async def test_prefect_agent_rejects_cancellation_token() -> None:

@@ -3206,7 +3206,7 @@ async def test_temporal_agent_rejects_a_durable_unsupported_run_capability_insid
     ):
         with workflow_raises(
             UserError,
-            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be passed to a run of '
+            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
             'the deprecated `TemporalAgent` inside a Temporal workflow: it holds live state that a replay cannot '
             'restore. Use it on an agent that runs outside the Temporal workflow.',
         ):
