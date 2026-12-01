@@ -44,9 +44,10 @@ from .._cancel import CancellationToken, RunBinding, provide_run_binding
 from .._compaction_requests import compaction_only_run
 from .._json_schema import JsonSchema
 from .._output import types_from_output_spec
-from .._run_context import set_current_run_context
+from .._run_context import check_realtime_durability, set_current_run_context
 from .._run_conversation import failed_run_conversation
 from ..capabilities import AgentCapability
+from ..capabilities._dynamic import wrap_capability_funcs
 from ..conversation import Conversation
 from ..exceptions import RunCancelled
 from ..output import OutputDataT, OutputSpec, PendingModelResponse
@@ -709,6 +710,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 workspace=workspace,
                 compact=compact,
                 spec=spec,
+                infer_name=False,
             ) as agent_run:
                 # Drive via next() so capability hooks fire for each node. `next()` already streams a
                 # node when a capability's `wrap_run_event_stream` needs its events; a `run()`-level
@@ -2171,11 +2173,12 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         yield
 
     def _check_realtime_signaling(self) -> None:
-        """Raise if this agent can't issue a provider request for a browser call here and now.
+        """Raise if this agent can't open a realtime session or issue a provider request for a browser call here and now.
 
-        `_resolve_realtime_session` applies the same check, for the signaling that resolves the agent;
-        [`AgentRealtime.hang_up`][pydantic_ai.agent.AgentRealtime.hang_up], which needs no resolution, calls
-        this directly. Durable agents override it to refuse inside a workflow.
+        `_resolve_realtime_session` applies the same check, for sessions and the signaling that resolves the
+        agent; [`AgentRealtime.hang_up`][pydantic_ai.agent.AgentRealtime.hang_up], which needs no resolution,
+        calls this directly. `Agent` defers to its durability capability, and the durable wrapper agents
+        override it, so both refuse in workflow code outside a durable unit.
         """
 
     @asynccontextmanager
@@ -2263,6 +2266,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             output_parts=parts,
         ):
             pass
+        # Processing the tool calls can add calls a tool deferred while running to a
+        # `DeferredToolRequests` output, so the stream's output is the processed one.
+        stream._cached_output = final_result.output  # pyright: ignore[reportPrivateUsage]
 
         # To allow this message history to be used in a future run without dangling tool calls,
         # append a new ModelRequest using the tool returns and retries
@@ -2305,19 +2311,42 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
 
         RunUsage should be `self._infer_name(inspect.currentframe())`.
         """
-        assert self.name is None, 'Name already set'
-        if function_frame is not None:  # pragma: no branch
-            if parent_frame := function_frame.f_back:  # pragma: no branch
-                for name, item in parent_frame.f_locals.items():
-                    if item is self:
-                        self.name = name
-                        return
-                if parent_frame.f_locals != parent_frame.f_globals:  # pragma: no branch
-                    # if we couldn't find the agent in locals and globals are a different dict, try globals
-                    for name, item in parent_frame.f_globals.items():
-                        if item is self:
-                            self.name = name
-                            return
+        # Another thread's run can name the agent between the caller's `name` check and here.
+        if self.name is not None:
+            return
+        if function_frame is None or not (parent_frame := self._entry_point_caller(function_frame)):
+            # Defensive: a frame is `None` only on an interpreter without stack frames, and `_entry_point_caller`
+            # returns `None` only when no Python frame outside the agent called the entry point.
+            return  # pragma: no cover
+        for name, item in parent_frame.f_locals.items():
+            if item is self:
+                self.name = name
+                return
+        if parent_frame.f_locals != parent_frame.f_globals:  # pragma: no branch
+            # if we couldn't find the agent in locals and globals are a different dict, try globals
+            for name, item in parent_frame.f_globals.items():
+                if item is self:
+                    self.name = name
+                    return
+
+    def _entry_point_caller(self, function_frame: FrameType) -> FrameType | None:
+        """The caller of the entry point running in `function_frame`, past the frames that hold this agent as `self`.
+
+        A frame whose first parameter `self` is this agent, like a subclass's `run` that calls `super().run()` or a
+        function taking the agent as `self`, would name the agent `self`. An `asynccontextmanager` method runs one
+        frame below its caller, under contextlib's `__aenter__`.
+        """
+        frame = function_frame.f_back
+        while (
+            frame is not None
+            and frame.f_code.co_argcount
+            and frame.f_code.co_varnames[0] == 'self'
+            and frame.f_locals.get('self') is self
+        ):
+            frame = frame.f_back
+            if frame is not None and frame.f_globals.get('__name__') == 'contextlib':
+                frame = frame.f_back
+        return frame
 
     @staticmethod
     @contextmanager
@@ -2375,9 +2404,10 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         """Use a custom async sleep function for agent-graph delays during the context.
 
         By default the agent graph uses `anyio.sleep` when it needs to wait during a run (e.g. between
-        polls of a suspended/background model response). Durable execution integrations (e.g. Temporal and
-        DBOS) register their engine's durable sleep here so delays survive workflow replays and don't
-        waste activity time.
+        polls of a suspended/background model response). Durability capabilities register their engine's
+        durable sleep here for their runs, from
+        [`BaseDurabilityCapability.durable_sleep`][pydantic_ai.durable_exec.BaseDurabilityCapability.durable_sleep],
+        so delays survive workflow replays and don't waste activity time.
         """
         with _agent_graph.set_agent_graph_sleep(sleep_func):
             yield
@@ -2689,6 +2719,8 @@ class AgentRealtime(Generic[AgentDepsT]):
         from pydantic_ai.realtime import RealtimeModel, infer_realtime_model
 
         self._agent._check_realtime_signaling()  # pyright: ignore[reportPrivateUsage]
+        # A durability capability passed for this call isn't the agent's, so the check above doesn't see it.
+        check_realtime_durability(wrap_capability_funcs(self._capabilities))
         model = self._model if isinstance(self._model, RealtimeModel) else infer_realtime_model(self._model)
         await model.hang_up(session)
 
