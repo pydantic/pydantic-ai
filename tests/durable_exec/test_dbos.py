@@ -9178,12 +9178,12 @@ async def test_dbos_failed_attempt_timing_survives_a_replay(
     so a recovered or forked workflow, which replays the step without running it, records the attempt as it ran."""
     calls: list[str] = []
 
-    def primary(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    async def primary(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         calls.append('primary')
         if capability == 'retry' and len(calls) > 1:
             return ModelResponse(parts=[TextPart('answered')])
         # real-wait: the step must take measurable time, which a replay that re-measured it wouldn't reproduce
-        time.sleep(0.05)
+        await asyncio.sleep(0.05)
         raise ModelHTTPError(503, 'primary', 'unavailable')
 
     def backup(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

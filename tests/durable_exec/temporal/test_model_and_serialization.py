@@ -3913,6 +3913,16 @@ def test_an_unsupported_setting_warning_a_filter_raised_fails_the_activity_as_be
                 warn_unsupported_settings('m', {'stop_sequences': ['x']}, {'stop_sequences'}, has_function_tools=False)
 
 
+def _through_json(error: ApplicationError) -> ApplicationError:
+    """`error` as the workflow gets it back from the activity's failure, whose details are stored as JSON."""
+    return ApplicationError(
+        error.message,
+        *json.loads(json.dumps(list(error.details))),
+        type=error.type,
+        non_retryable=error.non_retryable,
+    )
+
+
 def test_what_a_stream_produced_before_failing_crosses_with_its_error():
     """The partial response of a stream that failed after producing output reaches the workflow unchanged.
 
@@ -3945,26 +3955,11 @@ def test_what_a_stream_produced_before_failing_crosses_with_its_error():
     with pytest.raises(ApplicationError) as raised:
         with model_errors_as_application_errors():
             raise error
-    wire = ApplicationError(
-        raised.value.message,
-        *json.loads(json.dumps(list(raised.value.details))),
-        type=raised.value.type,
-        non_retryable=raised.value.non_retryable,
-    )
+    wire = _through_json(raised.value)
     with pytest.raises(ModelAPIError) as rebuilt:
         with rebuilt_model_errors():
             raise _activity_error(wire)
     assert streamed_before_failing(rebuilt.value) == partial
-
-
-def _through_json(error: ApplicationError) -> ApplicationError:
-    """`error` as the workflow gets it back from the activity's failure, whose details are stored as JSON."""
-    return ApplicationError(
-        error.message,
-        *json.loads(json.dumps(list(error.details))),
-        type=error.type,
-        non_retryable=error.non_retryable,
-    )
 
 
 def test_the_timing_of_a_failed_model_request_crosses_with_its_error():
