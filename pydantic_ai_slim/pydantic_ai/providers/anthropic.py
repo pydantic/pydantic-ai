@@ -395,13 +395,14 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
 
 
 class _ClaudeAPIJsonSchemaTransformer(AnthropicJsonSchemaTransformer):  # pyright: ignore[reportUnusedClass]
-    """Moves a root draft-07 `definitions` under `$defs` in strict schemas, for the Claude API.
+    """Moves a root draft-07 `definitions` under `$defs` in strict schemas, for plain `AsyncAnthropic` clients.
 
     Anthropic's SDK `transform_schema()` keeps only `$defs`, so with `strict=True`, once a `$ref` outside `definitions`
     points into one of its entries, every entry is moved under `$defs` first. If the moved schema fails, the schema is
     transformed as written.
 
-    The move is verified on the Claude API only, so `AnthropicModel` gives it to plain `AsyncAnthropic` clients alone.
+    The move is verified on the Claude API only, so `AnthropicModel` gives it to plain `AsyncAnthropic` clients alone,
+    proxies and the Pydantic AI Gateway included.
     """
 
     def walk(self) -> JsonSchema:
@@ -432,8 +433,8 @@ class _ClaudeAPIJsonSchemaTransformer(AnthropicJsonSchemaTransformer):  # pyrigh
                 targets[name] = target
             moved: JsonSchema = deepcopy({**outside, '$defs': defs})
             for node, name, rest in self._refs_into_definitions(moved, definitions):
-                target = targets[name].replace('~', '~0').replace('/', '~1')
-                node['$ref'] = f'#/$defs/{target}{rest}'
+                escaped = targets[name].replace('~', '~0').replace('/', '~1')
+                node['$ref'] = f'#/$defs/{escaped}{rest}'
             # The move is best effort. When the moved schema fails, because a moved entry isn't a schema the walk can
             # take or one `transform_schema()` can type (such as `{}`), or a subclass takes other constructor
             # arguments, the schema is transformed as written instead: `definitions` folds into the description and its

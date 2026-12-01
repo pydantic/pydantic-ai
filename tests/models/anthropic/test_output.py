@@ -416,6 +416,77 @@ def test_draft07_definitions_kept_in_tool_sent_without_strict(model_name: str, p
     )
 
 
+@pytest.mark.parametrize(
+    ('strict', 'profile'),
+    [
+        pytest.param(None, None, id='unset'),
+        pytest.param(False, None, id='false'),
+        pytest.param(True, ModelProfile(supports_json_schema_output=False), id='structured-output-off'),
+    ],
+)
+async def test_tool_draft07_definitions_without_strict(
+    allow_model_requests: None,
+    anthropic_model: ANTHROPIC_MODEL_FIXTURE,
+    request_capture: RequestCapture,
+    strict: bool | None,
+    profile: ModelProfile | None,
+):
+    """A tool that goes out without `strict` keeps its `definitions`, and Anthropic accepts it.
+
+    `definitions` goes out as written, or as text where structured output is off and the tool asks for `strict`.
+    """
+    tool = ToolDefinition(
+        name='save_labels',
+        description='Save the labels, a map of label name to value.',
+        parameters_json_schema={
+            'type': 'object',
+            'properties': {'labels': {'$ref': '#/definitions/Labels'}},
+            'required': ['labels'],
+            'definitions': {'Labels': {'type': 'object', 'additionalProperties': {'type': 'string'}}},
+        },
+        strict=strict,
+    )
+    client = anthropic_model('claude-haiku-4-5', capture=True).client
+    model = AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(anthropic_client=client), profile=profile)
+    agent = Agent(model, toolsets=[ExternalToolset([tool])], output_type=[str, DeferredToolRequests])
+
+    result = await agent.run('Save the labels: color is red, size is large.')
+
+    tools = request_capture.body('/v1/messages')['tools']
+    if strict is True:
+        assert tools == snapshot(
+            [
+                {
+                    'name': 'save_labels',
+                    'description': 'Save the labels, a map of label name to value.',
+                    'input_schema': {
+                        'type': 'object',
+                        'properties': {'labels': {'$ref': '#/definitions/Labels'}},
+                        'additionalProperties': False,
+                        'required': ['labels'],
+                        'description': "{definitions: {'Labels': {'type': 'object', 'additionalProperties': {'type': 'string'}}}}",
+                    },
+                }
+            ]
+        )
+    else:
+        assert tools == snapshot(
+            [
+                {
+                    'name': 'save_labels',
+                    'description': 'Save the labels, a map of label name to value.',
+                    'input_schema': {
+                        'type': 'object',
+                        'properties': {'labels': {'$ref': '#/definitions/Labels'}},
+                        'required': ['labels'],
+                        'definitions': {'Labels': {'type': 'object', 'additionalProperties': {'type': 'string'}}},
+                    },
+                }
+            ]
+        )
+    assert isinstance(result.output, DeferredToolRequests)
+
+
 def test_draft07_definitions_moved_in_tool_sent_with_strict_by_profile():
     """A user's `supports_json_schema_output=True` sends the tool with `strict`, so its `definitions` move.
 
