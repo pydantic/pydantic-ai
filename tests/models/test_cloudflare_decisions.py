@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx2
 import pytest
+from inline_snapshot import snapshot
 from pydantic import BaseModel, Field, WithJsonSchema
 
 from pydantic_ai import Agent, BinaryContent, ImageUrl
@@ -47,15 +48,21 @@ pytestmark = pytest.mark.usefixtures('allow_model_requests')
 
 
 @pytest.mark.vcr
-@pytest.mark.skipif(not os.getenv('CLOUDFLARE_API_TOKEN'), reason='requires Cloudflare credentials to record')
 async def test_clef_agent_run():
     """Recorded end-to-end run of the Clef path through `Agent`."""
     provider = CloudflareProvider(
-        api_key=os.environ['CLOUDFLARE_API_TOKEN'], account_id=os.environ['CLOUDFLARE_ACCOUNT_ID']
+        api_key=os.getenv('CLOUDFLARE_API_TOKEN', 'test-token'),
+        account_id=os.getenv('CLOUDFLARE_ACCOUNT_ID', 'test-account'),
     )
-    agent = Agent(CloudflareDecisionsModel('@cf/cloudflare/clef', provider=provider), instructions='Answer briefly.')
-    result = await agent.run('What is the capital of France?')
-    assert result.output
+    agent = Agent(
+        CloudflareDecisionsModel('@cf/cloudflare/clef', provider=provider),
+        output_type=Triage,
+        instructions='Triage the support request.',
+    )
+    result = await agent.run("Checkout has failed for every customer since this morning's deploy.")
+    assert result.output == snapshot(Triage(urgent=True, route='support', impact=2))
+    assert (result.response.provider_name, result.response.model_name) == snapshot(('cloudflare-decisions', 'clef'))
+    assert (result.usage.input_tokens, result.usage.output_tokens) == snapshot((372, 0))
 
 
 ACCOUNT_URL = 'https://api.cloudflare.com/client/v4/accounts/test-account'
