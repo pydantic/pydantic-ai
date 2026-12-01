@@ -12,6 +12,7 @@ import pytest
 from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai._context_size import context_input_tokens
+from pydantic_ai._http import DEFAULT_HTTP_TIMEOUT
 from pydantic_ai.direct import model_request, model_request_stream
 from pydantic_ai.exceptions import (
     ModelAPIError,
@@ -211,6 +212,47 @@ async def test_no_server_timeout_without_a_client_timeout(allow_model_requests: 
     await model_request(model, [ModelRequest.user_text_prompt('hello')])
 
     assert mock_google.headers[-1].get_list('x-server-timeout') == []
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize(
+    ('client_timeout', 'expected'),
+    [
+        pytest.param(30, 30, id='client-timeout'),
+        pytest.param(None, DEFAULT_HTTP_TIMEOUT, id='no-client-timeout'),
+    ],
+)
+async def test_client_built_without_a_timeout_sends_the_http_client_timeout(
+    allow_model_requests: None, mock_google: MockGoogle, stream: bool, client_timeout: float | None, expected: float
+):
+    """A request through a caller's `Client` that sets no timeout carries the HTTPX2 client's own timeout as numbers.
+
+    google-genai 2.x would build it with legacy HTTPX's `USE_CLIENT_DEFAULT`, which an HTTPX2 client rejects.
+    Not recorded: the claim is about the request's timeout extension.
+    """
+    timeouts: list[object] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        timeouts.append(request.extensions['timeout'])
+        return mock_google.handle(request)
+
+    client = Client(
+        api_key='test-key',
+        http_options=HttpOptions(
+            httpx_async_client=httpx2.AsyncClient(timeout=client_timeout, transport=httpx2.MockTransport(handle))
+        ),
+    )
+    model = GoogleInteractionsModel('gemini-3.8-flash', provider=GoogleProvider(client=client))
+    messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hello')]
+    if stream:
+        mock_google.sse = [{'event_type': 'interaction.completed', 'interaction': {'status': 'completed'}}]
+        async with model_request_stream(model, messages) as streamed:
+            async for _ in streamed:
+                pass
+    else:
+        await model_request(model, messages)
+
+    assert timeouts == [{'connect': expected, 'read': expected, 'write': expected, 'pool': expected}]
 
 
 @pytest.mark.parametrize(
