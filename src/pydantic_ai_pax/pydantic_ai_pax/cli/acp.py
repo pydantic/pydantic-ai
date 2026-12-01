@@ -63,7 +63,8 @@ class _SessionAgent(WrapperAgent[None, str]):
     """Dispatches each ACP prompt to that session's bound `StockAgent` via a `ContextVar`.
 
     Workaround while harness's `PydanticAIACPAgent` accepts a single agent and reads `self._agent` only inside
-    `prompt()`; once `ACPSessionConfig` supports a per-session agent, `_ManagedPaxACPAgent` can drop this wrapper.
+    `prompt()`; once `ACPSessionConfig` supports a per-session agent
+    (https://github.com/pydantic/pydantic-ai/issues/15766), `_ManagedPaxACPAgent` can drop this wrapper.
     """
 
     def __init__(
@@ -280,8 +281,10 @@ async def open_acp_agent(
     governed by the user-only `acp.sub_agents` setting (off by default while delegated approvals cannot reach
     an ACP client). Pass `stock=True` to opt out and serve `open_stock_agent` alone.
 
-    Every file write and shell command is held for approval, which the adapter asks the client for;
-    `KeepDelegatesChecked` refuses any delegate that would run without `Permissions('read-only')`.
+    File writes and shell commands from tools that declare a write `tool_kind` or are recognized by
+    `shell_command()` are held for the client's approval; other tools from loaded plugins run without
+    prompting, as in the shell. `KeepDelegatesChecked` refuses any delegate that would run without
+    `Permissions('read-only')`.
     """
     # The agent's identity, which a distribution of Pax replaces; the command that opens it may differ.
     name, version = agent_name(), installed().version
