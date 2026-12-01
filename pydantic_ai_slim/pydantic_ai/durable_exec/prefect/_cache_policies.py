@@ -19,6 +19,7 @@ from pydantic_ai.messages import (
     CapabilityInstructionSource,
     CapabilityPart,
     CapabilitySource,
+    ModelResponse,
     RunInstructionSource,
     ToolsetInstructionSource,
 )
@@ -206,6 +207,9 @@ _REQUEST_PARAMETERS_EXCLUDED_FIELDS = frozenset({'_capability_frames', '_lookali
 The activity that re-prepares the messages doesn't have them either (see `ModelRequestParameters._capability_frames`).
 """
 
+_MODEL_RESPONSE_EXCLUDED_FIELDS = frozenset({'request_timestamp', 'duration'})
+"""A [`ModelResponse`][pydantic_ai.messages.ModelResponse]'s request timing, which varies per run like its `timestamp`."""
+
 _INSTRUCTION_SOURCE_EXCLUDED_FIELDS = frozenset({'kind'})
 """An instruction source's type tag, left out so the keys of instruction ids stay what they were before it was added."""
 
@@ -242,6 +246,8 @@ def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
     excluded_fields: frozenset[str] = _CACHE_EXCLUDED_FIELDS if is_framework else frozenset()
     if isinstance(obj, CapabilityPart):
         excluded_fields |= _CAPABILITY_PART_EXCLUDED_FIELDS
+    elif isinstance(obj, ModelResponse):
+        excluded_fields |= _MODEL_RESPONSE_EXCLUDED_FIELDS
     elif isinstance(obj, _INSTRUCTION_SOURCE_TYPES):
         excluded_fields |= _INSTRUCTION_SOURCE_EXCLUDED_FIELDS
     elif isinstance(obj, ModelRequestParameters):

@@ -64,6 +64,7 @@ from .._capability_parts import (
     LookalikeNaming,
     is_downgraded_request_scoped,
     lowered_instruction_statement,
+    lowered_text_in_system_voice,
     render_capability_part,
     render_capability_parts,
 )
@@ -918,6 +919,27 @@ class _SettingsLayer(NamedTuple):
     """Whether the user can set a provider-specific setting here, so the warning can suggest it."""
 
 
+_check_system_voice = False
+"""Whether `Model.prepare_messages` checks that no text below `'operator'` reaches the model as a system message.
+
+Off by default, since the check looks for each such text in every system message, on every request. The test suite
+turns it on (`tests/conftest.py`), so every request a test prepares is checked: see "Voice and authority" in
+`agent_docs/capability-conformance.md`.
+"""
+
+
+class _SystemVoiceLeak(AssertionError):
+    """Raised by `_check_lowered_text_out_of_system_voice`, so a test can tell it from any other failed assertion."""
+
+
+def _check_lowered_text_out_of_system_voice(authored: list[ModelMessage], rendered: list[ModelMessage]) -> None:
+    """Raise if text below `'operator'` in `authored` is in a system message in `rendered`, when the check is on."""
+    if not _check_system_voice:
+        return
+    if found := lowered_text_in_system_voice(authored, rendered):
+        raise _SystemVoiceLeak('\n'.join(found))
+
+
 def _warn_unified_setting_overridden(
     layers: Sequence[_SettingsLayer], unified_key: str, value: object, overriding: Sequence[str]
 ) -> None:
@@ -1317,6 +1339,53 @@ class Model(AbstractModel, Generic[InterfaceClient]):
 
             cls.request_stream = budgeted_request_stream
 
+    @classmethod
+    def _time_requests_at_the_model_boundary(cls) -> None:
+        """Have each method of `cls` that sends a request record when it was sent and how long the model took on it.
+
+        These are `ModelResponse.request_timestamp` and `ModelResponse.duration`. Done here, for every model class, so a
+        response is timed where its request is sent, by the model that answers it rather than one that passes it on (see
+        `_answers_requests_itself`): a `FallbackModel` response carries the time of the model that produced it, and a
+        durable model's response the time recorded where its request ran, which a replay returns as is. A response that
+        already has them keeps them, so the innermost model's win.
+        """
+        request = cls.__dict__.get('request')
+        if inspect.iscoroutinefunction(request):
+
+            @wraps(request)
+            async def timed_request(self: Model, *args: Any, **kwargs: Any) -> ModelResponse:
+                requested_at = _utils.now_utc()
+                start_ns = time.perf_counter_ns()
+                response = await request(self, *args, **kwargs)
+                if self._answers_requests_itself:
+                    # In place, as the agent fills in `run_id`, so the response stays the object the model returned.
+                    if response.duration is None:
+                        response.duration = _ns_to_timedelta(time.perf_counter_ns() - start_ns)
+                    if response.request_timestamp is None:
+                        response.request_timestamp = requested_at
+                return response
+
+            cls.request = timed_request
+
+        request_stream = cls.__dict__.get('request_stream')
+        if inspect.isfunction(request_stream):
+
+            @wraps(request_stream)
+            @asynccontextmanager
+            async def timed_request_stream(
+                self: Model, *args: Any, **kwargs: Any
+            ) -> AsyncGenerator[StreamedResponse, None]:
+                # Taken before the stream is opened, which is when the request is sent.
+                requested_at = _utils.now_utc()
+                start_ns = time.perf_counter_ns()
+                async with request_stream(self, *args, **kwargs) as stream:
+                    if stream._request_start_ns is None and self._answers_requests_itself:
+                        stream._request_start_ns = start_ns
+                        stream._request_timestamp = requested_at
+                    yield stream
+
+            cls.request_stream = timed_request_stream
+
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         # `@dataclass` generates `__eq__` and `__repr__` from the subclass's own fields, which leaves out the
@@ -1340,6 +1409,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             cls.resolve_cache_retention = legacy
         cls._restore_special_tokens_at_the_model_boundary()
         cls._budget_downloads_at_the_model_boundary()
+        cls._time_requests_at_the_model_boundary()
 
     def resolve_cache_retention(self, model_settings: ModelSettings | None) -> timedelta | None:
         """Resolve prompt cache retention requested by model settings.
@@ -2169,6 +2239,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 which differs only for a corpus mixing capability-gated and standalone deferred tools.
                 Framework callers pass it.
         """
+        authored_history = messages
         inline_system = self.profile.get('supports_inline_system_prompts', False)
         if _has_instruction_state(messages):
             # The same path choice as the prefix statement in `prepare_request`; on the fallback path
@@ -2310,6 +2381,10 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         )
 
         messages = _move_request_scoped_prompts_to_tail(messages, self._goes_in_request_scoped_tail)
+
+        # Every system message is still a `SystemPromptPart` here: the wrap below only moves them to `<system>` blocks,
+        # and what's added after is the framework's own announcement.
+        _check_lowered_text_out_of_system_voice(authored_history, messages)
 
         if not inline_system:
             unwrapped = messages
@@ -3189,6 +3264,10 @@ def _first_request_has_standing_prompt(messages: Sequence[ModelMessage]) -> bool
     return first_request is not None and _standing_system_prompt_count(first_request) > 0
 
 
+def _ns_to_timedelta(ns: int) -> timedelta:
+    return timedelta(microseconds=ns / 1_000)
+
+
 @dataclass
 class StreamedResponse(ABC):
     """Streamed response from an LLM when calling a tool."""
@@ -3219,6 +3298,15 @@ class StreamedResponse(ABC):
     request."""
     _cancelled: bool = field(default=False, init=False)
     _finished: bool = field(default=False, init=False)
+    _request_start_ns: int | None = field(default=None, init=False, repr=False)
+    """`time.perf_counter_ns()` when the model that answers the request started sending it, set where it opened this stream."""
+    _request_timestamp: datetime | None = field(default=None, init=False, repr=False)
+    """When the model that answers the request started sending it, as `ModelResponse.request_timestamp`."""
+    _provider_end_ns: int | None = field(default=None, init=False, repr=False)
+    """`time.perf_counter_ns()` when the provider sent its last event so far, or ended the stream.
+
+    The time the consumer took over the last event before asking for the next is left out, so a slow consumer doesn't
+    add to the response's `duration`."""
     _first_chunk_monotonic: float | None = field(default=None, init=False)
     """`time.perf_counter()` stamped on the first event surfaced to the consumer, or `None` if nothing
     was yielded; surfaced as a duration by the `time_to_first_chunk` method."""
@@ -3338,12 +3426,28 @@ class StreamedResponse(ABC):
                         self._finished = True
 
             events = restore_special_tokens_in_stream(
-                self._get_event_iterator(), self._parts_manager.special_token_restorer
+                self._timed_provider_events(self._get_event_iterator()), self._parts_manager.special_token_restorer
             )
             if self._request_deadline is not None:
                 events = self._request_deadline.iterate(events)
             self._event_iterator = iterator_with_cancel_guard(iterator_with_part_end(iterator_with_final_event(events)))
         return self._event_iterator
+
+    async def _timed_provider_events(
+        self, iterator: AsyncIterator[ModelResponseStreamEvent]
+    ) -> AsyncIterator[ModelResponseStreamEvent]:
+        """`iterator`, the provider's events, stamping `_provider_end_ns` as each arrives and when the stream ends."""
+        # How long the consumer held the last event before asking for the next one.
+        held_ns = 0
+        while True:
+            try:
+                event = await anext(iterator)
+            except StopAsyncIteration:
+                self._provider_end_ns = time.perf_counter_ns() - held_ns
+                return
+            self._provider_end_ns = received_ns = time.perf_counter_ns()
+            yield event
+            held_ns = time.perf_counter_ns() - received_ns
 
     def _part_canonical_system(self, part: ModelResponsePart) -> str | None:
         """The `canonical_system` that applies to `part`: this response's, if `part` is from this response's provider."""
@@ -3438,6 +3542,8 @@ class StreamedResponse(ABC):
             parts=self._parts_manager.get_parts(),
             model_name=self.model_name,
             timestamp=self.timestamp,
+            request_timestamp=self._request_timestamp,
+            duration=self._duration(),
             usage=self.usage,
             provider_name=self.provider_name,
             provider_url=self.provider_url,
@@ -3449,6 +3555,15 @@ class StreamedResponse(ABC):
             metadata=self.metadata,
             failed_attempts=self.failed_attempts,
         )
+
+    def _duration(self) -> timedelta | None:
+        """How long the model has taken on the response so far: until the provider's last event, or the stream's end.
+
+        `None` until the stream yields an event or ends, or when it wasn't opened by the model that answers the request.
+        """
+        if self._request_start_ns is None or self._provider_end_ns is None:
+            return None
+        return _ns_to_timedelta(self._provider_end_ns - self._request_start_ns)
 
     @property
     def usage(self) -> RequestUsage:

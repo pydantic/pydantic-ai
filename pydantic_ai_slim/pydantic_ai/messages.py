@@ -5985,6 +5985,40 @@ class ModelResponse:
     (if available) are stored in `provider_details['timestamp']`.
     """
 
+    request_timestamp: datetime | None = field(default=None, compare=False, repr=False)
+    """When the request that produced this response was sent: when the model was asked.
+
+    [`timestamp`][pydantic_ai.messages.ModelResponse.timestamp] is when the response was received. This is taken by
+    the model that answers the request, where [`duration`][pydantic_ai.messages.ModelResponse.duration] starts, also
+    for a streamed response, so a durable engine replaying the request keeps the recorded value. A response continued
+    over several requests keeps its first request's, unless a later one replaced it with a fresh response. `None` for a
+    response that wasn't produced by a model request, and in history recorded before responses carried it. Equality
+    and `repr()` leave it out, so read it from the response.
+    """
+
+    duration: timedelta | None = field(default=None, compare=False, repr=False)
+    """How long the model took to produce this response: from sending the request until the response was complete.
+
+    It includes preparing the request, like downloading a file URL that is sent inline rather than fetched by the
+    provider, so a large file can add time spent on the network rather than on the model.
+
+    For a streamed response, it's measured up to the last event the provider sent, so a consumer that is slow to finish
+    reading the stream doesn't add to it. Time a consumer, like a slow `event_stream_handler`, spends on an earlier
+    event does count, as the provider's stream isn't read while it waits. It covers only this response's own request:
+    the attempts that failed before it have their own [`duration`][pydantic_ai.messages.ModelRequestAttempt.duration] in
+    `failed_attempts`, so the total wait for the request is this plus theirs. A response continued over several
+    requests, like Anthropic's `pause_turn`, adds up their durations, without the waits between them. A polled
+    server-side job, like OpenAI background mode, has `None`: the job runs between the polls, which only time each round
+    trip.
+
+    It's measured by the model that answers the request, where the request is sent, so it leaves out time spent before
+    that, like waiting for a [`ConcurrencyLimitedModel`][pydantic_ai.models.concurrency.ConcurrencyLimitedModel]'s
+    limit, and a durable engine replaying the request keeps the recorded value. `None` for a response that wasn't
+    produced by a model request, like one a [`SkipModelRequest`][pydantic_ai.exceptions.SkipModelRequest] returned, and
+    in history recorded before responses carried it, which a durable engine replays as `None` too. Equality and `repr()`
+    leave it out, as it differs between otherwise identical responses, so read it from the response.
+    """
+
     kind: Literal['response'] = 'response'
     """Message type identifier, this is available on all parts as a discriminator."""
 
