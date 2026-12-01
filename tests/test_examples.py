@@ -898,6 +898,8 @@ class MockMCPServer(AbstractToolset[Any]):
 
 
 text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
+    # docs/agent.md
+    'Find and fix the failing tests.': 'Fixed the two failing tests in `test_parser.py`.',
     # docs/models/openai.md
     'Triage the open tickets.': 'The open tickets are triaged.',
     'Draft the replies.': 'The replies are drafted.',

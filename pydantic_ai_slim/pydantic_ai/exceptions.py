@@ -1616,14 +1616,14 @@ class RequestLimitApproachingWarning(UserWarning):
 
     A run that is given no `usage_limits` gets the default [`UsageLimits`][pydantic_ai.usage.UsageLimits], whose
     [`request_limit`][pydantic_ai.usage.UsageLimits.request_limit] of 50 raises
-    [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded] at the 51st request. This warns, once, when the run
-    reaches 80% of that limit, so the limit is no surprise to a long agentic run. It's never emitted for a run
-    that is passed `usage_limits`, whatever its `request_limit`, or for a run below 40 requests.
+    [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded] instead of making a 51st request. This warns,
+    once, when the run reaches 80% of that limit, so the limit is no surprise to a long agentic run. It's never
+    emitted for a run that is passed `usage_limits`, whatever its `request_limit`, or for a run below 40 requests.
 
     For a long agentic run, pass a higher limit, e.g. `usage_limits=UsageLimits(request_limit=200)`. To silence the
     warning and keep the default limit, use a warnings filter:
 
-    ```python {test="skip"}
+    ```python
     import warnings
 
     from pydantic_ai import RequestLimitApproachingWarning

@@ -1248,7 +1248,7 @@ Tools and [capabilities](capabilities/overview.md) can read the run's limits fro
 
 A run that's passed no `usage_limits` gets the default [`UsageLimits`][pydantic_ai.usage.UsageLimits], whose `request_limit` is 50. That's a backstop against a model that loops on tool calls, but coding, research and other long agentic runs that read, search, edit and re-run can legitimately make more requests. To let one run longer, pass a higher limit:
 
-```python {test="skip"}
+```python {title="long_run_limit.py"}
 from pydantic_ai import Agent, UsageLimits
 
 agent = Agent('{{ anthropic:medium }}')
@@ -1257,11 +1257,13 @@ result = agent.run_sync(
     'Find and fix the failing tests.',
     usage_limits=UsageLimits(request_limit=200),
 )
+print(result.output)
+#> Fixed the two failing tests in `test_parser.py`.
 ```
 
 A run on the default limits that is about to make its 40th request, 80% of the limit, emits a [`RequestLimitApproachingWarning`][pydantic_ai.exceptions.RequestLimitApproachingWarning], once per run, so reaching the limit isn't a surprise. A run you pass `usage_limits` to never emits it, whatever its `request_limit`. To keep the default limit without the warning, use a warnings filter:
 
-```python {test="skip"}
+```python {title="silence_request_limit_warning.py"}
 import warnings
 
 from pydantic_ai import RequestLimitApproachingWarning
