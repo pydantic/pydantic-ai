@@ -9,8 +9,9 @@ here: `tests/test_history_append_only.py` and `tests/test_capability_combine.py`
 whose `calls` run its tools is also run by the `CONTRACTS` at the end of this module, which
 `tests/harness/test_capability_contracts.py` checks, and under each durable engine, by
 `tests/harness/test_durable_tool_io.py` (DBOS), `tests/harness/test_durable_temporal_replay.py` (Temporal) and
-`tests/harness/test_durable_prefect.py` (Prefect), which check the units its calls record against its `durable_steps`. A case whose capability contributes a toolset
-or a tool hook declares `calls`, or an exemption from `DECLARES_CALLS` with its reason. A public capability's calls
+`tests/harness/test_durable_prefect.py` (Prefect), which check the units its calls record against its
+`durable_steps`. A case whose capability contributes a toolset or a tool hook declares `calls`, or an exemption from
+`DECLARES_CALLS` with its reason. A public capability's calls
 are defined once, in `pydantic_ai.capabilities.conformance.CALLS` (`pydantic_ai_harness.conformance.CALLS` for
 Pydantic AI Harness), which a third-party durable engine's suite runs, and its case refers to them; only a case
 whose calls need a stand-in from the tests defines its calls here.
@@ -183,10 +184,10 @@ class Unbuildable:
 class DurableSteps:
     """The durable units a case's calls record under each engine, in the order they record them.
 
-    The names are persisted: a workflow recorded by one release replays by them in the next, so `DURABLE_DBOS` and
-    `DURABLE_TEMPORAL` and `DURABLE_PREFECT` fail when a case records anything else. The run's own model requests are left out, as
-    every case makes one per call, one per follow-up its calls' `follow_ups` counts, and one to answer. A case
-    whose tools do no I/O through a durable unit records nothing, which is checked too.
+    The names are persisted: a workflow recorded by one release replays by them in the next, so `DURABLE_DBOS`,
+    `DURABLE_TEMPORAL` and `DURABLE_PREFECT` fail when a case records anything else. The run's own model requests are
+    left out, as every case makes one per call, one per follow-up its calls' `follow_ups` counts, and one to answer. A
+    case whose tools do no I/O through a durable unit records nothing, which is checked too.
     """
 
     dbos: tuple[str, ...] = ()
@@ -1081,6 +1082,7 @@ CONTRACTS = (
     DECLARES_CALLS,
     DURABLE_DBOS,
     DURABLE_TEMPORAL,
+    DURABLE_PREFECT,
     DEFAULT_ID_MATCHES_COMBINE,
 )
 """Every contract, so a meta-test can check each one's exemptions."""
