@@ -1,22 +1,50 @@
 updates:
-- directory: /src/pydantic_clai2/web-ui
+- directory: /src/pydantic_ai_pax/web-ui
   labels:
   - dependencies
-  - web-ui
+  - area:clai2-web-ui
   - pkg:clai2
+  open-pull-requests-limit: 0
+  package-ecosystem: npm # zizmor: ignore[dependabot-cooldown] -- Security-only updates; cooldown applies only to version updates.
+  schedule:
+    interval: monthly
+# OpenCode bumps stay deliberate: the douwebot scripts parse the output of the version `package.json` pins.
+- directory: /.github/actions/setup-douwebot-tools
+  labels:
+  - dependencies
+  - pkg:core
   open-pull-requests-limit: 0
   package-ecosystem: npm # zizmor: ignore[dependabot-cooldown] -- Security-only updates; cooldown applies only to version updates.
   schedule:
     interval: monthly
 - cooldown:
     default-days: 7
-  directory: /
+  directories: [/, /.github/scripts]
   groups:
     python-packages:
       patterns:
       - "*"
   # Setting `labels` replaces Dependabot's defaults (`dependencies` plus the ecosystem label),
   # so they are listed again next to `pkg:core`, which the `Package Label` check requires.
+  labels:
+  - dependencies
+  - python:uv
+  - pkg:core
+  package-ecosystem: uv
+  schedule:
+    interval: monthly
+# The gh-aw engine runtime lock. The harness and Pax pins follow `engine.version` in
+# `shared/engine-zai.md` and change with it.
+- cooldown:
+    default-days: 7
+  directory: /.github/workflows/shared
+  groups:
+    gh-aw-engine-runtime:
+      patterns:
+      - "*"
+  ignore:
+  - dependency-name: pydantic-ai-harness
+  - dependency-name: pydantic-ai-pax
   labels:
   - dependencies
   - python:uv

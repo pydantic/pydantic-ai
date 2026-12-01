@@ -3,7 +3,8 @@ import functools
 import operator
 import re
 import warnings
-from collections.abc import AsyncIterable, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -16,11 +17,15 @@ from pydantic_core import to_jsonable_python
 from pydantic_ai import (
     Agent,
     AgentStreamEvent,
+    BinaryImage,
     CostCalculationFailedWarning,
     CostNotFoundWarning,
+    FilePart,
     ModelMessage,
     ModelRequest,
+    ModelRequestContext,
     ModelResponse,
+    ModelResponseStreamEvent,
     RetryInfo,
     RunContext,
     TextPart,
@@ -31,10 +36,14 @@ from pydantic_ai import (
     capture_run_messages,
 )
 from pydantic_ai._genai_prices import best_effort_price, calculate_price_for_usage
+from pydantic_ai.capabilities import AbstractCapability, WrapModelRequestHandler
 from pydantic_ai.exceptions import ModelRetry, PydanticAIDeprecationWarning
+from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import ToolOutput
+from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
 from ._inline_snapshot import snapshot
@@ -99,7 +108,7 @@ async def test_streamed_text_limits() -> None:
     succeeded = False
 
     with pytest.raises(
-        UsageLimitExceeded, match=re.escape('Exceeded the output_tokens_limit of 10 (output_tokens=11)')
+        UsageLimitExceeded, match=re.escape('Exceeded the output_tokens_limit of 10 (output_tokens=13)')
     ):
         async with test_agent.run_stream('Hello', usage_limits=UsageLimits(output_tokens_limit=10)) as result:
             assert test_agent.name == 'test_agent'
@@ -120,7 +129,7 @@ async def test_streamed_text_limits() -> None:
                                 tool_call_id=IsStr(),
                             )
                         ],
-                        usage=RequestUsage(input_tokens=51),
+                        usage=RequestUsage(input_tokens=51, output_tokens=5),
                         model_name='test',
                         model_id='test:test',
                         timestamp=IsNow(tz=UTC),
@@ -147,7 +156,7 @@ async def test_streamed_text_limits() -> None:
                 RunUsage(
                     requests=2,
                     input_tokens=103,
-                    output_tokens=5,
+                    output_tokens=10,
                     tool_calls=1,
                 )
             )
@@ -156,6 +165,24 @@ async def test_streamed_text_limits() -> None:
                 pass
 
     assert succeeded
+
+
+async def test_streamed_output_tokens_limit_matches_run() -> None:
+    """Regression test for #11854: a streamed `TestModel` run stays within an output token limit `run()` stays within."""
+    agent = Agent(TestModel())
+
+    @agent.tool_plain
+    async def ret_a(x: str) -> str:
+        return f'{x}-apple'
+
+    run_result = await agent.run('Hello')
+    assert run_result.usage == snapshot(RunUsage(input_tokens=103, output_tokens=14, requests=2, tool_calls=1))
+
+    limits = UsageLimits(output_tokens_limit=run_result.usage.output_tokens)
+    async with agent.run_stream('Hello', usage_limits=limits) as stream_result:
+        await stream_result.get_output()
+
+    assert stream_result.usage == run_result.usage
 
 
 async def test_stream_text_enforces_output_token_limit_mid_stream() -> None:
@@ -912,7 +939,10 @@ async def test_output_tool_not_counted() -> None:
             ModelResponse(
                 parts=[
                     ToolCallPart(
-                        tool_name='final_result', args={'result': 'a'}, tool_call_id='pyd_ai_tool_call_id__final_result'
+                        tool_name='final_result',
+                        args={'result': 'a'},
+                        tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=52, output_tokens=10),
@@ -929,6 +959,7 @@ async def test_output_tool_not_counted() -> None:
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -1003,7 +1034,11 @@ async def test_output_tool_allowed_at_limit() -> None:
                 conversation_id=IsStr(),
             ),
             ModelResponse(
-                parts=[ToolCallPart(tool_name='final_result', args={'result': 'success'}, tool_call_id='call_2')],
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result', args={'result': 'success'}, tool_call_id='call_2', tool_kind='output'
+                    )
+                ],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
                 model_name='function:call_output_after_regular:',
                 model_id='function:function:call_output_after_regular:',
@@ -1017,6 +1052,7 @@ async def test_output_tool_allowed_at_limit() -> None:
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='call_2',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -1393,6 +1429,126 @@ async def test_per_request_input_tokens_limit_streaming() -> None:
         # run_stream aborts on entry once the request's input size is known, so the body never runs
         async with agent.run_stream('Hello', usage_limits=UsageLimits(per_request_input_tokens_limit=5)):
             pass  # pragma: no cover
+
+
+@dataclass
+class _UsageAfterLastEventStream(StreamedResponse):
+    """Streams an image, then reports the request's usage, as a provider's trailing usage-only chunk does.
+
+    A file part has no deltas, so it gets no `PartEndEvent`: no event follows the usage.
+    """
+
+    async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
+        yield self._parts_manager.handle_part(
+            vendor_part_id=0, part=FilePart(content=BinaryImage(data=b'fake-png', media_type='image/png'))
+        )
+        self._usage = RequestUsage(input_tokens=100, output_tokens=5)
+
+    @property
+    def model_name(self) -> str:
+        return 'usage-after-last-event'
+
+    @property
+    def provider_name(self) -> None:
+        return None
+
+    @property
+    def provider_url(self) -> None:
+        return None
+
+    @property
+    def timestamp(self) -> datetime:
+        return datetime(2026, 1, 1, tzinfo=UTC)
+
+
+class _UsageAfterLastEventModel(Model):
+    """A streaming image model whose usage arrives after its last event, so no per-event limit check sees it."""
+
+    def __init__(self) -> None:
+        super().__init__(profile=ModelProfile(supports_image_output=True))
+        self.calls = 0
+
+    async def request(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        raise NotImplementedError  # pragma: no cover
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[object] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        self.calls += 1
+        yield _UsageAfterLastEventStream(model_request_parameters=model_request_parameters)
+
+    @property
+    def model_name(self) -> str:
+        return 'usage-after-last-event'
+
+    @property
+    def system(self) -> str:
+        return 'test'
+
+
+async def _drain_events(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+    async for _ in events:
+        pass
+
+
+async def test_per_request_input_tokens_limit_streaming_usage_after_last_event() -> None:
+    """For a provider that reports input usage at the end of the stream, the limit falls through to the post-response check.
+
+    The response was billed, so it's kept in the messages, interrupted.
+    """
+    agent = Agent(_UsageAfterLastEventModel(), output_type=BinaryImage)
+
+    with capture_run_messages() as messages:
+        with pytest.raises(
+            UsageLimitExceeded,
+            match=re.escape('Exceeded the per_request_input_tokens_limit of 50 (request_input_tokens=100)'),
+        ):
+            await agent.run(
+                'Hello',
+                usage_limits=UsageLimits(per_request_input_tokens_limit=50),
+                event_stream_handler=_drain_events,
+            )
+
+    response = messages[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.state == 'interrupted'
+
+
+async def test_per_request_input_tokens_limit_stops_a_wrap_model_request_retry_usage_after_last_event() -> None:
+    """A response over the limit isn't requested again when `wrap_model_request` asks for a retry.
+
+    Its usage arrives after its last event, so the limit is only known once the stream has finished.
+    """
+
+    class RetryEveryResponse(AbstractCapability[object]):
+        async def wrap_model_request(
+            self, ctx: RunContext[object], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            await handler(request_context)
+            raise ModelRetry('try again')
+
+    model = _UsageAfterLastEventModel()
+    agent = Agent(model, output_type=BinaryImage, capabilities=[RetryEveryResponse()])
+
+    with pytest.raises(
+        UsageLimitExceeded,
+        match=re.escape('Exceeded the per_request_input_tokens_limit of 50 (request_input_tokens=100)'),
+    ):
+        await agent.run(
+            'Hello', usage_limits=UsageLimits(per_request_input_tokens_limit=50), event_stream_handler=_drain_events
+        )
+
+    assert model.calls == 1
 
 
 # --- Cost pricing helpers and cost limits ---------------------------------------------------------

@@ -21,6 +21,7 @@ import httpx
 import pytest
 from opensandbox.config import ConnectionConfig
 from opensandbox.exceptions import SandboxApiException, SandboxConnectionException, SandboxTimeoutException
+from opensandbox.models.sandboxes import PVC, CredentialProxyConfig, NetworkPolicy, NetworkRule, Volume
 
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import UserError
@@ -33,15 +34,15 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from pydantic_ai_harness.opensandbox_sandbox import OpenSandbox, OpenSandboxBackend
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ...conftest import no_leaked_tasks
 from . import fake_opensandbox
 from .fake_opensandbox import DOMAIN, FakeOpenSandbox, wait_until_gone
 
-_MODULE = 'pydantic_ai_harness.opensandbox_sandbox._backend'
+pytestmark = pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
 
-READINESS_WAIT_TIMEOUT = 300
-"""Longer than any stall seen on a CI runner, so that only a hang waits this long."""
+_MODULE = 'pydantic_ai_harness.opensandbox_sandbox._backend'
 
 
 def _create(server: FakeOpenSandbox, working_dir: str, **kwargs: Any) -> OpenSandboxBackend:
@@ -72,6 +73,10 @@ class TestConstruction:
             ({'ref': WorkspaceRef(provider='docker', id='x')}, "expected 'opensandbox'"),
             ({'image': 'i', 'working_dir': 'relative'}, 'working_dir must be an absolute path'),
             ({'image': 'i', 'sandbox_timeout': 0}, 'sandbox_timeout must be an integer of at least 1'),
+            (
+                {'image': 'i', 'network_policy': NetworkPolicy(), 'allow_internet_access': False},
+                'pass `network_policy` or `allow_internet_access=False`, not both',
+            ),
         ],
     )
     def test_invalid_arguments_are_refused(self, kwargs: dict[str, object], message: str) -> None:
@@ -132,7 +137,10 @@ class TestCommands:
         with pytest.raises(WorkspaceError, match='could not run the command'):
             await _create(server, working_dir).run(['sh', '-c', 'kill -KILL $PPID'])
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason='root ignores directory permissions')
+    @pytest.mark.skipif(
+        os.name == 'nt' or getattr(os, 'geteuid', lambda: 1)() == 0,
+        reason='root ignores directory permissions, and Windows does not enforce POSIX file modes',
+    )
     async def test_a_wrapper_that_cannot_record_its_pid_says_why(
         self, server: FakeOpenSandbox, working_dir: str
     ) -> None:
@@ -165,6 +173,39 @@ class TestNetworkPolicy:
         await _create(server, working_dir, **settings).working_dir()
         [sandbox] = server.sandboxes.values()
         assert sandbox.network_policy == expected
+        assert sandbox.credential_proxy is None
+        assert sandbox.volumes is None
+
+    async def test_creation_options_pass_through(self, server: FakeOpenSandbox, working_dir: str) -> None:
+        network_policy = NetworkPolicy(
+            defaultAction='deny', egress=[NetworkRule(action='allow', target='api.github.com')]
+        )
+        backend = _create(
+            server,
+            working_dir,
+            network_policy=network_policy,
+            credential_proxy=CredentialProxyConfig(enabled=True),
+            volumes=[Volume(name='workspace', pvc=PVC(claimName='project-42'), mountPath='/workspace')],
+        )
+        await backend.working_dir()
+        [sandbox] = server.sandboxes.values()
+        assert sandbox.network_policy == network_policy.model_dump(by_alias=True, exclude_none=True)
+        assert sandbox.credential_proxy == {'enabled': True}
+        assert sandbox.volumes == [
+            {
+                'name': 'workspace',
+                'mountPath': '/workspace',
+                'pvc': {
+                    'claimName': 'project-42',
+                    'createIfNotExists': True,
+                    'deleteOnSandboxTermination': False,
+                    'storageClass': None,
+                    'storage': None,
+                    'accessModes': None,
+                },
+                'readOnly': False,
+            }
+        ]
 
 
 class TestSecureAccess:
@@ -603,6 +644,27 @@ class TestTransport:
             assert server.closed_transports < server.opened_transports
             release.touch()
         assert server.closed_transports == server.opened_transports
+
+    async def test_a_close_deferred_by_an_operation_applies_once(
+        self, server: FakeOpenSandbox, owned_connection: ConnectionConfig, working_dir: str
+    ) -> None:
+        """Not a VCR test: the deferral depends on an operation in flight, which the fake server holds open."""
+        backend = OpenSandboxBackend(image='fake-image', connection=owned_connection, working_dir=working_dir)
+        started, release = Path(working_dir, 'started'), Path(working_dir, 'release')
+        script = f'touch {started}; while [ ! -e {release} ]; do sleep 0.01; done'
+        async with anyio.create_task_group() as group:
+            group.start_soon(backend.run, ['sh', '-c', script])
+            await _wait_for(started)
+            await backend.aclose()
+            release.touch()
+        assert server.closed_transports == server.opened_transports
+        assert backend.ref is not None
+        server.requests.clear()
+        await backend.run(['true'])
+        await backend.run(['true'])
+        assert server.requests.count(f'GET /v1/sandboxes/{backend.ref.id}') == 1
+        assert server.opened_transports == server.closed_transports + 1
+        await backend.aclose()
 
 
 class TestDestroy:

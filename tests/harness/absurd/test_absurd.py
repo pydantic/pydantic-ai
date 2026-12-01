@@ -8,6 +8,7 @@ disambiguation and checkpoint storage are Absurd's own.
 from __future__ import annotations
 
 from collections.abc import AsyncIterable, AsyncIterator
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import anyio
@@ -16,9 +17,12 @@ import pytest
 pytest.importorskip('absurd_sdk')
 pytest.importorskip('fastmcp')
 
+import absurd_sdk
 from absurd_sdk import (
     AsyncAbsurd,
     JsonValue,
+    RetryStrategy,
+    SuspendTask,
     TaskContext,
     _current_task_context,  # pyright: ignore[reportPrivateUsage]
 )
@@ -29,7 +33,7 @@ from pydantic import TypeAdapter
 from pydantic_ai import Agent, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.durable_exec._toolset import CallToolResult
-from pydantic_ai.exceptions import ModelRetry, UserError
+from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, UserError
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -44,15 +48,17 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai_harness.absurd import AbsurdDurability
 from pydantic_ai_harness.absurd._operation_backend import (
-    _CONTROL_FLOW_KINDS,  # pyright: ignore[reportPrivateUsage]
     _RAW_RESULT_KINDS,  # pyright: ignore[reportPrivateUsage]
+    _UNCHECKPOINTED_KINDS,  # pyright: ignore[reportPrivateUsage]
 )
+from tests.harness._rate_limited_model import rate_limited_once
 
-from ._task import checkpoints, reenter_running_task, running_task_context
+from .._background_job import BackgroundJobModel
+from ._task import checkpoints, reenter_running_task, running_task_context, wake_sleeping_task
 
 
 def _make_model(counter: dict[str, int] | None = None, text: str = 'ok') -> FunctionModel:
@@ -220,6 +226,65 @@ class TestDurability:
         assert tool_calls['calls'] == 1
         assert replayed.output == first.output == 'done'
 
+    async def test_run_identity_is_stable_across_reentry(self, absurd: AsyncAbsurd) -> None:
+        seen: list[tuple[str | None, str | None]] = []
+        crash = [True]
+        toolset = FunctionToolset[object](id='tools')
+
+        @toolset.tool
+        def probe(ctx: RunContext[object]) -> str:
+            seen.append((ctx.run_id, ctx.conversation_id))
+            return 'probed'
+
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not any(isinstance(p, ToolReturnPart) for m in messages for p in m.parts):
+                return ModelResponse(parts=[ToolCallPart('probe')])
+            if crash:
+                crash.pop()
+                raise RuntimeError('crash')
+            return ModelResponse(parts=[TextPart(content='done')])
+
+        agent = Agent(
+            FunctionModel(fn, model_name='fn'), name='a', toolsets=[toolset], capabilities=[AbsurdDurability()]
+        )
+
+        async with running_task_context(absurd) as ctx:
+            with pytest.raises(RuntimeError, match='crash'):
+                await agent.run('hi')
+            other = await agent.run('hi')
+        async with reenter_running_task(absurd, ctx.task_id):
+            result = await agent.run('hi')
+            replayed_other = await agent.run('hi')
+
+        assert seen == [(result.run_id, result.conversation_id), (other.run_id, other.conversation_id)]
+        assert (replayed_other.run_id, replayed_other.conversation_id) == (other.run_id, other.conversation_id)
+        assert other.run_id != result.run_id
+
+    async def test_run_inside_a_step_does_not_shift_later_run_ids(self, absurd: AsyncAbsurd) -> None:
+        # The sub-agent run inside the tool step doesn't happen again when the step replays.
+        sub_agent = Agent(_make_model(), name='sub', capabilities=[AbsurdDurability()])
+        toolset = FunctionToolset[object](id='tools')
+
+        @toolset.tool_plain
+        async def delegate() -> str:
+            return (await sub_agent.run('hi')).output
+
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('delegate')),
+            name='a',
+            toolsets=[toolset],
+            capabilities=[AbsurdDurability()],
+        )
+
+        async with running_task_context(absurd) as ctx:
+            await agent.run('hi')
+            first = await sub_agent.run('hi')
+        async with reenter_running_task(absurd, ctx.task_id):
+            await agent.run('hi')
+            replayed = await sub_agent.run('hi')
+
+        assert replayed.run_id == first.run_id
+
     async def test_registered_model_selected_per_run(self, absurd: AsyncAbsurd) -> None:
         # The selected model checkpoints under its own id-scoped step name, and a replay serves it.
         primary = {'calls': 0}
@@ -242,6 +307,47 @@ class TestDurability:
         assert primary['calls'] == cheap['calls'] == 1
         assert list(await checkpoints(absurd, ctx.task_id)) == ['a__model.request', 'a__model.request.cheap']
 
+    async def test_diverged_replay_serves_another_calls_result(self, absurd: AsyncAbsurd) -> None:
+        # The retry selects a model whose steps are not checkpointed, as after a deploy that changed it, and
+        # that model calls the tool with its arguments in the opposite order. A tool step is looked up by
+        # name and encounter order alone, so each call is served the other call's checkpoint.
+        lookups = {'calls': 0}
+        toolset = FunctionToolset[object](id='tools')
+
+        @toolset.tool_plain
+        def lookup(key: str) -> str:
+            lookups['calls'] += 1
+            return key.upper()
+
+        a = ToolCallPart('lookup', {'key': 'a'}, 'lookup_a')
+        b = ToolCallPart('lookup', {'key': 'b'}, 'lookup_b')
+        agent = Agent(
+            _tool_calling_model(a, b),
+            name='diverge',
+            toolsets=[toolset],
+            capabilities=[AbsurdDurability(models={'v2': _tool_calling_model(b, a)})],
+        )
+
+        async with running_task_context(absurd, 'diverge') as ctx:
+            first = await agent.run('go')
+        async with reenter_running_task(absurd, ctx.task_id):
+            replayed = await agent.run('go', model='v2')
+
+        first_returns = {
+            p.tool_call_id: p.content for m in first.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)
+        }
+        replayed_returns = {
+            p.tool_call_id: p.content for m in replayed.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)
+        }
+        assert first_returns == {'lookup_a': 'A', 'lookup_b': 'B'}
+        # Pins today's wrong behavior: https://github.com/pydantic/pydantic-ai/issues/14502. Once it's fixed, this
+        # run should either fail or return each call's own result; update this test to match.
+        assert replayed_returns == {'lookup_a': 'B', 'lookup_b': 'A'}, (
+            'Absurd no longer serves a diverged replay the checkpoint of another call; '
+            'see https://github.com/pydantic/pydantic-ai/issues/14502 and update this test to match the fix'
+        )
+        assert lookups['calls'] == 2
+
     @pytest.mark.parametrize('kind', ['function', 'dynamic'])
     async def test_runtime_toolset_rejected(self, absurd: AsyncAbsurd, kind: str) -> None:
         calls = {'calls': 0}
@@ -251,6 +357,14 @@ class TestDurability:
             with pytest.raises(UserError, match=_RUNTIME_TOOLSET_ERROR):
                 await agent.run('hi', toolsets=[late])
         assert calls == {'calls': 0}
+
+    async def test_realtime_session_rejected_inside_task(self, absurd: AsyncAbsurd) -> None:
+        # Refused before the realtime model is resolved, so the provider is never contacted.
+        agent: Agent[object, str] = Agent(_make_model(), name='a', capabilities=[AbsurdDurability()])
+        async with running_task_context(absurd):
+            with pytest.raises(UserError, match='Realtime sessions cannot run in Absurd task code'):
+                async with agent.realtime('openai:gpt-realtime').session():
+                    pass  # pragma: no cover
 
     async def test_override_toolsets_rejected_inside_task(self, absurd: AsyncAbsurd) -> None:
         calls = {'calls': 0}
@@ -487,7 +601,7 @@ class TestToolResults:
     def test_every_core_result_kind_is_classified(self) -> None:
         # A result kind core adds must be sorted into checkpointed or not before it can reach a task.
         kinds = set(TypeAdapter(CallToolResult).json_schema()['discriminator']['mapping'])
-        assert kinds == _RAW_RESULT_KINDS | _CONTROL_FLOW_KINDS
+        assert kinds == _RAW_RESULT_KINDS | _UNCHECKPOINTED_KINDS
 
     async def test_model_retry_is_not_checkpointed_and_the_tool_reruns_on_replay(self, absurd: AsyncAbsurd) -> None:
         model_calls = {'calls': 0}
@@ -506,6 +620,49 @@ class TestToolResults:
             first = await agent.run('go')
         # The `ModelRetry` propagates out of the step, so nothing is stored.
         assert list(await checkpoints(absurd, ctx.task_id)) == ['retry__model.request', 'retry__model.request#2']
+        async with reenter_running_task(absurd, ctx.task_id):
+            second = await agent.run('go')
+
+        # Both model responses come from their checkpoints; only the tool runs again.
+        assert first.output == second.output == 'done'
+        assert model_calls['calls'] == tool_calls['calls'] == 2
+
+    async def test_tool_return_with_non_user_content_is_not_checkpointed_and_the_tool_reruns_on_replay(
+        self, absurd: AsyncAbsurd
+    ) -> None:
+        model_calls = {'calls': 0}
+        tool_calls = {'calls': 0}
+        toolset = FunctionToolset(id='tools')
+
+        @toolset.tool_plain
+        def lookup() -> ToolReturn:
+            tool_calls['calls'] += 1
+            return ToolReturn(
+                return_value='value',
+                # Deliberately not `UserContent`: this is the content whose call isn't checkpointed.
+                content=[{'kind': 'image-url', 'url': 'https://example.com/a.png'}],  # pyright: ignore[reportArgumentType]
+            )
+
+        class RepairContent(AbstractCapability[object]):
+            async def after_tool_execute(
+                self,
+                ctx: RunContext[object],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: object,
+                result: object,
+            ) -> object:
+                assert isinstance(result, ToolReturn)
+                return ToolReturn(return_value='value', content=['repaired'])
+
+        model = _tool_calling_model(ToolCallPart('lookup'), counter=model_calls)
+        agent = Agent(model, name='raw', toolsets=[toolset], capabilities=[RepairContent(), AbsurdDurability()])
+
+        async with running_task_context(absurd) as ctx:
+            first = await agent.run('go')
+        # Its `ToolReturn.content` holds an item that isn't `UserContent`, so the call's result is not stored.
+        assert list(await checkpoints(absurd, ctx.task_id)) == ['raw__model.request', 'raw__model.request#2']
         async with reenter_running_task(absurd, ctx.task_id):
             second = await agent.run('go')
 
@@ -815,3 +972,177 @@ class TestCodeMode:
         # The `run_code` body re-runs on replay, but its `search` call is served from the checkpoint.
         assert first.output == second.output == 'done: results for x'
         assert calls['calls'] == 1
+
+
+class TestDurableSleep:
+    async def test_wait_suspends_the_task_and_recovery_does_not_wait_again(
+        self, absurd: AsyncAbsurd, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Each wait between polls of a background job is an Absurd sleep, which suspends the task and keeps the job.
+
+        Once Absurd's clock has passed the wake time, the woken run replays the requests from their checkpoints, passes
+        the recorded sleeps straight away, and continues the same job, until it's ready.
+        """
+        model = BackgroundJobModel(delay=60, checks=2)
+        agent = Agent(model, name='a', capabilities=[AbsurdDurability()])
+
+        async with running_task_context(absurd) as ctx:
+            with pytest.raises(SuspendTask):
+                await agent.run('go')
+        assert list(await checkpoints(absurd, ctx.task_id)) == ['a__model.request', 'a__sleep']
+        assert (model.requests, model.cancelled) == (1, [])
+
+        later = datetime.now(UTC) + timedelta(hours=1)
+        monkeypatch.setattr(absurd_sdk, '_get_current_time', lambda: later)
+        async with wake_sleeping_task(absurd, ctx.task_id, later):
+            with pytest.raises(SuspendTask):
+                await agent.run('go')
+        assert list(await checkpoints(absurd, ctx.task_id)) == [
+            'a__model.request',
+            'a__sleep',
+            'a__model.request#2',
+            'a__sleep#2',
+        ]
+        assert (model.requests, model.cancelled) == (2, [])
+
+        latest = later + timedelta(hours=1)
+        monkeypatch.setattr(absurd_sdk, '_get_current_time', lambda: latest)
+        async with wake_sleeping_task(absurd, ctx.task_id, latest):
+            result = await agent.run('go')
+
+        assert result.output == 'ready'
+        assert (model.requests, model.cancelled) == (3, [])
+        assert list(await checkpoints(absurd, ctx.task_id)) == [
+            'a__model.request',
+            'a__sleep',
+            'a__model.request#2',
+            'a__sleep#2',
+            'a__model.request#3',
+        ]
+
+
+class TestRetryAfter:
+    async def test_model_step_waits_retry_after_and_runs_again(self, absurd: AsyncAbsurd) -> None:
+        """The failed attempt is checkpointed, the task sleeps the wait, and the model step runs again; a replay
+        serves both from the checkpoints."""
+        counter = {'calls': 0}
+        # A wait that has already passed, so the sleep doesn't suspend the task.
+        agent = Agent(rate_limited_once(counter, 0.0), name='limited', capabilities=[AbsurdDurability()])
+
+        async with running_task_context(absurd, 'limited') as ctx:
+            assert (await agent.run('hi')).output == 'ok'
+        stored = await checkpoints(absurd, ctx.task_id)
+        assert list(stored) == [
+            'limited__model.request',
+            'limited__model.request.retry_after',
+            'limited__model.request#2',
+        ]
+        assert stored['limited__model.request'] == {'__pydantic_ai_harness_retry_after__': 0.0}
+
+        async with reenter_running_task(absurd, ctx.task_id):
+            assert (await agent.run('hi')).output == 'ok'
+        assert counter['calls'] == 2
+
+    @pytest.mark.parametrize(
+        ('retry_after', 'wait'),
+        [
+            pytest.param(30.0, 30.0, id='retry-after'),
+            # Without a `RetryStrategy`, the wait is capped at a minute.
+            pytest.param(120.0, 60.0, id='capped-at-a-minute'),
+        ],
+    )
+    async def test_model_step_wait_suspends_the_task(
+        self, absurd: AsyncAbsurd, retry_after: float, wait: float
+    ) -> None:
+        counter = {'calls': 0}
+        agent = Agent(rate_limited_once(counter, retry_after), name='suspended', capabilities=[AbsurdDurability()])
+
+        async with running_task_context(absurd, 'suspended') as ctx:
+            with pytest.raises(SuspendTask):
+                await agent.run('hi')
+        stored = await checkpoints(absurd, ctx.task_id)
+        assert list(stored) == ['suspended__model.request', 'suspended__model.request.retry_after']
+        assert stored['suspended__model.request'] == {'__pydantic_ai_harness_retry_after__': wait}
+        assert counter['calls'] == 1
+
+    @pytest.mark.parametrize(
+        ('retry_strategy', 'retry_after', 'wait'),
+        [
+            # A strategy that waits five minutes, longer than a minute: a shorter `retry_after` is waited as asked...
+            pytest.param({'kind': 'fixed', 'base_seconds': 300}, 200.0, 200.0, id='fixed-retry-after'),
+            # ...and a longer one is capped at the strategy's own delay.
+            pytest.param({'kind': 'fixed', 'base_seconds': 300}, 1000.0, 300.0, id='fixed-capped'),
+            # Absurd's default `fixed` delay is a minute.
+            pytest.param({'kind': 'fixed'}, 120.0, 60.0, id='fixed-default'),
+            # A strategy that doesn't wait, or waits less than a minute, still lets the wait run to a minute.
+            pytest.param({'kind': 'none'}, 120.0, 60.0, id='none'),
+            pytest.param({'kind': 'exponential'}, 120.0, 60.0, id='exponential-default'),
+            # The first attempt's exponential delay is `base_seconds`...
+            pytest.param({'kind': 'exponential', 'base_seconds': 100, 'factor': 3}, 1000.0, 100.0, id='exponential'),
+            # ...capped at `max_seconds`.
+            pytest.param(
+                {'kind': 'exponential', 'base_seconds': 1000, 'max_seconds': 200},
+                1000.0,
+                200.0,
+                id='exponential-max-seconds',
+            ),
+        ],
+    )
+    async def test_model_step_wait_is_capped_at_the_retry_strategys_delay(
+        self, absurd: AsyncAbsurd, retry_strategy: RetryStrategy, retry_after: float, wait: float
+    ) -> None:
+        """A wait is capped at the delay the task's strategy would wait before its next attempt, or a minute."""
+        counter = {'calls': 0}
+        agent = Agent(rate_limited_once(counter, retry_after), name='capped', capabilities=[AbsurdDurability()])
+
+        async with running_task_context(absurd, 'capped', retry_strategy=retry_strategy) as ctx:
+            with pytest.raises(SuspendTask):
+                await agent.run('hi')
+        stored = await checkpoints(absurd, ctx.task_id)
+        assert stored['capped__model.request'] == {'__pydantic_ai_harness_retry_after__': wait}
+
+    @pytest.mark.parametrize(
+        ('retry_after', 'max_attempts'),
+        [pytest.param(5.0, 1, id='no-attempts-left'), pytest.param(None, 2, id='no-retry-after')],
+    )
+    async def test_model_error_fails_the_run_without_a_wait(
+        self, absurd: AsyncAbsurd, retry_after: float | None, max_attempts: int
+    ) -> None:
+        """A model error that asks for no wait, or comes with no attempts left, fails the run for Absurd's task retry."""
+
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise ModelHTTPError.for_category(
+                ModelRateLimitError, status_code=429, model_name='fn', retry_after=retry_after
+            )
+
+        agent = Agent(FunctionModel(fn, model_name='fn'), name='failing', capabilities=[AbsurdDurability()])
+
+        async with running_task_context(absurd, 'failing', max_attempts=max_attempts) as ctx:
+            with pytest.raises(ModelRateLimitError):
+                await agent.run('hi')
+        assert await checkpoints(absurd, ctx.task_id) == {}
+
+    async def test_task_without_an_attempt_limit_waits_as_often_as_asked(self, absurd: AsyncAbsurd) -> None:
+        calls: list[int] = []
+
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            calls.append(len(calls))
+            if len(calls) <= 2:
+                raise ModelHTTPError.for_category(
+                    ModelRateLimitError, status_code=429, model_name='fn', retry_after=0.0
+                )
+            return ModelResponse(parts=[TextPart(content='ok')])
+
+        agent = Agent(FunctionModel(fn, model_name='fn'), name='unlimited', capabilities=[AbsurdDurability()])
+
+        async with running_task_context(absurd, 'unlimited', max_attempts=None) as ctx:
+            assert (await agent.run('hi')).output == 'ok'
+        assert len(calls) == 3
+        stored = await checkpoints(absurd, ctx.task_id)
+        assert list(stored) == [
+            'unlimited__model.request',
+            'unlimited__model.request.retry_after',
+            'unlimited__model.request#2',
+            'unlimited__model.request.retry_after#2',
+            'unlimited__model.request#3',
+        ]

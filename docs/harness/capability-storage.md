@@ -52,8 +52,10 @@ Spills in the storage workspace are outside the model's file tools, so the model
 on the same machine as a local storage directory can still read it. A run with `CapabilityStorage`
 can spill even when it has no workspace of its own or its workspace is read-only.
 
-A store passed to a capability explicitly takes precedence: `ToolOutputLimits(store=LocalFileStore())`
-or `ToolOutputLimits(store=WorkspaceStore(workspace=...))` keeps writing where that store points.
+A store passed to a capability explicitly takes precedence:
+`ToolOutputLimits(store=LocalFileOverflowStore())` or
+`ToolOutputLimits(store=WorkspaceOverflowStore(workspace=...))` keeps writing where that store
+points.
 
 ## One location per tenant
 

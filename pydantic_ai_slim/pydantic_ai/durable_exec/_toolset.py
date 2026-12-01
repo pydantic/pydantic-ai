@@ -3,8 +3,8 @@ from __future__ import annotations
 import copy
 import functools
 import inspect
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
+from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import (
     TYPE_CHECKING,
@@ -27,6 +27,7 @@ from pydantic_core import PydanticCustomError, PydanticSerializationError, to_js
 from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai._agent_graph import build_validation_context
 from pydantic_ai._cancel import RunCancellation
+from pydantic_ai._compaction_requests import CompactionRequests, RequestedCompaction
 from pydantic_ai._enqueue import EnqueueGuard
 from pydantic_ai._run_context import ToolNamePath, with_tool_name_path, without_tool_name_path
 from pydantic_ai._utils import is_str_dict
@@ -39,8 +40,20 @@ from pydantic_ai.exceptions import (
     ToolFailed,
     UserError,
 )
-from pydantic_ai.messages import InstructionPart, ToolReturn, ToolReturnContent, _RecordsContentFiles  # pyright: ignore[reportPrivateUsage]
-from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai.messages import (
+    _USER_CONTENT_TYPES,  # pyright: ignore[reportPrivateUsage]
+    InstructionPart,
+    ToolReturn,
+    ToolReturnContent,
+    UserContent,
+    _RecordsContentFiles,  # pyright: ignore[reportPrivateUsage]
+)
+from pydantic_ai.tools import (
+    AgentDepsT,
+    RunContext,
+    ToolDefinition,
+    _without_toolset_sequential_defer_loading,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 from pydantic_ai.toolsets.function import FunctionToolsetTool
@@ -48,6 +61,7 @@ from pydantic_ai.toolsets.function import FunctionToolsetTool
 from ._operation import ToolsetCallToolParams
 
 if TYPE_CHECKING:
+    from pydantic_ai._function_schema import FunctionSchema
     from pydantic_ai.agent.abstract import AbstractAgent
     from pydantic_ai.mcp import MCPToolset
 
@@ -151,15 +165,18 @@ class RunHeldToolset(Generic[AgentDepsT]):
     A toolset attached to the agent is the same object in the container and in the unit, so the run
     holds that toolset itself. A [`DynamicToolset`][pydantic_ai.toolsets.DynamicToolset] built with
     `per_run_step=False` is resolved once by the run, which then holds what it resolved: resolving is
-    not connecting — an `MCPToolset` opens nothing until it is entered — but the factory is arbitrary
-    user code that runs in the durable container rather than in a unit, so I/O inside it is not
-    checkpointed and re-runs when the container replays. Like the capability factories that have
-    always run there, it has to be deterministic given the run's dependencies and leave its I/O to
-    the units — which is what the engine docs tell users.
+    not connecting — an `MCPToolset` opens nothing until it is entered — but the factory, and the
+    `for_run` of the toolset it returns, are arbitrary user code that runs in the durable container
+    rather than in a unit, so I/O inside them is not checkpointed and re-runs when the container
+    replays. Like the capability factories that have always run there, they have to be deterministic
+    given the run's dependencies and leave their I/O to the units — which is what the engine docs
+    tell users.
 
     Only used where the durable unit runs in the same process as the container. Engines that
     serialize the run context across the boundary never see one and each unit enters its own, as
-    they always have.
+    they always have. A dynamic toolset is held only when its operations use the default
+    [`ParameterTransports`][pydantic_ai.durable_exec.ParameterTransports] transports, which hand each
+    unit the run's own context.
     """
 
     def __init__(self, id: str, toolset: AbstractToolset[AgentDepsT]):
@@ -167,6 +184,7 @@ class RunHeldToolset(Generic[AgentDepsT]):
         """The toolset `id` a durable unit looks it up by."""
         self.toolset = toolset
         self._entered = False
+        self._step: tuple[int, AbstractToolset[AgentDepsT]] | None = None
 
     @functools.cached_property
     def _lock(self) -> anyio.Lock:
@@ -184,6 +202,20 @@ class RunHeldToolset(Generic[AgentDepsT]):
                 self._entered = True
             return self.toolset
 
+    async def stepped(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
+        """Return the toolset the run holds, entered and prepared for `ctx`'s run step.
+
+        The first unit of a step prepares it, from what the previous step prepared, and the step's other
+        units reuse that: a non-durable run prepares its toolsets once per step, and parallel tool-call
+        units must not prepare one shared toolset over each other's preparation.
+        """
+        toolset = await self.entered()
+        async with self._lock:
+            if self._step is None or self._step[0] != ctx.run_step:
+                previous = toolset if self._step is None else self._step[1]
+                self._step = (ctx.run_step, await previous.for_run_step(ctx))
+            return self._step[1]
+
     async def aclose(self, *args: Any) -> None:
         """Exit the toolset at the end of the run, if any unit entered it.
 
@@ -194,6 +226,7 @@ class RunHeldToolset(Generic[AgentDepsT]):
         async with self._lock:
             if self._entered:
                 self._entered = False
+                self._step = None
                 await self.toolset.__aexit__(*args)
 
 
@@ -228,14 +261,25 @@ async def toolset_for_unit(
         yield run_toolset
 
 
+@asynccontextmanager
+async def stepped_toolset_for_unit(
+    toolset: AbstractToolset[AgentDepsT], ctx: RunContext[AgentDepsT]
+) -> AsyncGenerator[AbstractToolset[AgentDepsT]]:
+    """Yield the toolset to run one durable unit against, prepared for the unit's run step."""
+    if (held := _run_held_toolset(toolset, ctx)) is not None:
+        yield await held.stepped(ctx)
+        return
+    async with toolset_for_unit(toolset, ctx) as run_toolset:
+        yield await run_toolset.for_run_step(ctx)
+
+
 async def get_dynamic_tools(toolset: AbstractToolset[AgentDepsT], ctx: RunContext[AgentDepsT]) -> DynamicToolsResult:
     """Resolve a dynamic toolset and collect its tools and instructions in a single entry.
 
     Falls back to resolving the toolset for this unit alone when the run's own resolved toolset
     isn't reachable, so replay/recovery in a fresh process stays deterministic.
     """
-    async with toolset_for_unit(toolset, ctx) as run_toolset:
-        run_toolset = await run_toolset.for_run_step(ctx)
+    async with stepped_toolset_for_unit(toolset, ctx) as run_toolset:
         tools = await run_toolset.get_tools(ctx)
         instructions = await run_toolset.get_instructions(without_tool_name_path(ctx))
         return DynamicToolsResult(
@@ -294,8 +338,7 @@ async def call_dynamic_tool(
     The args were only parsed (not validated) on the workflow/flow side, where the real tool
     isn't available; validation happens here against the resolved tool's own validator.
     """
-    async with toolset_for_unit(toolset, ctx) as run_toolset:
-        run_toolset = await run_toolset.for_run_step(ctx)
+    async with stepped_toolset_for_unit(toolset, ctx) as run_toolset:
         tool = await _dynamic_tool(toolset, run_toolset, name, tool_def, ctx)
         tool_ctx = without_tool_name_path(ctx)
         args = tool.args_validator.validate_python(tool_args, context=unit_validation_context(tool_ctx))
@@ -311,8 +354,7 @@ async def validate_dynamic_tool_args(
     tool_def: ToolDefinition | None = None,
 ) -> None:
     """Resolve a dynamic toolset and validate arguments against its real tool."""
-    async with toolset_for_unit(toolset, ctx) as run_toolset:
-        run_toolset = await run_toolset.for_run_step(ctx)
+    async with stepped_toolset_for_unit(toolset, ctx) as run_toolset:
         tool = await _dynamic_tool(toolset, run_toolset, name, tool_def, ctx)
         await validate_tool_args(tool, tool_args, without_tool_name_path(ctx))
 
@@ -434,6 +476,84 @@ class _ToolContentResult(_RecordsContentFiles):
     kind: Literal['tool_content_result'] = 'tool_content_result'
 
 
+@dataclass
+class _RawContentItem:
+    """A `ToolReturn.content` item that isn't `UserContent`, kept as the tool returned it."""
+
+    value: Any
+    _: KW_ONLY
+    kind: Literal['raw_content_item'] = 'raw_content_item'
+
+
+def _content_item_discriminator(value: Any) -> str:
+    if isinstance(value, _RawContentItem) or (is_str_dict(value) and value.get('kind') == 'raw_content_item'):
+        return 'raw'
+    return 'content'
+
+
+_ContentItem = Annotated[
+    Annotated[UserContent, Tag('content')] | Annotated[_RawContentItem, Tag('raw')],
+    Discriminator(_content_item_discriminator),
+]
+
+
+@dataclass
+class _ToolReturnWithRawContentResult(_RecordsContentFiles):
+    """The fields of a `ToolReturn` whose `content` holds items that aren't `UserContent`."""
+
+    # As on `ToolReturn`: only files in `return_value` may rebuild a file-shaped mapping there, not ones in
+    # `content` or `metadata`.
+    _content_field: ClassVar[str] = 'return_value'
+
+    return_value: ToolReturnContent
+    _: KW_ONLY
+    content: list[_ContentItem]
+    metadata: Any = None
+    tools: list[str] | None = None
+
+
+@dataclass
+class _ToolReturnWithRawContent(_RecordsContentFiles):
+    # Emitted only for a `ToolReturn` whose `content` holds an item that isn't `UserContent`. Loading
+    # `ToolReturn.content` validates each item as `UserContent`, which would turn a dict shaped like a file
+    # part into that part; this keeps such items as the tool returned them, so the run sees the same
+    # `content` as a plain run: rejected, unless a tool-execution hook repairs it. Workers predating this
+    # variant can't decode it, so they can't replay or resume a run that recorded it; every other result
+    # keeps its existing shape.
+    _content_field: ClassVar[str] = 'result'
+
+    result: _ToolReturnWithRawContentResult
+    _: KW_ONLY
+    kind: Literal['tool_return_with_raw_content'] = 'tool_return_with_raw_content'
+
+
+def _record_tool_return(result: ToolReturn[Any]) -> _ToolReturn | _ToolReturnWithRawContent:
+    content = result.content
+    if (
+        isinstance(content, str)
+        or not isinstance(content, Sequence)
+        or all(isinstance(item, _USER_CONTENT_TYPES) for item in content)
+    ):
+        return _ToolReturn(result=result)
+    return _ToolReturnWithRawContent(
+        result=_ToolReturnWithRawContentResult(
+            return_value=result.return_value,
+            content=[item if isinstance(item, _USER_CONTENT_TYPES) else _RawContentItem(item) for item in content],
+            metadata=result.metadata,
+            tools=result.tools,
+        )
+    )
+
+
+def _tool_return_with_raw_content(result: _ToolReturnWithRawContentResult) -> ToolReturn[Any]:
+    return ToolReturn(
+        result.return_value,
+        content=[item.value if isinstance(item, _RawContentItem) else item for item in result.content],
+        metadata=result.metadata,
+        tools=result.tools,
+    )
+
+
 CallToolResult = Annotated[
     _ApprovalRequired
     | _CallDeferred
@@ -441,6 +561,7 @@ CallToolResult = Annotated[
     | _ValidationError
     | _ToolReturn
     | _ToolContentResult
+    | _ToolReturnWithRawContent
     | _ToolFailed
     | _RunCancelled,
     Discriminator('kind'),
@@ -456,6 +577,8 @@ private. Payloads journaled by earlier versions stay loadable.
 async def wrap_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:
     try:
         result = await coro
+        if isinstance(result, ToolReturn):
+            return _record_tool_return(cast(ToolReturn[Any], result))
         if is_str_dict(result) and result.get('kind') == 'tool-return':
             return _ToolContentResult(result=result)
         return _ToolReturn(result=result)
@@ -487,6 +610,8 @@ async def wrap_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:
 def unwrap_tool_call_result(result: CallToolResult) -> Any:
     if isinstance(result, _ToolReturn | _ToolContentResult):
         return result.result
+    if isinstance(result, _ToolReturnWithRawContent):
+        return _tool_return_with_raw_content(result.result)
     if isinstance(result, _ApprovalRequired):
         raise ApprovalRequired(metadata=result.metadata)
     if isinstance(result, _CallDeferred):
@@ -544,14 +669,46 @@ def revalidate_function_args(
     toolset: FunctionToolset[Any], tool: ToolsetTool[Any], tool_args: dict[str, Any], *, context: Any = None
 ) -> dict[str, Any]:
     """Validate a function tool's already-validated arguments again after they crossed a durable boundary as JSON."""
+    if (function_schema := _validating_function_schema(toolset, tool)) is not None:
+        return function_schema.revalidate(tool_args, context=context)
+    return tool.args_validator.validate_python(tool_args, context=context)
+
+
+def dump_json_function_args(
+    toolset: FunctionToolset[Any],
+    tool: ToolsetTool[Any],
+    tool_args: dict[str, Any],
+    *,
+    by_alias: bool | None,
+    round_trip: bool = False,
+) -> dict[str, Any]:
+    """Prepare a function tool's validated arguments to cross a durable boundary as JSON.
+
+    A validated `Json` value is the parsed value, which the tool's schema rejects when
+    `revalidate_function_args` validates it again. So each argument whose parameter takes a `Json`
+    value is dumped by that parameter's schema in JSON mode, with those values as JSON strings again.
+    Pass the `by_alias` and `round_trip` the engine dumps the arguments with, so the rest of the
+    argument dumps as it did. Every other argument is returned as it is, so what the engine journals
+    for it doesn't change.
+    """
+    function_schema = _validating_function_schema(toolset, tool)
+    return (
+        tool_args
+        if function_schema is None
+        else function_schema.dump_json_parameters(tool_args, by_alias=by_alias, round_trip=round_trip)
+    )
+
+
+def _validating_function_schema(toolset: FunctionToolset[Any], tool: ToolsetTool[Any]) -> FunctionSchema | None:
+    """The function schema whose validator produced `tool`'s arguments, if `tool` is one of `toolset`'s functions."""
     if (
         isinstance(tool, FunctionToolsetTool)
         and (source := toolset.tools.get(tool.original_name or tool.tool_def.name)) is not None
         # Only the source's own validator produced arguments in the shape `revalidate` expects.
         and tool.args_validator is source.function_schema.validator
     ):
-        return source.function_schema.revalidate(tool_args, context=context)
-    return tool.args_validator.validate_python(tool_args, context=context)
+        return source.function_schema
+    return None
 
 
 @dataclass
@@ -571,6 +728,30 @@ class DispatchSnapshots:
     active_capability_ids: set[str] = field(repr=False)
     _deferred_capability_ids: set[str] = field(repr=False)
     _tool_names_by_kind: dict[str, str] = field(repr=False)
+
+
+class CompactionRequestGuard(CompactionRequests):
+    """Replaces the run's compaction requests inside a durable unit, where `ctx.request_compaction()` can't be supported.
+
+    Like an enqueue, a request made inside a unit whose recorded result is replayed without re-running its code
+    would be silently dropped on recovery, so it raises an explanatory `UserError` instead.
+    """
+
+    def __init__(self, message: str):
+        super().__init__()
+        self._message = message
+
+    def request(self, requested: RequestedCompaction) -> None:
+        raise UserError(self._message)
+
+
+def compaction_request_not_supported_message(unit_noun: str, container_noun: str) -> str:
+    """The shared `ctx.request_compaction()` error, worded for one engine's durable unit and container."""
+    return (
+        f'`request_compaction` is not supported inside a durable {unit_noun}: the durable runtime replays '
+        f"the {unit_noun}'s recorded result without re-running your code, so the request would be dropped "
+        f'on recovery. Request compaction from a capability hook, which runs in {container_noun}-level code.'
+    )
 
 
 class CancelGuard(RunCancellation):
@@ -601,7 +782,7 @@ def cancel_not_supported_message(unit_noun: str, container_noun: str) -> str:
 
 
 def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_noun: str) -> RunContext[AgentDepsT]:
-    """Return a copy of `ctx` whose `enqueue()` and `cancel()` raise, for user code in a durable unit.
+    """Return a copy of `ctx` whose `enqueue()`, `request_compaction()` and `cancel()` raise, for user code in a durable unit.
 
     Every engine's durable units go through it: on the live context for the in-process engines
     (DBOS steps, Prefect tasks), and on the reconstructed context for Temporal activities and
@@ -613,6 +794,9 @@ def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_
     return replace(
         ctx,
         pending_messages=EnqueueGuard(unit_noun, container_noun),
+        _compaction_requests=CompactionRequestGuard(
+            compaction_request_not_supported_message(unit_noun, container_noun)
+        ),
         _cancellation=CancelGuard(cancel_not_supported_message(unit_noun, container_noun)),
     )
 
@@ -628,6 +812,7 @@ def unwrap_recorded_tool_call_result(result: Any) -> Any:
         result,
         _ToolReturn
         | _ToolContentResult
+        | _ToolReturnWithRawContent
         | _ApprovalRequired
         | _CallDeferred
         | _ModelRetry
@@ -639,6 +824,18 @@ def unwrap_recorded_tool_call_result(result: Any) -> Any:
     return result
 
 
+def opts_out_of_durable_unit(
+    durable: bool | None, metadata: Mapping[str, Any] | None, *, engine_key: str | None
+) -> bool:
+    """Whether a tool's `durable=False` runs it outside the durable unit.
+
+    The engine's own metadata key, when set on the tool, wins over the tool's `durable` field.
+    """
+    if durable is not False:
+        return False
+    return engine_key is None or metadata is None or metadata.get(engine_key) is None
+
+
 def resolve_tool_durable_config(
     tool: ToolsetTool[Any] | None,
     tool_name: str,
@@ -647,7 +844,10 @@ def resolve_tool_durable_config(
     metadata_key: str,
     config_type_label: str,
 ) -> ToolConfig:
-    """Resolve a tool's durable config: tool metadata under `metadata_key` first, then `fallback_config` by name."""
+    """Resolve a tool's durable config from its metadata, or else from `fallback_config` by name.
+
+    Reads the tool's metadata under `metadata_key` first, then the tool's `durable=False`, then `fallback_config`.
+    """
     if tool is not None and tool.tool_def.metadata is not None:
         metadata_config = tool.tool_def.metadata.get(metadata_key)
         if metadata_config is False:
@@ -659,6 +859,10 @@ def resolve_tool_durable_config(
                     f'(`{config_type_label}`) or `False`, got {type(metadata_config).__name__}.'
                 )
             return cast('DurableConfig', metadata_config)
+    if tool is not None and opts_out_of_durable_unit(
+        tool.tool_def.durable, tool.tool_def.metadata, engine_key=metadata_key
+    ):
+        return False
     return fallback_config.get(tool_name, {})
 
 
@@ -769,6 +973,30 @@ class DurableToolsetBase(WrapperToolset[AgentDepsT]):
                 await held.aclose(*args)
 
 
+def holds_tool_instance_defaults(toolset: FunctionToolset[AgentDepsT]) -> bool:
+    """Whether `toolset` holds a `Tool` that a `FunctionToolset` made sequential or deferred."""
+    return any(
+        tool._sequential_from_toolset or tool._defer_loading_from_toolset  # pyright: ignore[reportPrivateUsage]
+        for tool in toolset.tools.values()
+    )
+
+
+@contextmanager
+def listing_tools_before_tool_instance_defaults() -> Generator[None]:
+    """List `Tool` instances without the `sequential` and `defer_loading` a `FunctionToolset` set on them.
+
+    That's how they were listed before `FunctionToolset` applied its `sequential` and `defer_loading` to
+    `Tool` instances, and each tool's `prepare` sees the definition it saw then. A sequential or deferred
+    tool changes which durable operations a workflow runs, so workflows started before then can only
+    continue with these.
+    """
+    token = _without_toolset_sequential_defer_loading.set(True)
+    try:
+        yield
+    finally:
+        _without_toolset_sequential_defer_loading.reset(token)
+
+
 class DurableFunctionToolset(DurableToolsetBase[AgentDepsT]):
     def __init__(
         self,
@@ -782,6 +1010,7 @@ class DurableFunctionToolset(DurableToolsetBase[AgentDepsT]):
         resolve_validation_config: ResolveToolConfig | None = None,
         durable_registrations: list[Any] | None = None,
         durable_config: Mapping[str, Any] | None = None,
+        listing_in_durable_context: Callable[[], AbstractContextManager[None]] = nullcontext,
     ):
         super().__init__(
             wrapped,
@@ -794,11 +1023,13 @@ class DurableFunctionToolset(DurableToolsetBase[AgentDepsT]):
         self._resolve_tool_config = resolve_tool_config
         self._validate_args_operation = validate_args_operation
         self._resolve_validation_config = resolve_validation_config or resolve_tool_config
+        self._listing_in_durable_context = listing_in_durable_context
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        tools = await super().get_tools(ctx)
         if not self._in_durable_context():
-            return tools
+            return await super().get_tools(ctx)
+        with self._listing_in_durable_context():
+            tools = await super().get_tools(ctx)
         return {name: self._tool_with_durable_validation(name, tool) for name, tool in tools.items()}
 
     def _tool_with_durable_validation(self, name: str, tool: ToolsetTool[AgentDepsT]) -> ToolsetTool[AgentDepsT]:
@@ -830,6 +1061,7 @@ class DurableDynamicToolset(DurableToolsetBase[AgentDepsT]):
         call_tool_operation: CallToolOperation,
         resolve_tool_config: ResolveToolConfig,
         lifecycle: Lifecycle,
+        units_share_run_context: bool,
         validate_args_operation: CallToolOperation | None = None,
         resolve_validation_config: ResolveToolConfig | None = None,
         durable_registrations: list[Any] | None = None,
@@ -843,6 +1075,7 @@ class DurableDynamicToolset(DurableToolsetBase[AgentDepsT]):
             durable_config=durable_config,
         )
         self._dynamic_toolset = wrapped
+        self._units_share_run_context = units_share_run_context
         self._get_tools_operation = get_tools_operation
         self._call_tool_operation = call_tool_operation
         self._resolve_tool_config = resolve_tool_config
@@ -865,21 +1098,30 @@ class DurableDynamicToolset(DurableToolsetBase[AgentDepsT]):
         run_copy._run_instructions = None
         run_copy._run_tool_name_path = ()
         run_copy._run_held = None
-        if not self._dynamic_toolset.per_run_step and (toolset_id := self._dynamic_toolset.id) is not None:
+        if (
+            self._units_share_run_context
+            and not self._dynamic_toolset.per_run_step
+            and (toolset_id := self._dynamic_toolset.id) is not None
+        ):
             # `per_run_step=False` is the factory's own statement that one resolution covers the
             # run, so resolve it here like a non-durable run does, leaving entry to the first
-            # durable unit that needs the toolset. This runs the factory in container code, where
-            # it must be deterministic and leave its I/O to the units. A `per_run_step=True`
-            # factory is re-evaluated per unit as before: its `for_run_step` swaps the inner
-            # toolset in place, which parallel tool-call units must not share.
+            # durable unit that needs the toolset. This runs the factory and the `for_run` of the
+            # toolset it returns in container code, where both must be deterministic and leave
+            # their I/O to the units, which use the toolset as `RunHeldToolset.stepped` prepares it
+            # once per run step. Only units handed the run's own `RunContext` can reach what the run
+            # holds; where the engine's transports carry the context to the unit in another form,
+            # every unit resolves its own, so nothing is resolved here. A `per_run_step=True`
+            # factory is re-evaluated per unit as before: its `for_run_step` swaps the inner toolset
+            # in place, which parallel tool-call units must not share.
             run_copy._run_held = RunHeldToolset(toolset_id, await self._dynamic_toolset.for_run(ctx))
         return run_copy
 
     async def for_run_step(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
         # The per-run copy is stable across steps: a `per_run_step=True` factory is re-evaluated
         # inside the durable units, not in workflow/flow code here, and a `per_run_step=False` one
-        # was resolved once in `for_run`. (Outside the durable context this wrapper isn't in the
-        # run's tree at all — `for_run` above replaced it with the resolved toolset.)
+        # was resolved once in `for_run` or is resolved by each unit. (Outside the durable context
+        # this wrapper isn't in the run's tree at all — `for_run` above replaced it with the
+        # resolved toolset.)
         return self
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:

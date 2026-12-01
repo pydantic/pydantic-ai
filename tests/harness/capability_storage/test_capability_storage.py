@@ -13,7 +13,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCall
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness import CapabilityStorage, FileSystem, ToolOutputLimits
-from pydantic_ai_harness.tool_output_limits import READ_TOOL_NAME, Band, Spill, WorkspaceStore
+from pydantic_ai_harness.tool_output_limits import READ_TOOL_NAME, Band, Spill, WorkspaceOverflowStore
 
 PAYLOAD = '\n'.join(f'line {i}' for i in range(500))
 
@@ -153,7 +153,8 @@ class TestCapabilityStorage:
         storage.mkdir()
         spills.mkdir()
         limits = ToolOutputLimits(
-            bands=[Band(over=100, action=Spill())], store=WorkspaceStore(workspace=LocalWorkspaceBackend(spills))
+            bands=[Band(over=100, action=Spill())],
+            store=WorkspaceOverflowStore(workspace=LocalWorkspaceBackend(spills)),
         )
         agent = _agent(CapabilityStorage(LocalWorkspaceBackend(storage)), limits)
 

@@ -41,10 +41,10 @@ import-based engine like this one, so it is not part of the configuration below.
 ```mermaid
 flowchart TB
     accTitle: gh-aw: your Pydantic AI agent as a GitHub Agentic Workflow
-    accDescr: An opened issue triggers the agent job, a container behind an egress firewall, where the pydantic-ai engine starts clai2 and runs your Agent named by PAI_AGENT. The agent reaches the model through the api-proxy, which holds the provider key, and calls MCP gateway tools. Its output goes to the threat detection job, then the add-comment job posts the comment with its own token.
+    accDescr: An opened issue triggers the agent job, a container behind an egress firewall, where the pydantic-ai engine starts Pax and runs your Agent named by PAI_AGENT. The agent reaches the model through the api-proxy, which holds the provider key, and calls MCP gateway tools. Its output goes to the threat detection job, then the add-comment job posts the comment with its own token.
     issue["issue opened"]:::external
     subgraph job["Agent job: container behind egress firewall"]
-        engine["pydantic-ai engine<br/>starts clai2"]:::capability
+        engine["pydantic-ai engine<br/>starts Pax"]:::capability
         agent["your Agent<br/>named by PAI_AGENT"]
     end
     proxy["api-proxy<br/>holds the<br/>provider key"]:::external
@@ -75,7 +75,7 @@ flowchart TB
 - The protected-capture runtime rejects workflows with `evals`, whose secondary engine invocation
   reads `evals.log`. Omit `evals` when using this engine.
 - The workflow summary is the canonical success/failure report. MCP startup and
-  request-limit errors keep their CLAI 2 diagnostics and nonzero exit status.
+  request-limit errors keep their Pax diagnostics and nonzero exit status.
 - Linux runners. gh-aw's sandbox needs Linux and Docker, so the `macos-*` and `windows-*`
   runner labels are
   [not supported](https://github.github.com/gh-aw/reference/frontmatter/).
@@ -204,13 +204,13 @@ def label_catalog() -> list[str]:
 - **`label_catalog` is an ordinary [function tool](../tools.md).** It is
   here to show that repository code is importable and that the agent's own tools work
   alongside the MCP tools gh-aw supplies through the engine's dynamic toolset.
-- **No third-party imports.** The engine installs `pydantic-clai2` and
-  `pydantic-ai-harness` at the release the definition's `engine: version:` pins, plus
-  `pydantic-ai-slim[anthropic,openai,mcp,spec]>=2.59.0`, so `pydantic_ai` is importable
-  without setup of your own. Anything else your agent imports is installed by a
+- **No third-party imports.** The engine installs its runtime, which includes
+  `pydantic-ai-pax`, `pydantic-ai-harness` and `pydantic-ai-slim[anthropic,openai,mcp,spec]`,
+  at the exact versions the definition's hash-locked requirements pin, so `pydantic_ai` is
+  importable without setup of your own. Anything else your agent imports is installed by a
   workflow-level `steps:` block (see [Dependencies](#dependencies)).
 
-The engine resolves and imports the module once, then gives the agent to CLAI 2 with
+The engine resolves and imports the module once, then gives the agent to Pax with
 `-a`, the workflow model with `-m`, and the prompt with `-p`. Module-level work therefore
 runs once. An import error fails the step with its Python traceback.
 
@@ -342,11 +342,21 @@ Post your triage as a single comment on that issue.
 definition reaches you the next time you run `gh aw compile`. To hold a fixed version,
 import a commit SHA that contains `src/pydantic_ai_harness/gh-aw/pydantic.md`, or a release
 tag cut after the harness moved into this repository; older tags do not carry the file and
-return a 404 at compile time. That ref pins the definition. The harness package version
-is pinned separately, by `engine: version:` in the definition, and a workflow's own
-`engine: version:` overrides it. An override has to be 0.59.0 or newer: each harness
-release pins its own `pydantic-ai-slim`, and the definition installs
-`pydantic-ai-slim>=2.59.0` alongside it.
+return a 404 at compile time. That ref pins the definition, and with it the runtime: the
+definition names its
+[`requirements.txt`](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_harness/gh-aw/requirements.txt)
+by content, and installs every package that file pins at its pinned version and hash, so one
+ref installs one set of packages. The file pins `pydantic-ai-harness` and `pydantic-ai-pax`
+at the definition's `engine: version:`.
+
+A workflow's own `engine: version:` overrides the definition's. When it differs from the
+version the requirements pin, the step logs a warning and installs the runtime by name instead:
+`pydantic-ai-harness[coder]` and `pydantic-ai-pax` at the workflow's version,
+`pydantic-ai-slim[anthropic,openai,mcp,spec]>=2.59.0` and `cryptography>=48.0.1` alongside them,
+and their dependencies resolved at run time. `pydantic-ai-pax` brings in Logfire on every run, and
+the step adds the `logfire>=4.39.0` floor when gh-aw supplies an OTLP endpoint. An override has to
+be 0.73.0 or newer: 0.73.0 is the first release of `pydantic-ai-pax`. For a reproducible install
+of another release, import a revision of the definition that pins it instead.
 
 ## Compile and commit
 
@@ -406,12 +416,19 @@ module in your repository named after a package cannot be imported in place of t
 one.
 
 Order matters, and the compiled lock puts these steps in the right place. In the generated
-workflow, `Setup Python` runs before your `steps:`, then the engine's install and agent
-steps. Your install therefore runs against the same interpreter the engine later uses.
+workflow, `Setup Python` runs before your `steps:`, then the engine's install, then any
+`pre-agent-steps:` of your own, then the agent. Your install therefore runs against the same
+interpreter the engine later uses.
+
+The engine installs the versions its requirements pin with `--no-deps`, wheels only, so a
+package your `steps:` installed that those requirements also pin ends at the engine's version.
+Install packages the requirements leave out, or the versions they pin, in `steps:`. To keep a
+different version of a package they pin, install it in the workflow's own `pre-agent-steps:`,
+which run after the engine's install, so that version replaces the engine's.
 
 A step can also end a run that has nothing to do by appending
 `{"type":"noop","message":"..."}` to `$GH_AW_SAFE_OUTPUTS`. The engine reads that file
-before it starts CLAI 2 and exits with status 0 when it finds a `noop`, so no model request
+before it starts Pax and exits with status 0 when it finds a `noop`, so no model request
 is made. gh-aw's
 [cost management reference](https://github.github.com/gh-aw/reference/cost-management/#skip-the-agent-when-it-is-not-needed)
 documents the pattern. When a search query can express the condition, `skip-if-match` or
@@ -614,8 +631,10 @@ event structure, status, or usage.
 
 ### What a working run looks like
 
-The agent step starts `clai2 -a <target> -m <provider:model> -p <prompt>` with the
-generated `Coder` agent or the `PAI_AGENT` target resolved by the engine. The recorder
+The agent step starts `pax -a <target> -m <provider:model> -p <prompt>` with the
+generated `Coder` agent or the `PAI_AGENT` target resolved by the engine. The engine
+starts Pax with `PYTHON_DOTENV_DISABLED=1`, so a `.env` file in the checkout is not
+loaded; set the run's variables with `engine.env`. The recorder
 captures assistant messages, reasoning, tool calls and results (including native tools),
 and usage. Repository Python imported through
 `PAI_AGENT` and any caller-supplied `PYTHONPATH` are trusted engine configuration.

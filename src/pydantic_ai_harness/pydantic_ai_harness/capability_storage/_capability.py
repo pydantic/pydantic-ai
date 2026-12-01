@@ -24,7 +24,7 @@ class CapabilityStorage(AbstractCapability[AgentDepsT]):
 
     It contributes no tools, instructions, or hooks. Capabilities that keep their own files look it
     up among the run's capabilities. A store given to a capability explicitly, such as
-    `WorkspaceStore(workspace=...)`, takes precedence.
+    `WorkspaceOverflowStore(workspace=...)`, takes precedence.
 
     Example:
         ```python

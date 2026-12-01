@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
 
 import pytest
 from pydantic import BaseModel
@@ -89,6 +90,14 @@ class TestSecretRedaction:
     def test_both_shapes_of_openai_key_match(self, key: str):
         """Project keys carry hyphens, which an alphanumeric-only class stops at."""
         assert redact_secrets(f'k={key}').replacement == 'k=[redacted:openai_key]'
+
+    @pytest.mark.parametrize('key', ['AQ.' + 'a-b_' * 12 + 'cd', 'AQ.' + 'a' * 80])
+    def test_an_aq_google_api_key_is_redacted_whole(self, key: str):
+        """AI Studio issues `AQ.` keys beside `AIza` ones, and Google documents no length that would cap a match."""
+        assert redact_secrets(f'k={key} done').replacement == 'k=[redacted:google_api_key] done'
+
+    def test_a_dotted_name_after_aq_is_not_a_google_api_key(self):
+        assert redact_secrets('SELECT AQ.average_response_time FROM audit_queue AQ').action == 'allow'
 
     def test_an_anthropic_key_keeps_its_own_label(self):
         """Allowing hyphens makes the OpenAI shape a prefix of this one, so it is excluded explicitly."""
@@ -224,10 +233,32 @@ class TestSecretRedaction:
         assert replacement.startswith('k=[redacted:')
         assert replacement.endswith('_key]')
 
-    def test_scanning_a_large_paste_is_linear(self):
-        """An unbounded local part lets a failed match restart at every offset, blocking the event loop."""
+    @pytest.mark.parametrize('prefix', ['', 'Bearer ', 'token=', '.', '"', "'", ':', '/', '-', 'x-'])
+    def test_a_jwt_after_a_separator_is_removed(self, prefix: str):
+        """A JWT starts a token after whitespace or punctuation."""
+        jwt = 'eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2QT4'
+
+        assert redact_secrets(f'{prefix}{jwt}').replacement == f'{prefix}[redacted:jwt]'
+
+    def test_a_jwt_whose_header_segment_holds_a_hyphen_is_removed(self):
+        """`{"alg":"HS256","kid":"a>"}` encodes with a `-`, which the header segment takes."""
+        jwt = 'eyJhbGciOiJIUzI1NiIsImtpZCI6ImE-In0.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2QT4'
+
+        assert redact_secrets(f'k={jwt}').replacement == 'k=[redacted:jwt]'
+
+    def test_a_header_segment_holding_dash_eyj_is_not_matched(self):
+        """A header segment holding `-eyJ` is not matched: the header segment ends at that `-`."""
+        jwt = 'eyJhbGciOi-eyJIUzI1NiJ9.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2QT4'
+
+        assert redact_secrets(jwt).action == 'allow'
+
+    @pytest.mark.parametrize(
+        ('detector', 'text'), [(redact_personal_data, '9' * 100_000), (redact_secrets, 'eyJ-' * 50_000)]
+    )
+    def test_scanning_a_large_paste_is_linear(self, detector: Callable[[str], GuardrailResult], text: str):
+        """A failed match that restarts at every offset of a long run blocks the event loop."""
         start = time.perf_counter()
-        redact_personal_data('9' * 100_000)
+        detector(text)
 
         assert time.perf_counter() - start < 1.0
 

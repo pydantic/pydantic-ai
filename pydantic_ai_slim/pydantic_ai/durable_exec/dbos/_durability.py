@@ -1,16 +1,24 @@
 from __future__ import annotations
 
+import asyncio
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from contextlib import nullcontext
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, cast
 from weakref import WeakKeyDictionary
 
-from dbos import DBOS, SetWorkflowTimeout
-from dbos._error import DBOSWorkflowCancelledError, DBOSWorkflowConflictIDError
+import anyio
+from dbos import DBOS, SetWorkflowID, SetWorkflowTimeout
+from dbos._context import DBOSContext, get_local_dbos_context
+from dbos._error import (
+    DBOSPatchNondeterminismError,
+    DBOSUnexpectedStepError,
+    DBOSWorkflowCancelledError,
+    DBOSWorkflowConflictIDError,
+)
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai._cancel import provide_run_deadline
@@ -20,6 +28,7 @@ from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import SetToolMetadata
 from pydantic_ai.capabilities.abstract import AbstractCapability, WrapRunHandler
 from pydantic_ai.durable_exec._base import (
+    REJECTED_EVENT_DISPATCH_PATCH,
     BaseDurabilityCapability,
     capability_selects_child_workflow,
     conversation_id_from_run_id,
@@ -30,10 +39,15 @@ from pydantic_ai.durable_exec._codec import IDENTITY_CODEC
 from pydantic_ai.durable_exec._operation import EventStreamHandlerParams, ToolsetCallToolId, ToolsetKind
 from pydantic_ai.durable_exec._run_context import DurableRunContext
 from pydantic_ai.durable_exec._spec import DurabilityEngineSpec
-from pydantic_ai.durable_exec._toolset import CallToolResult, DurableFunctionToolset, wrap_tool_call_result
+from pydantic_ai.durable_exec._toolset import (
+    CallToolResult,
+    DurableFunctionToolset,
+    holds_tool_instance_defaults,
+    wrap_tool_call_result,
+)
 from pydantic_ai.durable_exec._workspace import DurableWorkspace
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import AgentStreamEvent
+from pydantic_ai.messages import AgentStreamEvent, ModelResponseRejectedEvent
 from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, matches_tool_selector
@@ -41,13 +55,27 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolsetTool
 
 from ._agent import DBOSParallelExecutionMode
-from ._operation_backend import DBOSBoundOperation, DBOSOperationBackend, DBOSOperationConfig, SnapshotStepReservation
+from ._function_toolset import ToolInstanceDefaultsGateToolset
+from ._operation_backend import DBOSBoundOperation, DBOSOperationBackend, DBOSOperationConfig
 from ._operation_names import DBOSOperationNamer
-from ._utils import ChildWorkflowConfig, StepConfig, guard_enqueue_in_workflow, in_workflow_code, using_durable_sleep
+from ._utils import ChildWorkflowConfig, StepConfig, guard_enqueue_in_workflow, in_workflow_code, sleep_in_workflow
 
 if TYPE_CHECKING:
     from dbos import StepReservation
-    from dbos._context import DBOSContext
+
+_child_workflow_executions: WeakKeyDictionary[DBOSContext, dict[tuple[str | None, int, str | None], int]] = (
+    WeakKeyDictionary()
+)
+"""Executions of each tool call's child workflow, per workflow execution, to give each its own child ID."""
+
+_recorded_children_by_execution: WeakKeyDictionary[DBOSContext, dict[int, str | None]] = WeakKeyDictionary()
+"""The child workflow ID recorded at each step position, per workflow execution, listed when it first runs a child."""
+
+_children_taken: WeakKeyDictionary[DBOSContext, set[str]] = WeakKeyDictionary()
+"""The child workflows that took a step position, per workflow execution, so no call waits for one to take another."""
+
+_position_events: WeakKeyDictionary[DBOSContext, anyio.Event] = WeakKeyDictionary()
+"""Set when a child workflow call takes a step position, per workflow execution, to wake the calls waiting for theirs."""
 
 _default_run_ids_by_step: WeakKeyDictionary[DBOSContext, dict[int, int]] = WeakKeyDictionary()
 """Agent runs that drew a default `run_id` at each step position, per workflow execution.
@@ -98,6 +126,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         # aborted), and, since dbos 3.2, `DBOSWorkflowConflictIDError` when a step that was running as
         # the workflow was cancelled tries to record its result after the cancel handed ownership off.
         cancellation_error_types=(DBOSWorkflowCancelledError, DBOSWorkflowConflictIDError),
+        nondeterminism_error_types=(DBOSUnexpectedStepError,),
     )
     # No `tool_config_key`: DBOS takes no per-tool step config, and tool metadata other than
     # `{'dbos': {'child_workflow': ...}}` is ignored (as it was before this capability existed). It
@@ -164,7 +193,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         self._legacy_run_sync_workflow: Any = None
         self._operation_backend: DBOSOperationBackend | None = None
         self._event_step_reservations: dict[
-            tuple[str | None, str | None], dict[int, deque[StepReservation | SnapshotStepReservation | None]]
+            tuple[str | None, str | None], dict[int, deque[StepReservation | None]]
         ] = {}
         self._child_workflow_toolsets: dict[str, DurableFunctionToolset[AgentDepsT]] = {}
         self._child_workflow_metadata_capability = False
@@ -255,11 +284,17 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
     def in_durable_context(self) -> bool:
         return in_workflow_code()
 
+    async def durable_sleep(self, seconds: float) -> None:
+        """Wait with `DBOS.sleep_async`, a recorded step, so recovery skips a completed wait."""
+        await sleep_in_workflow(seconds)
+
+    @property
+    def in_durable_unit(self) -> bool:
+        return DBOS.step_id is not None or super().in_durable_unit
+
     def get_default_run_id(self) -> str | None:
         if not self.in_durable_context:
             return None
-        from dbos._context import get_local_dbos_context
-
         context = get_local_dbos_context()
         assert context is not None and context.workflow_id is not None
         step = context.function_id + 1
@@ -298,9 +333,11 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
 
         def swap(ts: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
             nonlocal swapped
-            child = self._child_workflow_toolset(ts)
-            swapped = swapped or child is not None
-            return child or ts
+            replacement = self._child_workflow_toolset(ts) or ts
+            if isinstance(ts, FunctionToolset) and holds_tool_instance_defaults(ts):
+                replacement = ToolInstanceDefaultsGateToolset(replacement, function_toolset=ts)
+            swapped = swapped or replacement is not ts
+            return replacement
 
         replaced = (wrapped or toolset).visit_and_replace(swap)
         return replaced if swapped else wrapped
@@ -356,16 +393,17 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             config: Mapping[str, Any],
         ) -> Any:
             assert isinstance(tool, FunctionToolsetTool)  # `_child_workflow_config` admits only these
-            timeout = config.get('workflow_timeout_sec')
-            with SetWorkflowTimeout(timeout) if timeout is not None else nullcontext():
-                payload = await call_tool_workflow(
-                    name,
-                    tool_args,
-                    tool.tool_def,
-                    tool.original_name,
-                    DurableRunContext.serialize_run_context(ctx),
-                    ctx.deps,
-                )
+            args = (
+                name,
+                tool_args,
+                tool.tool_def,
+                tool.original_name,
+                DurableRunContext.serialize_run_context(ctx),
+                ctx.deps,
+            )
+            payload = await _call_child_workflow(
+                call_tool_workflow, args, ctx=ctx, timeout=config.get('workflow_timeout_sec')
+            )
             return self._unwrap_tool_result(payload)
 
         self._child_workflow_toolsets[toolset_id] = DurableFunctionToolset(
@@ -413,7 +451,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             # Reserve in buffer order, before immediate listeners can yield or emit another event.
             reservation = None
             if ctx.tool_call_id is not None and self.in_durable_context:
-                reservation = DBOS.reserve_step() if hasattr(DBOS, 'reserve_step') else SnapshotStepReservation()
+                reservation = DBOS.reserve_step()
             reservations.setdefault(id(event), deque()).append(reservation)
 
     async def _dispatch_event_stream_event(self, ctx: RunContext[AgentDepsT], event: AgentStreamEvent) -> None:
@@ -426,6 +464,15 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             assert handler is not None
             await handler(ctx, self._single_event_stream(event))
             return
+        if isinstance(event, ModelResponseRejectedEvent):
+            try:
+                patched = await DBOS.patch_async(REJECTED_EVENT_DISPATCH_PATCH)
+            except DBOSPatchNondeterminismError:
+                # Another step in the workflow started during the probe, which recorded nothing. Recovery's probe
+                # finds that step at this position, so it takes the same branch.
+                patched = False
+            if not patched:
+                return
         reservations = self._event_step_reservations.get((DBOS.workflow_id, ctx.run_id))
         if reservations is not None and (pending := reservations.get(id(event))):
             reservation = pending.popleft()
@@ -486,7 +533,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         *,
         handler: WrapRunHandler,
     ) -> AgentRunResult[Any]:
-        """Apply the configured parallel-execution mode, and make agent-graph waits durable in workflows."""
+        """Apply the configured parallel-execution mode to every run, inside a workflow or not."""
         agent = self._agent
         if agent is None:  # pragma: no cover
             return await handler()
@@ -503,7 +550,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         if reserve_events:
             self._event_step_reservations[key] = {}
         try:
-            with agent.parallel_tool_call_execution_mode(mode), using_durable_sleep():
+            with agent.parallel_tool_call_execution_mode(mode):
                 return await super().wrap_run(ctx, handler=handler)
         finally:
             if reserve_events:
@@ -528,6 +575,71 @@ def _child_workflow_config(tool: ToolsetTool[Any] | None, name: str) -> ChildWor
             f'DBOS metadata for tool {name!r} selects a child workflow, but only async function tools can run as one.'
         )
     return child_config
+
+
+async def _call_child_workflow(
+    workflow: Callable[..., Coroutine[Any, Any, CallToolResult]],
+    args: tuple[Any, ...],
+    *,
+    ctx: RunContext[Any],
+    timeout: float | None,
+) -> CallToolResult:
+    """Run a tool call's child workflow, with an ID derived from the run and tool call, at its own step position.
+
+    DBOS records a child at the parent's next step position, and hands a recovered call whatever child is recorded
+    at the position it takes. Parallel calls can reach their positions in another order on recovery, so a call
+    waits while the next position holds another call's child: that call takes it in turn, and each call takes the
+    position its own child was recorded at, or a new one. The parent's history stays the same on every execution.
+    DBOS takes the position of the child's `DBOS.getResult` step together with its start, when `workflow` is called,
+    so only start positions need ordering.
+    """
+    parent_id = DBOS.workflow_id
+    context = get_local_dbos_context()
+    assert parent_id is not None and context is not None
+    # A capability can execute a tool call more than once, and each execution gets a child of its own.
+    executions = _child_workflow_executions.setdefault(context, {})
+    call_key = (ctx.run_id, ctx.run_step, ctx.tool_call_id)
+    execution = executions.get(call_key, 0)
+    executions[call_key] = execution + 1
+    siblings_prefix = f'{parent_id}-{ctx.run_id}-{ctx.run_step}-'
+    child_id = f'{siblings_prefix}{execution}-{ctx.tool_call_id}'
+
+    recorded = await _recorded_children(context, parent_id)
+    taken = _children_taken.setdefault(context, set())
+    while (
+        (sibling := recorded.get(context.function_id + 1)) is not None
+        and sibling != child_id
+        # Only a parallel call of the same run step can take the position in turn. Any other recorded child keeps
+        # DBOS's positional match: a child started before child IDs were derived, or under a `run_id` that changed.
+        and sibling.startswith(siblings_prefix)
+        and sibling not in taken
+    ):
+        await _position_events.setdefault(context, anyio.Event()).wait()
+    # The child takes the next position when `workflow` is called, with no wait before it, so wake the waiting
+    # calls now: they run once this call waits for its child, after it took the position.
+    taken.add(child_id)
+    _position_events.pop(context, anyio.Event()).set()
+    with SetWorkflowID(child_id), SetWorkflowTimeout(timeout) if timeout is not None else nullcontext():
+        return await workflow(*args)
+
+
+async def _recorded_children(context: DBOSContext, parent_id: str) -> dict[int, str | None]:
+    """The child workflow ID recorded at each of the parent's step positions before this workflow execution.
+
+    Listed once per workflow execution, when it first runs a child workflow. A position recorded since then was
+    recorded by the call that took it, with its own child.
+    """
+    recorded = _recorded_children_by_execution.get(context)
+    if recorded is None:
+        # DBOS has no public way to read from workflow code without recording a step, so this reads outside it.
+        steps = await asyncio.create_task(
+            DBOS.list_workflow_steps_async(parent_id, load_output=False, shard_key=context.shard_key),
+            context=Context(),
+        )
+        recorded = _recorded_children_by_execution.setdefault(
+            context, {step['function_id']: step['child_workflow_id'] for step in steps}
+        )
+    return recorded
 
 
 async def _reject_unregistered_child_workflow(
