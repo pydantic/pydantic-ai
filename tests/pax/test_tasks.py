@@ -2,7 +2,9 @@
 
 import asyncio
 import io
+import json
 import re
+import threading
 import time
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass
@@ -38,6 +40,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.sub_agents import (
     DelegationFinishedEvent,
@@ -94,7 +97,7 @@ def test_task_rows_are_this_conversations_tree_with_streaming_text() -> None:
     parent, child = task(), task(task_id='b' * 32, parent_id='a' * 32)
     elsewhere = task(task_id='c' * 32, conversation_id='other')
     done = task(task_id='d' * 32)
-    done.status, done.outcome, done.finished_at = 'finished', 'ok', time.time()
+    done.status, done.outcome, done.finished_at, done.usage = 'finished', 'ok', time.time(), RunUsage()
     ui.owner.records = {record.id: record for record in (done, child, elsewhere, parent)}
     ui.partial[child.id] = 'reading the registry'
     ui.progress[child.id] = Status(activity='running grep', model='test')
@@ -1161,3 +1164,70 @@ async def test_a_question_asked_after_a_turns_last_read_starts_the_next_turn(
             shell.editor.submit('/exit')
     (record,) = shell.tasks.owner.records.values()
     assert (record.outcome, record.output) == ('ok', 'Chose cheddar')
+
+
+async def saved_task(directory: Path) -> str:
+    """A settled task saved in `directory` by an earlier process: two requests, one tool call."""
+    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=directory)
+    record = task()
+    record.status, record.outcome = 'finished', 'ok'
+    record.messages = [
+        ModelRequest(parts=[UserPromptPart('go')]),
+        ModelResponse(parts=[ToolCallPart('look', {}, tool_call_id='a')], usage=RequestUsage(input_tokens=10)),
+        ModelRequest(parts=[ToolReturnPart('look', 'ok', tool_call_id='a')]),
+        ModelResponse(parts=[TextPart('done')], usage=RequestUsage(input_tokens=20, output_tokens=3)),
+    ]
+    async with ui.owner.opened():
+        ui.owner.records[record.id] = record
+        await ui.owner.save(record)
+    return record.id
+
+
+SAVED_USAGE = RunUsage(input_tokens=30, output_tokens=3, requests=2, tool_calls=1)
+
+
+async def test_a_settled_tasks_usage_comes_from_its_record_not_its_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_id = await saved_task(tmp_path)
+    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=tmp_path)
+    async with ui.owner.opened():
+
+        def unreadable(task_id: str) -> list[ModelMessage]:
+            raise AssertionError('the history was read')
+
+        monkeypatch.setattr(ui.owner, 'history', unreadable)
+        assert ui.info(ui.owner.records[task_id]).usage == SAVED_USAGE
+        assert [info.usage for info in ui.listing()] == [SAVED_USAGE]
+
+
+@pytest.mark.parametrize('failing', [False, True])
+async def test_a_task_saved_without_usage_has_its_history_parsed_once_off_the_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: bool
+) -> None:
+    task_id = await saved_task(tmp_path)
+    path = tmp_path / f'{task_id}.json'
+    data = json.loads(path.read_text())
+    del data['usage']
+    path.write_text(json.dumps(data))
+
+    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=tmp_path)
+    async with ui.owner.opened():
+        record = ui.owner.records[task_id]
+        threads: list[threading.Thread] = []
+        read = ui.owner.history
+
+        def counted(task_id: str) -> list[ModelMessage]:
+            threads.append(threading.current_thread())
+            if failing:
+                raise OSError('unreadable')
+            return read(task_id)
+
+        monkeypatch.setattr(ui.owner, 'history', counted)
+        assert ui.info(record).usage == RunUsage()
+        assert ui.info(record).usage == RunUsage()
+        await asyncio.gather(*ui._usage_reads.values())  # pyright: ignore[reportPrivateUsage]
+        assert ui.info(record).usage == (RunUsage() if failing else SAVED_USAGE)
+        assert ui.listing()[0].usage == (RunUsage() if failing else SAVED_USAGE)
+        assert len(threads) == 1
+        assert threads[0] is not threading.main_thread()
