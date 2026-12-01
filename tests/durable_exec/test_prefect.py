@@ -3707,6 +3707,53 @@ async def test_flow_retry_replays_tool_result() -> None:
     assert model_runs == 2
 
 
+async def test_flow_retry_replays_tools_of_a_capability_without_an_id() -> None:
+    """A flow retry replays the model requests and tool calls of a tool contributed by a capability with no `id`.
+
+    Each run stamps such a tool's definition with a new synthetic `capability_id`, which used to fork the key of every
+    model request and tool call that carries the definition.
+    """
+    tool_runs: list[str] = []
+    model_runs = 0
+
+    def model_fn(messages: list[ModelMessage], _agent_info: AgentInfo) -> ModelResponse:
+        nonlocal model_runs
+        model_runs += 1
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('record_side_effect')])
+
+    toolset = FunctionToolset[object](id='unnamed_capability_toolset')
+
+    @toolset.tool
+    async def record_side_effect(ctx: RunContext[object]) -> str:
+        tool_runs.append(ctx.tool_name or '')
+        return 'ok'
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        name='unnamed_capability_retry_agent',
+        capabilities=[Toolset(toolset), PrefectDurability[object]()],
+    )
+
+    attempts = 0
+
+    @flow(retries=1)
+    async def flaky() -> str:
+        nonlocal attempts
+        attempts += 1
+        result = await agent.run('go')
+        # Fail after the agent run, so the retry has both tasks' results to replay.
+        if attempts == 1:
+            raise RuntimeError('boom')
+        return result.output
+
+    assert await flaky() == 'done'
+    assert attempts == 2
+    assert tool_runs == ['record_side_effect']
+    assert model_runs == 2
+
+
 async def test_flow_retry_replays_model_request_with_binary_history() -> None:
     """A flow retry replays a model request whose history holds non-UTF-8 binary content.
 
