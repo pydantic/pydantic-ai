@@ -279,8 +279,8 @@ A backend whose shell and paths aren't POSIX says so with
 
 A backend whose provider can move or copy files itself can also implement
 [`SupportsMove`][pydantic_ai.workspaces.SupportsMove] and [`SupportsCopy`][pydantic_ai.workspaces.SupportsCopy].
-Both are optional: without them, `Workspace.move` and `Workspace.copy` use `mv` and `cp` in the backend's shell, or
-else its file methods. `Workspace` checks the paths before calling either, so a backend only moves or copies.
+Both are optional: without them, `Workspace.move` and `Workspace.copy` read, write and remove files through the
+backend's file methods. `Workspace` checks the paths before calling either, so a backend only moves or copies.
 
 ### Resolving symlinks
 

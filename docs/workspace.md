@@ -210,10 +210,8 @@ How atomic they are depends on the backend:
 
 - `LocalWorkspace` renames with `os.replace`, so a move within one filesystem is atomic. It copies next to
   `dst` and then renames the copy into place, so `dst` changes all at once.
-- A backend that runs commands but can't move or copy files itself, like most sandboxes, does the same with `mv`
-  and `cp`.
-- A backend that only has file operations copies by reading and writing each file. A move then copies and removes
-  `src`, so it isn't atomic.
+- Any other backend, including a sandbox, copies by reading and writing each file through its file operations,
+  never by running a command. A move then copies and removes `src`, so it isn't atomic.
 
 ## Pick up where you left off {#continuing-in-the-same-workspace}
 
