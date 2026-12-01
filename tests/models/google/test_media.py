@@ -28,6 +28,7 @@ from pydantic_ai import (
 from pydantic_ai.agent import Agent
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import UploadedFile
+from pydantic_ai.models import _open_request_download_budget  # pyright: ignore[reportPrivateUsage]
 
 from ..._inline_snapshot import snapshot
 from ...conftest import try_import
@@ -374,7 +375,7 @@ async def test_gcs_video_url_raises_error_on_google(mapping_model: GoogleModel):
 
     video = VideoUrl(url='gs://bucket/video.mp4')
 
-    with pytest.raises(ValueError, match='URL protocol "gs" is not allowed'):
+    with _open_request_download_budget(), pytest.raises(ValueError, match='URL protocol "gs" is not allowed'):
         await mapping_model._map_user_prompt(UserPromptPart(content=[video]))  # pyright: ignore[reportPrivateUsage]
 
 

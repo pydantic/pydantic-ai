@@ -4208,7 +4208,7 @@ async def _download_item(
 ) -> DownloadedItem[str]: ...
 
 
-async def _download_item(
+async def _download_item(  # pyright: ignore[reportUnusedFunction]
     item: FileUrl,
     data_format: Literal['bytes', 'base64', 'base64_uri', 'text'] = 'bytes',
     type_format: Literal['mime', 'extension'] = 'mime',
