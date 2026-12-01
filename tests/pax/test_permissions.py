@@ -27,6 +27,7 @@ from pydantic_ai_harness.permissions import (
 )
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgents
+from pydantic_ai_pax.app import _say_read_only as say_read_only  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import QuestionMenu, TerminalAnswerer, terminal_approver
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer
@@ -527,3 +528,13 @@ async def test_a_headless_run_says_when_the_untrusted_folder_made_it_read_only(
     assert code == 0
     assert ('Permissions are read-only here, as this folder is untrusted' in captured.err) is notice
     assert ran == ([] if notice else [COMMAND])
+
+
+@pytest.mark.parametrize('trusted', [False, True])
+async def test_the_terminal_says_when_the_untrusted_folder_made_the_session_read_only(
+    tmp_path: Path, trusted: bool
+) -> None:
+    shell, _ = runtime(tmp_path, removing_agent(tmp_path, []), trusted=trusted)
+    output = io.StringIO()
+    say_read_only(shell, console=Console(file=output, force_terminal=False, width=200))
+    assert ('Permissions are read-only here, as this folder is untrusted' in output.getvalue()) is not trusted
