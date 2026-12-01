@@ -85,7 +85,7 @@ async def test_drop_in_plugin_commands_and_hooks(tmp_path: Path) -> None:
         "        return [Command(name='greet', description='Plugin greeting', "
         "handler=lambda args: f'Hello {args[0]}')]\n"
         '    async def on_session_start(self, event: SessionStart) -> None:\n'
-        "        self.host.console.print(f'started with model {event.settings.model}')\n"
+        '        self.host.console.print(f"started with model {self.host.setting(\'model\')}")\n'
         '    async def on_turn_start(self, event: TurnStart) -> None:\n'
         '        event.text = event.text.upper()\n'
         '    async def on_turn_end(self, event: TurnEnd) -> None:\n'
