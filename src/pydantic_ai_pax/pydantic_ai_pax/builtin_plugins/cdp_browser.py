@@ -20,7 +20,8 @@ from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Valida
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai_harness.cdp_browser import CDPBrowser, find_chrome
+from pydantic_ai_harness.cdp_browser import CDPBrowser
+from pydantic_ai_harness.cdp_browser._client import find_chrome
 from pydantic_ai_pax.config import PERMISSIONS_SETTING
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
