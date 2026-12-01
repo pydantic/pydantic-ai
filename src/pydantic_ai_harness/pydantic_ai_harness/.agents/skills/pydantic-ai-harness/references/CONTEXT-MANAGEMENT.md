@@ -307,7 +307,9 @@ one, or when it's registered without a trigger; as a strategy (a tier, a fallbac
 for each cleared tool call (by run, call id and tool name, through `WorkLog`'s `count_unlogged` durable
 operation); calls the log never recorded, such as imported history or `DeferredToolResults` external
 results, count toward `unlogged_tool_calls`, and the default notice then says a call missing from the
-log may still have run. `ResetNoticePart.unlogged_tool_calls` carries the count, so a later reset adds to it.
+log may still have run. A call core skipped once a final result was processed also counts, though it never
+ran, since nothing marks it as skipped yet (#13390). `ResetNoticePart.unlogged_tool_calls` carries the
+count, so a later reset adds to it.
 `restate=` takes an async `RunContext -> str | CurrentStatePart | None` whose result goes in a
 `<current_state>` frame after the notice; a string is recorded as the callable's output
 (`ToolResultSource`), and a `CurrentStatePart` keeps the source you give it. It runs as the `restate` durable operation, and

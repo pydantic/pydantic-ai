@@ -661,14 +661,18 @@ history the run was given that this store never saw, or an external call's resul
 `DeferredToolResults`, counts toward `ResetNotice.unlogged_tool_calls`, and the default notice then
 says that some of the cleared calls are not in the log, so a call the model can't find there may
 still have run. The work log's own `search_work_log` and `read_work_log` calls, and calls that were
-denied and never ran, are left out. The check reads the whole log once, through `WorkLog`'s
-`count_unlogged` durable operation, and only when the reset clears a tool call. When the log can't
-be read, every cleared call counts: when no conversation ID is known, or when `compact_now` runs
-with a `WorkspaceWorkLogStore` that keeps logs in the run's workspace, since there is no run.
-Each notice records the count, and the next reset adds its own to it: a call an earlier reset
-cleared is gone from the history but still missing from the log, so a later reset that clears only
-logged calls still says some are missing. Like the number, the count starts over when no notice is
-in the history the run gets.
+denied and never ran, are left out. A call that core skipped because a final result was already
+processed counts too, though it never ran, because its result part doesn't mark it as skipped
+([#13390](https://github.com/pydantic/pydantic-ai/issues/13390)): with the default
+`end_strategy='graceful'`, an output tool call after the one that produced the result in the same
+response; with `'early'`, also every function tool call in that response. The check reads the whole
+log once, through `WorkLog`'s `count_unlogged` durable operation, and only when the reset clears a
+tool call. When the log can't be read, every cleared call counts: when no conversation ID is known,
+or when `compact_now` runs with a `WorkspaceWorkLogStore` that keeps logs in the run's workspace,
+since there is no run. Each notice records the count, and the next reset adds its own to it: a call
+an earlier reset cleared is gone from the history but still missing from the log, so a later reset
+that clears only logged calls still says some are missing. Like the number, the count starts over
+when no notice is in the history the run gets.
 
 The notice is a `ResetNoticePart`, an instruction
 [capability part](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) in the application's voice, like a [receipt](#compaction-receipts): the model gets it as a mid-conversation system message, and a later compaction or summary doesn't take it for the user's words. Its
