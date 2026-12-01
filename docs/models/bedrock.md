@@ -40,7 +40,7 @@ pip/uv-add "pydantic-ai-slim[bedrock]"
 
 To use [AWS Bedrock](https://aws.amazon.com/bedrock/), you'll need an AWS account with Bedrock enabled and appropriate credentials. You can use either AWS credentials directly or a pre-configured boto3 client.
 
-If botocore can't refresh temporary credentials while it signs a request, for example because the ECS container or EC2 instance metadata endpoint doesn't answer or a `credential_process` command fails, the request raises a [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError], so a configured [fallback model](overview.md#fallback-model) takes over by default. Missing or incomplete credentials and a missing or expired AWS SSO login raise the botocore error instead, since they need a configuration change or a new login.
+If the ECS container or EC2 instance metadata endpoint doesn't answer when botocore refreshes expired temporary credentials for a request, the request raises a [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError], so a configured [fallback model](overview.md#fallback-model) takes over by default. Missing credentials, and an AWS SSO profile whose login is missing or expired, raise the botocore error instead.
 
 [`BedrockModelName`][pydantic_ai.models.bedrock.BedrockModelName] lists the latest Bedrock models for autocomplete, one id per model, including models from Anthropic, Amazon, Meta, Mistral and OpenAI. Any other model id Bedrock accepts works too.
 

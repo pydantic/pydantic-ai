@@ -233,8 +233,8 @@ def _map_api_errors(
         timeout = isinstance(e, (ReadTimeoutError, ConnectTimeoutError))
         raise _model_errors.connection_error(model_name, str(e), e, timeout=timeout) from e
     except (CredentialRetrievalError, MetadataRetrievalError) as e:
-        # botocore refreshes temporary credentials while it signs a request. `TokenRetrievalError` stays raw, as it
-        # means an expired SSO login, which botocore raises as `UnauthorizedSSOTokenError` for a legacy profile.
+        # botocore refreshes temporary credentials while it signs a request. `TokenRetrievalError` stays raw with
+        # `UnauthorizedSSOTokenError`: botocore raises one or the other for an expired SSO login, by profile format.
         raise ModelAPIError(model_name=model_name, message=str(e)) from e
     except Urllib3HTTPError as e:
         # botocore reads an event stream straight from the urllib3 response, so a connection that breaks off or
