@@ -173,6 +173,30 @@ class TagEnd:
 Segment = Text | TagStart | TagBody | TagEnd
 
 
+def _coalesce(segments: list[Segment]) -> list[Segment]:
+    """Merge adjacent text segments, and adjacent body segments of the same tag, joining each run once."""
+    out: list[Segment] = []
+    runs: list[list[str]] = []  # the pieces of the segment at the same position of `out`
+    for segment in segments:
+        last = out[-1] if out else None
+        if (isinstance(segment, Text) and isinstance(last, Text)) or (
+            isinstance(segment, TagBody) and isinstance(last, TagBody) and last.spec is segment.spec
+        ):
+            runs[-1].append(segment.text)
+        else:
+            out.append(segment)
+            runs.append([segment.text] if isinstance(segment, Text | TagBody) else [])
+    for i, pieces in enumerate(runs):
+        if len(pieces) > 1:
+            segment = out[i]
+            if isinstance(segment, Text):
+                out[i] = Text(''.join(pieces))
+            else:
+                assert isinstance(segment, TagBody)
+                out[i] = TagBody(segment.spec, ''.join(pieces))
+    return out
+
+
 class TextTagScanner:
     """Finds the tags of the given specs in text fed to it in pieces.
 
@@ -217,6 +241,7 @@ class TextTagScanner:
         if self._active is not None and self._active.body == 'json':
             self._emit_text(out, self._open_raw)
             self._active = None
+            out = _coalesce(out)
         if end_tag:
             if (spec := self.streaming_spec) is not None:
                 out.append(TagEnd(spec, '', closed=False))
@@ -284,17 +309,11 @@ class TextTagScanner:
             self._track_code(text)
         if text:
             self._text_seen = self._text_seen or bool(text.strip())
-            if out and isinstance(last := out[-1], Text):
-                out[-1] = Text(last.text + text)
-            else:
-                out.append(Text(text))
+            out.append(Text(text))
 
     def _emit_body(self, out: list[Segment], spec: TagSpec, text: str) -> None:
         if text:
-            if out and isinstance(last := out[-1], TagBody) and last.spec is spec:
-                out[-1] = TagBody(spec, last.text + text)
-            else:
-                out.append(TagBody(spec, text))
+            out.append(TagBody(spec, text))
 
     def _drain(self, *, final: bool) -> list[Segment]:
         out: list[Segment] = []
@@ -310,7 +329,7 @@ class TextTagScanner:
             if held:
                 self._buf = buf[pos:]
                 break
-        return out
+        return _coalesce(out)
 
     def _scan_text(self, buf: str, pos: int, final: bool, out: list[Segment]) -> tuple[int, bool]:
         """Scan text outside any tag, up to where a tag starts (or the text is held back)."""
@@ -327,9 +346,10 @@ class TextTagScanner:
                 pos += 1
                 continue
 
-            spec, length, could_become_tag = self._match_open(buf, start)
+            spec, length, could_become_tag = self._match_open(buf, start, final)
             if spec is not None:
                 self._active = spec
+                self._text_seen = self._text_seen or not spec.start_only
                 if spec.body == 'text':
                     out.append(TagStart(spec, buf[start : start + length]))
                 else:
@@ -341,14 +361,20 @@ class TextTagScanner:
             pos = start + 1
         return pos, False
 
-    def _match_open(self, buf: str, start: int) -> tuple[TagSpec | None, int, bool]:
-        """Match an opening tag at `start`: the spec and length of the tag, or else whether it may still become one."""
+    def _match_open(self, buf: str, start: int, final: bool) -> tuple[TagSpec | None, int, bool]:
+        """Match an opening tag at `start`: the spec and length of the tag, or else whether it may still become one.
+
+        The earlier a spec is listed, the higher its priority: a later spec that matches waits until an earlier one
+        that may still match has settled (unless `final`), so the tag found doesn't depend on how the text is chunked.
+        """
         could_become_tag = False
         for spec in self._specs:
             if buf[start] != spec.open_trigger or (spec.start_only and self._text_seen):
                 continue
             state, length = spec.match_open(buf[start : start + spec.holdback_cap])
             if state == 'match':
+                if could_become_tag and not final:
+                    return None, 0, True
                 return spec, length, False
             could_become_tag = could_become_tag or (state == 'partial' and len(buf) - start <= spec.holdback_cap)
         return None, 0, could_become_tag

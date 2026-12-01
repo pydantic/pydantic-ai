@@ -56,6 +56,11 @@ from ._inline_snapshot import snapshot
             'a <thin<think>b</think> c</thin',
             [TextPart(content='a <thin'), ThinkingPart(content='b'), TextPart(content=' c</thin')],
         ),
+        (
+            ('<think>', '</think>'),
+            'hello <thi',
+            [TextPart(content='hello <thi')],
+        ),
         # custom <custom>…</custom> cases
         (
             ('<custom>', '</custom>'),

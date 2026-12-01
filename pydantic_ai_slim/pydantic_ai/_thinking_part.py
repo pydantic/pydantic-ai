@@ -22,7 +22,11 @@ def split_content_into_text_and_thinking(content: str, thinking_tags: tuple[str,
     thinking: list[str] = []
     for segment in [*scanner.feed(content), *scanner.flush()]:
         if isinstance(segment, Text):
-            parts.append(TextPart(content=segment.text))
+            # Text held back at the end of the content comes from `flush`, so it joins the text before it.
+            if parts and isinstance(last := parts[-1], TextPart):
+                parts[-1] = TextPart(content=last.content + segment.text)
+            else:
+                parts.append(TextPart(content=segment.text))
         elif isinstance(segment, TagBody):
             thinking.append(segment.text)
         elif isinstance(segment, TagEnd):

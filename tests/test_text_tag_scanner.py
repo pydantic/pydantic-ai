@@ -272,6 +272,40 @@ def test_start_only_tag_still_leaves_other_tags_anywhere():
     ]
 
 
+def test_non_start_only_tag_uses_up_the_start_of_the_text():
+    assert scan([START_THINK, NOTE], '<note>x</note><think>y</think>') == [
+        TagStart(NOTE, '<note>'),
+        TagBody(NOTE, 'x'),
+        TagEnd(NOTE, '</note>', closed=True),
+        Text('<think>y</think>'),
+    ]
+
+
+def test_earlier_spec_that_may_still_match_wins_however_the_text_is_chunked():
+    longer = TagSpec.literal(md('~~~thinking'), md('~~~'))
+    shorter = TagSpec.literal(md('~~~'), md('~~~'))
+    expected = [TagStart(longer, md('~~~thinking')), TagBody(longer, 'a'), TagEnd(longer, md('~~~'), closed=True)]
+    for chunks in [
+        [md('~~~thinking'), 'a', md('~~~')],
+        [md('~~~'), 'thinking', 'a', md('~~~')],
+        list(md('~~~thinkinga~~~')),
+    ]:
+        assert scan_chunks([longer, shorter], chunks) == expected
+    # Once the earlier spec can't match, the later one does, and at the end of the text it doesn't wait.
+    assert scan_chunks([longer, shorter], [md('~~~'), 'x', md('~~~')])[0] == TagStart(shorter, md('~~~'))
+    assert scan_chunks([longer, shorter], [md('~~~')])[0] == TagStart(shorter, md('~~~'))
+
+
+def test_delimiter_heavy_text_is_scanned_in_linear_time():
+    text = 'x' + '<' * 200_000 + '<think>a' + 'b' * 200_000
+    assert scan([THINK, NOTE], text) == [
+        Text('x' + '<' * 200_000),
+        TagStart(THINK, '<think>'),
+        TagBody(THINK, 'a' + 'b' * 200_000),
+        TagEnd(THINK, '', closed=False),
+    ]
+
+
 def test_literal_tag_longer_than_the_cap_still_matches():
     spec = TagSpec.literal('<' + 'a' * 30 + '>', '</a>', holdback_cap=5)
     assert spec.holdback_cap == 32

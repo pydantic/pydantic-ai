@@ -700,6 +700,32 @@ def test_citations_go_on_the_text_of_a_delta_that_has_thinking():
     assert manager.get_parts() == [ThinkingPart('b'), TextPart('c', citations=[citation])]
 
 
+def test_flushed_text_keeps_the_metadata_of_the_delta():
+    citation = Citation(sources=[WebCitationSource(url='https://example.com')])
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    assert not list(
+        manager.handle_text_delta(
+            vendor_part_id='content',
+            content='<thi',
+            id='msg_1',
+            provider_details={'k': 'v'},
+            citations=[citation],
+            thinking_tags=THINK_TAGS,
+        )
+    )
+    list(manager.flush_text_tags())
+    assert manager.get_parts() == [TextPart('<thi', id='msg_1', provider_details={'k': 'v'}, citations=[citation])]
+
+
+def test_held_back_text_of_one_vendor_id_comes_before_the_text_of_another():
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    list(manager.handle_text_delta(vendor_part_id='a', content='<thi', thinking_tags=THINK_TAGS))
+    list(manager.handle_text_delta(vendor_part_id='b', content='b', thinking_tags=THINK_TAGS))
+    list(manager.handle_text_delta(vendor_part_id='a', content='ng', thinking_tags=THINK_TAGS))
+    list(manager.flush_text_tags())
+    assert manager.get_parts() == [TextPart('<thing'), TextPart('b')]
+
+
 def test_text_delta_on_a_non_text_part_still_raises_with_thinking_tags():
     manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
     list(manager.handle_thinking_delta(vendor_part_id='content', content='a'))

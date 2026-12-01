@@ -125,7 +125,11 @@ class _EmbeddedThinkingState:
     """The `ThinkingPart` being streamed from between the thinking tags, if one is open."""
     provider_name: str | None = None
     ignore_leading_whitespace: bool = False
-    """The settings of the latest delta, for the text released without one."""
+    id: str | None = None
+    provider_details: dict[str, Any] | None = None
+    citations: list[Citation] | None = None
+    """The settings of the latest delta, for the text released without one. The citations are only kept until
+    some text carries them."""
 
 
 @dataclass
@@ -292,6 +296,8 @@ class ModelResponsePartsManager:
         Raises:
             UnexpectedModelBehavior: If attempting to apply text content to a part that is not a TextPart.
         """
+        # Text held back for another vendor ID came first, so it's released before this delta's text is added.
+        yield from self._release_held_text(keep=(vendor_part_id,))
         if thinking_tags is None:
             yield from self._handle_plain_text_delta(
                 vendor_part_id, content, id, provider_name, provider_details, citations, ignore_leading_whitespace
@@ -305,10 +311,14 @@ class ModelResponsePartsManager:
             )
         state.provider_name = provider_name
         state.ignore_leading_whitespace = ignore_leading_whitespace
+        state.id = id
+        state.provider_details = provider_details
         segments: list[Segment] = state.scanner.feed(content)
         if not content:
             # A delta without text still carries metadata, which goes to the part the text would have been part of.
             segments = [TagBody(spec, '') if (spec := state.scanner.streaming_spec) else Text('')]
+        # The citations are for the text of this delta, wherever it ends up: released now or held back.
+        state.citations = None if any(isinstance(segment, Text) for segment in segments) else citations
         yield from self._handle_embedded_thinking_segments(
             vendor_part_id,
             state,
@@ -325,17 +335,31 @@ class ModelResponsePartsManager:
         Call this when the response has ended, so no more text is coming. A thinking part that is still open ends here.
         """
         for vendor_part_id, state in tuple(self._embedded_thinking.items()):
-            yield from self._handle_embedded_thinking_segments(
-                vendor_part_id, state, state.scanner.flush(), provider_name=state.provider_name
-            )
+            yield from self._flush_embedded_thinking(vendor_part_id, state, end_tag=True)
 
-    def _release_held_text(self) -> Iterator[ModelResponseStreamEvent]:
-        """Release held-back text, as it can't be the start of a tag once another part has started."""
+    def _release_held_text(self, *, keep: tuple[VendorId | None, ...] = ()) -> Iterator[ModelResponseStreamEvent]:
+        """Release held-back text, as it can't be the start of a tag once another part has started.
+
+        Args:
+            keep: The vendor IDs whose text stays held back, as the part that started is theirs.
+        """
         for vendor_part_id, state in tuple(self._embedded_thinking.items()):
-            if state.scanner.holding:
-                yield from self._handle_embedded_thinking_segments(
-                    vendor_part_id, state, state.scanner.flush(end_tag=False), provider_name=state.provider_name
-                )
+            if state.scanner.holding and vendor_part_id not in keep:
+                yield from self._flush_embedded_thinking(vendor_part_id, state, end_tag=False)
+
+    def _flush_embedded_thinking(
+        self, vendor_part_id: VendorId | None, state: _EmbeddedThinkingState, *, end_tag: bool
+    ) -> Iterator[ModelResponseStreamEvent]:
+        yield from self._handle_embedded_thinking_segments(
+            vendor_part_id,
+            state,
+            state.scanner.flush(end_tag=end_tag),
+            id=state.id,
+            provider_name=state.provider_name,
+            provider_details=state.provider_details,
+            citations=state.citations,
+        )
+        state.citations = None
 
     def _handle_embedded_thinking_segments(
         self,

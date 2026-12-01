@@ -174,6 +174,7 @@ async def test_closing_think_tag_after_tool_is_not_leaked_as_text(allow_model_re
             id='split-tags',
         ),
         pytest.param([' <thi'], [TextPart(' <thi')], id='held-back-at-the-end-of-the-stream'),
+        pytest.param(['<thi'], [TextPart('<thi')], id='held-back-from-the-start-at-the-end-of-the-stream'),
     ],
 )
 async def test_thinking_tags_split_across_chunks(
