@@ -11499,10 +11499,11 @@ async def test_agent_exit_in_cancelled_scope_closes_what_it_entered():
 async def test_provider_exit_in_cancelled_scope_closes_client():
     """A provider whose exit runs inside a cancelled scope still closes its client, and a later entry builds a new one."""
     provider = OpenAIProvider(api_key='test-key')
+    first_client = provider.client._client  # pyright: ignore[reportPrivateUsage]
 
     with anyio.CancelScope() as scope:
         async with provider:
-            first_client = provider.client._client  # pyright: ignore[reportPrivateUsage]
+            assert provider.client._client is first_client  # pyright: ignore[reportPrivateUsage]
             assert not first_client.is_closed
             scope.cancel()
     assert first_client.is_closed
