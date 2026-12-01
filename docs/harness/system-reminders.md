@@ -202,6 +202,19 @@ Without a durability engine, generation runs directly in all three cases, with t
 
 Use `LLMReminder` for a regular, model-written refresher of the goal, and `TrajectoryJudge` to correct a run only when it goes off course. For plain goal re-anchoring with no model call, use `GoalReanchor`.
 
+## Authority by kind of text
+
+Each kind of text a capability sends the model has a default authority, set by who wrote it. The defaults today, on a best-effort basis:
+
+| Text | Written by | Reaches the model as |
+|---|---|---|
+| Static `Reminder` content, a `str` a dynamic reminder returns, and `GoalReanchor` text | You, or the library's fixed wording | System voice, as operator text |
+| An `LLMReminder`'s generated text | The reminder model | Data on the user channel, framed as written by the reminder model (authority `'none'`) |
+| A [`TrajectoryJudge`](trajectory-judge.md)'s feedback | The judge model, after reading the run's tool results | Data on the user channel, framed as written by the trajectory judge (authority `'none'`) |
+| The note that a judge steered | The library's fixed wording | System voice, as operator text |
+
+These are defaults, not settings: this release has no option to raise or lower the authority of a kind of text. See [Trajectory Judge](trajectory-judge.md#authority-by-kind-of-text) for the model-judging capabilities as a whole.
+
 ## Observing reminders
 
 Subscribe to `ReminderFiredEvent` to observe reminders after they are appended. Its `text` is what the model is sent: for an `LLMReminder`'s `GeneratedReminder`, the note and the framed text:

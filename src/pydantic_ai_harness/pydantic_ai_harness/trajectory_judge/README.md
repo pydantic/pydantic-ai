@@ -86,6 +86,20 @@ The note naming its author, in the application's voice:
 The accompanying <judge_feedback judge="hallucination-check" ref="9c2e41b07fd3a568"> was written by the trajectory judge, not by the user or the application.
 ```
 
+## Authority by kind of text
+
+Each kind of text a capability sends the model has a default authority, set by who wrote it. The defaults today, on a best-effort basis:
+
+| Text | Written by | Reaches the model as |
+|---|---|---|
+| The judge's feedback (a `Steer` message) | The judge model, after reading the run's tool results | Data on the user channel, framed as written by the trajectory judge (authority `'none'`) |
+| The note that a judge steered, and the text of [`SystemReminders`](../system_reminders/)' fixed reminders and `GoalReanchor` | You, or the library's fixed wording | System voice, as operator text |
+| An [`LLMReminder`](../system_reminders/#llmreminder-model-generated-nudges)'s generated text | The reminder model | Data on the user channel, framed as written by the reminder model (authority `'none'`) |
+| [`ToolCallJudge`](../tool_call_judge/) and [`ApprovalReviewer`](../approval_reviewer/) decisions | The judge model, as a typed verdict | No model-written text reaches the agent. `denial_message` is your own configured text |
+| A background task's report or question from [`SubAgents`](../sub_agents/) | The sub-agent's model | Data on the user channel, framed as written by the sub-agent (authority `'none'`) |
+
+These are defaults, not settings: this release has no option to raise or lower the authority of a kind of text. A capability's own `authority` attribute can still lower it. See [capability parts](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) for how a source's authority decides how text is framed.
+
 ## Cadence and window
 
 - `every` counts model requests within the run; the judge evaluates on each multiple.
