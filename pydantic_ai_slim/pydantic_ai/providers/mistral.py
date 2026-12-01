@@ -3,8 +3,7 @@ from __future__ import annotations as _annotations
 import os
 from typing import overload
 
-# httpx2 exports no public name for the timeout a client gets when it is built without one.
-from httpx2._config import DEFAULT_TIMEOUT_CONFIG as _HTTPX_DEFAULT_TIMEOUT
+import httpx2
 
 from pydantic_ai import ModelProfile
 from pydantic_ai._http import AsyncHTTPClient, create_async_httpx2_client, warn_if_legacy_httpx_client
@@ -60,6 +59,29 @@ _ADJUSTABLE_REASONING_MODELS = frozenset(
 _LARGE_4_MODELS = frozenset({'mistral-large-4', 'mistral-large-4-0'})
 _LARGE_4_REASONING_EFFORTS: frozenset[MistralReasoningEffort] = frozenset({'low', 'medium', 'high'})
 
+# Models that Mistral's API serves without image input: it answers an image with a 400 ("Image input is not
+# enabled for this model"), so an image a tool returns would end the run instead of being replaced by a note.
+# Each ID returned that 400 on 2026-12-01. GLM-5.3 Flash (`zai-glm-5-3-flash`) reads images.
+_TEXT_ONLY_MODELS = frozenset(
+    {
+        'codestral-latest',
+        'codestral-2508',
+        'mistral-code-latest',
+        'mistral-code-fim-latest',
+        'voxtral-small-latest',
+        'voxtral-small-2507',
+        'zai-glm-5-3',
+        'zai-glm-5',
+        'zai-glm-latest',
+        'glm-5-latest',
+        'zai-glm-5-2',
+        'glm-5-2',
+    }
+)
+
+# The timeout an httpx client gets when it is built without one. httpx2 exports no name for it.
+_HTTPX_DEFAULT_TIMEOUT = httpx2.Timeout(5.0)
+
 
 class MistralProvider(Provider[Mistral]):
     """Provider for Mistral API."""
@@ -90,18 +112,9 @@ class MistralProvider(Provider[Mistral]):
                     mistral_reasoning_efforts=_LARGE_4_REASONING_EFFORTS,
                 ),
             )
-        # Text-only models on Mistral's API, which answers an image with a 400 ("Image input is not enabled for
-        # this model"), so an image a tool returns would end the run instead of being replaced by a note. GLM-5.3
-        # Flash (`zai-glm-5-3-flash`) does read images. Checked live 2026-12-01. Set here rather than in
-        # `mistral_model_profile`, which other providers that serve some of these models share.
-        if model_name.startswith(('codestral', 'mistral-code', 'voxtral')) or model_name in {
-            'zai-glm-5-3',
-            'zai-glm-5',
-            'zai-glm-latest',
-            'glm-5-latest',
-            'zai-glm-5-2',
-            'glm-5-2',
-        }:
+        # Set here rather than in `mistral_model_profile`, which other providers that serve some of these models
+        # share.
+        if model_name in _TEXT_ONLY_MODELS:
             profile = merge_profile(profile, ModelProfile(supports_image_input=False))
         return merge_profile(profile, ModelProfile(supports_inline_system_prompts=True))
 
