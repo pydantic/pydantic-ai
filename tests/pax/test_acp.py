@@ -546,25 +546,43 @@ async def test_acp_settings_configure_capabilities_models_and_approval(tmp_path:
     assert isinstance(model_option, schema.SessionConfigOptionSelect)
     assert [opt.value for opt in model_option.options] == ['test', 'anthropic:claude-sonnet-4-6']
 
-    # Verify `acp.approval='full'` runs tools without asking permission.
+    # Verify `acp.approval` modes: `full` runs without asking, default `read-only` asks for `shell`,
+    # and `auto` lets non-destructive commands run while asking before destructive ones.
     store.set('acp.models', 'none')
 
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        if (answer := _answered(messages)) is not None:
-            yield f'done: {answer.strip()}'
-            return
-        yield {0: DeltaToolCall(name='shell', json_args=json.dumps({'command': 'echo ok'}), tool_call_id='c1')}
+    async def _run_shell_command(command: str) -> tuple[schema.PromptResponse, ApprovingClient]:
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            if (answer := _answered(messages)) is not None:
+                yield f'done: {answer.strip()}'
+                return
+            yield {0: DeltaToolCall(name='shell', json_args=json.dumps({'command': command}), tool_call_id='c1')}
 
-    model = FunctionModel(stream_function=stream)
-    async with open_acp_agent(workspace=tmp_path, model=model, store=store, usage_limits=UsageLimits()) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
-            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
-            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
-            response = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('run')])
+        model = FunctionModel(stream_function=stream)
+        async with open_acp_agent(workspace=tmp_path, model=model, store=store, usage_limits=UsageLimits()) as adapter:
+            async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+                await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+                session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+                response = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('run')])
+                return response, client
 
+    response, client = await _run_shell_command('echo ok')
     assert response.stop_reason == 'end_turn'
     assert client.asked == []
     assert 'done: ok' in client.text()
+
+    store.set('acp.approval', 'read-only')
+    response, client = await _run_shell_command('echo ok')
+    assert response.stop_reason == 'end_turn'
+    assert client.asked == ['shell']
+    assert 'done: ok' in client.text()
+
+    store.set('acp.approval', 'auto')
+    response, client = await _run_shell_command('echo ok')
+    assert response.stop_reason == 'end_turn'
+    assert client.asked == []
+    response, client = await _run_shell_command('rm -rf /nonexistent-acp-test-path')
+    assert response.stop_reason == 'end_turn'
+    assert client.asked == ['shell']
 
 
 async def test_initialize_advertises_embedded_context_only(tmp_path: Path) -> None:
@@ -947,6 +965,8 @@ async def test_acp_loads_saved_drop_in_and_launch_plugins_and_skips_ask_user(tmp
 
     assert 'FROM_DROP_IN_PLUGIN' not in seen_instructions[1]
     assert 'FROM_SAVED_PLUGIN' not in seen_instructions[1]
+    assert 'FROM_LAUNCH_PLUGIN' not in seen_instructions[1]
+    assert {'read_file', 'shell'} <= seen_tools[1]
 
 
 async def test_acp_loads_only_approved_project_plugins_and_reports_pending_settings(
@@ -1335,72 +1355,6 @@ def test_connect_mcp_servers_requires_approval_unless_full(tmp_path: Path) -> No
     assert isinstance(_connect_mcp_servers(servers, tmp_path, approval='auto')[0], ApprovalRequiredToolset)
     assert isinstance(_connect_mcp_servers(servers, tmp_path, approval='read-only')[0], ApprovalRequiredToolset)
     assert isinstance(_connect_mcp_servers(servers, tmp_path, approval='full')[0], MCPToolset)
-
-
-def test_strip_approval_handler_unwraps_wrapped_combined_capability() -> None:
-    """`_strip_approval_handler` strips an `ApprovalHandler` nested inside a `WrapperCapability(CombinedCapability)`."""
-    from dataclasses import dataclass
-
-    from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, WrapperCapability
-    from pydantic_ai_pax.cli.acp import _strip_approval_handler  # pyright: ignore[reportPrivateUsage]
-    from pydantic_ai_pax.runtime.permissions import ApprovalHandler
-
-    class _Keep(AbstractCapability[None]):
-        pass
-
-    @dataclass
-    class _DataclassWrapper(WrapperCapability[None]):
-        wrapped: AbstractCapability[None]
-
-    class _PlainWrapper(WrapperCapability[None]):
-        def __init__(self, wrapped: AbstractCapability[None]) -> None:
-            self.wrapped = wrapped
-
-    async def _noop(*_args: object) -> None:  # pragma: no cover
-        return None
-
-    keep = _Keep()
-    combined = CombinedCapability([ApprovalHandler[None](_noop), keep])
-
-    stripped_dc = _strip_approval_handler(_DataclassWrapper(combined))
-    assert isinstance(stripped_dc, _DataclassWrapper)
-    assert isinstance(stripped_dc.wrapped, CombinedCapability)
-    assert list(stripped_dc.wrapped.capabilities) == [keep]
-
-    original_plain = _PlainWrapper(combined)
-    stripped_plain = _strip_approval_handler(original_plain)
-    assert isinstance(stripped_plain, _PlainWrapper)
-    assert stripped_plain is not original_plain
-    assert isinstance(stripped_plain.wrapped, CombinedCapability)
-    assert list(stripped_plain.wrapped.capabilities) == [keep]
-
-
-async def test_strip_approval_handler_filters_dynamic_capability() -> None:
-    """`_strip_approval_handler` filters `ApprovalHandler` returned from (even nested) `DynamicCapability`."""
-    import inspect
-
-    from pydantic_ai.capabilities import DynamicCapability
-    from pydantic_ai.models.test import TestModel
-    from pydantic_ai.tools import RunContext
-    from pydantic_ai.usage import RunUsage
-    from pydantic_ai_pax.cli.acp import _strip_approval_handler  # pyright: ignore[reportPrivateUsage]
-    from pydantic_ai_pax.runtime.permissions import ApprovalHandler
-
-    async def _noop(*_args: object) -> None:  # pragma: no cover
-        return None
-
-    inner = DynamicCapability[None](lambda _ctx: ApprovalHandler[None](_noop))
-    outer = DynamicCapability[None](lambda _ctx: inner)
-    stripped = _strip_approval_handler(outer)
-    assert isinstance(stripped, DynamicCapability)
-
-    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
-    first = stripped.capability_func(ctx)
-    resolved = await first if inspect.isawaitable(first) else first
-    assert isinstance(resolved, DynamicCapability)
-    second = resolved.capability_func(ctx)
-    leaf = await second if inspect.isawaitable(second) else second
-    assert leaf is None
 
 
 async def test_duplicate_acp_commands_across_plugins_fail_loudly(tmp_path: Path) -> None:

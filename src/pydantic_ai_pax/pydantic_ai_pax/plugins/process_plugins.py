@@ -389,12 +389,12 @@ class ProcessPlugins(Generic[DepsT]):
         self.store = store
         self.builtin = canonical_plugin_declarations(builtin)
         self.launch: frozenset[str] = frozenset(canonical_plugin_id(name) for name in launch)
-        self._setting_overrides: dict[str, dict[str, JsonValue]] = {
-            canonical_plugin_id(name): dict(values) for name, values in (setting_overrides or {}).items()
-        }
         """Plugins loaded at start for this launch only, enabled or not; nothing saved says they are enabled."""
         self.staged: dict[str, PluginSettings] = {}
         """A `/plugins add` declaration being tried before it is saved, so rejected settings never reach the store."""
+        self._setting_overrides: dict[str, dict[str, JsonValue]] = {
+            canonical_plugin_id(name): dict(values) for name, values in (setting_overrides or {}).items()
+        }
         self.editing: set[str] = set()
         """Plugins whose settings menu is open, in the terminal or for an edit from elsewhere, so one edits at a time."""
         self.changing = Lock()

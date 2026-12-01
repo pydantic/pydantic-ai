@@ -3,13 +3,11 @@
 stdout carries the protocol alone, so anything else Pax says goes to stderr.
 """
 
-import copy
 import sys
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, is_dataclass, replace
+from dataclasses import dataclass
 from functools import partial
-from inspect import isawaitable
 from pathlib import Path
 from typing import Literal
 
@@ -19,19 +17,11 @@ from anyio import CancelScope, to_thread
 from rich.console import Console
 
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import (
-    AbstractCapability,
-    AgentCapability,
-    CapabilityFunc,
-    CombinedCapability,
-    DynamicCapability,
-    WrapperCapability,
-)
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models import Model, infer_model_profile
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.experimental.acp import (
@@ -59,7 +49,7 @@ from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ACPSurface, SessionEndReason, SessionStart
 from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
-from pydantic_ai_pax.runtime.permissions import ApprovalHandler, KeepDelegatesChecked
+from pydantic_ai_pax.runtime.permissions import KeepDelegatesChecked
 from pydantic_ai_pax.runtime.session import (
     ModelDefaults,
     SavedContextWindows,
@@ -301,62 +291,6 @@ def _runs_terminal_auth(capabilities: schema.ClientCapabilities | None) -> bool:
     return (capabilities.field_meta or {}).get('terminal-auth') is True
 
 
-def _strip_wrapped_approval_handler(
-    capability: WrapperCapability[AgentDepsT],
-) -> AbstractCapability[AgentDepsT] | None:
-    stripped = _strip_approval_handler(capability.wrapped)
-    if stripped is None or stripped is capability.wrapped:
-        return None if stripped is None else capability
-    if is_dataclass(capability):
-        try:
-            return replace(capability, wrapped=stripped)
-        except TypeError:
-            pass
-    cloned = copy.copy(capability)
-    object.__setattr__(cloned, 'wrapped', stripped)
-    return cloned
-
-
-def _strip_approval_handler(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
-    if isinstance(capability, ApprovalHandler):
-        return None
-    if isinstance(capability, WrapperCapability):
-        return _strip_wrapped_approval_handler(capability)
-    if isinstance(capability, DynamicCapability):
-        return replace(capability, capability_func=_wrap_capability_factory(capability.capability_func))
-    if isinstance(capability, CombinedCapability):
-        kept = [c for child in capability.capabilities if (c := _strip_approval_handler(child)) is not None]
-        if len(kept) == len(capability.capabilities) and all(
-            a is b for a, b in zip(kept, capability.capabilities, strict=True)
-        ):
-            return capability
-        return CombinedCapability(kept) if kept else None
-    return capability
-
-
-def _wrap_capability_factory(
-    factory: CapabilityFunc[AgentDepsT],
-) -> CapabilityFunc[AgentDepsT]:
-    async def _filtered(ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
-        produced = factory(ctx)
-        resolved = await produced if isawaitable(produced) else produced
-        return None if resolved is None else _strip_approval_handler(resolved)
-
-    return _filtered
-
-
-def _without_approval_handlers(
-    capabilities: Sequence[AgentCapability[AgentDepsT]],
-) -> tuple[AgentCapability[AgentDepsT], ...]:
-    result: list[AgentCapability[AgentDepsT]] = []
-    for cap in capabilities:
-        if callable(cap):
-            result.append(_wrap_capability_factory(cap))
-        elif (kept := _strip_approval_handler(cap)) is not None:
-            result.append(kept)
-    return tuple(result)
-
-
 async def _session_config(
     session: ACPSession,
     *,
@@ -461,8 +395,7 @@ async def _open_plugin_agent(
     reason: SessionEndReason = 'error'
     try:
         await loader.load_all(exclude=('ask_user',))
-        # Filter out plugin ApprovalHandlers so the ACP client remains the sole approval boundary.
-        plugin_capabilities = _without_approval_handlers(loader.run_capabilities())
+        plugin_capabilities = tuple(loader.run_capabilities())
         permissions = Permissions[None](effective.acp_approval)
         bound: list[AgentCapability[None]] = [
             *plugin_capabilities,
