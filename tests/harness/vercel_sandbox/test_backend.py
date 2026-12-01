@@ -25,6 +25,7 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from pydantic_ai_harness.vercel_sandbox import VercelSandbox, VercelSandboxBackend
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .fake_vercel import FakeVercel, api_error
 
@@ -35,7 +36,8 @@ def _ref(name: str) -> WorkspaceRef:
 
 async def _wait_for(path: Path) -> None:
     """Wait until a command signals it started by creating `path`."""
-    with anyio.fail_after(10):
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        # real-wait: the file is made by a real subprocess, which signals nothing else
         while not path.exists():
             await anyio.sleep(0.01)
 
@@ -104,8 +106,7 @@ class TestCreate:
         host.create_gate = asyncio.Event()
         async with anyio.create_task_group() as group:
             group.start_soon(backend.working_dir)
-            while not host.create_names:
-                await anyio.sleep(0)
+            await host.create_called.wait()
             group.cancel_scope.cancel()
             host.create_gate.set()
         assert backend.ref == _ref(host.only.name)
@@ -187,7 +188,7 @@ class TestRun:
             await VercelSandboxBackend().run(['sh', '-c', 'printf 01234; printf 56789 >&2; exec sleep 30'])
         assert (exc_info.value.stdout, exc_info.value.stderr) == ('012', '567')
         (process,) = host.only.processes
-        with anyio.fail_after(10):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await process.wait()
 
     async def test_a_session_that_ends_during_a_command_is_unavailable(self, host: FakeVercel, tmp_path: Path) -> None:
@@ -281,29 +282,30 @@ class TestClientLifecycle:
         assert [client.closed for client in host.clients] == [True]
 
     async def test_an_operation_starting_as_aclose_begins_keeps_the_client_until_it_ends(
-        self, host: FakeVercel, monkeypatch: pytest.MonkeyPatch
+        self, host: FakeVercel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         backend = VercelSandboxBackend()
         await backend.run(['true'])
         (client,) = host.clients
-        finished: list[str] = []
-        finished_at_close: list[list[str]] = []
+        done_at_close: list[bool] = []
         close = client.aclose
 
         async def recording_close() -> None:
-            finished_at_close.append([*finished])
+            done_at_close.append((tmp_path / 'done').exists())
             await close()
 
         monkeypatch.setattr(client, 'aclose', recording_close)
+        outputs: list[str] = []
 
         async def run() -> None:
-            finished.append((await backend.run(['echo', 'ok'])).stdout)
+            outputs.append((await backend.run(['sh', '-c', 'echo ok; touch done'])).stdout)
 
         # `aclose` finds nothing in flight, then waits for the lock while the command starts and takes it first.
         async with anyio.create_task_group() as group:
             group.start_soon(backend.aclose)
             group.start_soon(run)
-        assert finished_at_close == [['ok\n']]
+        assert outputs == ['ok\n']
+        assert done_at_close == [True]
 
     async def test_concurrent_acloses_close_the_client_once(
         self, host: FakeVercel, caplog: pytest.LogCaptureFixture

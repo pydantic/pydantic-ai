@@ -74,7 +74,8 @@ async def _stop(client: SandboxClient, name: str) -> None:
     """Stop the sandbox's session and wait until Vercel reports it stopped."""
     sandbox = await client.get_sandbox(name=name)
     await sandbox.stop()
-    with anyio.fail_after(120):
+    with anyio.fail_after(120):  # real-wait: Vercel reports the stop only when asked
+        # real-wait: polls the live API, which pushes no status change
         while (await client.get_sandbox(name=name)).status != 'stopped':
             await anyio.sleep(1)
 
@@ -169,7 +170,8 @@ async def test_a_session_stopped_during_a_command_is_unavailable(client: Sandbox
 
         async def stop_once_started() -> None:
             sandbox = await client.get_sandbox(name=name)
-            with anyio.fail_after(60):
+            with anyio.fail_after(60):  # real-wait: a live sandbox's command starts on Vercel's clock
+                # real-wait: polls the live sandbox for the marker, which signals nothing else
                 while (await sandbox.run_command('test', ['-e', marker])).returncode != 0:
                     await anyio.sleep(0.5)
             await sandbox.stop()

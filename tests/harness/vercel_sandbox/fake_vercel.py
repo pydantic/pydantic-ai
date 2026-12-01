@@ -31,6 +31,8 @@ import anyio
 import httpx2
 from vercel.sandbox import SandboxApiError, SandboxStatus, SandboxStreamError
 
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+
 # Output a command writes after it exits is read for this long, then dropped.
 _DRAIN_GRACE = 0.05
 _EXIT_POLL = 0.01
@@ -127,9 +129,11 @@ class FakeSandbox:
         ]
         try:
             # `Process.wait()` would also wait for a background child to close the pipes.
+            # real-wait: polls a real subprocess's exit, which no event signals before its pipes close
             while process.returncode is None:
                 _raise_sink_error(readers)
                 await asyncio.sleep(_EXIT_POLL)
+            # real-wait: a background child can hold the pipes open forever; Vercel stops reading at exit too
             await asyncio.wait(readers, timeout=_DRAIN_GRACE)
             _raise_sink_error(readers)
         finally:
@@ -180,6 +184,7 @@ class FakeClient:
     async def get_or_create_sandbox(self, *, name: str, **kwargs: Any) -> tuple[FakeHandle, bool]:
         owner = self._owner
         owner.create_names.append(name)
+        owner.create_called.set()
         if owner.create_gate is not None:
             await owner.create_gate.wait()
         owner.check_call()
@@ -223,6 +228,8 @@ class FakeVercel:
         self.sandboxes: dict[str, FakeSandbox] = {}
         self.clients: list[FakeClient] = []
         self.create_names: list[str] = []
+        # Set once a create has been called.
+        self.create_called = asyncio.Event()
         self.destroyed: list[str] = []
         # While set, a create waits for it before answering.
         self.create_gate: asyncio.Event | None = None
@@ -268,5 +275,5 @@ class FakeVercel:
         for sandbox in [*self.sandboxes.values()]:
             sandbox.end(sandbox.status)
             for process in sandbox.processes:
-                with anyio.move_on_after(5):
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                     await process.wait()

@@ -19,6 +19,7 @@ from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.vercel_sandbox import VercelSandbox, VercelSandboxBackend
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._tool_calls import call_tools
 from .fake_vercel import FakeVercel
@@ -179,11 +180,12 @@ async def test_a_cancelled_run_closes_its_client(host: FakeVercel, tmp_path: Pat
         capabilities=[VercelSandbox()],
     )
     task = asyncio.create_task(agent.run('go'))
-    with anyio.fail_after(10):
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        # real-wait: the file is made by a real subprocess, which signals nothing else
         while not (tmp_path / 'started').exists():
             await asyncio.sleep(0.01)
     task.cancel()
-    with anyio.fail_after(10), pytest.raises(asyncio.CancelledError):
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(asyncio.CancelledError):
         await task
     assert [client.closed for client in host.clients] == [True]
 
