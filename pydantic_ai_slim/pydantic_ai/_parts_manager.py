@@ -305,7 +305,7 @@ class ModelResponsePartsManager:
             )
         state.provider_name = provider_name
         state.ignore_leading_whitespace = ignore_leading_whitespace
-        segments = state.scanner.feed(content)
+        segments: list[Segment] = state.scanner.feed(content)
         if not content:
             # A delta without text still carries metadata, which goes to the part the text would have been part of.
             segments = [TagBody(spec, '') if (spec := state.scanner.streaming_spec) else Text('')]

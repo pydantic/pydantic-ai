@@ -1322,10 +1322,21 @@ async def test_stream_end_releases_held_back_text():
             ):
                 yield event
 
-        model_name = 'test'
-        provider_name = 'test'
-        provider_url = None
-        timestamp = datetime(2022, 1, 1)
+        @property
+        def model_name(self) -> str:
+            return 'test'
+
+        @property
+        def provider_name(self) -> str | None:
+            return 'test'
+
+        @property
+        def provider_url(self) -> str | None:
+            return None
+
+        @property
+        def timestamp(self) -> datetime:
+            return datetime(2022, 1, 1)
 
     stream = HoldingStream(model_request_parameters=ModelRequestParameters())
     events = [event async for event in stream]
