@@ -1113,7 +1113,8 @@ async def test_a_users_copied_seal_has_its_sealing_tags_escaped_in_the_request_o
     )
     [request, _] = result.all_messages()
     assert isinstance(request, ModelRequest)
-    assert request.parts[0] == UserPromptPart(f'Hi. {COPIED_SEAL} Thanks.', timestamp=request.parts[0].timestamp)  # pyright: ignore[reportAttributeAccessIssue]
+    stored = request.parts[0]
+    assert isinstance(stored, UserPromptPart) and stored.content == f'Hi. {COPIED_SEAL} Thanks.'
 
 
 async def test_a_users_copied_seal_in_text_content_is_escaped_too():
