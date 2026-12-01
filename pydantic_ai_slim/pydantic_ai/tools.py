@@ -99,12 +99,12 @@ Usage `SystemPromptFunc[AgentDepsT]`.
 ToolFuncContext: TypeAlias = Callable[Concatenate[RunContext[AgentDepsT], ToolParams], Any]
 """A tool function that takes `RunContext` as the first argument.
 
-Usage `ToolContextFunc[AgentDepsT, ToolParams]`.
+Usage `ToolFuncContext[AgentDepsT, ToolParams]`.
 """
 ToolFuncPlain: TypeAlias = Callable[ToolParams, Any]
 """A tool function that does not take `RunContext` as the first argument.
 
-Usage `ToolPlainFunc[ToolParams]`.
+Usage `ToolFuncPlain[ToolParams]`.
 """
 ToolFuncEither: TypeAlias = ToolFuncContext[AgentDepsT, ToolParams] | ToolFuncPlain[ToolParams]
 """Either kind of tool function.
