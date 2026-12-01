@@ -1705,8 +1705,10 @@ class GoogleModel(Model[Client]):
                 # Processing mode is independent of the source, including YouTube's native URI route.
                 part_dict['media_processing'] = vendor_metadata.pop('media_processing')
             # The remaining keys map to `video_metadata`, which only applies to video parts.
+            # An unknown media type (e.g. a Google file URI passed without `media_type`) may be a video.
             is_video = isinstance(file, VideoUrl) or (
-                isinstance(file, (BinaryContent, UploadedFile)) and file.media_type.startswith('video/')
+                isinstance(file, (BinaryContent, UploadedFile))
+                and (file.media_type.startswith('video/') or file.media_type == 'application/octet-stream')
             )
             if vendor_metadata and is_video:
                 part_dict['video_metadata'] = VideoMetadataDict(**vendor_metadata)

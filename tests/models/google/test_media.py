@@ -160,6 +160,21 @@ MEDIA_RESOLUTION_CASES = [
             'video_metadata': {'start_offset': '10s', 'end_offset': '30s'},
         },
     ),
+    MediaResolutionCase(
+        id='uploaded_video_without_media_type',
+        content=UploadedFile(
+            file_id='https://generativelanguage.googleapis.com/v1beta/files/video123',
+            provider_name='google',
+            vendor_metadata={'start_offset': '10s', 'end_offset': '30s'},
+        ),
+        expected={
+            'file_data': {
+                'file_uri': 'https://generativelanguage.googleapis.com/v1beta/files/video123',
+                'mime_type': 'application/octet-stream',
+            },
+            'video_metadata': {'start_offset': '10s', 'end_offset': '30s'},
+        },
+    ),
 ]
 
 

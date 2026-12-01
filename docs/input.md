@@ -392,8 +392,7 @@ async def main():
         file = await provider.client.aio.files.upload(file=f)
         assert file.uri is not None
 
-    # Reference the uploaded file by URI (media_type is optional for Google,
-    # but a video needs media_type='video/...' to get video_metadata)
+    # Reference the uploaded file by URI (media_type is optional for Google)
     agent = Agent(model)
     result = await agent.run(
         [
