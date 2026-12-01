@@ -249,10 +249,6 @@ def test_test_model():
     agent.run_sync('hi')
 """
 
-# The sessions run on this process's main thread, where `run_sync` installs an event loop and leaves it open for the
-# next sync call, and the next `asyncio.run()` replaces it. Left to the garbage collector, a replaced loop is
-# finalized in this test's teardown, where its self-pipe socket can be finalized before it and fail the test with
-# `ValueError: Invalid file descriptor: -1`. So each session test closes the loop it leaves behind.
 RUN_RESULTS = """
 import asyncio
 
@@ -446,6 +442,10 @@ def test_close(stream_class):
     asyncio.run(run())
 """
 
+# The sessions run on this process's main thread, where `run_sync` installs an event loop and leaves it open for the
+# next sync call, and the next `asyncio.run()` replaces it. Left to the garbage collector, a replaced loop is
+# finalized in this test's teardown, where its self-pipe socket can be finalized before it and fail the test with
+# `ValueError: Invalid file descriptor: -1`. So each session test closes the loop it leaves behind.
 CONFTEST = """
 import asyncio
 import warnings
