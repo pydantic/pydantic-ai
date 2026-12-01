@@ -349,6 +349,7 @@ def _check_step_persistence(merged: StepPersistence[None]) -> None:
 
 def _check_wrap_up_at_limits(merged: WrapUpAtLimits[None]) -> None:
     assert (merged.prompt, merged.timeout_margin) == ('second', 30.0)
+    assert merged._authority_ceiling == 'none'  # pyright: ignore[reportPrivateUsage]
 
 
 def _check_summarizing(merged: SummarizingCompaction[None]) -> None:
@@ -561,8 +562,8 @@ CASES: dict[str, CapabilityCase] = {
         Combines(
             'one wrap-up prompt per final request; two would each add their own',
             lambda: (
-                WrapUpAtLimits[None](prompt='first', timeout_margin=30.0),
-                WrapUpAtLimits[None](prompt='second', timeout_margin=None),
+                WrapUpAtLimits[None](prompt='first', timeout_margin=30.0).with_authority('none'),
+                WrapUpAtLimits[None](prompt='second', timeout_margin=10.0),
             ),
             _check_wrap_up_at_limits,
         ),

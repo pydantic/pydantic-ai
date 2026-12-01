@@ -8,6 +8,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Literal, TypeAlias, TypeVar
 
 from pydantic_ai._capability_parts import check_operator_text
+from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -113,7 +114,7 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
         """Combine `WrapUpAtLimits` sharing an id into one: the later `prompt` wins, and the larger `timeout_margin`.
 
         The larger margin wraps up earlier, so neither instance's reserve is cut short. The combined one doesn't wrap up
-        for time only when no instance does.
+        for time only when no instance does. The merge's other state, such as the lowest authority ceiling, is kept.
         """
         merged = super().combine(capabilities)
         assert isinstance(merged, WrapUpAtLimits)
@@ -122,7 +123,7 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
             for capability in capabilities
             if isinstance(capability, WrapUpAtLimits) and capability.timeout_margin is not None
         ]
-        return replace(merged, timeout_margin=max(margins) if margins else None)
+        return replace_no_init(merged, timeout_margin=max(margins) if margins else None)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> WrapUpAtLimits[AgentDepsT]:
         """Return a fresh capability, so each run measures its own steps."""
