@@ -277,7 +277,9 @@ Step names are built from the agent's `name` and each toolset's `id`:
 | `{name}__model.request` | one model request segment |
 | `{name}__model.request_stream` | one streamed model request segment |
 | `{name}__model.compact_messages` | one model message-compaction operation |
+| `{name}__model.count_tokens` | one token count ahead of a model request, with `count_tokens_before_request` |
 | `{name}__model.cancel_suspended_response` | tearing down a suspended response |
+| `{name}__sleep` | a wait before checking again on a response the model provider is still working on, such as a batch |
 | `{name}__capability__{capability_id}.{operation}` | an operation contributed by another capability |
 | `{name}__function_toolset__{id}.validate_args` | validating a function tool call's arguments |
 | `{name}__function_toolset__{id}.call_tool:{tool}` | a function tool call |
@@ -302,6 +304,36 @@ records a model request's or tool call's span, and a model request's token and c
 invocation that ran it, and an agent run's span in each invocation that did work for it. A resumed
 execution's traces show only the work that invocation did, and costs are counted once.
 
+Upgrading Pydantic AI to a version in which stateless
+[`OpenAICompaction`](https://pydantic.dev/docs/ai/models/openai/#message-compaction) emits
+[compaction events](https://pydantic.dev/docs/ai/capabilities/compaction/#compaction-events) adds
+two `{name}__event_stream_handler` steps, one per event, to a run in which it compacts, so
+executions already in flight that compact this way and have an `event_stream_handler` resume with a
+different step sequence: deploy under a new published version and let in-flight executions drain on
+the previous one. Runs without an `event_stream_handler`, or that don't use
+`OpenAICompaction(stateless=True)`, are unaffected by that.
+
+With [`ModelFallback`](https://pydantic.dev/docs/ai/capabilities/model-fallback/), or a hook of your
+own that raises
+[`RetryModelRequest`](https://pydantic.dev/docs/ai/capabilities/custom/#model-request-attempts),
+stateless `OpenAICompaction` now compacts in each request attempt, for the model serving it. Every
+attempt that reaches compaction emits a compaction start event, even when its candidate isn't an
+`OpenAIResponsesModel` and declines to compact; only an `OpenAIResponsesModel` candidate makes the
+compaction call. When an attempt fails, its compaction is discarded and a later
+`OpenAIResponsesModel` candidate compacts again. Stateless `OpenAICompaction` also makes a run retry
+a request that exceeds the model's context window, even without `ModelFallback`: the request is
+compacted and sent again, which is one more compaction call and one more model request. An execution
+already in flight that used stateless `OpenAICompaction` and hits either case can therefore resume
+with extra steps; deploy under a new published version and let in-flight executions drain on the
+previous one. Without `ModelFallback`, a hook that raises `RetryModelRequest`, or an overflow, a
+step makes one attempt and compacts once, as before.
+
+A run started without `run_id=` gets a default built from a hash of the durable execution ARN, the
+agent's `name`, and how many runs that agent has started in the invocation so far, across all its
+`run_durable` calls. Its default `conversation_id` follows from it, so a resumed execution gives each
+run the IDs it had before. Runs are numbered in the order they start, so pass `run_id=` to runs of one
+agent that start concurrently. A run started inside a parallel branch gets a random ID.
+
 ## Constraints
 
 - **Steps are at least once, and retried by default.** A step is checkpointed after it runs, so an
@@ -321,8 +353,16 @@ execution's traces show only the work that invocation did, and costs are counted
     ```
 
 - **Retries stack.** Pydantic AI and provider clients have their own retry logic. Leaving those
-  enabled alongside the step retry policy multiplies the attempts and mishandles `Retry-After`;
-  disable one side.
+  enabled alongside the step retry policy multiplies the attempts, and a retry inside the step
+  waits out the provider's `Retry-After` while the invocation runs. Disable one side, for example
+  with `model_settings={'max_retries': 0}` on the agent.
+- **A model step's retry waits the provider's `Retry-After`.** When a model request fails with a
+  model error that has a `retry_after` (read from a `Retry-After` or `retry-after-ms` header, for
+  example) and the step's retry strategy retries it, the execution suspends for that long, rounded
+  up to whole seconds (at least one), instead of the strategy's delay. No compute is billed while it waits. The
+  strategy still decides whether to retry, so its attempt limit and error filters apply. A strategy
+  is a function with no maximum to read, so the wait is capped at the strategy's own delay for that
+  attempt or a minute, whichever is longer.
 - **Tool calls run one at a time.** A step's identity comes from the order steps are reached, so
   concurrently scheduled tool calls could claim each other's checkpoints when the execution
   resumes. Inside a durable handler the run is switched to sequential tool execution. Outside one
@@ -333,8 +373,10 @@ execution's traces show only the work that invocation did, and costs are counted
 - **Changing the shape of the run breaks in-flight executions.** A resumed execution matches
   checkpoints by the order operations are reached, so anything that changes the number or order of
   steps breaks executions started under the old code: adding or removing a tool or MCP server,
-  flipping a `metadata={'aws_lambda': False}` opt-out, or adding an `event_stream_handler` (which
-  switches the model step to `model.request_stream` and adds handler steps). SDK 2.0 and later
+  flipping a `metadata={'aws_lambda': False}` opt-out, adding an `event_stream_handler` (which
+  switches the model step to `model.request_stream` and adds handler steps), or upgrading an agent with
+  an `event_stream_handler` to a version that hands it `ModelResponseRejectedEvent`, which adds a
+  handler step for each rejected response. SDK 2.0 and later
   compare each step's type and name on replay, so these changes, and renaming the agent, a toolset
   `id` or a tool, or changing the id a non-default model runs under (a `models=` key or the `model=`
   passed to `agent.run`), which is [part of its step names](#what-gets-checkpointed), fail the
@@ -342,6 +384,11 @@ execution's traces show only the work that invocation did, and costs are counted
   served another step's recorded result, which usually fails to decode but can return the wrong
   data. Either way, deploy under a new published version and let in-flight executions drain on the
   old one.
+- **A held dynamic toolset is built outside any step.** A `DynamicToolset` built with
+  `per_run_step=False` is resolved once per run and held for its steps. Its factory, and the
+  `for_run` of the toolset it returns (for an `MCPToolset`, its `auth` or `headers` function), run in
+  the handler on every invocation, so keep them deterministic given the run's `deps` and leave their
+  I/O to the steps.
 - **Step results must survive the SDK serializer.** Results are checkpointed through the Lambda
   SDK's serializer. Tool results are encoded by Pydantic first, so structured returns such as
   `ToolReturn` and `BinaryContent` round-trip; a value Pydantic cannot serialize does not.
@@ -362,10 +409,12 @@ execution's traces show only the work that invocation did, and costs are counted
   state. A turn costs one model step plus one step per tool call, so the operation budget is
   generous, but large tool results consume the state budget: return a reference (an S3 key, say)
   rather than a blob.
-- **Batched requests wait in the invocation.** Under [`BatchModelRequests`](https://pydantic.dev/docs/ai/core-concepts/batch/#durable-execution), submitting a
-  request and each check on its batch are durable steps, but the waits between checks are plain
-  sleeps: the invocation has to stay up for as long as the batch takes, within its timeout, and a
-  recovered run sleeps again through the waits it already did.
+- **Waits between checks suspend the execution.** The waits between checks of a background
+  response or a [`BatchModelRequests`](https://pydantic.dev/docs/ai/core-concepts/batch/#durable-execution) batch are durable Lambda waits: the invocation returns,
+  no compute is billed until the wait is over, and the next invocation replays the checkpoints and
+  continues with the same job, so a batch can take longer than the 15-minute invocation timeout.
+  Lambda times waits in whole seconds, so a shorter wait takes one second, and each wait costs an
+  invocation that replays the run's checkpoints.
 
 ## Per-tool configuration
 
@@ -387,6 +436,8 @@ def charge_card(amount: int) -> str:
 `metadata={'aws_lambda': False}` opts a tool out of checkpointing entirely, so it runs inline on
 every attempt. Use it for cheap, side-effect-free tools whose result is not worth a checkpoint. MCP
 tools cannot opt out, because they perform I/O that must not re-run when the execution resumes.
+The engine-neutral [`durable=False`](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#running-a-tool-outside-the-durable-unit) opts an async
+function tool out the same way on every engine; an `'aws_lambda'` key on the same tool wins.
 
 `AWSLambdaDurability(step_config=...)` sets the base configuration for every step. Per-tool metadata
 overrides it key by key, so a tool that sets only `step_semantics` keeps the base `retry_strategy`.

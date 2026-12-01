@@ -11,7 +11,7 @@ import random
 
 from pydantic_ai import Agent, RunContext
 
-agent = Agent('google:gemini-3-flash-preview', name='dice_tools_agent', deps_type=str)
+agent = Agent('google:gemini-4-hydrogen', name='dice_tools_agent', deps_type=str)
 
 
 @agent.tool_plain
@@ -42,6 +42,9 @@ send the docstring written under each member as that option's description; the e
 described `const`s. This is the enum counterpart to `model_config = ConfigDict(use_attribute_docstrings=True)`
 on a Pydantic model — an `Enum` has no config to carry a flag, and any assigned class attribute becomes a
 member, so a base class is the marker.
+The docstrings are read from source (a notebook cell works). An enum built by calling an opted-in enum class
+(`Priority('Urgency', {...})`) has none, so it warns with `EnumDocstringsUnavailableWarning` and stays a plain
+list: use `Choices()` for options built at run time.
 
 ```python
 from enum import StrEnum
@@ -139,7 +142,7 @@ When each user has their own credentials for the MCP server (a multi-user or mul
 
 When you need to manage the toolset lifecycle yourself, share an MCP server across multiple agents, or use FastMCP-specific configuration that doesn't fit the capability shape, use [`MCPToolset`](https://pydantic.dev/docs/ai/mcp/client/) directly and pass it via `toolsets=[...]`. Its `tool_error_behavior` controls how a tool error from the server surfaces: `'retry'` (default) raises `ModelRetry`, `'failed'` raises `ToolFailed` (recorded as `outcome='failed'`), and `'error'` raises the raw `fastmcp` `ToolError`. For SEP-1686 tools with optional task support, set `prefer_tasks=False` to use normal calls; required tasks still use task-augmented execution.
 
-An agent inside an MCP server can use `MCPSamplingModel(ctx.session)` to request inference from the connected client. It accepts prior function tool calls, results, and retries via `message_history` using the MCP 2025-11-25 sampling format. This preserves completed tool exchanges; it does not enable new tool calls or multimodal tool results. See [MCP sampling](https://pydantic.dev/docs/ai/mcp/server/#mcp-sampling).
+An agent inside an MCP server can use `MCPSamplingModel(ctx.session)` to request inference from the connected client. It accepts prior function tool calls, results, and retries via `message_history` using the MCP 2025-11-25 sampling format. This preserves completed tool exchanges; it does not enable new tool calls or multimodal tool results. It sends its request in the middle of the tool call, so the client must connect with FastMCP 3 or a FastMCP 4 `Client(..., mode='legacy')`; on FastMCP 4's default (2026-07-28) protocol the request fails with `NoBackChannelError`. See [MCP sampling](https://pydantic.dev/docs/ai/mcp/server/#mcp-sampling) and [how the server asks](https://pydantic.dev/docs/ai/mcp/client/#how-the-server-asks).
 
 ## Search with DuckDuckGo, Tavily, or Exa
 
@@ -159,5 +162,5 @@ agent = Agent(
 
 Good default split:
 
-- use `WebSearch()` capability when the user wants model-agnostic search with native fallback
+- use the `WebSearch()` capability when the user wants the provider's native search; it is native-only by default, so add `local='duckduckgo'` (or another tool) to search on models without native search
 - use `duckduckgo_search_tool()` / Tavily / Exa when the user explicitly wants those engines as tools

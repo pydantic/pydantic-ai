@@ -6,7 +6,7 @@ from typing import Literal, overload
 from pydantic_ai import ModelProfile
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles import merge_profile
-from pydantic_ai.profiles.deepseek import deepseek_model_profile
+from pydantic_ai.profiles.deepseek import _DEEPSEEK_V4_PATTERN, deepseek_model_profile  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer, OpenAIModelProfile
 
 try:
@@ -29,6 +29,21 @@ DeepSeekModelName = Literal[
 ]
 
 
+class DeepSeekModelProfile(OpenAIModelProfile, total=False):
+    """Profile for models used with [`DeepSeekResponsesModel`][pydantic_ai.models.deepseek.DeepSeekResponsesModel].
+
+    ALL FIELDS MUST BE `deepseek_` PREFIXED SO YOU CAN MERGE THEM WITH OTHER MODELS.
+    """
+
+    deepseek_supports_web_tools: bool
+    """Whether the model runs DeepSeek's server-side `deepseek_web_search` and `deepseek_read_url` tools. Default: `False`.
+
+    When set, [`DeepSeekResponsesModel`][pydantic_ai.models.deepseek.DeepSeekResponsesModel] sends
+    [`WebSearchTool`][pydantic_ai.native_tools.WebSearchTool] and [`WebFetchTool`][pydantic_ai.native_tools.WebFetchTool]
+    as these tools. See [DeepSeek's web tools guide](https://api-docs.deepseek.com/guides/web_tools/).
+    """
+
+
 class DeepSeekProvider(_OpenAISDKProvider):
     """Provider for DeepSeek API."""
 
@@ -47,7 +62,7 @@ class DeepSeekProvider(_OpenAISDKProvider):
     @staticmethod
     def model_profile(model_name: str) -> ModelProfile | None:
         profile = deepseek_model_profile(model_name)
-        is_flash_or_v4 = model_name == 'deepseek-flash' or model_name.startswith('deepseek-v4-')
+        is_flash_or_v4 = model_name == 'deepseek-flash' or _DEEPSEEK_V4_PATTERN.match(model_name) is not None
         thinks_by_default = is_flash_or_v4 or model_name == 'deepseek-reasoner'
 
         # As DeepSeekProvider is most often used with OpenAIChatModel, which used to unconditionally use OpenAIJsonSchemaTransformer,
@@ -57,8 +72,10 @@ class DeepSeekProvider(_OpenAISDKProvider):
         return merge_profile(
             OpenAIModelProfile(json_schema_transformer=OpenAIJsonSchemaTransformer),
             profile,
-            # Scope this API alias's thinking support to DeepSeek's endpoint.
-            ModelProfile(supports_thinking=True) if model_name == 'deepseek-flash' else None,
+            # Scope this API alias's thinking and web tool support to DeepSeek's endpoint.
+            DeepSeekModelProfile(supports_thinking=True, deepseek_supports_web_tools=True)
+            if model_name == 'deepseek-flash'
+            else None,
             OpenAIModelProfile(
                 supports_json_object_output=True,
                 openai_chat_thinking_field='reasoning_content',
@@ -75,8 +92,8 @@ class DeepSeekProvider(_OpenAISDKProvider):
                 # DeepSeek rejects a forced tool choice only while thinking is on, answering
                 # `Thinking mode does not support this tool_choice`. `deepseek-reasoner` cannot turn
                 # thinking off, so for it the restriction is unconditional; Flash and V4 models can, so
-                # theirs is evaluated per request. `startswith` covers future deepseek-v4-* SKUs
-                # without listing each one.
+                # theirs is evaluated per request. The shared V4 point-release matcher covers future
+                # deepseek-v4-* SKUs without listing each one.
                 supports_forced_tool_choice=model_name != 'deepseek-reasoner',
                 supports_forced_tool_choice_with_thinking=not is_flash_or_v4,
                 # Thinking is on by default on Flash, V4 models and `deepseek-reasoner`; every other

@@ -15,9 +15,9 @@ from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime as _datetime
-from types import AsyncGeneratorType, TracebackType
+from types import AsyncGeneratorType, NoneType, TracebackType
 from typing import Any, Literal, cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import anyio
 import httpx2
@@ -74,6 +74,8 @@ from pydantic_ai import (
 )
 from pydantic_ai._agent_graph import GraphAgentState
 from pydantic_ai._output import TextOutputProcessor, TextOutputSchema
+from pydantic_ai._parts_manager import ModelResponsePartsManager
+from pydantic_ai._special_tokens import StreamRestorer
 from pydantic_ai._sync_stream import (
     SyncStreamBridge,
     _finalize_loop,  # pyright: ignore[reportPrivateUsage]
@@ -88,6 +90,7 @@ from pydantic_ai.capabilities import (
     HandleDeferredToolCalls,
     WrapModelRequestHandler,
 )
+from pydantic_ai.direct import model_request_stream
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry
 from pydantic_ai.models import CompletedStreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -98,14 +101,20 @@ from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import DeferredToolResults, ToolApproved, ToolDefinition, ToolDenied
 from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_graph import End
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ._inline_snapshot import snapshot
 from .canonical_system_utils import PROVIDER_NAME, StampedModel
-from .conftest import IsDatetime, IsInt, IsNow, IsStr, legacy_retry_prompt_part, message_part
+from .conftest import (
+    IsDatetime,
+    IsInt,
+    IsNow,
+    IsStr,
+    assert_cancellation_leaks_no_tasks,
+    legacy_retry_prompt_part,
+    message_part,
+)
 from .realtime.simulation._loop import SimulatedLoop
-
-READINESS_WAIT_TIMEOUT = 5
-"""Seconds to wait for something that should happen promptly: only a hang should exceed it on a loaded runner."""
 
 
 class Foo(BaseModel):
@@ -137,7 +146,7 @@ async def test_streamed_text_response():
                 ),
                 ModelResponse(
                     parts=[ToolCallPart(tool_name='ret_a', args={'x': 'a'}, tool_call_id=IsStr())],
-                    usage=RequestUsage(input_tokens=51),
+                    usage=RequestUsage(input_tokens=51, output_tokens=5),
                     model_name='test',
                     model_id='test:test',
                     timestamp=IsNow(tz=datetime.UTC),
@@ -161,7 +170,7 @@ async def test_streamed_text_response():
             RunUsage(
                 requests=2,
                 input_tokens=103,
-                output_tokens=5,
+                output_tokens=10,
                 tool_calls=1,
             )
         )
@@ -179,7 +188,7 @@ async def test_streamed_text_response():
                 ),
                 ModelResponse(
                     parts=[ToolCallPart(tool_name='ret_a', args={'x': 'a'}, tool_call_id=IsStr())],
-                    usage=RequestUsage(input_tokens=51),
+                    usage=RequestUsage(input_tokens=51, output_tokens=5),
                     model_name='test',
                     model_id='test:test',
                     timestamp=IsNow(tz=datetime.UTC),
@@ -199,7 +208,7 @@ async def test_streamed_text_response():
                 ),
                 ModelResponse(
                     parts=[TextPart(content='{"ret_a":"a-apple"}')],
-                    usage=RequestUsage(input_tokens=52, output_tokens=11),
+                    usage=RequestUsage(input_tokens=52, output_tokens=9),
                     model_name='test',
                     model_id='test:test',
                     timestamp=IsNow(tz=datetime.UTC),
@@ -213,7 +222,7 @@ async def test_streamed_text_response():
             RunUsage(
                 requests=2,
                 input_tokens=103,
-                output_tokens=11,
+                output_tokens=14,
                 tool_calls=1,
             )
         )
@@ -243,7 +252,7 @@ def test_streamed_text_sync_response():
             ),
             ModelResponse(
                 parts=[ToolCallPart(tool_name='ret_a', args={'x': 'a'}, tool_call_id=IsStr())],
-                usage=RequestUsage(input_tokens=51),
+                usage=RequestUsage(input_tokens=51, output_tokens=5),
                 model_name='test',
                 model_id='test:test',
                 timestamp=IsNow(tz=datetime.UTC),
@@ -268,7 +277,7 @@ def test_streamed_text_sync_response():
         RunUsage(
             requests=2,
             input_tokens=103,
-            output_tokens=5,
+            output_tokens=10,
             tool_calls=1,
         )
     )
@@ -279,7 +288,7 @@ def test_streamed_text_sync_response():
     assert result.response == snapshot(
         ModelResponse(
             parts=[TextPart(content='{"ret_a":"a-apple"}')],
-            usage=RequestUsage(input_tokens=52, output_tokens=11),
+            usage=RequestUsage(input_tokens=52, output_tokens=9),
             model_name='test',
             model_id='test:test',
             timestamp=IsDatetime(),
@@ -296,7 +305,7 @@ def test_streamed_text_sync_response():
             ),
             ModelResponse(
                 parts=[ToolCallPart(tool_name='ret_a', args={'x': 'a'}, tool_call_id=IsStr())],
-                usage=RequestUsage(input_tokens=51),
+                usage=RequestUsage(input_tokens=51, output_tokens=5),
                 model_name='test',
                 model_id='test:test',
                 timestamp=IsNow(tz=datetime.UTC),
@@ -316,7 +325,7 @@ def test_streamed_text_sync_response():
             ),
             ModelResponse(
                 parts=[TextPart(content='{"ret_a":"a-apple"}')],
-                usage=RequestUsage(input_tokens=52, output_tokens=11),
+                usage=RequestUsage(input_tokens=52, output_tokens=9),
                 model_name='test',
                 model_id='test:test',
                 timestamp=IsNow(tz=datetime.UTC),
@@ -330,7 +339,7 @@ def test_streamed_text_sync_response():
         RunUsage(
             requests=2,
             input_tokens=103,
-            output_tokens=11,
+            output_tokens=14,
             tool_calls=1,
         )
     )
@@ -1665,9 +1674,10 @@ async def test_streamed_structured_response():
                     tool_name='final_result',
                     args={'response': ['a', 'a']},
                     tool_call_id='pyd_ai_tool_call_id__final_result',
+                    tool_kind='output',
                 )
             ],
-            usage=RequestUsage(input_tokens=50),
+            usage=RequestUsage(input_tokens=50, output_tokens=7),
             model_name='test',
             model_id='test:test',
             timestamp=IsDatetime(),
@@ -2128,6 +2138,7 @@ async def test_call_tool():
                             tool_name='final_result',
                             args='{"response": ["hello world", 2]}',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                         )
                     ],
                     usage=RequestUsage(input_tokens=50, output_tokens=7),
@@ -2143,6 +2154,7 @@ async def test_call_tool():
                             tool_name='final_result',
                             content='Final result processed.',
                             timestamp=IsNow(tz=datetime.UTC),
+                            tool_kind='output',
                             tool_call_id=IsStr(),
                         )
                     ],
@@ -2669,6 +2681,46 @@ class TestStreamingCachedOutput:
         # Second output should be the original cached value (not mutated)
         assert output2 == Foo(a=42, b='FOO')
 
+    @pytest.mark.parametrize(
+        'reads',
+        [
+            pytest.param(('get_output',), id='get_output'),
+            pytest.param(('get_output', 'get_output'), id='get_output_twice'),
+            pytest.param(('stream_output',), id='stream_output'),
+            pytest.param(('stream_output', 'stream_output'), id='stream_output_twice'),
+            pytest.param(('stream_output', 'get_output'), id='stream_output_then_get_output'),
+            pytest.param(('get_output', 'stream_output'), id='get_output_then_stream_output'),
+        ],
+    )
+    async def test_none_output_validated_once(self, reads: tuple[Literal['get_output', 'stream_output'], ...]):
+        """A final output of `None` runs the output function and each validator once, however it is read.
+
+        Not a VCR test: how often they run is local and provider-independent, and a cassette records none of it.
+        """
+        final_calls: list[str] = []
+
+        def lookup(ctx: RunContext, key: int) -> int | None:
+            if not ctx.partial_output:
+                final_calls.append('function')
+            return None
+
+        agent: Agent[None, int | None] = Agent(TestModel(), output_type=lookup)
+
+        @agent.output_validator
+        def check(ctx: RunContext, value: int | None) -> int | None:
+            if not ctx.partial_output:
+                final_calls.append('validator')
+            return value
+
+        async with agent.run_stream('test') as result:
+            for read in reads:
+                if read == 'get_output':
+                    assert await result.get_output() is None
+                else:
+                    assert [output async for output in result.stream_output(debounce_by=None)][-1] is None
+
+        assert final_calls == ['function', 'validator']
+
 
 class OutputType(BaseModel):
     """Result type used by multiple tests."""
@@ -2734,7 +2786,12 @@ class TestMultipleToolCalls:
                 ),
                 ModelResponse(
                     parts=[
-                        ToolCallPart(tool_name='final_result', args='{"value": "final"}', tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"value": "final"}',
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
                         ToolCallPart(tool_name='regular_tool', args='{"x": 1}', tool_call_id=IsStr()),
                         ToolCallPart(tool_name='another_tool', args='{"y": 2}', tool_call_id=IsStr()),
                         ToolCallPart(tool_name='deferred_tool', args='{"x": 3}', tool_call_id=IsStr()),
@@ -2752,6 +2809,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Final result processed.',
                             timestamp=IsNow(tz=datetime.UTC),
+                            tool_kind='output',
                             tool_call_id=IsStr(),
                         ),
                         ToolReturnPart(
@@ -2942,8 +3000,18 @@ class TestMultipleToolCalls:
                 ),
                 ModelResponse(
                     parts=[
-                        ToolCallPart(tool_name='first_output', args='{"value": "first"}', tool_call_id=IsStr()),
-                        ToolCallPart(tool_name='second_output', args='{"value": "second"}', tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='first_output',
+                            args='{"value": "first"}',
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
+                        ToolCallPart(
+                            tool_name='second_output',
+                            args='{"value": "second"}',
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
                     ],
                     usage=RequestUsage(input_tokens=50, output_tokens=8),
                     model_name='function::stream_function',
@@ -2958,12 +3026,14 @@ class TestMultipleToolCalls:
                             tool_name='first_output',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=datetime.UTC),
                         ),
                         ToolReturnPart(
                             tool_name='second_output',
                             content='Output tool not used - a final result was already processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=datetime.UTC),
                         ),
                     ],
@@ -3000,8 +3070,18 @@ class TestMultipleToolCalls:
                 ),
                 ModelResponse(
                     parts=[
-                        ToolCallPart(tool_name='final_result', args='{"value": "first"}', tool_call_id=IsStr()),
-                        ToolCallPart(tool_name='final_result', args='{"value": "second"}', tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"value": "first"}',
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"value": "second"}',
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
                     ],
                     usage=RequestUsage(input_tokens=50, output_tokens=8),
                     model_name='function::sf',
@@ -3016,12 +3096,14 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Final result processed.',
                             timestamp=IsNow(tz=datetime.UTC),
+                            tool_kind='output',
                             tool_call_id=IsStr(),
                         ),
                         ToolReturnPart(
                             tool_name='final_result',
                             content='Output tool not used - a final result was already processed.',
                             timestamp=IsNow(tz=datetime.UTC),
+                            tool_kind='output',
                             tool_call_id=IsStr(),
                         ),
                     ],
@@ -3098,6 +3180,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             args='{"value": "final"}',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                         ),
                         ToolCallPart(
                             tool_name='another_tool',
@@ -3128,6 +3211,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=datetime.UTC),
                         ),
                         ToolReturnPart(
@@ -3239,6 +3323,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             args='{"value": "final"}',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                         ),
                         ToolCallPart(
                             tool_name='regular_tool',
@@ -3259,6 +3344,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Output tool not used - a final result was already processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=datetime.UTC),
                         ),
                         ToolReturnPart(
@@ -3271,6 +3357,7 @@ class TestMultipleToolCalls:
                     timestamp=IsNow(tz=datetime.UTC),
                     run_id=IsStr(),
                     conversation_id=IsStr(),
+                    metadata={'__pydantic_ai__': {'deferred_pause': True}},
                 ),
             ]
         )
@@ -3281,7 +3368,7 @@ class TestMultipleToolCalls:
 
         async def sf(_: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
             assert info.output_tools is not None
-            yield {1: DeltaToolCall('deferred_tool')}
+            yield {1: DeltaToolCall('deferred_tool', tool_call_id='deferred_tool')}
             yield {2: DeltaToolCall('regular_tool', '{"x": 1}')}
 
         agent = Agent(
@@ -3302,7 +3389,10 @@ class TestMultipleToolCalls:
         async with agent.run_stream('test early strategy with external tool call') as result:
             response = await result.get_output()
             assert response == snapshot(
-                DeferredToolRequests(calls=[ToolCallPart(tool_name='deferred_tool', tool_call_id=IsStr())])
+                DeferredToolRequests(
+                    calls=[ToolCallPart(tool_name='deferred_tool', tool_call_id=IsStr())],
+                    validated_args={'deferred_tool': {}},
+                )
             )
             messages = result.all_messages()
 
@@ -3351,6 +3441,7 @@ class TestMultipleToolCalls:
                     timestamp=IsNow(tz=datetime.UTC),
                     run_id=IsStr(),
                     conversation_id=IsStr(),
+                    metadata={'__pydantic_ai__': {'deferred_pause': True}},
                 ),
             ]
         )
@@ -3396,7 +3487,7 @@ class TestMultipleToolCalls:
                             tool_call_id=IsStr(),
                         )
                     ],
-                    usage=RequestUsage(input_tokens=57),
+                    usage=RequestUsage(input_tokens=57, output_tokens=4),
                     model_name='test',
                     model_id='test:test',
                     timestamp=IsNow(tz=datetime.UTC),
@@ -3420,12 +3511,10 @@ class TestMultipleToolCalls:
                 ModelResponse(
                     parts=[
                         ToolCallPart(
-                            tool_name='final_result',
-                            args={'value': 'a'},
-                            tool_call_id=IsStr(),
+                            tool_name='final_result', args={'value': 'a'}, tool_call_id=IsStr(), tool_kind='output'
                         )
                     ],
-                    usage=RequestUsage(input_tokens=58, output_tokens=4),
+                    usage=RequestUsage(input_tokens=58, output_tokens=9),
                     model_name='test',
                     model_id='test:test',
                     timestamp=IsNow(tz=datetime.UTC),
@@ -3439,6 +3528,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=datetime.UTC),
                         )
                     ],
@@ -3492,7 +3582,12 @@ class TestMultipleToolCalls:
                 ),
                 ModelResponse(
                     parts=[
-                        ToolCallPart(tool_name='final_result', args='{"value": "first"}', tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"value": "first"}',
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
                         ToolCallPart(tool_name='regular_tool', args='{"x": 42}', tool_call_id=IsStr()),
                         ToolCallPart(tool_name='another_tool', args='{"y": 2}', tool_call_id=IsStr()),
                     ],
@@ -3509,6 +3604,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Final result processed.',
                             timestamp=IsNow(tz=datetime.UTC),
+                            tool_kind='output',
                             tool_call_id=IsStr(),
                         ),
                         ToolReturnPart(
@@ -3577,8 +3673,18 @@ class TestMultipleToolCalls:
                 ),
                 ModelResponse(
                     parts=[
-                        ToolCallPart(tool_name='first_output', args='{"value": "first"}', tool_call_id=IsStr()),
-                        ToolCallPart(tool_name='second_output', args='{"value": "second"}', tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='first_output',
+                            args='{"value": "first"}',
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
+                        ToolCallPart(
+                            tool_name='second_output',
+                            args='{"value": "second"}',
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
                     ],
                     usage=RequestUsage(input_tokens=50, output_tokens=8),
                     model_name='function::stream_function',
@@ -3593,12 +3699,14 @@ class TestMultipleToolCalls:
                             tool_name='first_output',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=datetime.UTC),
                         ),
                         ToolReturnPart(
                             tool_name='second_output',
                             content='Output tool not used - a final result was already processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=datetime.UTC),
                         ),
                     ],
@@ -3635,8 +3743,18 @@ class TestMultipleToolCalls:
                 ),
                 ModelResponse(
                     parts=[
-                        ToolCallPart(tool_name='final_result', args='{"value": "first"}', tool_call_id=IsStr()),
-                        ToolCallPart(tool_name='final_result', args='{"value": "second"}', tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"value": "first"}',
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"value": "second"}',
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
                     ],
                     usage=RequestUsage(input_tokens=50, output_tokens=8),
                     model_name='function::sf',
@@ -3651,12 +3769,14 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Final result processed.',
                             timestamp=IsNow(tz=datetime.UTC),
+                            tool_kind='output',
                             tool_call_id=IsStr(),
                         ),
                         ToolReturnPart(
                             tool_name='final_result',
                             content='Output tool not used - a final result was already processed.',
                             timestamp=IsNow(tz=datetime.UTC),
+                            tool_kind='output',
                             tool_call_id=IsStr(),
                         ),
                     ],
@@ -3734,6 +3854,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             args='{"value": "final"}',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                         ),
                         ToolCallPart(
                             tool_name='another_tool',
@@ -3770,6 +3891,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=datetime.UTC),
                         ),
                         ToolReturnPart(
@@ -3857,9 +3979,19 @@ class TestMultipleToolCalls:
                 ModelResponse(
                     parts=[
                         ToolCallPart(tool_name='regular_tool', args='{"x": 42}', tool_call_id=IsStr()),
-                        ToolCallPart(tool_name='final_result', args='{"value": "first"}', tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"value": "first"}',
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
                         ToolCallPart(tool_name='another_tool', args='{"y": 2}', tool_call_id=IsStr()),
-                        ToolCallPart(tool_name='final_result', args='{"value": "second"}', tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"value": "second"}',
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
                         ToolCallPart(tool_name='unknown_tool', args='{"value": "???"}', tool_call_id=IsStr()),
                         ToolCallPart(tool_name='deferred_tool', args='{"x": 4}', tool_call_id=IsStr()),
                     ],
@@ -3882,6 +4014,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Final result processed.',
                             timestamp=IsNow(tz=datetime.UTC),
+                            tool_kind='output',
                             tool_call_id=IsStr(),
                         ),
                         ToolReturnPart(
@@ -3894,6 +4027,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Output tool processed, but its value will not be the final result of the agent run.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=datetime.UTC),
                         ),
                         ToolReturnPart(
@@ -3967,8 +4101,18 @@ class TestMultipleToolCalls:
                 ),
                 ModelResponse(
                     parts=[
-                        ToolCallPart(tool_name='first_output', args='{"value": "first"}', tool_call_id=IsStr()),
-                        ToolCallPart(tool_name='second_output', args='{"value": "second"}', tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='first_output',
+                            args='{"value": "first"}',
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
+                        ToolCallPart(
+                            tool_name='second_output',
+                            args='{"value": "second"}',
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
                     ],
                     usage=RequestUsage(input_tokens=50, output_tokens=8),
                     model_name='function::stream_function',
@@ -3983,12 +4127,14 @@ class TestMultipleToolCalls:
                             tool_name='first_output',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=datetime.UTC),
                         ),
                         ToolReturnPart(
                             tool_name='second_output',
                             content='Output tool processed, but its value will not be the final result of the agent run.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=datetime.UTC),
                         ),
                     ],
@@ -4127,8 +4273,18 @@ class TestMultipleToolCalls:
                 ),
                 ModelResponse(
                     parts=[
-                        ToolCallPart(tool_name='first_output', args='{"value": "valid"}', tool_call_id=IsStr()),
-                        ToolCallPart(tool_name='second_output', args='{"value": "invalid"}', tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='first_output',
+                            args='{"value": "valid"}',
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
+                        ToolCallPart(
+                            tool_name='second_output',
+                            args='{"value": "invalid"}',
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
                     ],
                     usage=RequestUsage(input_tokens=50, output_tokens=8),
                     model_name='function::stream_function',
@@ -4143,12 +4299,14 @@ class TestMultipleToolCalls:
                             tool_name='first_output',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=datetime.UTC),
                         ),
                         ToolReturnPart(
                             tool_name='second_output',
                             content='Output tool not used - output function execution failed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=datetime.UTC),
                         ),
                     ],
@@ -4209,8 +4367,18 @@ class TestMultipleToolCalls:
                 ),
                 ModelResponse(
                     parts=[
-                        ToolCallPart(tool_name='first_output', args='{"value": "valid"}', tool_call_id=IsStr()),
-                        ToolCallPart(tool_name='second_output', args='{"value": "invalid"}', tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='first_output',
+                            args='{"value": "valid"}',
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
+                        ToolCallPart(
+                            tool_name='second_output',
+                            args='{"value": "invalid"}',
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
                     ],
                     usage=RequestUsage(input_tokens=50, output_tokens=8),
                     model_name='function::stream_function',
@@ -4225,12 +4393,14 @@ class TestMultipleToolCalls:
                             tool_name='first_output',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=datetime.UTC),
                         ),
                         ToolReturnPart(
                             content='Second output validation failed',
                             tool_name='second_output',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=datetime.UTC),
                             outcome='retried',
                             retry=RetryInfo(cause='model_retry', attempt=1, max_retries=1),
@@ -5009,9 +5179,7 @@ async def test_output_tool_success_events():
         [
             OutputToolCallEvent(
                 part=ToolCallPart(
-                    tool_name='final_result',
-                    args={'value': 'hello'},
-                    tool_call_id=IsStr(),
+                    tool_name='final_result', args={'value': 'hello'}, tool_call_id=IsStr(), tool_kind='output'
                 ),
                 args_valid=True,
             ),
@@ -5020,6 +5188,7 @@ async def test_output_tool_success_events():
                     tool_name='final_result',
                     content='Final result processed.',
                     tool_call_id=IsStr(),
+                    tool_kind='output',
                     timestamp=IsNow(tz=datetime.UTC),
                 )
             ),
@@ -5054,9 +5223,7 @@ async def test_output_tool_events():
         [
             OutputToolCallEvent(
                 part=ToolCallPart(
-                    tool_name='final_result',
-                    args={'bad_value': 'invalid'},
-                    tool_call_id=IsStr(),
+                    tool_name='final_result', args={'bad_value': 'invalid'}, tool_call_id=IsStr(), tool_kind='output'
                 ),
                 args_valid=False,
             ),
@@ -5072,6 +5239,7 @@ async def test_output_tool_events():
                     ],
                     tool_name='final_result',
                     tool_call_id=IsStr(),
+                    tool_kind='output',
                     timestamp=IsNow(tz=datetime.UTC),
                     outcome='retried',
                     retry=RetryInfo(cause='validation_error', attempt=1, max_retries=1),
@@ -5079,9 +5247,7 @@ async def test_output_tool_events():
             ),
             OutputToolCallEvent(
                 part=ToolCallPart(
-                    tool_name='final_result',
-                    args={'value': 'valid'},
-                    tool_call_id=IsStr(),
+                    tool_name='final_result', args={'value': 'valid'}, tool_call_id=IsStr(), tool_kind='output'
                 ),
                 args_valid=True,
             ),
@@ -5090,6 +5256,7 @@ async def test_output_tool_events():
                     tool_name='final_result',
                     content='Final result processed.',
                     tool_call_id=IsStr(),
+                    tool_kind='output',
                     timestamp=IsNow(tz=datetime.UTC),
                 )
             ),
@@ -5289,17 +5456,25 @@ async def test_tool_raises_call_deferred():
         assert isinstance(result.run_id, str)
         assert isinstance(result.conversation_id, str)
         assert [c async for c in result.stream_output(debounce_by=None)] == snapshot(
-            [DeferredToolRequests(calls=[ToolCallPart(tool_name='my_tool', args={'x': 0}, tool_call_id=IsStr())])]
+            [
+                DeferredToolRequests(
+                    calls=[ToolCallPart(tool_name='my_tool', args={'x': 0}, tool_call_id=IsStr())],
+                    validated_args={'pyd_ai_tool_call_id__my_tool': {'x': 0}},
+                )
+            ]
         )
         assert await result.get_output() == snapshot(
-            DeferredToolRequests(calls=[ToolCallPart(tool_name='my_tool', args={'x': 0}, tool_call_id=IsStr())])
+            DeferredToolRequests(
+                calls=[ToolCallPart(tool_name='my_tool', args={'x': 0}, tool_call_id=IsStr())],
+                validated_args={'pyd_ai_tool_call_id__my_tool': {'x': 0}},
+            )
         )
         responses = [c async for c in result.stream_response(debounce_by=None)]
         assert responses == snapshot(
             [
                 ModelResponse(
                     parts=[ToolCallPart(tool_name='my_tool', args={'x': 0}, tool_call_id=IsStr())],
-                    usage=RequestUsage(input_tokens=51),
+                    usage=RequestUsage(input_tokens=51, output_tokens=4),
                     model_name='test',
                     model_id='test:test',
                     timestamp=IsDatetime(),
@@ -5310,9 +5485,12 @@ async def test_tool_raises_call_deferred():
             ]
         )
         assert await result.validate_response_output(responses[0]) == snapshot(
-            DeferredToolRequests(calls=[ToolCallPart(tool_name='my_tool', args={'x': 0}, tool_call_id=IsStr())])
+            DeferredToolRequests(
+                calls=[ToolCallPart(tool_name='my_tool', args={'x': 0}, tool_call_id=IsStr())],
+                validated_args={'pyd_ai_tool_call_id__my_tool': {'x': 0}},
+            )
         )
-        assert result.usage == snapshot(RunUsage(requests=1, input_tokens=51, output_tokens=0))
+        assert result.usage == snapshot(RunUsage(requests=1, input_tokens=51, output_tokens=4))
         assert result.timestamp == IsNow(tz=datetime.UTC)
         assert result.is_complete
 
@@ -5337,7 +5515,10 @@ async def test_tool_raises_approval_required():
         messages = result.all_messages()
         output = await result.get_output()
         assert output == snapshot(
-            DeferredToolRequests(approvals=[ToolCallPart(tool_name='my_tool', args='{"x": 1}', tool_call_id=IsStr())])
+            DeferredToolRequests(
+                approvals=[ToolCallPart(tool_name='my_tool', args='{"x": 1}', tool_call_id=IsStr())],
+                validated_args={'my_tool': {'x': 1}},
+            )
         )
         assert result.is_complete
 
@@ -5395,6 +5576,85 @@ async def test_tool_raises_approval_required():
         )
         assert output == snapshot('Done!')
         assert result.is_complete
+
+
+@pytest.mark.parametrize('read', ['get_output', 'stream_output'])
+@pytest.mark.parametrize('deferral', ['call_deferred', 'approval_required'])
+async def test_run_stream_keeps_calls_deferred_while_running_next_to_approval_tool(read: str, deferral: str):
+    """A call a tool defers while running joins the `DeferredToolRequests` `run_stream()` ends on, and resumes.
+
+    It needs a scripted model that streams two tool calls with fixed IDs, one of which a tool defers while running
+    next to a `requires_approval` tool, so this is a unit test rather than a recorded one.
+    """
+
+    async def llm(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        if len(messages) > 1:
+            yield 'Done.'
+            return
+        yield {0: DeltaToolCall(name='get_weather', json_args='{"city": "Paris"}', tool_call_id='weather')}
+        yield {1: DeltaToolCall(name='delete_file', json_args='{"path": "a.txt"}', tool_call_id='delete')}
+
+    agent = Agent(FunctionModel(stream_function=llm), output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        if deferral == 'call_deferred':
+            raise CallDeferred(metadata={'job': 'weather-1'})
+        raise ApprovalRequired(metadata={'job': 'weather-1'})
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file(path: str) -> str:
+        return 'deleted'  # pragma: no cover
+
+    async with agent.run_stream('Hello') as result:
+        if read == 'get_output':
+            output = await result.get_output()
+        else:
+            outputs = [item async for item in result.stream_output(debounce_by=None)]
+            output = outputs[-1]
+        messages = result.all_messages()
+
+    weather = ToolCallPart(tool_name='get_weather', args='{"city": "Paris"}', tool_call_id='weather')
+    delete = ToolCallPart(tool_name='delete_file', args='{"path": "a.txt"}', tool_call_id='delete')
+    assert isinstance(output, DeferredToolRequests)
+    if deferral == 'call_deferred':
+        assert (output.calls, output.approvals) == ([weather], [delete])
+    else:
+        assert (output.calls, output.approvals) == ([], [weather, delete])
+    assert output.metadata == {'weather': {'job': 'weather-1'}}
+    assert output.validated_args == {'weather': {'city': 'Paris'}}
+
+    # Resuming needs a result for every pending call, so it only works if none was dropped.
+    results = DeferredToolResults(approvals={'delete': ToolDenied('No.')})
+    if deferral == 'call_deferred':
+        results.calls['weather'] = 'sunny'
+    else:
+        results.approvals['weather'] = ToolDenied('No.')
+    async with agent.run_stream(message_history=messages, deferred_tool_results=results) as resumed:
+        assert await resumed.get_output() == 'Done.'
+
+
+async def test_run_stream_stream_output_adds_no_item_for_unchanged_deferred_requests():
+    """When no tool deferred while running, `stream_output()` yields no extra `DeferredToolRequests` after the run.
+
+    It needs a scripted model that streams a tool call with a fixed ID, so this is a unit test rather than a recorded one.
+    """
+
+    async def llm(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        yield {0: DeltaToolCall(name='delete_file', json_args='{"path": "a.txt"}', tool_call_id='delete')}
+
+    agent = Agent(FunctionModel(stream_function=llm), output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file(path: str) -> str:
+        return 'deleted'  # pragma: no cover
+
+    async with agent.run_stream('Hello') as result:
+        outputs = [item async for item in result.stream_output(debounce_by=None)]
+
+    # The partial and the final output, as before: no extra item for an unchanged `DeferredToolRequests`.
+    assert len(outputs) == 2
+    assert all(isinstance(output, DeferredToolRequests) for output in outputs)
 
 
 async def test_deferred_tool_iter():
@@ -5484,6 +5744,10 @@ async def test_deferred_tool_iter():
                             tool_name='my_other_tool', args={'x': 0}, tool_call_id='pyd_ai_tool_call_id__my_other_tool'
                         )
                     ],
+                    validated_args={
+                        'pyd_ai_tool_call_id__my_tool': {'x': 0},
+                        'pyd_ai_tool_call_id__my_other_tool': {'x': 0},
+                    },
                 ),
             ),
         ]
@@ -5601,6 +5865,10 @@ async def test_tool_raises_call_deferred_approval_required_iter():
                             tool_name='my_other_tool', args={'x': 0}, tool_call_id='pyd_ai_tool_call_id__my_other_tool'
                         )
                     ],
+                    validated_args={
+                        'pyd_ai_tool_call_id__my_tool': {'x': 0},
+                        'pyd_ai_tool_call_id__my_other_tool': {'x': 0},
+                    },
                 ),
             ),
         ]
@@ -5611,6 +5879,7 @@ async def test_tool_raises_call_deferred_approval_required_iter():
         DeferredToolRequests(
             calls=[ToolCallPart(tool_name='my_tool', args={'x': 0}, tool_call_id=IsStr())],
             approvals=[ToolCallPart(tool_name='my_other_tool', args={'x': 0}, tool_call_id=IsStr())],
+            validated_args={'pyd_ai_tool_call_id__my_tool': {'x': 0}, 'pyd_ai_tool_call_id__my_other_tool': {'x': 0}},
         )
     )
 
@@ -6106,9 +6375,10 @@ async def test_get_output_after_stream_output():
                         tool_name='final_result',
                         args={'response': False},
                         tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
                     )
                 ],
-                usage=RequestUsage(input_tokens=51),
+                usage=RequestUsage(input_tokens=51, output_tokens=4),
                 model_name='test',
                 model_id='test:test',
                 timestamp=IsNow(tz=datetime.UTC),
@@ -6122,6 +6392,7 @@ async def test_get_output_after_stream_output():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
                         timestamp=IsNow(tz=datetime.UTC),
                     )
                 ],
@@ -6499,7 +6770,7 @@ async def test_args_validator_deferral_not_triggered_by_partial_args():
     validator_calls: list[tuple[int, int, bool]] = []
 
     async def stream_args(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
-        yield {0: DeltaToolCall(name='add_numbers')}
+        yield {0: DeltaToolCall(name='add_numbers', tool_call_id='add_numbers')}
         yield {0: DeltaToolCall(json_args='{"x": 1,')}
         yield {0: DeltaToolCall(json_args=' "y": 2}')}
 
@@ -6560,7 +6831,8 @@ async def test_args_validator_deferral_not_triggered_by_partial_args():
                             args='{"x": 1, "y": 2}',
                             tool_call_id=IsStr(),
                         )
-                    ]
+                    ],
+                    validated_args={'add_numbers': {'x': 1, 'y': 2}},
                 )
             ),
             AgentRunResultEvent(
@@ -6572,7 +6844,8 @@ async def test_args_validator_deferral_not_triggered_by_partial_args():
                                 args='{"x": 1, "y": 2}',
                                 tool_call_id=IsStr(),
                             )
-                        ]
+                        ],
+                        validated_args={'add_numbers': {'x': 1, 'y': 2}},
                     )
                 )
             ),
@@ -7816,6 +8089,46 @@ async def test_stream_wrap_model_request_readiness_wait_cancels_wrapper_task_on_
     assert cleanup_finished.is_set()
 
 
+@pytest.mark.parametrize('primed', [False, True], ids=['lazy', 'primed'])
+@pytest.mark.parametrize('entry', ['run_stream', 'run_stream_events'])
+async def test_stream_cancelled_at_any_point_leaves_no_task_behind(
+    entry: Literal['run_stream', 'run_stream_events'], primed: bool
+):
+    """Cancelling a streamed run at any point of its lifecycle must not leave a task it started pending.
+
+    On Python 3.11, draining the finished `ready_waiter` at the stream handoff yields to the event loop, so a
+    cancellation can land after `_streaming_handler` has parked on `stream_done.wait()`, which only the error
+    path's cleanup unblocks. See https://github.com/pydantic/pydantic-ai/issues/13716.
+
+    An `on_model_request_error` hook makes the stream be primed before the handoff, so a cancellation there commits
+    the interrupted response from the error path, which must happen only once.
+    """
+
+    class HandlesErrors(AbstractCapability[None]):
+        async def on_model_request_error(  # pragma: no cover
+            self, ctx: RunContext[None], *, request_context: ModelRequestContext, error: Exception
+        ) -> ModelResponse:
+            raise error
+
+    capabilities: list[AbstractCapability[None]] = [HandlesErrors()] if primed else []
+    agent = Agent(TestModel(), deps_type=NoneType, capabilities=capabilities)
+
+    async def consume() -> None:
+        with capture_run_messages() as messages:
+            try:
+                if entry == 'run_stream':
+                    async with agent.run_stream('Hello') as result:
+                        await result.get_output()
+                else:
+                    async with agent.run_stream_events('Hello') as stream:
+                        async for _ in stream:
+                            pass
+            finally:
+                assert len([m for m in messages if isinstance(m, ModelResponse)]) <= 1
+
+    await assert_cancellation_leaks_no_tasks(consume)
+
+
 # endregion
 
 
@@ -7879,3 +8192,77 @@ async def test_completed_streamed_response_replays_canonical_system():
             ('part_end', 1, None),
         ]
     )
+
+
+@pytest.mark.parametrize('special_tokens', [False, True])
+async def test_part_ends_after_a_tool_call_that_never_got_a_name(special_tokens: bool):
+    """A tool call that never gets a name, as an OpenAI-compatible gateway can stream, isn't a part yet.
+
+    Its index still counts, so each later part's end carries the part its start announced.
+    """
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='get_location', json_args='{}', tool_call_id='call_0')}
+        yield {1: DeltaToolCall(json_args='{"city"')}
+        yield 'Hello there'
+        yield {3: DeltaToolCall(name='noop', json_args='{}', tool_call_id='call_3')}
+
+    model = FunctionModel(
+        stream_function=stream_function, profile={'may_tokenize_special_tokens_in_content': special_tokens}
+    )
+    async with model_request_stream(model, [ModelRequest.user_text_prompt('Hi')]) as stream:
+        events = [
+            (event.event_kind, event.index, event.part)
+            async for event in stream
+            if isinstance(event, PartStartEvent | PartEndEvent)
+        ]
+
+    assert events == snapshot(
+        [
+            ('part_start', 0, ToolCallPart(tool_name='get_location', args='{}', tool_call_id='call_0')),
+            ('part_end', 0, ToolCallPart(tool_name='get_location', args='{}', tool_call_id='call_0')),
+            ('part_start', 2, TextPart(content='Hello there')),
+            ('part_end', 2, TextPart(content='Hello there')),
+            ('part_start', 3, ToolCallPart(tool_name='noop', args='{}', tool_call_id='call_3')),
+            ('part_end', 3, ToolCallPart(tool_name='noop', args='{}', tool_call_id='call_3')),
+        ]
+    )
+
+
+PART_END_RESTORE_CALLS: dict[tuple[int, bool], int] = {
+    (50, False): 0,
+    (50, True): 50,
+    (100, False): 0,
+    (100, True): 100,
+}
+"""`restore_part_so_far` calls by `(tool_calls, special_tokens)`: one per part end with the restorer, none without."""
+
+
+@pytest.mark.parametrize('special_tokens', [False, True])
+@pytest.mark.parametrize('tool_calls', [50, 100])
+async def test_part_ends_read_only_the_part_that_ended(tool_calls: int, special_tokens: bool):
+    """`get_parts()` builds every part, and restores each one on a route with special tokens.
+
+    Calling it for each part end made a stream of many parts quadratic.
+    """
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        for index in range(tool_calls):
+            yield {index: DeltaToolCall(name='noop', json_args='{}', tool_call_id=f'call_{index}')}
+
+    model = FunctionModel(
+        stream_function=stream_function, profile={'may_tokenize_special_tokens_in_content': special_tokens}
+    )
+    parts_manager, restorer = ModelResponsePartsManager, StreamRestorer
+    with (
+        patch.object(parts_manager, 'get_parts', autospec=True, side_effect=parts_manager.get_parts) as get_parts,
+        patch.object(
+            restorer, 'restore_part_so_far', autospec=True, side_effect=restorer.restore_part_so_far
+        ) as restore_part_so_far,
+    ):
+        async with model_request_stream(model, [ModelRequest.user_text_prompt('Hi')]) as stream:
+            async for _ in stream:
+                pass
+
+    assert get_parts.call_count == 0
+    assert restore_part_so_far.call_count == PART_END_RESTORE_CALLS[(tool_calls, special_tokens)]

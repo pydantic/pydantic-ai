@@ -10,6 +10,7 @@ from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles._special_tokens import special_token_route_profile
 from pydantic_ai.profiles.harmony import harmony_model_profile
 from pydantic_ai.profiles.meta import meta_model_profile
+from pydantic_ai.profiles.moonshotai import moonshotai_model_profile
 from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer, OpenAIModelProfile
 from pydantic_ai.profiles.qwen import qwen_model_profile
 from pydantic_ai.profiles.zai import _glm_5_3_schema_profile  # pyright: ignore[reportPrivateUsage]
@@ -49,6 +50,7 @@ class CerebrasProvider(_OpenAISDKProvider):
             'llama': meta_model_profile,
             'qwen': qwen_model_profile,
             'gpt-oss': harmony_model_profile,
+            'kimi': moonshotai_model_profile,
             # GLM models are served as `zai-glm-*`. Only GLM-5.3's schema fix carries over from Z.AI's profile.
             'zai-': lambda name: _glm_5_3_schema_profile(name.removeprefix('zai-')),
         }
@@ -76,6 +78,13 @@ class CerebrasProvider(_OpenAISDKProvider):
         # message content, not in a separate `reasoning` field; gpt-oss follows Harmony rules and keeps `'auto'`.
         # https://inference-docs.cerebras.ai/capabilities/reasoning
         send_back_thinking_parts = 'tags' if model_name_lower.startswith('zai') else 'auto'
+        # Only gpt-oss accepts `reasoning_format`; the other models reject it.
+        # https://inference-docs.cerebras.ai/capabilities/reasoning
+        omit_thinking_profile = (
+            OpenAIModelProfile(openai_chat_thinking_summary_false_body={'reasoning_format': 'hidden'})
+            if model_name_lower.startswith('gpt-oss')
+            else None
+        )
         reasoning_efforts = (
             OpenAIModelProfile(
                 openai_reasoning_efforts=frozenset(('low', 'high', 'max')),
@@ -97,6 +106,7 @@ class CerebrasProvider(_OpenAISDKProvider):
                 thinking_always_enabled=is_always_on_reasoning,
                 openai_chat_send_back_thinking_parts=send_back_thinking_parts,
             ),
+            omit_thinking_profile,
             reasoning_efforts,
             special_token_route_profile('cerebras', model_name),
         )

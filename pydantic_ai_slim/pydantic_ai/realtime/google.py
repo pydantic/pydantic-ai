@@ -40,6 +40,7 @@ except ImportError as _import_error:
         'you can use the `google-realtime` optional group - `pip install "pydantic-ai-slim[google-realtime]"`'
     ) from _import_error
 
+from .. import _model_errors
 from .._utils import generate_tool_call_id
 from .._warnings import PydanticAIDeprecationWarning
 from ..exceptions import ModelHTTPError, UserError
@@ -52,6 +53,7 @@ from ..messages import (
     BinaryImage,
     CachePoint,
     CapabilityLoadDeltaPart,
+    CapabilityPart,
     CompactionPart,
     DocumentUrl,
     FilePart,
@@ -94,6 +96,7 @@ from ..models import (
     _conversation_summary_text,  # pyright: ignore[reportPrivateUsage]
     download_item,
 )
+from ..models._google_common import snap_thinking_level, thinking_effort_to_level
 from ..models._speech import assistant_speech_text
 
 # Reuse the classic `GoogleModel`'s native tool mappers so a realtime turn's grounding / code-execution
@@ -106,8 +109,6 @@ from ..models.google import (
     _map_executable_code,  # pyright: ignore[reportPrivateUsage]
     _map_grounding_metadata,  # pyright: ignore[reportPrivateUsage]
     _map_url_context_metadata,  # pyright: ignore[reportPrivateUsage]
-    _snap_thinking_level,  # pyright: ignore[reportPrivateUsage]
-    _thinking_effort_to_level,  # pyright: ignore[reportPrivateUsage]
     _usage_metadata_as_usage,  # pyright: ignore[reportPrivateUsage]
 )
 from ..native_tools import AbstractNativeTool, CodeExecutionTool, WebFetchTool, WebSearchTool
@@ -127,6 +128,7 @@ from ._lifecycle import InputId, LifecycleEvent, RealtimeFrame, StaleEvent
 from ._utils import (
     DEFAULT_MAX_RECONNECTS,
     inject_trace_context,
+    read_rejected_upgrade,
     reconnect_with_backoff,
     reject_forced_tool_choice,
     require_pcm_audio,
@@ -570,7 +572,7 @@ def _thinking_to_config(thinking: ThinkingLevel, profile: GoogleRealtimeModelPro
     effort: ThinkingEffort = (
         _IMPLIED_THINKING_EFFORT if thinking is False else 'medium' if thinking is True else thinking
     )
-    level = _snap_thinking_level(_thinking_effort_to_level(effort), profile.get('google_thinking_levels'))
+    level = snap_thinking_level(thinking_effort_to_level(effort), profile.get('google_thinking_levels'))
     return genai_types.ThinkingConfig(thinking_level=genai_types.ThinkingLevel(level))
 
 
@@ -665,7 +667,7 @@ async def _open_live_session(
             # so the SDK's `async with ws_connect(...)` still gets to close the socket it opened,
             # where a level-triggered scope would cancel that close too and leak the socket.
             try:
-                return await asyncio.wait_for(opening.__aenter__(), timeout=handshake_timeout)
+                return await asyncio.wait_for(opening.__aenter__(), timeout=handshake_timeout)  # noqa: TID251  (not converted to anyio yet)
             except TimeoutError as e:
                 raise TimeoutError(f'no setup_complete within {handshake_timeout} seconds') from e
 
@@ -713,6 +715,8 @@ async def _seed_request_parts(
                 | ToolAvailabilityDeltaPart()
                 | CapabilityLoadDeltaPart()
                 | ModelSettingsDeltaPart()
+                # Rendered into the parts below by `wrap_seeded_system_prompts` before seeding.
+                | CapabilityPart()
             ):
                 # System prompts are seeded through session instructions, and tool-availability news
                 # from a prior standard run is stale here: the session advertises its own tools.
@@ -1028,6 +1032,30 @@ def _ws_trace_context(client: Client) -> Generator[None]:
             headers.pop(key, None)
 
 
+def _rejected_upgrade_error(error: websockets.InvalidStatus, model_name: str) -> ModelHTTPError:
+    """The error for a rejected Gemini Live WebSocket upgrade, in the category a Gemini API error response gets.
+
+    `google-genai` doesn't read the response, so its body is parsed here, and stays the response text on the error.
+    A status below 400 isn't an error response, so it gets no category.
+    """
+    body, headers = read_rejected_upgrade(error)
+    parsed, _, fields = _model_errors.parse_error_body(body)
+    status = fields.get('status')
+    message = fields.get('message', body)
+    status_code = error.response.status_code
+    category = _model_errors.google_status_category(status, message, parsed) or _model_errors.http_status_category(
+        status_code, message
+    )
+    return ModelHTTPError.for_category(
+        category if status_code >= 400 else None,
+        status_code=status_code,
+        model_name=model_name,
+        body=body,
+        headers=headers,
+        provider_error_code=status,
+    )
+
+
 def _map_connect_error(
     error: genai_errors.APIError | websockets.WebSocketException | OSError, model_name: str
 ) -> Exception:
@@ -1044,17 +1072,10 @@ def _map_connect_error(
             return mapped_error
         return RealtimeError(model_name=model_name, message=str(error))  # pragma: no cover
     if isinstance(error, websockets.InvalidStatus):
-        # A rejected WebSocket upgrade (e.g. bad key → 401) surfaces from `google-genai` as a raw
-        # `websockets` error rather than an `APIError`; the WebSocket is the API here, so map its
-        # HTTP status to `ModelHTTPError` like a regular request.
-        response = error.response
-        body = response.body.decode(errors='replace') if response.body else response.reason_phrase
-        return ModelHTTPError(
-            status_code=response.status_code,
-            model_name=model_name,
-            body=body,
-            headers=dict(response.headers),
-        )
+        # A rejected WebSocket upgrade surfaces from `google-genai` as a raw `websockets` error rather than an
+        # `APIError`; the WebSocket is the API here, so it raises what the same response to a regular request
+        # raises.
+        return _rejected_upgrade_error(error, model_name)
     if isinstance(error, websockets.WebSocketException):
         # Any other raw `websockets` handshake failure the SDK didn't wrap as an `APIError`; no HTTP
         # status, so surface it as a `RealtimeError` rather than letting it escape untyped.

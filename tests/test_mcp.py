@@ -11,17 +11,22 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
+import itertools
 import json
+import os
 import re
 import subprocess
 import sys
 import warnings
-from collections.abc import Generator
+import weakref
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Literal, Self, cast
+from typing import Any, Literal, Self, cast
 from unittest.mock import AsyncMock
 
 import anyio
@@ -32,8 +37,8 @@ from inline_snapshot import snapshot
 from opentelemetry import propagate
 from pydantic import BaseModel, ValidationError
 
-from pydantic_ai import Agent, ToolsetTool, models
-from pydantic_ai._run_context import RunContext
+from pydantic_ai import Agent, ConcurrencyLimiter, ToolsetTool, models
+from pydantic_ai._run_context import RunContext, get_current_run_context, set_current_run_context
 from pydantic_ai._utils import BaseExceptionGroup
 from pydantic_ai.capabilities import MCP, Capability
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior, UserError
@@ -54,6 +59,7 @@ from pydantic_ai.messages import (
     ToolsetInstructionSource,
     UserPromptPart,
 )
+from pydantic_ai.models.concurrency import ConcurrencyLimitedModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
@@ -65,31 +71,34 @@ from pydantic_ai.toolsets._instruction_collection import (
     make_contribution,
 )
 from pydantic_ai.usage import RunUsage
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN
 
+from ._regex_steps import linearity_failure
 from .conftest import IsStr, try_import
 
 with try_import() as logfire_imports_successful:
     import logfire
 
 with try_import() as imports_successful:
+    # From the package root rather than `fastmcp.server`: on FastMCP 3.3.0, importing `fastmcp.prompts` before the
+    # server package hits a circular import inside FastMCP.
+    from fastmcp import Context, FastMCP
     from fastmcp.client import Client
     from fastmcp.client.client import CallToolResult
     from fastmcp.client.transports import (
+        ClientTransport,
         SSETransport,
         StdioTransport,
         StreamableHttpTransport,
     )
+    from fastmcp.client.transports.config import MCPConfigTransport
     from fastmcp.exceptions import McpError, ToolError
     from fastmcp.prompts import Message
-    from fastmcp.server import Context, FastMCP
     from fastmcp.server.dependencies import get_http_request
+    from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
+    from fastmcp.tools import Tool as FastMCPTool
 
-    try:
-        from fastmcp.server.tasks import TaskConfig
-    except ImportError:
-        # FastMCP 4 moved `TaskConfig`.
-        from fastmcp.utilities.tasks import TaskConfig
     # `mcp.types` serves either SDK generation: v2 keeps it as an exact re-export of `mcp_types`.
     from mcp import types as mcp_types
     from starlette.responses import Response
@@ -98,14 +107,7 @@ with try_import() as imports_successful:
     from pydantic_ai import _mcp, mcp as mcp_module
     from pydantic_ai.models.mcp_sampling import MCPSamplingModel
 
-    # `fastmcp_tasks` is never installed in the typecheck environment, so pyright only gets a declaration.
-    if TYPE_CHECKING:
-        TasksExtension: Any
-    else:
-        try:
-            from fastmcp_tasks import TasksExtension
-        except ImportError:
-            TasksExtension = None
+    from .mcp_server import parameterized_prompt
 
     Annotations = mcp_types.Annotations
     AudioContent = mcp_types.AudioContent
@@ -115,10 +117,12 @@ with try_import() as imports_successful:
     ResourceLink = mcp_types.ResourceLink
     McpTextContent = mcp_types.TextContent
     TextResourceContents = mcp_types.TextResourceContents
-    from pydantic import AnyUrl, TypeAdapter
+    from pydantic import TypeAdapter
 
-    from pydantic_ai._mcp_compat import is_mcp_sdk_v2, wire_name
+    from pydantic_ai import _mcp_compat
+    from pydantic_ai._mcp_compat import wire_name
     from pydantic_ai.mcp import (
+        _ENV_VAR_PATTERN,  # pyright: ignore[reportPrivateUsage]
         MCPError,
         MCPToolset,
         Prompt,
@@ -128,11 +132,14 @@ with try_import() as imports_successful:
         ResourceAnnotations,
         ResourceTemplate,
         ServerCapabilities,
+        _expand_env_vars,  # pyright: ignore[reportPrivateUsage]
         _make_httpx_client_factory,  # pyright: ignore[reportPrivateUsage]
         load_mcp_toolsets,
     )
     from pydantic_ai.messages import TextContent
     from pydantic_ai.toolsets.prefixed import PrefixedToolset
+
+    from .mcp_task_server import TASK_SERVER_UNAVAILABLE, TaskConfig, fastmcp_tasks
 
 with try_import() as openai_imports_successful:
     from pydantic_ai.providers.openai import OpenAIProvider
@@ -142,7 +149,7 @@ pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='fastmcp not installed'),
 ]
 
-MCP_SDK_V2 = imports_successful() and is_mcp_sdk_v2()
+MCP_SDK_V2 = imports_successful() and _mcp_compat.MCP_SDK_V2
 
 
 def make_mcp_error(code: int, message: str) -> McpError:
@@ -151,19 +158,20 @@ def make_mcp_error(code: int, message: str) -> McpError:
     SDK v1 wraps an `ErrorData`; v2 takes the fields directly.
     """
     if MCP_SDK_V2:
-        # `cast` because the typecheck environment only knows the SDK v1 constructor signature.
-        return cast(Any, McpError)(code=code, message=message)
-    return McpError(mcp_types.ErrorData(code=code, message=message))
+        return McpError(code=code, message=message)
+    # `cast` because the typecheck environment only knows the SDK v2 constructor signature.
+    return cast(Any, McpError)(mcp_types.ErrorData(code=code, message=message))
 
 
 def wrap_server_notification(notification: Any) -> Any:
     """Wrap a notification in the SDK v1 root model; SDK v2 delivers the value unwrapped."""
     if MCP_SDK_V2:
         return notification
-    return mcp_types.ServerNotification(root=notification)
+    # `cast` because SDK v2's `ServerNotification` is a plain union, not v1's root model.
+    return cast(Any, mcp_types.ServerNotification)(root=notification)
 
 
-def make_legacy_client(server: FastMCP[None]) -> Client[Any]:
+def make_legacy_client(server: FastMCP[None] | ClientTransport) -> Client[Any]:
     """Build a client pinned to a legacy (handshake-era) session.
 
     FastMCP 4 negotiates a modern session by default and takes `mode='legacy'` to pin the
@@ -184,7 +192,6 @@ def test_is_mcp_sdk_v2_reads_the_installed_distribution_version(
     classes under the v1 module name and neither the module nor its class shapes are a public
     contract to detect the generation by.
     """
-    import pydantic_ai._mcp_compat as _mcp_compat
 
     def fake_package_version(distribution_name: str) -> str:
         assert distribution_name == 'mcp'
@@ -235,7 +242,16 @@ assert not any(name == 'httpx' or name.startswith('httpx.') for name in sys.modu
 @pytest.mark.skipif(not MCP_SDK_V2, reason='fastmcp 3 is itself built on legacy httpx')
 def test_mcp_runs_without_legacy_httpx() -> None:
     result = subprocess.run(
-        [sys.executable, '-W', 'error', '-c', _HTTPX_FREE_MCP],
+        [
+            sys.executable,
+            '-W',
+            'error',
+            # The same `py-key-value-aio` deprecation this suite's `filterwarnings` ignores on Python 3.15.
+            '-W',
+            "ignore:<class 'key_value.aio.:DeprecationWarning",
+            '-c',
+            _HTTPX_FREE_MCP,
+        ],
         capture_output=True,
         text=True,
     )
@@ -500,14 +516,16 @@ class TestResourceTypeMapping:
     the wire-level field mapping so drifts from the MCP SDK schema are caught."""
 
     def test_resource_template_from_mcp_sdk(self):
-        sdk_template = mcp_types.ResourceTemplate(
-            uriTemplate='file:///{path}',
-            name='file',
-            title='File',
-            description='Read a file',
-            mimeType='application/octet-stream',
-            annotations=mcp_types.Annotations(audience=['user'], priority=0.7),
-            _meta={'origin': 'test'},
+        sdk_template = mcp_types.ResourceTemplate.model_validate(
+            {
+                'uriTemplate': 'file:///{path}',
+                'name': 'file',
+                'title': 'File',
+                'description': 'Read a file',
+                'mimeType': 'application/octet-stream',
+                'annotations': mcp_types.Annotations(audience=['user'], priority=0.7),
+                '_meta': {'origin': 'test'},
+            }
         )
         template = ResourceTemplate.from_mcp_sdk(sdk_template)
         assert template.uri_template == 'file:///{path}'
@@ -556,23 +574,23 @@ async def fastmcp_server() -> FastMCP[None]:
     async def image_tool() -> ImageContent:
         """A tool that returns an image content block."""
         encoded = base64.b64encode(b'fake_image_bytes').decode('utf-8')
-        return ImageContent(type='image', data=encoded, mimeType='image/png')
+        return ImageContent.model_validate({'type': 'image', 'data': encoded, 'mimeType': 'image/png'})
 
     @server.tool()
     async def embedded_blob_tool() -> EmbeddedResource:
         """A tool that returns an embedded blob resource."""
         encoded = base64.b64encode(b'fake_blob_bytes').decode('utf-8')
         # SDK v2 retypes every `uri` from `AnyUrl` to `str` and rejects an `AnyUrl` instance, so the
-        # URIs here are plain strings, cast to satisfy the v1 annotation these tests type-check against.
+        # URIs here are plain strings, which SDK v1 validates into `AnyUrl`.
         return EmbeddedResource(
             type='resource',
-            resource=BlobResourceContents(uri=cast(AnyUrl, 'resource://blob.bin'), blob=encoded),
+            resource=BlobResourceContents(uri='resource://blob.bin', blob=encoded),
         )
 
     @server.tool()
     async def resource_link_tool() -> ResourceLink:
         """A tool that returns a resource link."""
-        return ResourceLink(type='resource_link', uri=cast(AnyUrl, 'resource://greeting.txt'), name='greeting')
+        return ResourceLink(type='resource_link', uri='resource://greeting.txt', name='greeting')
 
     @server.resource('resource://greeting.txt')
     async def greeting() -> str:
@@ -592,10 +610,10 @@ def _register_prompts(server: FastMCP[None]) -> None:
         """A simple prompt template."""
         return 'This is a simple prompt'
 
-    @server.prompt()
-    def parameterized_prompt(name: str, topic: str) -> str:
-        """A prompt template with parameters."""
-        return f"Hello {name}, let's talk about {topic}!"
+    # Defined in `tests/mcp_server.py`, which doesn't postpone annotations: before 4.2.6, FastMCP
+    # reads a postponed `str` annotation as the string `'str'` and appends a JSON-schema hint to the
+    # argument's description (https://github.com/PrefectHQ/fastmcp/issues/5318).
+    server.prompt(parameterized_prompt)
 
     @server.prompt()
     def annotated_text_prompt() -> list[Message]:
@@ -620,11 +638,13 @@ def _register_prompts(server: FastMCP[None]) -> None:
         """A prompt template with image content."""
         return [
             Message(
-                content=ImageContent(
-                    type='image',
-                    data=base64.b64encode(b'image-bytes').decode('utf-8'),
-                    mimeType='image/jpeg',
-                    annotations=Annotations(audience=['user'], priority=0.8),
+                content=ImageContent.model_validate(
+                    {
+                        'type': 'image',
+                        'data': base64.b64encode(b'image-bytes').decode('utf-8'),
+                        'mimeType': 'image/jpeg',
+                        'annotations': Annotations(audience=['user'], priority=0.8),
+                    }
                 )
             )
         ]
@@ -634,11 +654,13 @@ def _register_prompts(server: FastMCP[None]) -> None:
         """A prompt template with audio content."""
         return [
             Message(
-                content=AudioContent(
-                    type='audio',
-                    data=base64.b64encode(b'audio-bytes').decode('utf-8'),
-                    mimeType='audio/mpeg',
-                    annotations=Annotations(audience=['assistant'], priority=0.3),
+                content=AudioContent.model_validate(
+                    {
+                        'type': 'audio',
+                        'data': base64.b64encode(b'audio-bytes').decode('utf-8'),
+                        'mimeType': 'audio/mpeg',
+                        'annotations': Annotations(audience=['assistant'], priority=0.3),
+                    }
                 )
             )
         ]
@@ -650,10 +672,12 @@ def _register_prompts(server: FastMCP[None]) -> None:
             Message(
                 content=EmbeddedResource(
                     type='resource',
-                    resource=TextResourceContents(
-                        uri=cast(AnyUrl, 'resource://product_name.txt'),
-                        text='Pydantic AI',
-                        mimeType='text/plain',
+                    resource=TextResourceContents.model_validate(
+                        {
+                            'uri': 'resource://product_name.txt',
+                            'text': 'Pydantic AI',
+                            'mimeType': 'text/plain',
+                        }
                     ),
                     annotations=Annotations(audience=['user'], priority=0.5),
                 )
@@ -765,6 +789,176 @@ class TestMCPToolsetIntegration:
         with pytest.raises(ValueError, match='called more times than'):
             await toolset.__aexit__(None, None, None)
 
+    @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
+    @pytest.mark.parametrize('entered', [True, False], ids=['entered', 'plain'])
+    async def test_stdio_server_stops_once_agent_and_toolset_are_dropped(self, entered: bool):
+        """A stdio connection outlives its run while the toolset is held, and ends once the toolset is dropped.
+
+        FastMCP's `StdioTransport` keeps its server running between connections and stops it from its finalizer,
+        so the connection task that outlives the run must not keep the toolset, and with it the transport, alive:
+        not through the message or sampling handler, and, when a plain run opens the connection, not through that
+        run's context.
+        """
+        tasks_before = asyncio.all_tasks()
+        toolset = MCPToolset(
+            StdioTransport(command='python', args=['-m', 'tests.mcp_server']), sampling_model=TestModel()
+        )
+        # A name skips the agent's name inference, which reads this frame's `f_locals`. Before Python 3.13, that
+        # read leaves a snapshot of the locals on the frame, which would still hold `toolset` after the `del` below.
+        agent = Agent(TestModel(call_tools=[]), name='stdio_agent', toolsets=[toolset])
+        if entered:
+            async with agent:
+                await agent.run('Hello')
+        else:
+            await agent.run('Hello')
+
+        # The connection tasks own the server process. They're still pending, so the next run can reuse the server.
+        connection_tasks = asyncio.all_tasks() - tasks_before
+        assert connection_tasks
+
+        toolset_ref = weakref.ref(toolset)
+        del agent, toolset
+        gc.collect()
+        assert toolset_ref() is None
+        # The transport's finalizer stops the server, and the connection tasks end once the process has exited.
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await asyncio.wait(connection_tasks)
+
+    @pytest.mark.subprocess(reason='connects to `tests.mcp_log_server` over stdio')
+    @pytest.mark.parametrize(
+        ('make_transport', 'tool_name', 'sees_the_run'),
+        [
+            pytest.param(
+                lambda: StdioTransport(command='python', args=['-m', 'tests.mcp_log_server']),
+                'log_text',
+                False,
+                id='stdio',
+            ),
+            pytest.param(
+                lambda: StdioTransport(command='python', args=['-m', 'tests.mcp_log_server'], keep_alive=False),
+                'log_text',
+                True,
+                id='stdio-not-kept-alive',
+            ),
+            pytest.param(
+                lambda: MCPConfigTransport(
+                    {'mcpServers': {'logger': {'command': 'python', 'args': ['-m', 'tests.mcp_log_server']}}}
+                ),
+                'log_text',
+                False,
+                id='single-server-config',
+            ),
+            pytest.param(
+                lambda: MCPConfigTransport(
+                    {
+                        'mcpServers': {
+                            'logger': {'command': 'python', 'args': ['-m', 'tests.mcp_log_server']},
+                            'other': {'command': 'python', 'args': ['-m', 'tests.mcp_log_server']},
+                        }
+                    }
+                ),
+                'logger_log_text',
+                True,
+                id='multi-server-config',
+                # A multi-server config runs an in-process FastMCP proxy, which forwards the server's log message
+                # through the logging API that MCP SDK v2 deprecates.
+                marks=pytest.mark.filterwarnings('ignore:The logging capability is deprecated'),
+            ),
+        ],
+    )
+    async def test_stdio_handlers_see_the_run_only_on_connections_that_end_with_it(
+        self, make_transport: Callable[[], ClientTransport], tool_name: str, sees_the_run: bool
+    ):
+        """Handlers on a kept-alive stdio connection see no current run, because that connection outlives the run.
+
+        Its connection task would otherwise hold the context of the plain run that opened it, and later runs' handlers
+        would see that stale run. Connections that close with the run keep seeing it.
+        """
+        seen: list[str | None] = []
+
+        async def log_handler(message: mcp_types.LoggingMessageNotificationParams) -> None:
+            run_context = get_current_run_context()
+            seen.append(None if run_context is None else run_context.run_id)
+
+        transport = make_transport()
+        toolset = MCPToolset(transport, log_handler=log_handler)
+        result = await Agent(TestModel(call_tools=[tool_name]), name='stdio_agent', toolsets=[toolset]).run('Hello')
+        await transport.close()
+        assert seen == [result.run_id if sees_the_run else None]
+
+    @pytest.mark.subprocess(reason='connects to `tests.mcp_log_server` over stdio')
+    @pytest.mark.parametrize('second_run', [False, True], ids=['first-run', 'second-run'])
+    async def test_kept_alive_stdio_sampling_refuses_the_agents_limiter(self, second_run: bool):
+        """Sampling on a kept-alive stdio connection runs in the run that opened the session.
+
+        A sampling model that shares the agent's limiter is then refused instead of waiting for the slot that run
+        holds, and a later run that reuses the transport is checked against its own limiter, not an earlier run's,
+        which the toolset drops when that run's session closes.
+        """
+        transport = StdioTransport(command='python', args=['-m', 'tests.mcp_log_server'])
+        limiter = ConcurrencyLimiter(1)
+        # Only a legacy session lets the server send a request in the middle of a tool call.
+        toolset = MCPToolset(make_legacy_client(transport), tool_error_behavior='error')
+        toolset.set_sampling_model(ConcurrencyLimitedModel(TestModel(), limiter=limiter))
+        agent = Agent(
+            TestModel(call_tools=['sample_text']), name='stdio_agent', toolsets=[toolset], max_concurrency=limiter
+        )
+        if second_run:
+            other_agent = Agent(TestModel(call_tools=[]), name='other_agent', toolsets=[toolset])
+            await other_agent.run('Hello')
+            # Once its session closes, the toolset no longer holds that run, nor through it the agent.
+            other_agent_ref = weakref.ref(other_agent)
+            del other_agent
+            gc.collect()
+            assert other_agent_ref() is None
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            with pytest.raises(
+                ToolError, match='The agent and a `ConcurrencyLimitedModel` use the same concurrency limiter'
+            ):
+                await agent.run('Hello')
+        await transport.close()
+        assert limiter.running_count == 0
+
+    # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
+    @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
+    async def test_in_process_sampling_refuses_the_agents_limiter(self):
+        """An in-process connection carries the run that opened it, and sampling runs in that run.
+
+        The kept-alive stdio fallback never replaces it, so a sampling model that shares the agent's limiter is
+        refused here too.
+        """
+        server: FastMCP[None] = FastMCP('sampler')
+
+        @server.tool()
+        async def sample_text(ctx: Context) -> str:
+            message = mcp_types.SamplingMessage(role='user', content=mcp_types.TextContent(type='text', text='Say hi'))
+            # A legacy session's server-initiated sampling request, which the 2026-07-28 protocol deprecates. The
+            # guard refuses it, so the tool never returns.
+            return str(
+                await ctx.session.create_message([message], max_tokens=5, related_request_id=ctx.request_id)  # pyright: ignore[reportDeprecated]
+            )
+
+        limiter = ConcurrencyLimiter(1)
+        # Only a legacy session lets the server send a request in the middle of a tool call.
+        toolset = MCPToolset(make_legacy_client(server), tool_error_behavior='error')
+        toolset.set_sampling_model(ConcurrencyLimitedModel(TestModel(), limiter=limiter))
+        agent = Agent(TestModel(call_tools=['sample_text']), toolsets=[toolset], max_concurrency=limiter)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            with pytest.raises(
+                ToolError, match='The agent and a `ConcurrencyLimitedModel` use the same concurrency limiter'
+            ):
+                await agent.run('Hello')
+        assert limiter.running_count == 0
+
+    @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
+    async def test_entered_connection_preserves_the_current_run_context(self, run_context: RunContext):
+        """Connecting a kept-alive stdio transport without the run context gives the caller's back afterwards."""
+        transport = StdioTransport(command='python', args=['-m', 'tests.mcp_server'])
+        with set_current_run_context(run_context):
+            async with MCPToolset(transport):
+                assert get_current_run_context() is run_context
+        await transport.close()
+
     async def test_get_tools_caches_and_lists(self, fastmcp_server: FastMCP[None], run_context: RunContext):
         toolset = MCPToolset(fastmcp_server, include_instructions=True)
         async with toolset:
@@ -773,6 +967,61 @@ class TestMCPToolsetIntegration:
             assert {'echo', 'add', 'boom'} <= set(tools_first)
             # Second call should hit the cache (covers the cached-return branch).
             assert tools_first['echo'].tool_def.description == tools_second['echo'].tool_def.description
+
+    async def test_tools_list_changed_during_list_tools_is_not_lost(self):
+        """A tools `list_changed` notification that arrives while `tools/list` is in flight isn't lost.
+
+        The response was produced before the change, so caching it would keep the old tool list until the
+        next notification. The in-flight caller still gets that response, and the next `list_tools()` fetches
+        the changed list.
+        """
+        server: FastMCP[None] = FastMCP('list_changed_server')
+        list_produced = anyio.Event()
+        release_list = anyio.Event()
+
+        class HoldListTools(Middleware):
+            async def on_list_tools(
+                self,
+                context: MiddlewareContext[mcp_types.ListToolsRequest],
+                call_next: CallNext[mcp_types.ListToolsRequest, Sequence[FastMCPTool]],
+            ) -> Sequence[FastMCPTool]:
+                tools = await call_next(context)
+                # Hold only the first listing: the server also lists its tools to handle the tool call below.
+                if not list_produced.is_set():
+                    list_produced.set()
+                    await release_list.wait()
+                return tools
+
+        server.add_middleware(HoldListTools())
+
+        async def added_tool() -> None:
+            """Added while the first listing is in flight."""
+
+        @server.tool()
+        async def add_tool(ctx: Context) -> str:
+            server.add_tool(added_tool)
+            await ctx.send_notification(mcp_types.ToolListChangedNotification())
+            return 'done'
+
+        toolset = MCPToolset(server)
+        in_flight: list[list[str]] = []
+
+        async def list_tools_in_flight() -> None:
+            in_flight.append([tool.name for tool in await toolset.list_tools()])
+
+        async with toolset:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(list_tools_in_flight)
+                try:
+                    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                        await list_produced.wait()
+                    assert await toolset.direct_call_tool('add_tool', {}) == 'done'
+                finally:
+                    # Unblock the held listing even when the test fails, so the task group can drain.
+                    release_list.set()
+            assert in_flight == [['add_tool']]
+
+            assert [tool.name for tool in await toolset.list_tools()] == ['add_tool', 'added_tool']
 
     async def test_get_tools_hides_app_only_tools(self, run_context: RunContext):
         """MCP Apps (SEP-1865) tools whose `_meta.ui.visibility` leaves out `"model"` are hidden from the model."""
@@ -1392,8 +1641,8 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             return CallToolResult(
                 content=[
                     mcp_types.TextContent(type='text', text='bad input'),
-                    mcp_types.ImageContent(
-                        type='image', data=base64.b64encode(b'image').decode(), mimeType='image/png'
+                    mcp_types.ImageContent.model_validate(
+                        {'type': 'image', 'data': base64.b64encode(b'image').decode(), 'mimeType': 'image/png'}
                     ),
                 ],
                 structured_content=structured_error,
@@ -1414,7 +1663,11 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         [
             pytest.param([], id='empty'),
             pytest.param(
-                [mcp_types.ImageContent(type='image', data=base64.b64encode(b'image').decode(), mimeType='image/png')],
+                [
+                    mcp_types.ImageContent.model_validate(
+                        {'type': 'image', 'data': base64.b64encode(b'image').decode(), 'mimeType': 'image/png'}
+                    )
+                ],
                 id='non-text',
             ),
         ],
@@ -1656,20 +1909,8 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
                     name='parameterized_prompt',
                     description='A prompt template with parameters.',
                     arguments=[
-                        PromptArgument(
-                            name='name',
-                            # FastMCP generates this text and has reworded it across releases; pin only
-                            # that the argument's JSON schema is conveyed.
-                            description=IsStr(regex=r'.*\{"type":"string"\}.*'),
-                            required=True,
-                        ),
-                        PromptArgument(
-                            name='topic',
-                            # FastMCP generates this text and has reworded it across releases; pin only
-                            # that the argument's JSON schema is conveyed.
-                            description=IsStr(regex=r'.*\{"type":"string"\}.*'),
-                            required=True,
-                        ),
+                        PromptArgument(name='name', description='Who to greet.', required=True),
+                        PromptArgument(name='topic', description='What to talk about.', required=True),
                     ],
                     metadata={'fastmcp': {'tags': []}},
                 ),
@@ -1878,13 +2119,15 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
                     messages=[
                         mcp_types.PromptMessage(
                             role='user',
-                            content=ResourceLink(
-                                type='resource_link',
-                                uri=cast(AnyUrl, 'resource://kiwi.jpg'),
-                                name='kiwi-image',
-                                title='Kiwi Image',
-                                description='A photo of a kiwi fruit',
-                                mimeType='image/jpeg',
+                            content=ResourceLink.model_validate(
+                                {
+                                    'type': 'resource_link',
+                                    'uri': 'resource://kiwi.jpg',
+                                    'name': 'kiwi-image',
+                                    'title': 'Kiwi Image',
+                                    'description': 'A photo of a kiwi fruit',
+                                    'mimeType': 'image/jpeg',
+                                }
                             ),
                         )
                     ],
@@ -1980,6 +2223,34 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         await handler(notification)
         assert seen == [notification]
 
+    async def test_message_handler_forwards_to_user_handler_after_toolset_is_collected(
+        self, fastmcp_server: FastMCP[None]
+    ):
+        """The handler holds the toolset weakly and keeps forwarding messages once it is collected.
+
+        A unit test: a connection only outlives its toolset over stdio, where a notification arriving after the
+        toolset is collected can't be triggered on demand.
+        """
+        from pydantic_ai.mcp import _build_message_handler  # type: ignore[attr-defined]
+
+        seen: list[Any] = []
+
+        async def user_handler(message: Any) -> None:
+            seen.append(message)
+
+        toolset = MCPToolset(fastmcp_server)
+        handler = _build_message_handler(toolset, user_handler=user_handler)
+        toolset_ref = weakref.ref(toolset)
+        del toolset
+        gc.collect()
+        assert toolset_ref() is None
+
+        notification = wrap_server_notification(
+            mcp_types.ToolListChangedNotification(method='notifications/tools/list_changed')
+        )
+        await handler(notification)
+        assert seen == [notification]
+
     async def test_call_tool_returns_image(self, fastmcp_server: FastMCP[None], run_context: RunContext):
         from pydantic_ai.messages import BinaryContent
 
@@ -2024,86 +2295,55 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             async with toolset:
                 assert toolset.is_running
 
-    async def test_sampling_and_elicitation_warn_on_modern_session(
-        self, fastmcp_server: FastMCP[None], as_modern_mcp_session: None, monkeypatch: pytest.MonkeyPatch
-    ):
-        """A modern session refuses server-initiated requests, so a handler configured against one
-        can never fire. The names are reported together, so a user setting both learns about
-        both. Pinned to no task extension: with `fastmcp-tasks` loaded the elicitation handler
-        still fires for task input and is not reported."""
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='`InputRequiredResult` is MCP SDK v2 (2026-07-28 protocol) only')
+    async def test_sampling_and_elicitation_reach_handlers_on_modern_session(self):
+        """A modern session has no channel for requests sent mid-call, so a server asks by ending the
+        call with an `InputRequiredResult` (SEP-2322); the FastMCP client answers it through the
+        handlers `MCPToolset` installed and retries the call."""
+        server: FastMCP[None] = FastMCP('input_required_server')
+
+        @server.tool
+        async def poem_by(ctx: Context) -> Any:
+            answers = ctx.input_responses
+            if answers is None:
+                return mcp_types.InputRequiredResult(
+                    input_requests={
+                        'name': mcp_types.ElicitRequest(
+                            params=mcp_types.ElicitRequestFormParams(
+                                message='Your name?',
+                                requested_schema={'type': 'object', 'properties': {'name': {'type': 'string'}}},
+                            )
+                        ),
+                        'poem': mcp_types.CreateMessageRequest(
+                            params=mcp_types.CreateMessageRequestParams(
+                                messages=[
+                                    mcp_types.SamplingMessage(
+                                        role='user', content=mcp_types.TextContent(type='text', text='Write a poem.')
+                                    )
+                                ],
+                                max_tokens=50,
+                            )
+                        ),
+                    }
+                )
+            name = answers['name']
+            poem = answers['poem']
+            assert isinstance(name, mcp_types.ElicitResult) and isinstance(poem, mcp_types.CreateMessageResult)
+            assert isinstance(name.content, dict) and isinstance(poem.content, mcp_types.TextContent)
+            return f'{poem.content.text}, by {name.content["name"]}'
 
         async def elicitation_handler(message: str, response_type: Any, params: Any, ctx: Any) -> Any:
-            raise AssertionError('elicitation handler should never be called')  # pragma: no cover
+            return {'name': 'Ada'}  # FastMCP accepts plain content; FastMCP 4.0.0 re-wraps a returned `ElicitResult`
 
-        monkeypatch.setattr(mcp_module, '_load_call_tool_task', lambda: None)
         toolset = MCPToolset(
-            fastmcp_server,
-            sampling_model=TestModel(custom_output_text='sampled'),
+            server,
+            sampling_model=TestModel(custom_output_text='roses are red'),
             elicitation_handler=elicitation_handler,
         )
-        with pytest.warns(UserWarning, match=r'`sampling_model`, `elicitation_handler` will never be called'):
-            async with toolset:
-                assert toolset.is_running
-
-    async def test_elicitation_handler_not_reported_dead_when_tasks_extension_is_loaded(
-        self, fastmcp_server: FastMCP[None], as_modern_mcp_session: None, monkeypatch: pytest.MonkeyPatch
-    ):
-        """With `fastmcp-tasks` loaded, a task parked on `input_required` is answered through the
-        elicitation handler, so on a modern session the handler can still fire and must not be
-        reported as dead — while sampling has no task path and is still warned about."""
-
-        async def elicitation_handler(message: str, response_type: Any, params: Any, ctx: Any) -> Any:
-            raise AssertionError('not exercised by this test')  # pragma: no cover
-
-        async def fake_call_tool_task(*args: Any, **kwargs: Any) -> Any:
-            raise AssertionError('not exercised by this test')  # pragma: no cover
-
-        monkeypatch.setattr(mcp_module, '_load_call_tool_task', lambda: fake_call_tool_task)
-        toolset = MCPToolset(
-            fastmcp_server,
-            sampling_model=TestModel(custom_output_text='sampled'),
-            elicitation_handler=elicitation_handler,
-        )
-        with pytest.warns(UserWarning, match=r'^`sampling_model` will never be called') as caught:
-            async with toolset:
-                assert toolset.is_running
-        assert 'elicitation_handler' not in str(caught[0].message)
-
-    async def test_no_dead_handler_warning_for_elicitation_alone_when_tasks_extension_is_loaded(
-        self, fastmcp_server: FastMCP[None], as_modern_mcp_session: None, monkeypatch: pytest.MonkeyPatch
-    ):
-        """When the elicitation handler is the only server-initiated option configured and the
-        task extension is loaded, there is nothing dead to warn about at all."""
-
-        async def elicitation_handler(message: str, response_type: Any, params: Any, ctx: Any) -> Any:
-            raise AssertionError('not exercised by this test')  # pragma: no cover
-
-        async def fake_call_tool_task(*args: Any, **kwargs: Any) -> Any:
-            raise AssertionError('not exercised by this test')  # pragma: no cover
-
-        monkeypatch.setattr(mcp_module, '_load_call_tool_task', lambda: fake_call_tool_task)
-        toolset = MCPToolset(fastmcp_server, elicitation_handler=elicitation_handler)
-        with warnings.catch_warnings():
-            warnings.simplefilter('error')
-            async with toolset:
-                assert toolset.is_running
-
-    async def test_set_sampling_model_replaces_the_reported_handler(
-        self, fastmcp_server: FastMCP[None], as_modern_mcp_session: None
-    ):
-        """`set_sampling_model` swaps out the callback a `sampling_handler=` argument installed, so
-        the warning names only the option still in effect rather than both."""
-
-        async def sampling_handler(messages: Any, params: Any, ctx: Any) -> Any:
-            raise AssertionError('sampling handler should never be called')  # pragma: no cover
-
-        toolset = MCPToolset(fastmcp_server, sampling_handler=sampling_handler)
-        toolset.set_sampling_model(TestModel(custom_output_text='sampled'))
-
-        with pytest.warns(UserWarning, match=r'^`sampling_model` will never be called') as caught:
-            async with toolset:
-                assert toolset.is_running
-        assert 'sampling_handler' not in str(caught[0].message)
+        async with toolset:
+            assert toolset.client.initialize_result is None  # a modern session
+            result = await toolset.direct_call_tool('poem_by', {})
+        assert result == snapshot('roses are red, by Ada')
 
     @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
     async def test_agent_sampling_model_outlives_entered_agent(
@@ -2428,7 +2668,9 @@ class TestToolResultMapping:
 
 
 class TestSamplingHandler:
-    @pytest.mark.skipif(MCP_SDK_V2, reason='Modern MCP sessions do not support server-initiated sampling')
+    @pytest.mark.skipif(
+        MCP_SDK_V2, reason='Modern MCP sessions refuse sampling requests sent in the middle of a tool call'
+    )
     async def test_continue_tool_history_through_sampling(self):
         def get_weather() -> str:
             return 'Sunny in London'
@@ -2474,12 +2716,16 @@ class TestSamplingHandler:
         from pydantic_ai.mcp import _build_sampling_handler  # type: ignore[attr-defined]
 
         model = TestModel()
-        handler = _build_sampling_handler(model)
-        params = mcp_types.CreateMessageRequestParams(
-            messages=[mcp_types.SamplingMessage(role='user', content=mcp_types.TextContent(type='text', text='hi'))],
-            maxTokens=42,
-            temperature=0.5,
-            stopSequences=['STOP'],
+        handler = _build_sampling_handler(MCPToolset(StdioTransport(command='python', args=[])), model)
+        params = mcp_types.CreateMessageRequestParams.model_validate(
+            {
+                'messages': [
+                    mcp_types.SamplingMessage(role='user', content=mcp_types.TextContent(type='text', text='hi'))
+                ],
+                'maxTokens': 42,
+                'temperature': 0.5,
+                'stopSequences': ['STOP'],
+            }
         )
         result = await handler([], params, None)  # type: ignore[arg-type, misc]
         assert isinstance(result, mcp_types.CreateMessageResult)
@@ -2499,30 +2745,32 @@ class TestSamplingMessageMapping:
     async def test_map_handles_image_audio_and_role_transitions(self):
         from pydantic_ai import _mcp as _mcp_helpers
 
-        params = mcp_types.CreateMessageRequestParams(
-            messages=[
-                mcp_types.SamplingMessage(role='user', content=mcp_types.TextContent(type='text', text='hello')),
-                mcp_types.SamplingMessage(role='assistant', content=mcp_types.TextContent(type='text', text='hi back')),
-                mcp_types.SamplingMessage(
-                    role='user',
-                    content=mcp_types.ImageContent(
-                        type='image',
-                        data=base64.b64encode(b'fake').decode(),
-                        mimeType='image/png',
+        params = mcp_types.CreateMessageRequestParams.model_validate(
+            {
+                'messages': [
+                    mcp_types.SamplingMessage(role='user', content=mcp_types.TextContent(type='text', text='hello')),
+                    mcp_types.SamplingMessage(
+                        role='assistant', content=mcp_types.TextContent(type='text', text='hi back')
                     ),
-                ),
-                mcp_types.SamplingMessage(
-                    role='user',
-                    content=mcp_types.AudioContent(
-                        type='audio',
-                        data=base64.b64encode(b'fake').decode(),
-                        mimeType='audio/wav',
+                    mcp_types.SamplingMessage(
+                        role='user',
+                        content=mcp_types.ImageContent.model_validate(
+                            {'type': 'image', 'data': base64.b64encode(b'fake').decode(), 'mimeType': 'image/png'}
+                        ),
                     ),
-                ),
-                mcp_types.SamplingMessage(role='assistant', content=mcp_types.TextContent(type='text', text='final')),
-            ],
-            systemPrompt='you are helpful',
-            maxTokens=10,
+                    mcp_types.SamplingMessage(
+                        role='user',
+                        content=mcp_types.AudioContent.model_validate(
+                            {'type': 'audio', 'data': base64.b64encode(b'fake').decode(), 'mimeType': 'audio/wav'}
+                        ),
+                    ),
+                    mcp_types.SamplingMessage(
+                        role='assistant', content=mcp_types.TextContent(type='text', text='final')
+                    ),
+                ],
+                'systemPrompt': 'you are helpful',
+                'maxTokens': 10,
+            }
         )
         pai_messages = _mcp_helpers.map_from_mcp_params(params)
         # Should alternate Request/Response, with the trailing assistant becoming the final ModelResponse.
@@ -2533,31 +2781,33 @@ class TestSamplingMessageMapping:
         from pydantic_ai import _mcp as _mcp_helpers
 
         # Tool calls belong to assistant messages.
-        tool_use_params = mcp_types.CreateMessageRequestParams(
-            messages=[
-                mcp_types.SamplingMessage(
-                    role='user',
-                    content=mcp_types.ToolUseContent(type='tool_use', id='t', name='foo', input={}),
-                ),
-            ],
-            maxTokens=10,
+        tool_use_params = mcp_types.CreateMessageRequestParams.model_validate(
+            {
+                'messages': [
+                    mcp_types.SamplingMessage(
+                        role='user',
+                        content=mcp_types.ToolUseContent(type='tool_use', id='t', name='foo', input={}),
+                    ),
+                ],
+                'maxTokens': 10,
+            }
         )
         with pytest.raises(NotImplementedError, match='cannot be used as user content'):
             _mcp_helpers.map_from_mcp_params(tool_use_params)
 
         # Audio sampling responses are also explicitly unsupported.
-        audio_response_params = mcp_types.CreateMessageRequestParams(
-            messages=[
-                mcp_types.SamplingMessage(
-                    role='assistant',
-                    content=mcp_types.AudioContent(
-                        type='audio',
-                        data=base64.b64encode(b'fake').decode(),
-                        mimeType='audio/wav',
+        audio_response_params = mcp_types.CreateMessageRequestParams.model_validate(
+            {
+                'messages': [
+                    mcp_types.SamplingMessage(
+                        role='assistant',
+                        content=mcp_types.AudioContent.model_validate(
+                            {'type': 'audio', 'data': base64.b64encode(b'fake').decode(), 'mimeType': 'audio/wav'}
+                        ),
                     ),
-                ),
-            ],
-            maxTokens=10,
+                ],
+                'maxTokens': 10,
+            }
         )
         with pytest.raises(NotImplementedError):
             _mcp_helpers.map_from_sampling_content(audio_response_params.messages[0].content)  # type: ignore[arg-type]
@@ -2567,18 +2817,22 @@ class TestSamplingMessageMapping:
     async def test_map_tool_history(self, as_list: bool, is_error: bool):
         """Pin native wire conversion independently of a model provider's history interpretation."""
         tool_call = mcp_types.ToolUseContent(type='tool_use', id='call-1', name='weather', input={'city': 'London'})
-        tool_result = mcp_types.ToolResultContent(
-            type='tool_result',
-            toolUseId='call-1',
-            content=[mcp_types.TextContent(type='text', text='unavailable' if is_error else 'sunny')],
-            isError=is_error,
+        tool_result = mcp_types.ToolResultContent.model_validate(
+            {
+                'type': 'tool_result',
+                'toolUseId': 'call-1',
+                'content': [mcp_types.TextContent(type='text', text='unavailable' if is_error else 'sunny')],
+                'isError': is_error,
+            }
         )
-        params = mcp_types.CreateMessageRequestParams(
-            messages=[
-                mcp_types.SamplingMessage(role='assistant', content=[tool_call] if as_list else tool_call),
-                mcp_types.SamplingMessage(role='user', content=[tool_result] if as_list else tool_result),
-            ],
-            maxTokens=10,
+        params = mcp_types.CreateMessageRequestParams.model_validate(
+            {
+                'messages': [
+                    mcp_types.SamplingMessage(role='assistant', content=[tool_call] if as_list else tool_call),
+                    mcp_types.SamplingMessage(role='user', content=[tool_result] if as_list else tool_result),
+                ],
+                'maxTokens': 10,
+            }
         )
         mapped = _mcp.map_from_mcp_params(params)
         assert isinstance(mapped[0], ModelResponse)
@@ -2594,33 +2848,42 @@ class TestSamplingMessageMapping:
         )
 
     async def test_map_parallel_tool_history_with_structured_result(self):
-        params = mcp_types.CreateMessageRequestParams(
-            messages=[
-                mcp_types.SamplingMessage(
-                    role='assistant',
-                    content=[
-                        mcp_types.ToolUseContent(type='tool_use', id='one', name='first', input={}),
-                        mcp_types.ToolUseContent(type='tool_use', id='two', name='second', input={}),
-                    ],
-                ),
-                mcp_types.SamplingMessage(
-                    role='user',
-                    content=[
-                        mcp_types.ToolResultContent(
-                            type='tool_result', toolUseId='one', content=[], structuredContent={'value': 1}
-                        ),
-                        mcp_types.ToolResultContent(
-                            type='tool_result',
-                            toolUseId='two',
-                            content=[
-                                mcp_types.TextContent(type='text', text='line one'),
-                                mcp_types.TextContent(type='text', text='line two'),
-                            ],
-                        ),
-                    ],
-                ),
-            ],
-            maxTokens=10,
+        params = mcp_types.CreateMessageRequestParams.model_validate(
+            {
+                'messages': [
+                    mcp_types.SamplingMessage(
+                        role='assistant',
+                        content=[
+                            mcp_types.ToolUseContent(type='tool_use', id='one', name='first', input={}),
+                            mcp_types.ToolUseContent(type='tool_use', id='two', name='second', input={}),
+                        ],
+                    ),
+                    mcp_types.SamplingMessage(
+                        role='user',
+                        content=[
+                            mcp_types.ToolResultContent.model_validate(
+                                {
+                                    'type': 'tool_result',
+                                    'toolUseId': 'one',
+                                    'content': [],
+                                    'structuredContent': {'value': 1},
+                                }
+                            ),
+                            mcp_types.ToolResultContent.model_validate(
+                                {
+                                    'type': 'tool_result',
+                                    'toolUseId': 'two',
+                                    'content': [
+                                        mcp_types.TextContent(type='text', text='line one'),
+                                        mcp_types.TextContent(type='text', text='line two'),
+                                    ],
+                                }
+                            ),
+                        ],
+                    ),
+                ],
+                'maxTokens': 10,
+            }
         )
         mapped = _mcp.map_from_mcp_params(params)
         assert len(mapped) == 2
@@ -2636,22 +2899,22 @@ class TestSamplingMessageMapping:
 
     @pytest.mark.parametrize('invalid_case', ['orphan', 'assistant-result'])
     async def test_map_rejects_invalid_tool_history(self, invalid_case: str):
-        tool_result = mcp_types.ToolResultContent(
-            type='tool_result',
-            toolUseId='one',
-            content=[],
+        tool_result = mcp_types.ToolResultContent.model_validate(
+            {'type': 'tool_result', 'toolUseId': 'one', 'content': []}
         )
-        params = mcp_types.CreateMessageRequestParams(
-            messages=[
-                mcp_types.SamplingMessage(
-                    role='assistant',
-                    content=mcp_types.ToolUseContent(type='tool_use', id='one', name='first', input={}),
-                ),
-                mcp_types.SamplingMessage(
-                    role='assistant' if invalid_case == 'assistant-result' else 'user', content=tool_result
-                ),
-            ],
-            maxTokens=10,
+        params = mcp_types.CreateMessageRequestParams.model_validate(
+            {
+                'messages': [
+                    mcp_types.SamplingMessage(
+                        role='assistant',
+                        content=mcp_types.ToolUseContent(type='tool_use', id='one', name='first', input={}),
+                    ),
+                    mcp_types.SamplingMessage(
+                        role='assistant' if invalid_case == 'assistant-result' else 'user', content=tool_result
+                    ),
+                ],
+                'maxTokens': 10,
+            }
         )
         if invalid_case == 'orphan':
             params.messages.pop(0)
@@ -2665,12 +2928,14 @@ class TestSamplingMessageMapping:
         """Two assistant messages in a row append into the same `ModelResponse` (no intervening request)."""
         from pydantic_ai import _mcp as _mcp_helpers
 
-        params = mcp_types.CreateMessageRequestParams(
-            messages=[
-                mcp_types.SamplingMessage(role='assistant', content=mcp_types.TextContent(type='text', text='one')),
-                mcp_types.SamplingMessage(role='assistant', content=mcp_types.TextContent(type='text', text='two')),
-            ],
-            maxTokens=10,
+        params = mcp_types.CreateMessageRequestParams.model_validate(
+            {
+                'messages': [
+                    mcp_types.SamplingMessage(role='assistant', content=mcp_types.TextContent(type='text', text='one')),
+                    mcp_types.SamplingMessage(role='assistant', content=mcp_types.TextContent(type='text', text='two')),
+                ],
+                'maxTokens': 10,
+            }
         )
         pai_messages = _mcp_helpers.map_from_mcp_params(params)
         assert [type(m).__name__ for m in pai_messages] == ['ModelResponse']
@@ -2860,13 +3125,22 @@ class TestLoadMCPToolsets:
 
     async def test_load_mcp_toolsets_expands_env_vars(self, monkeypatch: pytest.MonkeyPatch):
         """`${VAR_NAME}` references in the config are resolved from `os.environ`; default-syntax
-        (`${VAR_NAME:-fallback}`) returns the fallback when unset; missing required vars raise."""
+        (`${VAR_NAME:-fallback}`) returns the fallback when unset; missing required vars raise. A reference that's
+        never closed or is malformed stays as written, and doesn't stop a closed one after it from expanding."""
         monkeypatch.setenv('MCP_TEST_TOKEN', 'secret-value')
         config = {
             'mcpServers': {
                 'alpha': {
                     'url': 'https://${MCP_TEST_HOST:-localhost:8000}/mcp',
-                    'headers': {'Authorization': 'Bearer ${MCP_TEST_TOKEN}'},
+                    'headers': {
+                        'Authorization': 'Bearer ${MCP_TEST_TOKEN}',
+                        'X-Unclosed': '${MCP_TEST_TOKEN',
+                        'X-Unclosed-Then-Closed': '${a:b ${MCP_TEST_TOKEN}',
+                        'X-Unclosed-Default': '${MCP_TEST_HOST:-x',
+                        'X-Empty-Default': '${MCP_TEST_HOST:-}',
+                        'X-Malformed-Then-Closed': '${:-x} ${MCP_TEST_TOKEN:x} ${MCP_TEST_TOKEN}',
+                        'X-Default-Then-Unclosed': '${MCP_TEST_UNSET:-$5} ${MCP_TEST_TOKEN',
+                    },
                 },
                 # `args` is the list-valued field, so it covers expansion inside a list.
                 'beta': {'command': 'python', 'args': ['-m', '${MCP_TEST_TOKEN}']},
@@ -2880,7 +3154,15 @@ class TestLoadMCPToolsets:
         wrapped = toolsets[0].wrapped  # type: ignore[attr-defined]
         assert isinstance(wrapped, MCPToolset)
         assert isinstance(wrapped.client.transport, StreamableHttpTransport)
-        assert wrapped.client.transport.headers == {'Authorization': 'Bearer secret-value'}
+        assert wrapped.client.transport.headers == {
+            'Authorization': 'Bearer secret-value',
+            'X-Unclosed': '${MCP_TEST_TOKEN',
+            'X-Unclosed-Then-Closed': '${a:b secret-value',
+            'X-Unclosed-Default': '${MCP_TEST_HOST:-x',
+            'X-Empty-Default': '',
+            'X-Malformed-Then-Closed': '${:-x} ${MCP_TEST_TOKEN:x} secret-value',
+            'X-Default-Then-Unclosed': '$5 ${MCP_TEST_TOKEN',
+        }
         assert str(wrapped.client.transport.url) == 'https://localhost:8000/mcp'
 
         stdio = toolsets[1].wrapped  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
@@ -3007,6 +3289,43 @@ class TestLoadMCPToolsets:
             toolsets = load_mcp_toolsets(config_path)
         assert len(toolsets) == 1
 
+    def test_env_var_expansion_expands_exactly_the_closed_references(self, monkeypatch: pytest.MonkeyPatch):
+        """On every short string, expansion gives what substituting each closed `${...}` reference gives, so `$`, `{` and
+        `:` in a name or default, an undefined variable and `${VAR:-}` behave as before, and an unclosed one stays as is.
+
+        It calls `_expand_env_vars` directly: loading tens of thousands of configs through `load_mcp_toolsets` would make
+        it expensive, and `test_load_mcp_toolsets_expands_env_vars` pins the cases users write through that API."""
+        monkeypatch.setenv('a', 'A')
+        closed_reference = re.compile(r'\$\{([^}:]+)(:-([^}]*))?\}')
+
+        def substitute(match: re.Match[str]) -> str:
+            name, separator, default = match.groups()
+            if name in os.environ:
+                return os.environ[name]
+            if separator is None:
+                raise ValueError(f'Environment variable ${{{name}}} is not defined')
+            return default
+
+        def outcome(expand: Callable[[str], object], value: str) -> object:
+            try:
+                return expand(value)
+            except ValueError as error:
+                return error.args
+
+        for length in range(7):
+            for characters in itertools.product('${}:-a', repeat=length):
+                value = ''.join(characters)
+                assert outcome(_expand_env_vars, value) == outcome(partial(closed_reference.sub, substitute), value), (
+                    value
+                )
+
+    def test_env_var_expansion_takes_linear_time(self):
+        """A `${` that's never closed doesn't make each `${` after it rescan the rest of the string.
+
+        The step counter bounds the pattern's scan itself; through `load_mcp_toolsets` only a huge input on the wall
+        clock would show it, which "Test cost" in `tests/AGENTS.md` rules out."""
+        assert linearity_failure(_ENV_VAR_PATTERN.pattern, _ENV_VAR_PATTERN.flags) is None
+
 
 def test_construction_does_not_emit_warnings(recwarn: Any) -> None:
     """Building an `MCPToolset` from a URL must not emit `FastMCPDeprecationWarning` for the
@@ -3055,14 +3374,17 @@ def as_modern_mcp_session(monkeypatch: pytest.MonkeyPatch, as_mcp_sdk_v2: None) 
 @pytest.fixture
 def as_legacy_mcp_session(monkeypatch: pytest.MonkeyPatch) -> None:
     """Present the connected client as a handshake-era session."""
-    init_result = mcp_types.InitializeResult(
-        protocolVersion='2025-11-25',
-        capabilities=mcp_types.ServerCapabilities(),
-        serverInfo=mcp_types.Implementation(name='legacy', version='1.0'),
+    init_result = mcp_types.InitializeResult.model_validate(
+        {
+            'protocolVersion': '2025-11-25',
+            'capabilities': mcp_types.ServerCapabilities(),
+            'serverInfo': mcp_types.Implementation(name='legacy', version='1.0'),
+        }
     )
     monkeypatch.setattr(Client, 'initialize_result', property(lambda self: init_result))
 
 
+@pytest.mark.skipif(TASK_SERVER_UNAVAILABLE, reason='fastmcp-tasks not installed')
 class TestMCPToolsetBackgroundTasks:
     """Task-augmented execution across both generations.
 
@@ -3077,11 +3399,8 @@ class TestMCPToolsetBackgroundTasks:
     async def task_server(self) -> FastMCP[None]:
         server: FastMCP[None] = FastMCP('task_server')
         if MCP_SDK_V2:
-            # The FastMCP 4 compatibility environment installs the task extra so this integration
-            # is exercised rather than skipped.
-            assert TasksExtension is not None
-            # FastMCP 4 moved task execution into an optional extension package.
-            getattr(server, 'add_extension')(TasksExtension())
+            assert fastmcp_tasks is not None
+            server.add_extension(fastmcp_tasks.TasksExtension())
 
         @server.tool(task=TaskConfig(mode='required'))
         async def task_required_tool() -> str:
@@ -3140,10 +3459,12 @@ class TestMCPToolsetBackgroundTasks:
             'list_tools',
             AsyncMock(
                 return_value=[
-                    mcp_types.Tool(
-                        name='forbidden_tool',
-                        inputSchema={'type': 'object'},
-                        execution=mcp_types.ToolExecution(taskSupport='forbidden'),
+                    mcp_types.Tool.model_validate(
+                        {
+                            'name': 'forbidden_tool',
+                            'inputSchema': {'type': 'object'},
+                            'execution': mcp_types.ToolExecution.model_validate({'taskSupport': 'forbidden'}),
+                        }
                     )
                 ]
             ),

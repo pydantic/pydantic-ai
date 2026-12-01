@@ -5,6 +5,7 @@ import asyncio
 import copy
 import functools
 import inspect
+import linecache
 import math
 import re
 import sys
@@ -12,6 +13,7 @@ import textwrap
 import time
 import uuid
 import warnings
+import weakref
 from builtins import BaseExceptionGroup as BaseExceptionGroup
 from collections.abc import (
     AsyncGenerator,
@@ -22,15 +24,16 @@ from collections.abc import (
     Generator,
     Iterable,
     Iterator,
+    Mapping,
 )
 from concurrent.futures import Executor
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar, copy_context
 from dataclasses import MISSING, dataclass, fields, is_dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from functools import partial
-from types import GenericAlias
+from types import FrameType, GenericAlias
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -60,6 +63,7 @@ from pydantic_graph._utils import (
 from pydantic_graph.exceptions import UnsupportedEventLoopError
 from pydantic_graph.util import get_callable_name
 
+from ._json_schema_keywords import iter_subschemas
 from .exceptions import UserError
 
 AbstractSpan = AbstractSpan
@@ -595,12 +599,12 @@ class _TemporalGroupsContext(Generic[T]):
     task: asyncio.Task[T] | None = None
 
 
-async def _ungrouped_items(context: _TemporalGroupsContext[T]) -> AsyncIterator[list[T]]:
+async def _ungrouped_items(context: _TemporalGroupsContext[T]) -> AsyncGenerator[list[T]]:
     async for item in context.aiterator:
         yield [item]
 
 
-async def _debounced_groups(context: _TemporalGroupsContext[T], soft_max_interval: float) -> AsyncIterator[list[T]]:
+async def _debounced_groups(context: _TemporalGroupsContext[T], soft_max_interval: float) -> AsyncGenerator[list[T]]:
     assert soft_max_interval >= 0, 'soft_max_interval must be a positive number'
     buffer: list[T] = []
     group_start_time: float | None = None
@@ -685,7 +689,12 @@ async def group_by_temporal(
     """
     context = _TemporalGroupsContext(aiter(aiterable))
     try:
-        yield _ungrouped_items(context) if soft_max_interval is None else _debounced_groups(context, soft_max_interval)
+        # A consumer that leaves early drops the groups generator still suspended, and a reference cycle can keep it
+        # alive until the garbage collector finalizes it in a detached `aclose()` task, at an arbitrary later point.
+        async with aclosing(
+            _ungrouped_items(context) if soft_max_interval is None else _debounced_groups(context, soft_max_interval)
+        ) as groups:
+            yield groups
     finally:
         await _cleanup_temporal_group(context.task, context.aiterator)
 
@@ -1104,17 +1113,23 @@ def get_first_param_type(callable_obj: Callable[..., Any]) -> Any | None:
     return type_hints.get(first_param_name)
 
 
-def get_function_type_hints(func: Any) -> dict[str, Any]:
+def get_function_type_hints(
+    func: Any, *, include_keys: set[str] | None = None, globalns: dict[str, object] | None = None
+) -> dict[str, Any]:
     """Resolve type hints for a function, including forward references.
 
     Wraps `pydantic._internal._typing_extra.get_function_type_hints` so callers
-    don't need to import Pydantic internals directly.
+    don't need to import Pydantic internals directly. With `include_keys`, only
+    those annotations are resolved. With `globalns`, names resolve in that namespace
+    instead of the function's module.
     """
-    return _typing_extra.get_function_type_hints(func)
+    return _typing_extra.get_function_type_hints(func, include_keys=include_keys, globalns=globalns)
 
 
-def _update_mapped_json_schema_refs(s: dict[str, Any], name_mapping: dict[str, str]) -> None:
+def _update_mapped_json_schema_refs(s: dict[str, Any] | bool, name_mapping: dict[str, str]) -> None:
     """Update $refs in a schema to use the new names from name_mapping."""
+    if isinstance(s, bool):
+        return
     if '$ref' in s:
         ref = s['$ref']
         if ref.startswith('#/$defs/'):  # pragma: no branch
@@ -1122,29 +1137,8 @@ def _update_mapped_json_schema_refs(s: dict[str, Any], name_mapping: dict[str, s
             new_name = name_mapping.get(original_name, original_name)
             s['$ref'] = f'#/$defs/{new_name}'
 
-    for subschema in _mapped_json_subschemas(s):
+    for subschema in iter_subschemas(s):
         _update_mapped_json_schema_refs(subschema, name_mapping)
-
-
-def _mapped_json_subschemas(s: dict[str, Any]) -> Iterator[dict[str, Any]]:
-    """The subschemas directly under `s` whose `$ref`s `_update_mapped_json_schema_refs` updates."""
-    # Handle keywords whose values map names to schemas.
-    for keyword in ['properties', 'patternProperties', 'dependentSchemas']:
-        if keyword in s:
-            props: dict[str, dict[str, Any]] = s[keyword]
-            yield from (prop for prop in props.values() if isinstance(prop, dict))
-
-    # Handle single-subschema keywords, including conditionals and array containment.
-    for keyword in ['items', 'additionalProperties', 'propertyNames', 'not', 'contains', 'if', 'then', 'else']:
-        subschema = s.get(keyword)
-        if isinstance(subschema, dict):
-            yield subschema
-
-    # Handle schema arrays, including the legacy tuple form of items.
-    for keyword in ['prefixItems', 'anyOf', 'oneOf', 'allOf', 'items']:
-        keyword_items: dict[str, Any] | list[dict[str, Any] | bool] | None = s.get(keyword)
-        if isinstance(keyword_items, list):
-            yield from (item for item in keyword_items if isinstance(item, dict))
 
 
 def _unique_def_name(name: str, schema: dict[str, Any], all_defs: dict[str, dict[str, Any]]) -> str:
@@ -1233,15 +1227,21 @@ def _rename_shared_defs_with_renamed_refs(
 
 
 _MARKDOWN_FENCES_PATTERN = re.compile(r'```(?:\w+)?\r?\n(\{.*?\})\s*(?:\r?\n?```|\Z)', flags=re.DOTALL)
+_MARKDOWN_FENCE_OPENING_PATTERN = re.compile(r'```(?:\w+)?\r?\n\{')
 
 
 def strip_markdown_fences(text: str) -> str:
     if text.startswith('{'):
         return text
 
-    match = re.search(_MARKDOWN_FENCES_PATTERN, text)
-    if match:
-        return match.group(1)
+    # A search with the full pattern would scan to the end of the text from every opening that has no closing, which
+    # takes quadratic time. Matching at the first opening alone is linear and finds the same: whether a `}` ends the
+    # JSON doesn't depend on the opening, so any `}` that ends a later opening's JSON ends the first one's too.
+    opening = _MARKDOWN_FENCE_OPENING_PATTERN.search(text)
+    if opening:
+        match = _MARKDOWN_FENCES_PATTERN.match(text, opening.start())
+        if match:
+            return match.group(1)
 
     return text
 
@@ -1295,6 +1295,18 @@ def is_str_dict(obj: Any) -> TypeGuard[dict[str, Any]]:
     return isinstance(obj, dict)
 
 
+def is_str_mapping(value: object) -> TypeGuard[Mapping[str, object]]:
+    """Whether a value is a mapping whose keys are all strings."""
+    if not isinstance(value, Mapping):
+        return False
+    return all(isinstance(key, str) for key in value)  # pyright: ignore[reportUnknownVariableType]
+
+
+def is_list(obj: Any) -> TypeGuard[list[Any]]:
+    """Check if obj is a list, narrowing the type to `list[Any]`."""
+    return isinstance(obj, list)
+
+
 def is_google_files_api_url(url: str) -> bool:
     """Whether a URL uses the Google Files API prefix recognized by the Google adapters.
 
@@ -1317,7 +1329,8 @@ def host_derived_id(url: str) -> str | None:
 def is_text_like_media_type(media_type: str) -> bool:
     """Check if a media type represents text-like content.
 
-    Returns True for `text/*`, JSON, XML, YAML, TOML, and their structured syntax suffixes.
+    Returns True for `text/*`, JSON, XML, YAML and TOML, and the `+json` and `+xml` structured syntax suffixes.
+    `+yaml` types aren't included: see `has_yaml_structured_suffix`.
     """
     # Media types may carry parameters (RFC 2045); classify on the bare type.
     media_type = media_type.split(';', 1)[0].strip()
@@ -1331,6 +1344,15 @@ def is_text_like_media_type(media_type: str) -> bool:
         # TOML is UTF-8 text (RFC 9519); `BinaryContent.from_path` infers it for `.toml` files.
         or media_type == 'application/toml'
     )
+
+
+def has_yaml_structured_suffix(media_type: str) -> bool:
+    """Check if a media type has the `+yaml` structured syntax suffix (RFC 9512), ignoring its parameters.
+
+    `is_text_like_media_type` doesn't include these types, so only the adapters that call this inline them as text:
+    https://github.com/pydantic/pydantic-ai/issues/13925.
+    """
+    return media_type.split(';', 1)[0].strip().endswith('+yaml')
 
 
 def format_inlined_text_file(text: str, *, media_type: str, identifier: str) -> str:
@@ -1356,17 +1378,62 @@ def estimate_string_tokens(text: str) -> int:
     return len(_TOKEN_SPLIT_PATTERN.split(text.strip()))
 
 
-def enum_member_docstrings(cls: type[Enum]) -> dict[str, str]:
-    """The docstring under each member of an `Enum`, by member name.
+_captured_class_sources: weakref.WeakKeyDictionary[type, str] = weakref.WeakKeyDictionary()
+"""The source of each class `capture_class_source` found, for `enum_member_docstrings` to fall back on."""
+
+
+def capture_class_source(cls: type, frame: FrameType | None) -> None:
+    """Keep the source of a class whose module has no file, from the text the interpreter registered for it.
+
+    `inspect.getsource` finds a class through its module's `__file__`, which the `__main__` of a notebook or
+    IPython session does not have, so it never reads a class defined in a cell. IPython and ipykernel do register
+    each cell's text in `linecache` under the filename they compile it with, which is how `getsource` works for a
+    function defined there. While the class is being created, one of `frame`'s callers is the frame running the
+    `class` statement, which knows that filename and the line it is on, so the class can be found in the cell
+    then, and told apart from another class of the same name in it.
+
+    A class whose module has a file is left to `getsource`, so importing a module costs nothing.
+    """
+    if getattr(sys.modules.get(cls.__module__), '__file__', None):
+        return
+    # Walk out of the metaclass's machinery (`enum`'s, for an enum) to the frame running the `class` statement.
+    while frame is not None and frame.f_globals.get('__name__') != cls.__module__:
+        frame = frame.f_back
+    if frame is None:
+        return
+    lines = linecache.getlines(frame.f_code.co_filename, frame.f_globals)
+    try:
+        tree = ast.parse(''.join(lines))
+    except (SyntaxError, ValueError):  # Python 3.11 raises `ValueError` for null bytes, later versions `SyntaxError`.
+        return
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == cls.__name__:
+            start = min([node.lineno, *(decorator.lineno for decorator in node.decorator_list)])
+            end = node.end_lineno or node.lineno
+            if start <= frame.f_lineno <= end:
+                _captured_class_sources[cls] = ''.join(lines[node.lineno - 1 : end])
+                return
+
+
+def _class_source(cls: type) -> str | None:
+    """A class's source, from `inspect.getsource` or else what `capture_class_source` kept, or `None` if neither."""
+    try:
+        return inspect.getsource(cls)
+    except (OSError, TypeError):
+        return _captured_class_sources.get(cls)
+
+
+def enum_member_docstrings(cls: type[Enum]) -> dict[str, str] | None:
+    """The docstring under each member of an `Enum`, by member name, or `None` when its source cannot be read.
 
     Pydantic reads a docstring under a model field with `use_attribute_docstrings`, but not one under an enum
-    member; this does the same for enums, so each option can be described where it is declared. Empty when the
-    source is not available, such as for a class defined in the REPL.
+    member; this does the same for enums, so each option can be described where it is declared. The source is
+    read with `inspect.getsource`, or for a class defined in a notebook cell, from what `capture_class_source`
+    kept when the class was created. An enum built by the functional API has no source to read.
     """
-    try:
-        source = inspect.getsource(cls)
-    except (OSError, TypeError):
-        return {}
+    source = _class_source(cls)
+    if source is None:
+        return None
     class_def = ast.parse(textwrap.dedent(source)).body[0]
     if not isinstance(class_def, ast.ClassDef):  # pragma: no cover
         return {}

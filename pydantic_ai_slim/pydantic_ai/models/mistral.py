@@ -4,18 +4,19 @@ from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Genera
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Literal, assert_never, cast
+from functools import cached_property
+from typing import Any, Literal, assert_never, cast, get_args
 
 import httpx2
 import pydantic_core
-from pydantic import JsonValue
 
-from .. import UnexpectedModelBehavior, _model_errors, _utils
+from .. import _model_errors, _utils
 from .._file_input import TEXT_DOCUMENT_MEDIA_TYPES
 from .._http import HTTPTimeout
 from .._run_context import RunContext
 from .._utils import (
     generate_tool_call_id as _generate_tool_call_id,
+    has_yaml_structured_suffix as _has_yaml_structured_suffix,
     is_text_like_media_type as _is_text_like_media_type,
     now_utc as _now_utc,
     number_to_datetime,
@@ -23,6 +24,7 @@ from .._utils import (
 from ..exceptions import (
     ModelAPIError,
     ModelContextWindowExceededError,
+    ModelEmptyResponseError,
     ModelHTTPError,
 )
 from ..messages import (
@@ -56,9 +58,9 @@ from ..messages import (
     VideoUrl,
 )
 from ..profiles import ModelProfileSpec
+from ..profiles.mistral import MistralModelProfile, MistralReasoningEffort
 from ..providers import Provider, infer_provider
 from ..settings import ModelSettings, ThinkingLevel
-from ..tools import ToolDefinition
 from ..usage import RequestUsage
 from . import (
     Model,
@@ -138,7 +140,15 @@ def _map_api_errors(model_name: str) -> Generator[None]:
         raise ModelAPIError(model_name=model_name, message=e.message) from e
     except httpx2.HTTPStatusError as e:
         # A retrying transport raises this for a status it gave up on, and `mistralai` lets it through unwrapped.
-        raise _model_errors.transport_status_error(model_name, e.response) from e
+        body, _, text = _model_errors.transport_error_body(e.response)
+        raise _status_error(
+            model_name,
+            status_code=e.response.status_code,
+            body=body,
+            parsed=body,
+            headers=dict(e.response.headers),
+            text=text,
+        ) from e
     except httpx2.TransportError as e:
         # `mistralai` doesn't wrap connection errors and timeouts in its own exceptions.
         timeout = isinstance(e, httpx2.TimeoutException)
@@ -150,22 +160,48 @@ def _map_status_error(e: MistralError, model_name: str) -> ModelHTTPError:
         error = pydantic_core.from_json(e.body)
     except ValueError:
         error = None
-    code = error.get('code') if _utils.is_str_dict(error) else None
-    error_type = error.get('type') if _utils.is_str_dict(error) else None
-    # Mistral sends its numeric error codes as strings, e.g. `'3051'` for a context window overflow.
+    return _status_error(
+        model_name,
+        status_code=e.status_code,
+        body=e.body,
+        parsed=error,
+        headers=dict(e.headers),
+    )
+
+
+def _status_error(
+    model_name: str,
+    *,
+    status_code: int,
+    body: object,
+    parsed: object,
+    headers: dict[str, str],
+    text: str | None = None,
+) -> ModelHTTPError:
+    """The error for a Mistral API error status, classified by `parsed`, the error object its `body` holds.
+
+    Without a message in `parsed`, the status is classified with `text`, the body's text if no SDK read it.
+    """
+    code = parsed.get('code') if _utils.is_str_dict(parsed) else None
+    error_type = parsed.get('type') if _utils.is_str_dict(parsed) else None
+    error_message = parsed.get('message') if _utils.is_str_dict(parsed) else None
+    message = error_message if isinstance(error_message, str) else text
+    # Mistral sends its numeric error codes as strings.
     code = str(code) if isinstance(code, str | int) else None
-    message = error.get('message') if _utils.is_str_dict(error) else None
+    # Mistral sends a context window overflow with the type `invalid_request_prompt_too_long` (code `'3059'`).
+    # `'3051'` is its generic invalid arguments code, so it only means an overflow when the message says so.
     category = (
         ModelContextWindowExceededError
-        if code == '3051'
-        else _model_errors.http_status_category(e.status_code, message)
+        if error_type == 'invalid_request_prompt_too_long'
+        or (code == '3051' and isinstance(error_message, str) and 'maximum context length' in error_message.lower())
+        else _model_errors.http_status_category(status_code, message)
     )
     return ModelHTTPError.for_category(
         category,
-        status_code=e.status_code,
+        status_code=status_code,
         model_name=model_name,
-        body=e.body,
-        headers=dict(e.headers),
+        body=body,
+        headers=headers,
         provider_error_code=code,
         provider_error_type=error_type if isinstance(error_type, str) else None,
     )
@@ -210,12 +246,15 @@ _MISTRAL_REASONING_EFFORT_MAP: dict[ThinkingLevel, Literal['none', 'high']] = {
     'xhigh': 'high',
     'max': 'high',
 }
-"""Maps the unified `thinking` setting to Mistral's `reasoning_effort`.
+"""Maps the unified `thinking` setting to `reasoning_effort` when the profile sets no `mistral_reasoning_efforts`.
 
-Mistral only exposes `'high'` (full thinking) and `'none'` (thinking suppressed), so every
+Small 4 and Medium 3.5 accept only `'high'` (full thinking) and `'none'` (thinking suppressed), so every
 enabled level maps to `'high'`; only `thinking=False` maps to `'none'`. See
 https://docs.mistral.ai/capabilities/reasoning/.
 """
+
+_MISTRAL_REASONING_EFFORT_ORDER: tuple[MistralReasoningEffort, ...] = get_args(MistralReasoningEffort)
+"""Every `reasoning_effort` value, from least to most reasoning."""
 
 
 class MistralModelSettings(ModelSettings, total=False):
@@ -248,7 +287,7 @@ class MistralModel(Model[Mistral]):
     _unsupported_file_inputs = frozenset({'audio', 'video'})
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
     _relocates_tool_files = True
-    _supported_document_media_types = frozenset({'application/pdf', *TEXT_DOCUMENT_MEDIA_TYPES})
+    _supported_media_types = {'document': frozenset({'application/pdf', *TEXT_DOCUMENT_MEDIA_TYPES})}
 
     _model_name: MistralModelName = field(repr=False)
     _provider: Provider[Mistral] = field(repr=False)
@@ -299,6 +338,11 @@ class MistralModel(Model[Mistral]):
     def system(self) -> str:
         """The model provider."""
         return self._provider.name
+
+    @cached_property
+    def profile(self) -> MistralModelProfile:
+        """The model profile."""
+        return cast(MistralModelProfile, super().profile)
 
     async def request(
         self,
@@ -481,11 +525,16 @@ class MistralModel(Model[Mistral]):
 
     def _process_response(self, response: MistralChatCompletionResponse) -> ModelResponse:
         """Process a non-streamed response, and prepare a message to return."""
-        assert response.choices, 'Unexpected empty response choice.'
+        if not response.choices:
+            raise ModelEmptyResponseError(
+                self.model_name, f'Empty response from {self.system}: no choices', body=response.model_dump()
+            )
 
         choice = response.choices[0]
-        if choice.message is None:  # pragma: no cover
-            raise UnexpectedModelBehavior('Unexpected empty response message from Mistral')
+        if choice.message is None:
+            raise ModelEmptyResponseError(
+                self.model_name, 'Unexpected empty response message from Mistral', body=response.model_dump()
+            )
         content = choice.message.content
         tool_calls = choice.message.tool_calls
 
@@ -530,9 +579,7 @@ class MistralModel(Model[Mistral]):
         with _map_api_errors(self.model_name):
             first_chunk = await peekable_response.peek()
         if isinstance(first_chunk, _utils.Unset):
-            raise UnexpectedModelBehavior(  # pragma: no cover
-                'Streamed response ended without content or tool calls'
-            )
+            raise ModelEmptyResponseError(self.model_name, 'Streamed response ended without content or tool calls')
 
         return MistralStreamedResponse(
             model_request_parameters=model_request_parameters,
@@ -671,17 +718,49 @@ class MistralModel(Model[Mistral]):
     def _translate_thinking(
         self,
         model_request_parameters: ModelRequestParameters,
-    ) -> Literal['none', 'high'] | MistralUnset:
+    ) -> MistralReasoningEffort | MistralUnset:
         """Map the unified `thinking` setting to Mistral's `reasoning_effort`.
 
-        Only models with adjustable reasoning accept `reasoning_effort`; always-on models (the dated
-        `magistral` ids) reason unconditionally and have no effort to turn down, so they receive nothing,
-        not even for `thinking=False`.
+        A model whose profile sets `mistral_reasoning_efforts` (Mistral Large 4) gets the closest effort it
+        accepts. Otherwise, a model with adjustable reasoning gets `'high'` or `'none'`, and a model that always
+        reasons with no effort to set (the dated `magistral` ids) receives nothing, not even for `thinking=False`.
         """
         thinking = model_request_parameters.thinking
-        if thinking is None or self.profile.get('thinking_always_enabled', False):
+        if thinking is None:
+            return UNSET
+        if (accepted := self.profile.get('mistral_reasoning_efforts')) is not None:
+            return self._closest_reasoning_effort(thinking, accepted)
+        if self.profile.get('thinking_always_enabled', False):
             return UNSET
         return _MISTRAL_REASONING_EFFORT_MAP[thinking]
+
+    @staticmethod
+    def _closest_reasoning_effort(
+        thinking: ThinkingLevel, accepted: frozenset[MistralReasoningEffort]
+    ) -> MistralReasoningEffort | MistralUnset:
+        """Map the unified `thinking` setting to the closest `reasoning_effort` the model accepts.
+
+        `thinking=False` maps to `'none'` if accepted, else the lowest accepted effort.
+        """
+        requested: MistralReasoningEffort
+        if thinking is False:
+            requested = 'none'
+        elif thinking in ('minimal', 'low'):
+            requested = 'low'
+        elif thinking == 'medium':
+            requested = 'medium'
+        # `True` asks for `'high'`, Mistral's recommended default.
+        elif thinking is True or thinking in ('high', 'xhigh', 'max'):
+            requested = 'high'
+        else:
+            assert_never(thinking)
+        order = _MISTRAL_REASONING_EFFORT_ORDER
+        accepted_in_order: list[MistralReasoningEffort] = [effort for effort in order if effort in accepted]
+        # The lowest accepted effort at or above the requested one, else the highest.
+        for effort in accepted_in_order:
+            if order.index(effort) >= order.index(requested):
+                return effort
+        return accepted_in_order[-1] if accepted_in_order else UNSET
 
     async def _map_user_message(self, message: ModelRequest) -> AsyncIterable[MistralMessages]:
         file_content: list[UserContent] = []
@@ -813,7 +892,10 @@ class MistralModel(Model[Mistral]):
         return MistralImageURLChunk(image_url=image_url, type='image_url')
 
     def _map_binary_content(self, item: BinaryContent) -> MistralContentChunk:
-        if _is_text_like_media_type(item.media_type):
+        # An `image/*+yaml` type is an image, and keeps its image chunk.
+        if _is_text_like_media_type(item.media_type) or (
+            _has_yaml_structured_suffix(item.media_type) and not item.is_image
+        ):
             return MistralTextChunk(
                 text=self._format_inlined_text_file(
                     item.data.decode('utf-8'),
@@ -886,8 +968,6 @@ class MistralStreamedResponse(StreamedResponse):
     _timestamp: datetime = field(default_factory=_now_utc)
     _usage_received: bool | None = field(default=False, init=False)
 
-    _delta_content: str = field(default='', init=False)
-
     async def close_stream(self) -> None:
         await self._response.source.response.aclose()
 
@@ -924,26 +1004,9 @@ class MistralStreamedResponse(StreamedResponse):
         for thought in thinking:
             yield from self._parts_manager.handle_thinking_delta(vendor_part_id='thinking', content=thought)
         if text:
-            yield from self._map_text_delta(text)
+            yield from self._parts_manager.handle_text_delta(vendor_part_id='content', content=text)
 
         yield from self._handle_tool_call_deltas(choice.delta.tool_calls or [])
-
-    def _map_text_delta(self, text: str) -> Iterator[ModelResponseStreamEvent]:
-        # Attempt to produce an output tool call from the received text
-        output_tools = {c.name: c for c in self.model_request_parameters.output_tools}
-        if output_tools:
-            self._delta_content += text
-            # TODO: Port to native "manual JSON" mode
-            maybe_tool_call_part = self._try_get_output_tool_from_text(self._delta_content, output_tools)
-            if maybe_tool_call_part:
-                yield self._parts_manager.handle_tool_call_part(
-                    vendor_part_id='output',
-                    tool_name=maybe_tool_call_part.tool_name,
-                    args=maybe_tool_call_part.args_as_dict(),
-                    tool_call_id=maybe_tool_call_part.tool_call_id,
-                )
-        else:
-            yield from self._parts_manager.handle_text_delta(vendor_part_id='content', content=text)
 
     def _handle_tool_call_deltas(self, tool_calls: list[MistralToolCall]) -> Iterator[ModelResponseStreamEvent]:
         """Accumulate streamed tool-call fragments that share a wire `index` into one call.
@@ -979,102 +1042,6 @@ class MistralStreamedResponse(StreamedResponse):
         """Get the timestamp of the response."""
         return self._timestamp
 
-    @staticmethod
-    def _try_get_output_tool_from_text(text: str, output_tools: dict[str, ToolDefinition]) -> ToolCallPart | None:
-        output_json: JsonValue = pydantic_core.from_json(text, allow_partial='trailing-strings')
-        if not isinstance(output_json, dict) or not output_json:
-            return None
-        for output_tool in output_tools.values():
-            if MistralStreamedResponse._output_json_matches_schema(
-                text, output_json, output_tool.parameters_json_schema
-            ):
-                # The following part_id will be thrown away
-                return ToolCallPart(tool_name=output_tool.name, args=output_json)
-        return None
-
-    @staticmethod
-    def _output_json_matches_schema(text: str, output_json: dict[str, JsonValue], json_schema: dict[str, Any]) -> bool:
-        # NOTE: Additional verification to prevent JSON validation to crash
-        # Ensures required parameters in the JSON schema are respected, especially for stream-based return types.
-        # Example with BaseModel and required fields.
-        if not MistralStreamedResponse._validate_required_json_schema(output_json, json_schema):
-            return False
-
-        # Numeric tokens at the end of a partial document may be extended by the next chunk.
-        if not MistralStreamedResponse._validate_required_json_schema(
-            output_json, json_schema, allow_widened_numeric_match=False
-        ):
-            try:
-                pydantic_core.from_json(text)
-            except ValueError:
-                return False
-        elif text[-1:].isdigit():
-            # Probe whether a decimal continuation would invalidate the schema.
-            try:
-                extended_json = cast(
-                    dict[str, JsonValue],
-                    pydantic_core.from_json(f'{text}.5', allow_partial='trailing-strings'),
-                )
-            except ValueError:
-                return False
-            if not MistralStreamedResponse._validate_required_json_schema(extended_json, json_schema):
-                return False
-        return True
-
-    @staticmethod
-    def _validate_required_json_schema(
-        json_dict: dict[str, JsonValue],
-        json_schema: dict[str, Any],
-        *,
-        allow_widened_numeric_match: bool = True,
-    ) -> bool:
-        """Validate that all required parameters in the JSON schema are present in the JSON dictionary."""
-        required_params = json_schema.get('required', [])
-        properties = json_schema.get('properties', {})
-
-        for param in required_params:
-            if param not in json_dict:
-                return False
-
-            param_schema = properties.get(param, {})
-            param_value = json_dict[param]
-            if not MistralStreamedResponse._matches_param_type(
-                param_value, param_schema, allow_widened_numeric_match=allow_widened_numeric_match
-            ):
-                return False
-
-            if isinstance(param_value, dict) and 'properties' in param_schema:
-                nested_schema = param_schema
-                if not MistralStreamedResponse._validate_required_json_schema(
-                    param_value, nested_schema, allow_widened_numeric_match=allow_widened_numeric_match
-                ):
-                    return False
-
-        return True
-
-    @staticmethod
-    def _matches_param_type(
-        param_value: JsonValue, param_schema: dict[str, Any], *, allow_widened_numeric_match: bool
-    ) -> bool:
-        param_type = param_schema.get('type')
-        param_items = param_schema.get('items', {})
-        # Drafts before 2020-12 spell a tuple as an `items` list, which has no single item type to check.
-        param_items_type = None if isinstance(param_items, list) else param_items.get('type')
-
-        if param_type == 'array' and param_items_type:
-            if not isinstance(param_value, list):
-                return False
-            for item in param_value:
-                if not _matches_json_type(
-                    item, param_items_type, allow_widened_numeric_match=allow_widened_numeric_match
-                ):
-                    return False
-        elif param_type and not _matches_json_type(
-            param_value, param_type, allow_widened_numeric_match=allow_widened_numeric_match
-        ):
-            return False
-        return True
-
 
 VALID_JSON_TYPE_MAPPING: dict[str, Any] = {
     'string': str,
@@ -1094,19 +1061,6 @@ SIMPLE_JSON_TYPE_MAPPING = {
     'array': 'list',
     'null': 'None',
 }
-
-
-def _matches_json_type(value: JsonValue, json_type: str, *, allow_widened_numeric_match: bool = True) -> bool:
-    """Check whether a parsed JSON value matches a JSON Schema type."""
-    if json_type == 'number':
-        return isinstance(value, float) or (
-            allow_widened_numeric_match and isinstance(value, int) and not isinstance(value, bool)
-        )
-    if json_type == 'integer':
-        return (isinstance(value, int) and not isinstance(value, bool)) or (
-            allow_widened_numeric_match and isinstance(value, float) and value.is_integer()
-        )
-    return isinstance(value, VALID_JSON_TYPE_MAPPING[json_type])
 
 
 def _map_usage(

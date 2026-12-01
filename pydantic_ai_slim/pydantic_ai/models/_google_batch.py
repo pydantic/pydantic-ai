@@ -195,12 +195,13 @@ async def batch_create(model: GoogleModel, requests: Sequence[EncodedBatchReques
             src=file.name,
             config=CreateBatchJobConfigDict(display_name='pydantic-ai-batch', http_options=no_retries),
         )
-    except errors.ClientError:
+    except (errors.ClientError, httpx2.HTTPStatusError) as error:
         # Google refused to create the job, so nothing reads the file, which would otherwise count against the
         # project's file storage until it expires. After a server error or no response, the job may have been created,
-        # so the file is left for it.
-        with suppress(errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError):
-            await client.aio.files.delete(name=file.name)
+        # so the file is left for it. A retrying transport raises the status it gave up on as `HTTPStatusError`.
+        if isinstance(error, errors.ClientError) or 400 <= error.response.status_code < 500:
+            with suppress(errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError):
+                await client.aio.files.delete(name=file.name)
         raise
     assert job.name is not None
     _UPLOADED_INPUT_FILES[batch_credential(model), job.name] = file.name
@@ -289,7 +290,7 @@ def batch_decode(model: GoogleModel, result: BatchResult, request: BatchRequest)
             response=_GenerateContentResponse_from_mldev(json.loads(result.body)), kwargs={}
         )
         _, model_request_parameters = prepare_decode(model, request)
-        model_response = model._process_response(response, model_request_parameters)  # pyright: ignore[reportPrivateUsage]
+        model_response = model._process_response(response, model_request_parameters, request.messages)  # pyright: ignore[reportPrivateUsage]
         return batch_priced(model_response)
     if result.status == 'errored':
         assert result.body is not None
@@ -338,7 +339,10 @@ def _batch_group(model: GoogleModel) -> str:
     api_client = _batch_client(model)._api_client  # pyright: ignore[reportPrivateUsage]
     # The SDK sends the API key as a header, which `http_options.headers` can override, and which joins the HTTP
     # client's own headers, so the credential is what those headers end up sending rather than the client's `api_key`.
-    client_headers = api_client._async_httpx_client.headers  # pyright: ignore[reportPrivateUsage]
+    http_client = api_client._async_httpx_client  # pyright: ignore[reportPrivateUsage]
+    # google-genai leaves it unset only for Google Cloud over mTLS, which `_batch_client` refuses.
+    assert http_client is not None
+    client_headers = http_client.headers
     request_headers = (api_client._http_options.headers or {}).items()  # pyright: ignore[reportPrivateUsage]
     credential: list[list[str]] = []
     for name in _CREDENTIAL_HEADERS:

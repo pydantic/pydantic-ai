@@ -37,7 +37,7 @@ from pydantic_ai import (
 )
 from pydantic_ai.embeddings import Embedder, EmbeddingModel
 
-from .conftest import try_import
+from .conftest import gave_up_on, try_import
 
 with try_import() as imports_successful:
     import httpx
@@ -221,6 +221,25 @@ CASES = [
         ),
         categories=_REJECTED,
         attrs={'status_code': 400, 'provider_error_type': 'invalid_request_error'},
+    ),
+    Case(
+        # An OpenAI-compatible proxy can forward the upstream error in `metadata.raw`; like `openai`, only the error's
+        # `message` is classified.
+        id='openai-metadata-raw-context-window',
+        model=_openai,
+        handler=_json(
+            401,
+            {
+                'error': {
+                    'message': 'Incorrect API key provided',
+                    'type': 'invalid_request_error',
+                    'code': 'invalid_api_key',
+                    'metadata': {'raw': "This model's maximum context length is 8192 tokens."},
+                }
+            },
+        ),
+        categories=_AUTHENTICATION,
+        attrs={'status_code': 401, 'provider_error_code': 'invalid_api_key'},
     ),
     Case(
         id='openai-transport-gave-up',
@@ -431,6 +450,34 @@ async def test_http_provider_error_category(case: Case):
     for attr, expected in case.attrs.items():
         assert getattr(exc, attr) == expected, attr
     assert exc.__cause__ is not None
+
+
+_GAVE_UP_TWINS = [
+    case
+    for case in CASES
+    # Cohere's SDK takes a legacy `httpx` client, whose retrying transport closes the response without reading it.
+    if case.model in (_openai, _google) and ModelHTTPError in case.categories and 'transport-gave-up' not in case.id
+]
+
+
+@pytest.mark.parametrize('case', _GAVE_UP_TWINS, ids=[case.id for case in _GAVE_UP_TWINS])
+async def test_transport_gave_up_status_error_category(case: Case):
+    """A status a retrying transport gave up on raises what the provider SDK raises for the same response.
+
+    That's the same error category, provider error code and type, and `retry_after`.
+    """
+
+    async def error(handler: Handler) -> ModelHTTPError:
+        with pytest.raises(ModelHTTPError) as exc_info:
+            await Embedder(case.model(handler)).embed_query('hello')
+        return exc_info.value
+
+    def summary(exc: ModelHTTPError) -> tuple[object, ...]:
+        return (_categories(exc), exc.status_code, exc.provider_error_code, exc.provider_error_type, exc.retry_after)
+
+    sdk_error = await error(case.handler)
+    gave_up_error = await error(gave_up_on(case.handler))
+    assert summary(gave_up_error) == summary(sdk_error)
 
 
 async def test_cohere_count_tokens_transport_gave_up():
