@@ -103,9 +103,9 @@ nothing more.
 All three matter because `workflow_run` puts the workflow in base-repository context
 with full access to repository secrets, and the agent job checks out contributor-authored
 code and runs default-branch scripts over it. Weaken any one of them and that checkout starts
-accepting code the remaining gates do not cover. gh-aw will not backstop you: its
-"Restore agent config folders from base branch" step is gated on gh-aw's *own* PR
-checkout succeeding, which never happens under `workflow_run`. Under an approval or
+accepting code the remaining gates do not cover. gh-aw will not backstop you: the
+"Restore agent config folders from base branch" step is `CI Review`'s own, and it does not
+run under `workflow_run`. Under an approval or
 label, GitHub runs the PR's own workflow file and withholds secrets from a fork PR.
 
 ## A custom job named in `if:` must also appear in the prompt
@@ -782,6 +782,20 @@ gh-aw labels the issues it opens itself `agentic-workflows`: the `[aw] Detection
 gh-aw reads that name from `issue_label` in [`.github/workflows/aw.json`](https://github.com/github/gh-aw/blob/v1.3.1/pkg/workflow/repo_config.go). This repository has no `aw.json`, so the name stays `agentic-workflows`.
 The repository's own automation, such as the provider-health controller, uses `area:agentic-workflows`.
 
+## The agent job's setup steps run before a PR checkout
+
+The agent job runs every setup step before a step that checks out a PR:
+
+- `shared/checkout.md` and `pydantic-ai-stale-issues-finder.md` set `checkout.pull-request: false`,
+  which drops gh-aw's `Checkout PR branch` step. A sweep stays on the branch it started on, even
+  when a dispatch's `aw_context` names a PR.
+- `CI Review` starts on the default branch on every event, and runs that branch's
+  `.github/scripts`. Its pre-agent step `Check out the PR head` is its only checkout of the PR.
+  `Restore agent config folders from base branch` follows it and stands in for the gh-aw step of
+  that name, which compiles only with gh-aw's own PR checkout.
+- Put no setup action, package manager, version manager or workspace script after a step that
+  checks out a PR. The `agent-setup-checkout` check of the [policy guard](#policy-guard) enforces it.
+
 ## OpenCode threat detection
 
 gh-aw runs threat detection only on its Copilot, Claude and Codex engines.
@@ -891,7 +905,7 @@ inference. `shared/provider-health.md` therefore reruns the same check as the ag
 first pre-agent step, before any workspace script runs:
 
 - It fetches the controller from the default branch through the contents API. Do not run a
-  workspace copy: the workspace can hold the PR head or its base branch.
+  workspace copy: the workspace can hold the branch a run is dispatched on.
 - It forwards the same environment as the `provider_health` job.
 - It replaces the `provider-health` artifact, so the monitor reconciles the decision the run
   acted on. When that upload fails, the record and the monitor read the gate's decision instead. The monitor never
@@ -1055,6 +1069,7 @@ provider-health check, an operator may deliberately enable a disabled workflow.
 | `daily-aic-guardrail` | a lock that compiles gh-aw's daily AI-credits guardrail step, matched by the script it runs (`check_daily_aic_workflow_guardrail.cjs`) | On every activation the guardrail lists the artifacts of each run from the past 24h to total their AI credits: about 700 REST calls per CI Review activation in [run 39522281523](https://github.com/pydantic/pydantic-ai/actions/runs/39522281523). That spend exhausted the repo's `GITHUB_TOKEN` rate limit. AI credits do not measure the Z.AI Coding Plan quota; provider health gates that quota. Disable the guardrail with `max-daily-ai-credits: -1` in each source's own frontmatter. gh-aw removes the guardrail only for that value. A `-1` in an import such as `shared/engine-zai.md` only drops `GH_AW_MAX_DAILY_AI_CREDITS`: the scan step compiles but skips, and the conclusion job's `if: always()` cache restore, write, save and `aic-usage-cache` upload still run whenever the conclusion job runs. |
 | `engine-runtime-lock` | an agent job whose first package install is not the hash-locked engine runtime install in `shared/engine-zai.md`, or does not read the lock from the default branch | The engine definition revision `shared/engine-zai.md` imports installs its runtime by name. That install must find every package already installed, which holds only when the locked install runs first. |
 | `engine-sys-path-order` | a compiled engine wrapper (`AGENT_MODULE`) with a `sys.path.insert(0, ...)` statement, or a lock with no engine wrapper | The wrapper comes from the engine revision `shared/engine-zai.md` imports. #10347 imported one from before #12818, so every lock put the checkout ahead of installed packages on `sys.path` (#12815). |
+| `agent-setup-checkout` | an agent job that, after a step that puts PR content in the workspace and before the engine step, runs a setup action, a package manager, a version manager, Python without `-I` or `-P`, an install script or a workspace script | See [The agent job's setup steps run before a PR checkout](#the-agent-jobs-setup-steps-run-before-a-pr-checkout). An `actions/checkout` step counts when its `ref` is neither the default branch nor the commit the event runs on, and also when that commit is a PR's merge commit, as on `pull_request*` and `merge_group`. |
 | `logfire-import` / `logfire-compiled` / `logfire-network` | a Z.AI source missing `shared/otel-logfire.md`, a lock missing the compiled OTLP settings, or a compiled firewall missing any of the six Logfire ingest hosts | Three Z.AI workflows reached `main` without trace export (#19). The import and compiled settings enable export; the firewall must allow the ingest hosts or it silently blocks traces. |
 | `lock-not-regenerated` | a changed `*.md` (or `shared/*.md` import) without its recompiled lock | Enforces the rule above. Checks that source and lock changed *together*, not that the lock was actually recompiled — `gh aw compile` is still on you. |
 
