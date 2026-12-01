@@ -23,9 +23,10 @@ from pydantic import BaseModel, Field, JsonValue
 
 from pydantic_ai import Agent, DeferredToolRequests, ExternalToolset, RunContext, ToolDefinition
 from pydantic_ai._json_schema import JsonSchema
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.messages import ModelResponse, ThinkingPart
 from pydantic_ai.output import NativeOutput
+from pydantic_ai.profiles import ModelProfile, merge_profile
 from pydantic_ai.providers import Provider
 from pydantic_ai.settings import ModelSettings
 
@@ -45,7 +46,11 @@ with try_import() as imports_successful:
     from anthropic.types.beta import BetaMessage, BetaTextBlock, BetaUsage
 
     from pydantic_ai.models.anthropic import AnthropicModel
-    from pydantic_ai.providers.anthropic import AnthropicProvider, AsyncAnthropicClient
+    from pydantic_ai.providers.anthropic import (
+        AnthropicJsonSchemaTransformer,
+        AnthropicProvider,
+        AsyncAnthropicClient,
+    )
     from pydantic_ai.providers.gateway import gateway_provider
 
 if TYPE_CHECKING:
@@ -246,23 +251,14 @@ async def test_strict_tool_draft07_definitions_by_client(allow_model_requests: N
 
     The others send the schema `transform_schema()` makes of it, where `definitions` folds into the description and the
     `$ref` dangles. A mock transport: what the request carries is the claim, and the other clients' platforms need
-    credentials to record.
+    credentials to record. It answers with an error, which every client reads alike, streamed request or not.
     """
     bodies: list[dict[str, JsonValue]] = []
 
     def handle(request: httpx2.Request) -> httpx2.Response:
         bodies.append(json.loads(request.content))
         return httpx2.Response(
-            200,
-            json={
-                'id': 'msg_0123',
-                'type': 'message',
-                'role': 'assistant',
-                'model': 'claude-haiku-4-5',
-                'content': [{'type': 'text', 'text': 'OK'}],
-                'stop_reason': 'end_turn',
-                'usage': {'input_tokens': 5, 'output_tokens': 1},
-            },
+            400, json={'type': 'error', 'error': {'type': 'invalid_request_error', 'message': 'Mocked'}}
         )
 
     tool = ToolDefinition(
@@ -332,9 +328,9 @@ async def test_strict_tool_draft07_definitions_by_client(allow_model_requests: N
             AnthropicModel(model_name, provider=provider),
             toolsets=[ExternalToolset([tool])],
             output_type=[str, DeferredToolRequests],
-            model_settings=ModelSettings(max_tokens=256),
         )
-        await agent.run('Save my address.')
+        with pytest.raises(ModelHTTPError, match='Mocked'):
+            await agent.run('Save my address.')
 
     if client_id in ('api', 'proxy', 'gateway'):
         input_schema: JsonSchema = {
@@ -371,6 +367,33 @@ async def test_strict_tool_draft07_definitions_by_client(allow_model_requests: N
             'strict': True,
         }
     ]
+
+
+def test_draft07_definitions_kept_by_another_transformer():
+    """A profile that sets another `json_schema_transformer` keeps it, from the provider's profile and the user's.
+
+    A unit test, as it checks profile resolution, which sends no request.
+    """
+
+    class CustomTransformer(AnthropicJsonSchemaTransformer):
+        pass
+
+    class CustomProvider(AnthropicProvider):
+        @staticmethod
+        def model_profile(model_name: str) -> ModelProfile | None:
+            return merge_profile(
+                AnthropicProvider.model_profile(model_name), ModelProfile(json_schema_transformer=CustomTransformer)
+            )
+
+    from_provider = AnthropicModel('claude-haiku-4-5', provider=CustomProvider(api_key='x'))
+    from_user = AnthropicModel(
+        'claude-haiku-4-5',
+        provider=AnthropicProvider(api_key='x'),
+        profile=ModelProfile(json_schema_transformer=CustomTransformer),
+    )
+
+    assert from_provider.profile.get('json_schema_transformer') is CustomTransformer
+    assert from_user.profile.get('json_schema_transformer') is CustomTransformer
 
 
 # =============================================================================
