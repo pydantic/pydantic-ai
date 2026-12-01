@@ -483,8 +483,9 @@ jobs:
           UV_NO_SYNC: "1"
         run: make typecheck-changed
 
+      # TEMPORARY, reverted in the next commit (#15632): pull requests take the merge-group path.
       - name: Type-check with Pyright
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' && steps.pyright-rs-check.outcome != 'success' }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' }}
         # Fail a pyright run that stalls. `PYRIGHT_TIME_BUDGET` below judges a run only once pyright
         # exits, and only on pull requests, so a stalled pyright held this step for over 44 minutes
         # (#15192), with nothing to stop it before GitHub's 6-hour job limit. A merge group or `main`
@@ -507,9 +508,10 @@ jobs:
           # Three workers in parallel fill the runner's 16 GB. A pull request gets here only when
           # pyright-rs did not pass, and keeps them with a 6 GB heap, and with that the risk of
           # running out of memory and of flushing: the halves took up to 373 s, over its 370 s budget.
-          PYRIGHT_THREADS: ${{ github.event_name == 'pull_request' && '3' || '' }}
-          PYRIGHT_PARTS: ${{ github.event_name != 'pull_request' && '2' || '' }}
-          NODE_OPTIONS: ${{ github.event_name == 'pull_request' && '--max-old-space-size=6144' || '--max-old-space-size=12288' }}
+          PYRIGHT_THREADS: ''
+          PYRIGHT: uv run pyright --verbose
+          PYRIGHT_PARTS: '2'
+          NODE_OPTIONS: --max-old-space-size=12288
           # Fail a passing pyright run that outlasts this many seconds, so a change that makes
           # pyright itself slow fails its own PR instead of `main`. #8077 made pyright slow and
           # nothing caught it (see #8177): pyright ran 328 to 490 s over the five `main` runs
@@ -541,7 +543,7 @@ jobs:
           # the median from 88.5 s to at least 3.7x that, and a run 1.5x today's median fails 370.
           # A pull request reaches this step only when pyright-rs did not run or did not pass. The
           # budget times this step alone, so a pyright-rs run before it never counts against it.
-          PYRIGHT_TIME_BUDGET: ${{ github.event_name == 'pull_request' && '370' || '' }}
+          PYRIGHT_TIME_BUDGET: ''
           UV_NO_SYNC: "1"
         run: make typecheck-changed
 
