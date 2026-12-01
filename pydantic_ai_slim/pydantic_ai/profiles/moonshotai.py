@@ -12,7 +12,12 @@ def moonshotai_model_profile(model_name: str) -> ModelProfile | None:
     is_reasoning = model_name.lower().startswith(
         ('kimi-k2.5', 'kimi-k2.6', 'kimi-k2.7', 'kimi-k2-thinking', 'kimi-k3', 'kimi-thinking')
     )
-    return ModelProfile(
+    profile = ModelProfile(
         ignore_streamed_leading_whitespace=True,
         supports_thinking=is_reasoning,
     )
+    if model_name.lower().startswith('kimi-k3'):
+        # Kimi K3 resists a copied frame much better with sealed `<system verified>` blocks than with plain ones, and
+        # loses nothing measured on the routes without a mid-conversation system role.
+        profile['needs_sealed_system_blocks'] = True
+    return profile
