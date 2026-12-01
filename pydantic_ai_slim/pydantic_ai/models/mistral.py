@@ -169,6 +169,16 @@ def _map_status_error(e: MistralError, model_name: str) -> ModelHTTPError:
     )
 
 
+def _budget_untouched(headers: dict[str, str]) -> bool:
+    """Whether a rate limit response shows the whole per-minute token budget still available.
+
+    Mistral sends a prompt larger than the per-minute token budget as a 429 with code `'1300'`, like genuine
+    exhaustion, but the remaining budget then equals the limit, so a retry can never succeed.
+    """
+    remaining = headers.get('x-ratelimit-remaining-tokens-minute')
+    return remaining is not None and remaining == headers.get('x-ratelimit-limit-tokens-minute')
+
+
 def _status_error(
     model_name: str,
     *,
@@ -194,6 +204,7 @@ def _status_error(
         ModelContextWindowExceededError
         if error_type == 'invalid_request_prompt_too_long'
         or (code == '3051' and isinstance(error_message, str) and 'maximum context length' in error_message.lower())
+        or (code == '1300' and _budget_untouched(headers))
         else _model_errors.http_status_category(status_code, message)
     )
     return ModelHTTPError.for_category(
