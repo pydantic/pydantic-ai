@@ -1138,7 +1138,7 @@ class TestUnsupportedNativeToolSettings:
         assert sent == []
 
     async def test_restricted_native_tool_uses_local_fallback(self):
-        """The local fallback that applies the domain filters runs in place of a native tool that would drop them."""
+        """The request offers the bundled fetch tool in place of a native tool that would drop the domain filters."""
         sent: list[tuple[list[str], list[AbstractNativeTool]]] = []
         agent = Agent(self._model(sent), capabilities=[WebFetch(allowed_domains=['pydantic.dev'], local=True)])
         await agent.run('fetch')
@@ -1153,7 +1153,7 @@ class TestUnsupportedNativeToolSettings:
         assert sent == []
 
     async def test_restriction_on_native_tool_keeps_local_fallback(self):
-        """Filters on the native tool rather than the capability leave a `local` tool to apply its own."""
+        """The request offers the local `_fetch` in place of the dropped native tool, which alone sets the filter."""
         sent: list[tuple[list[str], list[AbstractNativeTool]]] = []
         capability = WebFetch(native=WebFetchTool(allowed_domains=['pydantic.dev']), local=_fetch)
         await Agent(self._model(sent), capabilities=[capability]).run('fetch')
