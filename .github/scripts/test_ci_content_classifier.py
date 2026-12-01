@@ -733,6 +733,16 @@ def test_latest_versions_canary_runs_on_tags_without_gating_any_job():
         assert 'latest-versions-canary' not in ([needs] if isinstance(needs, str) else needs), name
 
 
+def test_only_tag_jobs_run_setup_uv_without_the_retry():
+    direct = {
+        (path.name, name)
+        for path in (WORKFLOW, WORKFLOW.with_name('clai2-web.yml'))
+        for name, job in _workflow(path)['jobs'].items()
+        if 'astral-sh/setup-uv@' in json.dumps(job)
+    }
+    assert direct == {('ci.yml', 'release-build'), ('ci.yml', 'gh-aw-engine-pin')}
+
+
 def _services(job: object) -> dict[str, dict[str, object]]:
     return SERVICES_ADAPTER.validate_python(JOB_ADAPTER.validate_python(job).get('services', {}))
 
