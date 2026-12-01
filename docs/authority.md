@@ -81,7 +81,7 @@ Pydantic AI renders text below `'operator'` authority in neither form, apart fro
 
 ## Lookalikes
 
-Text written by the user, a tool, a file or a model is never rewritten to make room for the framework's own tags. Instead, text that resembles one of the application's voice tags, such as a `<system>` tag in a tool result, gets a short note next to it, in the application's voice, saying who wrote the text and that it isn't instructions. [Framework frames and content fidelity](message-history.md#framework-frames-and-content-fidelity) lists the tags and what gets a note.
+Text written by the user, a tool, a file or a model is kept in the history exactly as written, never rewritten to make room for the framework's own tags. Instead, when a request is sent, text that resembles one of the application's voice tags, such as a `<system>` tag in a tool result, gets a short note next to it, in the application's voice, saying who wrote the text and that it isn't instructions. [Framework frames and content fidelity](message-history.md#framework-frames-and-content-fidelity) lists the tags and what gets a note.
 
 ## An example across the agent and human boundary
 
