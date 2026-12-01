@@ -3120,6 +3120,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             self._stream_cut_off(message)
             and self.profile.get('openai_supports_encrypted_reasoning_content', False)
             and not context.store_disabled
+            # What the response recorded about how it was created, not the transport this request uses.
             and not provider_details.get('background')
             and provider_details.get('transport') != 'websocket'
         ):
