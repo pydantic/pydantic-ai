@@ -11554,6 +11554,26 @@ async def test_provider_aexit_without_aenter_then_async_with():
 
 
 @requires_openai
+@pytest.mark.parametrize('cancelled', [False, True])
+async def test_agent_aexit_without_aenter_then_async_with(cancelled: bool):
+    """A bare `__aexit__` with no matching `__aenter__` is a no-op, in a cancelled scope too, so later pairs set up.
+
+    No request is made, so this isn't a VCR test.
+    """
+    provider = OpenAIProvider(api_key='test-key')
+    agent = Agent(OpenAIChatModel('gpt-4o', provider=provider))
+
+    with anyio.CancelScope() as scope:
+        if cancelled:
+            scope.cancel()
+        await agent.__aexit__(None, None, None)
+
+    async with agent:
+        assert not provider.client.is_closed()
+    assert provider.client.is_closed()
+
+
+@requires_openai
 async def test_agent_exit_in_cancelled_scope_closes_provider():
     """An agent whose exit runs inside a cancelled scope still closes its provider, and a later entry starts over.
 

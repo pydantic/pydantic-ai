@@ -3203,6 +3203,26 @@ async def test_fallback_model_instrumented_lifecycle():
 
 
 @requires_openai
+@pytest.mark.parametrize('cancelled', [False, True])
+async def test_fallback_model_aexit_without_aenter_then_async_with(cancelled: bool):
+    """A bare `__aexit__` with no matching `__aenter__` is a no-op, in a cancelled scope too, so later pairs set up.
+
+    No request is made, so this isn't a VCR test.
+    """
+    provider = OpenAIProvider(api_key='test-key')
+    fallback = FallbackModel(OpenAIChatModel('gpt-4o', provider=provider))
+
+    with anyio.CancelScope() as scope:
+        if cancelled:
+            scope.cancel()
+        await fallback.__aexit__(None, None, None)
+
+    async with fallback:
+        assert not provider.client.is_closed()
+    assert provider.client.is_closed()
+
+
+@requires_openai
 async def test_fallback_model_exit_in_cancelled_scope_closes_providers():
     """A `FallbackModel` whose exit runs inside a cancelled scope still closes its providers, and can be entered again.
 

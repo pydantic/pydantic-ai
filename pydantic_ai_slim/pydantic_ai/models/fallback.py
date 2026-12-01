@@ -167,6 +167,9 @@ class FallbackModel(Model):
         exc_tb: TracebackType | None,
     ) -> bool | None:
         """Exit all sub-models, closing their providers' HTTP clients."""
+        if self._entered_count == 0:
+            # No matching `__aenter__` - keep this a no-op so the model can be entered cleanly.
+            return None
         # Only the acquire is shielded, so a cancelled scope can't stop the exit before it releases its entry.
         # The close isn't: a cancellation still cuts the exit of a sub-model that doesn't shield its teardown.
         with anyio.CancelScope(shield=True):

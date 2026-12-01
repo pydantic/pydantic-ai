@@ -5101,6 +5101,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         return self
 
     async def __aexit__(self, *args: Any) -> bool | None:
+        if self._entered_count == 0:
+            # No matching `__aenter__` - keep this a no-op so the agent can be entered cleanly.
+            return None
         # Only the acquire is shielded, so a cancelled scope can't stop the exit before it releases its entry.
         # The close isn't: a cancellation still cuts the exit of a toolset or model that doesn't shield its teardown.
         with anyio.CancelScope(shield=True):
