@@ -44,15 +44,18 @@ from pydantic_ai.providers.cloudflare import CloudflareProvider
 from pydantic_ai.providers.system_one import SystemOneProvider
 from pydantic_ai.usage import RequestUsage
 
+from ..conftest import RequestCapture
+
 pytestmark = pytest.mark.usefixtures('allow_model_requests')
 
 
 @pytest.mark.vcr
-async def test_clef_agent_run():
+async def test_clef_agent_run(request_capture: RequestCapture):
     """Recorded end-to-end run of the Clef path through `Agent`."""
     provider = CloudflareProvider(
         api_key=os.getenv('CLOUDFLARE_API_TOKEN', 'test-token'),
         account_id=os.getenv('CLOUDFLARE_ACCOUNT_ID', 'test-account'),
+        http_client=request_capture.client,
     )
     agent = Agent(
         CloudflareDecisionsModel('@cf/cloudflare/clef', provider=provider),
@@ -60,7 +63,57 @@ async def test_clef_agent_run():
         instructions='Triage the support request.',
     )
     result = await agent.run("Checkout has failed for every customer since this morning's deploy.")
+
+    assert request_capture.bodies('/ai/run/@cf/cloudflare/clef') == snapshot(
+        [
+            {
+                'model': 'clef',
+                'state': "Checkout has failed for every customer since this morning's deploy.",
+                'questions': {
+                    'urgent': {
+                        'type': 'noul',
+                        'instructions': {
+                            'field': 'urgent',
+                            'question': 'Does the request describe an urgent production incident?',
+                            'goal': 'Triage a production incident.',
+                            'background': 'Triage the support request.',
+                        },
+                    },
+                    'route': {
+                        'type': 'choice',
+                        'criteria': {'support': None, 'sales': None},
+                        'instructions': {
+                            'field': 'route',
+                            'question': 'Which team should handle the request?',
+                            'goal': 'Triage a production incident.',
+                            'background': 'Triage the support request.',
+                        },
+                    },
+                    'impact': {
+                        'type': 'score',
+                        'criteria': ['No service impact', 'Some users affected', 'All production users affected'],
+                        'instructions': {
+                            'field': 'impact',
+                            'question': 'Rate the incident impact.',
+                            'goal': 'Triage a production incident.',
+                            'background': 'Triage the support request.',
+                        },
+                    },
+                },
+            }
+        ]
+    )
     assert result.output == snapshot(Triage(urgent=True, route='support', impact=2))
+    assert result.response.provider_details == snapshot(
+        {
+            'confidence': {'urgent': 0.9762, 'route': 0.4683, 'impact': 0.9219},
+            'probabilities': {
+                'route': {'support': 0.8421, 'sales': 0.1579},
+                'impact': {'0': 0.0102, '1': 0.0164, '2': 0.9734},
+            },
+            'scores': {'impact': 1.9632},
+        }
+    )
     assert (result.response.provider_name, result.response.model_name) == snapshot(('cloudflare-decisions', 'clef'))
     assert (result.usage.input_tokens, result.usage.output_tokens) == snapshot((372, 0))
 
