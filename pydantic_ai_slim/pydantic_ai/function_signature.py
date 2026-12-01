@@ -282,11 +282,13 @@ class FunctionParam:
     type: TypeExpr
     default: str | None = None
     description: str | None = None
-    kind: Literal['param'] = 'param'
+    kind: Literal['param', 'variadic'] = 'param'
 
     def __str__(self) -> str:
         """Render this parameter as a function parameter string."""
         type_str = str(self.type)
+        if self.kind == 'variadic':
+            return f'**{self.name}: {type_str}'
         if self.default is not None:
             return f'{self.name}: {type_str} = {self.default}'
         return f'{self.name}: {type_str}'
@@ -696,7 +698,26 @@ def _build_params_from_schema(
                     name=param_name, type=nullable_expr, default='None', description=description
                 )
 
-    return {**required_params, **optional_params}
+    additional_properties = schema.get('additionalProperties')
+    if additional_properties is None or additional_properties is False:
+        return {**required_params, **optional_params}
+
+    if additional_properties is True or additional_properties == {}:
+        kwargs_type: TypeExpr = SimpleTypeExpr(name='Any', kind='simple')
+    else:
+        kwargs_type = _schema_to_type_expr(
+            _normalize_schema_node(additional_properties), defs, referenced_types, tool_name, 'additionalProperties'
+        )
+
+    taken_names = {param.name for param in required_params.values()} | {
+        param.name for param in optional_params.values()
+    }
+    kwargs_name = 'kwargs' if 'kwargs' not in taken_names else 'kwargs_'
+    return {
+        **required_params,
+        **optional_params,
+        kwargs_name: FunctionParam(name=kwargs_name, type=kwargs_type, kind='variadic'),
+    }
 
 
 def _python_param_names(property_names: Iterable[str]) -> dict[str, str]:
