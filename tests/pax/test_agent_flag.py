@@ -389,7 +389,7 @@ def test_cli_refuses_deps_agent_without_deps_before_any_request(
         ('with_deps', '{"read_key":"key is secret"}'),
         ('make_agent', 'built by factory'),
         ('tool_agent', '{"shout":"tool says A"}'),
-        ('structured_agent', "city='Utrecht'"),
+        ('structured_agent', '{"city":"Utrecht"}'),
     ],
 )
 def test_cli_prompt_runs_agent(fixture_module: Path, run_cli: CliRunner, attr: str, answer: str) -> None:
