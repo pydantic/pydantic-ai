@@ -1024,10 +1024,11 @@ jobs:
   # module size). The REST fetch costs about 20 calls from the repository's `GITHUB_TOKEN` budget,
   # so only the first `main` push run of each UTC hour makes it, and caches the result; every other
   # run restores the newest cached baseline, which costs no REST calls, and fetches only when there
-  # is none. Keep the shard counts in step with `SPLITS` in the jobs below. It runs alongside
-  # `classify`, not after it, to stay off the critical path, so it also runs (and its result goes
-  # unused) on content-only and clai2-only changes, where the sharded jobs are skipped. That costs a
-  # few API calls; don't add `needs: classify` to save them.
+  # is none. Keep the shard counts in step with `SPLITS` in the jobs below (3.11's is briefly
+  # behind; see the fetch step). It runs alongside `classify`, not after it, to stay off the
+  # critical path, so it also runs (and its result goes unused) on content-only and clai2-only
+  # changes, where the sharded jobs are skipped. That costs a few API calls; don't add
+  # `needs: classify` to save them.
   test-durations-baseline:
     name: fetch test durations baseline
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
@@ -1079,6 +1080,9 @@ jobs:
           baselines=()
           for python in 3.11 3.12 3.13 3.14 3.15; do
             all_extras_shards=2
+            # 3.11 runs four shards, but `fetch` merges every shard it finds once these are in, so three
+            # also accepts the three-shard `main` runs from before the split. It also accepts a run
+            # whose fourth shard is still going; raise this to 4 once `main` has four-shard runs.
             if [[ "$python" == 3.11 ]]; then all_extras_shards=3; fi
             baselines+=(--prefix "test-durations-$python-all-extras-"
               --shards "$all_extras_shards" --output "test-durations/$python-all-extras.json")
@@ -1112,12 +1116,14 @@ jobs:
   # `all-extras` is the slowest install shape by a wide margin -- it alone pulls in every
   # optional dependency -- so it gets its own job, split into shards, instead of sharing the
   # `test` job's timeout budget with the three much lighter install shapes.
+  # 3.11's legacy coverage tracer makes it the slowest version, and in merge groups its shards were
+  # the last jobs to finish, so it gets four shards to the other versions' two.
   # A `pydantic-ai-harness`-only change runs just `tests/harness` and `tests/pax` here, keeping
-  # three shards on 3.11 for its legacy coverage tracer and one shard on every other version.
+  # three shards on 3.11 and one shard on every other version.
   test-all-extras:
     name: >-
       test on ${{ matrix.python-version }} (all-extras, shard ${{ matrix.shard }}/${{
-        matrix.python-version == '3.11' && 3 || needs.classify.outputs.harness_only == 'true' && 1 || 2
+        matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || needs.classify.outputs.harness_only == 'true' && 1 || 2
       }})
     needs: [classify, test-durations-baseline]
     if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
@@ -1134,18 +1140,18 @@ jobs:
         # so a pull request skips only 3.12 (see the `test` job's matrix).
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
         include: >-
-          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 2}, {"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}]') }}
+          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 2}, {"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}, {"python-version": "3.11", "shard": 4}]') }}
         exclude:
           - pull_request: "true"
             python-version: "3.12"
     env:
       CI: true
       # Collect 3.14 for fast coverage and 3.11 for branches and extras unavailable on 3.14.
-      # The 3.11 legacy tracer needs a third shard to stay within the job timeout.
+      # The 3.11 legacy tracer needs more shards than the other versions; see the comment above the job.
       COLLECT_COVERAGE: ${{ matrix.python-version == '3.14' || matrix.python-version == '3.11' }}
       # Computed from `classify`'s output, so passed to the shell through the environment.
       SHARD: ${{ matrix.shard }}
-      SPLITS: ${{ matrix.python-version == '3.11' && 3 || needs.classify.outputs.harness_only == 'true' && 1 || 2 }}
+      SPLITS: ${{ matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || needs.classify.outputs.harness_only == 'true' && 1 || 2 }}
       TEST_PATHS: ${{ needs.classify.outputs.harness_only == 'true' && 'tests/harness tests/pax' || '' }}
       DURATIONS_PREFIX: test-durations-${{ matrix.python-version }}-all-extras-
       DURATIONS_BASELINE: test-durations-baseline/${{ matrix.python-version }}-all-extras.json
@@ -1284,8 +1290,9 @@ jobs:
       # install shape, keeps pace with the rest of the matrix. `shard_durations.py select` assigns
       # whole test modules to shards by the `test-durations-baseline` durations and `--ignore`s the
       # other shards' modules, so a shard's workers never collect them (`pytest-split` would have
-      # every worker collect the whole suite, then deselect most of it). The 3.11 cells use three
-      # shards; every test module runs in exactly one shard per version.
+      # every worker collect the whole suite, then deselect most of it). The 3.11 cells use four
+      # shards (three on a harness-only change); every test module runs in exactly one shard per
+      # version.
       # Everything under `tests/durable_exec` and every test marked `temporal` runs in
       # `test-durable-exec` instead: those tests pin xdist groups around real local servers, so
       # the chains they form would otherwise be this job's critical-path floor.

@@ -346,6 +346,13 @@ def test_pull_requests_test_the_oldest_and_newest_python(job_name: str):
     assert {versions[0], versions[-1]} <= reduced
 
 
+def _all_extras_splits(version: str, route: str) -> int:
+    """The shards `test-all-extras` splits a Python version's tests into on a route."""
+    if version == '3.11':
+        return 3 if route == 'harness_only' else 4
+    return 1 if route == 'harness_only' else 2
+
+
 @pytest.mark.parametrize('event_name', ('pull_request', 'push', 'merge_group'))
 @pytest.mark.parametrize('route', ('full', 'harness_only'))
 def test_all_extras_shards_match_the_partition(event_name: str, route: str):
@@ -355,17 +362,15 @@ def test_all_extras_shards_match_the_partition(event_name: str, route: str):
     if event_name != 'pull_request':
         versions.add('3.12')
     expected: set[tuple[str, int]] = {
-        (version, shard)
-        for version in versions
-        for shard in range(1, (3 if version == '3.11' else 1 if route == 'harness_only' else 2) + 1)
+        (version, shard) for version in versions for shard in range(1, _all_extras_splits(version, route) + 1)
     }
     legs = _expand('test-all-extras', event_name, route)
     assert len(legs) == len(expected)
     assert {(leg['python-version'], leg['shard']) for leg in legs} == expected
     assert job['timeout-minutes'] == 20
     for leg in legs:
-        version = leg['python-version']
-        splits = 3 if version == '3.11' else 1 if route == 'harness_only' else 2
+        version = _text(leg['python-version'])
+        splits = _all_extras_splits(version, route)
         context = {**_context(event_name, route), 'matrix': leg}
         assert _render(env['SPLITS'], context) == splits
         assert _render(env['SHARD'], context) == leg['shard']
