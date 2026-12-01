@@ -126,7 +126,9 @@ class ResetNotice:
     unlogged_tool_calls: int = 0
     """Tool calls the conversation's resets cleared, this one included, that the work log holds no entry for, such as
     calls in history passed to the run that the log never recorded, or a result passed in through
-    `DeferredToolResults`. A denied call never ran and isn't counted. `0` when the log holds every one."""
+    `DeferredToolResults`. Unlike the other counts, which cover this reset only, it adds up over the conversation's
+    resets: a call an earlier reset cleared is still missing from the log. A denied call never ran and isn't counted.
+    `0` when the log holds every one."""
 
 
 def default_reset_notice(notice: ResetNotice) -> str:
