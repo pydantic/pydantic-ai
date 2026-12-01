@@ -403,9 +403,15 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             await self._removed_cwd(ctx)
         if reported and result.stdout.endswith(f'{marker}lost'):
             self._lost_cwd()
-        # Only a run that left a state file saved a directory: the wrapper carries on when it can't write one.
-        if result.exit_code == 0 and await ctx.workspace.exists(await self._cwd_state_path(ctx)):
-            self._saved_cwd_run = self._run_key(ctx)
+        # Only a run that left a state file saved a directory: the wrapper carries on when it can't write one. Once
+        # a save landed, the wrapper only replaces the file, so the check costs one round trip per run, not per call.
+        run_key = self._run_key(ctx)
+        if (
+            result.exit_code == 0
+            and self._saved_cwd_run != run_key
+            and await ctx.workspace.exists(await self._cwd_state_path(ctx))
+        ):
+            self._saved_cwd_run = run_key
 
     async def clear_run_cwd(self, ctx: RunContext[AgentDepsT]) -> None:
         """Remove the run's saved directory once its agent run ends."""

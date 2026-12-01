@@ -671,6 +671,24 @@ class TestDurableCwd:
             await fresh.run_command(ctx, 'pwd')
         assert str(shell_dir) in await fresh.run_command(ctx, 'pwd')
 
+    async def test_saved_directory_is_checked_once_per_run(
+        self, persist_toolset: ShellToolset[None], shell_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Once a save landed, the wrapper only replaces the state file, so later commands skip the extra round trip.
+        checked: list[str] = []
+        exists = Workspace.exists
+
+        async def counting_exists(self: Workspace, path: str) -> bool:
+            checked.append(path)
+            return await exists(self, path)
+
+        monkeypatch.setattr(Workspace, 'exists', counting_exists)
+        ctx = _ctx(shell_dir)
+        await persist_toolset.run_command(ctx, 'cd subdir')
+        await persist_toolset.run_command(ctx, 'pwd')
+        await persist_toolset.run_command(ctx, 'true')
+        assert len([path for path in checked if '/shell/run-state/' in path]) == 1
+
     async def test_non_utf8_saved_directory_retries_start_command(
         self, persist_toolset: ShellToolset[None], shell_dir: Path
     ) -> None:
