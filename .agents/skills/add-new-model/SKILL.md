@@ -210,6 +210,8 @@ Change a gate only after its probe passes. A GPT id on `bedrock:` is the excepti
 
 Docs examples name models through the aliases in `docs/model_aliases/aliases.json`, not model ids. Check the placement rules in `docs/model_aliases/AGENTS.md`. When they place the new model in an alias, repoint that alias in `aliases.json` instead of editing doc pages. Repoint it in the same PR; do not wait for the Gateway to serve the new id. When those rules hold the alias because genai-prices has no price for the new id yet, list the repoint in the Gateway tracking issue, which waits on the same price. Then update the README mirrors that `tests/test_docs_parity.py` and `tests/harness/test_docs_parity.py` flag. The harness capability READMEs and their `_capability.py` docstrings mirror doc pages that use the alias but are not parity-tested: `git grep` the old id and update those mirrors too.
 
+When the new model is the `small` tier of Anthropic, OpenAI or Google, repoint its entry in `CHEAP_MODELS` in `src/pydantic_ai_harness/pydantic_ai_harness/cheap_model.py` too. It holds the small model that harness capabilities such as `ApprovalReviewer` use when no `model` is given, and `tests/harness/test_cheap_model.py` fails when it drifts from the `small` aliases.
+
 After edits:
 
 ```bash
