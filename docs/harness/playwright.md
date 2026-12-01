@@ -325,10 +325,10 @@ agent stops using that tab, which stays open in the browser. The next call works
 on another tab, or on a new blank one. A frame that appears during a call, such
 as an extension's menu injected when the agent clicks into a login field, can
 still be captured by that call's `snapshot` or `screenshot_on_navigate` image,
-but is left out of the page text a tool returns; the next call drops the tab. A
-`chrome://` page the agent opens itself through `navigate` follows the policy
-instead: under a policy that admits it, `navigate` returns its text before the
-next call drops the tab
+but in the default CDP context is left out of the page text a tool returns; the
+next call drops the tab. A `chrome://` page the agent opens itself through
+`navigate` follows the policy instead: under a policy that admits it, `navigate`
+returns its text before the next call drops the tab
 ([#13698](https://github.com/pydantic/pydantic-ai/issues/13698)).
 
 While attached, the session refuses new service-worker registrations, and
@@ -445,8 +445,9 @@ three places:
   `hover` or `get_text` resolves inside that frame -- the one handle that reaches
   embedded content.
 
-With `cdp_context='default'`, page text and `wait_for` leave out a frame outside
-the web, as [Reusing the default context](#reusing-the-default-context) describes.
+With `cdp_context='default'`, page text and the child-frame waits of `wait_for`
+leave out a frame outside the web, as
+[Reusing the default context](#reusing-the-default-context) describes.
 
 The sweep over child frames is bounded, so one unresponsive embed cannot consume
 the action's deadline; whatever the other frames returned is kept.
