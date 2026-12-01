@@ -19,10 +19,11 @@ from anyio import CancelScope, to_thread
 from rich.console import Console
 
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapperCapability
 from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models import Model, infer_model_profile
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.experimental.acp import (
@@ -50,6 +51,7 @@ from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ACPSurface, SessionEndReason, SessionStart
 from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
+from pydantic_ai_pax.runtime.permissions import ApprovalHandler, KeepDelegatesChecked
 from pydantic_ai_pax.runtime.session import (
     ModelDefaults,
     SavedContextWindows,
@@ -84,21 +86,12 @@ class _ComposedSurface:
     usage: Callable[[RunUsage], schema.UsageUpdate] | None
 
 
-def _validate_prompt_capabilities(value: object) -> schema.PromptCapabilities:
-    if not isinstance(value, schema.PromptCapabilities):
-        raise TypeError(
-            f'ACPSurface.prompt_capabilities must be acp.schema.PromptCapabilities, got {type(value).__name__}'
-        )
-    return schema.PromptCapabilities.model_validate(value.model_dump(by_alias=True))
-
-
-def _validate_models(value: object) -> tuple[str, ...]:
-    if isinstance(value, str | bytes) or not isinstance(value, Sequence):
+def _validate_models(value: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(value, str | bytes):
         raise TypeError(f'ACPSurface.models must be a sequence of model names, got {type(value).__name__}')
-    items: Sequence[object] = value  # pyright: ignore[reportUnknownVariableType]
     result: list[str] = []
-    for item in items:
-        if not isinstance(item, str) or not item.strip():
+    for item in value:
+        if not item.strip():
             raise ValueError(f'ACPSurface.models entries must be non-empty strings, got {item!r}')
         result.append(item)
     return tuple(dict.fromkeys(result))
@@ -106,12 +99,8 @@ def _validate_models(value: object) -> tuple[str, ...]:
 
 def _validate_commands(commands: Sequence[Command]) -> Commands:
     registry = Commands()
-    available: list[schema.AvailableCommand] = []
-    for cmd in commands:
-        if not isinstance(cmd, Command):
-            raise TypeError(f'ACPSurface.commands entries must be Command instances, got {type(cmd).__name__}')
-        registry.register(cmd)
-        available.append(schema.AvailableCommand(name=cmd.name, description=cmd.description))
+    registry.register_many(commands)
+    available = [schema.AvailableCommand(name=cmd.name, description=cmd.description) for cmd in commands]
     schema.AvailableCommandsUpdate(session_update='available_commands_update', available_commands=available)
     return registry
 
@@ -128,23 +117,31 @@ def _default_models(
     return None
 
 
-def _collect_presenters(surfaces: Sequence[ACPSurface]) -> ToolCallPresenter:
-    presenters: list[ToolCallPresenter] = []
-    for surface in surfaces:
-        if surface.tool_presenter is None:
-            continue
-        if not callable(surface.tool_presenter):
-            raise TypeError(f'ACPSurface.tool_presenter must be callable, got {type(surface.tool_presenter).__name__}')
-        presenters.append(surface.tool_presenter)
-    return chain_presenters(*presenters, default_coding_presenter) if presenters else default_coding_presenter
+def _merge_prompt_capabilities(
+    settings: Settings, plugin_caps: schema.PromptCapabilities | None
+) -> schema.PromptCapabilities:
+    """OR-merge plugin prompt capabilities with `acp.prompt.*` settings so plugins cannot disable user settings."""
+    return schema.PromptCapabilities(
+        image=bool(settings.acp_prompt_image or (plugin_caps.image if plugin_caps is not None else False)),
+        audio=bool(settings.acp_prompt_audio or (plugin_caps.audio if plugin_caps is not None else False)),
+        embedded_context=bool(
+            settings.acp_prompt_embedded_context or (plugin_caps.embedded_context if plugin_caps is not None else False)
+        ),
+    )
 
 
-def _validate_usage_builder(
-    value: Callable[[RunUsage], schema.UsageUpdate],
-) -> Callable[[RunUsage], schema.UsageUpdate]:
-    if not callable(value):
-        raise TypeError(f'ACPSurface.usage must be callable, got {type(value).__name__}')
-    return value
+def _resolve_models(
+    surfaces: Sequence[ACPSurface],
+    *,
+    settings: Settings,
+    store: SettingsStore,
+    default_model: Model | str | None,
+    explicit_models_setting: bool,
+) -> tuple[str, ...] | Literal['all'] | None:
+    if explicit_models_setting:
+        return _default_models(settings, store, default_model)
+    raw_models = next((s.models for s in surfaces if s.models is not None), None)
+    return _validate_models(raw_models) if raw_models is not None else _default_models(settings, store, default_model)
 
 
 def _compose_surface(
@@ -153,48 +150,34 @@ def _compose_surface(
     settings: Settings,
     store: SettingsStore,
     default_model: Model | str | None,
-    default_commands: Sequence[Command] = (),
+    explicit_models_setting: bool,
 ) -> _ComposedSurface:
-    """Compose plugin `ACPSurface`s over defaults and validate against the ACP schema before `initialize`.
+    """Compose plugin `ACPSurface`s with `acp.*` settings and validate against the ACP schema before `initialize`.
 
-    Presenters chain in load order ahead of `default_coding_presenter`; the first non-`None` value wins for
-    every other field.
+    Presenters chain in load order ahead of `default_coding_presenter`. `prompt_capabilities` are OR-merged
+    with `acp.prompt.*` settings so a plugin can enable a capability without disabling what the user set.
+    An explicit `acp.models` user override wins over `ACPSurface.models`; otherwise the first non-`None`
+    plugin value wins for `models`, `commands`, and `usage`.
     """
-    raw_prompt_caps = next((s.prompt_capabilities for s in surfaces if s.prompt_capabilities is not None), None)
-    prompt_caps = (
-        _validate_prompt_capabilities(raw_prompt_caps)
-        if raw_prompt_caps is not None
-        else schema.PromptCapabilities(
-            image=settings.acp_prompt_image,
-            audio=settings.acp_prompt_audio,
-            embedded_context=settings.acp_prompt_embedded_context,
-        )
-    )
+    plugin_prompt = next((s.prompt_capabilities for s in surfaces if s.prompt_capabilities is not None), None)
+    prompt_caps = _merge_prompt_capabilities(settings, plugin_prompt)
     mcp_caps = schema.McpCapabilities(http=True, sse=True) if settings.acp_connect_client_mcp_servers else None
-    schema.AgentCapabilities(
-        prompt_capabilities=prompt_caps,
-        mcp_capabilities=mcp_caps or schema.McpCapabilities(),
+    models = _resolve_models(
+        surfaces,
+        settings=settings,
+        store=store,
+        default_model=default_model,
+        explicit_models_setting=explicit_models_setting,
     )
-
-    raw_models = next((s.models for s in surfaces if s.models is not None), None)
-    models = _validate_models(raw_models) if raw_models is not None else _default_models(settings, store, default_model)
-    if isinstance(models, tuple) and models:
-        schema.SessionConfigOptionSelect(
-            id='model',
-            name='Model',
-            type='select',
-            current_value=models[0],
-            options=[schema.SessionConfigSelectOption(value=m, name=m) for m in models],
-        )
-
     raw_commands = next((s.commands for s in surfaces if s.commands is not None), None)
-    registry = _validate_commands(default_commands if raw_commands is None else raw_commands)
-    raw_usage = next((s.usage for s in surfaces if s.usage is not None), None)
-    usage = _validate_usage_builder(raw_usage) if raw_usage is not None else None
+    registry = _validate_commands(() if raw_commands is None else raw_commands)
+    presenters = [s.tool_presenter for s in surfaces if s.tool_presenter is not None]
+    tool_presenter = chain_presenters(*presenters, default_coding_presenter) if presenters else default_coding_presenter
+    usage = next((s.usage for s in surfaces if s.usage is not None), None)
     return _ComposedSurface(
         prompt_capabilities=prompt_caps,
         mcp_capabilities=mcp_caps,
-        tool_presenter=_collect_presenters(surfaces),
+        tool_presenter=tool_presenter,
         models=models,
         commands=registry,
         usage=usage,
@@ -284,7 +267,7 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
         self._commands = commands or Commands()
         self._usage_builder = usage_builder
         self._context_window = context_window
-        self._background_tasks: set[asyncio.Task[None]] = set()
+        self._session_tasks: dict[str, set[asyncio.Task[None]]] = {}
 
     def _available_commands(self) -> list[schema.AvailableCommand]:
         return [
@@ -304,19 +287,39 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
         )
 
         async def _send() -> None:
-            if self.session_history(session_id) is None:
+            if session_id not in self._sessions:
                 return
-            with contextlib.suppress(Exception):
+            try:
                 await conn.session_update(session_id=session_id, update=update)
+            except (acp.RequestError, ConnectionError, BrokenPipeError, asyncio.CancelledError):
+                pass
+            except Exception as exc:  # noqa: BLE001
+                print(f'Failed to send availableCommandsUpdate: {exc}', file=sys.stderr)
 
         loop = asyncio.get_running_loop()
 
         def _start() -> None:
+            if session_id not in self._sessions:
+                return
             task = loop.create_task(_send())
-            self._background_tasks.add(task)
-            task.add_done_callback(self._background_tasks.discard)
+            bucket = self._session_tasks.setdefault(session_id, set())
+            bucket.add(task)
+            task.add_done_callback(bucket.discard)
 
         loop.call_soon(_start)
+
+    async def _cancel_session_tasks(self, session_id: str) -> None:
+        tasks = self._session_tasks.pop(session_id, ())
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def close_background_tasks(self) -> None:
+        """Cancel and await any pending notification tasks before the adapter closes."""
+        for session_id in list(self._session_tasks):
+            await self._cancel_session_tasks(session_id)
 
     async def initialize(
         self,
@@ -375,6 +378,16 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
         self._schedule_available_commands(session_id)
         return response
 
+    async def close_session(self, session_id: str, **kwargs: object) -> schema.CloseSessionResponse | None:
+        await self._cancel_session_tasks(session_id)
+        return await super().close_session(session_id=session_id, **kwargs)
+
+    async def _run_command_turn(self, session_id: str, text: str) -> schema.PromptResponse:
+        output = await self._commands.execute_async(text)
+        if output and self._conn is not None and session_id in self._sessions:
+            await self._conn.session_update(session_id=session_id, update=acp.update_agent_message_text(output))
+        return schema.PromptResponse(stop_reason='end_turn')
+
     async def _dispatch_command(
         self, session_id: str, prompt: list[PromptContentBlock]
     ) -> schema.PromptResponse | None:
@@ -386,25 +399,41 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
         name = text.split(maxsplit=1)[0][1:]
         if self._commands.get(name) is None:
             return None
-        if self.session_history(session_id) is None:
+        state = self._sessions.get(session_id)
+        if state is None:
             raise acp.RequestError.invalid_params({'session_id': session_id})
-        output = await self._commands.execute_async(text)
-        if output and self._conn is not None:
-            await self._conn.session_update(session_id=session_id, update=acp.update_agent_message_text(output))
-        return schema.PromptResponse(stop_reason='end_turn')
+        async with state.lock:
+            if self._sessions.get(session_id) is not state:
+                raise acp.RequestError.invalid_params(
+                    {'session_id': session_id, 'reason': 'session was closed while the command was queued'}
+                )
+            state.cancel_requested = False
+            turn = asyncio.ensure_future(self._run_command_turn(session_id, text))
+            state.active_turn = turn
+            try:
+                return await asyncio.shield(turn)
+            except asyncio.CancelledError:
+                if state.cancel_requested:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await asyncio.shield(turn)
+                    return schema.PromptResponse(stop_reason='cancelled')
+                turn.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await turn
+                raise
+            finally:
+                state.active_turn = None
+                state.cancel_requested = False
 
     def _build_usage_update(self, session_id: str, usage: schema.Usage) -> schema.UsageUpdate | None:
         if self._usage_builder is not None:
-            run_usage = RunUsage(
+            run_usage = self.session_last_usage(session_id) or RunUsage(
                 input_tokens=usage.input_tokens,
                 output_tokens=usage.output_tokens,
                 cache_read_tokens=usage.cached_read_tokens or 0,
                 cache_write_tokens=usage.cached_write_tokens or 0,
             )
-            built = self._usage_builder(run_usage)
-            if not isinstance(built, schema.UsageUpdate):
-                raise TypeError(f'ACPSurface.usage must return acp.schema.UsageUpdate, got {type(built).__name__}')
-            return schema.UsageUpdate.model_validate(built.model_dump(by_alias=True))
+            return self._usage_builder(run_usage)
         if self._context_window is None:
             return None
         option = self.session_model_option(session_id)
@@ -413,7 +442,11 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
             return None
         history = self.session_history(session_id) or ()
         last_response = next((msg for msg in reversed(history) if isinstance(msg, ModelResponse)), None)
-        used = last_response.usage.input_tokens if last_response is not None else usage.input_tokens
+        used = (
+            last_response.usage.input_tokens + last_response.usage.output_tokens
+            if last_response is not None
+            else usage.input_tokens + usage.output_tokens
+        )
         return schema.UsageUpdate(session_update='usage_update', used=max(0, used), size=size)
 
     async def prompt(
@@ -444,14 +477,30 @@ def _runs_terminal_auth(capabilities: schema.ClientCapabilities | None) -> bool:
     return (capabilities.field_meta or {}).get('terminal-auth') is True
 
 
+def _has_approval_handler(capability: AbstractCapability[AgentDepsT]) -> bool:
+    if isinstance(capability, ApprovalHandler):
+        return True
+    return isinstance(capability, WrapperCapability) and _has_approval_handler(capability.wrapped)
+
+
+def _without_approval_handlers(
+    capabilities: Sequence[AgentCapability[AgentDepsT]],
+) -> tuple[AgentCapability[AgentDepsT], ...]:
+    return tuple(cap for cap in capabilities if callable(cap) or not _has_approval_handler(cap))
+
+
 async def _session_config(
-    session: ACPSession, *, store: SettingsStore, connect_mcp_servers: bool = False
+    session: ACPSession,
+    *,
+    store: SettingsStore,
+    connect_mcp_servers: bool = False,
+    configured_capabilities: Sequence[AgentCapability[None]] = (),
 ) -> ACPSessionConfig[None]:
     """Root a session's tools at the folder the client opened, with the trust you gave that folder before.
 
     Pax does not put its trust question to an ACP client, so, as with `pax -p`, a folder you never decided about
     stays untrusted, and stderr says so. Client MCP servers are connected only when `acp.connect_client_mcp_servers`
-    is enabled; otherwise stderr names them.
+    is enabled; otherwise stderr names them. Plugin-provided workspaces are preserved rather than overridden.
     """
     folder = Path(session.cwd)
     trust = await to_thread.run_sync(lambda: WorkspaceTrust.saved(store, folder))
@@ -464,12 +513,11 @@ async def _session_config(
         else:
             names = ', '.join(server.name for server in session.mcp_servers)
             print(f'The MCP servers the client offered are not connected: {names}.', file=sys.stderr)
-    # With nothing configured beside it, this is the folder's `LocalWorkspace`, which replaces the launch directory's.
-    workspace: AgentCapability[None] | None = local_workspace([], folder, authority=trust.authority)
-    # Cannot fail: with `configured` empty, `local_workspace` always returns a `LocalWorkspace` (a `WindowsWorkspace`
-    # on Windows), never `None` or a capability function. The assert only narrows the declared return type.
-    assert workspace is not None and not callable(workspace)
-    return ACPSessionConfig(deps=None, capabilities=[workspace], toolsets=toolsets)
+    workspace: AgentCapability[None] | None = local_workspace(
+        configured_capabilities, folder, authority=trust.authority
+    )
+    capabilities: list[AbstractCapability[None]] = [workspace] if isinstance(workspace, AbstractCapability) else []
+    return ACPSessionConfig(deps=None, capabilities=capabilities, toolsets=toolsets)
 
 
 def _model_settings(store: SettingsStore, loader: SessionPlugins[None], name: str) -> ModelSettings | None:
@@ -487,7 +535,14 @@ async def _open_plugin_agent(
     settings: Settings | None,
     project: ProjectSettings | None,
     launch_plugins: Sequence[str],
-) -> AsyncGenerator[tuple[StockAgent[None, str], tuple[ACPSurface, ...], tuple[Command, ...], Settings]]:
+) -> AsyncGenerator[
+    tuple[
+        StockAgent[None, str],
+        tuple[ACPSurface, ...],
+        tuple[AgentCapability[None], ...],
+        Settings,
+    ]
+]:
     """Open the ACP agent with the shell's plugin loader (`ask_user` excluded, `coder.sub_agents` from `acp.sub_agents`)."""
     root = workspace.resolve()
     resolved_project = (
@@ -504,14 +559,16 @@ async def _open_plugin_agent(
     )
     console = Console(file=sys.stderr, force_terminal=False)
     builtins = STOCK_PLUGINS if effective.acp_sub_agents else DEFAULT_PLUGINS
-    process = ProcessPlugins[None](store=store, builtin=builtins, launch=launch_plugins)
+    setting_overrides = None if effective.acp_sub_agents else {'coder': {'sub_agents': False}}
+    process = ProcessPlugins[None](
+        store=store,
+        builtin=builtins,
+        launch=launch_plugins,
+        setting_overrides=setting_overrides,
+    )
     project_plugins = canonical_plugin_declarations(resolved_project.plugins)
     if launch_plugins:
         process.check_launch(project_plugins, console=console)
-    if not effective.acp_sub_agents:
-        declared = process.declared(project_plugins, console=console)
-        if (coder := declared.get('coder')) is not None and coder.settings.get('sub_agents'):
-            process.staged['coder'] = coder.model_copy(update={'settings': {**coder.settings, 'sub_agents': False}})
 
     model_name = model if isinstance(model, str) else None
     session_settings = effective.model_copy(update={'model': model_name}) if model_name is not None else effective
@@ -519,13 +576,12 @@ async def _open_plugin_agent(
         model if isinstance(model, Model) else None, deps_type=type(None), output_type=str, capabilities=[]
     )
     models = ModelResolver(console=console, store=store, pool_accounts=lambda: effective.pool_accounts)
-    session_commands = Commands(workspace=lambda: root)
     loader: SessionPlugins[None]
     model_defaults = ModelDefaults[None](lambda name: _model_settings(store, loader, name))
     loader = SessionPlugins[None](
         process=process,
         console=console,
-        commands=session_commands,
+        commands=Commands(workspace=lambda: root),
         session_start=lambda: SessionStart(agent=template, settings=session_settings),
         project=resolved_project.plugins,
         setting=lambda key: effective.model_dump()[SETTING_FIELDS[key]],
@@ -537,13 +593,15 @@ async def _open_plugin_agent(
     reason: SessionEndReason = 'error'
     try:
         await loader.load_all(exclude=('ask_user',))
+        # Filter out plugin ApprovalHandlers so the ACP client remains the sole approval boundary.
+        plugin_capabilities = _without_approval_handlers(loader.run_capabilities())
+        permissions = Permissions[None](effective.acp_approval)
         bound: list[AgentCapability[None]] = [
-            *loader.run_capabilities(),
-            Permissions[None](effective.acp_approval),
+            *plugin_capabilities,
+            permissions,
+            KeepDelegatesChecked[None](permissions=permissions),
             NON_STRICT_SCHEMAS,
         ]
-        if (local := local_workspace(bound, root)) is not None:
-            bound.append(local)
         agent = template.with_plugins(
             [
                 *bound,
@@ -554,9 +612,8 @@ async def _open_plugin_agent(
             model=model_name,
         )
         plugin_surfaces = tuple(loader.acp_surfaces().values())
-        plugin_commands = tuple(session_commands)
         async with agent:
-            yield agent, plugin_surfaces, plugin_commands, effective
+            yield agent, plugin_surfaces, plugin_capabilities, effective
         reason = 'exit'
     finally:
         with CancelScope(shield=True):
@@ -571,6 +628,7 @@ def _build_pax_adapter(
     store: SettingsStore,
     model: Model | str | None,
     usage_limits: UsageLimits,
+    configured_capabilities: Sequence[AgentCapability[None]] = (),
 ) -> PaxACPAgent:
     return PaxACPAgent(
         agent,
@@ -578,7 +636,10 @@ def _build_pax_adapter(
         name=agent_name(),
         version=installed().version,
         session_config=lambda session: _session_config(
-            session, store=store, connect_mcp_servers=effective.acp_connect_client_mcp_servers
+            session,
+            store=store,
+            connect_mcp_servers=effective.acp_connect_client_mcp_servers,
+            configured_capabilities=configured_capabilities,
         ),
         prompt_capabilities=composed.prompt_capabilities,
         mcp_capabilities=composed.mcp_capabilities,
@@ -602,8 +663,6 @@ async def open_acp_agent(
     project: ProjectSettings | None = None,
     stock: bool = False,
     launch_plugins: Sequence[str] = (),
-    surfaces: Sequence[ACPSurface] = (),
-    commands: Sequence[Command] = (),
 ) -> AsyncGenerator[PaxACPAgent]:
     """The ACP adapter over Pax, open until the context exits.
 
@@ -613,22 +672,24 @@ async def open_acp_agent(
     MCP server connection. Loaded plugins' `ACPSurface`s compose over those defaults and are validated
     against the ACP schema before `initialize`. Pass `stock=True` to opt out and serve `open_stock_agent`.
     """
+    explicit_models_setting = 'acp.models' in await to_thread.run_sync(store.overrides)
     if stock:
         effective = settings if settings is not None else await to_thread.run_sync(store.load)
         composed = _compose_surface(
-            surfaces,
+            (),
             settings=effective,
             store=store,
             default_model=model,
-            default_commands=commands,
+            explicit_models_setting=explicit_models_setting,
         )
+        permissions = Permissions[None](effective.acp_approval)
         async with open_stock_agent(
             workspace=workspace,
             model=model,
-            capabilities=[Permissions[None](effective.acp_approval)],
+            capabilities=[permissions, KeepDelegatesChecked[None](permissions=permissions)],
             plugin_settings={'coder': {'sub_agents': effective.acp_sub_agents}},
         ) as agent:
-            yield _build_pax_adapter(
+            adapter = _build_pax_adapter(
                 agent,
                 composed=composed,
                 effective=effective,
@@ -636,6 +697,10 @@ async def open_acp_agent(
                 model=model,
                 usage_limits=usage_limits,
             )
+            try:
+                yield adapter
+            finally:
+                await adapter.close_background_tasks()
         return
 
     async with _open_plugin_agent(
@@ -645,22 +710,27 @@ async def open_acp_agent(
         settings=settings,
         project=project,
         launch_plugins=launch_plugins,
-    ) as (agent, plugin_surfaces, plugin_commands, effective):
+    ) as (agent, plugin_surfaces, plugin_capabilities, effective):
         composed = _compose_surface(
-            (*plugin_surfaces, *surfaces),
+            plugin_surfaces,
             settings=effective,
             store=store,
             default_model=model,
-            default_commands=commands or plugin_commands,
+            explicit_models_setting=explicit_models_setting,
         )
-        yield _build_pax_adapter(
+        adapter = _build_pax_adapter(
             agent,
             composed=composed,
             effective=effective,
             store=store,
             model=model,
             usage_limits=usage_limits,
+            configured_capabilities=plugin_capabilities,
         )
+        try:
+            yield adapter
+        finally:
+            await adapter.close_background_tasks()
 
 
 async def serve_acp(

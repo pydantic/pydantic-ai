@@ -3847,9 +3847,16 @@ class Docs(Plugin):
 
 Return an `ACPSurface` to describe how a plugin's tools, models, prompt capabilities, commands, or
 usage updates appear in `pax acp`. `open_acp_agent` composes loaded plugins' surfaces in load order
-over Pax's `acp.*` settings (`tool_presenter`s chain ahead of the default coding presenter; the
-first non-`None` value wins for every other field) and validates the result against the ACP schema
-before `initialize`.
+with Pax's `acp.*` settings and validates the result before `initialize`:
+
+- `tool_presenter`s chain in load order ahead of `default_coding_presenter`.
+- `prompt_capabilities` are OR-merged field-by-field with `acp.prompt.*` settings, so a plugin can
+  enable a capability without disabling one the user turned on.
+- `models`: an explicit `acp.models` user setting wins; otherwise the first non-`None` plugin
+  `models` list wins.
+- `commands` and `usage`: the first non-`None` value wins. Only commands listed in
+  `ACPSurface.commands` (not terminal `get_commands()`) are advertised via `availableCommandsUpdate`
+  and dispatched over ACP. `usage` receives the turn's full `RunUsage`.
 
 ```python
 from acp import schema

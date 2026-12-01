@@ -4211,24 +4211,30 @@ What it serves:
   Skills in that folder are too, but those in the folders above it, up to the repository root, still
   come from the folder `pax acp` started in
   ([#15146](https://github.com/pydantic/pydantic-ai/issues/15146)).
-- **Every file write and shell command asks the client first**, as under `/permissions read-only`, and
-  the client shows each one as a permission request. An "always allow" answer covers the same call for
-  the rest of that session. Your saved `run.permissions` does not apply.
+- **Tool approval follows `acp.approval`** (default `read-only`): under `read-only`, every file
+  write and shell command asks the client first, and an "always allow" answer covers the same call
+  for the rest of that session; `auto` asks only before commands that delete, push, install, or
+  reach the network; `full` runs calls without asking. Your saved `run.permissions` does not apply.
 - **Folder trust is never asked**, as with `pax -p`: a session takes the decision you made for its
   folder in `pax`, and a folder you never decided about stays untrusted, which stderr says. See
   [Folder trust](#folder-trust).
 - **Plugins follow `pax plugins`**: saved declarations, drop-in plugins, and approved project
   `.clai/settings.json` plugins load just as in the shell, excluding `ask_user` (which needs a terminal).
-  `coder`'s `sub_agents` stays off by default via the `acp.sub_agents` setting (`false` by default), since
+  `coder`'s `sub_agents` stays off by default via `acp.sub_agents` (`false` by default), since
   a delegated task cannot yet pass an approval up to the client
   ([#4302](https://github.com/pydantic/pydantic-ai/issues/4302)). Pass `--stock` to opt out and serve
   `open_stock_agent` alone (`coder`, `repo_context`, and `compaction`, with no saved, drop-in, or project
   plugins). Loaded plugins can contribute to the ACP surface via `Plugin.get_acp_surface()`.
-- **Policy settings**: `acp.approval` (`read-only`, `auto`, `full`; default `read-only`),
-  `acp.sub_agents` (default `false`), `acp.prompt.image`, `acp.prompt.audio`,
-  `acp.prompt.embedded_context` (all `false` by default), `acp.models` (`none`, `saved`, `all`;
-  default `none`), and `acp.connect_client_mcp_servers` (default `false`) configure the ACP surface
-  through `/set`.
+- **Policy settings** (user-only, configured through `/set`):
+  - `acp.approval` (`read-only`, `auto`, `full`; default `read-only`): tool approval policy for ACP sessions.
+  - `acp.sub_agents` (default `false`): enables `coder` sub-agent delegation in `pax acp`.
+  - `acp.prompt.image`, `acp.prompt.audio`, `acp.prompt.embedded_context` (all `false` by default):
+    advertise image, audio, or embedded-context prompt block support to the client.
+  - `acp.models` (`none`, `saved`, `all`; default `none`): which models to advertise for client
+    switching (`none` advertises no picker, `saved` advertises your saved models, `all` advertises
+    every known model).
+  - `acp.connect_client_mcp_servers` (default `false`): connects MCP servers offered by the ACP
+    client, starting stdio server commands in the session folder and connecting HTTP/SSE endpoints.
 - **Signing in**: `/login openai-codex`, `/login github-copilot`, `/login PROVIDER@PROFILE`, `/keys`
   with `/model settings`, and provider keys in the environment all work (with `--stock`, `/model settings`
   does not apply). To a client that can run ACP Terminal Auth, `pax acp` offers `--login`, which the

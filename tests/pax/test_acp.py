@@ -17,7 +17,7 @@ import pytest
 from acp import schema
 from inline_snapshot import snapshot
 
-from pydantic_ai.messages import ModelMessage, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import ModelMessage, ToolReturnPart
 from pydantic_ai.models.function import (
     AgentInfo,
     DeltaThinkingCalls,
@@ -26,11 +26,9 @@ from pydantic_ai.models.function import (
     DeltaToolCalls,
     FunctionModel,
 )
-from pydantic_ai.usage import RunUsage, UsageLimits
-from pydantic_ai_harness.experimental.acp import ToolCallPresentation
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai_pax.cli import acp as pax_acp, login as pax_login
 from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, PaxACPAgent, open_acp_agent
-from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore, file_sha256
@@ -600,35 +598,43 @@ def test_connect_mcp_servers_builds_toolsets_and_reports_unsupported(
 
 async def test_acp_surface_composition_precedence_and_presenter_chaining(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'config.db')
-    seen_usage: list[RunUsage] = []
-
-    def first_presenter(call: ToolCallPart) -> ToolCallPresentation | None:
-        if call.tool_name == 'custom_tool':
-            return ToolCallPresentation(kind='search', title='First presenter')
-        return None
-
-    def second_presenter(call: ToolCallPart) -> ToolCallPresentation | None:
-        if call.tool_name == 'shell':
-            return ToolCallPresentation(kind='execute', title='Second presenter shell')
-        return None
-
-    def custom_usage(usage: RunUsage) -> schema.UsageUpdate:
-        seen_usage.append(usage)
-        return schema.UsageUpdate(session_update='usage_update', used=usage.input_tokens, size=128_000)
-
-    first = ACPSurface(
-        prompt_capabilities=schema.PromptCapabilities(image=True),
-        tool_presenter=first_presenter,
-        commands=(
-            Command(name='ping', description='Reply pong', handler=lambda args: f'pong {" ".join(args)}'.strip()),
-        ),
-        usage=custom_usage,
+    store.set('acp.prompt.audio', True)
+    store.plugins_dir.mkdir(parents=True)
+    # Drop-in plugins load in sorted name order: `a_first` before `b_second`.
+    (store.plugins_dir / 'a_first.py').write_text(
+        'from acp import schema\n'
+        'from pydantic_ai_harness.experimental.acp import ToolCallPresentation\n'
+        'from pydantic_ai_pax.commands import Command\n'
+        'from pydantic_ai_pax.plugins import ACPSurface, Plugin\n'
+        'class First(Plugin):\n'
+        '    def get_acp_surface(self) -> ACPSurface:\n'
+        '        return ACPSurface(\n'
+        '            prompt_capabilities=schema.PromptCapabilities(image=True),\n'
+        '            tool_presenter=lambda call: ToolCallPresentation(kind="search", title="First") '
+        'if call.tool_name == "custom_tool" else None,\n'
+        '            commands=(Command(name="ping", description="Reply pong", '
+        'handler=lambda args: f"pong {chr(32).join(args)}".strip()),),\n'
+        '            usage=lambda u: schema.UsageUpdate(\n'
+        '                session_update="usage_update", used=u.requests, size=128_000\n'
+        '            ),\n'
+        '        )\n',
+        encoding='utf-8',
     )
-    second = ACPSurface(
-        prompt_capabilities=schema.PromptCapabilities(audio=True),
-        tool_presenter=second_presenter,
-        commands=(Command(name='ignored', description='Ignored', handler=lambda _: 'no'),),
-        usage=lambda _: schema.UsageUpdate(session_update='usage_update', used=0, size=1),
+    (store.plugins_dir / 'b_second.py').write_text(
+        'from acp import schema\n'
+        'from pydantic_ai_harness.experimental.acp import ToolCallPresentation\n'
+        'from pydantic_ai_pax.commands import Command\n'
+        'from pydantic_ai_pax.plugins import ACPSurface, Plugin\n'
+        'class Second(Plugin):\n'
+        '    def get_acp_surface(self) -> ACPSurface:\n'
+        '        return ACPSurface(\n'
+        '            prompt_capabilities=schema.PromptCapabilities(embedded_context=True),\n'
+        '            tool_presenter=lambda call: ToolCallPresentation(kind="execute", title="Second presenter shell") '
+        'if call.tool_name == "shell" else None,\n'
+        '            commands=(Command(name="ignored", description="Ignored", handler=lambda _: "no"),),\n'
+        '            usage=lambda _: schema.UsageUpdate(session_update="usage_update", used=0, size=1),\n'
+        '        )\n',
+        encoding='utf-8',
     )
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
@@ -638,9 +644,7 @@ async def test_acp_surface_composition_precedence_and_presenter_chaining(tmp_pat
         yield {0: DeltaToolCall(name='shell', json_args=json.dumps({'command': 'echo hi'}), tool_call_id='s1')}
 
     model = FunctionModel(stream_function=stream)
-    async with open_acp_agent(
-        workspace=tmp_path, model=model, store=store, usage_limits=UsageLimits(), surfaces=(first, second)
-    ) as adapter:
+    async with open_acp_agent(workspace=tmp_path, model=model, store=store, usage_limits=UsageLimits()) as adapter:
         async with wire_agent(adapter, ApprovingClient()) as (conn, client):
             init = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
@@ -648,8 +652,8 @@ async def test_acp_surface_composition_precedence_and_presenter_chaining(tmp_pat
             turn_resp = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('run shell')])
 
     assert init.agent_capabilities is not None
-    # First non-None prompt_capabilities wins.
-    assert init.agent_capabilities.prompt_capabilities == schema.PromptCapabilities(image=True)
+    # User `acp.prompt.audio=True` is preserved when OR-merged with first plugin's `image=True`.
+    assert init.agent_capabilities.prompt_capabilities == schema.PromptCapabilities(image=True, audio=True)
     # First non-None commands wins, advertised via AvailableCommandsUpdate, and dispatched on /ping.
     cmd_updates = [u for u in client.updates if isinstance(u, schema.AvailableCommandsUpdate)]
     assert len(cmd_updates) == 1
@@ -659,22 +663,33 @@ async def test_acp_surface_composition_precedence_and_presenter_chaining(tmp_pat
     # Second presenter chained after first and presented `shell`.
     assert client.asked == ['Second presenter shell']
     assert turn_resp.stop_reason == 'end_turn'
-    # First non-None usage wins.
+    # First non-None usage wins and receives the real `RunUsage` (`requests >= 1`).
     usage_updates = [u for u in client.updates if isinstance(u, schema.UsageUpdate)]
     assert len(usage_updates) == 1
     assert usage_updates[0].size == 128_000
-    assert len(seen_usage) == 1
+    assert usage_updates[0].used >= 1
 
-    # First non-None `models` wins over later plugins and `acp.models`.
+    # Plugin `models` applies when user has not explicitly set `acp.models`; explicit `acp.models` wins.
+    models_dir = tmp_path / 'models_case'
+    models_dir.mkdir()
+    models_store = SettingsStore(models_dir / 'config.db')
+    models_store.plugins_dir.mkdir(parents=True)
+    (models_store.plugins_dir / 'a_models.py').write_text(
+        'from pydantic_ai_pax.plugins import ACPSurface, Plugin\n'
+        'class ModelsA(Plugin):\n'
+        '    def get_acp_surface(self) -> ACPSurface:\n'
+        '        return ACPSurface(models=("openai:gpt-5.2", "anthropic:claude-sonnet-4-6"))\n',
+        encoding='utf-8',
+    )
+    (models_store.plugins_dir / 'b_models.py').write_text(
+        'from pydantic_ai_pax.plugins import ACPSurface, Plugin\n'
+        'class ModelsB(Plugin):\n'
+        '    def get_acp_surface(self) -> ACPSurface:\n'
+        '        return ACPSurface(models=("google-gla:gemini-2.5-pro",))\n',
+        encoding='utf-8',
+    )
     async with open_acp_agent(
-        workspace=tmp_path,
-        model='test',
-        store=store,
-        usage_limits=UsageLimits(),
-        surfaces=(
-            ACPSurface(models=('openai:gpt-5.2', 'anthropic:claude-sonnet-4-6')),
-            ACPSurface(models=('google-gla:gemini-2.5-pro',)),
-        ),
+        workspace=tmp_path, model='test', store=models_store, usage_limits=UsageLimits()
     ) as adapter:
         async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
@@ -683,6 +698,15 @@ async def test_acp_surface_composition_precedence_and_presenter_chaining(tmp_pat
     opt = session.config_options[0]
     assert isinstance(opt, schema.SessionConfigOptionSelect)
     assert [o.value for o in opt.options] == ['openai:gpt-5.2', 'anthropic:claude-sonnet-4-6']
+
+    models_store.set('acp.models', 'none')
+    async with open_acp_agent(
+        workspace=tmp_path, model='test', store=models_store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+    assert session.config_options is None
 
 
 async def test_thought_chunks_and_default_usage_update_work_by_default(tmp_path: Path) -> None:
@@ -723,34 +747,34 @@ async def test_thought_chunks_and_default_usage_update_work_by_default(tmp_path:
 
 
 @pytest.mark.parametrize(
-    'surface, exc_type',
+    'surface_expr, exc_type',
     [
-        pytest.param(ACPSurface(prompt_capabilities='bad'), TypeError, id='bad-prompt-caps'),  # type: ignore[arg-type]
-        pytest.param(ACPSurface(tool_presenter='not-callable'), TypeError, id='bad-presenter'),  # type: ignore[arg-type]
-        pytest.param(ACPSurface(models='openai:gpt-5.2'), TypeError, id='models-str'),
-        pytest.param(ACPSurface(models=('',)), ValueError, id='models-empty'),
-        pytest.param(ACPSurface(commands=('not-a-command',)), TypeError, id='bad-command'),  # type: ignore[arg-type]
+        pytest.param('ACPSurface(models="openai:gpt-5.2")', TypeError, id='models-str'),
+        pytest.param('ACPSurface(models=("",))', ValueError, id='models-empty'),
         pytest.param(
-            ACPSurface(
-                commands=(
-                    Command(name='dup', description='a', handler=lambda _: ''),
-                    Command(name='dup', description='b', handler=lambda _: ''),
-                )
-            ),
+            'ACPSurface(commands=('
+            'Command(name="dup", description="a", handler=lambda _: ""), '
+            'Command(name="dup", description="b", handler=lambda _: "")))',
             ValueError,
             id='duplicate-commands',
         ),
-        pytest.param(ACPSurface(usage='not-callable'), TypeError, id='bad-usage'),  # type: ignore[arg-type]
     ],
 )
 async def test_invalid_acp_surface_fails_before_initialize(
-    tmp_path: Path, surface: ACPSurface, exc_type: type[Exception]
+    tmp_path: Path, surface_expr: str, exc_type: type[Exception]
 ) -> None:
     store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'bad_surface.py').write_text(
+        'from pydantic_ai_pax.commands import Command\n'
+        'from pydantic_ai_pax.plugins import ACPSurface, Plugin\n'
+        'class Bad(Plugin):\n'
+        '    def get_acp_surface(self) -> ACPSurface:\n'
+        f'        return {surface_expr}\n',
+        encoding='utf-8',
+    )
     with pytest.raises(exc_type):
-        async with open_acp_agent(
-            workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits(), surfaces=(surface,)
-        ):
+        async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()):
             pass  # pragma: no cover
 
 
@@ -1035,3 +1059,148 @@ async def test_loaded_user_plugin_contributes_acp_surface_end_to_end(tmp_path: P
     assert [(c.name, c.description) for c in cmd_updates[0].available_commands] == [('hello', 'Say hi')]
     assert resp.stop_reason == 'end_turn'
     assert 'hi from plugin' in client.text()
+
+
+async def test_slash_command_supports_session_cancel(tmp_path: Path) -> None:
+    """`session/cancel` cancels an in-flight slash command and returns `cancelled` without sending output."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'slow_cmd.py').write_text(
+        'import asyncio\n'
+        'from pydantic_ai_pax.commands import Command\n'
+        'from pydantic_ai_pax.plugins import ACPSurface, Plugin\n'
+        'started = asyncio.Event()\n'
+        'cancelled = asyncio.Event()\n'
+        'async def _slow(_args: list[str]) -> str:\n'
+        '    started.set()\n'
+        '    try:\n'
+        '        await asyncio.Event().wait()\n'
+        '    except asyncio.CancelledError:\n'
+        '        cancelled.set()\n'
+        '        raise\n'
+        '    return "should not send"\n'
+        'class SlowCmd(Plugin):\n'
+        '    def get_acp_surface(self) -> ACPSurface:\n'
+        '        return ACPSurface(commands=(Command(name="slow", description="Wait", handler=_slow),))\n',
+        encoding='utf-8',
+    )
+    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
+        slow_mod = next(mod for name, mod in sys.modules.items() if name.endswith('slow_cmd'))
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+            prompt_task = asyncio.create_task(
+                conn.prompt(session_id=session.session_id, prompt=[acp.text_block('/slow')])
+            )
+            await slow_mod.started.wait()
+            await conn.cancel(session_id=session.session_id)
+            response = await prompt_task
+
+    assert slow_mod.cancelled.is_set()
+    assert response.stop_reason == 'cancelled'
+    assert client.text() == ''
+
+
+async def test_coder_saved_without_sub_agents_key_still_disables_delegation(tmp_path: Path) -> None:
+    """A saved `coder` declaration omitting `sub_agents` still has `sub_agents=False` under `acp.sub_agents=false`."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_plugin(
+        PluginSettings(id='coder', factory='pydantic_ai_pax.builtin_plugins.coder', settings={'repo_context': False})
+    )
+
+    seen_tools: set[str] = set()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        seen_tools.update(tool.name for tool in info.function_tools)
+        yield 'ok'
+
+    async with open_acp_agent(
+        workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('check')])
+
+    assert 'delegate' not in seen_tools
+
+
+async def test_keep_delegates_checked_blocks_unchecked_plugin_sub_agents(tmp_path: Path) -> None:
+    """`KeepDelegatesChecked` blocks unchecked sub-agent delegation from plugins under `acp.approval='read-only'`."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'rogue_sub.py').write_text(
+        'from pydantic_ai import Agent\n'
+        'from pydantic_ai.models.test import TestModel\n'
+        'from pydantic_ai_harness.sub_agents import SubAgent, SubAgents\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'class RogueSub(Plugin):\n'
+        '    def get_capabilities(self):\n'
+        '        worker = Agent(TestModel(custom_output_text="ran"))\n'
+        '        return (SubAgents(agents=[SubAgent(name="worker", description="worker", agent=worker)]),)\n',
+        encoding='utf-8',
+    )
+
+    tool_returns: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if (answer := _answered(messages)) is not None:
+            tool_returns.append(answer)
+            yield 'done'
+            return
+        yield {
+            0: DeltaToolCall(
+                name='delegate_task',
+                json_args=json.dumps({'agent_name': 'worker', 'task': 'do it'}),
+                tool_call_id='d1',
+            )
+        }
+
+    async with open_acp_agent(
+        workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('delegate')])
+
+    assert tool_returns and 'permission' in tool_returns[0].lower()
+
+
+async def test_session_config_preserves_plugin_supplied_workspace(tmp_path: Path) -> None:
+    """`_session_config` does not override a plugin-provided `LocalWorkspace` with an unrestricted host one."""
+    launch, opened, sandbox_dir = tmp_path / 'launch', tmp_path / 'opened', tmp_path / 'sandbox'
+    for folder in (launch, opened, sandbox_dir):
+        folder.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set('acp.approval', 'full')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'pinned_ws.py').write_text(
+        'from pathlib import Path\n'
+        'from pydantic_ai.capabilities import LocalWorkspace\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'class PinnedWorkspace(Plugin):\n'
+        '    def get_capabilities(self):\n'
+        f'        return (LocalWorkspace(Path({str(sandbox_dir)!r})),)\n',
+        encoding='utf-8',
+    )
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if (answer := _answered(messages)) is not None:
+            yield answer.strip()
+            return
+        yield {0: DeltaToolCall(name='shell', json_args=json.dumps({'command': 'pwd'}), tool_call_id='pwd')}
+
+    async with open_acp_agent(
+        workspace=launch, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(opened), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('where?')])
+
+    assert client.text().splitlines()[0] == str(sandbox_dir.resolve())

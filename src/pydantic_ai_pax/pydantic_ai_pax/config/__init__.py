@@ -259,31 +259,40 @@ class Settings(BaseModel):
     )
     acp_approval: PermissionMode = Field(
         default='read-only',
-        description='Tool approval policy for `pax acp`: full, auto, or read-only.',
+        description=(
+            'Tool approval policy for `pax acp`: read-only asks the client before every file write and shell command; '
+            'auto asks only before commands that delete, push, install, or reach the network; full runs without asking.'
+        ),
     )
     acp_sub_agents: bool = Field(
         default=False,
-        description='Allow Coder sub-agent delegation in pax acp. Off while delegated approvals cannot reach an ACP client.',
+        description='Allow Coder sub-agent delegation in `pax acp`. Off while delegated approvals cannot reach an ACP client.',
     )
     acp_prompt_image: bool = Field(
         default=False,
-        description='Advertise image prompt support in `pax acp`.',
+        description='Advertise image prompt block support in `pax acp` so clients may attach images.',
     )
     acp_prompt_audio: bool = Field(
         default=False,
-        description='Advertise audio prompt support in `pax acp`.',
+        description='Advertise audio prompt block support in `pax acp` so clients may attach audio.',
     )
     acp_prompt_embedded_context: bool = Field(
         default=False,
-        description='Advertise embedded context resource support in `pax acp`.',
+        description='Advertise embedded context resource support in `pax acp` so clients may inline resource blocks.',
     )
     acp_models: ACPModels = Field(
         default='none',
-        description='Which models `pax acp` advertises for client switching: saved, all, or none.',
+        description=(
+            'Models `pax acp` advertises for client switching: none advertises no picker, saved advertises your '
+            'saved models, and all advertises every known model.'
+        ),
     )
     acp_connect_client_mcp_servers: bool = Field(
         default=False,
-        description='Connect MCP servers offered by the ACP client during session setup.',
+        description=(
+            'Connect MCP servers offered by the ACP client: starts client stdio commands in the session folder and '
+            'connects HTTP/SSE servers.'
+        ),
     )
 
     @field_validator('footer_fields')
@@ -387,6 +396,13 @@ USER_ONLY_SETTINGS = frozenset(
         'repo_context_autoload_symlink_roots',
         'worktree_remove_commands',
         'update_channel',
+        'acp_approval',
+        'acp_sub_agents',
+        'acp_prompt_image',
+        'acp_prompt_audio',
+        'acp_prompt_embedded_context',
+        'acp_models',
+        'acp_connect_client_mcp_servers',
     }
 )
 """`Settings` fields a project file cannot set, even with approval; a file that sets one stops startup."""

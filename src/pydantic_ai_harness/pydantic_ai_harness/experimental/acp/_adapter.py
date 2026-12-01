@@ -513,6 +513,11 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         state = self._sessions.get(session_id)
         return self._model_option(state.model) if state is not None else None
 
+    def session_last_usage(self, session_id: str) -> RunUsage | None:
+        """The full `RunUsage` from the last completed turn of a resident session, or `None`."""
+        state = self._sessions.get(session_id)
+        return state.last_usage if state is not None else None
+
     async def _build_config(self, session_id: str, cwd: str, mcp_servers: McpServers) -> ACPSessionConfig[AgentDepsT]:
         """Derive a session's run configuration, calling the `session_config` factory if present.
 
@@ -746,6 +751,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             raise
 
         state.history = history
+        state.last_usage = usage
         # Commit and persist this turn's updates alongside the history; a cancelled turn never
         # reaches here, so only committed turns are persisted.
         if self._session_store is not None:
