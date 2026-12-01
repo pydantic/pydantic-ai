@@ -158,10 +158,15 @@ A PR that changes a workflow and a script it runs therefore runs its own workflo
 script. Expect the script change's first real run to be on `main`.
 
 A run on a pull request event restores a cache from the PR's own `refs/pull/<number>/merge` scope
-before `main`'s, and the PR's own `CI` run can write to that scope. So a job that holds secrets or
-a write token restores no cache on such an event. `setup-douwebot-tools` restores its cache only
+before `main`'s, and the PR's own `CI` run can write to that scope. So a job that holds secrets
+restores no cache on such an event. `setup-douwebot-tools` restores its cache only
 when `github.ref` is `refs/heads/main`, and installs its pinned tools otherwise. Give `setup-uv`
 `enable-cache: false` in such a job: its default, `auto`, caches on `pull_request`.
+
+A job with a write or `id-token` permission, or with no `permissions:` block at the job or workflow
+level, restores no cache on any event. The `stale` job of `stale.yml` is exempt.
+`CACHE_INPUTS` in `.github/scripts/test_write_permission_caches.py` lists the actions such a job may
+use, and the inputs that turn their caches off.
 
 A PR into a maintenance branch runs that branch's copies. `v1` has none of these workflows, so its
 PRs get no labels, reviews or `.github` guard.
@@ -742,20 +747,21 @@ v1.3.1 grants `id-token: write` to every lock's `activation` and `conclusion` jo
 gh-aw emits admission steps only when `aw.json` sets `"admission": true` or a source sets `on.admission`.
 Neither is set here, so no step in these locks mints a token.
 `shared/engine-zai.md` sets `max-ai-credits: -1`; AWF accepts that value only from v0.29.1.
-`shared/engine-zai.md` imports the public Pydantic AI engine and explicitly pins runtime 0.76.0. Keep each workflow's
-root engine block model-only; the shared import owns identity and credentials.
-`shared/engine-zai.md` installs the runtime from `shared/engine-zai-requirements.txt` with
-`pip install --require-hashes --no-deps`, wheels only, in a `steps:` entry. gh-aw runs `steps:` before the engine
-definition's `Preinstall Pydantic AI coder agent`, so that install finds every package it names already installed.
-The step reads the lock from the default branch through the contents API, like the provider-health script.
-`shared/engine-zai-requirements.in` lists the engine's packages, those of the workflow policy that
-`stage-gh-aw-agent.sh` stages, and `ripgrep`, whose `rg` binary `install-sandbox-tools.sh` exposes in the sandbox.
-Neither script installs anything itself. When you change the runtime pin, change the harness and Pax pins in the
-`.in` file to match and regenerate the `.txt` with the command in its header. A run on the pull request that changes
-them still installs the default branch's lock. Dependabot's `uv` entry for `/.github/workflows/shared` updates the rest
-of the closure, with `pydantic-ai-harness` and `pydantic-ai-pax` ignored because they follow `engine.version`.
-The `quality` job of `ci.yml` installs the lock, then runs the engine's own install with `--no-index`, so it fails when
-the lock leaves out a package that install needs.
+`shared/engine-zai.md` imports the public Pydantic AI engine at a commit and pins runtime 0.77.0, that commit's
+`lock_version`. Keep each workflow's root engine block model-only; the shared import owns identity and credentials.
+The engine definition's `Preinstall Pydantic AI coder agent` step installs the runtime from the `requirements.txt` the
+imported commit names by blob id and sha256, with `pip install --require-hashes --no-deps`, wheels only. It is the agent
+job's first package install. The lock also holds the packages of the workflow policy that `stage-gh-aw-agent.sh` stages,
+and `ripgrep`, whose `rg` binary `install-sandbox-tools.sh` exposes in the sandbox. Neither script installs anything itself.
+The step installs the lock when its `GH_AW_ENGINE_VERSION`, which gh-aw sets from `engine.version`, is unset or equals
+`lock_version`. `engine-runtime-lock` accepts only the equal value, so set `engine.version`. With any other version, the
+step takes the override path that [`docs/harness/gh-aw.md`](../../docs/harness/gh-aw.md#the-workflow-file) documents.
+To change the runtime, import a later commit of `src/pydantic_ai_harness/gh-aw/pydantic.md`, set `engine.version` to
+its `lock_version`, and recompile. The release run recompiles the definition's lock with `--upgrade` for each final
+release, so moving the import to a later commit also moves the rest of the closure. No Dependabot entry names the
+lock's directory.
+The `quality` job of `ci.yml` installs the imported commit's lock and imports the workflow policy on it, so it fails when
+the lock leaves out a package the policy needs.
 Each workflow reads its model from the `GH_AW_ZAI_MODEL` repository variable.
 Keep `GH_AW_MODEL` on `glm-5.3-flash`, so a lock from before #14254 cannot reach `glm-5.4`.
 On an approval, `CI Review` runs the PR's merge ref, which keeps its old lock while the PR conflicts with `main`.
@@ -796,9 +802,11 @@ such source with a comment naming that set. Every other workflow gets an unrestr
 - **Recompilation is required for anything the lock bakes in:** a source's frontmatter (`on:` triggers, `permissions`, `tools`, `safe-outputs`, jobs, path/`detect` filters) and its `imports:` shared fragments (`shared/*.md`) are inlined into the lock at compile time.
 - **Exception — runtime-resolved prompts need no recompile.** Agent prompts under `shared/prompts/` are fetched at run time (via the `fetch-dynamic-prompt` action / a Logfire-managed variable), not baked into the lock, so editing one takes effect on the next run without recompiling.
 
-gh-aw labels the issues it opens itself `agentic-workflows`: the `[aw] Detection Runs` tracker and the
-`agentics-maintenance.yml` activity report. Its issue cleanup operation closes only issues with that label.
-gh-aw reads that name from `issue_label` in [`.github/workflows/aw.json`](https://github.com/github/gh-aw/blob/v1.3.1/pkg/workflow/repo_config.go). This repository has no `aw.json`, so the name stays `agentic-workflows`.
+gh-aw labels the issues it opens itself `agentic-workflows`, such as the `[aw] Detection Runs` tracker.
+Its issue cleanup operation closes only issues with that label.
+gh-aw reads that name from `issue_label` in [`.github/workflows/aw.json`](https://github.com/github/gh-aw/blob/v1.3.1/pkg/workflow/repo_config.go). This repository's `aw.json` does not set it, so the name stays `agentic-workflows`.
+`aw.json` leaves the `activity_report` and `forecast_report` jobs out of `agentics-maintenance.yml`, because both restore caches.
+gh-aw v1.3.1 still lists their operations, `activity_report` and `forecast`. Dispatching either one runs nothing.
 The repository's own automation, such as the provider-health controller, uses `area:agentic-workflows`.
 
 ## OpenCode threat detection
@@ -1072,7 +1080,7 @@ provider-health check, an operator may deliberately enable a disabled workflow.
 | `awf-binary-version` | an installer pin differing from the bundled version or generated schema URL | The compiler installs AWF directly. Its binary must match the configuration schema. |
 | `ai-credits-accounting` | an AWF provider overlay with unverified prices or per-million values in per-token fields | GLM accounting uses verified Z.ai API rates. Z.ai published no GLM-5.4 API price as of 2026-11-23, so GLM-5.4 uses GLM-5.3's. GLM-5.3-Flash, the overload fallback, uses its own. Provider overlays use USD per token; default pricing uses USD per million. AWF retains its fixed 10,000-credit cap independently of configurable budgets. |
 | `daily-aic-guardrail` | a lock that compiles gh-aw's daily AI-credits guardrail step, matched by the script it runs (`check_daily_aic_workflow_guardrail.cjs`) | On every activation the guardrail lists the artifacts of each run from the past 24h to total their AI credits: about 700 REST calls per CI Review activation in [run 39522281523](https://github.com/pydantic/pydantic-ai/actions/runs/39522281523). That spend exhausted the repo's `GITHUB_TOKEN` rate limit. AI credits do not measure the Z.AI Coding Plan quota; provider health gates that quota. Disable the guardrail with `max-daily-ai-credits: -1` in each source's own frontmatter. gh-aw removes the guardrail only for that value. A `-1` in an import such as `shared/engine-zai.md` only drops `GH_AW_MAX_DAILY_AI_CREDITS`: the scan step compiles but skips, and the conclusion job's `if: always()` cache restore, write, save and `aic-usage-cache` upload still run whenever the conclusion job runs. |
-| `engine-runtime-lock` | an agent job whose first package install is not the hash-locked engine runtime install in `shared/engine-zai.md`, or does not read the lock from the default branch | The engine definition revision `shared/engine-zai.md` imports installs its runtime by name. That install must find every package already installed, which holds only when the locked install runs first. |
+| `engine-runtime-lock` | an agent job whose first package install is not the hash-locked runtime install of the engine definition `shared/engine-zai.md` imports, a step before it that the guard cannot tokenize, or a `GH_AW_ENGINE_VERSION`, from that step's own environment or else the job's, other than the step's `lock_version`. A pip, `python -m pip`, `uv pip`, `uv tool` or pipx install counts when `shell_commands` reads it as a command, with flags in any position | Each run installs the packages one lock pins. With another `engine.version`, the definition installs the runtime by name and its dependencies resolve at run time. |
 | `engine-sys-path-order` | a compiled engine wrapper (`AGENT_MODULE`) with a `sys.path.insert(0, ...)` statement, or a lock with no engine wrapper | The wrapper comes from the engine revision `shared/engine-zai.md` imports. #10347 imported one from before #12818, so every lock put the checkout ahead of installed packages on `sys.path` (#12815). |
 | `logfire-import` / `logfire-compiled` / `logfire-network` | a Z.AI source missing `shared/otel-logfire.md`, a lock missing the compiled OTLP settings, or a compiled firewall missing any of the six Logfire ingest hosts | Three Z.AI workflows reached `main` without trace export (#19). The import and compiled settings enable export; the firewall must allow the ingest hosts or it silently blocks traces. |
 | `lock-not-regenerated` | a changed `*.md` (or `shared/*.md` import) without its recompiled lock | Enforces the rule above. Checks that source and lock changed *together*, not that the lock was actually recompiled — `gh aw compile` is still on you. |
