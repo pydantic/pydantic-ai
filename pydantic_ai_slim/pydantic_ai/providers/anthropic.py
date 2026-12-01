@@ -438,14 +438,25 @@ class _ClaudeAPIJsonSchemaTransformer(AnthropicJsonSchemaTransformer):  # pyrigh
             # take or one `transform_schema()` can type (such as `{}`), or a subclass takes other constructor
             # arguments, the schema is transformed as written instead: `definitions` folds into the description and its
             # `$ref`s dangle, which Anthropic accepts in a tool sent without `strict` and rejects with a 400 in a tool
-            # sent with it. The moved schema has no `definitions` left, so its own walk moves nothing.
+            # sent with it. The moved schema has no `definitions` left, so its own walk moves nothing. Its first walk is
+            # a trial, so that a moved schema that fails doesn't warn about the `dict` fields of a schema that isn't
+            # sent. A walk changes its transformer's definitions in place, so the second one has its own transformer.
             with suppress(UserError, ValueError, TypeError):
-                return type(self)(
-                    moved,
-                    strict=True,
-                    prefer_inlined_defs=self.prefer_inlined_defs,
-                    simplify_nullable_unions=self.simplify_nullable_unions,
-                ).walk()
+                trial, final = (
+                    type(self)(
+                        moved,
+                        strict=True,
+                        prefer_inlined_defs=self.prefer_inlined_defs,
+                        simplify_nullable_unions=self.simplify_nullable_unions,
+                    )
+                    for _ in range(2)
+                )
+                token = _COUNTING_STRICT_SCHEMAS.set(True)
+                try:
+                    trial.walk()
+                finally:
+                    _COUNTING_STRICT_SCHEMAS.reset(token)
+                return final.walk()
 
         return super().walk()
 

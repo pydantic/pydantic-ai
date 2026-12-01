@@ -757,6 +757,58 @@ def test_strict_true_warns_on_basemodel_with_any_dict_field():
         AnthropicJsonSchemaTransformer(schema, strict=True).walk()
 
 
+def _dict_field_warnings(transformer: AnthropicJsonSchemaTransformer) -> list[str]:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        transformer.walk()
+    return [str(warning.message) for warning in caught]
+
+
+@pytest.mark.parametrize(
+    ('properties', 'definitions', 'warned'),
+    [
+        pytest.param({}, {'A': {'type': 'object', 'additionalProperties': True}, 'B': {}}, 0, id='dict-in-entry'),
+        pytest.param({'m': {'type': 'object', 'additionalProperties': True}}, {'B': {}}, 1, id='dict-outside'),
+    ],
+)
+def test_strict_true_unmoved_draft07_definitions_dict_field_warnings(
+    properties: JsonSchema, definitions: JsonSchema, warned: int
+):
+    """`definitions` that can't move leave the warnings to the schema as written, whose `definitions` aren't walked.
+
+    A unit test: the warnings are emitted in `walk()`, before any request is built.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {**properties, **{name: {'$ref': f'#/definitions/{name}'} for name in definitions}},
+        'definitions': definitions,
+    }
+
+    emitted = _dict_field_warnings(_ClaudeAPIJsonSchemaTransformer(schema, strict=True))
+
+    assert emitted == _dict_field_warnings(AnthropicJsonSchemaTransformer(schema, strict=True))
+    assert len(emitted) == warned
+
+
+def test_strict_true_moved_draft07_definitions_dict_field_warning():
+    """A `dict` field in a moved `definitions` entry emits one warning, as it does under `$defs`.
+
+    A unit test: the warning is emitted in `walk()`, before any request is built.
+    """
+    entry: JsonSchema = {'type': 'object', 'additionalProperties': True}
+    moved: JsonSchema = {
+        'type': 'object',
+        'properties': {'a': {'$ref': '#/definitions/A'}},
+        'definitions': {'A': entry},
+    }
+    written: JsonSchema = {'type': 'object', 'properties': {'a': {'$ref': '#/$defs/A'}}, '$defs': {'A': entry}}
+
+    emitted = _dict_field_warnings(_ClaudeAPIJsonSchemaTransformer(moved, strict=True))
+
+    assert emitted == _dict_field_warnings(AnthropicJsonSchemaTransformer(written, strict=True))
+    assert len(emitted) == 1
+
+
 # =============================================================================
 # Model Profile Tests
 # =============================================================================
