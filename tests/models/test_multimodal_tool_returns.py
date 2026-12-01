@@ -1850,3 +1850,115 @@ async def test_tool_media_framing_reaches_the_provider(
     # Cassette bodies are JSON, so the framing's own quotes are backslash-escaped on the wire. A frame carries no
     # marker attribute, so the check starts at its first one.
     cassette_ctx.verify_contains(r'tool_name=\"get_photo\" tool_call_id=\"', '</pyai:tool_result>')
+
+
+with try_import() as tuple_tool_return_openai_available:
+    from openai.types.chat import ChatCompletionMessage, ChatCompletionMessageToolCall
+    from openai.types.chat.chat_completion_message_tool_call import Function
+
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+    from pydantic_ai.usage import UsageLimits
+    from tests.models.mock_openai import (
+        MockOpenAI,
+        completion_message,
+        get_mock_chat_completion_kwargs,
+    )
+
+
+def _tuple_test_completion(text: str = 'Done.') -> ChatCompletionMessage:
+    return completion_message(ChatCompletionMessage(content=text, role='assistant'))
+
+
+def _tuple_tool_call_completion() -> ChatCompletionMessage:
+    return completion_message(
+        ChatCompletionMessage(
+            content=None,
+            role='assistant',
+            tool_calls=[
+                ChatCompletionMessageToolCall(
+                    id='tuple-test-call',
+                    type='function',
+                    function=Function(name='get_photo_and_caption', arguments='{}'),
+                )
+            ],
+        )
+    )
+
+
+async def test_tuple_tool_return_sends_binary_content_as_file(allow_model_requests: None):
+    """A tuple tool return follows the list multi-item path: BinaryContent is extracted to files and sent as a file."""
+    binary_image = BinaryContent(data=b'\x89PNG\r\n\x1a\nfake-png-bytes', media_type='image/png')
+    mock_client = MockOpenAI.create_mock([_tuple_tool_call_completion(), _tuple_test_completion()])
+    model = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(openai_client=mock_client))
+    agent = Agent(model)
+
+    @agent.tool_plain
+    def get_photo_and_caption() -> tuple[BinaryContent, str]:
+        return binary_image, 'A kiwi fruit.'
+
+    await agent.run('Call get_photo_and_caption.', usage_limits=UsageLimits(request_limit=5))
+
+    request = get_mock_chat_completion_kwargs(mock_client)[1]
+    tool_messages = [message for message in request['messages'] if message['role'] == 'tool']
+    assert len(tool_messages) == 1
+    # Text items stay in the tool result; the file travels framed on the following user message.
+    assert tool_messages[0]['content'] == f'["See file {binary_image.identifier}.","A kiwi fruit."]'
+    file_message = [message for message in request['messages'] if message['role'] == 'user'][1]
+    assert file_message['content'][0]['text'] == (
+        f'<pyai:tool_result tool_name="get_photo_and_caption" tool_call_id="tuple-test-call" '
+        f'file_id="{binary_image.identifier}">'
+    )
+    assert file_message['content'][-1]['text'] == '</pyai:tool_result>'
+    image_parts = [part['image_url']['url'] for part in file_message['content'] if part.get('type') == 'image_url']
+    assert image_parts == [binary_image.data_uri]
+
+
+async def test_tuple_tool_return_history_roundtrip_preserves_file_behavior(allow_model_requests: None):
+    """A tuple tool return is sent as a file both before and after history serialization and reload."""
+    binary_image = BinaryContent(data=b'\x89PNG\r\n\x1a\nfake-png-bytes', media_type='image/png')
+    mock_client = MockOpenAI.create_mock(
+        [_tuple_tool_call_completion(), _tuple_test_completion('The photo shows a kiwi.')]
+    )
+    model = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(openai_client=mock_client))
+    agent = Agent(model)
+
+    @agent.tool_plain
+    def get_photo_and_caption() -> tuple[BinaryContent, str]:
+        return binary_image, 'A kiwi fruit.'
+
+    result = await agent.run('Call get_photo_and_caption.', usage_limits=UsageLimits(request_limit=5))
+
+    original_part = next(
+        part for message in result.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)
+    )
+    assert original_part.content == (binary_image, 'A kiwi fruit.')
+    assert original_part.files == [binary_image]
+
+    history_json = ModelMessagesTypeAdapter.dump_json(result.all_messages())
+    reloaded_messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_json(history_json)
+    reloaded_part = next(
+        part for message in reloaded_messages for part in message.parts if isinstance(part, ToolReturnPart)
+    )
+    [reloaded_file] = reloaded_part.files
+    assert reloaded_file.data == binary_image.data and reloaded_file.media_type == 'image/png'
+
+    second_client = MockOpenAI.create_mock(_tuple_test_completion('Still a kiwi.'))
+    second_model = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(openai_client=second_client))
+    await Agent(second_model).run(
+        'Continue.', message_history=reloaded_messages, usage_limits=UsageLimits(request_limit=5)
+    )
+
+    request = get_mock_chat_completion_kwargs(second_client)[0]
+    tool_messages = [message for message in request['messages'] if message['role'] == 'tool']
+    assert len(tool_messages) == 1
+    # The reloaded tuple part behaves like its in-memory original: text in the tool result, file framed on the user message.
+    assert tool_messages[0]['content'] == f'["See file {binary_image.identifier}.","A kiwi fruit."]'
+    file_message = [message for message in request['messages'] if message['role'] == 'user'][1]
+    assert file_message['content'][0]['text'] == (
+        f'<pyai:tool_result tool_name="get_photo_and_caption" tool_call_id="tuple-test-call" '
+        f'file_id="{binary_image.identifier}">'
+    )
+    assert file_message['content'][-1]['text'] == '</pyai:tool_result>'
+    image_parts = [part['image_url']['url'] for part in file_message['content'] if part.get('type') == 'image_url']
+    assert image_parts == [binary_image.data_uri]

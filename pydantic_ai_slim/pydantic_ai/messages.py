@@ -2584,7 +2584,7 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
         """
         if is_multi_modal_content(self.content):
             return [], [self.content], False
-        elif isinstance(self.content, list):
+        elif isinstance(self.content, (list, tuple)):
             non_files: list[Any] = []
             files: list[MultiModalContent] = []
             # ToolReturnContent uses a recursive TypeAliasType at runtime (for Pydantic validation)
@@ -2651,8 +2651,8 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
                 content unwrapped.
         """
         items: list[ToolReturnContent]
-        if isinstance(self.content, list):
-            items = self.content  # pyright: ignore[reportUnknownVariableType,reportUnknownMemberType]
+        if isinstance(self.content, (list, tuple)):
+            items = list(self.content)  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]
             was_list = True
         else:
             items = [self.content]
