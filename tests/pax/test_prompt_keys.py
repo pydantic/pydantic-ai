@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import anyio
 import pytest
 from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.input.typeahead import store_typeahead
 from prompt_toolkit.key_binding import KeyPress
 from prompt_toolkit.keys import Keys
 
@@ -31,6 +32,16 @@ async def test_decoding_meta_paste_arrows_and_lone_escape() -> None:
         keys.start()
         keys.stop()
         keys.stop()
+
+
+async def test_start_replays_keys_typed_before_the_prompt() -> None:
+    events: list[tuple[str, str]] = []
+    with create_pipe_input() as pipe:
+        store_typeahead(pipe, [KeyPress('h', 'h'), KeyPress('i', 'i')])
+        keys = PromptKeys(source=pipe, feed=lambda key, data: events.append((key, data)), eof=lambda: None)
+        keys.start()
+        keys.stop()
+    assert events == [('h', 'h'), ('i', 'i')]
 
 
 async def test_attach_failure_unwinds_raw_mode(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -372,10 +383,12 @@ async def test_ctrl_n_hint_advertised_when_queued() -> None:
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(live.interrupts.run, hold_run())
             await active.wait()
+            live.console.width = 120
             frame = '\n'.join(live.frame())
-            assert 'Ctrl+N: promote' not in frame
+            assert 'Ctrl+N to promote' not in frame
             live.buffer.replace('queued prompt')
             live.feed('enter')
             assert live.queued_messages == ('queued prompt',)
-            assert 'Ctrl+N: promote' in '\n'.join(live.frame())
+            assert 'Ctrl+N to promote' in '\n'.join(live.frame())
+            assert live.input_action('ctrl-n') == 'promote oldest queued prompt'
             release.set()

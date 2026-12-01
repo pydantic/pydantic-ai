@@ -310,6 +310,16 @@ SCENARIOS: dict[str, Scenario] = {
     'CodeMode': Scenario(look_up=_run_look_up),
     'ToolBridge': Scenario(look_up=_bridge_look_up),
     'CompactOnRequest': Scenario(state_calls=(('compact_context', {'focus': 'the forecast'}),)),
+    # A button pressed in one step stays held into the run's next step, which releases it.
+    'ComputerUse': Scenario(
+        turns=(
+            Turn(calls=(('computer', {'actions': [{'type': 'mouse_down'}]}),)),
+            Turn(calls=(('computer', {'actions': [{'type': 'mouse_up'}, {'type': 'screenshot'}]}),)),
+            Turn(text='Clicked.'),
+            Turn(calls=(('look_up', {'topic': 'sports'}),)),
+            Turn(text='Here is more.'),
+        )
+    ),
     'DeduplicateFileReads': Scenario(
         state_calls=(('read_file', {'path': 'notes.md'}), ('read_file', {'path': 'notes.md'}))
     ),
@@ -391,6 +401,7 @@ ALLOWED: dict[str, Allowed] = {
     # With a 20-token trigger every request is over it, so each request with an older step outside the
     # one-token tail judges and rewrites it: two in this conversation.
     'RelevanceCompaction': Allowed(_COMPACTION, _HISTORY, max_moves=2),
+    'ResetCompaction': Allowed(_COMPACTION, _HISTORY),
     'SlidingWindowCompaction': Allowed(_COMPACTION, _HISTORY),
     # The compaction, which removes the load's reveal of `forecast` (sent as a system message) with the rest, and on
     # Chat Completions, which has no deferred-tool channel, the first run's reveal adding `forecast` to `tools`

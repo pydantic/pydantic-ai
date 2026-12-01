@@ -21,11 +21,14 @@ from pydantic_ai import (
     AgentStreamEvent,
     BinaryContent,
     DocumentUrl,
+    FinalResultEvent,
     ImageUrl,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     PartDeltaEvent,
+    PartEndEvent,
+    PartStartEvent,
     RetryInfo,
     RunContext,
     StructuredDict,
@@ -35,6 +38,7 @@ from pydantic_ai import (
     ThinkingPart,
     ToolCallPart,
     ToolCallPartDelta,
+    ToolOutput,
     ToolReturnPart,
     UploadedFile,
     UseEnumMemberDocstrings,
@@ -45,6 +49,7 @@ from pydantic_ai.agent import Agent
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelConnectionError,
+    ModelEmptyResponseError,
     ModelHTTPError,
     ModelRetry,
     TransportPhase,
@@ -57,7 +62,15 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 
 from .._inline_snapshot import snapshot
 from ..cassette_utils import request_json
-from ..conftest import IsDatetime, IsInstance, IsNow, IsStr, RequestCapture, raise_if_exception, try_import
+from ..conftest import (
+    IsDatetime,
+    IsInstance,
+    IsNow,
+    IsStr,
+    RequestCapture,
+    raise_if_exception,
+    try_import,
+)
 from .mock_async_stream import MockAsyncStream
 
 with try_import() as imports_successful:
@@ -88,7 +101,6 @@ with try_import() as imports_successful:
     from pydantic_ai.models.mistral import (
         MistralModel,
         MistralModelSettings,
-        MistralStreamedResponse,
         _map_content,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
@@ -739,6 +751,7 @@ async def test_request_native_with_arguments_dict_response(allow_model_requests:
                         tool_name='final_result',
                         args={'city': 'paris', 'country': 'france'},
                         tool_call_id='123',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=1, output_tokens=2),
@@ -762,6 +775,7 @@ async def test_request_native_with_arguments_dict_response(allow_model_requests:
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='123',
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -817,6 +831,7 @@ async def test_request_native_with_arguments_str_response(allow_model_requests: 
                         tool_name='final_result',
                         args='{"city": "paris", "country": "france"}',
                         tool_call_id='123',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=1, output_tokens=1),
@@ -840,6 +855,7 @@ async def test_request_native_with_arguments_str_response(allow_model_requests: 
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='123',
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -889,9 +905,7 @@ async def test_request_output_type_with_arguments_str_response(allow_model_reque
             ModelResponse(
                 parts=[
                     ToolCallPart(
-                        tool_name='final_result',
-                        args='{"response": 42}',
-                        tool_call_id='123',
+                        tool_name='final_result', args='{"response": 42}', tool_call_id='123', tool_kind='output'
                     )
                 ],
                 usage=RequestUsage(input_tokens=1, output_tokens=1),
@@ -915,6 +929,7 @@ async def test_request_output_type_with_arguments_str_response(allow_model_reque
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='123',
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -976,25 +991,6 @@ async def test_stream_structured_with_all_type(allow_model_requests: None):
         v = [dict(c) async for c in result.stream_output(debounce_by=None)]
         assert v == snapshot(
             [
-                {'first': 'One'},
-                {'first': 'One', 'second': 2},
-                {'first': 'One', 'second': 2, 'bool_value': True},
-                {'first': 'One', 'second': 2, 'bool_value': True, 'nullable_value': None},
-                {
-                    'first': 'One',
-                    'second': 2,
-                    'bool_value': True,
-                    'nullable_value': None,
-                    'array_value': ['A', 'B', 'C'],
-                },
-                {
-                    'first': 'One',
-                    'second': 2,
-                    'bool_value': True,
-                    'nullable_value': None,
-                    'array_value': ['A', 'B', 'C'],
-                    'dict_value': {'A': 'A', 'B': 'B'},
-                },
                 {
                     'first': 'One',
                     'second': 2,
@@ -1003,25 +999,7 @@ async def test_stream_structured_with_all_type(allow_model_requests: None):
                     'array_value': ['A', 'B', 'C'],
                     'dict_value': {'A': 'A', 'B': 'B'},
                     'dict_int_value': {'A': 1, 'B': 2},
-                },
-                {
-                    'first': 'One',
-                    'second': 2,
-                    'bool_value': True,
-                    'nullable_value': None,
-                    'array_value': ['A', 'B', 'C'],
-                    'dict_value': {'A': 'A', 'B': 'B'},
-                    'dict_int_value': {'A': 1, 'B': 2},
-                },
-                {
-                    'first': 'One',
-                    'second': 2,
-                    'bool_value': True,
-                    'nullable_value': None,
-                    'array_value': ['A', 'B', 'C'],
-                    'dict_value': {'A': 'A', 'B': 'B'},
-                    'dict_int_value': {'A': 1, 'B': 2},
-                },
+                }
             ]
         )
         assert result.is_complete
@@ -1030,6 +1008,274 @@ async def test_stream_structured_with_all_type(allow_model_requests: None):
 
         # double check usage matches stream count
         assert result.usage.output_tokens == len(stream)
+
+
+@pytest.mark.parametrize(
+    'chunks',
+    [
+        pytest.param(['Paris is', ' lovely.'], id='prose'),
+        pytest.param(['42'], id='non_object_json'),
+        pytest.param(['{"city": "Par', 'is", "country": "France"}'], id='output_tool_json'),
+    ],
+)
+async def test_stream_text_allowed_content_is_text(allow_model_requests: None, chunks: list[str]):
+    """With text output allowed, streamed content is the text answer, even where it parses as an output tool's JSON.
+
+    `agent.run` returns the same text for the same content, since `MistralModel` maps content to a `TextPart`.
+    A mock stream, since a live model offered output tools doesn't reliably answer with these exact contents instead of
+    calling a tool.
+    """
+
+    class CityLocation(BaseModel):
+        city: str
+        country: str
+
+    content = ''.join(chunks)
+    stream_client = MockMistralAI.create_stream_mock(
+        [text_chunk(text) for text in chunks[:-1]] + [text_chunk(chunks[-1], finish_reason='stop')]
+    )
+    agent = Agent(
+        MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=stream_client)),
+        output_type=[str, CityLocation],
+    )
+
+    async with agent.run_stream('User prompt value') as result:
+        assert await result.get_output() == content
+    assert result.response.parts == [TextPart(content=content)]
+
+    run_client = MockMistralAI.create_mock(completion_message(MistralAssistantMessage(content=content)))
+    run_model = MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=run_client))
+    assert (await agent.run('User prompt value', model=run_model)).output == content
+
+
+async def test_stream_structured_output_tool_call(allow_model_requests: None):
+    """An output tool call streamed in fragments streams as that call, whatever the output tools.
+
+    Pins each event, the response after it, the final parts and the output. A mock stream, since a live model doesn't
+    reliably split the arguments at these chunks.
+    """
+
+    class CityLocation(BaseModel):
+        city: str
+        country: str
+
+    fragments = [('c1', 'final_result', '{"city": "Paris", "coun'), ('null', '', 'try": "Fr'), ('null', '', 'ance"}')]
+    mock_client = MockMistralAI.create_stream_mock(
+        [
+            func_chunk(
+                [MistralToolCall(index=0, id=call_id, function=MistralFunctionCall(name=name, arguments=arguments))],
+                finish_reason='tool_calls' if n == len(fragments) - 1 else None,
+            )
+            for n, (call_id, name, arguments) in enumerate(fragments)
+        ]
+    )
+    agent = Agent(
+        MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=mock_client)),
+        output_type=CityLocation,
+    )
+
+    steps: list[tuple[AgentStreamEvent, ModelResponse]] = []
+    async with agent.iter('User prompt value') as run:
+        async for node in run:
+            if Agent.is_model_request_node(node):
+                async with node.stream(run.ctx) as stream:
+                    async for event in stream:
+                        steps.append((event, stream.response))
+
+    assert run.result is not None
+    assert run.result.output == CityLocation(city='Paris', country='France')
+    assert steps == snapshot(
+        [
+            (
+                PartStartEvent(
+                    index=0,
+                    part=ToolCallPart(
+                        tool_name='final_result', args='{"city": "Paris", "coun', tool_call_id='c1', tool_kind='output'
+                    ),
+                ),
+                ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"city": "Paris", "coun',
+                            tool_call_id='c1',
+                            tool_kind='output',
+                        )
+                    ],
+                    usage=RequestUsage(output_tokens=1, input_tokens=1),
+                    model_name='gpt-4',
+                    model_id='mistral:mistral-large-latest',
+                    timestamp=IsDatetime(),
+                    provider_name='mistral',
+                    provider_url='https://api.mistral.ai',
+                    provider_details={'timestamp': IsDatetime()},
+                    provider_response_id='x',
+                    state='incomplete',
+                ),
+            ),
+            (
+                FinalResultEvent(tool_name='final_result', tool_call_id='c1'),
+                ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"city": "Paris", "coun',
+                            tool_call_id='c1',
+                            tool_kind='output',
+                        )
+                    ],
+                    usage=RequestUsage(output_tokens=1, input_tokens=1),
+                    model_name='gpt-4',
+                    model_id='mistral:mistral-large-latest',
+                    timestamp=IsDatetime(),
+                    provider_name='mistral',
+                    provider_url='https://api.mistral.ai',
+                    provider_details={'timestamp': IsDatetime()},
+                    provider_response_id='x',
+                    state='incomplete',
+                ),
+            ),
+            (
+                PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta='try": "Fr', tool_call_id='c1')),
+                ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"city": "Paris", "country": "Fr',
+                            tool_call_id='c1',
+                            tool_kind='output',
+                        )
+                    ],
+                    usage=RequestUsage(output_tokens=2, input_tokens=2),
+                    model_name='gpt-4',
+                    model_id='mistral:mistral-large-latest',
+                    timestamp=IsDatetime(),
+                    provider_name='mistral',
+                    provider_url='https://api.mistral.ai',
+                    provider_details={'timestamp': IsDatetime()},
+                    provider_response_id='x',
+                    state='incomplete',
+                ),
+            ),
+            (
+                PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta='ance"}', tool_call_id='c1')),
+                ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"city": "Paris", "country": "France"}',
+                            tool_call_id='c1',
+                            tool_kind='output',
+                        )
+                    ],
+                    usage=RequestUsage(output_tokens=3, input_tokens=3),
+                    model_name='gpt-4',
+                    model_id='mistral:mistral-large-latest',
+                    timestamp=IsDatetime(),
+                    provider_name='mistral',
+                    provider_url='https://api.mistral.ai',
+                    provider_details={'timestamp': IsDatetime(), 'finish_reason': 'tool_calls'},
+                    provider_response_id='x',
+                    finish_reason='tool_call',
+                    state='incomplete',
+                ),
+            ),
+            (
+                PartEndEvent(
+                    index=0,
+                    part=ToolCallPart(
+                        tool_name='final_result',
+                        args='{"city": "Paris", "country": "France"}',
+                        tool_call_id='c1',
+                        tool_kind='output',
+                    ),
+                ),
+                ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"city": "Paris", "country": "France"}',
+                            tool_call_id='c1',
+                            tool_kind='output',
+                        )
+                    ],
+                    usage=RequestUsage(output_tokens=3, input_tokens=3),
+                    model_name='gpt-4',
+                    model_id='mistral:mistral-large-latest',
+                    timestamp=IsDatetime(),
+                    provider_name='mistral',
+                    provider_url='https://api.mistral.ai',
+                    provider_details={'timestamp': IsDatetime(), 'finish_reason': 'tool_calls'},
+                    provider_response_id='x',
+                    finish_reason='tool_call',
+                    state='incomplete',
+                ),
+            ),
+        ]
+    )
+    assert run.result.response.parts == snapshot(
+        [
+            ToolCallPart(
+                tool_name='final_result',
+                args='{"city": "Paris", "country": "France"}',
+                tool_call_id='c1',
+                tool_kind='output',
+            )
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    'chunks, tool_output, requests',
+    [
+        pytest.param(['{"city": "Paris", "coun', 'try": "France"}'], False, 1, id='output_json'),
+        pytest.param(['Paris is', ' lovely.'], False, 2, id='prose'),
+        pytest.param(['{"city": "Paris", "coun', 'try": "France"}'], True, 2, id='tool_output_json'),
+    ],
+)
+async def test_stream_text_not_allowed_content_is_text(
+    allow_model_requests: None, chunks: list[str], tool_output: bool, requests: int
+):
+    """With text output not allowed, streamed content is a `TextPart`, and the run handles it as `agent.run` does.
+
+    A structured `output_type` parses the text as its JSON. `ToolOutput` takes only the tool call, so the run retries, as
+    it does on prose, and the model calls the output tool. A mock stream, since the request sends `tool_choice='any'`,
+    so a live model doesn't answer with content.
+    """
+
+    class CityLocation(BaseModel):
+        city: str
+        country: str
+
+    content = ''.join(chunks)
+    tool_call = MistralToolCall(
+        id='c1', function=MistralFunctionCall(name='final_result', arguments='{"city": "Paris", "country": "France"}')
+    )
+    agent = Agent(output_type=ToolOutput(CityLocation) if tool_output else CityLocation)
+
+    stream_client = MockMistralAI.create_stream_mock(
+        [
+            [text_chunk(text) for text in chunks[:-1]] + [text_chunk(chunks[-1], finish_reason='stop')],
+            [func_chunk([tool_call], finish_reason='tool_calls')],
+        ]
+    )
+    stream_model = MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=stream_client))
+    async with agent.run_stream('User prompt value', model=stream_model) as result:
+        assert await result.get_output() == CityLocation(city='Paris', country='France')
+    assert result.all_messages()[1].parts == [TextPart(content=content)]
+    assert [kwargs['tool_choice'] for kwargs in get_mock_chat_completion_kwargs(stream_client)] == ['any'] * requests
+
+    run_client = MockMistralAI.create_mock(
+        [
+            completion_message(MistralAssistantMessage(content=content, role='assistant')),
+            completion_message(MistralAssistantMessage(content=None, role='assistant', tool_calls=[tool_call])),
+        ]
+    )
+    run_model = MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=run_client))
+    run_result = await agent.run('User prompt value', model=run_model)
+    assert run_result.output == CityLocation(city='Paris', country='France')
+    assert run_result.all_messages()[1].parts == [TextPart(content=content)]
+    assert [kwargs['tool_choice'] for kwargs in get_mock_chat_completion_kwargs(run_client)] == ['any'] * requests
 
 
 async def test_stream_result_type_primitif_dict(allow_model_requests: None):
@@ -1083,34 +1329,7 @@ async def test_stream_result_type_primitif_dict(allow_model_requests: None):
     async with agent.run_stream('User prompt value') as result:
         assert not result.is_complete
         v = [c async for c in result.stream_output(debounce_by=None)]
-        assert v == snapshot(
-            [
-                {'first': ''},
-                {'first': 'O'},
-                {'first': 'On'},
-                {'first': 'One'},
-                {'first': 'One'},
-                {'first': 'One'},
-                {'first': 'One'},
-                {'first': 'One'},
-                {'first': 'One'},
-                {'first': 'One'},
-                {'first': 'One'},
-                {'first': 'One'},
-                {'first': 'One'},
-                {'first': 'One'},
-                {'first': 'One'},
-                {'first': 'One'},
-                {'first': 'One'},
-                {'first': 'One', 'second': ''},
-                {'first': 'One', 'second': 'T'},
-                {'first': 'One', 'second': 'Tw'},
-                {'first': 'One', 'second': 'Two'},
-                {'first': 'One', 'second': 'Two'},
-                {'first': 'One', 'second': 'Two'},
-                {'first': 'One', 'second': 'Two'},
-            ]
-        )
+        assert v == snapshot([{'first': 'One', 'second': 'Two'}])
         assert result.is_complete
         assert result.usage.input_tokens == 34
         assert result.usage.output_tokens == 34
@@ -1139,7 +1358,7 @@ async def test_stream_result_type_primitif_int(allow_model_requests: None):
     async with agent.run_stream('User prompt value') as result:
         assert not result.is_complete
         v = [c async for c in result.stream_output(debounce_by=None)]
-        assert v == snapshot([1, 1])
+        assert v == snapshot([1])
         assert result.is_complete
         assert result.usage.input_tokens == 6
         assert result.usage.output_tokens == 6
@@ -1148,21 +1367,44 @@ async def test_stream_result_type_primitif_int(allow_model_requests: None):
         assert result.usage.output_tokens == len(stream)
 
 
+class _StringField(TypedDict):
+    value: str
+
+
+class _PartialIntField(TypedDict):
+    value: int
+    label: NotRequired[str]
+
+
+class _FloatField(TypedDict):
+    value: float
+
+
 @pytest.mark.parametrize(
     'output_type, json_chunks, expected',
     [
         pytest.param(float, ('{"response":20', '}'), 20.0, id='number-accepts-integer'),
         pytest.param(float, ('{"response":1', '.5}'), 1.5, id='number-accepts-decimal-continuation'),
         pytest.param(int, ('{"response":1.0', '}'), 1, id='integer-accepts-zero-fraction'),
+        pytest.param(_StringField, ('{"value":"item 1', '2"}'), {'value': 'item 12'}, id='string-ending-in-digit'),
+        pytest.param(_StringField, ('{"value":"item \\"1', '2"}'), {'value': 'item "12'}, id='escaped-quote'),
+        pytest.param(_StringField, ('{"value":"\\u12', '34"}'), {'value': '\u1234'}, id='incomplete-unicode-escape'),
+        pytest.param(
+            _PartialIntField, ('{"value":1 ', ',"label":"x"}'), {'value': 1, 'label': 'x'}, id='integer-then-whitespace'
+        ),
+        pytest.param(_FloatField, ('{"value":1.2', '3}'), {'value': 1.23}, id='float-continuation'),
     ],
 )
-async def test_stream_result_type_numeric_json(
+async def test_stream_result_type_json_content(
     allow_model_requests: None,
-    output_type: type[int] | type[float],
+    output_type: type[object],
     json_chunks: tuple[str, ...],
-    expected: int | float,
+    expected: object,
 ) -> None:
-    """Use mock chunks because a live model cannot reliably emit the exact numeric spellings and boundaries."""
+    """Content split inside a token gives the complete value.
+
+    Use mock chunks because a live model cannot reliably emit the exact spellings and boundaries.
+    """
     stream = [text_chunk(text) for text in json_chunks[:-1]]
     stream.append(text_chunk(json_chunks[-1], finish_reason='stop'))
     mock_client = MockMistralAI.create_stream_mock(stream)
@@ -1187,7 +1429,7 @@ async def test_stream_result_type_numeric_json_retries_malformed_continuation(
     valid_value: str,
     expected: int | float,
 ) -> None:
-    """Reject a compatible numeric prefix when the completed JSON is malformed.
+    """A numeric prefix whose continuation makes the JSON malformed retries, and the next answer is the output.
 
     A live model cannot reliably reproduce the exact chunk boundary and malformed retry sequence.
     """
@@ -1218,108 +1460,13 @@ class _NullableIntField(TypedDict):
     value: int | None
 
 
-class _StringField(TypedDict):
-    value: str
-
-
-@pytest.mark.parametrize(
-    'first_chunk, partial_value, complete_value',
-    [
-        pytest.param('{"value":"item 1', 'item 1', 'item 12', id='plain'),
-        pytest.param('{"value":"item \\"1', 'item "1', 'item "12', id='escaped-quote'),
-    ],
-)
-async def test_stream_output_keeps_digit_ending_partial_string(
-    allow_model_requests: None,
-    first_chunk: str,
-    partial_value: str,
-    complete_value: str,
-) -> None:
-    """Use mock chunks because a live model cannot reliably reproduce the exact string chunk boundary."""
-    stream = [text_chunk(first_chunk), text_chunk('2"}', finish_reason='stop')]
-    mock_client = MockMistralAI.create_stream_mock(stream)
-    model = MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=mock_client))
-    agent = Agent(model=model, output_type=_StringField)
-
-    async with agent.run_stream('User prompt value') as result:
-        assert [item async for item in result.stream_output(debounce_by=None)] == [
-            {'value': partial_value},
-            {'value': complete_value},
-            {'value': complete_value},
-        ]
-
-
-async def test_stream_output_keeps_incomplete_unicode_escape(allow_model_requests: None) -> None:
-    """Use mock chunks because a live model cannot reliably reproduce the exact escape boundary."""
-    stream = [text_chunk('{"value":"\\u12'), text_chunk('34"}', finish_reason='stop')]
-    mock_client = MockMistralAI.create_stream_mock(stream)
-    model = MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=mock_client))
-    agent = Agent(model=model, output_type=_StringField)
-
-    async with agent.run_stream('User prompt value') as result:
-        assert [item async for item in result.stream_output(debounce_by=None)] == [
-            {'value': '\u1234'},
-            {'value': '\u1234'},
-        ]
-
-
-class _PartialIntField(TypedDict):
-    value: int
-    label: NotRequired[str]
-
-
-async def test_stream_output_keeps_integer_followed_by_whitespace(allow_model_requests: None) -> None:
-    """Use mock chunks because a live model cannot reliably reproduce the exact whitespace boundary."""
-    stream = [text_chunk('{"value":1 '), text_chunk(',"label":"x"}', finish_reason='stop')]
-    mock_client = MockMistralAI.create_stream_mock(stream)
-    model = MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=mock_client))
-    agent = Agent(model=model, output_type=_PartialIntField)
-
-    async with agent.run_stream('User prompt value') as result:
-        assert [item async for item in result.stream_output(debounce_by=None)] == [
-            {'value': 1},
-            {'value': 1, 'label': 'x'},
-            {'value': 1, 'label': 'x'},
-        ]
-
-
-class _FloatField(TypedDict):
-    value: float
-
-
-async def test_stream_output_keeps_partial_float(allow_model_requests: None) -> None:
-    """Use mock chunks because a live model cannot reliably reproduce the exact numeric boundary."""
-    stream = [text_chunk('{"value":1.2'), text_chunk('3}', finish_reason='stop')]
-    mock_client = MockMistralAI.create_stream_mock(stream)
-    model = MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=mock_client))
-    agent = Agent(model=model, output_type=_FloatField)
-
-    async with agent.run_stream('User prompt value') as result:
-        assert [item async for item in result.stream_output(debounce_by=None)] == [
-            {'value': 1.2},
-            {'value': 1.23},
-            {'value': 1.23},
-        ]
-
-
-async def test_stream_output_nullable_integer_prefix_fails_validation(allow_model_requests: None) -> None:
-    """Use mock chunks because a live model cannot reliably reproduce the exact numeric boundary."""
-    stream = [text_chunk('{"value":1'), text_chunk('.5}', finish_reason='stop')]
-    mock_client = MockMistralAI.create_stream_mock(stream)
-    model = MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=mock_client))
-    agent = Agent(model=model, output_type=_NullableIntField)
-
-    async with agent.run_stream('User prompt value') as result:
-        with pytest.raises(UnexpectedModelBehavior, match='Output validation failed during streaming'):
-            await result.get_output()
-
-
 @pytest.mark.parametrize(
     'output_type, json_chunks',
     [
         pytest.param(int, ('{"response":1', '.5}'), id='top-level-int'),
         pytest.param(list[int], ('{"response":[1', '.5]}'), id='array-of-int'),
         pytest.param(_StaleIntField, ('{"value":1', '.5}'), id='object-int-field'),
+        pytest.param(_NullableIntField, ('{"value":1', '.5}'), id='nullable-object-int-field'),
         pytest.param(_DuplicateIntField, ('{"a":0,"b":"x","a":1', '.5}'), id='duplicate-key'),
     ],
 )
@@ -1334,12 +1481,9 @@ async def test_stream_output_defers_stale_integer_prefix(
     uses mocked SDK chunks.
 
     When a chunk boundary falls inside a number right after an integral prefix (`1`) and the
-    completed value is non-integral (`1.5`), the partial parse (e.g. `{"response": 1`) used to be
-    emitted as a stale `1`. The completed `1.5` then fails `integer` validation, so nothing replaced
-    the stale args and the run silently returned `1`, a value the model never produced. The emission
-    must instead be deferred until the number is complete, so the invalid `1.5` reaches the
-    output-retry path rather than being silently truncated. As the issue notes, a top-level integer,
-    an integer array item, and an integer object field all share this hazard.
+    completed value is non-integral (`1.5`), the run must not return the prefix `1`, a value the
+    model never produced: the invalid `1.5` must reach the output-retry path. As the issue notes, a
+    top-level integer, an integer array item, and an integer object field all share this hazard.
     """
     stream = [text_chunk(json_chunks[0]), text_chunk(json_chunks[1], finish_reason='stop')]
     mock_client = MockMistralAI.create_stream_mock(stream)
@@ -1402,42 +1546,7 @@ async def test_stream_result_type_primitif_array(allow_model_requests: None):
     async with agent.run_stream('User prompt value') as result:
         assert not result.is_complete
         v = [c async for c in result.stream_output(debounce_by=None)]
-        assert v == snapshot(
-            [
-                [],
-                [''],
-                ['f'],
-                ['fi'],
-                ['fir'],
-                ['firs'],
-                ['first'],
-                ['first'],
-                ['first'],
-                ['first', ''],
-                ['first', 'O'],
-                ['first', 'On'],
-                ['first', 'One'],
-                ['first', 'One'],
-                ['first', 'One'],
-                ['first', 'One', ''],
-                ['first', 'One', 's'],
-                ['first', 'One', 'se'],
-                ['first', 'One', 'sec'],
-                ['first', 'One', 'seco'],
-                ['first', 'One', 'secon'],
-                ['first', 'One', 'second'],
-                ['first', 'One', 'second'],
-                ['first', 'One', 'second'],
-                ['first', 'One', 'second', ''],
-                ['first', 'One', 'second', 'T'],
-                ['first', 'One', 'second', 'Tw'],
-                ['first', 'One', 'second', 'Two'],
-                ['first', 'One', 'second', 'Two'],
-                ['first', 'One', 'second', 'Two'],
-                ['first', 'One', 'second', 'Two'],
-                ['first', 'One', 'second', 'Two'],
-            ]
-        )
+        assert v == snapshot([['first', 'One', 'second', 'Two']])
         assert result.is_complete
         assert result.usage.input_tokens == 35
         assert result.usage.output_tokens == 35
@@ -1516,34 +1625,7 @@ async def test_stream_result_type_basemodel_with_default_params(allow_model_requ
     async with agent.run_stream('User prompt value') as result:
         assert not result.is_complete
         v = [c async for c in result.stream_output(debounce_by=None)]
-        assert v == snapshot(
-            [
-                MyTypedBaseModel(first='', second=''),
-                MyTypedBaseModel(first='O', second=''),
-                MyTypedBaseModel(first='On', second=''),
-                MyTypedBaseModel(first='One', second=''),
-                MyTypedBaseModel(first='One', second=''),
-                MyTypedBaseModel(first='One', second=''),
-                MyTypedBaseModel(first='One', second=''),
-                MyTypedBaseModel(first='One', second=''),
-                MyTypedBaseModel(first='One', second=''),
-                MyTypedBaseModel(first='One', second=''),
-                MyTypedBaseModel(first='One', second=''),
-                MyTypedBaseModel(first='One', second=''),
-                MyTypedBaseModel(first='One', second=''),
-                MyTypedBaseModel(first='One', second=''),
-                MyTypedBaseModel(first='One', second=''),
-                MyTypedBaseModel(first='One', second=''),
-                MyTypedBaseModel(first='One', second=''),
-                MyTypedBaseModel(first='One', second=''),
-                MyTypedBaseModel(first='One', second='T'),
-                MyTypedBaseModel(first='One', second='Tw'),
-                MyTypedBaseModel(first='One', second='Two'),
-                MyTypedBaseModel(first='One', second='Two'),
-                MyTypedBaseModel(first='One', second='Two'),
-                MyTypedBaseModel(first='One', second='Two'),
-            ]
-        )
+        assert v == snapshot([MyTypedBaseModel(first='One', second='Two')])
         assert result.is_complete
         assert result.usage.input_tokens == 34
         assert result.usage.output_tokens == 34
@@ -1601,17 +1683,7 @@ async def test_stream_result_type_basemodel_with_required_params(allow_model_req
     async with agent.run_stream('User prompt value') as result:
         assert not result.is_complete
         v = [c async for c in result.stream_output(debounce_by=None)]
-        assert v == snapshot(
-            [
-                MyTypedBaseModel(first='One', second=''),
-                MyTypedBaseModel(first='One', second='T'),
-                MyTypedBaseModel(first='One', second='Tw'),
-                MyTypedBaseModel(first='One', second='Two'),
-                MyTypedBaseModel(first='One', second='Two'),
-                MyTypedBaseModel(first='One', second='Two'),
-                MyTypedBaseModel(first='One', second='Two'),
-            ]
-        )
+        assert v == snapshot([MyTypedBaseModel(first='One', second='Two')])
         assert result.is_complete
         assert result.usage.input_tokens == 34
         assert result.usage.output_tokens == 34
@@ -1955,9 +2027,7 @@ async def test_request_tool_call_with_result_type(allow_model_requests: None):
             ModelResponse(
                 parts=[
                     ToolCallPart(
-                        tool_name='final_result',
-                        args='{"lat": 51, "lng": 0}',
-                        tool_call_id='1',
+                        tool_name='final_result', args='{"lat": 51, "lng": 0}', tool_call_id='1', tool_kind='output'
                     )
                 ],
                 usage=RequestUsage(input_tokens=2, output_tokens=1),
@@ -1981,6 +2051,7 @@ async def test_request_tool_call_with_result_type(allow_model_requests: None):
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='1',
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -2105,7 +2176,9 @@ async def test_stream_tool_call_with_return_type(allow_model_requests: None):
                 conversation_id=IsStr(),
             ),
             ModelResponse(
-                parts=[ToolCallPart(tool_name='final_result', args='{"won": true}', tool_call_id='1')],
+                parts=[
+                    ToolCallPart(tool_name='final_result', args='{"won": true}', tool_call_id='1', tool_kind='output')
+                ],
                 usage=RequestUsage(input_tokens=2, output_tokens=2),
                 model_name='gpt-4',
                 model_id='mistral:mistral-large-latest',
@@ -2127,6 +2200,7 @@ async def test_stream_tool_call_with_return_type(allow_model_requests: None):
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='1',
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -2656,173 +2730,6 @@ def test_generate_user_output_format_multiple(mistral_api_key: str):
     m = MistralModel('', json_mode_schema_prompt='{schema}', provider=MistralProvider(api_key=mistral_api_key))
     result = m._generate_user_output_format([schema, schema])  # pyright: ignore[reportPrivateUsage]
     assert result.content == "[{'prop_anyOf': 'Optional[str]'}, {'prop_anyOf': 'Optional[str]'}]"
-
-
-@pytest.mark.parametrize(
-    'desc, schema, data, expected',
-    [
-        (
-            'Missing required parameter',
-            {
-                'required': ['name', 'age'],
-                'properties': {
-                    'name': {'type': 'string'},
-                    'age': {'type': 'integer'},
-                },
-            },
-            {'name': 'Alice'},  # Missing "age"
-            False,
-        ),
-        (
-            'Type mismatch (expected string, got int)',
-            {'required': ['name'], 'properties': {'name': {'type': 'string'}}},
-            {'name': 123},  # Should be a string, got int
-            False,
-        ),
-        (
-            'Array parameter check (param not a list)',
-            {'required': ['tags'], 'properties': {'tags': {'type': 'array', 'items': {'type': 'string'}}}},
-            {'tags': 'not a list'},  # Not a list
-            False,
-        ),
-        (
-            'Array item type mismatch',
-            {'required': ['tags'], 'properties': {'tags': {'type': 'array', 'items': {'type': 'string'}}}},
-            {'tags': ['ok', 123, 'still ok']},  # One item is int, not str
-            False,
-        ),
-        (
-            'Nested object fails',
-            {
-                'required': ['user'],
-                'properties': {
-                    'user': {
-                        'type': 'object',
-                        'required': ['id', 'profile'],
-                        'properties': {
-                            'id': {'type': 'integer'},
-                            'profile': {
-                                'type': 'object',
-                                'required': ['address'],
-                                'properties': {'address': {'type': 'string'}},
-                            },
-                        },
-                    }
-                },
-            },
-            {'user': {'id': 101, 'profile': {}}},  # Missing "address" in the nested profile
-            False,
-        ),
-        (
-            'All requirements met (success)',
-            {
-                'required': ['name', 'age', 'tags', 'user'],
-                'properties': {
-                    'name': {'type': 'string'},
-                    'age': {'type': 'integer'},
-                    'tags': {'type': 'array', 'items': {'type': 'string'}},
-                    'user': {
-                        'type': 'object',
-                        'required': ['id', 'profile'],
-                        'properties': {
-                            'id': {'type': 'integer'},
-                            'profile': {
-                                'type': 'object',
-                                'required': ['address'],
-                                'properties': {'address': {'type': 'string'}},
-                            },
-                        },
-                    },
-                },
-            },
-            {
-                'name': 'Alice',
-                'age': 30,
-                'tags': ['tag1', 'tag2'],
-                'user': {'id': 101, 'profile': {'address': '123 Street'}},
-            },
-            True,
-        ),
-        (
-            'Number accepts integer',
-            {'required': ['value'], 'properties': {'value': {'type': 'number'}}},
-            {'value': 20},
-            True,
-        ),
-        (
-            'Number accepts float',
-            {'required': ['value'], 'properties': {'value': {'type': 'number'}}},
-            {'value': 20.5},
-            True,
-        ),
-        (
-            'Number rejects boolean',
-            {'required': ['value'], 'properties': {'value': {'type': 'number'}}},
-            {'value': True},
-            False,
-        ),
-        (
-            'Integer accepts float with zero fractional part',
-            {'required': ['value'], 'properties': {'value': {'type': 'integer'}}},
-            {'value': 1.0},
-            True,
-        ),
-        (
-            'Integer rejects float with fractional part',
-            {'required': ['value'], 'properties': {'value': {'type': 'integer'}}},
-            {'value': 1.5},
-            False,
-        ),
-        (
-            'Integer rejects boolean',
-            {'required': ['value'], 'properties': {'value': {'type': 'integer'}}},
-            {'value': True},
-            False,
-        ),
-        (
-            'Boolean accepts booleans',
-            {
-                'required': ['true_value', 'false_value'],
-                'properties': {
-                    'true_value': {'type': 'boolean'},
-                    'false_value': {'type': 'boolean'},
-                },
-            },
-            {'true_value': True, 'false_value': False},
-            True,
-        ),
-        (
-            'Boolean rejects integer',
-            {'required': ['value'], 'properties': {'value': {'type': 'boolean'}}},
-            {'value': 1},
-            False,
-        ),
-        (
-            'Nested number accepts integer',
-            {
-                'required': ['outer'],
-                'properties': {
-                    'outer': {
-                        'type': 'object',
-                        'required': ['inner'],
-                        'properties': {'inner': {'type': 'number'}},
-                    }
-                },
-            },
-            {'outer': {'inner': 20}},
-            True,
-        ),
-        (
-            'Array of number accepts integers',
-            {'required': ['values'], 'properties': {'values': {'type': 'array', 'items': {'type': 'number'}}}},
-            {'values': [1, 2, 3]},
-            True,
-        ),
-    ],
-)
-def test_validate_required_json_schema(desc: str, schema: dict[str, Any], data: dict[str, Any], expected: bool) -> None:
-    result = MistralStreamedResponse._validate_required_json_schema(data, schema)  # pyright: ignore[reportPrivateUsage]
-    assert result == expected, f'{desc} — expected {expected}, got {result}'
 
 
 @pytest.mark.vcr()
@@ -4464,3 +4371,61 @@ async def test_mistral_tool_result_tags_name_the_rewritten_tool_call_id(
     assert tags == [
         f'<pyai:tool_result tool_name="get_image" tool_call_id="2pESUE4jw" file_id="{image_content.identifier}">'
     ]
+
+
+async def test_empty_choices_raise_model_empty_response_error(allow_model_requests: None):
+    """A completion without choices is a model error, so `FallbackModel` falls back on it, rather than an `AssertionError`.
+
+    Mocked because no provider returns a completion without choices on demand.
+    """
+    response = completion_message(MistralAssistantMessage(content='unused'))
+    response.choices = []
+    model = MistralModel(
+        'mistral-large-latest', provider=MistralProvider(mistral_client=MockMistralAI.create_mock(response))
+    )
+
+    with pytest.raises(ModelEmptyResponseError, match='Empty response from mistral: no choices') as exc_info:
+        await Agent(model).run('hello')
+    assert exc_info.value.model_name == 'mistral-large-latest'
+    assert exc_info.value.body == snapshot(
+        {
+            'id': '123',
+            'object': 'chat.completion',
+            'model': 'mistral-large-123',
+            'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 1},
+            'created': 1704067200,
+            'choices': [],
+        }
+    )
+
+
+async def test_choice_without_message_raises_model_empty_response_error(allow_model_requests: None):
+    """Mocked because no provider returns a choice without a message on demand."""
+    response = completion_message(MistralAssistantMessage(content='unused'))
+    response.choices[0].message = None
+    model = MistralModel(
+        'mistral-large-latest', provider=MistralProvider(mistral_client=MockMistralAI.create_mock(response))
+    )
+
+    with pytest.raises(ModelEmptyResponseError, match='Unexpected empty response message from Mistral') as exc_info:
+        await Agent(model).run('hello')
+    assert exc_info.value.body == snapshot(
+        {
+            'id': '123',
+            'object': 'chat.completion',
+            'model': 'mistral-large-123',
+            'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 1},
+            'created': 1704067200,
+            'choices': [{'index': 0, 'finish_reason': 'stop'}],
+        }
+    )
+
+
+async def test_empty_stream_raises_model_empty_response_error(allow_model_requests: None):
+    """Mocked because no provider sends an empty stream on demand."""
+    mock_client = MockMistralAI.create_stream_mock([[]])
+    model = MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=mock_client))
+
+    with pytest.raises(ModelEmptyResponseError, match='Streamed response ended without content or tool calls'):
+        async with Agent(model).run_stream('hello'):
+            pass

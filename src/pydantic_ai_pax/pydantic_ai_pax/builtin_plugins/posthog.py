@@ -10,7 +10,7 @@ the next turn, and a deleted key fails the run instead of connecting without it.
 The non-secret options live in the plugin's settings and are edited in the menu that `/plugins configure posthog`
 opens, or the web UI's plugins panel. The plugin always builds its own FastMCP client: harness `PostHog`'s `auth` connects only to the US endpoint
 and `auth='oauth'` keeps browser tokens in memory with a 5-second connect timeout, so the region, the project and
-organization pins, and keyring-backed sign-in all need a client of CLAI's own.
+organization pins, and keyring-backed sign-in all need a client of Pax's own.
 
 The browser sign-in runs only from the settings menu or `/posthog login`, never while loading or in a prompt; see
 `pydantic_ai_pax.plugins.sign_in`.
@@ -47,7 +47,6 @@ from pydantic_ai_pax.plugins.sign_in import (
     status as sign_in_status,
     warn_if_signed_out,
 )
-from pydantic_ai_pax.runtime.session import WorkspacelessCapability
 from pydantic_ai_pax.ui.menus.field_menu import first_error
 from pydantic_ai_pax.ui.rendering import theme
 
@@ -182,7 +181,7 @@ class PostHogPlugin(Plugin[PostHogSettings]):
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         if self.settings.auth == 'browser':
-            return (WorkspacelessCapability[None](self.for_run),)
+            return (self.for_run,)
         return (
             PostHog[None](
                 defer_loading=True,
@@ -353,7 +352,7 @@ _ROWS = (
         label='Server mode',
         description=(
             'cli wraps every PostHog tool in one `posthog` tool the agent drives with commands; tools registers each '
-            'one separately. auto lets the server choose, which is cli for CLAI.'
+            'one separately. auto lets the server choose, which is cli for Pax.'
         ),
         default='auto',
         choices=('auto', 'cli', 'tools'),

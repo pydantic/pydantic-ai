@@ -20,7 +20,6 @@ from pydantic_ai_pax.config.credential_store import delete_credentials, load_cod
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
-from pydantic_ai_pax.runtime.session import WorkspacelessCapability
 from pydantic_ai_pax.ui.rendering import theme
 
 TOKEN_LABEL = 'GOOGLE_ACCESS_TOKEN'
@@ -42,7 +41,7 @@ class GoogleWorkspaceSettings(BaseModel):
         description='Workspace products to connect; the token must carry their scopes.',
     )
     read_only: bool = Field(
-        default=True, description='Keep only the tools Google marks as read-only; CLAI runs tools without approval.'
+        default=True, description='Keep only the tools Google marks as read-only; Pax runs tools without approval.'
     )
     include_instructions: bool = Field(
         default=True, description="Pass the Google servers' own instructions to the agent."
@@ -139,7 +138,7 @@ class SettingsSource(Generic[DepsT]):
                 default='true',
                 choices=_BOOLEAN,
                 allow_custom=False,
-                description='Keep only the tools Google marks as read-only. CLAI runs tools without asking, so '
+                description='Keep only the tools Google marks as read-only. Pax runs tools without asking, so '
                 'false lets the agent send, change, and delete.',
             ),
             FieldRow(
@@ -238,7 +237,7 @@ class GoogleWorkspacePlugin(Plugin[GoogleWorkspaceSettings, DepsT]):
                 include_instructions=settings.include_instructions,
             )
 
-        return (WorkspacelessCapability[DepsT](workspace),)
+        return (workspace,)
 
     def get_commands(self) -> Sequence[Command]:
         return (

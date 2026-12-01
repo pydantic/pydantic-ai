@@ -1,7 +1,7 @@
 """Open this session in your browser: a local web UI with streaming chat, tool cards, and a sessions sidebar.
 
 The built-in `web` plugin, off by default. `/web` starts the server and opens the browser; `pax --web`
-starts CLAI with only the browser to drive it. The terminal and the browser drive the same session.
+starts Pax with only the browser to drive it. The terminal and the browser drive the same session.
 """
 
 import html
@@ -93,8 +93,11 @@ class WebPlugin(Plugin[WebSettings]):
         """This launch's port, replacing the saved one, as `pax --web --port` sets it."""
         self.listen: str | None = None
         """This launch's address, replacing the saved one: loopback for a launcher's `pax --web --token-file`."""
+        # The composer it asks in follows the session asking, as the host does; the picker is the loading session's.
         terminal = (
-            TerminalAnswerer(full_screen=host.full_screen, console=host.console) if host.console.is_terminal else None
+            TerminalAnswerer(full_screen=host.full_screen, console=host.console, composer=host.ask_in_composer)
+            if host.console.is_terminal
+            else None
         )
         self.service = WebService(host=host, terminal=terminal)
         self.server: WebServer | None = None
@@ -140,7 +143,7 @@ class WebPlugin(Plugin[WebSettings]):
             if self.url is None:
                 return 'The web UI is not running.'
             if not self.host.console.is_terminal:
-                raise ValueError('The browser is the only way to drive this CLAI. Press Ctrl-C where it runs to quit.')
+                raise ValueError('The browser is the only way to drive this Pax. Press Ctrl+C where it runs to quit.')
             await self.stop()
             return 'Web UI stopped.'
         if args == ['status']:
@@ -214,10 +217,10 @@ def _launch_page(url: str) -> Path:
 
     It is written through the descriptor `mkstemp` opened, never reopened by path, so it stays private.
     """
-    descriptor, name = tempfile.mkstemp(prefix='clai2-web-', suffix='.html')
+    descriptor, name = tempfile.mkstemp(prefix='pax-web-', suffix='.html')
     with os.fdopen(descriptor, 'w', encoding='utf-8') as file:
         file.write(
             f'<!doctype html><meta http-equiv="refresh" content="0;url={html.escape(url)}">'
-            f'<a href="{html.escape(url)}">Open CLAI</a>'
+            f'<a href="{html.escape(url)}">Open Pax</a>'
         )
     return Path(name)
