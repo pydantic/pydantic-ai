@@ -1184,6 +1184,7 @@ async def write_summary(
             f'{ctx.model.model_name!r}, which cannot produce text. Set `model=` on SummarizingCompaction '
             'to a language model to summarize with.'
         )
+    effective_settings = _effective_model_settings(summarizer, ctx)
     # `isinstance` narrows the generic `Model` to `Model[Unknown]`; `cast` recovers
     # `Model[Any]`, mirroring core's own `reinject_system_prompt` idiom.
     agent: Agent[None, str] = Agent(
@@ -1192,13 +1193,13 @@ async def write_summary(
         deps_type=type(None),
         output_type=TextOutput(_non_empty_summary),
         instructions=summarizer.instructions,
-        model_settings=summarizer.model_settings,
+        model_settings=effective_settings,
         capabilities=list(summarizer.summarization_capabilities),
         retries=summarizer.retries,
     )
     requests = _SummaryRequests(
         summarizer,
-        _summary_input_budget(summarizer, model),
+        _summary_input_budget(summarizer, model, effective_settings),
         messages,
         skip_previous_summary=previous_summary is not None,
     )
@@ -1242,8 +1243,25 @@ def record_summary_calls(written: WrittenSummary | str) -> None:
         record_span_attributes({'compaction.summary_calls': written.summary_calls})
 
 
+def _effective_model_settings(
+    summarizer: SummarizingCompaction[AgentDepsT], ctx: RunContext[AgentDepsT]
+) -> ModelSettings | None:
+    """Resolve model settings for the summary agent.
+
+    When the summarizer uses the parent run's model (`summarizer.model is None`), inherit the
+    parent run's `ctx.model_settings` (such as `openai_store=False`) with explicit
+    `summarizer.model_settings` taking precedence. When a distinct `summarizer.model` is
+    configured, use only `summarizer.model_settings` so provider-specific parent settings do not
+    leak across models.
+    """
+    inherited = ctx.model_settings if summarizer.model is None else None
+    return merge_model_settings(inherited, summarizer.model_settings)
+
+
 def _summary_input_budget(
-    summarizer: SummarizingCompaction[AgentDepsT], model: Model | AbstractModel | str
+    summarizer: SummarizingCompaction[AgentDepsT],
+    model: Model | AbstractModel | str,
+    model_settings: ModelSettings | None = None,
 ) -> int | None:
     """The tokens a summary request's prompt can take in the summarizer's context window, or `None` when it isn't known.
 
@@ -1255,7 +1273,8 @@ def _summary_input_budget(
     window = resolve_context_window(model)
     if window is None:
         return None
-    settings = merge_model_settings(model.settings if isinstance(model, Model) else None, summarizer.model_settings)
+    effective = model_settings if model_settings is not None else summarizer.model_settings
+    settings = merge_model_settings(model.settings if isinstance(model, Model) else None, effective)
     reserve = (settings or {}).get('max_tokens') or min(default_reserve, window // 4)
     return window - reserve - estimate_text_tokens(summarizer.instructions, summarizer.tokenizer)
 
