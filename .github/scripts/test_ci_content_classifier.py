@@ -733,7 +733,7 @@ def test_latest_versions_canary_runs_on_tags_without_gating_any_job():
         assert 'latest-versions-canary' not in ([needs] if isinstance(needs, str) else needs), name
 
 
-def test_only_tag_jobs_run_setup_uv_without_the_retry():
+def test_only_tag_jobs_of_ci_run_setup_uv_without_the_retry():
     direct = {
         (path.name, name)
         for path in (WORKFLOW, WORKFLOW.with_name('clai2-web.yml'))
