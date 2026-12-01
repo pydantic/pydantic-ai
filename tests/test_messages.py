@@ -1,6 +1,8 @@
 import gc
+import importlib
 import inspect
 import json
+import mimetypes
 import os
 import re
 import subprocess
@@ -715,6 +717,69 @@ def test_url_with_query_parameters() -> None:
     video_url = VideoUrl('https://example.com/video.mp4?query=param')
     assert video_url.media_type == 'video/mp4'
     assert video_url.format == 'mp4'
+
+
+@pytest.mark.parametrize(
+    'extension,media_type',
+    [
+        ('pdf', 'application/pdf'),
+        ('png', 'image/png'),
+        ('jpg', 'image/jpeg'),
+        ('webp', 'image/webp'),
+        ('heic', 'image/heic'),
+        ('avif', 'image/avif'),
+        ('mp3', 'audio/mpeg'),
+        ('wav', 'audio/wav'),
+        ('mp4', 'video/mp4'),
+        ('mov', 'video/quicktime'),
+        ('webm', 'video/webm'),
+        ('mkv', 'video/x-matroska'),
+        ('docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'),
+        ('xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'),
+        ('pptx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'),
+        ('md', 'text/markdown'),
+        ('csv', 'text/csv'),
+        ('html', 'text/html'),
+        ('py', 'text/x-python'),
+        ('ts', 'text/x-typescript'),
+        ('rs', 'text/x-rust'),
+        ('go', 'text/x-go'),
+        ('java', 'text/x-java'),
+        ('jsonl', 'application/jsonl'),
+        ('log', 'text/plain'),
+    ],
+)
+def test_media_type_inference_from_fixed_table(extension: str, media_type: str):
+    assert DocumentUrl(f'https://example.com/a/file.{extension.upper()}?x=1#frag').media_type == media_type
+    assert UploadedFile(file_id=f'gs://bucket/file.{extension}', provider_name='google-gla').media_type == media_type
+
+
+def test_media_type_inference_does_not_read_host_mime_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    host_file = tmp_path / 'mime.types'
+    host_file.write_text('application/x-host-only hostonly\nimage/png png\n')
+    monkeypatch.setattr(mimetypes, 'knownfiles', [str(host_file)])
+    media_types_module = importlib.import_module('pydantic_ai._media_types')
+    try:
+        importlib.reload(media_types_module)
+        assert media_types_module.guess_media_type('https://example.com/file.hostonly') is None
+        assert media_types_module.guess_media_type('file.png') == 'image/png'
+    finally:
+        monkeypatch.undo()
+        importlib.reload(media_types_module)
+    with pytest.raises(ValueError, match='Could not infer media type from document URL'):
+        DocumentUrl('https://example.com/file.hostonly').media_type
+
+
+def test_media_type_table_shape():
+    from pydantic_ai._media_types import EXTENSION_MEDIA_TYPES, MEDIA_TYPE_EXTENSIONS
+
+    for table in (EXTENSION_MEDIA_TYPES, MEDIA_TYPE_EXTENSIONS):
+        assert list(table) == sorted(table)
+    assert all(extension == extension.lower() and extension.startswith('.') for extension in EXTENSION_MEDIA_TYPES)
+    assert all(media_type == media_type.lower() and '/' in media_type for media_type in EXTENSION_MEDIA_TYPES.values())
+    assert all(extension.startswith('.') for extension in MEDIA_TYPE_EXTENSIONS.values())
+    assert set(EXTENSION_MEDIA_TYPES.values()) <= set(MEDIA_TYPE_EXTENSIONS)
+    assert all(media_type == media_type.lower() for media_type in MEDIA_TYPE_EXTENSIONS)
 
 
 def test_thinking_part_delta_apply_to_thinking_part_delta():
