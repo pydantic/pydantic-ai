@@ -367,6 +367,9 @@ navigation:
         slug: "harness"
         aliases:
           - "harness/overview"
+      - page: "Harness Examples"
+        path: "harness/examples.md"
+        slug: "harness/examples"
       - section: "Harnesses"
         slug: ""
         contents:
@@ -769,9 +772,6 @@ navigation:
           - page: "Process Event Stream"
             path: "capabilities/process-event-stream.md"
             slug: "capabilities/process-event-stream"
-      - page: "Harness Examples"
-        path: "harness/examples.md"
-        slug: "harness/examples"
       - page: "Third-Party Capabilities"
         path: "capabilities/third-party.md"
         slug: "capabilities/third-party"
