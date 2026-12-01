@@ -1990,6 +1990,10 @@ def test_naming_a_type_does_not_change_it():
     assert repr(resolved) == repr(plain)
 
 
+# No agent run reaches most of the cases below: code mode and the other in-repo callers pass the returned set straight
+# on, so only direct calls render with another set, or after another resolve.
+
+
 def _first_line(rendered: str) -> str:
     return rendered.splitlines()[0]
 
@@ -2023,7 +2027,7 @@ def test_hand_built_set_prefixes_a_definition_with_the_owner_name():
 
 def test_set_derived_from_the_returned_one_prefixes_with_the_function_name():
     a, names = _resolved_user_signature()
-    for derived in (frozenset(names), names | {'Item'}):
+    for derived in (frozenset(names), type(names)(names), names | {'Item'}):
         rendered = a.render('...', name='x', conflicting_type_names=derived)
         assert _first_line(rendered) == 'def x(*, user: x_User) -> Any:'
 

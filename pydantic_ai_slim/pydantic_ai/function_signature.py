@@ -23,9 +23,10 @@ __all__ = (
 import keyword
 import re
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Literal, TypeAlias, assert_never, cast
 
 # Set during rendering and consulted by `TypeSignature.display_name`. A type uses the name `get_conflicting_type_names`
@@ -271,13 +272,14 @@ class TypeSignature:
 
 # New names by the `id` of the type they're for. The type is kept next to its name because a copy of the mapping still
 # has the original types' ids, which can belong to other types by then.
-_RenamedTypes: TypeAlias = dict[int, tuple[TypeSignature, str]]
+_RenamedTypes: TypeAlias = Mapping[int, tuple[TypeSignature, str]]
 
 
 class _ResolvedTypeNames(frozenset[str]):
     """The set `get_conflicting_type_names` returns, with the name it gave each type it renamed."""
 
-    renamed: _RenamedTypes
+    renamed: _RenamedTypes = MappingProxyType({})
+    """Empty for a set built by calling this type, like `type(names)(names)`, which carries no new names."""
 
 
 def _renamed_types(conflicting_type_names: frozenset[str]) -> _RenamedTypes:
@@ -486,8 +488,7 @@ class FunctionSignature:
 
         # Names that stay are taken before any is generated, so a generated name can't take a real one.
         used = counts.keys() - conflicting
-        resolved_names = _ResolvedTypeNames(conflicting)
-        resolved_names.renamed = {}
+        renamed: dict[int, tuple[TypeSignature, str]] = {}
         for type_sig in types:
             if type_sig.name in conflicting:
                 base = resolved = f'{owners[id(type_sig)]}_{type_sig.name}'
@@ -495,7 +496,10 @@ class FunctionSignature:
                 while resolved in used:
                     resolved, suffix = f'{base}_{suffix}', suffix + 1
                 used.add(resolved)
-                resolved_names.renamed[id(type_sig)] = (type_sig, resolved)
+                renamed[id(type_sig)] = (type_sig, resolved)
+
+        resolved_names = _ResolvedTypeNames(conflicting)
+        resolved_names.renamed = renamed
         return resolved_names
 
     @staticmethod
