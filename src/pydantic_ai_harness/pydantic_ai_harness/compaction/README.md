@@ -1030,8 +1030,8 @@ Under Temporal, a failed summary currently arrives as `ActivityError` wrapping a
 `ApplicationError`, so it still propagates
 ([#12291](https://github.com/pydantic/pydantic-ai/issues/12291)). Under AWS Lambda and Azure
 Durable Task, it reaches the run as the engine's own error type too, so it propagates rather than
-being skipped ([#13318](https://github.com/pydantic/pydantic-ai/issues/13318)). DBOS and Prefect
-re-raise it with its type, so the attempt is skipped there.
+being skipped ([#13318](https://github.com/pydantic/pydantic-ai/issues/13318)). DBOS, Prefect,
+Absurd and pgtask re-raise it with its type, so the attempt is skipped there.
 
 ## A summary that isn't smaller
 
