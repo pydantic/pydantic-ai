@@ -25,7 +25,6 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCall
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai_harness.absurd import AbsurdDurability, fail_external_event, resolve_external_event
-from pydantic_ai_harness.absurd._external_events import _EVENT_PREFIX  # pyright: ignore[reportPrivateUsage]
 
 from ._task import checkpoints, reenter_running_task, running_task_context, wake_sleeping_task
 
@@ -214,7 +213,7 @@ async def test_an_event_not_emitted_by_resolve_external_event_fails_the_wait(abs
     event_key = records.tokens[0].rpartition(':')[2]
 
     # The `DeferredToolResults` JSON emitted directly, without the envelope `resolve_external_event` adds.
-    await absurd.emit_event(f'{_EVENT_PREFIX}{event_key}', {'approvals': {'call-1': True}})
+    await absurd.emit_event(f'pydantic_ai__external_event:{event_key}', {'approvals': {'call-1': True}})
     async with wake_sleeping_task(absurd, task_id, datetime.now(UTC)):
         result = await agent.run('delete a.txt')
 
