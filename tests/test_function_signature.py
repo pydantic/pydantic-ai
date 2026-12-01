@@ -1980,7 +1980,7 @@ def c(*, item: c_Item) -> Any:
 """)
 
 
-def test_resolved_name_is_not_part_of_the_type():
+def test_naming_a_type_does_not_change_it():
     """Comparing or printing a type gives the same result before and after it is named."""
     signatures = [_signature('a', user=USER_WITH_NAME), _signature('b', user=USER_WITH_ID)]
     resolved = signatures[0].referenced_types[0]
@@ -2023,9 +2023,16 @@ def test_hand_built_set_prefixes_a_definition_with_the_owner_name():
 
 def test_set_derived_from_the_returned_one_prefixes_with_the_function_name():
     a, names = _resolved_user_signature()
-    for derived in (frozenset(names), names | {'Item'}, deepcopy(names)):
+    for derived in (frozenset(names), names | {'Item'}):
         rendered = a.render('...', name='x', conflicting_type_names=derived)
         assert _first_line(rendered) == 'def x(*, user: x_User) -> Any:'
+
+
+def test_deep_copy_of_the_returned_set_does_not_name_the_original_types():
+    """Its names belong to the copied types, though it finds them by the `id`s of the originals."""
+    a, names = _resolved_user_signature()
+    rendered = a.render('...', name='x', conflicting_type_names=deepcopy(names))
+    assert _first_line(rendered) == 'def x(*, user: x_User) -> Any:'
 
 
 def test_set_of_another_catalog_does_not_rename_types():
