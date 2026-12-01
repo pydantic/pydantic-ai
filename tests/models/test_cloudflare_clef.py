@@ -309,6 +309,13 @@ async def test_answer_names_must_match(question_name: str):
         await captured.model.decide(DecisionRequest(state='state', questions={question_name: NoulQuestion()}), {})
 
 
+async def test_answer_must_fit_its_question():
+    choice = {'type': 'choice', 'choice': 'yes', 'probabilities': {'yes': 1.0}, 'confidence': 1.0}
+    captured = mock_model(response_body({'q': choice}))
+    with pytest.raises(UnexpectedModelBehavior, match="answer 'q' does not match its question"):
+        await captured.model.decide(DecisionRequest(state='state', questions={'q': NoulQuestion()}), {})
+
+
 @pytest.mark.parametrize('alias', ['', 'bad key', 'évidence', 'q' * 101])
 async def test_field_aliases_are_mapped_to_safe_question_ids(alias: str):
     class AliasedOutput(BaseModel):
