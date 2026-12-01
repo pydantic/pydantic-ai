@@ -27,6 +27,7 @@ CURATED = {
     'ask_user',
     'repo_context',
     'compaction',
+    'current_time',
     'refinement',
     'system_one',
     'persistence',
