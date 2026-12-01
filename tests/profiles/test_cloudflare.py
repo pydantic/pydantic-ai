@@ -74,3 +74,8 @@ def test_explicit_future_decision_model():
     inferred = infer_model_profile('cloudflare-decisions:@cf/cloudflare/clef-future')
     assert inferred.get('supports_tools') is True
     assert inferred.get('supports_text_output') is False
+    for profile in (model.profile, inferred):
+        # The chat branch of the provider profile must not leak in: its schema transformer drops the `title`
+        # a decision route is labeled by, and its special-token route rewrites text the model judges.
+        assert profile.get('json_schema_transformer') is None
+        assert profile.get('may_tokenize_special_tokens_in_content') is not True

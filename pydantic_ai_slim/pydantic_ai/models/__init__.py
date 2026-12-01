@@ -3820,8 +3820,11 @@ def infer_model_profile(model: str) -> ModelProfile:
     except (ValueError, UserError):
         return DEFAULT_PROFILE
     if provider == 'cloudflare-decisions':
-        # `CloudflareProvider` profiles an unknown model ID as a chat model, as `CloudflareClefModel` corrects.
-        provider_profile = merge_profile(provider_profile, decision_model_profile(model_name))
+        from ..profiles.cloudflare import cloudflare_clef_model_profile
+
+        # `CloudflareProvider` profiles an unlisted model ID as a chat model, so this matches
+        # `CloudflareClefModel._provider_model_profile`.
+        provider_profile = cloudflare_clef_model_profile(model_name)
     profile = provider_profile or DEFAULT_PROFILE
 
     if 'context_window' not in (provider_profile or {}):

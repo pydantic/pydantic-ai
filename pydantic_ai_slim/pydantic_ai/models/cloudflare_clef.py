@@ -10,8 +10,8 @@ from pydantic import TypeAdapter, ValidationError
 
 from .._http import to_httpx2_timeout
 from ..exceptions import UnexpectedModelBehavior, UserError
-from ..profiles import ModelProfile, ModelProfileSpec, merge_profile
-from ..profiles.decision import decision_model_profile
+from ..profiles import ModelProfile, ModelProfileSpec
+from ..profiles.cloudflare import cloudflare_clef_model_profile
 from ..providers import Provider
 from ..providers._cloudflare_http import send_request
 from ..providers.cloudflare import CloudflareProvider
@@ -102,14 +102,15 @@ class CloudflareClefModel(DecisionModel[httpx2.AsyncClient]):
     def system(self) -> str:
         """The system / model provider: `'cloudflare-decisions'`, whatever the provider is called.
 
-        The Clef endpoint shares the account's Workers AI URL with the chat models, so this name tells a decision
-        response apart from a chat response.
+        It makes the model ID `cloudflare-decisions:<model name>`, which resolves back to this class, and keeps a
+        [`CloudflareChatModel`][pydantic_ai.models.cloudflare.CloudflareChatModel] continuing the conversation from
+        taking a decision response for one of its own.
         """
         return 'cloudflare-decisions'
 
     def _provider_model_profile(self) -> ModelProfile:
-        # The provider profiles an unknown model ID as a chat model, which this endpoint is not.
-        return merge_profile(super()._provider_model_profile(), decision_model_profile(self.model_name))
+        # `CloudflareProvider` profiles an unlisted model ID as a chat model, which this endpoint is not.
+        return cloudflare_clef_model_profile(self.model_name)
 
     async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
         """Send one request to the account's Workers AI run endpoint."""
