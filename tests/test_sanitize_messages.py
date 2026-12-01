@@ -981,7 +981,7 @@ POLICY: dict[type, Fields | Dropped] = {
         typed_call: Fields({'tool_name': _KIND, 'args': _CONVERSATION, 'tool_kind': _KIND})
         for typed_call in (ToolSearchCallPart, LoadCapabilityCallPart, NativeToolSearchCallPart)
     },
-    ToolReturnPart: Fields({'retry': _CONVERSATION, 'part_kind': _KIND}),
+    ToolReturnPart: Fields({'retry': _CONVERSATION, 'complete': _CONVERSATION, 'part_kind': _KIND}),
     NativeToolReturnPart: Fields(
         {'provider_name': _CONVERSATION, 'provider_details': _CONVERSATION, 'part_kind': _KIND}
     ),
@@ -1339,6 +1339,7 @@ _SURVIVAL_HISTORY: list[ModelMessage] = [
                 timestamp=_T,
                 outcome='failed',
                 retry=RetryInfo('model_retry', attempt=1, max_retries=3),
+                complete=False,
             ),
             ToolSearchReturnPart(content={'discovered_tools': []}, tool_call_id='call-2', timestamp=_T),
             LoadCapabilityReturnPart('call-3', content={'message': 'Loaded.'}, timestamp=_T),

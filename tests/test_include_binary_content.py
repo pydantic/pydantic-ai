@@ -293,6 +293,7 @@ CASES = [
                 'return_value': REDACTED_IMAGE_PART,
                 'content': ['here it is', REDACTED_IMAGE_PART],
                 'metadata': {'img': REDACTED_IMAGE_PART},
+                'complete': None,
                 'tools': None,
                 'kind': 'tool-return',
             }
@@ -688,7 +689,7 @@ def test_redacted_shapes_keep_every_field_but_the_data() -> None:
     dumped = ModelMessagesTypeAdapter.dump_python([ModelRequest(parts=[UserPromptPart(content=[IMAGE])])], mode='json')
     assert set(dumped[0]['parts'][0]['content'][0]) == set(REDACTED_IMAGE) | {'data'}
 
-    assert {f.name for f in fields(ToolReturn)} == {'return_value', 'content', 'metadata', 'tools', 'kind'}
+    assert {f.name for f in fields(ToolReturn)} == {'return_value', 'content', 'metadata', 'complete', 'tools', 'kind'}
     # `validated_args` is dropped on purpose: the redacted shape leaves it out, as the
     # `deferred_requests_validated_args` case pins.
     assert {f.name for f in fields(DeferredToolRequests)} == {

@@ -1407,6 +1407,7 @@ def test_deferred_tool_events_serialization_roundtrip():
                         'return_value': {'result': 42},
                         'content': 'Done',
                         'metadata': {'foo': 'bar'},
+                        'complete': None,
                         'tools': None,
                         'kind': 'tool-return',
                         'content_file_digests': [],
