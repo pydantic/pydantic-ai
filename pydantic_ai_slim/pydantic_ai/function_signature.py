@@ -472,6 +472,9 @@ class FunctionSignature:
         A set derived from it, like `names | other` or `frozenset(names)`, carries no new names:
         rendering with one prefixes each type in it with the name of the function rendered.
 
+        Render before resolving any of these signatures again, among other signatures: that can
+        replace their types with identical ones this set has no names for.
+
         Use `collect_unique_referenced_types()` when rendering to emit each
         definition once.
         """
