@@ -1,5 +1,0 @@
-{
-  "against": "v2.77.0",
-  "reason": "Pre-V1 Pax migration (#15752): PROJECT_MCP_FILES includes .pax/mcp_servers.json, .clai/mcp_servers.json fallback, and .mcp.json.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15761"
-}

@@ -55,6 +55,12 @@ def _pop_env(name: str, legacy: str) -> str | None:
     return value if value is not None else fallback
 
 
+def _set_relaunch_env(name: str, legacy: str, value: str) -> None:
+    """Write both `name` and `legacy` so relaunching into an older build keeps the handoff too."""
+    os.environ[name] = value
+    os.environ[legacy] = value
+
+
 def _list_live_sessions() -> None:
     from pydantic_ai_pax.runtime.live_registry import ControlProtocolError, listing
     from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
@@ -416,7 +422,7 @@ def _relaunch(args: argparse.Namespace, relaunch: 'Relaunch', *, launched: 'Work
     )
     _remember_worktree(_hand_over_workspace(relaunch.workspace, launched))
     if relaunch.web is not None:
-        os.environ[_RELAUNCH_WEB] = f'{relaunch.web.port} {relaunch.web.token}'
+        _set_relaunch_env(_RELAUNCH_WEB, _LEGACY_RELAUNCH_WEB, f'{relaunch.web.port} {relaunch.web.token}')
     sys.stdout.flush()
     os.execv(relaunch.executable, argv)
 
@@ -430,7 +436,7 @@ def _hand_over_workspace(workspace: str | None, launched: 'Worktree | None') -> 
     """
     if workspace is None or workspace == str(Path.cwd().resolve()):
         return launched
-    os.environ[_RELAUNCH_WORKSPACE] = workspace
+    _set_relaunch_env(_RELAUNCH_WORKSPACE, _LEGACY_RELAUNCH_WORKSPACE, workspace)
     if launched is not None and Path(workspace).is_relative_to(launched.path):
         return launched
     _report_kept_worktree(launched)
@@ -673,8 +679,10 @@ def _remember_worktree(worktree: 'Worktree | None') -> None:
         return
     head = worktree.head
     # An older build takes the first word as the commit of a checkout it created; `reopened` never matches, so it asks.
-    os.environ[_RELAUNCH_WORKTREE] = (
-        f'{head} new-branch' if worktree.new_branch else head if worktree.created else f'reopened {head}'
+    _set_relaunch_env(
+        _RELAUNCH_WORKTREE,
+        _LEGACY_RELAUNCH_WORKTREE,
+        f'{head} new-branch' if worktree.new_branch else head if worktree.created else f'reopened {head}',
     )
 
 

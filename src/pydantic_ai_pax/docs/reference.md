@@ -490,7 +490,9 @@ not change output-validation or HTTP transport retries.
 A repository can pin settings for everyone who runs Pax inside it. Put a
 `.pax/settings.json` (or legacy `.clai/settings.json` fallback) next to the code; Pax looks for one in the launch
 directory and each parent, stopping at the first directory that contains
-`.git`, and uses the nearest file it finds. Nothing is loaded from above the
+`.git`, and uses the nearest file it finds. When both `.pax/settings.json` and
+`.clai/settings.json` exist in the same folder, `.pax/settings.json` wins and
+`.clai/settings.json` is ignored rather than merged. Nothing is loaded from above the
 repository.
 
 ```json

@@ -25,8 +25,8 @@ from pydantic_ai_pax.paths import config_dir
 PROJECT_MCP_FILE = Path('.pax') / 'mcp_servers.json'
 LEGACY_PROJECT_MCP_FILE = Path('.clai') / 'mcp_servers.json'
 CLAUDE_MCP_FILE = Path('.mcp.json')
-PROJECT_MCP_FILES = (PROJECT_MCP_FILE, LEGACY_PROJECT_MCP_FILE, CLAUDE_MCP_FILE)
-"""Project files in precedence order: `.pax/mcp_servers.json` (falling back to `.clai/mcp_servers.json`), then `.mcp.json`."""
+PROJECT_MCP_FILES = (PROJECT_MCP_FILE, CLAUDE_MCP_FILE)
+"""Project files in precedence order: when both define a name, the earlier file wins; `.pax/` falls back to `.clai/`."""
 TrustState = Literal['trusted', 'changed', 'untrusted']
 
 

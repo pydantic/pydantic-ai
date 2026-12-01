@@ -995,6 +995,7 @@ def test_cli_hands_the_web_ui_to_the_new_build(tmp_path: Path, monkeypatch: pyte
     ]
     assert WEB_TOKEN not in ' '.join(argv)
     assert os.environ['PAX_RELAUNCH_WEB'] == f'4321 {WEB_TOKEN}'
+    assert os.environ['CLAI_RELAUNCH_WEB'] == f'4321 {WEB_TOKEN}'
 
 
 def test_update_restarts_with_the_plugins_still_launched(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
