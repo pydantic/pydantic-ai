@@ -801,10 +801,10 @@ def check_engine_runtime_lock(lock: Path) -> list[Violation]:
         if not isinstance(run, str) or not run.strip():
             continue
         commands = shell_commands(run)
+        basenames = [[token.rpartition('/')[2] for token in command] for command in commands]
         installs = [
             index
-            for index, command in enumerate(commands)
-            for names in [[token.rpartition('/')[2] for token in command]]
+            for index, (command, names) in enumerate(zip(commands, basenames))
             if any(
                 'install' in command[i + 1 :]
                 and (PACKAGE_INSTALLER.fullmatch(name) or (name == 'tool' and 'uv' in names[:i]))

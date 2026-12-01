@@ -882,8 +882,8 @@ def test_engine_runtime_lock_fails_a_step_it_cannot_tokenize(tmp_path: Path, old
         pytest.param('bash tools.sh install', False, id='other-install'),
     ],
 )
-def test_engine_runtime_lock_counts_every_install_form(tmp_path: Path, command: str, installs: bool):
-    """A step before the locked install may not install a package, whichever installer it runs."""
+def test_engine_runtime_lock_counts_each_installer(tmp_path: Path, command: str, installs: bool):
+    """A pip, `uv pip`, `uv tool` or pipx install before the locked install fails the check."""
     lock = _write(
         tmp_path / 'w.lock.yml',
         _PUBLIC_ENGINE_LOCK.replace(
