@@ -9117,33 +9117,39 @@ def test_build_run_input_reports_remaining_errors_after_skipping() -> None:
     )
 
 
-def test_build_run_input_lone_surrogates_load_as_malformed_json() -> None:
-    """A `\\udce9` escape that skipping decodes into a lone surrogate loads like any other malformed JSON.
+def test_lone_surrogates_load_as_malformed_json() -> None:
+    """A tool call's args or a tool return holding a lone surrogate loads like any other malformed JSON.
 
-    Skipping re-reads the body with `json.loads`, which decodes the escape where the body parse would reject it.
-    The tool call's args fall back to the `INVALID_JSON` wrapper, and the claimed typed return stays a plain part.
+    `build_run_input` rejects a body holding a `\\udce9` escape, so a lone surrogate arrives only in a
+    `RunAgentInput` built in Python. The tool call's args fall back to the `INVALID_JSON` wrapper, and the claimed
+    typed return stays a plain part.
     """
     args = '{"id": "\udce9"}'
-    body = build_run_input_body(
-        {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
+    run_input = RunAgentInput.model_validate(
         {
-            'id': 'msg-2',
-            'role': 'assistant',
-            'toolCalls': [
+            'threadId': uuid_str(),
+            'runId': uuid_str(),
+            'state': {},
+            'messages': [
                 {
-                    'id': 'load-foobar',
-                    'type': 'function',
-                    'function': {'name': 'load_capability', 'arguments': args},
-                    'encryptedValue': '{"pydantic_ai": {"tool_kind": "capability-load"}}',
-                }
+                    'id': 'msg-1',
+                    'role': 'assistant',
+                    'toolCalls': [
+                        {
+                            'id': 'load-foobar',
+                            'type': 'function',
+                            'function': {'name': 'load_capability', 'arguments': args},
+                            'encryptedValue': '{"pydantic_ai": {"tool_kind": "capability-load"}}',
+                        }
+                    ],
+                },
+                {'id': 'msg-2', 'role': 'tool', 'toolCallId': 'load-foobar', 'content': 'caf\udce9'},
             ],
-        },
-        {'id': 'msg-3', 'role': 'tool', 'toolCallId': 'load-foobar', 'content': 'caf\udce9'},
+            'tools': [],
+            'context': [],
+            'forwardedProps': None,
+        }
     )
-    assert b'caf\\udce9' in body
-
-    with pytest.warns(UserWarning, match=r"does not support \(role='telepathy'\) was skipped"):
-        run_input = AGUIAdapter.build_run_input(body)
     loaded = AGUIAdapter.load_messages(run_input.messages)
 
     assert message_part(loaded, ToolCallPart).args_as_dict() == {'INVALID_JSON': args}
