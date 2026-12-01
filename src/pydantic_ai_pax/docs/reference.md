@@ -4206,8 +4206,10 @@ What it serves:
 - **The model** is `-m`, else `CLAI_MODEL`, else your saved `model`, as in `pax`. `--request-limit`,
   `--database`, and `-x` / `--plugin` work as in `pax` too. Model names resolve as in `pax`, including
   plugin-contributed model providers, `/model settings`, `chain:` fallback chains, and `openai-codex:` /
-  `github-copilot:` sign-ins saved with `/login`. With `--stock`, `/model settings` and `chain:` fallback
-  chains do not apply, and `pax acp --stock` stops at launch when the model is a chain.
+  `github-copilot:` sign-ins saved with `/login`. The model you launched with stays the session default,
+  and the session also offers your saved non-chain models through ACP's `model` config option. With
+  `--stock`, `/model settings`, `/keys`, plugin model providers, and `chain:` fallback chains do not
+  apply, and `pax acp --stock` stops at launch when the model is a chain.
 - **Each session works in the folder the client opens**: its file and shell tools, Agent Skills, and
   the instruction files `repo_context` reads are that folder's, not the one `pax acp` started in.
   With `--stock`, Agent Skills in parent folders up to the repository root still come from the folder

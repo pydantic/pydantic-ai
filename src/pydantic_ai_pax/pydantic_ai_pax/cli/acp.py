@@ -30,6 +30,7 @@ from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import SETTING_FIELDS, Settings, resolve_settings
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import SessionEndReason, SessionStart
@@ -121,6 +122,8 @@ class _ManagedPaxACPAgent(PaxACPAgent):
         name: str,
         version: str,
         session_config: Callable[[ACPSession], Awaitable[ACPSessionConfig[None]]] | None = None,
+        prompt_capabilities: schema.PromptCapabilities | None = None,
+        models: Sequence[str] | None = None,
         usage_limits: UsageLimits | None = None,
     ) -> None:
         self._current_agent: ContextVar[AbstractAgent[None, str] | None] = ContextVar('pax_acp_agent', default=None)
@@ -129,6 +132,8 @@ class _ManagedPaxACPAgent(PaxACPAgent):
             name=name,
             version=version,
             session_config=session_config,
+            prompt_capabilities=prompt_capabilities,
+            models=models,
             usage_limits=usage_limits,
         )
         self._session_context = session_context
@@ -261,6 +266,19 @@ async def _open_session_agent(
     return session_agent, loader, stack, config
 
 
+_PROMPT_CAPABILITIES = schema.PromptCapabilities(embedded_context=True)
+
+
+async def _advertised_models(model: Model | str | None, *, store: SettingsStore) -> tuple[str, ...] | None:
+    """Selectable models for ACP's `model` config option: the configured model first, then saved non-chain models."""
+    if isinstance(model, Model):
+        return None
+    saved = await to_thread.run_sync(store.models)
+    candidates = (model, *saved) if model is not None else saved
+    advertised = tuple(dict.fromkeys(name for name in candidates if chain_name(name) is None))
+    return advertised or None
+
+
 @asynccontextmanager
 async def open_acp_agent(
     *,
@@ -288,6 +306,7 @@ async def open_acp_agent(
     """
     # The agent's identity, which a distribution of Pax replaces; the command that opens it may differ.
     name, version = agent_name(), installed().version
+    advertised = await _advertised_models(model, store=store)
     if stock:
         async with open_stock_agent(
             workspace=workspace,
@@ -300,6 +319,8 @@ async def open_acp_agent(
                 name=name,
                 version=version,
                 session_config=lambda session: _session_config(session, store=store),
+                prompt_capabilities=_PROMPT_CAPABILITIES,
+                models=advertised,
                 usage_limits=usage_limits,
             )
         return
@@ -361,6 +382,8 @@ async def open_acp_agent(
             name=name,
             version=version,
             session_config=build_session,
+            prompt_capabilities=_PROMPT_CAPABILITIES,
+            models=advertised,
             usage_limits=usage_limits,
         )
         reason = 'exit'
