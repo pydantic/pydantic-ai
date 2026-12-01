@@ -37,8 +37,8 @@ budget before anyone noticed, documented in #6766:
   and exhausted the repo's `GITHUB_TOKEN` rate limit to total credits that were always 0.
 - `engine_sys_path_order` — #10347 imported an engine revision from before #12818, so
   every lock's wrapper put the checkout ahead of installed packages on `sys.path` (#12815).
-- `engine_runtime_lock` — an agent job that does not install the default branch's hash-locked
-  engine runtime first gets dependency versions that vary from run to run.
+- `engine_runtime_lock` — an agent job that does not install the imported engine definition's
+  hash-locked runtime first gets dependency versions that vary from run to run.
 - `compiler_version_compatibility` — the compiler version in every generated lock
   must not appear in gh-aw's live blocked-version policy.
 - `lock_regenerated` — `.github/workflows/AGENTS.md` requires a recompiled
@@ -146,19 +146,17 @@ ZAI_KEYS = {'ZAI_API_KEY': '${{ secrets.ZAI_API_KEY }}'}
 # The engine's provider credential.
 ENGINE_CREDENTIAL = '${{ secrets.ZAI_API_KEY }}'
 
-# The agent job's first package install: the engine runtime from the hash-locked requirements
-# `shared/engine-zai.md` installs, so every later install by name finds its packages installed.
+# The agent job's first package install: the hash-locked runtime of the engine definition revision
+# `shared/engine-zai.md` imports. Its `Preinstall Pydantic AI coder agent` step fetches the lock that
+# its `lock_blob` and `lock_sha256` name, then installs it.
 ENGINE_RUNTIME_INSTALL = [
     *('python3', '-P', '-m', 'pip', 'install', '--quiet', '--user', '--disable-pip-version-check'),
-    *('--require-hashes', '--no-deps', '--only-binary', ':all:'),
-    *('-r', '$RUNNER_TEMP/engine-zai-requirements.txt'),
+    *('--require-hashes', '--no-deps', '--only-binary', ':all:', '-r', '$lock'),
 ]
-# The same step fetches the requirements through the contents API with no `ref`, which serves the
-# default branch. A workspace copy can come from the PR's merge commit.
-ENGINE_RUNTIME_FETCH = re.compile(
-    r'/contents/\.github/workflows/shared/engine-zai-requirements\.txt"(?:\s|\\)*>\s*'
-    r'"\$RUNNER_TEMP/engine-zai-requirements\.txt"'
-)
+ENGINE_RUNTIME_FETCH = ['python3', '-P', '-', '$lock', '$lock_blob', '$lock_sha256', '<<PYTHON']
+# The step's shell assignments that name the lock. It installs the lock only when the job's
+# `GH_AW_ENGINE_VERSION` equals `lock_version`; otherwise the same step installs the runtime by name.
+ENGINE_RUNTIME_VALUES = {'lock_version': r'\d+\.\d+\.\d+', 'lock_blob': '[0-9a-f]{40}', 'lock_sha256': '[0-9a-f]{64}'}
 
 NEEDS_REFERENCE = re.compile(r'\bneeds\.([A-Za-z_][A-Za-z0-9_-]*)')
 EXPRESSION_BLOCK = re.compile(r'\$\{\{(.*?)\}\}', re.DOTALL)
@@ -788,27 +786,56 @@ def check_daily_aic_guardrail(lock: Path) -> list[Violation]:
 
 
 def check_engine_runtime_lock(lock: Path) -> list[Violation]:
-    """The agent job's first package install must install the default branch's engine runtime lock."""
+    """The agent job's first package install must install the imported engine definition's runtime lock.
+
+    `shell_commands` reads a script it cannot tokenize as no commands, which could hide an install,
+    so such a step before the first install fails the check.
+    """
     workflow = _as_mapping(yaml.safe_load(lock.read_text(encoding='utf-8')))
-    steps = _as_mapping(_as_mapping(workflow.get('jobs')).get('agent')).get('steps')
-    installs = [
-        (run, command)
+    agent = _as_mapping(_as_mapping(workflow.get('jobs')).get('agent'))
+    steps = agent.get('steps')
+    runs = [
+        run
         for raw_step in (steps if _is_object_sequence(steps) else ())
         for run in [_as_mapping(raw_step).get('run')]
-        if isinstance(run, str)
-        for command in shell_commands(run)
-        if any(token in {'pip', 'pip3'} and command[i + 1 : i + 2] == ['install'] for i, token in enumerate(command))
+        if isinstance(run, str) and run.strip()
     ]
-    if installs and installs[0][1] == ENGINE_RUNTIME_INSTALL and ENGINE_RUNTIME_FETCH.search(installs[0][0]):
-        return []
+    for commands in map(shell_commands, runs):
+        installs = [
+            index
+            for index, command in enumerate(commands)
+            if any(
+                token in {'pip', 'pip3'} and command[i + 1 : i + 2] == ['install'] for i, token in enumerate(command)
+            )
+        ]
+        if commands and not installs:
+            continue
+        values = {
+            name: [command[0].removeprefix(f'{name}=') for command in commands if command[0].startswith(f'{name}=')]
+            for name in ENGINE_RUNTIME_VALUES
+        }
+        if (
+            installs
+            and commands[installs[0]] == ENGINE_RUNTIME_INSTALL
+            and ENGINE_RUNTIME_FETCH in commands[: installs[0]]
+            and all(
+                len(found) == 1 and re.fullmatch(ENGINE_RUNTIME_VALUES[name], found[0])
+                for name, found in values.items()
+            )
+            and values['lock_version'] == [str(_as_mapping(agent.get('env')).get('GH_AW_ENGINE_VERSION'))]
+        ):
+            return []
+        break
     return [
         Violation(
             str(lock),
             'engine-runtime-lock',
-            'The agent job must install `.github/workflows/shared/engine-zai-requirements.txt`, fetched from the '
-            'default branch, with `--require-hashes --no-deps`, wheels only, before any other package '
-            'install. Keep the `Install the engine runtime from its hash-locked requirements` step of '
-            '`shared/engine-zai.md` as it is and recompile.',
+            'The agent job must first install the hash-locked runtime of the engine definition '
+            "`shared/engine-zai.md` imports, with `--require-hashes --no-deps`, wheels only. The definition's "
+            '`Preinstall Pydantic AI coder agent` step installs the lock its `lock_blob` and `lock_sha256` name '
+            "only when `engine.version` in `shared/engine-zai.md` equals the step's `lock_version`. Import a revision "
+            'of `src/pydantic_ai_harness/gh-aw/pydantic.md` whose `lock_version` is that version, and recompile. '
+            'A step before that install that the guard cannot tokenize also fails this check.',
         )
     ]
 

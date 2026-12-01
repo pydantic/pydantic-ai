@@ -793,25 +793,25 @@ jobs:
           GH_AW_PROTECTED_SESSION_CAPTURE: 1
           GH_AW_PROTECTED_CAPTURE_ID: run-attempt-job
 """
-_LOCKED_RUNTIME_STEP = """
-      - name: Install the engine runtime from its hash-locked requirements
-        run: |
-          set -euo pipefail
-          # Without `ref`, the contents API serves the default branch.
-          gh api -H 'Accept: application/vnd.github.raw+json' \\
-            "repos/${GITHUB_REPOSITORY}/contents/.github/workflows/shared/engine-zai-requirements.txt" \\
-            > "$RUNNER_TEMP/engine-zai-requirements.txt"
-          python3 -P -m pip install --quiet --user --disable-pip-version-check \\
-            --require-hashes --no-deps --only-binary :all: -r "$RUNNER_TEMP/engine-zai-requirements.txt"
-"""
-# The engine definition's own install, which the locked install satisfies.
+# The engine definition's preinstall step, reduced to its lock branch and its install by name.
 _ENGINE_INSTALL_STEP = """
       - name: Preinstall Pydantic AI coder agent
         run: |
-          python3 -P -m pip install --quiet --user "pydantic-ai-harness[coder]==${GH_AW_ENGINE_VERSION}"
+          lock_version=0.76.0
+          lock_blob=0123456789abcdef0123456789abcdef01234567
+          lock_sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+          if [ "${GH_AW_ENGINE_VERSION}" = "$lock_version" ]; then
+            lock="${RUNNER_TEMP}/pydantic-ai-engine-requirements.txt"
+            python3 -P - "$lock" "$lock_blob" "$lock_sha256" <<'PYTHON'
+          import sys
+          PYTHON
+            python3 -P -m pip install --quiet --user --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r "$lock"
+          else
+            python3 -P -m pip install --quiet --user "pydantic-ai-harness[coder]==${GH_AW_ENGINE_VERSION}"
+          fi
           "$HOME/.local/bin/pax" --help
 """
-_PUBLIC_ENGINE_LOCK = _PUBLIC_ENGINE_EXECUTION + _LOCKED_RUNTIME_STEP + _ENGINE_INSTALL_STEP
+_PUBLIC_ENGINE_LOCK = _PUBLIC_ENGINE_EXECUTION + _ENGINE_INSTALL_STEP
 
 
 def test_compiled_runner_contract_accepts_the_public_engine(tmp_path: Path):
@@ -824,30 +824,45 @@ def test_compiled_runner_contract_accepts_the_public_engine(tmp_path: Path):
 @pytest.mark.parametrize(
     ('old', 'new'),
     [
-        pytest.param(_LOCKED_RUNTIME_STEP, '', id='no-locked-install'),
+        pytest.param(_ENGINE_INSTALL_STEP, '', id='no-locked-install'),
         pytest.param(
-            _LOCKED_RUNTIME_STEP + _ENGINE_INSTALL_STEP,
-            _ENGINE_INSTALL_STEP + _LOCKED_RUNTIME_STEP,
-            id='engine-install-first',
+            _ENGINE_INSTALL_STEP,
+            '\n      - run: python3 -m pip install --quiet requests\n' + _ENGINE_INSTALL_STEP,
+            id='earlier-install',
         ),
+        pytest.param('lock_version=0.76.0', 'lock_version=0.77.0', id='by-name-branch'),
         pytest.param('--require-hashes ', '', id='no-hashes'),
         pytest.param(' --only-binary :all:', '', id='sdists'),
+        pytest.param('-r "$lock"', '-r requirements.txt', id='other-lock'),
+        pytest.param('          lock_sha256=', '          unchecked_sha256=', id='no-sha256'),
+        pytest.param('lock_blob=0123', 'lock_blob=main', id='no-blob-id'),
+        pytest.param('python3 -P - "$lock"', 'true "$lock"', id='no-fetch'),
         pytest.param(
-            '-r "$RUNNER_TEMP/engine-zai-requirements.txt"',
-            '-r .github/workflows/shared/engine-zai-requirements.txt',
-            id='workspace-lock',
-        ),
-        pytest.param(
-            'engine-zai-requirements.txt" \\\n', 'engine-zai-requirements.txt?ref=${GITHUB_SHA}" \\\n', id='ref-lock'
+            '"$HOME/.local/bin/pax" --help', 'lock_blob=0123456789abcdef0123456789abcdef01234567', id='two-blobs'
         ),
     ],
 )
 def test_engine_runtime_lock_requires_the_locked_install_first(tmp_path: Path, old: str, new: str):
-    """The engine's own install by name must find every package the locked install put there."""
+    """The definition's preinstall must install its hash-locked runtime before any other package install."""
     lock = _write(tmp_path / 'w.lock.yml', _PUBLIC_ENGINE_LOCK.replace(old, new))
     violations = check_engine_runtime_lock(lock)
     assert [violation.check for violation in violations] == ['engine-runtime-lock']
-    assert 'fetched from the default branch, with `--require-hashes --no-deps`, wheels only' in violations[0].message
+    assert 'must first install the hash-locked runtime of the engine definition' in violations[0].message
+
+
+@pytest.mark.parametrize(
+    ('old', 'new'),
+    [
+        pytest.param(
+            _ENGINE_INSTALL_STEP, "\n      - run: echo 'unterminated\n" + _ENGINE_INSTALL_STEP, id='earlier-step'
+        ),
+        pytest.param('"$HOME/.local/bin/pax" --help', "echo 'unterminated", id='install-step'),
+    ],
+)
+def test_engine_runtime_lock_fails_a_step_it_cannot_tokenize(tmp_path: Path, old: str, new: str):
+    """`shell_commands` reads an untokenizable script as no commands, which could hide an install."""
+    lock = _write(tmp_path / 'w.lock.yml', _PUBLIC_ENGINE_LOCK.replace(old, new))
+    assert [violation.check for violation in check_engine_runtime_lock(lock)] == ['engine-runtime-lock']
 
 
 def test_compiled_runner_contract_rejects_the_clai2_command(tmp_path: Path):
