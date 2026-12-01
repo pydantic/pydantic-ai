@@ -48,6 +48,9 @@ environment](workspace.md#continuing-in-the-same-workspace) taken from `workspac
   operation instead.
 - A capability that supplies a workspace can't use `defer_loading=True`, because the workspace is chosen
   when the run starts.
+- A [capability function](capabilities/custom.md#dynamically-building-a-capability) can return a
+  workspace capability, say to choose a sandbox from `deps`. When no other capability supplies the
+  workspace, the run calls the function before `for_run`, so `for_run` can use the workspace it supplies.
 
 A capability that needs a workspace can fail at run start, naming what to attach, instead of on the first
 tool call. [`ctx.workspace.attached`][pydantic_ai.workspaces.Workspace.attached] is `False` when nothing
@@ -133,7 +136,8 @@ comes from `path`.
 - Built-in capabilities that load workspace files into instructions check `authority` as they adopt it. In
   Pydantic AI Harness, [`RepoContext`](harness/repo-context.md#trust) sends instruction files below `'operator'`
   as something other than instructions, [`Memory`](harness/memory.md) attributes a snapshot read from such a file
-  to its author, and [`Skills`](harness/skills.md) offers such skills through `list_skills` instead of the catalog.
+  to its author, [`Skills`](harness/skills.md) offers such skills through `list_skills` instead of the catalog, and
+  [`SubAgents`](harness/subagents.md) skips such disk definitions.
 - Harness workspaces such as [`E2BSandbox`](harness/e2b-sandbox.md),
   [`DockerContainer`](harness/docker-container.md) and [`SSHWorkspace`](harness/ssh-workspace.md) take the
   same `authority` and `path_authority`. Their paths are on the sandbox, container or host, so `~` isn't
