@@ -90,7 +90,7 @@ A `PermissionDecision` with `remember=True` lets later calls of the same tool on
 
 In a [durable](../durable_execution/overview.md) run, `approval_ask` takes a resume token so the engine can record its answer:
 
-- **AWS Lambda** ([`AWSLambdaDurability`](aws-lambda.md#approvals)): the only engine that supports resume-token handlers so far. `approval_ask` runs in the step that records its answer, so the approver must return quickly; set `HandleDeferredToolCalls(..., timeout=...)` so the wait callback expires. To wait for a person instead, write a handler that takes the token and hands it off, and call `permission_requests` to extract the held calls. Resolving the token can approve or deny calls, but cannot remember approvals: only `ask_permissions` and `approval_ask` record `remember=True`.
+- **AWS Lambda** ([`AWSLambdaDurability`](aws-lambda.md#approvals)): the only engine that supports resume-token handlers so far. `approval_ask` runs in the step that records its answer, so the approver must return quickly; the callback created for the wait stays open until it expires, so set `HandleDeferredToolCalls(..., timeout=...)`. To wait for a person instead, write a handler that takes the token and hands it off, and call `permission_requests` to extract the held calls. Resolving the token can approve or deny calls, but cannot remember approvals: only `ask_permissions` and `approval_ask` record `remember=True`.
 - **Other durable engines**: refuse resume-token handlers with a `UserError` (see [Engines](../capabilities/handle-deferred-tool-calls.md#engines)). Pass the two-parameter handler `HandleDeferredToolCalls(lambda ctx, requests: ask_permissions(requests, approve))` instead.
 
 ## Which calls are checked
@@ -167,7 +167,7 @@ Some commands are too complex to split: those with `$` (expansions, substitution
 - **Allow rules**: no `command` rule allows the command.
 - **Ask and deny rules**: the command text is checked with quotes removed, so `python -c 'a(); rm -rf x'` still matches `'rm -rf'` (as an ask, since the match is inside quotes).
 - **Shell expansions**: when the shell expands part of the command (`$` or a backtick outside single quotes, brace expansion, a line continuation, or a pattern in a command name), a rule's words could be hidden. The call asks whenever ask or deny command rules apply to the tool.
-- **Fallback**: otherwise, when no rule matches, the permission mode decides. For example, `grep -E 'a|b' x.py` or a multi-line script runs in `'full'` when only a deny rule is configured.
+- **No rule matches**: without a shell expansion (or when no ask or deny command rules apply to the tool), the permission mode decides. For example, `grep -E 'a|b' x.py` or a multi-line script runs in `'full'` when only a deny rule is configured.
 
 An allow rule trusts everything after its words, so allowing `find` also allows `find . -delete`: allow the narrowest commands you can. Deny rules match words, not behavior, so `rm --recursive --force` does not match `'rm -rf'`. Rules are checked when a call is about to run, so calls to [external tools](../deferred-tools.md#external-tool-execution), which your application runs, are not checked. Like `ask_commands`, rules are a convenience, not a sandbox.
 
