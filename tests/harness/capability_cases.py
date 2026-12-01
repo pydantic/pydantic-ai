@@ -117,8 +117,7 @@ from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.slack import Slack
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
-from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
-from pydantic_ai_harness.sub_agents._parent_message import DelegatedTask
+from pydantic_ai_harness.sub_agents import DelegatedTask, DelegationReports, DelegationTasks
 from pydantic_ai_harness.system_reminders import Reminder
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 
