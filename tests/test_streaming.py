@@ -5882,6 +5882,37 @@ async def test_run_stream_deferred_tool_call_ends_the_run_when_no_handler_resolv
     assert output == expected
 
 
+async def test_run_stream_deferred_tool_call_ends_the_run_when_its_handler_is_not_loaded():
+    """A handler on a capability the model hasn't loaded can't resolve the call, so `run_stream()` still ends the run on it as it streams."""
+
+    def handle(ctx: RunContext, requests: DeferredToolRequests) -> None:
+        raise NotImplementedError
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_deferred_call_then_text),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[
+            HandleDeferredToolCalls(handler=handle, id='approver', description='Approves calls.', defer_loading=True)
+        ],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file(path: str) -> str:
+        raise NotImplementedError
+
+    event_kinds: list[str] = []
+
+    async def record_events(ctx: RunContext, stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            event_kinds.append(event.event_kind)
+
+    async with agent.run_stream('rm a.txt', event_stream_handler=record_events) as result:
+        output = await result.get_output()
+    assert isinstance(output, DeferredToolRequests)
+    assert [call.tool_call_id for call in output.approvals] == ['c1']
+    assert event_kinds == ['part_start', 'final_result']
+
+
 async def test_tool_raises_call_deferred_approval_required_iter():
     agent = Agent(TestModel(), output_type=[str, DeferredToolRequests])
 

@@ -538,9 +538,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return self._has_compact_history
 
-    @property
-    def _has_handle_deferred_tool_calls(self) -> bool:
-        """Whether this capability (or any sub-capability) can resolve deferred tool calls.
+    def _handles_deferred_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether a `handle_deferred_tool_calls` hook can run in this run: one is overridden and, if deferred, loaded.
 
         `run_stream()` doesn't end the run on a deferred tool call when one can, so the call reaches the handlers first.
         """

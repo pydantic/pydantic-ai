@@ -350,7 +350,7 @@ Several deferred tool call handlers can share an agent. Each gets the calls the 
 
 `HandleDeferredToolCalls` emits no telemetry of its own. The run's [`DeferredToolRequestsEvent`][pydantic_ai.messages.DeferredToolRequestsEvent] and [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent] mark the handler in the event stream, and a durable engine's execution history shows a wait.
 
-Every run method, [`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] included, gives the handlers a call to a tool declared with `requires_approval=True` or as external before ending the run on it.
+[`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] also gives the handlers a call to a tool declared with `requires_approval=True` or as external before ending the run on it, unless the model streamed text before the call.
 
 See [Resolving deferred calls with a handler](../deferred-tools.md#resolving-deferred-calls-with-a-handler) for how this fits into the wider deferred-tools flow.
 

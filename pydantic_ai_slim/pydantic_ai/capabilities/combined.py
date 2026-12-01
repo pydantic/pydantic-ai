@@ -294,9 +294,12 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             for capability in self._dispatch
         )
 
-    @property
-    def _has_handle_deferred_tool_calls(self) -> bool:
-        return any(c._has_handle_deferred_tool_calls for c in self._dispatch)
+    def _handles_deferred_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return any(
+            (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None
+            and capability._handles_deferred_tool_calls(cap_ctx)
+            for capability in self._dispatch
+        )
 
     @property
     def _can_supply_model(self) -> bool:

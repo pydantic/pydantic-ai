@@ -1302,7 +1302,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                         # final result without hiding later events from capabilities: the rest of the stream still
                         # flows through them as it's consumed.
                         cut = _FinalResultCut(
-                            defer_to_handlers=cap._has_handle_deferred_tool_calls  # pyright: ignore[reportPrivateUsage]
+                            defer_to_handlers=cap._handles_deferred_tool_calls(run_ctx)  # pyright: ignore[reportPrivateUsage]
                         )
                         truncated = cut.events(stream)
                         # Drains after the handler (same as the `run()` path) so the response is fully built.
