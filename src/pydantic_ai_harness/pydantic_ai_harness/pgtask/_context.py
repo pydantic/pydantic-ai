@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TypeVar
 
-from pgtask import Task, get_current_task
+from pgtask import JSONValue, Task, get_current_task
 
 ENGINE_NAME = 'pgtask'
 
@@ -51,6 +51,14 @@ class TaskSteps:
         """Sleep durably, suspending the task until the wait is over, numbered like a step."""
         name, occurrence = self._occurrence(name)
         await self.task.sleep_for(name, seconds, occurrence=occurrence)
+
+    async def wait_for_signal(self, name: str, signal_name: str, timeout: float | None) -> JSONValue:
+        """Wait durably for a signal, suspending the task until it arrives, numbered like a step.
+
+        Returns `None` when `timeout` seconds pass first.
+        """
+        name, occurrence = self._occurrence(name)
+        return await self.task.wait_for_signal(name, signal_name, occurrence=occurrence, timeout=timeout)
 
     def next_run_id(self, agent_name: str) -> str:
         """A `run_id` for the next run of `agent_name` in this task, numbered in encounter order like a step."""
