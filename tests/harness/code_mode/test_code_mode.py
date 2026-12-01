@@ -14,6 +14,7 @@ import sys
 import threading
 import warnings as _warnings
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import replace as dc_replace
 from datetime import datetime
 from decimal import Decimal
@@ -1230,12 +1231,17 @@ class TestCodeMode:
             ctx = await build_ctx(None, wrapper)
             tools = await wrapper.get_tools(ctx)
 
-            result = await wrapper.call_tool(
-                'run_code',
-                {'code': 'total = 0\nfor item in range(100_000):\n    total += item\ntotal'},
-                ctx,
-                tools['run_code'],
-            )
+            with (
+                pytest.warns(UserWarning, match='`max_duration_seconds` is ignored under orchestrator')
+                if limits
+                else nullcontext()
+            ):
+                result = await wrapper.call_tool(
+                    'run_code',
+                    {'code': 'total = 0\nfor item in range(100_000):\n    total += item\ntotal'},
+                    ctx,
+                    tools['run_code'],
+                )
 
             assert result.return_value == 4_999_950_000
             with pytest.raises(ModelRetry, match='memory limit exceeded'):

@@ -207,7 +207,7 @@ def _replay_safe_limits(configured: ResourceLimits, *, replayed: bool) -> Resour
     return configured | {'max_feed_duration_secs': None} if replayed else configured
 
 
-_warned_duration_ignored: set[str] = set()
+warned_duration_ignored: set[str] = set()
 """The engines whose ignored `max_duration_seconds` this process has already warned about."""
 
 
@@ -223,10 +223,10 @@ def _warn_duration_ignored(
     if (
         not isinstance(configured, dict)
         or configured.get('max_duration_seconds') is None
-        or spec.engine_name in _warned_duration_ignored
+        or spec.engine_name in warned_duration_ignored
     ):
         return
-    _warned_duration_ignored.add(spec.engine_name)
+    warned_duration_ignored.add(spec.engine_name)
     warnings.warn(
         f'`max_duration_seconds` is ignored under {spec.engine_name}: Code Mode runs in '
         f'{spec.durable_container_noun} code there, which is replayed, so a time limit could make a replay '
