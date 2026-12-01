@@ -37,6 +37,7 @@ from .abstract import (
     WrapToolExecuteHandler,
     WrapToolValidateHandler,
 )
+from .available_models import AvailableModels
 from .batch_model_requests import BatchModelRequests
 from .caching import Caching
 from .capability import Capability
@@ -87,6 +88,7 @@ Functions are wrapped in a [`DynamicCapability`][pydantic_ai.capabilities.Dynami
 CAPABILITY_TYPES: dict[str, type[AbstractCapability[Any]]] = {
     name: cls
     for cls in (
+        AvailableModels,
         NativeTool,
         BatchModelRequests,
         Caching,
@@ -127,6 +129,7 @@ __all__ = [
     'AgentInstructions',
     'AgentModel',
     'AgentNode',
+    'AvailableModels',
     'CapabilityDescription',
     'CapabilityFunc',
     'CapabilityOrdering',
