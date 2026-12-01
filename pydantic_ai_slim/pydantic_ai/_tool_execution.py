@@ -1792,9 +1792,9 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
     def _append_call(
         self, results: _ExhaustiveResults[NodeRunEndT], index: int
     ) -> Iterable[_messages.AgentStreamEvent]:
-        """Move a call's parts from `results` to `output_parts`, and return its events.
+        """Append a call's parts to `output_parts`, and return its events.
 
-        Function parts leave `results` as they're appended, so `_append_remaining_parts` appends only the rest.
+        A function call's parts leave `results` as they're appended, so `_append_remaining_parts` appends only the rest.
         """
         if self.call_kinds[index] == 'output':
             r = results.output_results[index]
