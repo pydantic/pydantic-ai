@@ -600,6 +600,21 @@ async def test_select_model_whose_provider_sdk_is_missing_fails_before_saving(
     assert SettingsSource(context).apply(model_row, model) == f'model: {message}'
 
 
+def test_missing_sdk_hint_keeps_installed_extras(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The install command names the extras the `uv tool` install has, so following it does not remove them."""
+    monkeypatch.setitem(sys.modules, 'groq', None)
+    monkeypatch.delitem(sys.modules, 'pydantic_ai.providers.groq', raising=False)
+    environment = tmp_path / 'pydantic-ai-pax'
+    environment.mkdir()
+    (environment / 'uv-receipt.toml').write_text(
+        '[tool]\nrequirements = [{ name = "pydantic-ai-pax", extras = ["e2b", "mistral"] }]\n', encoding='utf-8'
+    )
+    monkeypatch.setattr(sys, 'prefix', str(environment))
+    with pytest.raises(ValueError) as exc_info:
+        model_catalog.check_installed('groq:llama-3.3-70b-versatile')
+    assert "Install Pax with it: `uv tool install 'pydantic-ai-pax[e2b,groq,mistral]'`" in str(exc_info.value)
+
+
 @pytest.mark.parametrize(
     'error',
     ['Please install the SDK for groq.', 'Please install `groq` to use it: `pip install "pydantic-ai-slim[cli]"`.'],
@@ -655,3 +670,36 @@ async def test_shell_registers_model_subcommands_and_deprecated_aliases(tmp_path
     assert store.models() == ['test', 'unsaved:one', 'unsaved:two'] and store.load().model == 'unsaved:two'
     with pytest.raises(ValueError, match='Use /model add unsaved:three first'):
         await commands.execute_async('/model_settings unsaved:three')
+
+
+@pytest.mark.parametrize(
+    'model', ['anthropic:claude-sonnet-4-5', 'vllm:my/model', 'openai:gpt-6-astra', 'custom:model']
+)
+def test_context_window_row_stores_and_clears(tmp_path: Path, model: str) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    source = ModelSettingsSource(store, model)
+    row = next(row for row in source.rows() if row.key == 'context_window')
+    assert source.current(row) == '(not set)'
+    assert source.problem(row, '0') is not None
+    assert source.apply(row, '32768') == f'Saved context_window for {model}. Applies when this model is selected.'
+    assert store.model_settings(model)['context_window'] == 32768
+    assert source.current(row) == '32768'
+    assert model_settings_from_json(store.model_settings(model)).to_model_settings() is None, 'not a request setting'
+    source.reset(row)
+    assert 'context_window' not in store.model_settings(model)
+
+
+def test_a_chain_has_no_context_window_row(tmp_path: Path) -> None:
+    """Each model in a chain keeps its own window, so the chain's settings do not offer one."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_chain(name='pair', models=['anthropic:claude-sonnet-4-5', 'openai:gpt-5'])
+    source = ModelSettingsSource(store, 'chain:pair', settings_as='anthropic:claude-sonnet-4-5')
+    assert 'context_window' not in [row.key for row in source.rows()]
+
+
+def test_model_details_show_the_saved_context_window(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    menu = ModelMenu(context)
+    priced = next(item for item in menu.items() if str(item.value).startswith('anthropic:claude'))
+    context.store.save_model_settings(str(priced.value), {'context_window': 32768})
+    assert 'context   32,768 tokens' in menu.details(priced)

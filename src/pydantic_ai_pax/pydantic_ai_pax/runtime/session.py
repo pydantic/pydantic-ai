@@ -71,6 +71,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
     ensure_inactive,
 )
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
+from pydantic_ai_pax.models.context_window import ContextWindowModel
 from pydantic_ai_pax.plugins import ConversationChanged
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
@@ -299,12 +300,11 @@ def shell_line_workspace(
 
 
 class WorkspacelessCapability(DynamicCapability[DepsT]):
-    """A capability function that never supplies the run's workspace, such as a built-in plugin's MCP server.
+    """A capability function that never supplies the run's workspace.
 
-    A plain capability function might return a sandbox, so Pax attaches the session's directory (`Session.workspace`) only once the
-    run's capability functions have resolved, after every `for_run`; harness `Skills` reads its libraries
-    there and finds no workspace. For this one, Pax attaches it before `for_run`, and a
-    run whose function does return a workspace fails.
+    Pax attaches the session's directory up front, beside it, rather than deferring to what the
+    function returns, and a run whose function does return a workspace fails. A plain capability
+    function works too: core asks the workspace it supplies before any `for_run`.
     """
 
 
@@ -312,8 +312,8 @@ class WorkspacelessCapability(DynamicCapability[DepsT]):
 class _LocalFallback(LocalWorkspace[DepsT]):
     """The session directory, for a run whose capability functions turn out to supply no workspace.
 
-    Returned from a capability function itself, so core asks it only after the run's capability functions
-    have resolved, alongside whatever workspace they supplied, which it defers to.
+    Returned from a capability function itself, so core asks it once the run's capability functions have
+    been called, before `for_run`, alongside whatever workspace they supplied, which it defers to.
     """
 
     _asking: bool = field(default=False, init=False, repr=False)
@@ -360,6 +360,30 @@ class ModelDefaults(AbstractCapability[DepsT]):
 
     def get_model_settings(self) -> Callable[[RunContext[DepsT]], ModelSettings]:
         return lambda ctx: self.defaults(_requested_model(ctx)) or ModelSettings()
+
+
+@dataclass
+class SavedContextWindows(AbstractCapability[DepsT]):
+    """Each step's model with the context window `/model settings` saved for it as its profile's.
+
+    Outermost, so the compaction capabilities and the status row read it. The model the run resolved still
+    serves the request, so a saved window never changes which provider gets it.
+    """
+
+    window: Callable[[str], int | None]
+    """The window saved for a model, given the name its request goes by."""
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='outermost')
+
+    async def before_model_request(
+        self, ctx: RunContext[DepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        name = request_context.model_id or _requested_model(ctx)
+        window = await to_thread.run_sync(self.window, name, abandon_on_cancel=True)
+        if window is None:
+            return request_context
+        return replace(request_context, model=ContextWindowModel(request_context.model, window=window))
 
 
 @dataclass
@@ -729,6 +753,8 @@ class Session(Generic[DepsT, OutputT]):
         self.resolve_model: ModelNameResolver = lambda name: name
         self.expand_model: Callable[[str], Sequence[str] | Awaitable[Sequence[str]]] = lambda name: [name]
         """The models a selected name runs on, in order: a run falls back through the later ones with `ModelFallback`."""
+        self.saved_context_window: Callable[[str], int | None] | None = None
+        """The context window `/model settings` saved for a model name, which each run's requests use as its window."""
         self.agent = agent
         self._base_agent = agent
         self._bound_plugins: tuple[AgentCapability[DepsT], ...] = ()
@@ -1090,11 +1116,18 @@ class Session(Generic[DepsT, OutputT]):
                 self._bound_selection = bound_selection
             # Already bound to the stock agent, including delegation and guardrails.
             capabilities = []
+        return run_model, [*capabilities, *self._per_run_capabilities()]
+
+    def _per_run_capabilities(self) -> list[AgentCapability[DepsT]]:
+        """What each run adds whether or not the agent is rebound: model defaults and windows, project instructions."""
+        capabilities: list[AgentCapability[DepsT]] = []
         if self.model_defaults is not None:
             capabilities.append(ModelDefaults[DepsT](self.model_defaults))
+        if self.saved_context_window is not None:
+            capabilities.append(SavedContextWindows[DepsT](self.saved_context_window))
         if (project_instructions := self.project_instructions()) is not None:
             capabilities.append(project_instructions)
-        return run_model, capabilities
+        return capabilities
 
     def _user_instructions(self) -> str | None:
         return self.instructions or None
@@ -1328,13 +1361,21 @@ class Session(Generic[DepsT, OutputT]):
             if raised_here(self.plugins, setup_error):
                 self.on_setup_error(setup_error)
 
+    async def _context_window(self, ctx: RunContext[DepsT]) -> int | None:
+        """The streamed request's window: the one `/model settings` saved for its model, else its profile's."""
+        if self.saved_context_window is not None:
+            name = _requested_model(ctx)
+            if saved := await to_thread.run_sync(self.saved_context_window, name, abandon_on_cancel=True):
+                return saved
+        return ctx.model.context_window
+
     async def _stream(self, ctx: RunContext[DepsT], events: AsyncIterable[AgentStreamEvent]) -> None:
         self._accepting_steering = True
         self._run_context = ctx
         for request in self._pending_steering:
             ctx.enqueue(request, priority='asap')
         self._pending_steering.clear()
-        if self.on_context_window is not None and (window := ctx.model.context_window):
+        if self.on_context_window is not None and (window := await self._context_window(ctx)):
             self.on_context_window(window)
         # Preserve a supplied agent's handler instead of replacing its observers.
         handler = self.agent.event_stream_handler
