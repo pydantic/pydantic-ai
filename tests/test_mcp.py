@@ -2744,11 +2744,16 @@ class TestSamplingMessageMapping:
         ) == ('', [])
 
     async def test_cache_point_in_user_prompt_is_dropped(self):
-        """`CachePoint` is documented as filtered out by models without caching; unsupported content still raises."""
+        """`CachePoint` is documented as filtered out by models without caching, so the request still goes out."""
         _, sampling_messages = _mcp.map_from_pai_messages(
             [ModelRequest(parts=[UserPromptPart(content=['before', CachePoint(), 'after'])])]
         )
-        assert [m.content.text for m in sampling_messages] == ['before', 'after']  # pyright: ignore[reportAttributeAccessIssue]
+        contents = [message.content for message in sampling_messages]
+        assert [content.text for content in contents if isinstance(content, mcp_types.TextContent)] == [
+            'before',
+            'after',
+        ]
+        assert len(contents) == 2
 
     async def test_map_handles_image_audio_and_role_transitions(self):
         from pydantic_ai import _mcp as _mcp_helpers
