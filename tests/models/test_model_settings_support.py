@@ -90,7 +90,7 @@ with try_import() as openai_available:
     from pydantic_ai.models.cerebras import CerebrasModel
     from pydantic_ai.models.cloudflare import CloudflareChatModel
     from pydantic_ai.models.crusoe import CrusoeModel
-    from pydantic_ai.models.deepseek import DeepSeekResponsesModel
+    from pydantic_ai.models.deepseek import DeepSeekChatModel, DeepSeekResponsesModel
     from pydantic_ai.models.github_copilot import GitHubCopilotModel
     from pydantic_ai.models.ollama import OllamaModel
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
@@ -661,8 +661,13 @@ def _crusoe(client: httpx2.AsyncClient) -> Model:
     return CrusoeModel('openai/gpt-oss-120b', provider=CrusoeProvider(api_key=PROBE_KEY, http_client=client))
 
 
-def _deepseek_responses(client: httpx2.AsyncClient) -> Model:
+def _deepseek_chat(client: httpx2.AsyncClient) -> Model:
     # `deepseek-chat` doesn't think by default, so the sampling settings aren't dropped for reasoning.
+    return DeepSeekChatModel('deepseek-chat', provider=DeepSeekProvider(api_key=PROBE_KEY, http_client=client))
+
+
+def _deepseek_responses(client: httpx2.AsyncClient) -> Model:
+    # `deepseek-chat`, for the same reason as `_deepseek_chat`.
     return DeepSeekResponsesModel('deepseek-chat', provider=DeepSeekProvider(api_key=PROBE_KEY, http_client=client))
 
 
@@ -793,6 +798,12 @@ CASES = [
     ),
     Case('CerebrasModel', ('Cerebras',), http_probe(_cerebras), _needs(openai_available, 'openai')),
     Case('CrusoeModel', ('Crusoe',), http_probe(_crusoe), _needs(openai_available, 'openai')),
+    Case(
+        'DeepSeekChatModel',
+        ('DeepSeek', 'DeepSeek Chat Completions'),
+        http_probe(_deepseek_chat),
+        _needs(openai_available, 'openai'),
+    ),
     Case('DeepSeekResponsesModel', ('DeepSeek',), http_probe(_deepseek_responses), _needs(openai_available, 'openai')),
     Case('GitHubCopilotModel', ('GitHub Copilot',), http_probe(_github_copilot), _needs(openai_available, 'openai')),
     Case('OllamaModel', ('Ollama',), http_probe(_ollama), _needs(openai_available, 'openai')),
@@ -1128,6 +1139,7 @@ RETRY_CASES = [
     ),
     RetryCase('CerebrasModel', ('Cerebras',), _cerebras, (3, 1, 2), marks=_OPENAI),
     RetryCase('CrusoeModel', ('Crusoe',), _crusoe, (3, 1, 2), marks=_OPENAI),
+    RetryCase('DeepSeekChatModel', ('DeepSeek',), _deepseek_chat, (3, 1, 2), marks=_OPENAI),
     RetryCase('DeepSeekResponsesModel', ('DeepSeek',), _deepseek_responses, (3, 1, 2), marks=_OPENAI),
     RetryCase('GitHubCopilotModel', ('GitHub Copilot',), _github_copilot, (3, 1, 2), marks=_OPENAI),
     RetryCase('OllamaModel', ('Ollama',), _ollama, (3, 1, 2), marks=_OPENAI),

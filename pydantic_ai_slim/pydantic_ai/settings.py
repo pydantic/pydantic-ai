@@ -508,6 +508,7 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama
     * OpenRouter
@@ -531,6 +532,7 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama
     * OpenRouter
@@ -554,6 +556,7 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama
     * OpenRouter
@@ -572,6 +575,7 @@ class ModelSettings(TypedDict, total=False):
     * Groq
     * HuggingFace
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama (sent, but Ollama documents `logit_bias` as unsupported)
     * OpenRouter
@@ -600,6 +604,7 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama
     * OpenRouter
