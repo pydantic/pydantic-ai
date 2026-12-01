@@ -92,7 +92,7 @@ async def get_open_invoices(ctx: RunContext[Deps]) -> list[Invoice]:
     return await ctx.deps.db.open_invoices(ctx.deps.account_id)
 ```
 
-The Harness `Memory` capability is for the other case: a notebook the model itself writes and searches across runs, whose namespace is likewise resolved by your code (for example from `ctx.deps`), not by the model. See the [Pydantic AI Harness docs](https://pydantic.dev/docs/ai/harness/).
+The Harness `Memory` capability is for the other case: a notebook the model itself writes and searches across runs, whose namespace is likewise resolved by your code (for example from `ctx.deps`), not by the model. See [Memory](https://pydantic.dev/docs/ai/harness/memory/).
 
 When several independent consumers (webhooks, queue workers, users) act on one account, key the `ConversationStore` conversation by the account or entity (`Conversation(conversation_id=account_id)`) so they share one history, and expect the conflicts above: `save` raises `ConversationConflict` when another consumer saved first. Pydantic AI doesn't order runs per account, so if concurrent runs must not both act, serialize them per account yourself (a queue partitioned by account, or a lock) before the run.
 
