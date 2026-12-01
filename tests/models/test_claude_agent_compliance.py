@@ -128,7 +128,7 @@ async def test_claude_code_runs_with_exactly_these_options():
                 'MAX_MCP_OUTPUT_TOKENS': '10000000',
                 'CLAUDE_CODE_MAX_OUTPUT_TOKENS': '128000',
             },
-            'hooks': {'PreToolUse': [('^mcp__pydantic_ai__', 1)]},
+            'hooks': {'PreToolUse': [('^mcp__pydantic_ai__', 1)], 'PostToolUse': [('^mcp__pydantic_ai__', 1)]},
             'include_partial_messages': True,
             'verbatim_prompts': True,
             'setting_sources': [],

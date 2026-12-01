@@ -16,7 +16,7 @@ import anyio
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import Agent, BinaryImage, ImageUrl, ModelRetry, Tool, ToolReturn
+from pydantic_ai import Agent, BinaryImage, ModelRetry, Tool, ToolReturn
 from pydantic_ai._genai_prices import lookup_context_window
 from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import (
@@ -916,27 +916,6 @@ async def test_a_retry_prompt_continues_the_session():
     [session] = fake.sessions
     assert [(item['isError'], item['content'][0]['text'][:13]) for item in session.tool_results] == snapshot(
         [(True, 'Unknown city.'), (False, 'Sunny in Lisb')]
-    )
-
-
-async def test_an_image_url_tool_result_replays_into_a_new_session():
-    """MCP can't carry an image by URL, so its result is sent as part of the history of a new session."""
-    model, fake = claude_agent(
-        FakeResponse([tool_use('toolu_1', 'snapshot', {})], stop_reason='tool_use'),
-        FakeResponse([text('A kiwi.')]),
-    )
-    agent = Agent(model)
-
-    @agent.tool_plain(name='snapshot')
-    def take_snapshot() -> ImageUrl:
-        return ImageUrl(url='https://example.com/kiwi.png')
-
-    result = await agent.run('Take a snapshot.')
-
-    assert result.output == 'A kiwi.'
-    assert len(fake.sessions) == 2
-    assert frame_shape(fake.sessions[1]) == snapshot(
-        [('user', ['text'], False), ('assistant', ['tool_use'], True), ('user', ['tool_result'], True)]
     )
 
 
