@@ -191,8 +191,10 @@ class RunInstrumentation:
     `'acme.no_deletes'`) and start every key of `attributes` and `content` with `acme.no_deletes.`, or, for a
     capability in `pydantic_ai` or `pydantic_ai_harness`, with `pydantic_ai.<namespace>.`. Standard OpenTelemetry
     namespaces (`gen_ai.`, `error.`, `exception.`, `http.`, `url.`, `server.`, `file.`, `process.`) are also allowed;
-    any other key raises a `UserError`. The namespace is stamped as `pydantic_ai.capability.namespace`. Meant for tool and model request hooks and `before_run`: `for_run` runs before the run's
-    tracing settings are final, so a span from there can use a tracer or content setting the run then drops.
+    any other key raises a `UserError`. The namespace is stamped as `pydantic_ai.capability.namespace`, also in
+    `for_run` before the capability has its run id. Meant for tool and model request hooks and `before_run`:
+    `for_run` runs before the run's tracing settings are final, so a span from there can use a tracer or content
+    setting the run then drops.
 
     Nothing is recorded when the run isn't traced. `attributes` are always recorded; `content`, which can quote what
     the span is about, only when the run captures content, and then replaces an attribute of the same key.
@@ -214,21 +216,24 @@ class RunInstrumentation:
             # The registry of capabilities doesn't cross a durable boundary, so only a capability the engine named
             # on the context (a durable operation's) can be attributed, by its own id.
             capability = ctx.__dict__.get('_capability')
-            if capability is None or capability.id is None:
+            if capability is None:
                 return {}
             capability_id = capability.id
-        elif (capability_id := ctx._calling_capability_id()) is None:  # pyright: ignore[reportPrivateUsage]
-            if ctx._capability is not None:  # pyright: ignore[reportPrivateUsage]
-                # A capability's `for_run`: a capability without an explicit `id` gets its run id only after it.
-                return {}
-            raise UserError(
-                '`RunContext.instrumentation` is for capabilities: call it from a capability hook, a tool a capability '
-                'contributes, or its `for_run`. Application code should use `logfire.span` or its own tracer.'
-            )
         else:
-            capability = ctx._capability or ctx.capabilities[capability_id]  # pyright: ignore[reportPrivateUsage]
+            capability_id = ctx._calling_capability_id()  # pyright: ignore[reportPrivateUsage]
+            # In a capability's `for_run`, the capability is known but one without an explicit `id` gets its run id
+            # only after it, so its spans carry its namespace and no id.
+            capability = ctx._capability or (ctx.capabilities.get(capability_id) if capability_id else None)  # pyright: ignore[reportPrivateUsage]
+            if capability is None:
+                raise UserError(
+                    '`RunContext.instrumentation` is for capabilities: call it from a capability hook, a tool a '
+                    'capability contributes, or its `for_run`. Application code should use `logfire.span` or its own '
+                    'tracer.'
+                )
         _check_keys(capability, attributes, content)
-        stamped: dict[str, AttributeValue] = {_CAPABILITY_ID_ATTR: capability_id}
+        stamped: dict[str, AttributeValue] = {}
+        if capability_id is not None:
+            stamped[_CAPABILITY_ID_ATTR] = capability_id
         if (namespace := type(capability).capability_namespace) is not None:
             stamped[_CAPABILITY_NAMESPACE_ATTR] = namespace
         return stamped

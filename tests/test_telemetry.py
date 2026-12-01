@@ -567,7 +567,7 @@ def test_a_deferral_skip_or_retry_is_not_an_error(control_flow: Exception):
     assert (span.status.status_code.name, span.events, dict(span.attributes or {})) == (
         'UNSET',
         (),
-        {'pydantic_ai.control_flow': type(control_flow).__name__},
+        {'pydantic_ai.capability.namespace': 'example', 'pydantic_ai.control_flow': type(control_flow).__name__},
     )
 
 
@@ -604,7 +604,10 @@ def test_an_errored_span_sets_error_type_without_content():
             raise ExampleError('private')
 
     [span] = exporter.get_finished_spans()
-    assert dict(span.attributes or {}) == {'error.type': 'tests.test_telemetry.ExampleError'}
+    assert dict(span.attributes or {}) == {
+        'pydantic_ai.capability.namespace': 'example',
+        'error.type': 'tests.test_telemetry.ExampleError',
+    }
 
 
 @dataclass
@@ -903,14 +906,20 @@ def test_third_party_capabilities_do_not_get_the_pydantic_ai_prefix():
         ctx.instrumentation.record_decision('example decided', attributes={'pydantic_ai.acme.no_deletes.kind': 'x'})
 
 
-def test_a_for_run_capability_without_an_id_skips_the_check_and_the_stamp():
+def test_a_for_run_capability_without_an_id_is_checked_and_stamped_with_its_namespace():
+    """In `for_run` the capability's class is known before its run id, so its namespace applies and no id is stamped."""
     provider, exporter = _provider()
     ctx = _context_of(AcmeNoDeletes(), provider)
 
-    ctx.instrumentation.record_decision('example decided', attributes={'anything.goes': 'x'})
+    with pytest.raises(UserError, match=r'`AcmeNoDeletes` can only record'):
+        ctx.instrumentation.record_decision('example decided', attributes={'anything.goes': 'x'})
+    ctx.instrumentation.record_decision('example decided', attributes={'acme.no_deletes.kind': 'x'})
 
     [span] = exporter.get_finished_spans()
-    assert dict(span.attributes or {}) == {'anything.goes': 'x'}
+    assert dict(span.attributes or {}) == {
+        'acme.no_deletes.kind': 'x',
+        'pydantic_ai.capability.namespace': 'acme.no_deletes',
+    }
 
 
 def test_a_durable_unit_without_a_capability_skips_the_check_and_the_stamp():
