@@ -119,7 +119,7 @@ try:
     import temporalio.api.common.v1
     from temporalio import workflow
     from temporalio.activity import _Definition as ActivityDefinition  # pyright: ignore[reportPrivateUsage]
-    from temporalio.client import Client
+    from temporalio.client import Client, WorkflowFailureError
     from temporalio.contrib.opentelemetry import TracingInterceptor
     from temporalio.contrib.pydantic import PydanticPayloadConverter, pydantic_data_converter
     from temporalio.converter import (
@@ -984,10 +984,11 @@ async def test_oversized_model_response_payload(client: Client):
         workflows=[OversizedModelResponseWorkflow],
         plugins=[AgentPlugin(oversized_model_response_agent)],
     ):
-        with workflow_raises(
-            UserError,
-            f"The response from model 'function:oversized-response-model' is too large for Temporal. {payload_limit_detail(2134347)}. Binary content like an image is base64-encoded into the activity payload, so if that is the cause, the raw-byte budget is about three quarters of the limit — roughly 1.5MB at the 2MB default. A generated image is the usual cause, so ask the model for a smaller one through the model settings. To keep large payloads out of the workflow history without changing what your tools or models return, configure Temporal external storage (or a claim-check `payload_codec`) on your `DataConverter` — `PydanticAIPlugin` preserves it, and it covers every payload in both directions. See https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#large-payloads",
-        ):
+        message = f"The response from model 'function:oversized-response-model' is too large for Temporal. {payload_limit_detail(0)}. Binary content like an image is base64-encoded into the activity payload, so if that is the cause, the raw-byte budget is about three quarters of the limit — roughly 1.5MB at the 2MB default. A generated image is the usual cause, so ask the model for a smaller one through the model settings. To keep large payloads out of the workflow history without changing what your tools or models return, configure Temporal external storage (or a claim-check `payload_codec`) on your `DataConverter` — `PydanticAIPlugin` preserves it, and it covers every payload in both directions. See https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#large-payloads"
+        # The payload carries the response's measured `request_timestamp` and `duration`, whose encoded length varies
+        # by a few bytes between runs, so the size an older `temporalio` reports isn't pinned.
+        pattern = re.escape(message).replace(re.escape('Size: 0 bytes'), r'Size: \d+ bytes')
+        with pytest.raises(WorkflowFailureError) as exc_info:
             await client.execute_workflow(
                 OversizedModelResponseWorkflow.run,
                 args=['Draw me something.'],
@@ -995,6 +996,10 @@ async def test_oversized_model_response_payload(client: Client):
                 task_queue=TASK_QUEUE,
                 execution_timeout=timedelta(seconds=30),
             )
+        cause = exc_info.value.__cause__
+        assert isinstance(cause, ApplicationError)
+        assert cause.type == UserError.__name__
+        assert re.fullmatch(pattern, cause.message)
 
 
 async def _answer_ok(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
