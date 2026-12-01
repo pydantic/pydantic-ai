@@ -8,6 +8,22 @@ the result.
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: Computer Use: the model acts on the workspace screen
+    accDescr: The model calls the computer tool from ComputerUse with mouse and keyboard actions. The tool runs them on the display of the run's workspace, such as DockerContainer(desktop=True), takes a screenshot, and returns the screenshot of the result to the model.
+    model(["model"])
+    tool["ComputerUse()<br/>computer tool"]:::capability
+    display["workspace display<br/>such as<br/>DockerContainer(desktop=True)"]:::external
+    model -->|"mouse and<br/>keyboard actions"| tool
+    tool -->|"actions"| display
+    display -->|"screenshot"| tool
+    tool -->|"screenshot of<br/>the result"| model
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Get started
 
 uv:

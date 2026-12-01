@@ -1,6 +1,6 @@
 ---
 title: Keenable Search
-description: Give a Pydantic AI agent web research tools backed by the Keenable search API -- excerpted search and full-page retrieval, keyless by default and with no extra to install.
+description: "Give a Pydantic AI agent web research tools backed by the Keenable search API: excerpted search and full-page retrieval, keyless by default and with no extra to install."
 ---
 
 # Keenable Search
@@ -13,27 +13,33 @@ of each hit, and full-page retrieval for digging into a specific URL.
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
-## The problem
-
-Web research needs two tools that have to agree with each other: search, to
-survey what exists, and retrieval, to read the pages worth reading. Wiring them
-together means budgeting what each returns, or the agent either sees titles
-with no substance or drowns in full pages it was going to discard.
-
-Getting there usually also means an account, an API key, and another vendor SDK
-in the dependency tree before the first query runs.
-
-`KeenableSearch` bundles the plumbing into a single
-[capability](../capabilities/overview.md): the two tools, their output
-budgets, and short research guidance in the system prompt. It needs neither a
-key nor an install to run.
+```mermaid
+flowchart TB
+    accTitle: Keenable Search: survey with excerpts, then read chosen pages
+    accDescr: The model calls web_search(query), which returns a title, URL and excerpt per result, to survey, and get_page(url), which returns one page as markdown, to read a chosen URL. Both tools belong to KeenableSearch() and call the Keenable API, which is keyless by default.
+    model(["model"])
+    subgraph keenable["KeenableSearch()"]
+        search["web_search(query)<br/>title, URL and excerpt<br/>per result"]:::capability
+        page["get_page(url)<br/>one page as markdown"]:::capability
+    end
+    api["Keenable API<br/>keyless by default"]:::external
+    model -->|"survey"| search
+    model -->|"read a chosen URL"| page
+    search --> api
+    page --> api
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
 
 ## Usage
 
-Nothing to install and nothing to configure: Keenable's endpoints are keyless
-by default, and this capability talks to them over `httpx2`, which
-`pydantic-ai-harness` already depends on. The examples use an Anthropic model,
-so set `ANTHROPIC_API_KEY` for them.
+`KeenableSearch` is a [capability](../capabilities/overview.md) that adds both
+tools, caps what each returns, and adds short research guidance to the system
+prompt. Keenable's endpoints are keyless by default, and the capability talks
+to them over `httpx2`, which `pydantic-ai-harness` already depends on, so there
+is nothing to install or configure. The examples use an Anthropic model, so set
+`ANTHROPIC_API_KEY` for them.
 
 ```python {title="keenable_search.py" test="skip" lint="skip"}
 from pydantic_ai import Agent
@@ -154,8 +160,8 @@ Two instances register the same tool names and share the default `id`
 one agent, give it a distinct `id` and wrap it in core's [`PrefixTools`][pydantic_ai.capabilities.PrefixTools]
 capability, which puts a prefix in front of its tool names.
 
-Core `WebSearch`, `ExaSearch`, and `YouSearch` name their tools the same way --
-`web_search`, plus `get_page` for the two harness ones -- and an agent cannot
+Core `WebSearch`, `ExaSearch`, and `YouSearch` name their tools the same way
+(`web_search`, plus `get_page` for the two harness ones), and an agent cannot
 have two tools with the same name, so adding one of them next to
 `KeenableSearch` fails on the agent's first run. Give an agent one web search
 capability, or wrap the extra one in [`PrefixTools`][pydantic_ai.capabilities.PrefixTools] to rename its tools.

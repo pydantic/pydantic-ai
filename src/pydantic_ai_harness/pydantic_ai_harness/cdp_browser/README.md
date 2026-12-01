@@ -12,6 +12,30 @@ typed, one-action-per-call browsing, use [Playwright Browser](../playwright/) in
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: CDP Browser: code sends raw CDP commands to a throwaway Chrome tab
+    accDescr: The model writes a Python script that CodeMode runs. The script calls browser_cdp in CDPBrowser, one CDP command per call; commands outside allowed_methods are refused. Allowed commands reach a Chrome tab with a throwaway profile, one per run. Every request the tab makes passes an egress guard in Chrome, which lets allowed sites through and refuses private addresses and hosts the policy refuses.
+    model(["model"])
+    code["CodeMode()<br/>script calls browser_cdp<br/>in loops"]:::capability
+    tool["CDPBrowser()<br/>browser_cdp(method, params)"]:::capability
+    methods["commands outside<br/>allowed_methods"]:::blocked
+    chrome["Chrome tab<br/>throwaway profile,<br/>one per run"]:::external
+    guard["egress guard<br/>in Chrome"]:::capability
+    web["allowed sites<br/>on the web"]:::external
+    refused["private addresses and<br/>hosts the policy refuses"]:::blocked
+    model -->|"Python script"| code
+    code -->|"one CDP command<br/>per call"| tool
+    tool -.-x methods
+    tool --> chrome
+    chrome -->|"every request"| guard
+    guard --> web
+    guard -.-x refused
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Installation
 
 The `cdp-browser` extra pulls in the websocket client. Chrome or Chromium is a separate install:
