@@ -1,0 +1,352 @@
+from __future__ import annotations as _annotations
+
+import random
+
+import pytest
+
+from pydantic_ai._text_tag_scanner import (
+    DEFAULT_HOLDBACK_CAP,
+    Segment,
+    TagBody,
+    TagEnd,
+    TagSpec,
+    TagStart,
+    Text,
+    TextTagScanner,
+)
+
+STAGE = TagSpec.named('stage', body='json')
+APP_STAGE = TagSpec.named('app:stage', body='json')
+NOTE = TagSpec.named('note', body='text')
+THINK = TagSpec.literal('<think>', '</think>')
+
+
+def md(text: str) -> str:
+    """Write the backticks of Markdown as `~`, which the RST check doesn't mistake for RST."""
+    return text.replace('~', '`')
+
+
+def scan_chunks(specs: list[TagSpec], chunks: list[str], *, skip_code: bool = False) -> list[Segment]:
+    scanner = TextTagScanner(specs, skip_code=skip_code)
+    segments: list[Segment] = []
+    for chunk in chunks:
+        segments.extend(scanner.feed(chunk))
+    segments.extend(scanner.flush())
+    return merge(segments)
+
+
+def merge(segments: list[Segment]) -> list[Segment]:
+    """Join the adjacent text and body segments that different chunkings split differently."""
+    merged: list[Segment] = []
+    for segment in segments:
+        if merged and isinstance(segment, Text) and isinstance(last := merged[-1], Text):
+            merged[-1] = Text(last.text + segment.text)
+        elif (
+            merged
+            and isinstance(segment, TagBody)
+            and isinstance(last := merged[-1], TagBody)
+            and last.spec == segment.spec
+        ):
+            merged[-1] = TagBody(segment.spec, last.text + segment.text)
+        else:
+            merged.append(segment)
+    return merged
+
+
+def scan(specs: list[TagSpec], text: str, *, skip_code: bool = False) -> list[Segment]:
+    return scan_chunks(specs, [text], skip_code=skip_code)
+
+
+def test_json_tag():
+    assert scan([STAGE], 'hi <stage>{"stage": "intake"}</stage> bye') == [
+        Text('hi '),
+        TagStart(STAGE, '<stage>'),
+        TagBody(STAGE, '{"stage": "intake"}'),
+        TagEnd(STAGE, '</stage>', closed=True),
+        Text(' bye'),
+    ]
+
+
+def test_text_tag_streams_its_body():
+    scanner = TextTagScanner([NOTE])
+    assert scanner.feed('<note id="1">ab') == [TagStart(NOTE, '<note id="1">'), TagBody(NOTE, 'ab')]
+    assert scanner.streaming_spec == NOTE
+    assert scanner.feed('c</no') == [TagBody(NOTE, 'c')]
+    assert scanner.holding
+    assert scanner.feed('te>d') == [TagEnd(NOTE, '</note>', closed=True), Text('d')]
+    assert scanner.streaming_spec is None
+    assert not scanner.holding
+
+
+def test_literal_tag_that_is_not_xml():
+    spec = TagSpec.literal(' thinking', ' response')
+    assert scan([spec], 'a thinking b response c') == [
+        Text('a'),
+        TagStart(spec, ' thinking'),
+        TagBody(spec, ' b'),
+        TagEnd(spec, ' response', closed=True),
+        Text(' c'),
+    ]
+
+
+def test_namespaced_tag_and_whitespace_after_angle_bracket():
+    assert scan([APP_STAGE], '< app:stage >{}</ app:stage >') == [
+        TagStart(APP_STAGE, '< app:stage >'),
+        TagBody(APP_STAGE, '{}'),
+        TagEnd(APP_STAGE, '</ app:stage >', closed=True),
+    ]
+    assert scan([APP_STAGE], '<\n app:stage\tid="1">{}</app:stage>')[0] == TagStart(APP_STAGE, '<\n app:stage\tid="1">')
+
+
+@pytest.mark.parametrize(
+    'text',
+    [
+        'a < b and c > d',
+        '<stage2>{}</stage2>',
+        '<stagey>',
+        '<stage/>',
+        '<stage x<y>',
+        '< 3',
+        '<',
+        '</stage>',
+        'x <stage',
+        '<<stage',
+    ],
+)
+def test_not_a_tag_is_plain_text(text: str):
+    assert scan([STAGE], text) == [Text(text)]
+
+
+def test_unclosed_tags_are_released_as_text():
+    assert scan([STAGE], 'a <stage>{"x": 1}') == [Text('a <stage>{"x": 1}')]
+    assert scan([STAGE], 'a <stage>') == [Text('a <stage>')]
+    assert scan([STAGE], '<stage>{}</sta') == [Text('<stage>{}</sta')]
+    assert scan([STAGE], '<stage>{}</stagex>') == [Text('<stage>{}</stagex>')]
+    assert scan([STAGE], '<stage>{}< /x>') == [Text('<stage>{}< /x>')]
+    assert scan([STAGE], '<stage>{}</ stage') == [Text('<stage>{}</ stage')]
+
+
+def test_unclosed_text_tag_ends_unclosed():
+    assert scan([NOTE], '<note>a</no') == [
+        TagStart(NOTE, '<note>'),
+        TagBody(NOTE, 'a</no'),
+        TagEnd(NOTE, '', closed=False),
+    ]
+
+
+def test_text_tag_body_may_contain_angle_brackets():
+    assert scan([NOTE], '<note>a < b</note>') == [
+        TagStart(NOTE, '<note>'),
+        TagBody(NOTE, 'a < b'),
+        TagEnd(NOTE, '</note>', closed=True),
+    ]
+
+
+def test_several_specs_and_adjacent_tags():
+    assert scan([STAGE, NOTE], '<stage>{}</stage><note>n</note>') == [
+        TagStart(STAGE, '<stage>'),
+        TagBody(STAGE, '{}'),
+        TagEnd(STAGE, '</stage>', closed=True),
+        TagStart(NOTE, '<note>'),
+        TagBody(NOTE, 'n'),
+        TagEnd(NOTE, '</note>', closed=True),
+    ]
+
+
+def test_holds_back_only_while_the_text_can_still_become_a_tag():
+    scanner = TextTagScanner([STAGE])
+    assert scanner.feed('a ') == [Text('a ')]
+    assert scanner.feed('<') == []
+    assert scanner.feed(' sta') == []
+    assert scanner.holding
+    assert scanner.feed('x') == [Text('< stax')]
+    assert not scanner.holding
+    assert scanner.feed('<stage>{"a":') == []
+    assert scanner.feed('1}') == []
+    assert scanner.feed('</stage>b') == [
+        TagStart(STAGE, '<stage>'),
+        TagBody(STAGE, '{"a":1}'),
+        TagEnd(STAGE, '</stage>', closed=True),
+        Text('b'),
+    ]
+
+
+def test_flush_releases_held_text():
+    scanner = TextTagScanner([STAGE])
+    assert scanner.feed('a <sta') == [Text('a ')]
+    assert scanner.flush() == [Text('<sta')]
+    assert scanner.flush() == []
+    assert scanner.feed('<stage>{}') == []
+    assert scanner.flush() == [Text('<stage>{}')]
+    assert scanner.feed('<stage>') == []
+    assert scanner.flush() == [Text('<stage>')]
+
+
+def test_flush_without_ending_an_open_text_tag():
+    scanner = TextTagScanner([NOTE])
+    assert scanner.feed('<note>a</n') == [TagStart(NOTE, '<note>'), TagBody(NOTE, 'a')]
+    assert scanner.flush(end_tag=False) == [TagBody(NOTE, '</n')]
+    assert scanner.streaming_spec == NOTE
+    assert scanner.feed('b</note>') == [TagBody(NOTE, 'b'), TagEnd(NOTE, '</note>', closed=True)]
+    assert scanner.feed('<note>c') == [TagStart(NOTE, '<note>'), TagBody(NOTE, 'c')]
+    assert scanner.flush() == [TagEnd(NOTE, '', closed=False)]
+
+
+def test_holdback_cap_releases_a_long_opening_tag_as_text():
+    spec = TagSpec.named('stage', body='json', holdback_cap=20)
+    attrs = 'x' * 30
+    scanner = TextTagScanner([spec])
+    assert scanner.feed('<stage ') == []
+    assert scanner.feed(attrs[:10]) == []
+    assert scanner.feed(attrs[10:] + '>{}</stage>') == [Text(f'<stage {attrs}>{{}}</stage>')]
+    assert scan([spec], f'<stage {attrs}>{{}}</stage>') == [Text(f'<stage {attrs}>{{}}</stage>')]
+
+
+def test_holdback_cap_releases_a_long_json_body_as_text():
+    spec = TagSpec.named('stage', body='json', holdback_cap=20)
+    assert scan([spec], '<stage>{"k": "01234567890123456789"}</stage>') == [
+        Text('<stage>{"k": "01234567890123456789"}</stage>')
+    ]
+    # The body is scanned again once the tag is released, so a tag inside it is still found.
+    assert scan([spec], '<stage>0123456789012345678901234<stage>{}</stage>') == [
+        Text('<stage>0123456789012345678901234'),
+        TagStart(spec, '<stage>'),
+        TagBody(spec, '{}'),
+        TagEnd(spec, '</stage>', closed=True),
+    ]
+    assert scan([spec], '<stage>' + 'x' * 5 + '</stage>' + 'y' * 100) == [
+        TagStart(spec, '<stage>'),
+        TagBody(spec, 'xxxxx'),
+        TagEnd(spec, '</stage>', closed=True),
+        Text('y' * 100),
+    ]
+
+
+def test_default_holdback_cap():
+    assert DEFAULT_HOLDBACK_CAP == 400
+    body = 'x' * 395
+    assert scan([STAGE], f'<stage>{body}</stage>') == [Text(f'<stage>{body}</stage>')]
+
+
+def test_literal_tag_longer_than_the_cap_still_matches():
+    spec = TagSpec.literal('<' + 'a' * 30 + '>', '</a>', holdback_cap=5)
+    assert spec.holdback_cap == 32
+    assert scan([spec], '<' + 'a' * 30 + '>x</a>')[0] == TagStart(spec, '<' + 'a' * 30 + '>')
+
+
+def test_skips_inline_code():
+    text = md('use ~<stage>{}</stage>~ or ~~a <stage>{}</stage> b~~ then <stage>{}</stage>')
+    assert scan([STAGE], text, skip_code=True) == [
+        Text(md('use ~<stage>{}</stage>~ or ~~a <stage>{}</stage> b~~ then ')),
+        TagStart(STAGE, '<stage>'),
+        TagBody(STAGE, '{}'),
+        TagEnd(STAGE, '</stage>', closed=True),
+    ]
+    assert len(scan([STAGE], text)) > 3
+
+
+def test_skips_code_fences():
+    text = md('a\n~~~xml\n<stage>{}</stage>\n~~ <stage>{}</stage>\n~~~\n<stage>{}</stage>')
+    assert scan([STAGE], text, skip_code=True) == [
+        Text(md('a\n~~~xml\n<stage>{}</stage>\n~~ <stage>{}</stage>\n~~~\n')),
+        TagStart(STAGE, '<stage>'),
+        TagBody(STAGE, '{}'),
+        TagEnd(STAGE, '</stage>', closed=True),
+    ]
+    # A longer fence is only closed by an equally long one, and it may be indented.
+    text = '````\n```\n<stage>{}</stage>\n  ````\n<stage>{}</stage>'
+    assert [s for s in scan([STAGE], text, skip_code=True) if isinstance(s, TagStart)] == [TagStart(STAGE, '<stage>')]
+
+
+def test_inline_code_ends_at_a_blank_line_and_unclosed_backticks_do_not_hide_later_tags():
+    assert scan([STAGE], 'a ` b\n\n<stage>{}</stage>', skip_code=True)[1:] == [
+        TagStart(STAGE, '<stage>'),
+        TagBody(STAGE, '{}'),
+        TagEnd(STAGE, '</stage>', closed=True),
+    ]
+    text = md('a ~~ b ~ <stage>{}</stage>')
+    assert scan([STAGE], text, skip_code=True) == [Text(text)]
+
+
+def test_backticks_in_the_middle_of_a_line_do_not_open_a_fence():
+    text = 'a ```b``` <stage>{}</stage>'
+    assert [s for s in scan([STAGE], text, skip_code=True) if isinstance(s, TagStart)] == [TagStart(STAGE, '<stage>')]
+
+
+def test_flush_resets_code_state():
+    scanner = TextTagScanner([STAGE], skip_code=True)
+    scanner.feed('```\n')
+    scanner.flush()
+    assert [s for s in scanner.feed('<stage>{}</stage>') if isinstance(s, TagStart)] == [TagStart(STAGE, '<stage>')]
+
+
+FRAGMENTS = [
+    '<',
+    '>',
+    '/',
+    ' ',
+    '\n',
+    '\n\n',
+    '`',
+    md('~~'),
+    '```',
+    '```\n',
+    'a',
+    'x y',
+    '{"a": 1}',
+    'stage',
+    'note',
+    'think',
+    '<stage>',
+    '</stage>',
+    '< stage',
+    '</ stage >',
+    '<note id="1">',
+    '</note>',
+    '<think>',
+    '</think>',
+    '<app:stage>',
+    '</app:stage>',
+    ' thinking',
+    ' response',
+]
+
+
+def random_chunks(rng: random.Random, text: str) -> list[str]:
+    cuts = sorted(rng.sample(range(len(text) + 1), k=rng.randint(0, min(len(text), 8)))) if text else []
+    bounds = [0, *cuts, len(text)]
+    return [text[a:b] for a, b in zip(bounds, bounds[1:])]
+
+
+@pytest.mark.parametrize('skip_code', [False, True])
+@pytest.mark.parametrize('cap', [6, 12, DEFAULT_HOLDBACK_CAP])
+def test_every_chunking_gives_the_same_segments(skip_code: bool, cap: int):
+    specs = [
+        TagSpec.named('stage', body='json', holdback_cap=cap),
+        TagSpec.named('app:stage', body='json', holdback_cap=cap),
+        TagSpec.named('note', body='text', holdback_cap=cap),
+        TagSpec.literal('<think>', '</think>', holdback_cap=cap),
+        TagSpec.literal(' thinking', ' response', holdback_cap=cap),
+    ]
+    rng = random.Random(3007)
+    for _ in range(600):
+        text = ''.join(rng.choices(FRAGMENTS, k=rng.randint(0, 14)))
+        expected = scan(specs, text, skip_code=skip_code)
+        # One character at a time is the extreme, and the rest are random.
+        for chunks in [list(text), *(random_chunks(rng, text) for _ in range(4))]:
+            assert scan_chunks(specs, chunks, skip_code=skip_code) == expected, (text, chunks)
+
+
+def _raw(segment: Segment) -> str:
+    return segment.text if isinstance(segment, Text | TagBody) else segment.raw
+
+
+@pytest.mark.parametrize('skip_code', [False, True])
+def test_no_text_is_lost_or_invented(skip_code: bool):
+    """Each segment's text, joined, is the input, except where a text tag that never closed has no closing tag."""
+    specs = [STAGE, APP_STAGE, NOTE, THINK]
+    rng = random.Random(12359)
+    for _ in range(600):
+        text = ''.join(rng.choices(FRAGMENTS, k=rng.randint(0, 14)))
+        chunks = random_chunks(rng, text)
+        assert ''.join(_raw(s) for s in scan_chunks(specs, chunks, skip_code=skip_code)) == text, (text, chunks)

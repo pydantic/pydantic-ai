@@ -165,6 +165,38 @@ async def test_closing_think_tag_after_tool_is_not_leaked_as_text(allow_model_re
     ]
 
 
+@pytest.mark.parametrize(
+    'chunks, expected_parts',
+    [
+        pytest.param(
+            ['<th', 'ink>Check', 'ing</th', 'ink>Done'],
+            [ThinkingPart(content='Checking', id='content', provider_name='openai'), TextPart('Done')],
+            id='split-tags',
+        ),
+        pytest.param(['Hi <thi'], [TextPart('Hi <thi')], id='held-back-at-the-end-of-the-stream'),
+    ],
+)
+async def test_thinking_tags_split_across_chunks(
+    allow_model_requests: None, chunks: list[str], expected_parts: list[ModelResponsePart]
+):
+    model = OpenAIChatModel(
+        'test',
+        provider=OpenAIProvider(
+            openai_client=MockOpenAI.create_mock_stream(
+                [*(text_chunk(text) for text in chunks[:-1]), text_chunk(chunks[-1], finish_reason='stop')]
+            )
+        ),
+        profile=OpenAIModelProfile(thinking_tags=('<think>', '</think>')),
+    )
+    async with model.request_stream(
+        [ModelRequest(parts=[UserPromptPart('Hi.')])], None, ModelRequestParameters()
+    ) as response:
+        async for _ in response:
+            pass
+
+    assert response.get().parts == expected_parts
+
+
 @pytest.mark.skipif(not ag_ui_imports_successful(), reason='ag-ui-protocol not installed')
 @pytest.mark.parametrize(
     'ag_ui_version, expected_events',

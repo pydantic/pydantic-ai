@@ -99,6 +99,11 @@ class OpenAIStreamedResponse(StreamedResponse):
             if not self._has_finish_reason and not self._has_refusal and not self.cancelled:
                 # Some OpenAI-compatible providers never send a finish reason.
                 self.finish_reason = self._missing_finish_reason()
+            # Release text held back as a possible thinking tag first, so the annotations see all of the text.
+            for event in self._parts_manager.flush_text_tags():
+                if isinstance(event, PartStartEvent):
+                    self._start_content_part(event)
+                yield event
             for event in self._flush_pending_chat_annotations():
                 yield event
 
