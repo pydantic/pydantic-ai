@@ -23,11 +23,11 @@ Delegating tools and output functions must be `async def` and use `await delegat
 `run_sync()` or `run_stream_sync()` inside them. The parent may still use `run_sync()` at the application boundary.
 
 Text the parent's model writes for the delegate (the `topic` above) is model-authored, not the user's or the
-application's. Pass text the user wrote or the application owns (the user's original request, constraints, IDs) through
-`deps=ctx.deps` (or `deps=` built from it), so the delegate gets it verbatim rather than paraphrased by the parent. Put
-the parent's own guidance in the delegate's prompt, worded as coming from the parent ("The parent agent asks you to
-research ..."), and keep it out of the delegate's `instructions=` and system prompt, which are the application's voice:
-a delegate that treats whatever the parent model wrote as the application's rules also inherits anything the parent was
+application's. When the delegate needs the user's own words, add them to the delegate's prompt yourself from
+`ctx.prompt` (the parent run's user prompt), labelled as the user's, rather than relying on the parent's paraphrase.
+Word the parent's guidance as coming from the parent ("The parent agent asks you to research ..."), and keep it, like
+any other run-time text, out of the delegate's `instructions=` and system prompt, which are the application's voice: a
+delegate that treats whatever the parent model wrote as the application's rules also inherits anything the parent was
 talked into.
 
 Good split:
