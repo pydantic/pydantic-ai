@@ -730,6 +730,7 @@ async def compact_with_span(
     tokenizer: Callable[[str], int] | None = None,
     model_requested: bool = False,
     background: BackgroundOutcome | None = None,
+    record_size: bool = True,
 ) -> list[ModelMessage]:
     """Run *compact* and emit a `compact_messages` span when it changes the history.
 
@@ -749,6 +750,9 @@ async def compact_with_span(
             `compaction.model_requested` (set only when `True`).
         background: What became of a background compaction, recorded as `compaction.background`
             when there was one.
+        record_size: Whether to record the compacted history's size on the request it ends with,
+            the request about to be sent. A history compacted between runs doesn't send it, and
+            its last request is the caller's, so it's left as it was.
     """
     token = open_receipt_scope()
     recorded_attributes: dict[str, AttributeValue] = {}
@@ -761,7 +765,8 @@ async def compact_with_span(
         reset_receipt_scope(token)
     if not _history_changed(messages, compacted):
         return messages
-    record_compacted_size(compacted)
+    if record_size:
+        record_compacted_size(compacted)
     with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
         if span.is_recording():
             span.set_attributes(
