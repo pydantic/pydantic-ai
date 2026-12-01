@@ -3335,6 +3335,8 @@ async def test_unapproved_tool_invalid_args_retry_streams_the_retry_result():
     assert [(event.event_kind, event.tool_call_id) for event in tool_events] == snapshot(
         [('function_tool_call', 't1'), ('function_tool_result', 't1')]
     )
+    [result_event] = [event for event in tool_events if isinstance(event, FunctionToolResultEvent)]
+    assert result_event.part.outcome == 'retried'
 
 
 def test_unapproved_tool_invalid_args_max_retries_exceeded():
