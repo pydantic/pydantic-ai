@@ -3379,8 +3379,9 @@ def test_a_subagents_own_timeout_error_is_not_marked_as_timed_out(
             )
         )
     assert rc == 0
+    # pydantic-ai records the delegate's failed stream on its request span, with no `timeout` mark.
     assert _span_outcomes(agent_spans) == [
-        ('chat', 'UNSET', None),
+        ('chat', 'ERROR', None),
         ('chat', 'UNSET', None),
         ('chat', 'UNSET', None),
         ('execute_tool', 'UNSET', None),
@@ -3434,7 +3435,10 @@ def test_run_timeout_marks_the_spans_it_cuts_off(
 
 
 def test_a_failed_stream_is_not_marked_as_timed_out(agent_spans: InMemorySpanExporter):
-    """pydantic-ai cancels a request whose stream failed, under a run cap that has not expired."""
+    """pydantic-ai cancels a request whose stream failed, under a run cap that has not expired.
+
+    It records the stream's error on the request span itself, which the shim leaves without a `timeout` mark.
+    """
 
     async def _stream(_messages: list[ModelMessage], _info: AgentInfo):
         yield 'partial'
@@ -3447,7 +3451,7 @@ def test_a_failed_stream_is_not_marked_as_timed_out(agent_spans: InMemorySpanExp
             )
         )
     assert rc == 1
-    assert _span_outcomes(agent_spans) == [('chat', 'UNSET', None), ('invoke_agent', 'ERROR', None)]
+    assert _span_outcomes(agent_spans) == [('chat', 'ERROR', None), ('invoke_agent', 'ERROR', None)]
 
 
 def test_run_with_timeout_emits_error_on_global_timeout(monkeypatch: pytest.MonkeyPatch):
