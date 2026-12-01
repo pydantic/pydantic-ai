@@ -1991,6 +1991,11 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                     **kwargs,
                 ),
             )
+            # Only a client-held history loads the client's messages on their own. The server-held paths load
+            # them against the stored history, where AG-UI fills in a tool result's call from it, so reading
+            # `messages` there would fail a valid request.
+            if adapter._client_holds_history:
+                adapter.messages
         except ValidationError as e:
             return validation_error_response(e)
 
