@@ -368,7 +368,9 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   gets a failing "Awaiting maintainer" status until a `User` with write access applies
   `trusted:ci-run`. The label stays valid across pushes; the gate checks who applied it last.
 - `detect` runs `pr_review_checks.py` on the head's `git diff`, read as data, and starts one review
-  job per selected check. A check selects the files under its trigger paths, and can also select a
+  job per selected check. It diffs against the base branch's tip, which it fetches once and hands to
+  every review job. The PR files API, which lists the review context's files, compares against that
+  tip, and the event's `pull_request.base.sha` can lag a base commit the head already merged. A check selects the files under its trigger paths, and can also select a
   file whose changed lines match its diff tokens. A check's joint paths select it without making it
   the file's owner. The `general` check reviews every changed source, workflow and configuration
   file that no selected check owns by path. The `tests-and-dependencies`
@@ -392,7 +394,7 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   tuned down from recorded runs. Token totals are recorded and never capped. With `LOGFIRE_TOKEN`
   set, OpenCode exports its own spans and logs over OTLP, and the runner exports one span per review
   on every outcome, a failed, rejected or cancelled review included. The span names the provider,
-  model and plan of the review's last OpenCode run, such as `the backup Coding Plan`, and how many runs the
+  model and plan of the review's last OpenCode run, such as `the Coding Plan`, and how many runs the
   review took. When the review's run completes or reaches its time budget, the span adds its steps,
   tokens, its input, output and cache-read tokens, and its duration. A validated answer adds the
   outcome, the number of findings, and how many findings the review dropped as outside its files or
@@ -446,7 +448,12 @@ When the Claude subscription rejects a five-hour or seven-day window, `category-
 classification with OpenCode and its [Coding Plan fallback](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan).
 `category-classify` detects that rejection with douwebot's step, `Detect Claude subscription limit`, which runs
 `.github/scripts/douwebot_usage_limit.py`. Every other Claude failure fails `category-classify`, a revoked or expired
-credential included.
+credential included. On such a failure, the script's job-log error names each of `api_error_status`, `api_error` and
+`terminal_reason` that the execution file's last `result` message sets to a non-null value. When `api_error_status` or
+`api_error` is set, the turn ended on an API error, and the error also names `api_error_type` and the error text in
+`result`. On any other turn, `result` holds text Claude wrote, and the script never prints it. When the message sets
+none of the three, the error says no API-error fields were recorded and names whichever of `is_error` and `num_turns`
+the message sets. When the execution file is missing or unreadable, the error says so instead.
 
 - `category-classify-opencode` runs on a fresh runner, so nothing the Claude run wrote reaches it.
 - Its `Prefetch PR context` step saves the output of the `gh` commands the Claude prompt names: `gh pr view`,
@@ -468,68 +475,63 @@ OpenCode run on `opencode-go/deepseek-v4.1-flash` with `OPENCODE_API_KEY`, a Con
 `run_with_fallback` in `.github/scripts/douwebot_opencode_run.py` hands a refused run down this chain:
 
 1. `opencode-go/deepseek-v4.1-flash` with `OPENCODE_API_KEY`.
-2. `zai-coding-plan/glm-5.4` on the first Z.AI Coding Plan account: `ZAI_API_KEY`, the primary, or
-   `ZAI_BACKUP_API_KEY`, the backup.
-3. `zai-coding-plan/glm-5.4` on the other account.
+2. `zai-coding-plan/glm-5.4` on the Z.AI Coding Plan, with `ZAI_API_KEY`.
 
 OpenCode 2.2.5's bundled catalog lacks `glm-5.4`, so each Coding Plan run's config declares the model with its
 `MODEL_DECLARATIONS` entry. The entry sets the 1,000,000-token context and 131,072-token output limit that
 [models.dev](https://models.dev/api.json) lists, and Z.AI's low reasoning effort (`reasoning_effort: "low"`).
 
-The workflow's run number plus the run's place in its job matrix picks the first account: the primary when the sum is
-even, the backup when it is odd. Run numbers count up within a workflow, so consecutive runs alternate accounts. Each
-`PR Review Checks` review passes its check's place in the `detect` matrix, so the checks of one run alternate too.
-Every other caller is a single job and passes 0. Replayed on the 12 `PR Review Checks` runs that started together at
-06:28Z on 2026-11-12, such as [run 43168376242](https://github.com/pydantic/pydantic-ai/actions/runs/43168376242),
-this rule puts 16 of their 33 reviews on the primary first and 17 on the backup. Without `ZAI_BACKUP_API_KEY`, the
-chain is Go, then the primary.
-
-A run moves to the next provider when OpenCode exited non-zero, the next account's key is set, and one of these holds:
+A run moves to the next link when OpenCode exited non-zero and one of these holds:
 
 - The provider refused the run before its first step: the event stream has no `step_finish` event, and its last
   `error` event has a type the refusing provider hands over. That is `provider.go-limit` or `provider.quota` from Go,
-  and `provider.quota` or `provider.rate-limit` from the first Coding Plan account. OpenCode 2.2.5 retries a rate
+  and `provider.quota` or `provider.rate-limit` from the Coding Plan. OpenCode 2.2.5 retries a rate
   limit within the run before it writes `provider.rate-limit`, and does not retry the other types; see `isRetryable`
   in [`provider-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts) and
   `toSessionError` in
   [`to-session-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/to-session-error.ts).
-- The first Coding Plan account rate-limited the run after it took steps: the stream has a `step_finish` event, and
-  its last `error` event is a `provider.rate-limit`. The job log says that account rate-limited the run after it took
-  steps, and names the account that restarts it.
+- The Coding Plan rate-limited the run after it took steps: the stream has a `step_finish` event, and its last
+  `error` event is a `provider.rate-limit`. The job log says that model rate-limited the run after it took steps, and
+  names the link that restarts it.
 
 `PR Review Checks` hands a review on in two more cases, which no other caller does:
 
-- An OpenCode Go link failed the run with `provider.transport`, `provider.internal` or `provider.invalid-output`, before
-  or after the run took steps. OpenCode 2.2.5 retries a failed step up to 10 times when `isRetryable` in
+- An OpenCode Go or Mistral link failed the run with `provider.transport`, `provider.internal`,
+  `provider.invalid-output` or `provider.quota`, before or after the run took steps. OpenCode 2.2.5 retries a failed
+  step up to 10 times when `isRetryable` in
   [`provider-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts) accepts
   its error; see [`step.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/runner/step.ts)
   and [`model-retry.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/model-retry.ts). So such an
   error in the stream either outlasted those retries or was one OpenCode does not retry, and another provider can still
-  serve the review. The job log says that model failed the run with that type, and names the link that restarts it.
+  serve the review. A quota spent mid-review, such as Mistral's Vibe budget, is not the next link's quota, so the next
+  link can still serve.
+  The job log says that model failed the run with that type, and names the link that restarts it.
 - A link other than the last served an answer the review rejects. The job log names the reason and the link that
   restarts the review. The last link's rejected answer fails the review.
 
-The next provider runs the whole run again from scratch, as its own `Attempt`. Each provider runs a run at most once.
-Outside `PR Review Checks`, a run therefore restarts at most once, and Go never restarts one. A `provider.quota` after a
-step fails the job. The chain leaves out a Z.AI account without a key.
+The next link runs the whole run again from scratch, as its own `Attempt`. Each link runs a run at most once. Outside
+`PR Review Checks`, no caller passes `restart_errors`, so Go hands a run on only before its first step, and a
+`provider.quota` after a step fails the job. The Coding Plan, the last link there, never restarts a run. The chain
+leaves out a link without its key.
 
 OpenCode 2.2.5 types any HTTP 402, and a Z.AI HTTP 429 whose message names a plan, quota or balance limit,
 `provider.quota`. Those 429s include the 5-hour, weekly and monthly windows (`1308`, `1310`, `1316` to `1321`), an
-expired plan (`1309`), a plan without the model (`1311`) and an empty balance (`1113`), so each hands the run to the
-other account. OpenCode types every other 429 `provider.rate-limit` and retries it within the run, such as `1302`
-request-rate limits and `1305` overload; see `classify` in
-[`provider-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts). A rate
-limit that outlasts those retries hands the run to the other account too, before or after the run took steps.
+expired plan (`1309`), a plan without the model (`1311`) and an empty balance (`1113`). OpenCode types every other 429
+`provider.rate-limit` and retries it within the run, such as `1302` request-rate limits and `1305` overload; see
+`classify` in [`provider-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts).
+A configured chain's next link takes a run the Coding Plan refused either way, or rate-limited after steps.
 
 Every other failure fails the job, including a rejected key, a provider outage, a time-budget stop, a timeout and an
-invalid answer that no case above hands on. A run the other account also refuses or rate-limits fails the job. A
-fallback run, a restart included, gets only the rest of the time budget. OpenCode 2.2.5 reads the Coding Plan key from `ZHIPU_API_KEY` only,
-so each Z.AI run sets that variable to its account's key. Each run's config allows only its provider and pins the `title`,
+invalid answer that no case above hands on, and a refusal or rate limit on the last link. A fallback run, a restart
+included, gets only the rest of the time budget. OpenCode 2.2.5 reads the Coding Plan key from `ZHIPU_API_KEY` only, so
+each Z.AI run sets that variable to the key `ZAI_API_KEY` holds. Each run's config allows only its provider and pins
+the `title`,
 `compaction` and `summary` agents to its model. Its environment holds no provider key but that account's. The job log names the
 model and the plan that served the run. When a run's process fails, the job log names that run's model, its plan, and the
 `type` and `status` of its stream's last `error` event. It also names the provider's `error.code` from that event's
 response body, such as Z.AI's `1302` request-rate limit or `1305` overload, both of which OpenCode types
-`provider.rate-limit`. For a `provider.go-limit`, it also names the OpenCode Go usage window that refused the run,
+`provider.rate-limit`. A body without an `error` object gives its top-level `code` instead, such as Mistral's `1300`
+rate limit. For a `provider.go-limit`, it also names the OpenCode Go usage window that refused the run,
 from the response body's `metadata.limitName`, such as `5 hour`, `weekly` or `monthly`, and the event's `retryAfterMs`,
 which OpenCode sets from the response's `Retry-After`; see `goLimit` and `providerError` in
 [`to-session-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/to-session-error.ts).
@@ -546,10 +548,10 @@ With `LOGFIRE_TOKEN` set, `run_with_fallback` makes each run export OpenCode's s
 douwebot's OpenCode fallback, `Category Classify`'s OpenCode fallback and `PR Review Checks` set the token. Each
 run's resource attributes name the repository, `github.run_id`, `github.run_attempt` and `github.job`, then the
 caller's attributes. They end with the run's plan as `opencode_fallback.plan`, and its place in the chain, counting
-from 1, as `opencode_fallback.attempt`. OpenCode's own spans carry no model or plan attribute, and both Coding Plan
-accounts call the same endpoint, so only `opencode_fallback.plan` tells their runs apart. A restart is its own
-attempt. The `PR Review Checks` review span adds `pr_review_checks.restarted` when the review's chain moved past a run
-that took a step or served a rejected answer.
+from 1, as `opencode_fallback.attempt`. OpenCode's own spans carry no model or plan attribute, so only
+`opencode_fallback.plan` names a run's plan there. A restart is its own attempt. The `PR Review Checks` review span
+adds `pr_review_checks.restarted` when the review's chain moved past a run that took a step or served a rejected
+answer.
 
 As each run ends, `run_with_fallback` also exports an `OpenCode run` span for it, under the service
 `opencode-fallback`, so a later run's failure cannot drop it. Each span carries its run's resource attributes above,
@@ -569,10 +571,9 @@ of their own.
 Threat detection does not set the token. Its `gh-aw.detector.result` span records each detection's usage and outcome,
 and the provider and plan of its last run, which the detector step writes as its `provider` and `plan` outputs.
 
-The Coding Plan runs draw on the same accounts as the gh-aw agent workflows, and the primary also serves Pydanty; see
+The Coding Plan runs draw on the same account as the gh-aw agent workflows and Pydanty; see
 [Shared Z.AI account limits](#shared-zai-account-limits). `PR Review Checks` starts several reviews per pull request
-in parallel, so one Go limit can move all of them onto the Coding Plan at once. The alternating first account splits
-them across both accounts.
+in parallel, so one Go limit can move all of them onto the Coding Plan at once.
 
 ## `PR_REVIEW_MODEL_CHAIN` replaces the `PR Review Checks` chain
 
@@ -597,8 +598,9 @@ outside this table makes the whole value invalid:
 | Provider | `secret` | Plan the job log names |
 |---|---|---|
 | `opencode-go`, OpenCode Go | `OPENCODE_API_KEY` | `OpenCode Go` |
-| `zai-coding-plan`, the GLM Coding Plan | `ZAI_API_KEY` or `ZAI_BACKUP_API_KEY` | `the primary Coding Plan` or `the backup Coding Plan` |
+| `zai-coding-plan`, the GLM Coding Plan | `ZAI_API_KEY` | `the Coding Plan` |
 | `opencode`, OpenCode Zen | `null` | `the OpenCode Zen free tier` |
+| `mistral`, Mistral's API | `MISTRAL_API_KEY` | `Mistral Vibe` |
 
 The review step passes each secret by a fixed `secrets.<NAME>` expression, never by `secrets[...]`. The runner hands
 an entry's key only to the provider the table pairs it with. So the variable cannot send a key to another provider,
@@ -610,8 +612,8 @@ An entry changes only its link's model. Each link keeps its provider's hand-over
 the `PR Review Checks` cases included:
 
 - A link whose secret is empty is left out.
-- Consecutive entries on one model rotate by the run number plus the check's place in the matrix, as the two Coding
-  Plan accounts do above.
+- Consecutive entries on one model rotate by the run number plus the check's place in the `detect` matrix, so they
+  take turns being tried first.
 - The config of each configured link's run declares the link's model, so OpenCode 2.2.5 runs a model its bundled
   catalog lacks, such as `hy4-flash-free`. The declaration is the model's `MODEL_DECLARATIONS` entry, or empty for a
   model without one. An empty declaration leaves a model the catalog has unchanged.
@@ -623,6 +625,17 @@ the `PR Review Checks` cases included:
 - A Zen run sends Zen the same content a Go run sends Go. Zen offers free models
   for a limited time. Before you add one, check its data retention on
   [Zen's model list](https://opencode.ai/v2/docs/console/models/).
+- A Mistral link runs on `api.mistral.ai` with the key the `MISTRAL_API_KEY` secret holds, the Mistral Vibe
+  subscription's. OpenCode 2.2.5's bundled catalog lists `mistral/deepseek-v4-1-flash-1017`. OpenCode 2.2.5 types every
+  Mistral 402, such as a spent Vibe budget (`2304`), `provider.quota`. It retries every Mistral 429, a `1300` rate limit
+  or a `3505` lack of capacity, and types one that outlasts its retries `provider.rate-limit`; see Mistral's
+  [error codes](https://docs.mistral.ai/resources/error-glossary). A Mistral link hands a run on after
+  `provider.quota` or `provider.rate-limit` before the run's first step, and restarts it after a `provider.rate-limit`
+  once it took steps, as the Coding Plan does. It also restarts a run after the `PR Review Checks` failures that
+  restart a Go link. Mistral's per-minute token limit does not count cached prompt tokens. A Mistral run sends Mistral
+  the same content a Go run sends Go. Before a chain names a Mistral link, turn model training off in the key's
+  Mistral org, in both its Vibe toggle (Admin panel → Manage → Vibe → Privacy) and its API toggle (Admin panel →
+  Privacy), which are [separate](https://help.mistral.ai/en/articles/455207).
 
 This value runs the chain above, then falls back to Hy4 Flash on Go, then to Hy4 Flash on Zen's free tier:
 
@@ -630,7 +643,6 @@ This value runs the chain above, then falls back to Hy4 Flash on Go, then to Hy4
 [
   {"model": "opencode-go/deepseek-v4.1-flash", "secret": "OPENCODE_API_KEY"},
   {"model": "zai-coding-plan/glm-5.4", "secret": "ZAI_API_KEY"},
-  {"model": "zai-coding-plan/glm-5.4", "secret": "ZAI_BACKUP_API_KEY"},
   {"model": "opencode-go/hy4-flash-free", "secret": "OPENCODE_API_KEY"},
   {"model": "opencode/hy4-flash-free", "secret": null}
 ]
@@ -811,9 +823,7 @@ The validator's regressions live in `.github/scripts/test_weekly_ce_audit.py`; u
 ## Shared Z.AI account limits
 
 Treat Pydanty, these workflows and the [OpenCode fallback](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan)
-as consumers of the primary Z.AI account. The GitHub `ZAI_API_KEY` and Pydanty's production credential use that account.
-`ZAI_BACKUP_API_KEY` holds a second Coding Plan account, the backup account. These workflows use it only when the
-primary account cannot serve a run. The OpenCode fallback splits its runs across both accounts. Pydanty never uses it.
+as consumers of one Z.AI account. The GitHub `ZAI_API_KEY` and Pydanty's production credential use that account.
 Correlate overlapping workflow and Pydanty requests when investigating rate-limit failures.
 Include delegates and SDK retries in the request timeline.
 
@@ -860,26 +870,18 @@ Every decision, the gate's and the agent-start recheck's, also exports one
 - `github.job` is `provider_health` for the gate and `agent` for the recheck. The recheck joins
   gh-aw's agent-job trace. The gate runs before gh-aw starts that trace, so its span starts its own;
   join the two by the `github.run_id` resource attribute.
-- The span carries `provider_health.ready`, `.reason` and `.account`. Each checked account adds
-  `provider_health.<account>.ready`, `.reason` and `.quota.*`, the artifact's quota fields. A gate
-  that checked only the primary reports the decision as the primary's.
+- The span carries `provider_health.ready` and `.reason`, and repeats them with the artifact's quota
+  fields as `provider_health.primary.ready`, `.reason` and `.quota.*`. These names are kept so
+  existing Logfire queries keep matching.
 - `PR Review Checks` gives the controller to the `telemetry` check as a joint path, so the
   `general` check still reviews it.
 
 The runner's `Workflow finished` log adds `failure_kind` and `http_status` from the failure the
 record receives, and `zai_error_code` from a model HTTP error's body.
 
-The gate checks the primary account first. When the primary's own provider incident or its quota
-blocks it, and `ZAI_BACKUP_API_KEY` is set, the gate checks the backup account the same way. A
-workflow or task incident blocks both accounts, so the gate does not check the backup for it. The run
-blocks only when neither account can serve it. A ready decision outputs `account=primary` or
-`account=backup`, and its artifact records each account's own decision when it checked both.
-Without `ZAI_BACKUP_API_KEY`, the gate checks only the primary.
-
-`shared/engine-zai.md` gives the engine `ZAI_BACKUP_API_KEY` when the agent-start recheck below
-outputs `account=backup`, and `ZAI_API_KEY` otherwise. GitHub resolves that expression before
-`awf` starts. The AWF api-proxy receives the selected key, and `awf --exclude-env` keeps it out of
-the agent container. Keep the recheck's step id `agent_start_health`: the expression reads it.
+`shared/engine-zai.md` gives the engine `ZAI_API_KEY`. The AWF api-proxy receives it, and
+`awf --exclude-env` keeps it out of the agent container. Keep the recheck's step id
+`agent_start_health`: the steps after it read its outputs.
 
 The agent job waits for its engine concurrency slot after `provider_health` decides,
 sometimes for hours. Incidents and quota exhaustion from that wait must still stop
@@ -890,15 +892,14 @@ first pre-agent step, before any workspace script runs:
   workspace copy: the workspace can hold the PR head or its base branch.
 - It forwards the same environment as the `provider_health` job.
 - It replaces the `provider-health` artifact, so the monitor reconciles the decision the run
-  acted on. When that upload fails, the record and the monitor read the gate's decision instead. If the
-  recheck also chose another account than the gate, the agent job stops before inference, so neither
-  attributes the run to the wrong account. The monitor never reads a failure of these steps as a setup failure. A recheck
+  acted on. When that upload fails, the record and the monitor read the gate's decision instead. The monitor never
+  reads a failure of these steps as a setup failure. A recheck
   that errors opens no incident, like an error in the `provider_health` job.
 - A blocked decision fails the agent job before the engine step. Do not write a `noop`
   instead: `detection` runs on any agent output and would still spend a detection pass.
 
 A blocked recheck concludes the run as `failure`. For **CI Review**, `flag_failed_review`
-then labels the PR `ci-review-failed`. Keep `ZAI_API_KEY` and `ZAI_BACKUP_API_KEY` in the
+then labels the PR `ci-review-failed`. Keep `ZAI_API_KEY` in the
 `provider_health` job, these host steps, the `record` step of the `provider_health_record` job
 below, and the OpenCode threat detection step. gh-aw allows no secret in the agent job's post-steps. The agent container gets no Z.AI
 credential beyond the engine's own.
@@ -911,7 +912,7 @@ to the `provider-health` artifact. gh-aw's parser wrote that `agent-session.json
 host from the engine's verified recording. The record keeps the failure kind the runner
 reported. It marks a provider-scope kind confirmed only when the job's own Z.ai check observes
 the same condition: the credential rejected with HTTP 401 or 403, or the plan's quota exhausted.
-That check uses the key of the account the run used, which the record reads from the health decision.
+That check uses `ZAI_API_KEY`. The record accepts `--health-artifact` without reading it, because older locks pass it.
 gh-aw runs the job only after threat detection passes cleanly, and detection skips the model
 when the agent left no output or patch. A failed record does not fail the run. Without a valid
 record (the run predates the job, detection did not pass, or the record failed), the monitor
@@ -944,15 +945,13 @@ in place: `pydanty:meta` keeps the automatic `@claude` issue/comment workflow fr
 starting on controller metadata. Do not create a second issue for the same open
 provider, workflow, or task incident.
 
-Each provider incident belongs to one account: its marker key is `zai` for the primary and
-`zai:backup` for the backup. A provider incident blocks its account for every Z.AI workflow,
-and runs fall back to the other account. Open one only on provider-wide evidence:
+A provider incident, marker key `zai`, blocks every Z.AI workflow. An incident with any other provider key, such as
+`minimax` or `zai:backup`, blocks nothing, and no recovery closes it; close it by hand. Open one only on provider-wide
+evidence:
 exhausted or unverifiable quota, rejected credentials, or a 429 whose Z.AI code is a
 documented account or plan limit (runner kind `plan_limit`). A rejected credential or plan
 limit from the agent run needs the host record's confirmation; unconfirmed, it opens a
-workflow or task incident like other typed failures. Open a quota incident only when no account
-can serve a run. Each account its quota blocks then gets its own incident. One exhausted
-account alone opens no incident. Keep these outcomes local to their run:
+workflow or task incident like other typed failures. Keep these outcomes local to their run:
 
 - Any other 429 that outlasts the runner's retry window (runner kind `rate_limit`), such as
   `1302` request-rate limits and `1305` overload. A healthy quota check cannot show spare
@@ -997,12 +996,11 @@ on the pull request events listed above.
 
 For manual provider recovery, run **Agent Provider Health** with `workflow_dispatch`
 and enter the incident's number as `recover_issue`. The controller finds that one
-open, marked incident whose provider key names a Z.ai account.
-It never closes another incident in the same run. A fresh health check of the incident's own
-account must pass before the controller closes the named incident. The hourly scheduled run closes Z.ai
-plan-limit, quota-exhaustion, and unknown-quota incidents after a fresh healthy check of the
-incident's own account, once the recorded reset time has passed or, when none was recorded, once the incident
-is an hour old. Keep the hour: closes within minutes of opening were followed by a new
+open, marked incident whose provider key is `zai`.
+It never closes another incident in the same run. A fresh health check must pass before the controller closes the
+named incident. The hourly scheduled run closes Z.ai plan-limit, quota-exhaustion, and unknown-quota incidents after a
+fresh healthy check, once the recorded reset time has passed or, when none was recorded, once the incident is an hour
+old. Keep the hour: closes within minutes of opening were followed by a new
 incident within minutes.
 Credential and configuration incidents need operator attention rather than automatic recovery.
 
@@ -1039,7 +1037,7 @@ provider-health check, an operator may deliberately enable a disabled workflow.
 | Check | Rejects | Why it matters |
 |---|---|---|
 | `dangling-needs` | any `if:`, `outputs:`, `env:`, `with:` or `run:` referencing `needs.<job>` where `<job>` isn't a dependency of that job (outside `if:`, only inside `${{ }}` — elsewhere the text is literal) | The expression evaluates to empty rather than failing. In `if:` that skips the job or step — and **a job skipped by `if:` reports success**, so the required check stays green while the agent never runs. In `outputs:`/`env:`/`with:`/`run:` nothing skips at all: the step runs with an empty value, so a wrong action call or shell variable goes through looking healthy. This is the mechanical enforcement of ["A custom job named in `if:` must also appear in the prompt"](#a-custom-job-named-in-if-must-also-appear-in-the-prompt) — it reads the recompiled lock, so it catches the missing prompt reference whatever the cause. |
-| `provider-health-*` | a Z.AI source missing the shared gate, generic failure-as-issue or failed-job reporting left enabled, a compiled activation graph that cannot see `provider_health`, an agent job that does not rerun the default-branch check with the gate's environment, both Z.AI keys and the step id `agent_start_health`, and stop before its engine step when blocked or when a failed replacement would hide the recheck's account, a workflow without the host job that records the agent job's terminal result, a monitor that accepts unlisted workflows or itself, or a monitor that queues completions `triage` did not hand over | A missing dependency can spend inference budget during a provider incident or make the recovery monitor loop on its own completions. A queue of every completion overflowed at 100 pending runs, dropped reconciliations, and delayed scheduled recovery ([run 39816847357](https://github.com/pydantic/pydantic-ai/actions/runs/39816847357)). |
+| `provider-health-*` | a Z.AI source missing the shared gate, generic failure-as-issue or failed-job reporting left enabled, a compiled activation graph that cannot see `provider_health`, an agent job that does not rerun the default-branch check with the gate's environment, the Z.AI key and the step id `agent_start_health`, and stop before its engine step when blocked, a workflow without the host job that records the agent job's terminal result, a monitor that accepts unlisted workflows or itself, or a monitor that queues completions `triage` did not hand over | A missing dependency can spend inference budget during a provider incident or make the recovery monitor loop on its own completions. A queue of every completion overflowed at 100 pending runs, dropped reconciliations, and delayed scheduled recovery ([run 39816847357](https://github.com/pydantic/pydantic-ai/actions/runs/39816847357)). |
 | `provider-engine-config` | a shared threat-detection engine other than `false`, or a workflow-local engine override, whose endpoint or credential differs from the shared primary engine, or an empty shared primary endpoint or credential | Engine overrides drift when the provider endpoint or secret changes, which can send requests to the wrong provider or make them fail authentication. |
 | `assigned-alert-metadata-gate` | the `@claude` issue and comment entry points lack an exclusion for `pydanty:meta` issues | Operational incidents may mention `@claude`; assigning or commenting on the alert must not start an agent on controller metadata. |
 | `at-claude-maintainer-threads` | an `at-claude` job in `at-claude.yml` whose `if:` does not require `write` or `admin` permission from the thread author, or whose `claude-code-action` step does not take `include_comments_by_actor` from `get-pr-info`, or whose `if:` does not skip an empty author list | `at-claude` ran on any same-repo thread a maintainer mentioned `@claude` on, and the action built Claude's context from every comment on it. The action reads an empty `include_comments_by_actor` as every commenter. |
@@ -1049,7 +1047,7 @@ provider-health check, an operator may deliberately enable a disabled workflow.
 | `job-timeout-env-missing` / `job-timeout-env-mismatch` | a source whose `env.PYDANTIC_AI_JOB_TIMEOUT_MINUTES` is absent, or set to something other than its `timeout-minutes` | The shim derives the agent's own wall-clock budget from that variable, because gh-aw's `GH_AW_TIMEOUT_MINUTES` is set only on the failure-handler step and never reaches the agent container. Drift means the agent either stops early and wastes the time it was granted, or overruns and is killed with nothing emitted. Every new workflow trips this until it declares the pair. |
 | `job-timeout-too-short` | `timeout-minutes:` at or below the shim's teardown headroom (2) | The shim reserves that headroom for container teardown and artifact upload, so it falls back to 30 minutes rather than granting a non-positive budget — the agent then runs far past the point Actions kills the job. |
 | `compiler-version-drift` | locks built by different gh-aw versions | Catches a partial `gh aw compile`. |
-| `compiled-runner-contract` | missing public Pax execution, runtime pin, workflow policy, Z.ai credential exclusion, the engine key the agent-start recheck's `account` selects, a `PAI_MODEL` that does not read `vars.GH_AW_ZAI_MODEL`, or an overload fallback other than the priced `glm-5.3-flash` | The compiled job must install the pinned runtime and preserve the workflow policy and proxy boundary. A new lock must not read `GH_AW_MODEL`, which [stays on the model older locks are priced for](#agentic-workflows-gh-aw). Without an overlay entry, AWF priced `glm-5.3-flash` at `default-ai-credits-pricing`, GLM-5.3's rates ([run 45253041224](https://github.com/pydantic/pydantic-ai/actions/runs/45253041224)). |
+| `compiled-runner-contract` | missing public Pax execution, runtime pin, workflow policy, Z.ai credential exclusion, the engine's `ZAI_API_KEY`, a `PAI_MODEL` that does not read `vars.GH_AW_ZAI_MODEL`, or an overload fallback other than the priced `glm-5.3-flash` | The compiled job must install the pinned runtime and preserve the workflow policy and proxy boundary. A new lock must not read `GH_AW_MODEL`, which [stays on the model older locks are priced for](#agentic-workflows-gh-aw). Without an overlay entry, AWF priced `glm-5.3-flash` at `default-ai-credits-pricing`, GLM-5.3's rates ([run 45253041224](https://github.com/pydantic/pydantic-ai/actions/runs/45253041224)). |
 | `awf-binary-version` | an installer pin differing from the bundled version or generated schema URL | The compiler installs AWF directly. Its binary must match the configuration schema. |
 | `ai-credits-accounting` | an AWF provider overlay with unverified prices or per-million values in per-token fields | GLM accounting uses verified Z.ai API rates. Z.ai published no GLM-5.4 API price as of 2026-11-23, so GLM-5.4 uses GLM-5.3's. GLM-5.3-Flash, the overload fallback, uses its own. Provider overlays use USD per token; default pricing uses USD per million. AWF retains its fixed 10,000-credit cap independently of configurable budgets. |
 | `daily-aic-guardrail` | a lock that compiles gh-aw's daily AI-credits guardrail step, matched by the script it runs (`check_daily_aic_workflow_guardrail.cjs`) | On every activation the guardrail lists the artifacts of each run from the past 24h to total their AI credits: about 700 REST calls per CI Review activation in [run 39522281523](https://github.com/pydantic/pydantic-ai/actions/runs/39522281523). That spend exhausted the repo's `GITHUB_TOKEN` rate limit. AI credits do not measure the Z.AI Coding Plan quota; provider health gates that quota. Disable the guardrail with `max-daily-ai-credits: -1` in each source's own frontmatter. gh-aw removes the guardrail only for that value. A `-1` in an import such as `shared/engine-zai.md` only drops `GH_AW_MAX_DAILY_AI_CREDITS`: the scan step compiles but skips, and the conclusion job's `if: always()` cache restore, write, save and `aic-usage-cache` upload still run whenever the conclusion job runs. |

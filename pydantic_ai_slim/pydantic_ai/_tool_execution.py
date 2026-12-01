@@ -225,13 +225,23 @@ def _deferred_tool_requests(
 
 
 def _with_deferred_tool_requests(
-    pending: DeferredToolRequests | None, new: DeferredToolRequests
+    pending: DeferredToolRequests | None,
+    new: DeferredToolRequests,
+    *,
+    order: Sequence[_messages.ToolCallPart] | None = None,
 ) -> DeferredToolRequests:
-    """`pending` with the calls in `new` added to it, or `new` when nothing else is pending."""
+    """`pending` with the calls in `new` added to it, or `new` when nothing else is pending.
+
+    With `order`, the merged calls and approvals are put in that order, the order the model made them.
+    """
     if pending is None:
         return new
     pending.calls.extend(new.calls)
     pending.approvals.extend(new.approvals)
+    if order is not None:
+        positions = {call.tool_call_id: index for index, call in enumerate(order)}
+        pending.calls.sort(key=lambda call: positions[call.tool_call_id])
+        pending.approvals.sort(key=lambda call: positions[call.tool_call_id])
     pending.metadata.update(new.metadata)
     pending.validated_args.update(new.validated_args)
     pending._kinds.update(new._kinds)  # pyright: ignore[reportPrivateUsage]
@@ -634,6 +644,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             tool_name=call.tool_name,
             content=content,
             tool_call_id=call.tool_call_id,
+            tool_kind=call.tool_kind,
             ui_visibility=call.ui_visibility,
         )
 
@@ -743,7 +754,9 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 part = self._status_part(r.call, OUTPUT_NOT_FINAL_RESULT)
                 yield from self._record_output_part(r.call, part, args_valid=True)
         elif r.retry_part is not None:
-            yield from self._record_output_part(r.call, r.retry_part, args_valid=r.args_valid)
+            # An output tool's retry is built without the call's kind, so it takes it here.
+            part = dataclasses.replace(r.retry_part, tool_kind=r.call.tool_kind)
+            yield from self._record_output_part(r.call, part, args_valid=r.args_valid)
         else:
             # Absorbed failure: another output won, so this one's max-retries error is recorded
             # as a skip rather than raised. (When no output won, the caller raises `raise_exc`.)
@@ -1226,6 +1239,21 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             async with aclosing(self._resolve_deferred_calls()) as events:
                 async for event in events:
                     yield event
+        elif (
+            self.final_result
+            and isinstance(self.final_result.output, DeferredToolRequests)
+            and any(self.deferred_calls.values())
+        ):
+            # `run_stream()` ends on the calls deferred by their tool's kind before any tool runs. Calls a tool
+            # deferred while running (`CallDeferred`, `ApprovalRequired`) are still pending, so add them too, in
+            # tool-call order as `run()` reports them.
+            _with_deferred_tool_requests(
+                self.final_result.output,
+                _deferred_tool_requests(
+                    self.deferred_calls, self.deferred_metadata, self.deferred_validated_args, order=self.tool_calls
+                ),
+                order=self.tool_calls,
+            )
 
     async def _collect_deferred_calls(self) -> AsyncIterator[_messages.AgentStreamEvent]:
         """Stub deferred calls (a final result was reached) or validate-and-collect them for resolution."""

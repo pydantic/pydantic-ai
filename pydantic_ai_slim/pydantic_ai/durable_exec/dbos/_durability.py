@@ -60,7 +60,7 @@ from ._external_events import DBOSExternalEventWaiter
 from ._function_toolset import ToolInstanceDefaultsGateToolset
 from ._operation_backend import DBOSBoundOperation, DBOSOperationBackend, DBOSOperationConfig
 from ._operation_names import DBOSOperationNamer
-from ._utils import ChildWorkflowConfig, StepConfig, guard_enqueue_in_workflow, in_workflow_code, using_durable_sleep
+from ._utils import ChildWorkflowConfig, StepConfig, guard_enqueue_in_workflow, in_workflow_code, sleep_in_workflow
 
 if TYPE_CHECKING:
     from dbos import StepReservation
@@ -285,6 +285,10 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
     @property
     def in_durable_context(self) -> bool:
         return in_workflow_code()
+
+    async def durable_sleep(self, seconds: float) -> None:
+        """Wait with `DBOS.sleep_async`, a recorded step, so recovery skips a completed wait."""
+        await sleep_in_workflow(seconds)
 
     @property
     def in_durable_unit(self) -> bool:
@@ -531,7 +535,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         *,
         handler: WrapRunHandler,
     ) -> AgentRunResult[Any]:
-        """Apply the configured parallel-execution mode, and make agent-graph waits and external-event waits durable in workflows."""
+        """Apply the configured parallel-execution mode to every run, and make external-event waits durable in workflows."""
         agent = self._agent
         if agent is None:  # pragma: no cover
             return await handler()
@@ -550,7 +554,6 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         try:
             with (
                 agent.parallel_tool_call_execution_mode(mode),
-                using_durable_sleep(),
                 external_event_scope(DBOSExternalEventWaiter(self.name)) if self.in_durable_context else nullcontext(),
             ):
                 return await super().wrap_run(ctx, handler=handler)
