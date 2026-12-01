@@ -71,7 +71,8 @@ Plugins add their own commands, such as `/notion login` or `/google_workspace`. 
 | Option | What it does |
 |---|---|
 | `-m`, `--model MODEL` | Use this model for this run, without saving it |
-| `-p`, `--prompt TEXT` | Run one prompt without interaction and print only the answer; see [Headless mode](#headless-mode) |
+| `pax PROMPT`, `-p`, `--prompt [TEXT]` | Run one prompt without interaction and print only the answer; see [Headless mode](#headless-mode) |
+| `--output-format text\|json` | With a prompt, how the answer is printed; see [Headless mode](#headless-mode) |
 | `-a`, `--agent MODULE:ATTR` | Chat with your own Pydantic AI agent; see [Your own agent](#your-own-agent) |
 | `-x`, `--plugin NAME` | Load this plugin for this launch only, even if disabled, without saving it; repeatable; see [Plugins for one launch](#plugins-for-one-launch) |
 | `--resume [SESSION-ID]` | Restore a saved session; no ID opens the browser |
@@ -111,7 +112,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `display.footer_fields` | `["model", "workspace", "permissions", "context", "output", "cost", "activity", "plugins", "updates", "live", "queued"]` | Visible main-footer fields in display order, as a JSON list. An empty list hides the footer figures. Use /set to configure the layout or reset it. assistant_age is off by default. |
 | `display.splash` | `true` | Animate the startup splash. Takes effect next start. |
 | `display.full_screen` | `false` | Take the whole terminal height from the start, instead of starting compact below the shell and growing as the session needs room. Takes effect next start. |
-| `display.tool_calls` | `detailed` | How tool calls print: detailed gives each call its own line with arguments; grouped counts consecutive calls by tool on one live line. Grouped ignores display.tool_output and display.tool_arg_chars; file diffs still print. |
+| `display.tool_calls` | `detailed` | How tool calls print: detailed gives each call its own line with arguments, and in the interactive prompt collapses consecutive file reads, searches, and listings into one Explored line Ctrl+O expands; grouped counts consecutive calls by tool on one live line. Grouped ignores display.tool_output and display.tool_arg_chars; file diffs still print. |
 | `display.tool_output` | `false` | Show shell and grep output below tool summaries. File diffs are always shown. |
 | `display.shell_lines` | `20` | Shell preview lines when display.tool_output is enabled. |
 | `display.grep_lines` | `20` | Grep preview lines when display.tool_output is enabled. |
@@ -379,7 +380,8 @@ Windows does not let a program replace files it is running from, so there
 an install exits Pax first and installs in a new PowerShell window; start `pax`
 again when that window reports success.
 
-The reinstall keeps only Pax's own packages, so add any extra `--with` packages
+The reinstall keeps the extras Pax was installed with, such as `pydantic-ai-pax[groq]`,
+which uv records in the tool environment. It does not keep `--with` packages, so add those
 again afterwards. Without uv on `PATH`, an install prints the complete command to
 run yourself, in PowerShell syntax on Windows. For `main` installs, it also
 writes the overrides file and includes its path in the printed command.
@@ -760,7 +762,8 @@ Pax installs the SDKs for OpenAI, Anthropic, and Google. Every other model provi
 has a Pax extra of the same name as its `pydantic-ai-slim` extra, such as `bedrock`,
 `groq`, `mistral`, or `typesafe` (TypeSafe's Jev), and `all` installs every provider
 and every `/sandbox` provider but `local`. Selecting a model whose provider SDK is
-missing from the Python Pax runs on fails right away, naming the extra to install,
+missing from the Python Pax runs on fails right away, naming the extra to install
+(with the extras a `uv tool` install already has, so the command keeps them),
 instead of on the next prompt:
 
 ```bash
@@ -1813,13 +1816,25 @@ with secrets masked: the end of a long output (about 16 KB), marked where earlie
 out, and the full output stays in its log. Results that arrive later, while the output is shown,
 open shown too. `pax -p` and redirected output are unchanged.
 
+In the interactive prompt, consecutive calls of the read-only file tools (`read_file`, `file_info`,
+`list_directory`, `list_files`, `find_files`, `search_files`, and `grep`), direct or from inside
+`run_code`, share one line that grows as they arrive, such as
+`● Explored 3 files, 2 searches, 1 listing · ctrl+o to expand`. Ctrl+O lists each call under it,
+with the arguments its own line would show. Any other tool call, visible text or thinking, a diff,
+or a failed call's row ends the line, and the next such call starts a new one. A `grep` keeps its
+own line while `display.tool_output` shows its results. `pax -p` and redirected output print one
+line per call. When `run_code` calls tools while it is still being written, those calls are its
+lines and no `● run_code` header is printed; a snippet that calls no tool shows `● run_code` and
+its code.
+
 To count calls instead of listing them, run `/set display.tool_calls grouped`. Consecutive calls share
 one live line, such as `● shell 4, grep 2, shell 3`. A count grows in place and is final once a different
 tool or other output follows. The `grouped` style shows only names and counts, so it ignores
 `display.tool_output` and `display.tool_arg_chars` and prints no result rows. File edits and
 writes still print their summary and diff, which ends the line.
 `/set` previews the headers of both styles when you pick one, without result rows.
-The default is `detailed`, one line per call.
+The default is `detailed`, one line per call, except that file reads, searches, and listings
+share one.
 
 ### Streaming
 
@@ -2873,14 +2888,7 @@ notice, until the next `/reload`; the coding tools still load.
 
 Skill commands are read on this machine. With a plugin that runs the agent in a
 sandbox, the model's catalog is read from the sandbox's workspace instead, so the
-two can differ. A plugin that adds a per-run capability function, such as
-`posthog` with browser sign-in, could supply a sandbox only after the catalog is
-read, so with one loaded the catalog is read from the project directory. In an
-untrusted folder ([Folder trust](#folder-trust)), those skills are then offered
-through `list_skills` and `load_skill`, which read the project directory even when
-the plugin runs the agent in a sandbox. In a trusted folder, if that plugin does run
-the agent in a sandbox, the skills' directories are paths on this machine that the
-sandbox may not reach.
+two can differ.
 
 ### Ask Pax about itself
 
@@ -4083,15 +4091,31 @@ To pass deps or plugins, write a launcher that calls `chat` (see
 ### Headless mode
 
 ```bash
-pax -p "Explain this repository" -m anthropic:claude-sonnet-4-6
+pax "Explain this repository" -m anthropic:claude-sonnet-4-6
 pax -p "Continue the task" --resume SESSION-ID
+pax -w -- "-v flags in the test runner: what do they do?"
+git diff | pax -p -a my_agents:reviewer
+pax -a my_agents:extractor --output-format json "List the cities in README.md"
 ```
 
-`-p` / `--prompt` requires prompt text as an argument, never reads stdin,
-and runs one turn through tools to completion. Only the final answer is printed
+`pax PROMPT` and `-p TEXT` / `--prompt TEXT` run one turn through tools to completion.
+A first word that is not `acp`, `config`, `plugins`, `sessions`, or `update` starts the prompt,
+and the words after it are joined with spaces; options may come before or between them.
+A lowercase near-miss of a subcommand, such as `pax plugin list`, fails with a suggestion
+instead; send it with `-p` or after `--` to run it as a prompt.
+A word that starts with `-` may be read as an option even when quoted, so `pax "-m means model"`
+does not run that prompt: put the prompt after `--`, as in `pax [OPTIONS] -- PROMPT...`,
+and every word after `--` is prompt text, with or without `-p` before it. `-w`, `--resume`, `--resume-claude`, and
+`--resume-codex` take the next word as their value when one follows, so a prompt directly
+after one of them needs `--` or `-p`: `pax -w "fix the bug"` takes `fix the bug` as the
+worktree name and opens the interactive shell. `-p` with no text, or the prompt `-`
+before any `--`, reads the prompt from stdin instead, and fails if stdin is a terminal. Only the final answer is printed
 to stdout, without Markdown rendering, wrapping, banners, thinking, or tool output.
+A string output prints as it is; any other output, such as an agent's
+`output_type=City` model, prints as JSON. `--output-format json` prints a JSON object
+with an `output` key for any output, string or not.
 Errors go to stderr with a nonzero exit status; Ctrl+C exits with status 130.
-The turn is saved and can be resumed. With `-p`, `--resume` requires an explicit
+The turn is saved and can be resumed. With a prompt, `--resume` requires an explicit
 session ID; the browser cannot open. `--continue`, `--session-id`, and `--fork-session` work as
 interactively. Prompt text is literal, not a slash command.
 
@@ -4181,6 +4205,9 @@ What it serves:
   and `--database` work as in `pax` too. Model names resolve as in `pax`, so `openai-codex:` and
   `github-copilot:` use the sign-ins saved with `/login`; `/model settings` does not apply. A
   `chain:` fallback chain cannot run here, so `pax acp` stops at launch when the model is one.
+  The model you launched with stays the session default. The session also offers your saved
+  non-chain models through ACP's `model` config option; a saved model that depends on
+  `/model settings`, a `/keys` entry, or a plugin's provider fails once picked.
 - **Each session works in the folder the client opens**: its file and shell tools, and the
   instruction files `repo_context` reads, are that folder's, not the one `pax acp` started in. Agent
   Skills in that folder are too, but those in the folders above it, up to the repository root, still

@@ -1113,6 +1113,7 @@ The temperature in London on 1st January 2022 was 30°C.\
                         tool_name='final_result',
                         args={'date': '2022-01-01', 'city': 'London', 'temperature': '30°C'},
                         tool_call_id='tooluse_qVHAm8Q9QMGoJRkk06_TVA',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=821, output_tokens=31, cost=Decimal('0.000033075')),
@@ -1132,6 +1133,7 @@ The temperature in London on 1st January 2022 was 30°C.\
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -7552,6 +7554,7 @@ async def test_bedrock_model_with_code_execution_tool(allow_model_requests: None
                         tool_name='final_result',
                         args={'result': 7006652.0},
                         tool_call_id='tooluse_DaRsVjwcShCI_3pOsIsWqg',
+                        tool_kind='output',
                     ),
                 ],
                 usage=RequestUsage(input_tokens=1002, output_tokens=59, cost=Decimal('0.00049291')),
@@ -7571,6 +7574,7 @@ async def test_bedrock_model_with_code_execution_tool(allow_model_requests: None
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='tooluse_DaRsVjwcShCI_3pOsIsWqg',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -7612,6 +7616,7 @@ async def test_bedrock_model_with_code_execution_tool(allow_model_requests: None
                         tool_name='final_result',
                         args={'result': 14013304.0},
                         tool_call_id='tooluse_RyG7SphVTsuS_8GFmX9hIA',
+                        tool_kind='output',
                     ),
                 ],
                 usage=RequestUsage(input_tokens=1148, output_tokens=59, cost=Decimal('0.00054109')),
@@ -7631,6 +7636,7 @@ async def test_bedrock_model_with_code_execution_tool(allow_model_requests: None
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='tooluse_RyG7SphVTsuS_8GFmX9hIA',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -7795,6 +7801,7 @@ async def test_bedrock_model_code_execution_tool_stream(allow_model_requests: No
                         tool_name='final_result',
                         args='{"result":7006652.0}',
                         tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw',
+                        tool_kind='output',
                     ),
                 ],
                 usage=RequestUsage(input_tokens=1002, output_tokens=59, cost=Decimal('0.00049291')),
@@ -7814,6 +7821,7 @@ async def test_bedrock_model_code_execution_tool_stream(allow_model_requests: No
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -7863,7 +7871,9 @@ async def test_bedrock_model_code_execution_tool_stream(allow_model_requests: No
             ),
             PartStartEvent(
                 index=2,
-                part=ToolCallPart(tool_name='final_result', tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw'),
+                part=ToolCallPart(
+                    tool_name='final_result', tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw', tool_kind='output'
+                ),
                 previous_part_kind='builtin-tool-return',
             ),
             FinalResultEvent(tool_name='final_result', tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw'),
@@ -7876,12 +7886,18 @@ async def test_bedrock_model_code_execution_tool_stream(allow_model_requests: No
             PartEndEvent(
                 index=2,
                 part=ToolCallPart(
-                    tool_name='final_result', args='{"result":7006652.0}', tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw'
+                    tool_name='final_result',
+                    args='{"result":7006652.0}',
+                    tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw',
+                    tool_kind='output',
                 ),
             ),
             OutputToolCallEvent(
                 part=ToolCallPart(
-                    tool_name='final_result', args='{"result":7006652.0}', tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw'
+                    tool_name='final_result',
+                    args='{"result":7006652.0}',
+                    tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw',
+                    tool_kind='output',
                 ),
                 args_valid=True,
             ),
@@ -7890,6 +7906,7 @@ async def test_bedrock_model_code_execution_tool_stream(allow_model_requests: No
                     tool_name='final_result',
                     content='Final result processed.',
                     tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw',
+                    tool_kind='output',
                     timestamp=IsDatetime(),
                 )
             ),
@@ -9360,6 +9377,52 @@ def test_bedrock_deepseek_default_output_mode_falls_back_while_thinking_on(bedro
 
     with pytest.raises(UserError, match='does not support thinking and output tools'):
         model.prepare_request(BedrockModelSettings(thinking=True), replace(params, output_mode='tool'))
+
+
+class _PickupAddress(BaseModel):
+    street: str
+    city: str
+
+
+async def test_bedrock_deepseek_v3_2_sends_object_tool_arguments_as_objects(
+    allow_model_requests: None, bedrock_provider: BedrockProvider
+) -> None:
+    """DeepSeek V3.2 gets inline tool schemas, so it sends an object argument as an object, not a JSON string (#12273)."""
+    model = BedrockConverseModel('deepseek.v3.2', provider=bedrock_provider)
+    agent = Agent(model, instructions='Complete the request with the tools. All the details are given.', retries=0)
+    pickups: list[_PickupAddress] = []
+
+    @agent.tool_plain
+    def schedule_pickup(order_id: str, pickup: _PickupAddress) -> str:
+        """Schedule a return pickup for an order."""
+        pickups.append(pickup)
+        return 'scheduled'
+
+    with _capture_bedrock_request_bodies(model) as sent_requests:
+        result = await agent.run(
+            'Schedule a return pickup for order A-1001. Pickup address: street 12 Main St, city Springfield.'
+        )
+
+    [tool] = sent_requests[0]['toolConfig']['tools']
+    assert tool['toolSpec']['inputSchema']['json'] == snapshot(
+        {
+            'additionalProperties': False,
+            'properties': {
+                'order_id': {'type': 'string'},
+                'pickup': {
+                    'properties': {'street': {'type': 'string'}, 'city': {'type': 'string'}},
+                    'required': ['street', 'city'],
+                    'title': '_PickupAddress',
+                    'type': 'object',
+                },
+            },
+            'required': ['order_id', 'pickup'],
+            'type': 'object',
+        }
+    )
+    [call] = [p for m in result.all_messages() for p in m.parts if isinstance(p, ToolCallPart)]
+    assert isinstance(call.args_as_dict()['pickup'], dict)
+    assert pickups == snapshot([_PickupAddress(street='12 Main St', city='Springfield')])
 
 
 def test_bedrock_zai_default_output_mode_falls_back_while_thinking_on(bedrock_provider: BedrockProvider) -> None:
