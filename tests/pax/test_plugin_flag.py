@@ -118,6 +118,29 @@ async def test_launched_plugin_loads_disabled_and_is_saved_as_declared(tmp_path:
     await shell.close('exit')
 
 
+class Broken(Plugin[ProbeSettings]):
+    """Fails to build, as a plugin with a bad factory or settings does."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        raise RuntimeError('boom')
+
+
+async def test_launched_plugin_that_fails_reports_its_error(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    shell = _shell(store, builtin=PROBE.model_copy(update={'factory': 'tests.pax.test_plugin_flag:Broken'}))
+    await shell.loader.load_all()
+    assert _loaded(shell) == []
+    assert await shell.loader.command([]) == snapshot(
+        'probe: tests.pax.test_plugin_flag:Broken (built-in) (disabled, failed for this launch: RuntimeError: boom)'
+    )
+    [info] = shell.loader.listing()
+    assert (info.status, info.error) == ('failed', 'RuntimeError: boom')
+    # Turned off for the launch, it is a plain disabled plugin again.
+    await shell.loader.disable('probe')
+    assert await shell.loader.command([]) == snapshot('probe: tests.pax.test_plugin_flag:Broken (built-in) (disabled)')
+    await shell.close('exit')
+
+
 @pytest.mark.parametrize(
     ('commands', 'starts'),
     [

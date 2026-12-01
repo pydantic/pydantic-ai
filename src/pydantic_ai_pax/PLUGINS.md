@@ -1097,7 +1097,8 @@ startup files. Use a separate OS identity or sandbox for untrusted agent work.
 `pax -x NAME` loads a plugin for one launch even when its declaration says
 `enabled: false`. Such a plugin sees itself in `host.plugins` as `on`, listed as
 `disabled, loaded for this launch`, and `host.save_settings` keeps its saved
-enabled flag as it was, so the next `pax` without `-x` leaves it off.
+enabled flag as it was, so the next `pax` without `-x` leaves it off. If it fails to load, it is listed as
+`disabled, failed for this launch: ERROR`.
 
 Three ways to install one:
 
