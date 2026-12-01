@@ -676,6 +676,10 @@ The attribute only ever holds a `conversation_id` your application passed to a r
 
 Each `ModelResponse` the agent gets from a model request records the model it sent the request to as [`model_id`][pydantic_ai.messages.ModelResponse.model_id]: the string the model was selected by, like `'{{ openai:medium }}'` or an alias a capability resolved, or otherwise the model's own [`model_id`][pydantic_ai.models.Model.model_id]. That's the model as you configured it, while [`model_name`][pydantic_ai.messages.ModelResponse.model_name] is what the provider reported, often a dated version, and the same for two configurations of one model. When a capability moves a request to another model, such as a [`ModelFallback`](capabilities/model-fallback.md) candidate, the response records that model, so a later run continuing the history can tell which of your models answered and send a request back to it.
 
+### How long the model took
+
+A `ModelResponse` from a model request also records when that request was sent, as [`request_timestamp`][pydantic_ai.messages.ModelResponse.request_timestamp], and how long the model took to produce the response, as [`duration`][pydantic_ai.messages.ModelResponse.duration], next to the [`timestamp`][pydantic_ai.messages.ModelResponse.timestamp] it was received at. A streamed response's `duration` stops at the last event the provider sent, so a consumer that's slow to finish reading doesn't add to it. Both are measured where the request is sent, so a durable engine's replay keeps the recorded values. Equality, `repr()` and snapshots leave them out, as they differ between otherwise identical responses, so read them from the response.
+
 ## Storing and loading messages (to JSON)
 
 While maintaining conversation state in memory is enough for many applications, often times you may want to store the messages history of an agent run on disk or in a database. This might be for evals, for sharing data between Python and JavaScript/TypeScript, or any number of other use cases.

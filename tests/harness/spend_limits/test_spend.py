@@ -2691,6 +2691,24 @@ class TestFallbackAttempts:
 
         assert (await guard.status())[0].spent == Spent(usd=Decimal('3'), tokens=1320, requests=3)
 
+    async def test_a_replayed_response_with_a_new_request_timing_is_charged_once(self):
+        """A response's `request_timestamp` and `duration` are read from the local clock, so a replay records new ones.
+
+        They aren't part of the replay identity, like its `timestamp`.
+        """
+        guard = SpendLimits(budgets=[Budget(window='total')], price=lambda r: Decimal('1'))
+        answer = _response(provider_response_id='resp-1')
+
+        for offset in range(2):
+            replayed = replace(
+                answer,
+                request_timestamp=_EPOCH + timedelta(minutes=offset),
+                duration=timedelta(seconds=offset + 1),
+            )
+            await _record(guard, response=replayed)
+
+        assert (await guard.status())[0].spent.requests == 1
+
     async def test_a_replayed_unanswered_attempt_is_charged_once(self):
         """With no response to anchor them, attempts are identified by run position and content."""
         guard = SpendLimits(budgets=[Budget(window='total')], price=lambda r: Decimal('1'))

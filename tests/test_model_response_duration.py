@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import time
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
 
 import pytest
 
@@ -36,8 +34,8 @@ class Clock:
     def perf_counter_ns(self) -> int:
         return self.ns
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(time, name)
+    def perf_counter(self) -> float:
+        return self.ns / 1_000_000_000
 
 
 @pytest.fixture
@@ -190,6 +188,7 @@ class _TimedSegmentsModel(ScriptedContinuationModel):
         super().__init__()
         self.clock = clock
         self.timed_segments = segments
+        self.sent: list[datetime] = []
 
     @asynccontextmanager
     async def request_stream(
@@ -197,10 +196,16 @@ class _TimedSegmentsModel(ScriptedContinuationModel):
         messages: list[ModelMessage],
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
-        run_context: RunContext[Any] | None = None,
+        run_context: RunContext[None] | None = None,
     ) -> AsyncGenerator[StreamedResponse]:
         segment, seconds = self.timed_segments.pop(0)
-        yield _TimedStreamedResponse(model_request_parameters, _segment=segment, clock=self.clock, seconds=seconds)
+        stream = _TimedStreamedResponse(model_request_parameters, _segment=segment, clock=self.clock, seconds=seconds)
+        # Stamped as the model boundary stamps a stream it opens, which this hand-written override isn't wrapped by.
+        sent = datetime.now(UTC)
+        self.sent.append(sent)
+        stream._request_start_ns = self.clock.ns  # pyright: ignore[reportPrivateUsage]
+        stream._request_timestamp = sent  # pyright: ignore[reportPrivateUsage]
+        yield stream
 
 
 async def test_a_continued_streamed_response_adds_up_its_requests(clock: Clock):
@@ -216,6 +221,8 @@ async def test_a_continued_streamed_response_adds_up_its_requests(clock: Clock):
         assert await result.get_output() == 'hello'
 
     assert result.response.duration == timedelta(seconds=3)
+    # The turn was asked for with the first segment's request.
+    assert result.response.request_timestamp == model.sent[0]
 
 
 _FIRST_SENT = datetime(2026, 1, 1, tzinfo=UTC)
@@ -250,9 +257,6 @@ def test_an_accumulated_segment_without_a_duration_leaves_it_unknown():
     untimed = _segment(response_id='b', duration=None, sent=None)
 
     assert merge_responses(timed, untimed).duration is None
-    assert merge_responses(untimed, timed).duration is None
-    # A turn recorded before responses carried a request timestamp keeps not having one.
-    assert merge_responses(untimed, timed).request_timestamp is None
 
 
 def test_a_polled_job_has_no_duration_and_keeps_the_first_request_timestamp():

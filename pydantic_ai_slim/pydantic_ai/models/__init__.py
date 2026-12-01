@@ -1305,10 +1305,11 @@ class Model(AbstractModel, Generic[InterfaceClient]):
     def _time_requests_at_the_model_boundary(cls) -> None:
         """Have each method of `cls` that sends a request record when it was sent and how long the model took on it.
 
-        These are `ModelResponse.request_timestamp` and `ModelResponse.duration`. Done here, for every model class, so a response is timed where its request is sent, by the model that answers it
-        rather than one that passes it on (see `_answers_requests_itself`): a `FallbackModel` response carries the time
-        of the model that produced it, and a durable model's response the time recorded where its request ran, which a
-        replay returns as is. A response that already has them keeps them, so the innermost model's win.
+        These are `ModelResponse.request_timestamp` and `ModelResponse.duration`. Done here, for every model class, so a
+        response is timed where its request is sent, by the model that answers it rather than one that passes it on (see
+        `_answers_requests_itself`): a `FallbackModel` response carries the time of the model that produced it, and a
+        durable model's response the time recorded where its request ran, which a replay returns as is. A response that
+        already has them keeps them, so the innermost model's win.
         """
         request = cls.__dict__.get('request')
         if inspect.iscoroutinefunction(request):
