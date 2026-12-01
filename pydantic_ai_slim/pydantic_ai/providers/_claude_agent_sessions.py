@@ -98,8 +98,7 @@ KEEP_TRANSCRIPTS_HEADER = 'x-pydantic-ai-claude-agent-keep-transcripts'
 _MCP_SERVER = 'pydantic_ai'
 _TOOL_PREFIX = f'mcp__{_MCP_SERVER}__'
 
-# A child logger, as the name's `.claude` would trip the credential-path guard in the compliance tests.
-_logger = logging.getLogger('pydantic_ai').getChild('claude_agent')
+_logger = logging.getLogger('pydantic_ai')
 
 
 def _log_stderr(line: str) -> None:

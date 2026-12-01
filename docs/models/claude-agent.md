@@ -124,7 +124,7 @@ Compared with the same agent on the [`anthropic` provider](anthropic.md), a requ
 +   system: the environment (working directory, platform, shell, model name, date)
 ```
 
-Claude Code's stderr is logged at `DEBUG` to the `pydantic_ai.claude_agent` logger, which helps when it fails to start.
+Claude Code's stderr is logged at `DEBUG` to the `pydantic_ai` logger, each line prefixed with `Claude Code:`, which helps when it fails to start.
 
 ## Limitations
 
