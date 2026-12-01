@@ -16,7 +16,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
-from typing import Concatenate, ParamSpec, TypeVar
+from typing import Concatenate, Literal, ParamSpec, TypeVar
 
 import anyio
 import anyio.to_thread
@@ -2310,13 +2310,14 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             await ctx.emit(DirectoryCreatedEvent(**self._event_location(scope, resolved)))
         return f'Created directory: {path}'
 
-    async def _require_file(self, scope: _Scope, resolved: str, path: str, *, tool: str) -> None:
-        """Refuse a `delete_file`, `move_file` or `copy_file` whose `path` is missing or a directory."""
+    async def _require_file(self, scope: _Scope, resolved: str, path: str, *, tool: str) -> FileEntry:
+        """The entry of a `delete_file`, `move_file` or `copy_file` source, refusing one that is missing or a directory."""
         entry = await self._stat(scope, resolved)
         if entry is None:
             raise FileNotFoundError(f'File not found: {path}')
         if entry.is_dir:
             raise ModelRetry(f'Path {path!r} is a directory; {tool} only works on files.')
+        return entry
 
     async def _check_destination(
         self, scope: _Scope, ctx: RunContext[AgentDepsT] | None, source_real: str, real: str, resolved: str, path: str
@@ -2429,35 +2430,10 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         *,
         expected_hash: str | None = None,
     ) -> str:
-        # Moving a file away changes its old path as much as deleting it does, so both paths are checked as writes.
-        source_resolved, source_real = await self._safe_resolve_real(scope, source, write=True)
-        resolved, real = await self._safe_resolve_real(scope, destination, write=True)
-        async with self._changing(scope, source_real, real):
-            await self._require_file(scope, source_resolved, source, tool='move_file')
-            if expected_hash is not None:
-                await self._check_guard(scope, source_resolved, source, expected_hash)
-            if (
-                refusal := await self._check_destination(scope, ctx, source_real, real, resolved, destination)
-            ) is not None:
-                return refusal
-            change = Change.propose(
-                **self._event_location(scope, source_resolved),
-                operation='move',
-                destination=self._event_location(scope, resolved)['path'],
-            )
-            if (refusal := await self._request(scope, ctx, change, path=destination, resolved=resolved)) is not None:
-                return refusal
-            if expected_hash is not None:
-                # A listener may take a while; the source must still be the file the hash was checked against.
-                await self._check_guard(scope, source_resolved, source, expected_hash)
-            await scope.workspace.move(source_resolved, resolved)
-        if ctx is not None:
-            await ctx.emit(
-                FileMovedEvent(
-                    **self._event_location(scope, source_resolved),
-                    destination=self._event_location(scope, resolved)['path'],
-                )
-            )
+        if (
+            refusal := await self._transfer(scope, ctx, 'move', source, destination, expected_hash=expected_hash)
+        ) is not None:
+            return refusal
         return f'Moved {source} to {destination}.'
 
     async def copy_file(self, source: str, destination: str, *, workspace: WorkspaceBackend) -> str:
@@ -2478,31 +2454,86 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
 
     @_recoverable
     async def _copy_file(self, scope: _Scope, ctx: RunContext[AgentDepsT] | None, source: str, destination: str) -> str:
-        # A copy only reads its source, so a read-only source can be copied; the destination is a write.
-        source_resolved, source_real = await self._safe_resolve_real(scope, source)
+        if (refusal := await self._transfer(scope, ctx, 'copy', source, destination)) is not None:
+            return refusal
+        return f'Copied {source} to {destination}.'
+
+    async def _transfer(
+        self,
+        scope: _Scope,
+        ctx: RunContext[AgentDepsT] | None,
+        operation: Literal['move', 'copy'],
+        source: str,
+        destination: str,
+        *,
+        expected_hash: str | None = None,
+    ) -> str | None:
+        """Check, announce and apply a move or copy; return a listener's refusal, or `None` once it is done."""
+        moving = operation == 'move'
+        tool = f'{operation}_file'
+        # A move changes its source as much as a delete does, so it is checked as a write; a copy only reads it.
+        source_resolved, source_real = await self._safe_resolve_real(scope, source, write=moving)
         resolved, real = await self._safe_resolve_real(scope, destination, write=True)
         async with self._changing(scope, source_real, real):
-            await self._require_file(scope, source_resolved, source, tool='copy_file')
+            source_entry = await self._require_file(scope, source_resolved, source, tool=tool)
+            if expected_hash is not None:
+                await self._check_guard(scope, source_resolved, source, expected_hash)
             if (
                 refusal := await self._check_destination(scope, ctx, source_real, real, resolved, destination)
             ) is not None:
                 return refusal
-            change = Change.propose(
-                **self._event_location(scope, source_resolved),
-                operation='copy',
-                destination=self._event_location(scope, resolved)['path'],
-            )
-            if (refusal := await self._request(scope, ctx, change, path=destination, resolved=resolved)) is not None:
-                return refusal
-            await scope.workspace.copy(source_resolved, resolved)
+            if ctx is not None:
+                change = await self._transfer_change(scope, operation, source_entry, source_resolved, resolved)
+                if (
+                    refusal := await self._request(scope, ctx, change, path=destination, resolved=resolved)
+                ) is not None:
+                    return refusal
+                # A listener may take a while: the source must still be the file that was checked and announced.
+                if await self._safe_resolve_real(scope, source, write=moving) != (source_resolved, source_real):
+                    raise ModelRetry(f'Path {source!r} was replaced while the change was announced. Retry.')
+                await self._require_file(scope, source_resolved, source, tool=tool)
+                if expected_hash is not None:
+                    await self._check_guard(scope, source_resolved, source, expected_hash)
+            if moving:
+                await scope.workspace.move(source_resolved, resolved)
+            else:
+                await scope.workspace.copy(source_resolved, resolved)
         if ctx is not None:
+            event_type = FileMovedEvent if moving else FileCopiedEvent
             await ctx.emit(
-                FileCopiedEvent(
-                    **self._event_location(scope, source_resolved),
-                    destination=self._event_location(scope, resolved)['path'],
+                event_type(
+                    **self._event_location(scope, resolved), source=self._event_location(scope, source_resolved)['path']
                 )
             )
-        return f'Copied {source} to {destination}.'
+        return None
+
+    async def _transfer_change(
+        self,
+        scope: _Scope,
+        operation: Literal['move', 'copy'],
+        source_entry: FileEntry,
+        source_resolved: str,
+        resolved: str,
+    ) -> Change:
+        """A move or copy announced as the write it makes: a diff from what the destination holds to the source.
+
+        A source that is binary or past the diff bound is announced as headers alone, like a large write.
+        """
+        old: str | None = None
+        new = ''
+        if source_entry.size is not None and source_entry.size <= _DIFF_SOURCE_BYTES:
+            raw = await scope.workspace.read_bytes(source_resolved)
+            if not is_binary(raw):
+                new = raw.decode('utf-8', errors='replace')
+                exists = await self._stat(scope, resolved) is not None
+                old, _ = await self._announced_state(scope, resolved, resolved, exists=exists, expected_hash=None)
+        return Change.propose(
+            **self._event_location(scope, resolved),
+            operation=operation,
+            old=old,
+            new=new,
+            source=self._event_location(scope, source_resolved)['path'],
+        )
 
     async def file_info(self, path: str, *, workspace: WorkspaceBackend) -> str:
         """Get metadata about a file or directory in `workspace` directly, outside an agent run."""

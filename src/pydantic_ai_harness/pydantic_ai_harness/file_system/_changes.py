@@ -131,7 +131,7 @@ class Change:
     operation: FileOperation
     diff: str
     truncated: bool
-    destination: str | None = None
+    source: str | None = None
 
     @classmethod
     def propose(
@@ -142,12 +142,10 @@ class Change:
         operation: FileOperation,
         old: str | None = '',
         new: str = '',
-        destination: str | None = None,
+        source: str | None = None,
     ) -> Change:
         diff, truncated = unified_diff(old, new, path=path)
-        return cls(
-            path=path, root_dir=root_dir, operation=operation, diff=diff, truncated=truncated, destination=destination
-        )
+        return cls(path=path, root_dir=root_dir, operation=operation, diff=diff, truncated=truncated, source=source)
 
     async def request(self, ctx: RunContext[AgentDepsT]) -> str | None:
         """Announce the change to the run's listeners.
@@ -161,7 +159,7 @@ class Change:
             operation=self.operation,
             diff=self.diff,
             truncated=self.truncated,
-            destination=self.destination,
+            source=self.source,
         )
         await ctx.emit(event)
         if not event.cancelled:

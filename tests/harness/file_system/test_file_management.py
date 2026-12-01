@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import anyio
 import pytest
 
 from pydantic_ai import Agent, RunContext
@@ -17,6 +18,7 @@ from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.file_system import (
     DEFAULT_TOOL_NAMES,
     FILE_MANAGEMENT_TOOL_NAMES,
+    MAX_DIFF_SOURCE_CHARS,
     READ_ONLY_TOOL_NAMES,
     DirectoryCreatedEvent,
     FileChangeRequestedEvent,
@@ -95,12 +97,12 @@ class Recorder(AbstractCapability[None]):
         ctx: RunContext[None],
         event: FileDeletedEvent | FileMovedEvent | FileCopiedEvent | DirectoryCreatedEvent,
     ) -> None:
-        destination = event.destination if isinstance(event, FileMovedEvent | FileCopiedEvent) else None
-        self.notifications.append((type(event).__name__, event.path, destination))
+        source = event.source if isinstance(event, FileMovedEvent | FileCopiedEvent) else None
+        self.notifications.append((type(event).__name__, event.path, source))
 
 
 def _requests(recorder: Recorder) -> list[tuple[str, str, str | None, str]]:
-    return [(event.operation, event.path, event.destination, event.diff) for event in recorder.requests]
+    return [(event.operation, event.path, event.source, event.diff) for event in recorder.requests]
 
 
 async def _run(
@@ -228,17 +230,21 @@ class TestMoveFile:
             recorder,
         )
         assert results == ['Moved a.txt to c.txt.', 'Moved b.txt to dir/b.txt.']
-        assert _requests(recorder) == [('move', 'a.txt', 'c.txt', ''), ('move', 'b.txt', 'dir/b.txt', '')]
+        # Each is announced as the write it makes at its destination, with the file it comes from as `source`.
+        assert _requests(recorder) == [
+            ('move', 'c.txt', 'a.txt', '--- a/c.txt\n+++ b/c.txt\n@@ -0,0 +1 @@\n+alpha'),
+            ('move', 'dir/b.txt', 'b.txt', '--- a/dir/b.txt\n+++ b/dir/b.txt\n@@ -0,0 +1 @@\n+beta'),
+        ]
         assert recorder.notifications == [
-            ('FileMovedEvent', 'a.txt', 'c.txt'),
-            ('FileMovedEvent', 'b.txt', 'dir/b.txt'),
+            ('FileMovedEvent', 'c.txt', 'a.txt'),
+            ('FileMovedEvent', 'dir/b.txt', 'b.txt'),
         ]
 
     async def test_a_cancelled_move_keeps_the_file(self, root: Path) -> None:
         recorder = Recorder(cancel=frozenset({'move'}))
         assert await _run(
             root, [('move_file', {'source': 'a.txt', 'destination': 'c.txt'})], recorder, content_hashes=False
-        ) == ["['a.txt' was not moved: not today]"]
+        ) == ["['c.txt' was not moved: not today]"]
         assert (root / 'a.txt').exists()
         assert not (root / 'c.txt').exists()
 
@@ -278,14 +284,93 @@ class TestCopyFile:
         assert await _run(root, [('copy_file', {'source': 'a.txt', 'destination': 'c.txt'})], recorder) == [
             'Copied a.txt to c.txt.'
         ]
-        assert _requests(recorder) == [('copy', 'a.txt', 'c.txt', '')]
-        assert recorder.notifications == [('FileCopiedEvent', 'a.txt', 'c.txt')]
+        assert _requests(recorder) == [('copy', 'c.txt', 'a.txt', '--- a/c.txt\n+++ b/c.txt\n@@ -0,0 +1 @@\n+alpha')]
+        assert recorder.notifications == [('FileCopiedEvent', 'c.txt', 'a.txt')]
 
         cancelling = Recorder(cancel=frozenset({'copy'}))
         assert await _run(root, [('copy_file', {'source': 'a.txt', 'destination': 'd.txt'})], cancelling) == [
-            "['a.txt' was not copied: not today]"
+            "['d.txt' was not copied: not today]"
         ]
         assert not (root / 'd.txt').exists()
+
+    async def test_replacing_a_file_diffs_from_it_and_a_binary_source_has_headers_only(self, root: Path) -> None:
+        (root / 'blob.bin').write_bytes(b'\x00\x01')
+        (root / 'big.txt').write_text('x' * (4 * MAX_DIFF_SOURCE_CHARS + 1))
+        recorder = Recorder()
+        await _run(
+            root,
+            [
+                ('copy_file', {'source': 'a.txt', 'destination': 'b.txt'}),
+                ('copy_file', {'source': 'blob.bin', 'destination': 'blob2.bin'}),
+                ('copy_file', {'source': 'big.txt', 'destination': 'big2.txt'}),
+            ],
+            recorder,
+        )
+        assert _requests(recorder) == [
+            ('copy', 'b.txt', 'a.txt', '--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-beta\n+alpha'),
+            ('copy', 'blob2.bin', 'blob.bin', '--- a/blob2.bin\n+++ b/blob2.bin'),
+            ('copy', 'big2.txt', 'big.txt', '--- a/big2.txt\n+++ b/big2.txt'),
+        ]
+        assert [event.truncated for event in recorder.requests] == [False, True, True]
+
+
+@dataclass
+class Relinker(AbstractCapability[None]):
+    """Changes the workspace while a change is announced, as another writer could during a slow approval."""
+
+    root: Path
+    target: str
+
+    @on_event(FileChangeRequestedEvent)
+    async def _on_request(self, ctx: RunContext[None], event: FileChangeRequestedEvent) -> None:
+        link = self.root / 'link'
+        await anyio.Path(link).unlink()
+        await anyio.Path(link).symlink_to(self.target)
+
+
+class TestSourceRecheckedAfterApproval:
+    @pytest.mark.parametrize(
+        ('name', 'target', 'message'),
+        [
+            ('copy_file', 'secret', 'denied'),
+            ('move_file', 'locked', 'protected'),
+            ('copy_file', 'other', 'was replaced while the change was announced'),
+        ],
+    )
+    async def test_a_source_changed_during_approval_is_refused(
+        self, root: Path, name: str, target: str, message: str
+    ) -> None:
+        for directory in ('public', 'secret', 'locked', 'other'):
+            (root / directory).mkdir()
+            (root / directory / 'item.txt').write_text(directory)
+        (root / 'link').symlink_to('public')
+
+        results = await call_tools(
+            [_capability(root), Relinker(root, target)],
+            [(name, {'source': 'link/item.txt', 'destination': 'result.txt'})],
+            workspace=LocalWorkspaceBackend(root),
+        )
+
+        assert message in results[0]
+        assert not (root / 'result.txt').exists()
+        assert (root / target / 'item.txt').exists()
+
+    async def test_a_source_replaced_by_a_directory_during_approval_is_refused(self, root: Path) -> None:
+        @dataclass
+        class Replacer(AbstractCapability[None]):
+            @on_event(FileChangeRequestedEvent)
+            async def _on_request(self, ctx: RunContext[None], event: FileChangeRequestedEvent) -> None:
+                await anyio.Path(root / 'a.txt').unlink()
+                await anyio.Path(root / 'a.txt').mkdir()
+
+        results = await call_tools(
+            [_capability(root), Replacer()],
+            [('move_file', {'source': 'a.txt', 'destination': 'c.txt', 'expected_hash': _hash('alpha\n')})],
+            workspace=LocalWorkspaceBackend(root),
+        )
+
+        assert 'is a directory; move_file only works on files' in results[0]
+        assert not (root / 'c.txt').exists()
 
 
 class TestCreateParents:

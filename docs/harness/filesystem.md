@@ -274,15 +274,15 @@ lands, without parsing tool arguments:
 
 | Event | Dispatch | Operation | Payload |
 |---|---|---|---|
-| `FileChangeRequestedEvent` | immediate | `write_file`, `edit_file`, `create_directory`, `delete_file`, `move_file`, `copy_file` | `path`, `root_dir`, `operation`, `diff`, `truncated`, `destination` (a move or copy's new path); `cancel(reason)` |
+| `FileChangeRequestedEvent` | immediate | `write_file`, `edit_file`, `create_directory`, `delete_file`, `move_file`, `copy_file` | `path`, `root_dir`, `operation`, `diff`, `truncated`, `source` (for a move or copy, the file it comes from; `path` is the file written); `cancel(reason)` |
 | `FileReadEvent` | stream | `read_file` | `path`, `root_dir`, `content_hash` |
 | `DirectoryListedEvent` | stream | `list_directory` | `path`, `root_dir`, `entry_count` |
 | `FileWrittenEvent` | stream | `write_file` | `path`, `root_dir`, `content_hash` |
 | `FileEditedEvent` | stream | `edit_file` | a `FileWrittenEvent` plus `diff`, `truncated` |
 | `DirectoryCreatedEvent` | stream | `create_directory`, and a file tool with `create_parents` | `path`, `root_dir` |
 | `FileDeletedEvent` | stream | `delete_file` | `path`, `root_dir` |
-| `FileMovedEvent` | stream | `move_file` | `path`, `root_dir`, `destination` |
-| `FileCopiedEvent` | stream | `copy_file` | `path`, `root_dir`, `destination` |
+| `FileMovedEvent` | stream | `move_file` | `path` (the new path), `root_dir`, `source` |
+| `FileCopiedEvent` | stream | `copy_file` | `path` (the copy), `root_dir`, `source` |
 | `FilesSearchedEvent` | stream | `search_files`, `find_files`, `list_files`, `grep` | `path`, `root_dir`, `pattern`, `search_kind` (`grep` or `find`), `match_count`, `truncated` |
 
 `FileChangeRequestedEvent` is a decision; the other events are notifications.
@@ -295,6 +295,11 @@ lands, without parsing tool arguments:
   filesystem refuses. A `create_directory` on a directory that already exists
   changes nothing and emits nothing. With `create_parents`, each missing parent
   is announced as a `create_directory` change before the file's own change.
+  A `move_file` or `copy_file` is announced as the write it makes: `path` is the
+  destination and `source` the file it comes from (which a move also
+  removes), so a path-based listener checks both. The diff runs from what the
+  destination holds to the source's content. Once the listener returns, the
+  source is resolved and checked again before the move or copy.
 - **Re-check after the listener**: a listener may take a while (a human
   approving the diff, say), so once the request returns the path is resolved
   and checked again, and a write or edit re-reads the file just before writing
