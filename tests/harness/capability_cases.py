@@ -81,6 +81,7 @@ from pydantic_ai_harness import (
     RequireVerification,
     Researcher,
     ResetCompaction,
+    Scheduler,
     Shell,
     SlidingWindowCompaction,
     SmartSearch,
@@ -1074,6 +1075,13 @@ CASES: dict[str, CapabilityCase] = {
             ),
         ),
         build=lambda _: Peers(network=InMemoryPeerNetwork().join(handle='a')),
+    ),
+    'Scheduler': CapabilityCase(
+        Narrows(
+            'one timer registry and limit policy per id; two that disagree need their own ids and PrefixTools',
+            lambda cls: (cls(max_timers=5), cls(max_timers=10)),
+        ),
+        build=lambda _: Scheduler(),
     ),
     'Shell': CapabilityCase(
         Collides(

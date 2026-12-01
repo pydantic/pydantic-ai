@@ -942,6 +942,7 @@ class PluginHost(Generic[DepsT]):
         requirements: Requirements | None = None,
         submit_prompt: Callable[[str], None] | None = None,
         send_input: SendInput | None = None,
+        wake: Callable[[], bool] | None = None,
         interrupt: Callable[[], bool] = lambda: False,
         commands: Commands | None = None,
         sessions: SessionCatalog | None = None,
@@ -991,6 +992,7 @@ class PluginHost(Generic[DepsT]):
         self._requirements: Requirements = dict(requirements or {})
         self._submit_prompt = submit_prompt
         self._send_input = send_input
+        self._wake = wake
         self._interrupt = interrupt
         self._commands = commands
         self.sessions = sessions
@@ -1081,6 +1083,20 @@ class PluginHost(Generic[DepsT]):
         if self._send_input is None:
             raise RuntimeError(f'Plugin {self.name!r} has no prompt to enter input at.')
         self._send_input(text, images)
+
+    @property
+    def can_wake(self) -> bool:
+        """Whether this host has an interactive prompt loop that `wake()` can trigger."""
+        return self._wake is not None
+
+    def wake(self) -> bool:
+        """Wake an idle prompt loop to run an automated turn with no user prompt.
+
+        For a plugin whose capability delivers a `DataCapabilityPart` asynchronously (such as a scheduled
+        timer firing between turns). Returns `True` when a wake was signalled, or `False` on a headless run,
+        line-mode prompt, or test host without `wake=`.
+        """
+        return self._wake() if self._wake is not None else False
 
     async def default_model(self) -> Model | str | None:
         """The model a new session starts with: the saved `model` setting, resolved as `/model NAME` does.

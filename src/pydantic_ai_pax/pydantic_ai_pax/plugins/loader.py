@@ -195,6 +195,7 @@ class SessionPlugins(Generic[DepsT]):
         enabled: bool = True,
         submit_prompt: Callable[[str], None] | None = None,
         send_input: SendInput | None = None,
+        wake: Callable[[], bool] | None = None,
         interrupt: Callable[[], bool] = lambda: False,
         sessions: SessionCatalog | None = None,
         setting: Callable[[str], JsonValue] | None = None,
@@ -241,6 +242,7 @@ class SessionPlugins(Generic[DepsT]):
         self._status = status
         self._submit_prompt = submit_prompt
         self._send_input = send_input
+        self._wake = wake
         self._interrupt = interrupt
         self._sessions = sessions
         self._setting = setting
@@ -273,6 +275,7 @@ class SessionPlugins(Generic[DepsT]):
             status=status,
             submit_prompt=submit_prompt,
             send_input=send_input,
+            wake=wake,
             interrupt=interrupt,
             commands=commands,
             sessions=sessions,
@@ -559,7 +562,7 @@ class SessionPlugins(Generic[DepsT]):
         ) -> AskUserResponse | None:
             return await here().ask_in_composer(request, approval=approval, preamble=preamble)
 
-        submit_prompt, send_input, setting = self._submit_prompt, self._send_input, self._setting
+        submit_prompt, send_input, wake, setting = self._submit_prompt, self._send_input, self._wake, self._setting
         host = PluginHost[DepsT](
             name=entry.name,
             console=self._console,
@@ -575,6 +578,7 @@ class SessionPlugins(Generic[DepsT]):
             send_input=(lambda text, images: here().send_input(text, images=images))
             if process and send_input
             else send_input,
+            wake=(lambda: here().wake()) if process and wake else wake,
             interrupt=(lambda: here().interrupt()) if process else self._interrupt,
             commands=self._commands,
             sessions=self._sessions,

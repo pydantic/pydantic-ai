@@ -616,6 +616,7 @@ def create_shell(
         enabled=load_plugins,
         submit_prompt=lambda text: shell.submit_prompt(text),
         send_input=lambda text, images: shell.send_input(text, images=images),
+        wake=None if headless else (lambda: shell.wake()),
         interrupt=lambda: shell.interrupts.cancel(exit_on_repeat=False),
         sessions=sessions,
         setting=context.setting,
@@ -883,6 +884,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """The model whose completed turn measured the status row's figures; `None` once the model changes."""
     _inbox: PromptInbox = field(default_factory=PromptInbox, init=False, repr=False)
     """Input `send_input` entered while no editor reads keys, as in a shell driven only by a plugin."""
+    _wake_requested: bool = field(default=False, init=False, repr=False)
+    """Whether a plugin requested an automated wake-up turn via `wake()`."""
     turning: bool = field(default=False, init=False)
     """Whether a turn runs: from its `TurnStart` until its run ends, before plugins hear `TurnEnd`."""
     _handling: bool = field(default=False, init=False, repr=False)
@@ -1256,6 +1259,18 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self._inbox.put(QueuedPrompt(text))
         self.live_session.changed()
 
+    def wake(self) -> bool:
+        """Wake an idle prompt loop for an automated turn; `False` when reading a line-mode prompt."""
+        if self.prompt is not None and self.editor is None:
+            return False
+        self._wake_requested = True
+        if self.editor is not None:
+            self.editor.wake()
+        else:
+            self._inbox.wake()
+        self.live_session.changed()
+        return True
+
     def request_reload(self, args: list[str]) -> str:
         if args:
             raise ValueError('Usage: /reload')
@@ -1384,18 +1399,21 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.screen.editor = editor.suspended if editor is not None else None
         self.tasks.wake = editor.wake if editor is not None else None
         if editor is not None:
-            editor.questions = self.questions
-            if not self._redrawing:
-                self._editor_bound.set()
-            # Input a plugin entered while the editor read for another session, or did not exist yet.
-            for entry in self._inbox.take():
-                editor.submit(entry)
-            if self.tasks.waiting(self.session.summary.id):
-                editor.wake()
+            self._attach_editor(editor)
         elif self._editor_bound.is_set():
             self._editor_bound = Event()
         if self._reading is not None:
             self._reading.cancel()
+
+    def _attach_editor(self, editor: LivePrompt) -> None:
+        editor.questions = self.questions
+        if not self._redrawing:
+            self._editor_bound.set()
+        # Input a plugin entered while the editor read for another session, or did not exist yet.
+        for entry in self._inbox.take():
+            editor.submit(entry)
+        if self._inbox.take_wake() or self._wake_requested or self.tasks.waiting(self.session.summary.id):
+            editor.wake()
 
     async def show_live(self, conversation_id: str) -> str | None:
         """Show in the terminal the other live session holding `conversation_id`; `None` when none does.
@@ -1580,8 +1598,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 return reason
 
     async def _automated_turn(self) -> SessionEndReason | None:
-        """Run the turn a waiting task's report starts, if this session still waits on a task; `'exit'` ends it."""
-        if not self.tasks.waiting(self.session.summary.id):
+        """Run an automated turn for a waiting task report or plugin wake-up; `'exit'` ends the session."""
+        wake_requested = self._wake_requested
+        self._wake_requested = False
+        if not wake_requested and not self.tasks.waiting(self.session.summary.id):
             return None
         with self._handling_input():
             async with self.forks.busy():
