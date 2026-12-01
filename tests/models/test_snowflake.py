@@ -377,21 +377,29 @@ async def test_snowflake_function_tools_unsupported_family(allow_model_requests:
     assert exc_info.value.feature == 'function_tools'
 
 
-def test_snowflake_withheld_tools_unsupported_family(provider: SnowflakeProvider):
-    """A deferred tool that isn't revealed yet isn't sent in `tools`, so a family without tool support takes it.
+async def test_snowflake_deferred_tools_unsupported_family(allow_model_requests: None):
+    """A deferred tool still has the agent send its tool search tool, which a family without tool support can't take.
 
-    Not a VCR test: it checks how the request is prepared, before anything is sent.
+    So the run raises before anything is sent, as Cortex would reject the `tools` with a 400, and a fallback can
+    move on. Not a VCR test: nothing reaches the mocked client.
     """
-    from pydantic_ai.tools import ToolDefinition
+    from pydantic_ai.exceptions import ModelFeatureUnsupportedError
 
-    model = SnowflakeModel('llama4-maverick', provider=provider)
+    from .mock_openai import completion_message, get_mock_chat_completion_kwargs
 
-    _, params = model.prepare_request(
-        None, ModelRequestParameters(function_tools=[ToolDefinition(name='get_capital', defer_loading=True)])
+    mock_client = MockOpenAI.create_mock(
+        completion_message(chat.ChatCompletionMessage(content='Mexico City', role='assistant'))
     )
+    agent = Agent(SnowflakeModel('llama4-maverick', provider=SnowflakeProvider(openai_client=mock_client)))
 
-    assert params.tool_visibility == {'get_capital': 'withheld'}
-    assert params.declared_function_tools == []
+    @agent.tool_plain(defer_loading=True)
+    def get_capital() -> str:
+        return 'Mexico City'  # pragma: no cover
+
+    with pytest.raises(ModelFeatureUnsupportedError, match='Tools are not supported by this model') as exc_info:
+        await agent.run('The capital of Mexico')
+    assert exc_info.value.feature == 'function_tools'
+    assert get_mock_chat_completion_kwargs(mock_client) == []
 
 
 async def test_snowflake_openai_model(allow_model_requests: None, live_provider: SnowflakeProvider):
