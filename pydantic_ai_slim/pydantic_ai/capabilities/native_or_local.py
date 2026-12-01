@@ -404,6 +404,8 @@ class NativeOrLocalTool(AbstractCapability[AgentDepsT]):
 
         async def resolve_native(ctx: RunContext[AgentDepsT]) -> _NativeToolT:
             native_tool = await resolve_native_tool(tool_cls, native_factory, ctx)
+            # The function may return another tool for the subagent than it did for the request.
+            self._check_native_restrictions(native_tool, source='returned by the `native` function')
             return self._apply_native_overrides(native_tool, overrides)
 
         return resolve_native

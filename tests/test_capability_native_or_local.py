@@ -1059,6 +1059,26 @@ class TestNativeRestrictions:
     async def test_matching_tool_is_sent(self, capability: AbstractCapability[object], expected: AbstractNativeTool):
         assert await _sent_native_tools(capability) == [expected]
 
+    @pytest.mark.parametrize(
+        'handles_on_request',
+        [pytest.param(['a'], id='matching-on-request'), pytest.param(None, id='omitted-on-request')],
+    )
+    async def test_function_returning_another_tool_for_the_subagent_raises(self, handles_on_request: list[str] | None):
+        def native(ctx: RunContext[object]) -> XSearchTool | None:
+            if ctx.tool_name is not None:
+                return XSearchTool(allowed_x_handles=['b'])
+            return None if handles_on_request is None else XSearchTool(allowed_x_handles=handles_on_request)
+
+        def call_x_search(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('x_search', {'query': 'q'})])
+
+        agent = Agent(
+            FunctionModel(call_x_search, profile=ModelProfile(supported_native_tools=frozenset())),
+            capabilities=[XSearch(native=native, allowed_x_handles=['a'], fallback_subagent_model=TestModel())],
+        )
+        with pytest.raises(UserError, match='sets `allowed_x_handles`, but the `XSearchTool` returned by the `native`'):
+            await agent.run('search')
+
     async def test_function_returning_none_omits_the_tool(self):
         assert await _sent_native_tools(WebFetch(native=lambda ctx: None, allowed_domains=['a.com'])) == []
 
