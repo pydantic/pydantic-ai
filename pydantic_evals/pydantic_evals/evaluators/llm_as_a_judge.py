@@ -4,7 +4,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields as dataclass_fields, is_dataclass
 from textwrap import dedent
-from typing import Any
+from typing import Any, Literal, get_args
 
 from pydantic import AliasChoices, BaseModel, Field, RootModel
 from pydantic.dataclasses import is_pydantic_dataclass
@@ -54,15 +54,23 @@ class _GradingResult:
     score: float
 
 
-def _binary_grading_output_type(tags: Mapping[str, str]) -> type[JsonSchemaValue]:
+_SectionName = Literal['Input', 'Output', 'ExpectedOutput', 'Rubric']
+
+
+def _context_clause(tags: Mapping[_SectionName, str]) -> str:
+    """The end of a question, which names the context sections the prompt carries and is empty without any."""
+    context = [tags[name] for name in ('Input', 'ExpectedOutput') if name in tags]
+    return f', taking {" and ".join(context)} into account' if context else ''
+
+
+def _binary_grading_output_type(tags: Mapping[_SectionName, str]) -> type[JsonSchemaValue]:
     """A pass/fail verdict for a judge that cannot write the reason.
 
     The question lives in the field description, so it names only the sections this prompt
     actually carries: a judge told to take an `<ExpectedOutput>` into account when there is
     none is being asked about something it cannot see.
     """
-    context = [tags[name] for name in ('Input', 'ExpectedOutput') if name in tags]
-    considering = f', taking {" and ".join(context)} into account' if context else ''
+    considering = _context_clause(tags)
     return StructuredDict(
         {
             'type': 'object',
@@ -102,7 +110,7 @@ def _model_supports_text_output(model: models.Model) -> bool:
 async def _run_grading_agent(
     agent: Agent[None, GradingOutput],
     user_prompt: str | Sequence[str | UserContent],
-    tags: Mapping[str, str],
+    tags: Mapping[_SectionName, str],
     model: models.Model | models.KnownModelName | str | None,
     model_settings: ModelSettings | None,
     *,
@@ -391,7 +399,7 @@ def _stringify(value: Any) -> str:
         return repr(value)
 
 
-_SECTION_NAMES = 'Input|Output|ExpectedOutput|Rubric'
+_SECTION_NAMES = '|'.join(get_args(_SectionName))
 _SECTION_TAG = re.compile(
     rf'<\s*(?:\\*/\s*(?:{_SECTION_NAMES})(?=[\s/>"\\]|$)|(?:{_SECTION_NAMES})\s*>)', re.IGNORECASE
 )
@@ -435,7 +443,7 @@ def _build_prompt(
     rubric: str | None = None,
     inputs: Any | None = None,
     expected_output: Any | None = None,
-) -> tuple[str | Sequence[str | UserContent], Mapping[str, str]]:
+) -> tuple[str | Sequence[str | UserContent], Mapping[_SectionName, str]]:
     """Build a prompt that includes input, output, expected output, and rubric.
 
     Sections are emitted in the same order the judge agents' system-prompt few-shot
@@ -456,10 +464,9 @@ def _build_prompt(
     Returns the prompt along with the opening tag of each section it carries by section name, so that
     a judge which has to put its question in a field description can name what it was actually given.
     """
-    sections = {
-        name: _section_items(content)
-        for name, content in (('Input', inputs), ('Output', output), ('ExpectedOutput', expected_output))
-        if name == 'Output' or content is not None
+    contents: dict[_SectionName, object] = {'Input': inputs, 'Output': output, 'ExpectedOutput': expected_output}
+    sections: dict[_SectionName, list[str | UserContent]] = {
+        name: _section_items(content) for name, content in contents.items() if name == 'Output' or content is not None
     }
     suffix = _section_tag_suffix(list(sections.values()), rubric)
     if rubric is not None:
@@ -468,7 +475,7 @@ def _build_prompt(
     prompt: list[str | UserContent] = []
     for name, items in sections.items():
         prompt.extend([f'<{name}{suffix}>', *items, f'</{name}{suffix}>'])
-    tags = {name: f'<{name}{suffix}>' for name in sections}
+    tags: dict[_SectionName, str] = {name: f'<{name}{suffix}>' for name in sections}
     if all(isinstance(item, str) for item in prompt):
         return '\n'.join(prompt), tags  # type: ignore[arg-type]
     return prompt, tags
@@ -591,11 +598,9 @@ async def judge_questions(
     """
     fields = _question_fields(questions)
     user_prompt, tags = _build_prompt(output=output, inputs=inputs, expected_output=expected_output)
-    context = [tags[name] for name in ('Input', 'ExpectedOutput') if name in tags]
-    considering = f', taking {" and ".join(context)} into account' if context else ''
     # The framing that applies to every question goes in the instructions rather than the prompt,
     # which carries only what is being judged.
-    instructions = f'Answer each question about {tags["Output"]}{considering}.'
+    instructions = f'Answer each question about {tags["Output"]}{_context_clause(tags)}.'
     output_type: type[object]
     if isinstance(questions, Mapping):
         # One yes/no question per rubric. The rubrics live in the field descriptions rather than in a `<Rubric>`
