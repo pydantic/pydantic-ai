@@ -2895,6 +2895,15 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
         return conversation_id, messages
 
+    @staticmethod
+    def _stream_cut_off(response: ModelResponse) -> bool:
+        """Whether the stream of `response` dropped, was cancelled, or ended before its terminal event."""
+        # A stream records a raw finish reason only from its terminal event, while a non-streamed response that's still
+        # pending records its status as one.
+        ended_early = response.state == 'incomplete' and 'finish_reason' not in (response.provider_details or {})
+        # An interrupted response with a finish reason arrived complete: the run stopped before acting on it.
+        return (response.state == 'interrupted' or ended_early) and response.finish_reason is None
+
     async def _conversation_holds(
         self, conversation_id: str, response: ModelResponse, model_settings: OpenAIResponsesModelSettings
     ) -> bool:
@@ -2913,12 +2922,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         Either guess fails the next request when it's wrong: OpenAI rejects the duplicate items of a response sent
         again, and a tool result whose call the conversation lacks.
         """
-        # A stream records a raw finish reason only from its terminal event, while a non-streamed response that's still
-        # pending records its status as one.
-        ended_early = response.state == 'incomplete' and 'finish_reason' not in (response.provider_details or {})
-        cut_off = response.state == 'interrupted' or ended_early
-        if not cut_off or response.finish_reason is not None:
+        if not self._stream_cut_off(response):
             return True
+        ended_early = response.state == 'incomplete'
         item_ids = {
             part.id
             for part in response.parts
@@ -3111,9 +3117,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         provider_details = message.provider_details or {}
         unresolvable_reasoning_ids: set[str] = set()
         if (
-            # An interrupted response with a finish reason arrived complete: the run stopped before acting on it.
-            message.state == 'interrupted'
-            and message.finish_reason is None
+            self._stream_cut_off(message)
             and self.profile.get('openai_supports_encrypted_reasoning_content', False)
             and not context.store_disabled
             and not provider_details.get('background')

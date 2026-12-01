@@ -7798,6 +7798,7 @@ async def _replayed_input(
     return get_mock_responses_kwargs(mock_client)[0]['input']
 
 
+@pytest.mark.parametrize('state', ['interrupted', 'incomplete'])
 @pytest.mark.parametrize(
     'parts, expected_input',
     [
@@ -7916,10 +7917,13 @@ Weighing
     ],
 )
 async def test_openai_responses_replays_cut_off_reasoning(
-    allow_model_requests: None, parts: list[ModelResponsePart], expected_input: object
+    allow_model_requests: None,
+    parts: list[ModelResponsePart],
+    expected_input: object,
+    state: Literal['interrupted', 'incomplete'],
 ) -> None:
     """A reasoning item cut off before it was done has no encrypted content and no stored response, so it's sent as text."""
-    response = ModelResponse(parts=parts, provider_name='openai', state='interrupted')
+    response = ModelResponse(parts=parts, provider_name='openai', state=state)
 
     assert await _replayed_input(response) == expected_input
 
@@ -7933,6 +7937,25 @@ async def test_openai_responses_replays_cut_off_reasoning(
             None,
             None,
             id='interrupted-with-finish-reason',
+        ),
+        pytest.param(
+            ModelResponse(
+                parts=_UNSIGNED_REASONING, provider_name='openai', state='incomplete', finish_reason='length'
+            ),
+            None,
+            None,
+            id='incomplete-with-finish-reason',
+        ),
+        pytest.param(
+            ModelResponse(
+                parts=_UNSIGNED_REASONING,
+                provider_name='openai',
+                state='incomplete',
+                provider_details={'finish_reason': 'in_progress'},
+            ),
+            None,
+            None,
+            id='incomplete-pending',
         ),
         pytest.param(
             ModelResponse(
