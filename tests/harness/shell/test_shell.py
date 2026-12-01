@@ -588,6 +588,38 @@ class TestDurableJob:
             await toolset.start_command(ctx, command)
         assert (shell_dir / 'side-effects.txt').read_text().splitlines() == ['one']
 
+    @pytest.mark.parametrize('recorded', [True, False], ids=['recorded', 'never-recorded'])
+    async def test_a_claim_is_read_until_its_handle_is_recorded(
+        self, shell_dir: Path, monkeypatch: pytest.MonkeyPatch, recorded: bool
+    ) -> None:
+        # A launch still in flight records its handle within moments, so the retry reads the claim a few times
+        # before failing, and attaches once the handle is there.
+        monkeypatch.setattr('pydantic_ai_harness.shell._jobs._CLAIM_READS', 3)
+        toolset = _shell_toolset(shell_dir)
+        ctx = _ctx(shell_dir)
+        ctx.run_id = 'durable-run'
+        ctx.tool_call_id = 'launch-1'
+        command = 'echo one >> side-effects.txt'
+        first = await toolset.start_command(ctx, command)
+        job = await _job(toolset, ctx, _parse_command_id(first))
+        handle = Path(job.directory) / 'handle'
+        recorded_handle = handle.read_text()
+        handle.unlink()
+
+        backend = _HandleRecordedLate(shell_dir, recorded_handle if recorded else None)
+        retry = _run_context(Workspace(backend))
+        retry.run_id = 'durable-run'
+        retry.tool_call_id = 'launch-1'
+        if recorded:
+            # The same job ID and PID: the retry attached rather than launching again.
+            assert await toolset.start_command(retry, command) == first
+        else:
+            with pytest.raises(
+                RuntimeError, match='is claimed by an earlier launch of this tool call that recorded no'
+            ):
+                await toolset.start_command(retry, command)
+            assert backend.handle_reads == 3
+
     async def test_launcher_the_shell_cannot_start_is_not_a_pending_launch(self, shell_dir: Path) -> None:
         """A shell exits 126 when it cannot start the launcher, as an SSH host's does for an argument over 128 KiB."""
         toolset = _shell_toolset(shell_dir)
@@ -598,6 +630,22 @@ class TestDurableJob:
             ModelRetry, match=r'^Shell supervisor exited with 126: sh: 1: exec: sh: Argument list too long$'
         ):
             await toolset.start_command(ctx, 'echo one')
+
+
+class _HandleRecordedLate(LocalWorkspaceBackend):
+    """Counts reads of a job's `handle`, and records `handle` before the second, as a launch in flight does later."""
+
+    def __init__(self, working_dir: Path, handle: str | None) -> None:
+        super().__init__(working_dir)
+        self.handle = handle
+        self.handle_reads = 0
+
+    async def read_bytes(self, path: str) -> bytes:
+        if Path(path).name == 'handle':
+            self.handle_reads += 1
+            if self.handle_reads == 2 and self.handle is not None:
+                await super().write_bytes(path, self.handle.encode())
+        return await super().read_bytes(path)
 
 
 class _LauncherNotStarted(LocalWorkspaceBackend):
