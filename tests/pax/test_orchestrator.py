@@ -13,6 +13,8 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 
 import anyio
 import httpx
@@ -43,6 +45,7 @@ from pydantic_ai_harness.sub_agents._parent_message import ParentMessagePart
 from pydantic_ai_pax.builtin_plugins import web as web_module
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin, live as live_module, workspace_tools as tools_module
 from pydantic_ai_pax.builtin_plugins.web.app import HEADER, create_app
+from pydantic_ai_pax.builtin_plugins.web.channel import SessionChannel
 from pydantic_ai_pax.builtin_plugins.web.client import SessionView, WaitOutcome
 from pydantic_ai_pax.builtin_plugins.web.host_session import HostSession
 from pydantic_ai_pax.builtin_plugins.web.local_client import LocalClient
@@ -68,7 +71,7 @@ from pydantic_ai_pax.builtin_plugins.workspaces import Workspaces, WorktreeKind
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import ConversationChanged, LiveSession, PluginHost
+from pydantic_ai_pax.plugins import AgentMessageSession, ConversationChanged, LiveSession, PluginHost
 from pydantic_ai_pax.runtime.agent_voice import AgentMessagesPart
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
@@ -1069,3 +1072,20 @@ def test_a_host_enters_an_agents_message_only_where_its_shell_reads_one() -> Non
     assert sent == [('hello', 'orchestrating agent')]
     HostSession(host).send_agent_message('again', source='orchestrating agent')
     assert sent[-1] == ('again', 'orchestrating agent')
+
+
+def test_a_live_session_without_agent_messages_gets_the_text_as_input() -> None:
+    """A `LiveSession` written before `send_agent_message` existed keeps working: the text arrives as `send_input`."""
+    entered: list[str] = []
+
+    class OlderSession:
+        conversation = SimpleNamespace(conversation_id='c1')
+
+        def send_input(self, text: str, /, *, images: Sequence[object] = ()) -> None:
+            entered.append(text)
+
+    session = OlderSession()
+    assert not isinstance(session, AgentMessageSession)
+    channel = SessionChannel(session=cast('LiveSession', session), service=cast('WebService', None))
+    channel.send_agent_message('  say hi  ', source='orchestrating agent')
+    assert entered == ['say hi']

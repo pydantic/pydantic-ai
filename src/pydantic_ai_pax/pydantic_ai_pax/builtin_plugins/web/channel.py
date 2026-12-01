@@ -45,7 +45,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
 from pydantic_ai_pax.builtin_plugins.web.workers import Workers, task_entry
 from pydantic_ai_pax.commands import expand_bare_command, is_command_input
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as PERMISSIONS, PermissionMode
-from pydantic_ai_pax.plugins import CommandEnd, ForkEnd, LiveSession, TurnOutcome
+from pydantic_ai_pax.plugins import AgentMessageSession, CommandEnd, ForkEnd, LiveSession, TurnOutcome
 from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.ui.prompt.prompt_queue import NOT_QUEUED
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
@@ -315,7 +315,10 @@ class SessionChannel:
         """
         if not (text := text.strip()):
             raise ValueError('Type a prompt.')
-        self.session.send_agent_message(text, source=source)
+        if isinstance(self.session, AgentMessageSession):
+            self.session.send_agent_message(text, source=source)
+        else:
+            self.session.send_input(text)
 
     def _menu(self, text: str) -> str | None:
         """The command whose menu bare `text` opens in the page, if it is one."""

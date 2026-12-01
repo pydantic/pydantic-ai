@@ -8,7 +8,19 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import islice
 from pathlib import Path
-from typing import ClassVar, Generic, Literal, Never, Protocol, Self, TypeVar, cast, get_args, get_origin
+from typing import (
+    ClassVar,
+    Generic,
+    Literal,
+    Never,
+    Protocol,
+    Self,
+    TypeVar,
+    cast,
+    get_args,
+    get_origin,
+    runtime_checkable,
+)
 from uuid import uuid4
 
 from anyio import to_thread
@@ -420,16 +432,24 @@ class LiveSession(Protocol):
         """Enter `text` at the session's prompt, with `images` attached, as `PluginHost.send_input` does."""
         ...
 
-    def send_agent_message(self, text: str, /, *, source: str) -> None:
-        """Enter `text`, which the agent `source` wrote, at the session's prompt, as `PluginHost.send_agent_message` does."""
-        ...
-
     def interrupt(self) -> bool:
         """Cancel the session's running turn or command; `False` when nothing was running."""
         ...
 
     async def complete(self, text: str, /) -> list[Completion]:
         """What Tab offers at the session's prompt for `text`, as `PluginHost.complete` returns it."""
+        ...
+
+
+@runtime_checkable
+class AgentMessageSession(Protocol):
+    """A `LiveSession` that can take a message another agent wrote, so its model reads it as that agent's.
+
+    Optional, so a `LiveSession` written before it keeps working: one without it gets the text as `send_input`.
+    """
+
+    def send_agent_message(self, text: str, /, *, source: str) -> None:
+        """Enter `text`, which the agent `source` wrote, at the session's prompt, as `PluginHost.send_agent_message` does."""
         ...
 
 
