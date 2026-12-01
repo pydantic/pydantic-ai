@@ -178,7 +178,7 @@ class ZaiModel(OpenAIChatModel):
         return ()
 
     @override
-    def _validate_completion(self, response: chat.ChatCompletion) -> _ZaiChatCompletion:
+    def validate_completion(self, response: chat.ChatCompletion) -> _ZaiChatCompletion:
         return _ZaiChatCompletion.model_validate(response.model_dump(warnings=False))
 
     @override
@@ -187,7 +187,7 @@ class ZaiModel(OpenAIChatModel):
 
     @property
     @override
-    def _streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
+    def streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
         return ZaiStreamedResponse
 
 

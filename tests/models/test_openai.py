@@ -6402,7 +6402,7 @@ async def test_metadata_non_string_value(
     agent = Agent(m)
     result = await agent.run('Hello')
     assert result.output == 'hello'
-    assert m._validate_completion(c).metadata == metadata  # pyright: ignore[reportPrivateUsage]
+    assert m.validate_completion(c).metadata == metadata
 
 
 async def test_tool_choice_fallback(allow_model_requests: None) -> None:
