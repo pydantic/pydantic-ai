@@ -1911,26 +1911,29 @@ class _GoogleStreamedFunctionCall:
 
     def _set_tree_value(self, segments: list[str | int], value: Any, *, append_string: bool = False) -> None:
         # The tree interleaves dicts and lists following the path shape; a single precise type cannot express it.
-        node: dict[str, Any] | list[Any] = self._tree
-        for level, seg in enumerate(segments[:-1]):
-            child: dict[str, Any] | list[Any] = {} if isinstance(segments[level + 1], str) else []
-            if isinstance(node, dict) and isinstance(seg, str):
-                node = node.setdefault(seg, child)
-            elif isinstance(node, list):
-                index = seg if isinstance(seg, int) else len(node)
-                if index == len(node):
-                    node.append(child)
-                node = node[index]
+        node: Any = self._tree
+        for seg, next_seg in zip(segments, segments[1:]):
+            node = _tree_child(node, seg, {} if isinstance(next_seg, str) else [])
         last = segments[-1]
-        if isinstance(node, dict) and isinstance(last, str):
+        if isinstance(node, dict):
             existing: Any = node.get(last)
             node[last] = existing + value if append_string and isinstance(existing, str) else value
-        elif isinstance(node, list):
-            index = last if isinstance(last, int) else len(node)
-            if index == len(node):
-                node.append(value)
-            else:
-                node[index] = node[index] + value if append_string else value
+            return
+        index = last if isinstance(last, int) else len(node)
+        if index == len(node):
+            node.append(value)
+        else:
+            node[index] = node[index] + value if append_string else value
+
+
+def _tree_child(node: Any, seg: str | int, default: dict[str, Any] | list[Any]) -> Any:
+    """The child of a dict or list node of the arguments tree at `seg`, created as `default` if missing."""
+    if isinstance(node, dict):
+        return node.setdefault(seg, default)
+    index = seg if isinstance(seg, int) else len(node)
+    if index == len(node):
+        node.append(default)
+    return node[index]
 
 
 def _parse_google_json_path(json_path: str) -> tuple[list[str | int], bool]:

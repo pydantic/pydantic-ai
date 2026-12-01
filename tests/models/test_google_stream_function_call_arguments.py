@@ -250,6 +250,9 @@ async def test_google_model_iter_stream_function_call_arguments_nested_paths(
         _fragment_chunk([{'json_path': '$.matrix[1][0]', 'number_value': 3.0, 'will_continue': False}]),
         _fragment_chunk([{'json_path': '$.matrix[]', 'will_continue': False}]),
         _fragment_chunk([{'json_path': '$.tags[]', 'will_continue': False}]),
+        _fragment_chunk([{'json_path': '$.notes[0]', 'string_value': 'x', 'will_continue': True}]),
+        _fragment_chunk([{'json_path': '$.notes[0]', 'string_value': 'y', 'will_continue': False}]),
+        _fragment_chunk([{'json_path': '$.notes[]', 'will_continue': False}]),
         _CLOSING_CHUNK,
     ]
     events = [event async for event in _stream_chunks(vertex_model, chunks, [])]
@@ -261,7 +264,7 @@ async def test_google_model_iter_stream_function_call_arguments_nested_paths(
         and isinstance(event.delta, ToolCallPartDelta)
         and isinstance(event.delta.args_delta, str)
     )
-    expected = {'items': [{'name': 'a'}, {'name': 'b'}], 'matrix': [[1.0, 2.0], [3.0]], 'tags': []}
+    expected = {'items': [{'name': 'a'}, {'name': 'b'}], 'matrix': [[1.0, 2.0], [3.0]], 'tags': [], 'notes': ['xy']}
     assert json.loads(streamed + '}') == expected
 
     final_parts = [
