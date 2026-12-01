@@ -66,6 +66,7 @@ from pydantic_ai import (
     WebCitationSource,
     capture_run_messages,
 )
+from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent import Agent
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -15750,6 +15751,51 @@ async def test_web_search_call_action_find_in_page(allow_model_requests: None):
             'type': 'web_search_call',
         }
     )
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('store', [True, False])
+async def test_openai_responses_web_search_results_in_later_run(
+    allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture, store: bool, stream: bool
+):
+    """A run that continues a message history can read what an earlier run's web search found.
+
+    Test for https://github.com/pydantic/pydantic-ai/issues/10182
+    """
+    model = OpenAIResponsesModel(
+        'gpt-6-astra', provider=OpenAIProvider(api_key=openai_api_key, http_client=request_capture.client)
+    )
+    agent = Agent(
+        model,
+        capabilities=[NativeTool(WebSearchTool(search_context_size='low'))],
+        model_settings=OpenAIResponsesModelSettings(
+            openai_store=store, openai_include_web_search_results=True, thinking='high'
+        ),
+    )
+    search_prompt = (
+        'A puzzle: let n be the number of positive divisors of 5040. If n is 60, the target is the Wikipedia article '
+        '"Hallgrimskirkja"; otherwise "Harpa (concert hall)". Work it out first, then search the web for the target '
+        'article and open it. Do not tell me anything about it. Reply with exactly the single word DONE.'
+    )
+    if stream:
+        async with agent.run_stream(search_prompt) as streamed:
+            await streamed.get_output()
+        history = streamed.all_messages()
+    else:
+        history = (await agent.run(search_prompt)).all_messages()
+
+    result = await agent.run(
+        'Using only the web search results earlier in this conversation, without searching again, quote one complete '
+        'sentence without links verbatim from the page text they contain, and nothing else. If they contain no page '
+        'text, reply exactly UNAVAILABLE.',
+        message_history=history,
+    )
+
+    request_input = request_capture.bodies('/v1/responses')[-1]['input']
+    assert isinstance(request_input, list)
+    sent = [item for item in request_input if is_str_dict(item)]
+    assert [item.get('type') or item.get('role') for item in sent] == snapshot()
+    assert any(result.output in item['output'] for item in sent if item.get('type') == 'function_call_output')
 
 
 async def test_openai_responses_web_search_results_replay(allow_model_requests: None):
