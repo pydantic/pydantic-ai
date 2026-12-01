@@ -2884,10 +2884,11 @@ class TestFileSystemCapability:
         with pytest.raises(ValueError, match='max_image_side must be a positive integer'):
             FileSystem(max_image_side=0)
 
-    def test_non_positive_max_media_bytes_rejected(self) -> None:
+    @pytest.mark.parametrize('value', [0, True, '1000'])
+    def test_invalid_max_media_bytes_rejected(self, value: object) -> None:
         assert FileSystem().max_media_bytes == 5_000_000
-        with pytest.raises(ValueError, match='max_media_bytes must be a positive integer'):
-            FileSystem(max_media_bytes=0)
+        with pytest.raises(ValueError, match=f'max_media_bytes must be a positive integer, got {value!r}'):
+            FileSystem(max_media_bytes=value)  # pyright: ignore[reportArgumentType]
 
     def test_boolean_limits_rejected(self) -> None:
         # `bool` is an `int` subclass, so `True` would otherwise pass as a limit of 1.
