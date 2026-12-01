@@ -69,6 +69,9 @@ _LITERAL_TOKEN_TAILS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
             # Seed-Coder
             '[begin▁of▁sentence]>',
             '[end▁of▁sentence]>',
+            # Baichuan 1
+            'reserved_102>',
+            'reserved_103>',
             # Baichuan 2
             'reserved_106>',
             'reserved_107>',
