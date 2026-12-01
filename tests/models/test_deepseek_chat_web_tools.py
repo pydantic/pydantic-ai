@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from typing import NotRequired, TypedDict, TypeVar
+from typing import NotRequired, TypeVar
 
 import httpx2
 import pytest
 from cassetter import Cassette
 from inline_snapshot import snapshot
 from pydantic import BaseModel, JsonValue
+from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, ModelRequest, ModelResponse, Tool, ToolCallPartDelta, ToolOutput
 from pydantic_ai._utils import is_str_dict
