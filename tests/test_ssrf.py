@@ -923,9 +923,13 @@ class TestSafeDownload:
 
         async def capture_tunnel(stream: SocketStream) -> None:
             async with stream:
-                request = await BufferedByteReceiveStream(stream).receive_until(b'\r\n\r\n', max_bytes=4096)
+                received = BufferedByteReceiveStream(stream)
+                request = await received.receive_until(b'\r\n\r\n', max_bytes=4096)
                 await stream.send(b'HTTP/1.1 200 Connection established\r\n\r\n')
-                tunnels.append((request.partition(b'\r\n')[0], await stream.receive()))
+                # A TLS record header is 5 bytes, and its last two are the record's length.
+                record_header = await received.receive_exactly(5)
+                client_hello = await received.receive_exactly(int.from_bytes(record_header[3:], 'big'))
+                tunnels.append((request.partition(b'\r\n')[0], client_hello))
 
         async with await anyio.create_tcp_listener(local_host='127.0.0.1') as listener:
             monkeypatch.setenv('HTTPS_PROXY', f'http://127.0.0.1:{listener.extra(SocketAttribute.local_port)}')
