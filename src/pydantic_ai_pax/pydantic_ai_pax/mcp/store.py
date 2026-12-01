@@ -23,7 +23,7 @@ from pydantic_ai_pax.mcp.settings import HTTPServer, Server, Servers, SSEServer,
 from pydantic_ai_pax.paths import config_dir
 
 PROJECT_MCP_FILE = Path('.pax') / 'mcp_servers.json'
-LEGACY_PROJECT_MCP_FILE = Path('.clai') / 'mcp_servers.json'
+_LEGACY_PROJECT_MCP_FILE = Path('.clai') / 'mcp_servers.json'
 CLAUDE_MCP_FILE = Path('.mcp.json')
 PROJECT_MCP_FILES = (PROJECT_MCP_FILE, CLAUDE_MCP_FILE)
 """Project files in precedence order: when both define a name, the earlier file wins; `.pax/` falls back to `.clai/`."""
@@ -60,7 +60,7 @@ class ClaudeProjectFile(BaseModel):
 
 
 _MCP_SOURCES: tuple[tuple[tuple[Path, ...], type[ProjectFile | ClaudeProjectFile]], ...] = (
-    ((PROJECT_MCP_FILE, LEGACY_PROJECT_MCP_FILE), ProjectFile),
+    ((PROJECT_MCP_FILE, _LEGACY_PROJECT_MCP_FILE), ProjectFile),
     ((CLAUDE_MCP_FILE,), ClaudeProjectFile),
 )
 

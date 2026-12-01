@@ -25,9 +25,9 @@ from typing import Self
 
 from pydantic_ai.messages import Authority
 from pydantic_ai_pax.config import TrustLevel
-from pydantic_ai_pax.config.project_settings import LEGACY_PROJECT_FILE, PROJECT_FILE, repository_directories
+from pydantic_ai_pax.config.project_settings import PROJECT_FILES, repository_directories
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.mcp.store import CLAUDE_MCP_FILE, LEGACY_PROJECT_MCP_FILE, PROJECT_MCP_FILE
+from pydantic_ai_pax.mcp.store import CLAUDE_MCP_FILE, PROJECT_MCP_FILE
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 _INSTRUCTION_FILES = ('AGENTS.md', 'CLAUDE.md')
@@ -35,8 +35,8 @@ _INSTRUCTION_FILES = ('AGENTS.md', 'CLAUDE.md')
 _SKILL_FOLDERS = (Path('.agents') / 'skills', Path('.claude') / 'skills')
 _AGENT_FOLDERS = (Path('.agents') / 'agents', Path('.claude') / 'agents', Path('.codex') / 'agents')
 _APPROVED_SEPARATELY = (
-    ((PROJECT_FILE, LEGACY_PROJECT_FILE), '/project approve, /plugins enable'),
-    ((PROJECT_MCP_FILE, LEGACY_PROJECT_MCP_FILE), '/mcp trust'),
+    (PROJECT_FILES, '/project approve, /plugins enable'),
+    ((PROJECT_MCP_FILE, Path('.clai') / 'mcp_servers.json'), '/mcp trust'),
     ((CLAUDE_MCP_FILE,), '/mcp trust'),
 )
 """Repository files that wait for their own approval, trusted or not."""

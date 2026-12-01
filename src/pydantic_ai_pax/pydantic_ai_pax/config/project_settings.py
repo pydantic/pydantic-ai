@@ -21,9 +21,9 @@ from pydantic_ai_pax.config.settings_store import SettingsStore, setting_json
 
 PROJECT_FILE = Path('.pax') / 'settings.json'
 """The file name, relative to any directory between the workspace and the git root."""
-LEGACY_PROJECT_FILE = Path('.clai') / 'settings.json'
+_LEGACY_PROJECT_FILE = Path('.clai') / 'settings.json'
 """Fallback project settings path for repositories still using `.clai/settings.json`."""
-PROJECT_FILES = (PROJECT_FILE, LEGACY_PROJECT_FILE)
+PROJECT_FILES = (PROJECT_FILE, _LEGACY_PROJECT_FILE)
 """Project settings paths in precedence order."""
 
 _FILE: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])

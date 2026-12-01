@@ -53,7 +53,7 @@ BLEEDING_URL = 'https://github.com/pydantic/pydantic-ai/releases/download/clai2-
 """The release the `clai2-bleeding` workflow publishes: one sdist per package and the manifest."""
 BLEEDING_URL_VARIABLE = 'PAX_BLEEDING_URL'
 """Points `main` at another copy of the release, such as a fork's or a local folder served over HTTP."""
-LEGACY_BLEEDING_URL_VARIABLE = 'CLAI_BLEEDING_URL'
+_LEGACY_BLEEDING_URL_VARIABLE = 'CLAI_BLEEDING_URL'
 """Fallback variable for `BLEEDING_URL_VARIABLE`."""
 MANIFEST = 'clai2-bleeding.json'
 """Names the commit the release's sdists were built from."""
@@ -94,7 +94,7 @@ def bleeding_url(*, environ: Mapping[str, str] = os.environ) -> str:
     """The `clai2-bleeding` release's download folder: `PAX_BLEEDING_URL` (or `CLAI_BLEEDING_URL`), else Pax's own release."""
     return (
         environ.get(BLEEDING_URL_VARIABLE, '').rstrip('/')
-        or environ.get(LEGACY_BLEEDING_URL_VARIABLE, '').rstrip('/')
+        or environ.get(_LEGACY_BLEEDING_URL_VARIABLE, '').rstrip('/')
         or BLEEDING_URL
     )
 
