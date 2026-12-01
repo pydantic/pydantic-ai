@@ -492,8 +492,8 @@ class GoalReanchor(Generic[AgentDepsT]):
     No model call and no dependencies: it asks the model to check its next action advances the
     user's first request, which is already in the conversation, so it never repeats the user's text
     in system voice. On a sub-agent, whose task comes from the agent that delegated it, it points at
-    that task instead, as the delegating agent's. Falls back to a static line when there is no user message yet. Add it to
-    `SystemReminders.dynamic_reminders`.
+    that task instead, as the delegating agent's. Falls back to a static line when there is no user
+    message yet. Add it to `SystemReminders.dynamic_reminders`.
     """
 
     fallback: str = 'Stay on task.'
