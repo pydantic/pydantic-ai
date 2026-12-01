@@ -79,7 +79,7 @@ from ._framing import (
     frame_tags,
     model_visible_name_error,
 )
-from ._instrumentation import redact_binary_content, serialize_any
+from ._instrumentation import serialize_any, tool_result_otel_value
 from ._utils import generate_tool_call_id as _generate_tool_call_id, now_utc as _now_utc
 from ._uuid import uuid7
 from ._warnings import PydanticAIDeprecationWarning
@@ -1678,6 +1678,15 @@ def _convert_uploaded_file_to_otel_part(
     return file_part
 
 
+def multi_modal_otel_part(part: MultiModalContent, settings: InstrumentationSettings) -> _otel_messages.MessagePart:
+    """The OTel message part a media item is recorded as, wherever it appears: in a prompt or in a tool result."""
+    if isinstance(part, BinaryContent):
+        return _convert_binary_to_otel_part(part.media_type, lambda: part.base64, settings)
+    if isinstance(part, UploadedFile):
+        return _convert_uploaded_file_to_otel_part(part, settings)
+    return _convert_media_url_to_otel_part(part, settings)
+
+
 @dataclass(repr=False)
 class UserPromptPart:
     """A user prompt, generally written by the end user.
@@ -1728,12 +1737,8 @@ class UserPromptPart:
             if isinstance(part, str | TextContent):
                 content_str = part if isinstance(part, str) else part.content
                 parts.append(_otel_messages.text_part(content_str, include_content=settings.include_content))
-            elif isinstance(part, ImageUrl | AudioUrl | DocumentUrl | VideoUrl):
-                parts.append(_convert_media_url_to_otel_part(part, settings))
-            elif isinstance(part, BinaryContent):
-                parts.append(_convert_binary_to_otel_part(part.media_type, lambda p=part: p.base64, settings))
-            elif isinstance(part, UploadedFile):
-                parts.append(_convert_uploaded_file_to_otel_part(part, settings))
+            elif isinstance(part, ImageUrl | AudioUrl | DocumentUrl | VideoUrl | BinaryContent | UploadedFile):
+                parts.append(multi_modal_otel_part(part, settings))
             elif isinstance(part, CachePoint):
                 # CachePoint is a marker, not actual content - skip it for otel
                 pass
@@ -1941,8 +1946,11 @@ ToolPartKind: TypeAlias = str
 Set on [`BaseToolCallPart.tool_kind`][pydantic_ai.messages.BaseToolCallPart.tool_kind],
 [`BaseToolReturnPart.tool_kind`][pydantic_ai.messages.BaseToolReturnPart.tool_kind], and
 [`ToolDefinition.tool_kind`][pydantic_ai.tools.ToolDefinition.tool_kind]. A user-defined kind is
-`'{namespace}.{name}'`, as in `'inventory.lookup'`; core's `'tool-search'` and `'capability-load'` are the
-only kinds without a namespace. See [Typed tool parts](../tools-advanced.md#typed-tool-parts).
+`'{namespace}.{name}'`, as in `'inventory.lookup'`; core's `'tool-search'`, `'capability-load'` and `'output'` are
+the only kinds without a namespace. See [Typed tool parts](../tools-advanced.md#typed-tool-parts).
+
+`'output'` marks an output tool's call and return parts, whatever the tool is named; see
+[`is_output_tool_part`][pydantic_ai.output.is_output_tool_part].
 
 A part may carry a kind that isn't defined in the current process, for example when it was recorded
 by a process that imported the defining module. It then stays a base part that keeps its `tool_kind`,
@@ -2404,15 +2412,23 @@ def _make_typed_part_dataclass(cls: _ToolPartClass, kind: str) -> None:
     dataclass(repr=False)(cls)
 
 
+_OUTPUT_TOOL_PART_KIND: Final = 'output'
+"""The [`tool_kind`][pydantic_ai.messages.ToolPartKind] an output tool's call and return parts carry.
+
+It isn't a defined [`ToolKind`][pydantic_ai.messages.ToolKind]: output tools have no fixed shape, and their
+definitions don't declare a `tool_kind`. See [`is_output_tool_part`][pydantic_ai.output.is_output_tool_part].
+"""
+
+
 def parse_tool_kind(value: str) -> ToolPartKind | None:
-    """Return `value` if it's the id of a defined [`ToolKind`][pydantic_ai.messages.ToolKind], else `None`.
+    """Return `value` if it's the id of a defined [`ToolKind`][pydantic_ai.messages.ToolKind] or `'output'`, else `None`.
 
     UI adapters call this at the wire boundary to validate an untrusted client-supplied `tool_kind`
     string before setting it on a part, so an unknown value degrades to `None` rather than asserting a
-    bogus discriminator. A run uses it to refuse a tool with an undefined kind when it collects its
-    tools; a stored [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] with one still loads.
+    bogus discriminator. It's for kinds claimed on parts only: `'output'` marks output tool parts, but a
+    [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] can't declare it, since it isn't a defined `ToolKind`.
     """
-    return value if value in _TOOL_KINDS else None
+    return value if value in _TOOL_KINDS or value == _OUTPUT_TOOL_PART_KIND else None
 
 
 INTERRUPTED_TOOL_RETURN_CONTENT = 'The tool call was interrupted before a result was produced.'
@@ -2810,7 +2826,7 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
         )
 
         if settings.include_content and self.content is not None:
-            part['result'] = serialize_any(redact_binary_content(self.content, settings))
+            part['result'] = serialize_any(tool_result_otel_value(self.content, settings))
 
         return [part]
 
@@ -5885,7 +5901,9 @@ class ModelRequestAttempt:
     usage: RequestUsage | None = None
     """The usage the provider reported for the attempt, including its cost where it can be calculated.
 
-    `None` when the usage is unknown, as it is for an attempt that raised before returning a response.
+    Set for an attempt whose response was rejected, and for a streamed attempt that raised after the provider reported
+    usage, like the input tokens it reports on opening the stream. `None` when the usage is unknown, as it is for an
+    attempt that raised before the provider reported any.
     """
 
     kind: Literal['retry', 'fallback'] = 'fallback'
@@ -6222,7 +6240,7 @@ class ModelResponse:
                     builtin=True,
                 )
                 if settings.include_content and part.content is not None:  # pragma: no branch
-                    return_part['result'] = serialize_any(redact_binary_content(part.content, settings))
+                    return_part['result'] = serialize_any(tool_result_otel_value(part.content, settings))
 
                 parts.append(return_part)
             elif isinstance(part, SpeechPart):
@@ -8622,6 +8640,59 @@ class OutputToolResultEvent(ToolResultEvent):
     """Event type identifier, used as a discriminator."""
 
 
+@dataclass(repr=False, kw_only=True)
+class ModelResponseRejectedEvent:
+    """An event indicating that a streamed model response was rejected, so it is not the run's answer.
+
+    It comes right after the rejected response's own events, and before any event of the response that
+    takes its place, so a consumer can set the rejected output apart from what follows. It fires on every
+    rejection of a response, including one that uses up the output retry budget:
+
+    - an output validator raised [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] for text, image or `None`
+      output, or the response had no usable output;
+    - an `after_model_request` hook or a `wrap_model_request` hook raised
+      [`ModelRetry`][pydantic_ai.exceptions.ModelRetry];
+    - a `wrap_model_request` hook replaced the response while it was being streamed, like a parallel
+      input guardrail raising [`SkipModelRequest`][pydantic_ai.exceptions.SkipModelRequest].
+
+    A response that was rejected but ended the run, like a skip after the whole response was streamed,
+    is not reported, since nothing takes its place. Nor is a retry that answers a tool call, including an
+    [output tool](../output.md#tool-output) whose output a validator rejected: its
+    [`OutputToolResultEvent`][pydantic_ai.messages.OutputToolResultEvent] or
+    [`FunctionToolResultEvent`][pydantic_ai.messages.FunctionToolResultEvent] already carries it.
+    """
+
+    response: ModelResponse
+    """The rejected response, as far as it was streamed."""
+
+    reason: RetryFeedbackPart | ModelRequestAttempt
+    """Why the response was rejected.
+
+    - A [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart] when the model is asked again with
+      feedback: it's the part the next request sends.
+    - A [`ModelRequestAttempt`][pydantic_ai.messages.ModelRequestAttempt] with `outcome='rejected'` when a
+      capability replaced the response with one of its own.
+    """
+
+    run_step: int
+    """The run step that produced the rejected response."""
+
+    attempt: int
+    """Which attempt at its run step produced the rejected response, starting at `1`.
+
+    Attempts are counted as for [`ModelResponseOrigin.attempt`][pydantic_ai.messages.ModelResponseOrigin.attempt], so
+    `run_step` and `attempt` are the `origin.run_step` and `origin.attempt` of the rejected response's own
+    model-stream events. A capability like [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] that attempts
+    the model again makes another attempt, while the models of a
+    [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] share one.
+    """
+
+    event_kind: Literal['model_response_rejected'] = 'model_response_rejected'
+    """Event type identifier, used as a discriminator."""
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
 # Deferred tool types live in `_deferred.py` to break the circular import
 # chain (tools → _function_schema → _run_context → messages).  Same late-import
 # pattern as `_tool_search` above.
@@ -8902,10 +8973,11 @@ HandleResponseEvent = Annotated[
     | OutputToolCallEvent
     | OutputToolResultEvent
     | DeferredToolRequestsEvent
-    | DeferredToolResultsEvent,
+    | DeferredToolResultsEvent
+    | ModelResponseRejectedEvent,
     pydantic.Discriminator('event_kind'),
 ]
-"""An event yielded when handling a model response, indicating tool calls and results."""
+"""An event yielded when handling a model response, indicating tool calls and results, or that it was rejected."""
 
 
 CompactionReason: TypeAlias = (

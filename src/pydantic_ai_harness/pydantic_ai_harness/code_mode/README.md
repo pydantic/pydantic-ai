@@ -242,8 +242,8 @@ that hits it is stopped and its session reset, losing variables, imports, and de
 says so and reports the nested calls already made.
 
 Sleep isn't execution time and has its own per-snippet allowance of `max_duration_seconds`; a sleep
-past it raises `TimeoutError` without waiting and keeps the session. The allowance applies even in a
-Temporal workflow, where the execution-time limit is off; only `resource_limits='unlimited'` removes
+past it raises `TimeoutError` without waiting and keeps the session. The allowance applies even under
+durable execution, where the execution-time limit is off; only `resource_limits='unlimited'` removes
 it.
 
 Monty also caps cumulative suspensions with `max_suspensions` (default 1,000 per session, shared by
@@ -284,11 +284,17 @@ Nested calls also count toward the run's
 would exceed the limit ends the run with `UsageLimitExceeded`, as a top-level call does, even if the
 snippet catches it.
 
-When snippets run in Temporal workflow code, `CodeMode` disables `max_duration_seconds`, even an
-explicit override: `run_code` is replayed there, and measuring elapsed time could make replay
-diverge from the recorded workflow. Turns that run as activities keep it (see [Remote turns as
-activities](#remote-turns-as-activities)). The memory and suspension caps still apply. Put
-time-bounded work behind a Temporal activity.
+When snippets run in durable workflow code, such as a Temporal or DBOS workflow, `CodeMode` disables
+`max_duration_seconds`, even an explicit override: `run_code` is replayed there, and measuring
+elapsed time could make replay diverge from the recorded workflow. Turns that run as Temporal
+activities keep it (see [Remote turns as activities](#remote-turns-as-activities)). The memory and
+suspension caps still apply, but nothing stops a loop that neither allocates nor calls a tool, apart
+from a remote pool's `request_timeout`. Put time-bounded work behind a durable step or activity.
+
+A replay that diverges from the recorded steps fails the run, as it does for a direct tool call, even
+when the snippet catches exceptions: with `DBOSUnexpectedStepError` under DBOS, and with
+`NonDeterministicExecutionError` under AWS Lambda (SDK 2.0 and later). Other engines raise no such
+error into `run_code`, so there a snippet can still catch a diverged replay.
 
 ## Submitting the final output
 
@@ -663,7 +669,7 @@ agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[CodeMode(monty_sandbo
 ```
 
 The pool's `request_timeout` (default 10 seconds) adds a per-turn transport deadline, on top of
-`max_duration_seconds` outside Temporal. In Temporal workflow code, Code Mode disables the execution
+`max_duration_seconds` outside durable workflow code. In durable workflow code, Code Mode disables the execution
 timer for deterministic replay, and the transport deadline still applies. When turns run as
 activities (see [Remote turns as activities](#remote-turns-as-activities)), the timer applies again
 and the factory is called once per turn, so return a new pool from each call.
@@ -990,7 +996,7 @@ CodeMode(os_policy={'datetime': 'system', 'timezone': 'Europe/Paris'})
 Sandboxed code then reads the worker's clock in that zone with no handler: `datetime.datetime.now()`,
 `astimezone()`, `%Z`, and `time.tzname` all agree. A `datetime` value in place of `'system'` freezes
 the clock; `{'timezone': 'Europe/Paris'}` alone keeps the clock on `os_access` but reads its naive
-local time in that zone rather than as UTC. In a Temporal workflow a `'system'` clock or
+local time in that zone rather than as UTC. Under durable execution a `'system'` clock or
 `random_start` is read again on replay, so keep the defaults (or fixed values) there.
 
 ## Host modules

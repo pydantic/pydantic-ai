@@ -78,7 +78,6 @@ from pydantic_ai import (
 )
 from pydantic_ai._file_input import KNOWN_IMAGE_MEDIA_TYPES, KNOWN_VIDEO_MEDIA_TYPES
 from pydantic_ai._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
-from pydantic_ai._output import DEFAULT_OUTPUT_TOOL_NAME
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._thinking_part import REDACTED_THINKING_PART_IDS, render_replayed_thinking
 from pydantic_ai.exceptions import (
@@ -134,7 +133,7 @@ from pydantic_ai.models._tool_choice import (
 )
 from pydantic_ai.models._transport_errors import transport_error_message
 from pydantic_ai.native_tools import AbstractNativeTool, CodeExecutionTool
-from pydantic_ai.output import StructuredOutputMode
+from pydantic_ai.output import DEFAULT_OUTPUT_TOOL_NAME, StructuredOutputMode
 from pydantic_ai.profiles import ModelProfile, merge_profile
 from pydantic_ai.profiles.anthropic import (
     ANTHROPIC_SAMPLING_PARAMS,
@@ -1840,8 +1839,9 @@ class BedrockConverseModel(Model[BaseClient]):
         # system prompt/instructions) always needs a synthetic user turn. Beyond that, most model
         # families also reject a conversation that starts with an assistant turn (e.g. a
         # `message_history` that begins with a `ModelResponse`) with "A conversation must start with
-        # a user message...", so we synthesize a leading user turn for them too. Anthropic and Qwen
-        # accept a leading assistant turn, so we leave their history untouched.
+        # a user message...", so we synthesize a leading user turn for them too. Models with
+        # `bedrock_supports_leading_assistant_message` (e.g. Anthropic and Qwen) accept a leading
+        # assistant turn, so we leave their history untouched.
         # Note: several models reject whitespace-only text, so we use a period.
         if not processed_messages or (
             processed_messages[0]['role'] != 'user'
@@ -2457,8 +2457,8 @@ def _merge_consecutive_user_messages(
     """Merge together sequential user messages.
 
     Some models reject a user message that co-locates a `toolResult` block with other content: Anthropic rejects
-    documents and video next to it, while Llama and Mistral reject anything sharing the turn (the `toolResult` must be
-    alone). When the combined content isn't co-locatable (per `colocatable_content`), split the turns instead of
+    documents and video next to it, while Llama and Pixtral Large reject anything sharing the turn (the `toolResult`
+    must be alone). When the combined content isn't co-locatable (per `colocatable_content`), split the turns instead of
     merging. See https://github.com/pydantic/pydantic-ai/issues/6081 and `bedrock_tool_result_colocatable_content`.
     `cachePoint` blocks are cache markers, not content, so they never force a split.
     """
