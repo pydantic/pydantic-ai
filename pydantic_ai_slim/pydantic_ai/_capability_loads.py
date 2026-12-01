@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from pydantic_ai._deferred_capabilities import LoadExchanges
 from pydantic_ai._utils import is_str_dict
@@ -112,6 +113,18 @@ def deferred_capability_ids(ctx: RunContext[AgentDepsT]) -> set[str] | None:
     return {capability_id for capability_id, capability in capabilities.items() if capability.defer_loading}
 
 
+def capability_load_tool_name(ctx: RunContext[Any]) -> str:
+    """The name of the tool the model loads capabilities with in this run, `load_capability` unless a `CapabilityLoader` renamed it."""
+    from pydantic_ai.capabilities._deferred_capability_loader import CapabilityLoader
+    from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_TOOL_NAME
+
+    capabilities = getattr(ctx, 'capabilities', None) or {}
+    return next(
+        (cap.tool_name for cap in capabilities.values() if isinstance(cap, CapabilityLoader)),  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+        LOAD_CAPABILITY_TOOL_NAME,
+    )
+
+
 def _insert_index(compacted: Sequence[ModelMessage], kept_from: int) -> int:
     """Where records go so they are inside the post-compaction window, without splitting a tool call from its result.
 
@@ -149,12 +162,12 @@ def _recorded_loads(loads: Sequence[_Load]) -> ModelRequest:
     return ModelRequest(parts=parts)
 
 
-def _unloaded_note(capability_ids: Sequence[str]) -> ModelRequest:
+def _unloaded_note(capability_ids: Sequence[str], load_tool_name: str) -> ModelRequest:
     """The note naming the capabilities a compaction unloaded, as harness data on the user channel."""
     names = ', '.join(repr(capability_id) for capability_id in capability_ids)
     text = (
         f'Compacting the conversation unloaded these capabilities: {names}. Their instructions and tools are '
-        'no longer available. Call `load_capability` for any you still need before using its tools.'
+        f'no longer available. Call `{load_tool_name}` for any you still need before using its tools.'
     )
     metadata = {'origin': UNLOADED_CAPABILITIES_ORIGIN, 'capabilities': list(capability_ids)}
     return ModelRequest(parts=[UserPromptPart(content=[TextContent(text, metadata=metadata)])])
@@ -189,6 +202,7 @@ def keep_capability_loads(
     kept_from: int,
     deferred_ids: Collection[str] | None,
     preserve: bool = True,
+    load_tool_name: str = 'load_capability',
 ) -> list[ModelMessage]:
     """Record again each deferred capability load *compacted* lost from *original*, or note that it was lost.
 
@@ -200,7 +214,7 @@ def keep_capability_loads(
     revealed any, so core keeps the capability loaded and delivers its current instructions again. Without, a
     note names the capabilities that are no longer loaded.
     *kept_from* is the index in *compacted* where the kept messages start, which records go ahead of when
-    there is no compaction part.
+    there is no compaction part. *load_tool_name* is the capability-load tool the note tells the model to call.
 
     It depends only on the two histories, not on how one became the other: the latest compaction part may
     be a summary a strategy wrote into a request or a provider's in a response. A no-op when nothing was
@@ -217,7 +231,9 @@ def keep_capability_loads(
         lost = [load for load in lost if load.capability_id not in noted]
     if not lost:
         return compacted
-    record = _recorded_loads(lost) if preserve else _unloaded_note([load.capability_id for load in lost])
+    record = (
+        _recorded_loads(lost) if preserve else _unloaded_note([load.capability_id for load in lost], load_tool_name)
+    )
     index = _insert_index(compacted, kept_from)
     return [*compacted[:index], record, *compacted[index:]]
 
@@ -255,6 +271,7 @@ def keep_loaded_state(
     kept_from: int,
     deferred_ids: Collection[str] | None,
     preserve: bool = True,
+    load_tool_name: str = 'load_capability',
 ) -> list[ModelMessage]:
     """Keep the capability loads and tool discoveries *compacted* lost from *original*.
 
@@ -263,7 +280,12 @@ def keep_loaded_state(
     when a run starts, and right after a `CapabilityLoadDeltaPart` it would pass for what that load revealed.
     """
     result = keep_capability_loads(
-        original, compacted, kept_from=kept_from, deferred_ids=deferred_ids, preserve=preserve
+        original,
+        compacted,
+        kept_from=kept_from,
+        deferred_ids=deferred_ids,
+        preserve=preserve,
+        load_tool_name=load_tool_name,
     )
     return keep_tool_discoveries(original, result, index=_insert_index(compacted, kept_from))
 

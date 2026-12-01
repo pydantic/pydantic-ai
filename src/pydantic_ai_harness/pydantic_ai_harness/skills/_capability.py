@@ -11,6 +11,7 @@ from weakref import WeakValueDictionary
 
 from pydantic import Field
 
+from pydantic_ai._capability_loads import capability_load_tool_name
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Toolset
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
@@ -427,7 +428,9 @@ class Skills(AbstractCapability[AgentDepsT]):
             # instructions from `load_skill`.
             listed = self._run_lowered_names(ctx)
             if (listed is not None and skill not in listed) or skill not in await _lowered({skill: entry}):
-                raise ModelRetry(f'Load the skill {skill!r} with `load_capability` before reading its files.')
+                raise ModelRetry(
+                    f'Load the skill {skill!r} with `{capability_load_tool_name(ctx)}` before reading its files.'
+                )
         text = await _read_text(entry, path)
         if offset and offset >= len(text):
             raise ModelRetry(f'offset={offset} is past the end of {path!r}, which has {len(text):,} characters.')

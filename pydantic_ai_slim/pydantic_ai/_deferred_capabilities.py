@@ -62,17 +62,17 @@ DEFERRED_CAPABILITY_CATALOG_ID = 'deferred_capabilities'
 CAPABILITY_LOAD_KIND = ToolKind._core(  # pyright: ignore[reportPrivateUsage]
     'capability-load', args=LoadCapabilityArgs, content=LoadCapabilityReturn
 )
-"""The kind of the `load_capability` tool."""
+"""The kind of the capability-load tool (`load_capability` by default)."""
 
 
 @dataclass(repr=False)
 class LoadCapabilityCallPart(ToolCallPart[LoadCapabilityArgs], kind=CAPABILITY_LOAD_KIND):
-    """Typed `ToolCallPart` for the `load_capability` tool."""
+    """Typed `ToolCallPart` for the capability-load tool (`load_capability` by default)."""
 
     _: KW_ONLY
 
-    tool_name: Literal['load_capability'] = 'load_capability'  # pyright: ignore[reportIncompatibleVariableOverride]
-    """Tool name for the typed subclass."""
+    tool_name: str = 'load_capability'
+    """Name of the capability-load tool: `load_capability` unless the application renamed it."""
 
     args: str | LoadCapabilityArgs | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
     """Load-capability call payload."""
@@ -91,7 +91,7 @@ class LoadCapabilityCallPart(ToolCallPart[LoadCapabilityArgs], kind=CAPABILITY_L
 
 @dataclass(repr=False)
 class LoadCapabilityReturnPart(ToolReturnPart[LoadCapabilityReturn], kind=CAPABILITY_LOAD_KIND):
-    """Typed `ToolReturnPart` for the `load_capability` tool."""
+    """Typed `ToolReturnPart` for the capability-load tool (`load_capability` by default)."""
 
     _: KW_ONLY
 
@@ -101,8 +101,8 @@ class LoadCapabilityReturnPart(ToolReturnPart[LoadCapabilityReturn], kind=CAPABI
     Narrows the parent's `ToolReturnContent` to a typed `LoadCapabilityReturn`.
     """
 
-    tool_name: Literal['load_capability'] = 'load_capability'  # pyright: ignore[reportIncompatibleVariableOverride]
-    """Tool name for the typed subclass."""
+    tool_name: str = 'load_capability'
+    """Name of the capability-load tool: `load_capability` unless the application renamed it."""
 
     tool_kind: Literal['capability-load'] = 'capability-load'  # pyright: ignore[reportIncompatibleVariableOverride]
     """Discriminator for the typed subclass."""

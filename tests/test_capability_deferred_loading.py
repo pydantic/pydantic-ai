@@ -28,6 +28,7 @@ from pydantic_ai._run_context import RunContext
 from pydantic_ai.agent import Agent, EndStrategy
 from pydantic_ai.capabilities import (
     Capability,
+    CapabilityLoader,
     ModelFallback,
     NativeTool,
     ProcessHistory,
@@ -62,6 +63,7 @@ from pydantic_ai.messages import (
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
     RetryInfo,
@@ -2774,7 +2776,9 @@ async def test_load_capability_for_already_available_capability_is_a_no_op() -> 
         instructions='Deferred instructions.',
         defer_loading=True,
     )
-    expected_message = LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(capability_id='always-on')
+    expected_message = LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(
+        capability_id='always-on', tool_name=LOAD_CAPABILITY_TOOL_NAME
+    )
 
     def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         if any(
@@ -2823,7 +2827,9 @@ async def test_load_capability_repeated_load_of_loaded_capability_is_a_no_op() -
         instructions='Deferred instructions.',
         defer_loading=True,
     )
-    expected_no_op = LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(capability_id='deferred')
+    expected_no_op = LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(
+        capability_id='deferred', tool_name=LOAD_CAPABILITY_TOOL_NAME
+    )
     load_calls = 0
 
     def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
@@ -2921,7 +2927,9 @@ async def test_load_capability_reload_after_loading_another_does_not_restate_ins
     # The reload itself is still the success-shaped no-op, not a retry.
     load_returns = [part for part in iter_message_parts(messages, ModelRequest, LoadCapabilityReturnPart)]
     assert load_returns[-1].content == {
-        'message': LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(capability_id='first')
+        'message': LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(
+            capability_id='first', tool_name=LOAD_CAPABILITY_TOOL_NAME
+        )
     }
     assert parse_loaded_capabilities(messages) == {'first', 'second'}
 
@@ -3045,7 +3053,9 @@ async def test_load_capability_called_twice_in_one_response_loads_once(mode: Par
     assert loaded_instructions(messages, 'dyn') == 'Dyn runbook.'
     assert loaded_instructions(messages, 'other') == 'Other runbook.'
     assert isinstance(duplicate, ToolReturnPart) and duplicate.outcome == 'retried'
-    assert duplicate.content == LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE.format(capability_id='dyn')
+    assert duplicate.content == LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE.format(
+        capability_id='dyn', tool_name=LOAD_CAPABILITY_TOOL_NAME
+    )
     assert parse_loaded_capabilities(messages) == {'dyn', 'other'}
 
 
@@ -4405,3 +4415,291 @@ async def test_a_callable_description_is_resolved_once_per_step():
         (2, ['load_capability', 'refund_status']),
         (3, ['load_capability', 'refund_status']),
     ]
+
+
+def _refunds_capability() -> Capability[object]:
+    refunds = Capability[object](
+        id='refunds',
+        description='Use for refunds.',
+        instructions='Confirm the order ID first.',
+        defer_loading=True,
+    )
+
+    @refunds.tool_plain
+    def refund_status() -> str:
+        return 'Refunded.'
+
+    return refunds
+
+
+_READ_SKILL_DESCRIPTION = 'Read a listed skill whenever it is plausibly relevant.'
+
+
+def _read_skill_loader() -> CapabilityLoader[object]:
+    return CapabilityLoader[object](tool_name='read_skill', tool_description=_READ_SKILL_DESCRIPTION)
+
+
+async def test_capability_loader_renames_the_load_tool_end_to_end() -> None:
+    """A configured name replaces `load_capability` in the tool list, the catalog and the history parts."""
+    seen: list[tuple[list[tuple[str, str | None]], str | None]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        request = messages[-1]
+        assert isinstance(request, ModelRequest)
+        seen.append(([(tool.name, tool.description) for tool in info.function_tools], request.instructions))
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('read_skill', {'id': 'refunds'}, tool_call_id='load-1')])
+        if len(messages) == 3:
+            return ModelResponse(parts=[ToolCallPart('refund_status', {})])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[_refunds_capability(), _read_skill_loader()])
+    result = await agent.run('Refund me.')
+
+    assert result.output == 'Done.'
+    tools, instructions = seen[0]
+    assert tools == snapshot([('read_skill', 'Read a listed skill whenever it is plausibly relevant.')])
+    assert instructions == snapshot(
+        '<pyai:context id="capability:deferred_capabilities">\n'
+        "The following capabilities are deferred and can be loaded using the `read_skill` tool. A capability's tools stay hidden until it is loaded:\n"
+        '- refunds: Use for refunds.\n'
+        '</pyai:context>\n'
+        'A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.'
+    )
+    # The load revealed the capability's tool for the next request.
+    assert [name for name, _ in seen[1][0]] == ['read_skill', 'refund_status']
+    messages = result.all_messages()
+    [call] = iter_message_parts(messages, ModelResponse, LoadCapabilityCallPart)
+    [load_return] = iter_message_parts(messages, ModelRequest, LoadCapabilityReturnPart)
+    assert (call.tool_name, call.tool_kind) == ('read_skill', 'capability-load')
+    assert (load_return.tool_name, load_return.tool_kind) == ('read_skill', 'capability-load')
+    assert parse_loaded_capabilities(messages) == {'refunds'}
+
+
+async def test_default_loader_catalog_and_tool_are_unchanged() -> None:
+    """With no `CapabilityLoader`, or one with the defaults, the tool and the catalog are the ones agents always got."""
+    seen: list[tuple[list[tuple[str, str | None]], str | None]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        request = messages[-1]
+        assert isinstance(request, ModelRequest)
+        seen.append(([(tool.name, tool.description) for tool in info.function_tools], request.instructions))
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    await Agent(FunctionModel(respond), capabilities=[_refunds_capability()]).run('hi')
+    await Agent(FunctionModel(respond), capabilities=[_refunds_capability(), CapabilityLoader()]).run('hi')
+
+    assert seen[0] == seen[1]
+    assert seen[0] == snapshot(
+        (
+            [
+                (
+                    'load_capability',
+                    'Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability instructions and any tools it provides available.',
+                )
+            ],
+            '<pyai:context id="capability:deferred_capabilities">\n'
+            "The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:\n"
+            '- refunds: Use for refunds.\n'
+            '</pyai:context>\n'
+            'A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.',
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ('recorded', 'resumed'), [('load_capability', 'read_skill'), ('read_skill', 'load_capability')]
+)
+async def test_loads_recorded_under_another_tool_name_still_count(recorded: str, resumed: str) -> None:
+    """History recorded under one name keeps the capability loaded on an agent configured with the other."""
+
+    def loader(name: str) -> CapabilityLoader[object]:
+        return CapabilityLoader[object](tool_name=name)
+
+    def load_then_finish(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(recorded, {'id': 'refunds'}, tool_call_id='load-1')])
+        return ModelResponse(parts=[TextPart('Loaded.')])
+
+    first = await Agent(FunctionModel(load_then_finish), capabilities=[_refunds_capability(), loader(recorded)]).run(
+        'Load it.'
+    )
+    history = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(first.all_messages()))
+
+    loaded: list[set[str]] = []
+    tool_names: list[list[str]] = []
+
+    def resume(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        tool_names.append([tool.name for tool in info.function_tools])
+        return ModelResponse(parts=[TextPart('Resumed.')])
+
+    spy = Hooks[object]()
+
+    @spy.on.before_model_request
+    async def record_loaded(ctx: RunContext[object], request_context: ModelRequestContext) -> ModelRequestContext:
+        loaded.append(set(ctx.loaded_capability_ids))
+        return request_context
+
+    resumed_agent = Agent(FunctionModel(resume), capabilities=[_refunds_capability(), loader(resumed), spy])
+    await resumed_agent.run('Again.', message_history=history)
+
+    assert [part.tool_name for part in iter_message_parts(history, ModelResponse, LoadCapabilityCallPart)] == [recorded]
+    assert loaded == [{'refunds'}]
+    assert tool_names == [[resumed, 'refund_status']]
+
+
+async def test_loader_tool_name_is_reserved_and_the_default_name_is_freed() -> None:
+    """A user tool may not take the configured name, but may take `load_capability` once it is renamed."""
+    agent = Agent(TestModel(), capabilities=[_refunds_capability(), _read_skill_loader()])
+
+    @agent.tool_plain
+    def read_skill() -> str:  # pragma: no cover
+        return 'clash'
+
+    with pytest.raises(UserError, match="Tool name 'read_skill' is reserved for deferred capability loading"):
+        await agent.run('hi')
+
+    free = Agent(TestModel(call_tools=[]), capabilities=[_refunds_capability(), _read_skill_loader()])
+
+    @free.tool_plain
+    def load_capability() -> str:  # pragma: no cover
+        return 'allowed'
+
+    assert (await free.run('hi')).output == 'success (no tool calls)'
+
+
+async def test_loader_messages_name_the_configured_tool() -> None:
+    """The already-active no-op, the duplicate-call retry and the not-yet-available retry name the configured tool."""
+    always_on = Capability[object](id='always-on', instructions='On.')
+    gated = Capability[object](id='gated', description='Gated.', defer_loading=True)
+
+    @gated.tool_plain
+    def gated_tool() -> str:  # pragma: no cover
+        return 'gated'
+
+    def respond(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('read_skill', {'id': 'always-on'}, tool_call_id='a'),
+                    ToolCallPart('read_skill', {'id': 'gated'}, tool_call_id='b'),
+                    ToolCallPart('read_skill', {'id': 'gated'}, tool_call_id='c'),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[always_on, gated, _read_skill_loader()])
+    result = await agent.run('hi')
+
+    returns = {
+        part.tool_call_id: part for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
+    }
+    assert returns['a'].content == {
+        'message': LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(
+            capability_id='always-on', tool_name='read_skill'
+        )
+    }
+    assert 'read_skill' in LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(
+        capability_id='x', tool_name='read_skill'
+    )
+    duplicate = returns['c']
+    assert duplicate.outcome == 'retried'
+    assert duplicate.content == LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE.format(
+        capability_id='gated', tool_name='read_skill'
+    )
+    assert duplicate.content == snapshot(
+        "Capability 'gated' is already being loaded by an earlier `read_skill` call in this response; do not call `read_skill` for it again."
+    )
+
+
+async def test_calling_a_hidden_capability_tool_points_at_the_configured_load_tool() -> None:
+    gated = Capability[object](id='gated', description='Gated.', defer_loading=True)
+
+    @gated.tool_plain
+    def gated_tool() -> str:  # pragma: no cover
+        return 'gated'
+
+    def respond(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('gated_tool', {}, tool_call_id='d')])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    result = await Agent(FunctionModel(respond), capabilities=[gated, _read_skill_loader()]).run('hi')
+
+    [refusal] = iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
+    assert refusal.content == snapshot(
+        "Tool 'gated_tool' is not available yet: it belongs to capability 'gated'. Call `read_skill` for it first, then call the tool again once you've read the capability's instructions."
+    )
+
+
+async def test_loader_without_deferred_capabilities_adds_no_tool_and_no_catalog() -> None:
+    seen: list[tuple[list[str], str | None]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        request = messages[-1]
+        assert isinstance(request, ModelRequest)
+        seen.append(([tool.name for tool in info.function_tools], request.instructions))
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    await Agent(FunctionModel(respond), capabilities=[_read_skill_loader()]).run('hi')
+
+    assert seen == [([], None)]
+
+
+def test_search_then_load_is_recognized_by_tool_kind_under_a_custom_name() -> None:
+    """A framework-fabricated `search_tools` exchange after a load is recognized, whatever the load tool is called."""
+    from pydantic_ai import _utils
+    from pydantic_ai.models import (
+        ModelRequestParameters,
+        _legacy_fabricated_tool_search_reveals,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    search_id = f'{_utils.TOOL_CALL_ID_PREFIX}abc'
+    messages: list[ModelMessage] = [
+        ModelResponse(
+            parts=[LoadCapabilityCallPart(tool_name='read_skill', args={'id': 'refunds'}, tool_call_id='load-1')]
+        ),
+        ModelRequest(
+            parts=[
+                LoadCapabilityReturnPart(tool_name='read_skill', content={'message': 'loaded'}, tool_call_id='load-1')
+            ]
+        ),
+        ModelResponse(parts=[ToolCallPart(_SEARCH_TOOLS_NAME, {'queries': ['refund']}, tool_call_id=search_id)]),
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    _SEARCH_TOOLS_NAME,
+                    'found',
+                    tool_call_id=search_id,
+                    metadata={'discovered_tools': ['refund_status']},
+                )
+            ]
+        ),
+    ]
+    params = ModelRequestParameters(
+        function_tools=[ToolDefinition(name='refund_status', capability_id='refunds')],
+    )
+
+    assert _legacy_fabricated_tool_search_reveals(messages, params) == {search_id: ['refund_status']}
+
+
+def test_vercel_round_trip_keeps_the_load_kind_under_a_custom_name() -> None:
+    vercel_ai = pytest.importorskip('pydantic_ai.ui.vercel_ai')
+    messages: list[ModelMessage] = [
+        ModelResponse(
+            parts=[LoadCapabilityCallPart(tool_name='read_skill', args={'id': 'refunds'}, tool_call_id='load-1')]
+        ),
+        ModelRequest(
+            parts=[
+                LoadCapabilityReturnPart(tool_name='read_skill', content={'message': 'loaded'}, tool_call_id='load-1')
+            ]
+        ),
+    ]
+
+    loaded = vercel_ai.VercelAIAdapter.load_messages(vercel_ai.VercelAIAdapter.dump_messages(messages))
+
+    [call] = iter_message_parts(loaded, ModelResponse, LoadCapabilityCallPart)
+    [load_return] = iter_message_parts(loaded, ModelRequest, LoadCapabilityReturnPart)
+    assert (call.tool_name, call.tool_kind) == ('read_skill', 'capability-load')
+    assert (load_return.tool_name, load_return.tool_kind) == ('read_skill', 'capability-load')
+    assert parse_loaded_capabilities(loaded) == {'refunds'}

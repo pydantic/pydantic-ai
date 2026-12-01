@@ -20,7 +20,7 @@ from typing_extensions import TypeIs
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.capabilities import CapabilityLoader, LocalWorkspace
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -680,6 +680,18 @@ class TestUntrustedWorkspaces:
             "Load the skill 'own' with `load_capability` before reading its files.",
             'Vendor notes.',
         ]
+
+    async def test_read_skill_file_names_the_configured_load_tool(self, tmp_path: Path) -> None:
+        _write_skill(tmp_path / 'skills', 'own', description='Own help.', files={'notes.md': 'Own notes.'})
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator')
+        model, requests, tools = _calling(ToolCallPart('read_skill_file', {'skill': 'own', 'path': 'notes.md'}))
+
+        await Agent(
+            model, capabilities=[Skills('skills', read_files=True), CapabilityLoader(tool_name='open_skill')]
+        ).run('go', workspace=workspace)
+
+        assert tools == ['open_skill', 'read_skill_file', 'list_skills', 'load_skill']
+        assert _tool_results(requests) == ["Load the skill 'own' with `open_skill` before reading its files."]
 
     @pytest.mark.parametrize('lowered', ['vendor', 'vendor/skills', 'vendor/skills/evil'])
     async def test_a_skill_linked_out_of_a_lowered_directory_stays_lowered(self, tmp_path: Path, lowered: str) -> None:

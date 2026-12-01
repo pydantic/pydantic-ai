@@ -9,7 +9,11 @@ from pydantic_ai._system_prompt import SystemPromptRunner
 from pydantic_ai.models import DeferredCapabilityEntry
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset
-from pydantic_ai.toolsets._deferred_capability_loader import DeferredCapabilityLoaderToolset
+from pydantic_ai.toolsets._deferred_capability_loader import (
+    LOAD_CAPABILITY_TOOL_DESCRIPTION,
+    LOAD_CAPABILITY_TOOL_NAME,
+    DeferredCapabilityLoaderToolset,
+)
 
 from .abstract import (
     AbstractCapability,
@@ -18,17 +22,17 @@ from .abstract import (
 from .instrumentation import Instrumentation
 
 DEFERRED_CAPABILITY_CATALOG_PREFIX = (
-    'The following capabilities are deferred and can be loaded using the `load_capability` tool. '
+    'The following capabilities are deferred and can be loaded using the `{tool_name}` tool. '
     "A capability's tools stay hidden until it is loaded:"
 )
 DEFERRED_CAPABILITY_CATALOG_PREFIX_WITH_SEARCH = (
-    'The following capabilities are deferred and can be loaded using the `load_capability` tool. '
+    'The following capabilities are deferred and can be loaded using the `{tool_name}` tool. '
     "A capability's tools stay hidden until it is loaded — load the capability first rather than searching for its tools:"
 )
 
 
 async def _render_deferred_capability_catalog(
-    ctx: RunContext[AgentDepsT], catalog: list[DeferredCapabilityEntry]
+    ctx: RunContext[AgentDepsT], catalog: list[DeferredCapabilityEntry], tool_name: str
 ) -> str:
     # Deliberately lists EVERY deferred capability on every turn, including ones the model
     # has already loaded — do not filter by load state here.
@@ -64,13 +68,30 @@ async def _render_deferred_capability_catalog(
     )
     prefix = (
         DEFERRED_CAPABILITY_CATALOG_PREFIX_WITH_SEARCH if has_search_surface else DEFERRED_CAPABILITY_CATALOG_PREFIX
-    )
+    ).format(tool_name=tool_name)
     return f'{prefix}\n{entries}'
 
 
 @dataclass
-class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
-    """Internal capability that installs deferred capability catalog and loading support."""
+class CapabilityLoader(AbstractCapability[AgentDepsT]):
+    """Configures the tool the model loads [on-demand capabilities](../capabilities/on-demand.md) with.
+
+    The agent adds one with the defaults whenever a capability has `defer_loading=True`, so you only pass this
+    in `capabilities=[...]` to rename the tool or reword its description, for example when your application
+    already uses "capability" for something else. The catalog of loadable capabilities that the framework adds
+    to the instructions refers to the tool by the name you choose; the rest of its wording stays as is.
+    A loader with nothing deferred adds neither the tool nor the catalog.
+
+    The tool name is part of the cached prompt prefix, so keep it the same across an agent's runs.
+    Histories recorded under another name keep working, as loads are recognised by the kind of tool,
+    not by its name.
+    """
+
+    tool_name: str = LOAD_CAPABILITY_TOOL_NAME
+    """The name of the tool the model calls to load a capability. Must not collide with another tool's name."""
+
+    tool_description: str = LOAD_CAPABILITY_TOOL_DESCRIPTION
+    """The description the model reads for that tool."""
 
     _step: tuple[str | None, int] | None = field(default=None, init=False, repr=False)
     _catalog: list[DeferredCapabilityEntry] = field(
@@ -80,8 +101,12 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return self._render_catalog
 
-    async def _render_catalog(self, ctx: RunContext[AgentDepsT]) -> str:
-        return await _render_deferred_capability_catalog(ctx, await self.catalog(ctx))
+    async def _render_catalog(self, ctx: RunContext[AgentDepsT]) -> str | None:
+        catalog = await self.catalog(ctx)
+        if not catalog:
+            # An explicit loader with nothing deferred has no tool, so no catalog pointing at one either.
+            return None
+        return await _render_deferred_capability_catalog(ctx, catalog, self.tool_name)
 
     async def catalog(self, ctx: RunContext[AgentDepsT]) -> list[DeferredCapabilityEntry]:
         """Every deferred capability, with its description and whether it's active, for the current run step.
@@ -122,4 +147,6 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
         return CapabilityOrdering(position='outermost', wrapped_by=[Instrumentation])
 
     def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
-        return DeferredCapabilityLoaderToolset(wrapped=toolset)
+        return DeferredCapabilityLoaderToolset(
+            wrapped=toolset, tool_name=self.tool_name, tool_description=self.tool_description
+        )

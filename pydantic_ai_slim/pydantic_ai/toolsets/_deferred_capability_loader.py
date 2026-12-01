@@ -45,7 +45,7 @@ LOAD_CAPABILITY_TOOL_DESCRIPTION = (
 )
 LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE = (
     'Capability {capability_id!r} is already active. '
-    f'Use its existing instructions and any tools it provides; do not call `{LOAD_CAPABILITY_TOOL_NAME}` for it again.'
+    'Use its existing instructions and any tools it provides; do not call `{tool_name}` for it again.'
 )
 LOAD_CAPABILITY_UNKNOWN_ID_MESSAGE_TEMPLATE = (
     'No capability found with id {capability_id!r}. Available capability ids: {available_ids}.'
@@ -54,8 +54,8 @@ LOAD_CAPABILITY_UNKNOWN_ID_MESSAGE_TEMPLATE = (
 # message doesn't depend on whether there are any.
 LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE = 'Capability {capability_id!r} loaded. Its instructions, if any, follow.'
 LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE = (
-    f'Capability {{capability_id!r}} is already being loaded by an earlier `{LOAD_CAPABILITY_TOOL_NAME}` call in this '
-    f'response; do not call `{LOAD_CAPABILITY_TOOL_NAME}` for it again.'
+    'Capability {capability_id!r} is already being loaded by an earlier `{tool_name}` call in this '
+    'response; do not call `{tool_name}` for it again.'
 )
 
 _load_capability_args_ta = TypeAdapter(LoadCapabilityArgs)
@@ -67,20 +67,27 @@ _LOAD_CAPABILITY_SCHEMA.pop('additionalProperties', None)
 
 @dataclass
 class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
-    """Adds the framework-managed `load_capability` tool."""
+    """Adds the framework-managed capability-loading tool, `load_capability` by default."""
+
+    tool_name: str = LOAD_CAPABILITY_TOOL_NAME
+    tool_description: str = LOAD_CAPABILITY_TOOL_DESCRIPTION
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         all_tools = await self.wrapped.get_tools(ctx)
 
-        if LOAD_CAPABILITY_TOOL_NAME in all_tools:
+        if not any(capability.defer_loading is True for capability in ctx.capabilities.values()):
+            # Nothing to load, so the tool (and its name) isn't there either.
+            return all_tools
+
+        if self.tool_name in all_tools:
             raise UserError(
-                f"Tool name '{LOAD_CAPABILITY_TOOL_NAME}' is reserved for deferred capability loading. "
+                f"Tool name '{self.tool_name}' is reserved for deferred capability loading. "
                 'Rename your tool to avoid conflicts.'
             )
 
         load_tool_def = ToolDefinition(
-            name=LOAD_CAPABILITY_TOOL_NAME,
-            description=LOAD_CAPABILITY_TOOL_DESCRIPTION,
+            name=self.tool_name,
+            description=self.tool_description,
             parameters_json_schema=_LOAD_CAPABILITY_SCHEMA,
             tool_kind=CAPABILITY_LOAD_KIND,
         )
@@ -92,7 +99,7 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             args_validator=_load_capability_args_ta.validator,  # pyright: ignore[reportArgumentType]
         )
 
-        result: dict[str, ToolsetTool[AgentDepsT]] = {LOAD_CAPABILITY_TOOL_NAME: load_tool}
+        result: dict[str, ToolsetTool[AgentDepsT]] = {self.tool_name: load_tool}
         result.update(all_tools)
         return result
 
@@ -131,14 +138,20 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             # load uses. No `tools` delta: the capability's tools are already available.
             return ToolReturn(
                 return_value={
-                    'message': LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(capability_id=capability_id)
+                    'message': LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(
+                        capability_id=capability_id, tool_name=self.tool_name
+                    )
                 }
             )
         if capability.defer_loading is not True:
             # Inactive without being deferred itself, so it sits inside a deferred capability that isn't loaded yet.
             raise ModelRetry(_part_of_unloaded_group_message(ctx, capability_id))
         if _is_duplicate_load_in_response(ctx, capability_id):
-            raise ModelRetry(LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE.format(capability_id=capability_id))
+            raise ModelRetry(
+                LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE.format(
+                    capability_id=capability_id, tool_name=self.tool_name
+                )
+            )
 
         # The return only confirms the load: the next request records the capability's instructions as an
         # `InstructionDeltaPart` for `capability:<id>`, which models receive in the system voice, the voice

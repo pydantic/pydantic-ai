@@ -687,7 +687,7 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('one per `ToolSelector`; several selectors compose'),
         calls=Calls(ECHO, with_echo(IncludeToolReturnSchemas), durable_steps=ECHO_STEPS),
     ),
-    'DeferredCapabilityLoader': CapabilityCase(Anonymous('auto-injected only when absent')),
+    'CapabilityLoader': CapabilityCase(Anonymous('auto-injected only when absent')),
     'PendingMessageDrainCapability': CapabilityCase(Anonymous('auto-injected only when absent')),
     '_GroupMember': CapabilityCase(Anonymous('internal: dispatches a deferred group member, never registered')),
     'AnthropicCompaction': CapabilityCase(
