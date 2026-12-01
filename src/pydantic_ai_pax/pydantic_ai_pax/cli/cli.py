@@ -30,15 +30,29 @@ OutputFormat: TypeAlias = Literal['text', 'json']
 """How a headless run prints its answer; here rather than in the heavier `headless` module, which `--output-format` needs."""
 _SUBCOMMANDS = ('acp', 'config', 'plugins', 'sessions', 'update')
 """First positional arguments that name a subcommand; any other first positional starts a prompt."""
-_RELAUNCH_WORKTREE = 'CLAI_RELAUNCH_WORKTREE'
+_RELAUNCH_WORKTREE = 'PAX_RELAUNCH_WORKTREE'
+_LEGACY_RELAUNCH_WORKTREE = 'CLAI_RELAUNCH_WORKTREE'
 """Carries a removable checkout's launch `HEAD` across `/update`; an environment variable, so older builds ignore it."""
-_RELAUNCH_WORKSPACE = 'CLAI_RELAUNCH_WORKSPACE'
+_RELAUNCH_WORKSPACE = 'PAX_RELAUNCH_WORKSPACE'
+_LEGACY_RELAUNCH_WORKSPACE = 'CLAI_RELAUNCH_WORKSPACE'
 """Carries across `/update` the directory a terminal session moved to, so the new build's session starts there."""
-_RELAUNCH_WEB = 'CLAI_RELAUNCH_WEB'
+_RELAUNCH_WEB = 'PAX_RELAUNCH_WEB'
+_LEGACY_RELAUNCH_WEB = 'CLAI_RELAUNCH_WEB'
 """Carries the web UI's port and token across `/update`, so its open pages reconnect.
 
 In the environment, which only you can read, rather than on the command line `ps` shows every user.
 """
+
+
+def _env_model() -> str | None:
+    return os.getenv('PAX_MODEL') or os.getenv('CLAI_MODEL')
+
+
+def _pop_env(name: str, legacy: str) -> str | None:
+    """Pop `name` and its `legacy` fallback from `os.environ`, preferring `name`."""
+    value = os.environ.pop(name, None)
+    fallback = os.environ.pop(legacy, None)
+    return value if value is not None else fallback
 
 
 def _list_live_sessions() -> None:
@@ -203,9 +217,13 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
         if splash is not None:
             splash.stop()
     _held = hold_environment()  # Open until exit, so `/update` elsewhere does not replace the code this one runs.
-    relaunched = os.environ.pop(_RELAUNCH_WORKTREE, None)  # Popped so tools and later launches never see it.
-    served = _web_handoff(os.environ.pop(_RELAUNCH_WEB, None))  # Likewise, and the model never reads the token.
-    moved_to = os.environ.pop(_RELAUNCH_WORKSPACE, None)
+    relaunched = _pop_env(
+        _RELAUNCH_WORKTREE, _LEGACY_RELAUNCH_WORKTREE
+    )  # Popped so tools and later launches never see it.
+    served = _web_handoff(
+        _pop_env(_RELAUNCH_WEB, _LEGACY_RELAUNCH_WEB)
+    )  # Likewise, and the model never reads the token.
+    moved_to = _pop_env(_RELAUNCH_WORKSPACE, _LEGACY_RELAUNCH_WORKSPACE)
     worktree = launched = None
     try:
         store = SettingsStore(args.database)
@@ -224,13 +242,13 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
         worktree = _enter_launch_directory(args, store=store, moved_to=moved_to)
         project = load_project_settings(Path.cwd(), store=store)
         _continue_session(args, store)
-        model = args.model or os.getenv('CLAI_MODEL')
+        model = args.model or _env_model()
         settings_for = _settings_for(
             store,
             model=model,
             request_limit=args.request_limit,
             agent=agent is not None,
-            # Keep the agent's own model over saved, project, and default ones; only -m or CLAI_MODEL replaces it.
+            # Keep the agent's own model over saved, project, and default ones; only -m or PAX_MODEL replaces it.
             agent_model=agent is not None and agent.model is not None and not model,
         )
         settings = settings_for(project)
@@ -353,9 +371,9 @@ def _ran_without_a_session(args: argparse.Namespace, store: 'SettingsStore') -> 
 
 
 def _serve_acp(args: argparse.Namespace, store: 'SettingsStore') -> None:
-    """`pax acp`: serve the stock agent over ACP on stdio, on the model `-m`, `CLAI_MODEL`, or your settings name it.
+    """`pax acp`: serve the stock agent over ACP on stdio, on the model `-m`, `PAX_MODEL`, or your settings name it.
 
-    Like `open_stock_agent`, it reads no `.clai/settings.json`: each ACP session opens a folder of its own.
+    Like `open_stock_agent`, it reads no `.pax/settings.json`: each ACP session opens a folder of its own.
     """
     from pydantic_ai.usage import UsageLimits
     from pydantic_ai_pax.cli.acp import serve_acp
@@ -363,7 +381,7 @@ def _serve_acp(args: argparse.Namespace, store: 'SettingsStore') -> None:
     from pydantic_ai_pax.config.project_settings import ProjectSettings
     from pydantic_ai_pax.models.chains import chain_name
 
-    model = args.model or os.getenv('CLAI_MODEL')
+    model = args.model or _env_model()
     settings = _settings_for(store, model=model, request_limit=args.request_limit)(ProjectSettings())
     if settings.model is None:
         raise ValueError('Choose a model with -m PROVIDER:NAME')

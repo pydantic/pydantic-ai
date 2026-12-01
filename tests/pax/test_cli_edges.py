@@ -166,6 +166,7 @@ def test_cli_startup_interrupt(tmp_path: Path, run_cli: CliRunner, monkeypatch: 
 def test_startup_saved_splash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, enabled: bool) -> None:
     """A bare launch reads `display.splash` before the heavy imports, and a corrupt database turns it off."""
     monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path))
+    monkeypatch.delenv('PAX_NO_SPLASH', raising=False)
     monkeypatch.delenv('CLAI_NO_SPLASH', raising=False)
     monkeypatch.setenv('PYDANTIC_AI_NO_BANNER', '1')  # `main` sets it; this restores it after the test.
     monkeypatch.chdir(tmp_path)
@@ -190,3 +191,31 @@ def test_startup_saved_splash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, s
     monkeypatch.setattr(cli, 'run', run)
     main()
     assert requested == [enabled]
+
+
+@pytest.mark.parametrize('variable', ['PAX_NO_SPLASH', 'CLAI_NO_SPLASH'])
+def test_no_splash_env_prefers_pax_and_accepts_clai(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable: str
+) -> None:
+    """`PAX_NO_SPLASH` and fallback `CLAI_NO_SPLASH` both disable the startup splash."""
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path))
+    monkeypatch.delenv('PAX_NO_SPLASH', raising=False)
+    monkeypatch.delenv('CLAI_NO_SPLASH', raising=False)
+    monkeypatch.setenv(variable, '1')
+    monkeypatch.setenv('PYDANTIC_AI_NO_BANNER', '1')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, 'argv', ['pax'])
+    requested: list[bool] = []
+
+    class RecordingSplash(Splash):
+        def __init__(self, *, enabled: bool = True) -> None:
+            requested.append(enabled)
+            super().__init__(enabled=enabled)
+
+    def run(*, splash: Splash | None = None) -> None:
+        assert isinstance(splash, RecordingSplash)
+
+    monkeypatch.setattr(pydantic_ai_pax.ui.rendering.splash, 'Splash', RecordingSplash)
+    monkeypatch.setattr(cli, 'run', run)
+    main()
+    assert requested == [False]

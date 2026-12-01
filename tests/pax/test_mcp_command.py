@@ -299,7 +299,7 @@ def test_editor_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
 
 async def test_project_file_trust(tmp_path: Path) -> None:
     command, store = make(tmp_path)
-    assert 'No .clai/mcp_servers.json' in await command(['trust'])
+    assert 'No .pax/mcp_servers.json' in await command(['trust'])
     project = tmp_path / 'repo' / PROJECT_MCP_FILE
     project.parent.mkdir()
     project.write_text('{"servers": {"team": {"type": "stdio", "command": "team-server"}}}')
@@ -582,3 +582,27 @@ def test_oauth_toggle_restores_a_short_timeout(tmp_path: Path) -> None:
     form.toggle_oauth()
     form.toggle_oauth()
     assert json.loads(form.config)['timeout'] == 330, 'a timeout the user chose is kept'
+
+
+async def test_mcp_project_file_prefers_pax_and_falls_back_to_clai(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`.pax/mcp_servers.json` shadows `.clai/mcp_servers.json`, which still loads when `.pax/` is absent."""
+    repo = tmp_path / 'repo'
+    legacy = repo / '.clai' / 'mcp_servers.json'
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text(json.dumps({'servers': {'legacy-srv': {'type': 'http', 'url': 'https://legacy.example/mcp'}}}))
+    monkeypatch.chdir(repo)
+
+    store = MCPStore(tmp_path / 'config')
+    assert store.project_files() == [legacy]
+    store.trust(legacy)
+    assert set(store.project_servers()[legacy]) == {'legacy-srv'}
+
+    pax_file = repo / PROJECT_MCP_FILE
+    pax_file.parent.mkdir(parents=True)
+    pax_file.write_text(json.dumps({'servers': {'pax-srv': {'type': 'http', 'url': 'https://pax.example/mcp'}}}))
+    assert store.project_files() == [pax_file]
+    store.trust(pax_file)
+    assert set(store.project_servers()[pax_file]) == {'pax-srv'}
+    assert legacy not in store.project_servers()

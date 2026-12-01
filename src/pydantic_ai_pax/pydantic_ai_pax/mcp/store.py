@@ -1,10 +1,10 @@
 """Where `/mcp` keeps servers: a user file, plus project files that load only once trusted.
 
-A repository can ship `.clai/mcp_servers.json` and Claude Code's `.mcp.json`. A stdio server
+A repository can ship `.pax/mcp_servers.json` (with `.clai/mcp_servers.json` fallback) and Claude Code's `.mcp.json`. A stdio server
 runs a program, so a cloned repository must not be able to start one by shipping either.
 Trust is recorded on the user side, keyed by the file's path and a SHA-256 of its bytes: any
 edit makes the file untrusted again, and a repository cannot trust itself. A symlinked file
-(or `.clai` folder) is never trusted, so a repository cannot borrow trust given to a file
+(or `.pax`/`.clai` folder) is never trusted, so a repository cannot borrow trust given to a file
 elsewhere. Files are opened with `O_NOFOLLOW` where the platform has it, so a symlink swapped
 in after the check is not read. This follows Code Puppy's `/mcp trust`.
 """
@@ -22,10 +22,11 @@ from pydantic_ai_pax.config.project_settings import find_project_file
 from pydantic_ai_pax.mcp.settings import HTTPServer, Server, Servers, SSEServer, StdioServer
 from pydantic_ai_pax.paths import config_dir
 
-PROJECT_MCP_FILE = Path('.clai') / 'mcp_servers.json'
+PROJECT_MCP_FILE = Path('.pax') / 'mcp_servers.json'
+LEGACY_PROJECT_MCP_FILE = Path('.clai') / 'mcp_servers.json'
 CLAUDE_MCP_FILE = Path('.mcp.json')
-PROJECT_MCP_FILES = (PROJECT_MCP_FILE, CLAUDE_MCP_FILE)
-"""Project files in precedence order: when both define a name, the earlier file wins."""
+PROJECT_MCP_FILES = (PROJECT_MCP_FILE, LEGACY_PROJECT_MCP_FILE, CLAUDE_MCP_FILE)
+"""Project files in precedence order: `.pax/mcp_servers.json` (falling back to `.clai/mcp_servers.json`), then `.mcp.json`."""
 TrustState = Literal['trusted', 'changed', 'untrusted']
 
 
@@ -39,7 +40,7 @@ class UserFile(BaseModel):
 
 
 class ProjectFile(BaseModel):
-    """A repository's `.clai/mcp_servers.json`."""
+    """A repository's `.pax/mcp_servers.json` (or legacy `.clai/mcp_servers.json`)."""
 
     model_config = ConfigDict(extra='forbid', frozen=True, hide_input_in_errors=True)
     servers: Servers = Field(default_factory=dict[str, StdioServer | HTTPServer | SSEServer])
@@ -58,10 +59,10 @@ class ClaudeProjectFile(BaseModel):
         return self.mcpServers
 
 
-_FORMATS: dict[Path, type[ProjectFile | ClaudeProjectFile]] = {
-    PROJECT_MCP_FILE: ProjectFile,
-    CLAUDE_MCP_FILE: ClaudeProjectFile,
-}
+_MCP_SOURCES: tuple[tuple[Path | tuple[Path, ...], type[ProjectFile | ClaudeProjectFile]], ...] = (
+    ((PROJECT_MCP_FILE, LEGACY_PROJECT_MCP_FILE), ProjectFile),
+    (CLAUDE_MCP_FILE, ClaudeProjectFile),
+)
 
 
 class MCPStore:
@@ -110,7 +111,7 @@ class MCPStore:
         return list(self._project_files())
 
     def _project_files(self) -> dict[Path, type[ProjectFile | ClaudeProjectFile]]:
-        found = ((find_project_file(self.workspace, name), model) for name, model in _FORMATS.items())
+        found = ((find_project_file(self.workspace, names), model) for names, model in _MCP_SOURCES)
         return {path: model for path, model in found if path is not None}
 
     def trust_state(self, path: Path) -> TrustState:

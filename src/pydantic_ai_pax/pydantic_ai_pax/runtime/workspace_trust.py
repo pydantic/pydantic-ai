@@ -25,8 +25,9 @@ from typing import Self
 
 from pydantic_ai.messages import Authority
 from pydantic_ai_pax.config import TrustLevel
-from pydantic_ai_pax.config.project_settings import PROJECT_FILE, repository_directories
+from pydantic_ai_pax.config.project_settings import LEGACY_PROJECT_FILE, PROJECT_FILE, repository_directories
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.mcp.store import CLAUDE_MCP_FILE, LEGACY_PROJECT_MCP_FILE, PROJECT_MCP_FILE
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 _INSTRUCTION_FILES = ('AGENTS.md', 'CLAUDE.md')
@@ -34,9 +35,9 @@ _INSTRUCTION_FILES = ('AGENTS.md', 'CLAUDE.md')
 _SKILL_FOLDERS = (Path('.agents') / 'skills', Path('.claude') / 'skills')
 _AGENT_FOLDERS = (Path('.agents') / 'agents', Path('.claude') / 'agents', Path('.codex') / 'agents')
 _APPROVED_SEPARATELY = (
-    (PROJECT_FILE, '/project approve, /plugins enable'),
-    (Path('.clai') / 'mcp_servers.json', '/mcp trust'),
-    (Path('.mcp.json'), '/mcp trust'),
+    ((PROJECT_FILE, LEGACY_PROJECT_FILE), '/project approve, /plugins enable'),
+    ((PROJECT_MCP_FILE, LEGACY_PROJECT_MCP_FILE), '/mcp trust'),
+    ((CLAUDE_MCP_FILE,), '/mcp trust'),
 )
 """Repository files that wait for their own approval, trusted or not."""
 
@@ -238,9 +239,10 @@ def repository_files(directory: Path) -> RepositoryFiles:
         found = _folders(folder, _AGENT_FOLDERS, start)
         trusted += [*_folders(folder, _SKILL_FOLDERS, start), *found]
         agents += found
-        approved += [
-            (_label(folder / sub, start), how) for sub, how in _APPROVED_SEPARATELY if os.path.isfile(folder / sub)
-        ]
+        for candidates, how in _APPROVED_SEPARATELY:
+            match = next((sub for sub in candidates if os.path.isfile(folder / sub)), None)
+            if match is not None:
+                approved.append((_label(folder / match, start), how))
     return RepositoryFiles(trusted=tuple(trusted), approved_separately=tuple(approved), agent_folders=bool(agents))
 
 

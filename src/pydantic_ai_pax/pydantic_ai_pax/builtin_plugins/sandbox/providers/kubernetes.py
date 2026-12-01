@@ -28,13 +28,15 @@ from pydantic_ai_pax.cli.install import install_hint
 if TYPE_CHECKING:
     from pydantic_ai_harness.kubernetes_sandbox import KubernetesSandboxBackend
 
-WARM_POOL_NAME = 'CLAI_KUBERNETES_WARM_POOL'
-NAMESPACE_NAME = 'CLAI_KUBERNETES_NAMESPACE'
+WARM_POOL_NAME = 'PAX_KUBERNETES_WARM_POOL'
+LEGACY_WARM_POOL_NAME = 'CLAI_KUBERNETES_WARM_POOL'
+NAMESPACE_NAME = 'PAX_KUBERNETES_NAMESPACE'
+LEGACY_NAMESPACE_NAME = 'CLAI_KUBERNETES_NAMESPACE'
 
 
 @dataclass(frozen=True)
 class KubernetesProvider:
-    """Pods from an [agent-sandbox](https://agent-sandbox.sigs.k8s.io) warm pool, named by `CLAI_KUBERNETES_WARM_POOL`."""
+    """Pods from an [agent-sandbox](https://agent-sandbox.sigs.k8s.io) warm pool, named by `PAX_KUBERNETES_WARM_POOL`."""
 
     name: str = 'kubernetes'
     title: str = 'Kubernetes'
@@ -49,7 +51,7 @@ class KubernetesProvider:
             return f'Kubernetes support is not installed. Install Pax with it: {install_hint("kubernetes")}.'
         if shutil.which('kubectl') is None:
             return 'Install kubectl: Pax reaches the sandbox pods through kubectl port-forward.'
-        if saved_key(WARM_POOL_NAME) is None:
+        if (saved_key(WARM_POOL_NAME) or saved_key(LEGACY_WARM_POOL_NAME)) is None:
             return (
                 f'Add the agent-sandbox warm pool to claim sandboxes from in /keys as {WARM_POOL_NAME}, '
                 f"and its namespace as {NAMESPACE_NAME} if it is not 'default'. kubectl's current context names the cluster."
@@ -62,8 +64,8 @@ class KubernetesProvider:
         from pydantic_ai_harness.kubernetes_sandbox import KubernetesSandboxBackend
 
         backend = KubernetesSandboxBackend(
-            warm_pool=saved_key(WARM_POOL_NAME),
-            namespace=saved_key(NAMESPACE_NAME) or 'default',
+            warm_pool=saved_key(WARM_POOL_NAME) or saved_key(LEGACY_WARM_POOL_NAME),
+            namespace=saved_key(NAMESPACE_NAME) or saved_key(LEGACY_NAMESPACE_NAME) or 'default',
             sandbox_timeout=None,
             working_dir=self.working_dir,
             env=SANDBOX_ENV,

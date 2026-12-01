@@ -1643,7 +1643,12 @@ def test_update_restarts_where_the_terminal_session_moved(
     """
     project, other, native_id = imported_project(tmp_path, 'claude')
     monkeypatch.chdir(other)
-    for name in ('CLAI_RELAUNCH_WORKSPACE', 'CLAI_RELAUNCH_WORKTREE'):
+    for name in (
+        'PAX_RELAUNCH_WORKSPACE',
+        'PAX_RELAUNCH_WORKTREE',
+        'CLAI_RELAUNCH_WORKSPACE',
+        'CLAI_RELAUNCH_WORKTREE',
+    ):
         # Restored to unset once the test ends.
         monkeypatch.setenv(name, '')
         monkeypatch.delenv(name)
@@ -1681,7 +1686,7 @@ def test_update_restarts_where_the_terminal_session_moved(
     cli.run()
     [(cwd, argv)] = execs
     assert cwd == other
-    assert ('CLAI_RELAUNCH_WORKTREE' in os.environ) is not left
+    assert ('PAX_RELAUNCH_WORKTREE' in os.environ) is not left
     assert ('Worktree kept at' in capsys.readouterr().err) is left
     monkeypatch.setattr(worktrees, 'current_worktree', lambda: None)
     monkeypatch.setattr('sys.argv', argv)

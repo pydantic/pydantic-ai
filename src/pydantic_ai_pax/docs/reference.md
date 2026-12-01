@@ -33,7 +33,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/keys` | Manage saved API keys |
 | `/input [test\|reset]` | Keyboard setup, safe key testing, send/steer/newline bindings and question routing |
 | `/permissions [full\|auto\|read-only]` | Show or set what runs without asking |
-| `/project [approve NAME...\|all \| revoke NAME...\|all]` | Review what `.clai/settings.json` sets, and approve or revoke its keys for this repository |
+| `/project [approve NAME...\|all \| revoke NAME...\|all]` | Review what `.pax/settings.json` sets, and approve or revoke its keys for this repository |
 | `/trust [yes\|no]` | Show whether you trust this session's folder, or trust it or not; see [Folder trust](#folder-trust) |
 | `/set [KEY [VALUE]]` | Change a setting; no arguments opens the menu (alias `/settings`) |
 | `/config show\|get\|set\|reset` | Read or write saved settings; writes apply on restart |
@@ -137,10 +137,10 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | Variable | What it does |
 |---|---|
 | Provider API keys, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` | Used by models without an account profile. Shell commands the agent runs do not see them. |
-| `CLAI_MODEL` | The model for every turn, above saved and project settings, below `-m` |
-| `CLAI_NO_SPLASH` | `1` skips the animated startup splash |
+| `PAX_MODEL` | The model for every turn, above saved and project settings, below `-m` (falls back to `CLAI_MODEL`) |
+| `PAX_NO_SPLASH` | `1` skips the animated startup splash (falls back to `CLAI_NO_SPLASH`) |
 | `NO_COLOR` | Also skips the splash |
-| `CLAI_BLEEDING_URL` | Where the `main` update channel looks for builds; see [Updating](#updating) |
+| `PAX_BLEEDING_URL` | Where the `main` update channel looks for builds; see [Updating](#updating) (falls back to `CLAI_BLEEDING_URL`) |
 | `PYTHON_DOTENV_DISABLED` | `1` turns off `.env` loading; see [Environment variables](#environment-variables) |
 | `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`) |
 | `VISUAL`, `EDITOR` | The editor `/system_prompt` and other text fields open |
@@ -167,8 +167,8 @@ preference, such as workspaces, is under `$XDG_STATE_HOME/pydantic-ai-pax/` (def
 | `spinners.json` | Your own spinners and speeds |
 | `logfire/`, `telemetry.log` | Logfire credentials, and export warnings kept off the screen |
 | `asyncio.log` | Event loop problems kept off the screen, such as connections reset while closing |
-| `.clai/settings.json` in a repository | [Project settings](#project-settings) |
-| `.mcp.json` or `.clai/mcp_servers.json` in a repository | Project MCP servers, loaded after `/mcp trust accept` |
+| `.pax/settings.json` in a repository | [Project settings](#project-settings) (falls back to `.clai/settings.json`) |
+| `.mcp.json` or `.pax/mcp_servers.json` in a repository | Project MCP servers, loaded after `/mcp trust accept` (falls back to `.clai/mcp_servers.json`) |
 
 ## Getting started
 
@@ -185,7 +185,7 @@ Type `/set model ` and press Tab to pick another provider-qualified model name.
 The choice is saved in SQLite and used for the next prompt without restarting.
 Until you choose one, the default is the agent's own model, so a plugin
 capability that selects a model replaces it. A model you choose with `-m`,
-`CLAI_MODEL`, the project file, `/set model`, or `/model` is passed to every
+`PAX_MODEL`, the project file, `/set model`, or `/model` is passed to every
 run and wins.
 
 Without installing, run `uvx pydantic-ai-pax`; set `UV_COMPILE_BYTECODE=1` so uv compiles
@@ -205,7 +205,7 @@ The startup splash adapts Code Puppy's stdlib-only, alternate-screen Pydantic
 pyramid, with Pax lettering. The persistent `Pax` banner uses `ansi_shadow`.
 Below it, Pax prints its version, or the short commit for a `bleeding` build.
 The splash is disabled for redirected output, CLI arguments, small terminals,
-Windows, `NO_COLOR`, or `CLAI_NO_SPLASH=1`.
+Windows, `NO_COLOR`, or `PAX_NO_SPLASH=1` (or `CLAI_NO_SPLASH=1`).
 
 ### File access and safety
 
@@ -251,7 +251,7 @@ applies from the next prompt. What the model has already read stays in the conve
 Where the decision is kept:
 
 - It is kept in `config.db`, in your settings, never in the repository, so a repository cannot
-  trust itself: `.clai/settings.json` has no key for it, and `pax config` cannot set it. Pax reads
+  trust itself: `.pax/settings.json` has no key for it, and `pax config` cannot set it. Pax reads
   nothing the folder holds to decide whether to ask.
 - Inside a Git repository, it covers the whole repository: every subfolder and every linked
   worktree share the main checkout's decision. A repository nested inside it, such as a
@@ -320,12 +320,12 @@ Install with `uv tool install --compile-bytecode pydantic-ai-pax` and Pax can up
 /update now
 ```
 
-To use another copy of the release, start Pax with `CLAI_BLEEDING_URL` set to
+To use another copy of the release, start Pax with `PAX_BLEEDING_URL` (or `CLAI_BLEEDING_URL`) set to
 the folder that holds `clai2-bleeding.json`. A fork that runs the `Pax bleeding`
 workflow publishes its own:
 
 ```bash
-CLAI_BLEEDING_URL=https://github.com/<you>/pydantic-ai/releases/download/clai2-bleeding pax
+PAX_BLEEDING_URL=https://github.com/<you>/pydantic-ai/releases/download/clai2-bleeding pax
 ```
 
 To try a local checkout, build the same files and serve them over HTTP:
@@ -333,7 +333,7 @@ To try a local checkout, build the same files and serve them over HTTP:
 ```bash
 src/pydantic_ai_pax/scripts/build_bleeding.sh /tmp/clai2-bleeding
 python -m http.server --directory /tmp/clai2-bleeding 8000 &
-CLAI_BLEEDING_URL=http://localhost:8000 pax
+PAX_BLEEDING_URL=http://localhost:8000 pax
 ```
 
 When a newer build exists, the status row shows `update <version or commit>: /update`.
@@ -407,15 +407,15 @@ to Git repository boundaries. With `--worktree`, loading happens before switchin
 directories. Missing files and named pipes are ignored. Unreadable or non-UTF-8
 files are skipped with a diagnostic on stderr.
 
-Use `.env` for provider API keys and settings such as `CLAI_MODEL` or
-`CLAI_NO_SPLASH`. Existing environment variables take precedence, including empty
+Use `.env` for provider API keys and settings such as `PAX_MODEL` or
+`PAX_NO_SPLASH`. Existing environment variables take precedence, including empty
 values. Keep `.env` files containing credentials out of version control.
 
 ### Settings and commands
 
 Preferences live in `$XDG_CONFIG_HOME/pydantic-ai-pax/config.db`, falling back to
 `~/.config/pydantic-ai-pax/config.db`. Use `--database PATH` to select another database.
-A repository can add its own layer with a `.clai/settings.json` file; see
+A repository can add its own layer with a `.pax/settings.json` file; see
 [Project settings](#project-settings). Conversation messages and Pax's
 Codex tokens are not written to the settings database. Plugin settings are arbitrary
 JSON stored in plaintext in this database, including secrets if you put them there.
@@ -488,7 +488,7 @@ not change output-validation or HTTP transport retries.
 ### Project settings
 
 A repository can pin settings for everyone who runs Pax inside it. Put a
-`.clai/settings.json` next to the code; Pax looks for one in the launch
+`.pax/settings.json` (or legacy `.clai/settings.json` fallback) next to the code; Pax looks for one in the launch
 directory and each parent, stopping at the first directory that contains
 `.git`, and uses the nearest file it finds. Nothing is loaded from above the
 repository.
@@ -510,7 +510,7 @@ The keys are the field names from `/config show` (`model`, `request_limit`,
 validated the same way as `/set`. A bad value stops startup with the file name
 and the problem; a key Pax does not know is reported once at startup and
 ignored, so a newer file still works with an older Pax. Precedence, lowest
-first: defaults, your user settings, the project file, `CLAI_MODEL`, CLI flags.
+first: defaults, your user settings, the project file, `PAX_MODEL`, CLI flags.
 
 Display settings (the `display.*` keys: `thinking`, `task_models`, `theme`, `spinner`,
 `footer_fields`, `splash`, `full_screen`, `tool_calls`, `tool_output`, `shell_lines`, `grep_lines`, `tool_arg_chars`,
@@ -531,7 +531,7 @@ session in that repository, and `/project revoke NAME...` (or `all`) removes sav
 approvals and returns to your own settings, including an approval of a key or value
 the file no longer sets, or of a file that is gone, which would otherwise apply
 again if the repository brought it back. An approval is kept in your user settings, for the folder
-that holds `.clai` and for the value you approved: once the file changes that
+that holds `.pax` (or `.clai`) and for the value you approved: once the file changes that
 value, as after a pull, it waits for your approval again. You approve at the
 prompt; `pax` has no subcommand for it. A headless `pax -p` run or `pax --web`
 launch uses the approvals you saved and prints the keys it leaves out (on stderr
@@ -539,7 +539,7 @@ for `-p`).
 
 The project's `instructions` are still sent while they wait, but as the
 repository's text rather than as your own: framed on the user channel, with a
-note from Pax that they come from `.clai/settings.json` and are not approved,
+note from Pax that they come from `.pax/settings.json` and are not approved,
 never in the system prompt where your own `run.instructions` go. Once approved, they take the place of
 your own instructions, as before.
 
@@ -547,7 +547,7 @@ For instruction-loading settings, see [Repository instructions](#repository-inst
 
 `plugins` takes the module declarations used by `/plugins add NAME module[:Class] [JSON]`: an `id`, a `factory`
 (`module` or `module:attr`), an optional `path`, and optional `settings`. A
-relative `path` is relative to the folder that holds `.clai`, whichever
+relative `path` is relative to the folder that holds `.pax` (or `.clai`), whichever
 subdirectory you launch from. A
 repository cannot switch a plugin on for you: plugins are trusted code running
 as your user, so every project-declared plugin starts off, Pax lists the ones
@@ -621,7 +621,7 @@ users can write to, such as `/tmp`. To scan only the workspace, turn the walk of
 it to a JSON list of directories if your instruction files are symlinks into a
 shared directory.
 
-Both settings are user-only, not plugin JSON options; `.clai/settings.json`
+Both settings are user-only, not plugin JSON options; `.pax/settings.json`
 rejects their fields. Use absolute paths, `~`, or `~/...`, not relative paths,
 `~other-user`, or environment-variable interpolation. Single-quote each whole
 JSON list as above, which also keeps paths containing spaces in one argument,
@@ -990,7 +990,7 @@ input retains the simple PromptSession path.
 `/set SETTING` shows its current value. `/set` changes apply to subsequent prompts
 and preserve conversation history; splash changes apply at next startup.
 
-Precedence is defaults, SQLite overrides, the project file, `CLAI_MODEL`, then
+Precedence is defaults, SQLite overrides, the project file, `PAX_MODEL`, then
 explicit CLI flags. Settings are validated before writes. `/set` updates the
 active settings snapshot; legacy `/config` writes apply on restart; plugin
 changes apply on the next prompt. `--request-limit` controls the full prompt's
@@ -1064,7 +1064,7 @@ Use a separate OS account or isolated environment for untrusted repositories.
 The requested default does not guarantee model availability for a subscription.
 Custom agents supplied to `chat` retain their model unless settings explicitly
 select an override. `pax --agent MODULE:ATTR` keeps the agent's model over saved
-and project models; only `-m` or `CLAI_MODEL` replaces it. `/login` is async, and plugin command handlers may also return
+and project models; only `-m` or `PAX_MODEL` replaces it. `/login` is async, and plugin command handlers may also return
 an awaitable string.
 
 ### GitHub Copilot subscriptions
@@ -3374,7 +3374,7 @@ terminal, has no timeout, and can be interrupted with Ctrl+C. A command failure
 does not fall back to Git. If the saved configuration cannot be read or validated
 on exit, Pax warns and offers the existing Git cleanup prompt instead. If Git
 metadata cannot be read to prepare a registered command, Pax keeps the checkout
-and reports the error. `.clai/settings.json` cannot set `worktree_remove_commands`;
+and reports the error. `.pax/settings.json` cannot set `worktree_remove_commands`;
 Pax refuses to start if it does. Automatic removal and
 `/workspaces destroy` continue to use Git.
 
@@ -3424,7 +3424,7 @@ fail once it stops working. Without a `gh` login, the sandbox has no GitHub acce
 | `modal` | `pydantic-ai-pax[modal]` | Modal's own login: `modal token new` | in the sandbox | anything run in the sandbox |
 | `render` | `pydantic-ai-pax[render]` | `RENDER_API_KEY` and `RENDER_WORKSPACE_ID` | in the sandbox | anything run in the sandbox |
 | `sprites` | `pydantic-ai-pax[sprites]` | `SPRITE_TOKEN` | in the Sprite | anything run in the Sprite |
-| `kubernetes` | `pydantic-ai-pax[kubernetes]` | `CLAI_KUBERNETES_WARM_POOL`, and `CLAI_KUBERNETES_NAMESPACE` if it is not `default`; `kubectl`'s current context | in the sandbox pod | anything run in the pod, and anyone who can exec into it |
+| `kubernetes` | `pydantic-ai-pax[kubernetes]` | `PAX_KUBERNETES_WARM_POOL`, and `PAX_KUBERNETES_NAMESPACE` if it is not `default` (falls back to `CLAI_KUBERNETES_*`); `kubectl`'s current context | in the sandbox pod | anything run in the pod, and anyone who can exec into it |
 
 A key the agent asks for with `request_env` reaches every command it starts in the sandbox afterwards,
 on every provider, for as long as this conversation stays open in Pax. After a restart, a `/reload`, or a
@@ -3554,7 +3554,7 @@ The [web UI](../PLUGINS.md#web-this-session-in-your-browser), from `pax --web` o
 others run turns. Each live session has its own conversation, folder, plugins,
 queued prompts, and running turn, and keeps working while you look at another.
 It works in the folder it was saved in, with that folder's `AGENTS.md`, skills,
-`.clai/settings.json`, and MCP project files. Under `pax --web`, **New session**
+`.pax/settings.json`, and MCP project files. Under `pax --web`, **New session**
 asks which folder. It lists one row per project it has sessions in, which starts
 in the checkout you are in, else the main one; the row's chevron, or → and ←, shows
 and hides every worktree of its repository, to start in one of those instead. It also
@@ -3605,7 +3605,7 @@ many sessions run at once.
   started with never closes this way.
 - **Settings.** `/set` in one session applies to every live session, except `model`
   and the `run.*` settings, which stay with the session that set them, and settings
-  a session's `.clai/settings.json` fixes.
+  a session's `.pax/settings.json` fixes.
 - **Read-only.** A session whose folder is gone, such as a removed worktree,
   opens read-only. With `/web` from a terminal, so does a session saved in another
   folder than the one Pax started in.
@@ -3734,7 +3734,7 @@ only, even when it is disabled. It works in the terminal, with `-p`, and with
 `--web`, where every session the browser opens loads it too. `NAME` is a plugin
 `/plugins` lists as built in, added, or a drop-in file; an unknown one fails
 before the first prompt, listing the ones there are. A plugin the project's
-`.clai/settings.json` declares isn't loaded this way: approve it with
+`.pax/settings.json` declares isn't loaded this way: approve it with
 `/plugins enable NAME`, as usual.
 
 Nothing saved changes: `/plugins list` shows a disabled plugin as `disabled,
@@ -3804,7 +3804,7 @@ Servers are on demand by default: their tools stay out of prompts until the agen
 loads them by the server's description. Switch off **On demand**
 (`"defer_loading": false`) to put a server's tools in every prompt; see
 [Load a server's tools on demand](../PLUGINS.md#load-a-servers-tools-on-demand). A
-repository's Claude Code-style `.mcp.json` (or `.clai/mcp_servers.json`) loads
+repository's Claude Code-style `.mcp.json` (or `.pax/mcp_servers.json`) loads
 once you review it and run `/mcp trust accept`. See
 [Connect MCP servers](../PLUGINS.md#connect-mcp-servers) for storage, secrets, OAuth,
 and project trust. `/plugins disable mcp` removes the command and tools. In the
@@ -4082,7 +4082,7 @@ name an instance, not a class; the agent runs with `deps=None`. For that session
 only, no plugins load: no built-ins (including the stock coder tools), no saved or
 drop-in user plugins, and no project plugins, and `/plugins` reports that they are
 off. Nothing saved changes, so plain `pax` loads plugins as before. The agent
-keeps its own model unless `-m` or `CLAI_MODEL` selects another, and code mode
+keeps its own model unless `-m` or `PAX_MODEL` selects another, and code mode
 starts off, whatever is saved; `/set run.code_mode true` turns it on. `-p`, `--resume`,
 and `--worktree` still apply; `config` and `plugins` subcommands reject `--agent`.
 To pass deps or plugins, write a launcher that calls `chat` (see
@@ -4120,7 +4120,7 @@ session ID; the browser cannot open. `--continue`, `--session-id`, and `--fork-s
 interactively. Prompt text is literal, not a slash command.
 
 `-m` is the short form of `--model`. It overrides the saved, project, and
-`CLAI_MODEL` model for this invocation without changing your saved preference.
+`PAX_MODEL` model for this invocation without changing your saved preference.
 It also works in interactive mode.
 
 Headless mode skips the `ask_user` plugin, including saved replacements, without
@@ -4165,7 +4165,7 @@ saved with `/login`. Pax's per-model defaults apply too, such as prompt
 caching. Without `model`, every run must pass one.
 
 Nothing else you saved for `pax` applies: no saved, drop-in, or project plugins, no
-`.clai/settings.json`, no `/model settings`, and no `chain:` fallback chains. `ask_user`
+`.pax/settings.json`, no `/model settings`, and no `chain:` fallback chains. `ask_user`
 and the other terminal plugins stay out, as do `observability` and `mcp`, which read
 your Pax configuration, and the Pax customization guide. Plugins close when the
 `async with` block exits.
@@ -4201,7 +4201,7 @@ install: `uvx pydantic-ai-pax acp` runs the latest release. In Zed's `settings.j
 
 What it serves:
 
-- **The model** is `-m`, else `CLAI_MODEL`, else your saved `model`, as in `pax`. `--request-limit`
+- **The model** is `-m`, else `PAX_MODEL` (or `CLAI_MODEL`), else your saved `model`, as in `pax`. `--request-limit`
   and `--database` work as in `pax` too. Model names resolve as in `pax`, so `openai-codex:` and
   `github-copilot:` use the sign-ins saved with `/login`; `/model settings` does not apply. A
   `chain:` fallback chain cannot run here, so `pax acp` stops at launch when the model is one.
@@ -4219,7 +4219,7 @@ What it serves:
 - **The plugins are this agent's**: `coder`, `repo_context`, and `compaction`, with `coder`'s
   `sub_agents` off, since a delegated task cannot yet pass an approval up to the client
   ([#4302](https://github.com/pydantic/pydantic-ai/issues/4302)). No saved, drop-in, or project
-  plugins load, and `.clai/settings.json` is not read. MCP servers the client offers are not
+  plugins load, and `.pax/settings.json` is not read. MCP servers the client offers are not
   connected yet; stderr names them.
 - **Signing in**: what works is what `pax acp` reads without your settings database. That is
   `/login openai-codex` and `/login github-copilot`, a key saved with `/login PROVIDER@PROFILE`

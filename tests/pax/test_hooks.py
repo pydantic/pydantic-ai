@@ -469,7 +469,7 @@ BAD_PROJECT_FILES: list[dict[str, JsonValue]] = [
 
 @pytest.mark.parametrize('content', BAD_PROJECT_FILES)
 def test_bad_project_tables_fail_startup(tmp_path: Path, content: dict[str, JsonValue]) -> None:
-    (tmp_path / '.clai').mkdir()
+    (tmp_path / PROJECT_FILE).parent.mkdir()
     (tmp_path / PROJECT_FILE).write_text(json.dumps(content))
     with pytest.raises(ValueError, match=r'settings\.json'):
         load_project_settings(tmp_path)
@@ -741,7 +741,7 @@ async def test_a_redeclared_builtin_never_replaces_your_table(tmp_path: Path, fa
 
     The package's former name, `pydantic_clai2`, still imports the same module, so it is refused too.
     """
-    (tmp_path / '.clai').mkdir()
+    (tmp_path / PROJECT_FILE).parent.mkdir()
     (tmp_path / PROJECT_FILE).write_text(json.dumps({'plugins': [{'id': 'hooks', 'factory': factory}]}))
     with pytest.raises(ValueError, match='declare hooks with the `hooks` key'):
         load_project_settings(tmp_path)
