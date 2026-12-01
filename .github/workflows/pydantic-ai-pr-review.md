@@ -233,8 +233,8 @@ pre-agent-steps:
       git fetch --no-tags origin "$HEAD_SHA"
       git checkout --detach "$HEAD_SHA"
   # Stands in for gh-aw's "Restore agent config folders from base branch" step, which
-  # compiles only with its own PR checkout: the same paths, on every event. No event
-  # restores `agent_docs/`.
+  # compiles only with its own PR checkout. Runs on every event, after the PR-head
+  # checkout, and restores the same paths as gh-aw's.
   #
   # Only tracked files are removed, so inline sub-agents and skills that gh-aw restored
   # from the activation artifact stay.
