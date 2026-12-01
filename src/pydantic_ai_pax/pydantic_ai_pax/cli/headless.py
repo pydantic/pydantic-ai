@@ -21,6 +21,7 @@ from pydantic_ai_pax.plugins import SessionEndReason, TurnEnd, TurnStart
 from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
+from pydantic_ai_pax.runtime.permissions import floor_notice
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.workspace_trust import undecided_notice
 
@@ -89,6 +90,8 @@ async def run_headless(
         )
         # Nobody is asked in a headless run, so a folder you never decided about stays untrusted.
         if (notice := undecided_notice(shell.session.trust)) is not None:
+            print(notice, file=sys.stderr)
+        if (notice := floor_notice(store, shell.session.trust)) is not None:
             print(notice, file=sys.stderr)
         async with agent:
             with shell.screen.bound(no_screen):  # pragma: no branch -- bound never suppresses exceptions.

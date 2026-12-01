@@ -99,7 +99,12 @@ from pydantic_ai_pax.runtime.forks import Forks
 from pydantic_ai_pax.runtime.git_actions import git_commands
 from pydantic_ai_pax.runtime.imported_sessions import IMPORT_SOURCES
 from pydantic_ai_pax.runtime.live_runtimes import Served
-from pydantic_ai_pax.runtime.permissions import permissions_command, session_permissions, unattended_only
+from pydantic_ai_pax.runtime.permissions import (
+    effective_permissions,
+    permissions_command,
+    session_permissions,
+    unattended_only,
+)
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.question_status import QuestionStatus
@@ -469,7 +474,9 @@ def create_shell(
         Command(
             name='permissions',
             description='Choose what runs without asking: /permissions [full|auto|read-only]',
-            handler=lambda args: permissions_command(context, args),
+            handler=lambda args: permissions_command(
+                context, args, mode=lambda: effective_permissions(context.settings, context.store, session.trust)
+            ),
             complete=lambda args: PERMISSION_MODES if len(args) <= 1 else (),
             during_turn=True,
             args_during_turn=True,
@@ -600,7 +607,10 @@ def create_shell(
     ) -> AskUserResponse | None:
         return await shell.ask_in_composer(request, approval=approval, preamble=preamble)
 
-    status = Status(fields=lambda: context.settings.footer_fields, permissions=lambda: context.settings.permissions)
+    status = Status(
+        fields=lambda: context.settings.footer_fields,
+        permissions=lambda: effective_permissions(context.settings, context.store, session.trust),
+    )
     _attach_trust(session, trust, process=process, status=status, commands=commands)
     status.restore_text_age(session.messages)
     loader = SessionPlugins[DepsT](
@@ -1072,7 +1082,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         )
         self.sessions.quiet = self.forks.quiet
         self.session.on_setup_error = self.capability_failed
-        self.permissions = session_permissions(lambda: self.context.settings.permissions)
+        self.permissions = session_permissions(
+            lambda: effective_permissions(self.context.settings, self.context.store, self.session.trust)
+        )
 
     def run_plugins(self) -> tuple[AgentCapability[DepsT], ...]:
         """Capabilities bound to the next run: supplied, plugin-registered (guarded), strict mode off, then speculation.

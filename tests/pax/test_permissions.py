@@ -31,6 +31,7 @@ from pydantic_ai_pax.builtin_plugins.ask_user_menu import QuestionMenu, Terminal
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer
 from pydantic_ai_pax.builtin_plugins.web.protocol import QuestionAsked, QuestionClosed
+from pydantic_ai_pax.cli import headless
 from pydantic_ai_pax.config import PermissionMode, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -52,6 +53,7 @@ from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.speculation import SpeculationCounters
 from pydantic_ai_pax.runtime.speculative_mode import speculative_capabilities
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
 from tests.pax.test_speculative_mode import streamed
 
 COMMAND = 'rm -rf doomed'
@@ -93,7 +95,12 @@ def recording_approver(asked: list[PermissionRequest]) -> Approver:
 
 
 def runtime(
-    tmp_path: Path, agent: Agent[None, str], plugins: Sequence[AgentCapability[None]] = ()
+    tmp_path: Path,
+    agent: Agent[None, str],
+    plugins: Sequence[AgentCapability[None]] = (),
+    *,
+    trusted: bool = True,
+    settings: Settings | None = None,
 ) -> tuple[SessionRuntime[None, str], io.StringIO]:
     output = io.StringIO()
     shell = create_shell(
@@ -102,7 +109,7 @@ def runtime(
         plugins=plugins,
         usage_limits=None,
         console=Console(file=output, force_terminal=False, width=200),
-        settings=Settings(model=None, code_mode=False),
+        settings=settings or Settings(model=None, code_mode=False),
         store=None,
         builtin_plugins=(),
         project=ProjectSettings(),
@@ -110,6 +117,7 @@ def runtime(
         workspace=tmp_path,
         process=ClaiProcess.open(SettingsStore(tmp_path / 'config.db')),
         signals=False,
+        trust=WorkspaceTrust(scope=trust_scope(tmp_path), trusted=trusted),
     )
     return shell, output
 
@@ -448,3 +456,74 @@ async def test_delegates_that_carry_the_sessions_permissions_are_not_refused(
 def test_settings_copy_the_harness_permission_mode() -> None:
     """Pax spells `PermissionMode` out so reading settings imports no harness code; the copy must match."""
     assert get_args(PermissionMode) == get_args(HarnessPermissionMode)
+
+
+@pytest.mark.parametrize(
+    ('trusted', 'chosen', 'runs'),
+    [
+        pytest.param(False, None, False, id='untrusted-no-choice'),
+        pytest.param(False, 'full', True, id='untrusted-explicit-full'),
+        pytest.param(True, None, True, id='trusted'),
+    ],
+)
+async def test_an_untrusted_folder_is_read_only_unless_you_chose_a_mode(
+    tmp_path: Path, trusted: bool, chosen: str | None, runs: bool
+) -> None:
+    """The folder's `rm -rf` is held, and denied where no one can be asked, unless trusted or `full` was chosen."""
+    ran: list[str] = []
+    shell, output = runtime(tmp_path, removing_agent(tmp_path, ran), trusted=trusted)
+    if chosen:
+        shell.send_input(f'/permissions {chosen}')
+    shell.send_input('/permissions')
+    shell.send_input('clean up')
+    shell.send_input('/exit')
+    assert await shell.run() == 'exit'
+    text = output.getvalue()
+    assert ran == ([COMMAND] if runs else [])
+    assert (f'Tool said: {UNANSWERED}' in text) is not runs
+    assert ('Permissions: Read only' in text) is not runs
+    assert ('read-only' in shell.status.text()) is not runs
+
+
+async def test_trusting_the_folder_lifts_the_floor_and_a_projects_mode_is_no_choice(tmp_path: Path) -> None:
+    ran: list[str] = []
+    settings = Settings(model=None, code_mode=False, permissions='full')  # as a project file's `full` arrives
+    shell, output = runtime(tmp_path, removing_agent(tmp_path, ran), trusted=False, settings=settings)
+    shell.send_input('clean up')
+    shell.send_input('/trust yes')
+    shell.send_input('clean up')
+    shell.send_input('/exit')
+    assert await shell.run() == 'exit'
+    assert ran == [COMMAND]
+    assert f'Tool said: {UNANSWERED}' in output.getvalue()
+
+
+@pytest.mark.parametrize(
+    ('trusted', 'chosen', 'notice'),
+    [(False, None, True), (False, 'full', False), (True, None, False)],
+)
+async def test_a_headless_run_says_when_the_untrusted_folder_made_it_read_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    trusted: bool,
+    chosen: str | None,
+    notice: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    store = SettingsStore(tmp_path / 'config.db')
+    if chosen:
+        store.set('run.permissions', chosen)
+    store.set_workspace_trust(tmp_path.resolve(), trusted=trusted)
+    ran: list[str] = []
+    code = await headless.run_headless(
+        text='clean up',
+        settings=store.load().model_copy(update={'model': None}),
+        store=store,
+        project=ProjectSettings(),
+        agent=removing_agent(tmp_path, ran),
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert ('Permissions are read-only here, as this folder is untrusted' in captured.err) is notice
+    assert ran == ([] if notice else [COMMAND])
