@@ -2110,6 +2110,7 @@ class TestGoogle:
 class TestCloudflare:
     @pytest.mark.parametrize('model_name', ['@cf/baai/bge-small-en-v1.5', '@cf/baai/bge-m3'])
     async def test_embed(self, model_name: str, request_capture: RequestCapture):
+        expected_dimensions = {'@cf/baai/bge-small-en-v1.5': 384, '@cf/baai/bge-m3': 1024}
         provider = CloudflareProvider(
             api_key=os.getenv('CLOUDFLARE_API_TOKEN', 'test-token'),
             account_id=os.getenv('CLOUDFLARE_ACCOUNT_ID', 'test-account'),
@@ -2118,9 +2119,8 @@ class TestCloudflare:
         model = infer_embedding_model(f'cloudflare:{model_name}', provider_factory=lambda _: provider)
         assert isinstance(model, CloudflareEmbeddingModel)
         result = await Embedder(model).embed_documents(['An order has shipped.', 'A customer requested a refund.'])
-        assert len(result.embeddings) == 2
-        assert len(result.embeddings[0]) > 0
-        assert result.provider_name == 'cloudflare'
+        assert [len(embedding) for embedding in result.embeddings] == [expected_dimensions[model_name]] * 2
+        assert (result.provider_name, result.model_name) == ('cloudflare', model_name)
         body = request_capture.body('/embeddings')
         assert body['input'] == ['An order has shipped.', 'A customer requested a refund.']
         assert body['model'] == model_name

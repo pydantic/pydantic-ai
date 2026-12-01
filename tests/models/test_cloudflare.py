@@ -1,14 +1,29 @@
 """Recorded Workers AI chat contracts through the public Agent interface."""
 
 import os
+from dataclasses import dataclass
+from decimal import Decimal
 
 import pytest
 
-from pydantic_ai import Agent, BinaryContent, NativeOutput
+from pydantic_ai import (
+    Agent,
+    BinaryContent,
+    ModelRequest,
+    ModelResponse,
+    NativeOutput,
+    RequestUsage,
+    RunUsage,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models import infer_model
 from pydantic_ai.providers.cloudflare import CloudflareProvider
 
-from ..conftest import RequestCapture, try_import
+from .._inline_snapshot import snapshot
+from ..conftest import IsDatetime, IsStr, RequestCapture, try_import
 
 with try_import() as imports_successful:
     from pydantic_ai.models.cloudflare import CloudflareChatModel
@@ -27,6 +42,23 @@ def cloudflare_provider(request_capture: RequestCapture) -> CloudflareProvider:
         account_id=os.getenv('CLOUDFLARE_ACCOUNT_ID', 'test-account'),
         http_client=request_capture.client,
     )
+
+
+@dataclass
+class ExpectedChat:
+    output: str
+    input_tokens: int
+    output_tokens: int
+
+
+EXPECTED_CHATS: dict[tuple[str, bool], ExpectedChat] = {
+    ('@cf/meta/llama-4-scout-17b-16e-instruct', False): ExpectedChat('Hi', 22, 2),
+    ('@cf/meta/llama-4-scout-17b-16e-instruct', True): ExpectedChat('Hi', 22, 2),
+    ('@cf/qwen/qwen3-30b-a3b-fp8', False): ExpectedChat('\n\nHi there!', 20, 87),
+    ('@cf/qwen/qwen3-30b-a3b-fp8', True): ExpectedChat('Hi there!', 20, 87),
+    ('@cf/openai/gpt-oss-20b', False): ExpectedChat('Hi!', 80, 56),
+    ('@cf/openai/gpt-oss-20b', True): ExpectedChat('Hello!', 80, 82),
+}
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -52,8 +84,7 @@ async def test_chat(
         result = await agent.run('Hello')
         output = result.output
         usage = result.usage
-    assert output
-    assert usage.input_tokens > 0
+    assert ExpectedChat(output, usage.input_tokens, usage.output_tokens) == EXPECTED_CHATS[model_name, stream]
     assert request_capture.body('/chat/completions')['model'] == model_name
     assert request_capture.body('/chat/completions')['stream'] is stream
 
@@ -68,33 +99,262 @@ async def test_tool_roundtrip(cloudflare_provider: CloudflareProvider, request_c
         return 'dispatched'
 
     result = await agent.run('Use lookup_order to find the shipping status of order A123. Report the result.')
-    assert 'dispatched' in result.output.lower()
-    bodies = request_capture.bodies('/chat/completions')
-    assert len(bodies) >= 2
-    assert 'tools' in bodies[0]
+
+    assert request_capture.bodies('/chat/completions') == snapshot(
+        [
+            {
+                'model': '@cf/meta/llama-4-scout-17b-16e-instruct',
+                'stream': False,
+                'messages': [
+                    {
+                        'role': 'user',
+                        'content': 'Use lookup_order to find the shipping status of order A123. Report the result.',
+                    }
+                ],
+                'tool_choice': 'auto',
+                'tools': [
+                    {
+                        'type': 'function',
+                        'function': {
+                            'name': 'lookup_order',
+                            'description': "Look up an order's shipping status.",
+                            'parameters': {
+                                'additionalProperties': False,
+                                'properties': {'order_id': {'type': 'string'}},
+                                'required': ['order_id'],
+                                'type': 'object',
+                            },
+                        },
+                    }
+                ],
+            },
+            {
+                'model': '@cf/meta/llama-4-scout-17b-16e-instruct',
+                'stream': False,
+                'messages': [
+                    {
+                        'role': 'user',
+                        'content': 'Use lookup_order to find the shipping status of order A123. Report the result.',
+                    },
+                    {
+                        'role': 'assistant',
+                        'content': None,
+                        'tool_calls': [
+                            {
+                                'id': 'call_1792685139625',
+                                'type': 'function',
+                                'function': {'name': 'lookup_order', 'arguments': '{"order_id":"A123"}'},
+                            }
+                        ],
+                    },
+                    {'role': 'tool', 'tool_call_id': 'call_1792685139625', 'content': 'dispatched'},
+                ],
+                'tool_choice': 'auto',
+                'tools': [
+                    {
+                        'type': 'function',
+                        'function': {
+                            'name': 'lookup_order',
+                            'description': "Look up an order's shipping status.",
+                            'parameters': {
+                                'additionalProperties': False,
+                                'properties': {'order_id': {'type': 'string'}},
+                                'required': ['order_id'],
+                                'type': 'object',
+                            },
+                        },
+                    }
+                ],
+            },
+        ]
+    )
+    assert result.all_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[
+                    UserPromptPart(
+                        content='Use lookup_order to find the shipping status of order A123. Report the result.',
+                        timestamp=IsDatetime(),
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='lookup_order', args='{"order_id":"A123"}', tool_call_id='call_1792685139625'
+                    )
+                ],
+                usage=RequestUsage(input_tokens=637, output_tokens=10, cost=Decimal('0.00018049')),
+                model_name='@cf/meta/llama-4-scout-17b-16e-instruct',
+                model_id='cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct',
+                timestamp=IsDatetime(),
+                provider_name='cloudflare',
+                provider_url='https://api.cloudflare.com/client/v4/accounts/test-account/ai/v1',
+                provider_details={'finish_reason': 'tool_calls', 'timestamp': IsDatetime()},
+                provider_response_id='id-1792685139625',
+                finish_reason='tool_call',
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='lookup_order',
+                        content='dispatched',
+                        tool_call_id='call_1792685139625',
+                        timestamp=IsDatetime(),
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='The order A123 has been dispatched.')],
+                usage=RequestUsage(input_tokens=661, output_tokens=9, cost=Decimal('0.00018612')),
+                model_name='@cf/meta/llama-4-scout-17b-16e-instruct',
+                model_id='cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct',
+                timestamp=IsDatetime(),
+                provider_name='cloudflare',
+                provider_url='https://api.cloudflare.com/client/v4/accounts/test-account/ai/v1',
+                provider_details={'finish_reason': 'stop', 'timestamp': IsDatetime()},
+                provider_response_id='id-1792685140429',
+                finish_reason='stop',
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
 
 
-async def test_structured_output(cloudflare_provider: CloudflareProvider):
+async def test_structured_output(cloudflare_provider: CloudflareProvider, request_capture: RequestCapture):
     agent = Agent(
         CloudflareChatModel('@cf/meta/llama-4-scout-17b-16e-instruct', provider=cloudflare_provider),
         output_type=bool,
         instructions='Return true if the message reports an outage, otherwise false.',
     )
     result = await agent.run('Production is down; all API calls return 503.')
+
+    body = request_capture.body('/chat/completions')
+    assert {key: body[key] for key in ('tools', 'tool_choice')} == snapshot(
+        {
+            'tools': [
+                {
+                    'type': 'function',
+                    'function': {
+                        'name': 'final_result',
+                        'description': 'The final response which ends this conversation',
+                        'parameters': {
+                            'properties': {'response': {'type': 'boolean'}},
+                            'required': ['response'],
+                            'type': 'object',
+                        },
+                    },
+                }
+            ],
+            'tool_choice': 'required',
+        }
+    )
     assert result.output is True
+    assert result.all_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[UserPromptPart(content='Production is down; all API calls return 503.', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                instructions='Return true if the message reports an outage, otherwise false.',
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result',
+                        args='{"response":true}',
+                        tool_call_id='call_1792685141283',
+                        tool_kind='output',
+                    )
+                ],
+                usage=RequestUsage(input_tokens=162, output_tokens=29, cost=Decimal('0.00006839')),
+                model_name='@cf/meta/llama-4-scout-17b-16e-instruct',
+                model_id='cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct',
+                timestamp=IsDatetime(),
+                provider_name='cloudflare',
+                provider_url='https://api.cloudflare.com/client/v4/accounts/test-account/ai/v1',
+                provider_details={'finish_reason': 'tool_calls', 'timestamp': IsDatetime()},
+                provider_response_id='id-1792685141283',
+                finish_reason='tool_call',
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='final_result',
+                        content='Final result processed.',
+                        tool_call_id='call_1792685141283',
+                        tool_kind='output',
+                        timestamp=IsDatetime(),
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
 
 
-async def test_vision(cloudflare_provider: CloudflareProvider, image_content: BinaryContent):
+async def test_vision(
+    cloudflare_provider: CloudflareProvider, request_capture: RequestCapture, image_content: BinaryContent
+):
     agent = Agent(CloudflareChatModel('@cf/meta/llama-4-scout-17b-16e-instruct', provider=cloudflare_provider))
     result = await agent.run(['Describe this image in one sentence.', image_content])
-    assert result.output
+
+    assert request_capture.body('/chat/completions')['messages'] == [
+        {
+            'role': 'user',
+            'content': [
+                {'type': 'text', 'text': 'Describe this image in one sentence.'},
+                {'type': 'image_url', 'image_url': {'url': image_content.data_uri}},
+            ],
+        }
+    ]
+    assert result.output == snapshot(
+        'The image shows a close-up of a green kiwi that has been cut in half, revealing its vibrant green flesh, tiny black seeds, and fuzzy brown skin.'
+    )
+    assert result.usage == snapshot(
+        RunUsage(input_tokens=744, output_tokens=34, cost=Decimal('0.00022978'), requests=1)
+    )
 
 
-async def test_json_mode(cloudflare_provider: CloudflareProvider):
+async def test_json_mode(cloudflare_provider: CloudflareProvider, request_capture: RequestCapture):
     model = CloudflareChatModel(
         '@cf/meta/llama-4-scout-17b-16e-instruct',
         provider=cloudflare_provider,
     )
     agent = Agent(model, output_type=NativeOutput(bool))
     result = await agent.run('Return true.')
+
+    assert request_capture.body('/chat/completions') == snapshot(
+        {
+            'model': '@cf/meta/llama-4-scout-17b-16e-instruct',
+            'stream': False,
+            'messages': [{'role': 'user', 'content': 'Return true.'}],
+            'response_format': {
+                'type': 'json_schema',
+                'json_schema': {
+                    'name': 'bool',
+                    'schema': {
+                        'properties': {'response': {'type': 'boolean'}},
+                        'required': ['response'],
+                        'type': 'object',
+                    },
+                },
+            },
+        }
+    )
     assert result.output is True
+    assert result.response.parts == snapshot([TextPart(content='{ "response": true }')])

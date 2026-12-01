@@ -5,13 +5,13 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass
+from decimal import Decimal
 from types import MappingProxyType
 from typing import Annotated, Literal
 from unittest.mock import AsyncMock, patch
 
 import httpx2
 import pytest
-from inline_snapshot import snapshot
 from pydantic import BaseModel, Field, WithJsonSchema
 
 from pydantic_ai import Agent, BinaryContent, ImageUrl
@@ -44,6 +44,7 @@ from pydantic_ai.providers.cloudflare import CloudflareProvider
 from pydantic_ai.providers.system_one import SystemOneProvider
 from pydantic_ai.usage import RequestUsage
 
+from .._inline_snapshot import snapshot
 from ..conftest import RequestCapture
 
 pytestmark = pytest.mark.usefixtures('allow_model_requests')
@@ -116,6 +117,7 @@ async def test_clef_agent_run(request_capture: RequestCapture):
     )
     assert (result.response.provider_name, result.response.model_name) == snapshot(('cloudflare-decisions', 'clef'))
     assert (result.usage.input_tokens, result.usage.output_tokens) == snapshot((372, 0))
+    assert result.response.cost().total_price == snapshot(Decimal('0.00008928'))
 
 
 ACCOUNT_URL = 'https://api.cloudflare.com/client/v4/accounts/test-account'

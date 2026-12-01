@@ -37,6 +37,8 @@ def cloudflare_model_profile(model_name: str) -> ModelProfile | None:
             supports_json_schema_output=model_name == '@cf/meta/llama-4-scout-17b-16e-instruct',
             supports_json_object_output=False,
             openai_supports_strict_tool_definition=False,
+            # Each chunk counts its own tokens, and the last chunk counts the whole response.
+            openai_chat_streaming_repeats_usage_totals=True,
         ),
     )
 
