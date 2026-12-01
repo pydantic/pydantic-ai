@@ -543,8 +543,12 @@ jobs:
           # the median from 88.5 s to at least 3.7x that, and a run 1.5x today's median fails 370.
           # A pull request reaches this step only when pyright-rs did not run or did not pass. The
           # budget times this step alone, so a pyright-rs run before it never counts against it.
+          # MEASUREMENT: no budget on this head, as in merge groups and on `main`; the comment above
+          # describes the pull request budget the fix restores. `timeout-minutes` bounds a stall.
           PYRIGHT_TIME_BUDGET: ''
           UV_NO_SYNC: "1"
+        # `bash -eo pipefail`, so a failing pyright fails the step through the `tee` below.
+        shell: bash
         run: |
           # Tag every line a Node process writes with its pid: workers log `--verbose` to stderr
           # and the main process to stdout, neither saying which process wrote it.
@@ -573,7 +577,8 @@ jobs:
 
       # MEASUREMENT for #15632, not for merge: runs after a stalled step too.
       - name: Report pyright cache flushes and memory
-        if: ${{ !cancelled() && (steps.pyright.outcome == 'success' || steps.pyright.outcome == 'failure') }}
+        if: ${{ !cancelled() && steps.pyright.outcome != 'skipped' }}
+        shell: bash
         run: |
           echo "::group::pyright stderr"
           cat "$RUNNER_TEMP/pyright-stderr.log"
