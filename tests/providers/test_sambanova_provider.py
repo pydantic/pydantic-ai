@@ -1,7 +1,10 @@
 import httpx2
 import pytest
+from pydantic import BaseModel
 
+from pydantic_ai import Agent
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.output import NativeOutput, PromptedOutput
 
 from ..conftest import TestEnv, try_import
 
@@ -9,10 +12,18 @@ with try_import() as imports_successful:
     import openai
     import openai.types.chat as openai_chat
 
+    from pydantic_ai.models.openai import OpenAIChatModel
     from pydantic_ai.providers import infer_provider
     from pydantic_ai.providers.sambanova import SambaNovaProvider
 
+    from ..models.mock_openai import MockOpenAI, completion_message, get_mock_chat_completion_kwargs
+
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='openai not installed')
+
+
+class CityLocation(BaseModel):
+    city: str
+    country: str
 
 
 def test_sambanova_provider_init():
@@ -142,18 +153,6 @@ def test_json_output_profile_flags():
 
 
 async def test_native_output_omits_strict(allow_model_requests: None):
-    from pydantic import BaseModel
-
-    from pydantic_ai import Agent
-    from pydantic_ai.models.openai import OpenAIChatModel
-    from pydantic_ai.output import NativeOutput
-
-    from ..models.mock_openai import MockOpenAI, completion_message, get_mock_chat_completion_kwargs
-
-    class CityLocation(BaseModel):
-        city: str
-        country: str
-
     mock_client = MockOpenAI.create_mock(
         completion_message(
             openai_chat.ChatCompletionMessage(content='{"city": "Paris", "country": "France"}', role='assistant')
@@ -169,18 +168,6 @@ async def test_native_output_omits_strict(allow_model_requests: None):
 
 
 async def test_prompted_output_uses_json_object(allow_model_requests: None):
-    from pydantic import BaseModel
-
-    from pydantic_ai import Agent
-    from pydantic_ai.models.openai import OpenAIChatModel
-    from pydantic_ai.output import PromptedOutput
-
-    from ..models.mock_openai import MockOpenAI, completion_message, get_mock_chat_completion_kwargs
-
-    class CityLocation(BaseModel):
-        city: str
-        country: str
-
     mock_client = MockOpenAI.create_mock(
         completion_message(
             openai_chat.ChatCompletionMessage(content='{"city": "Paris", "country": "France"}', role='assistant')
