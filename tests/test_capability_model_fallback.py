@@ -1139,6 +1139,28 @@ async def test_token_limits_apply_to_rejected_attempts():
         await agent.run('x', usage_limits=UsageLimits(input_tokens_limit=15))
 
 
+@pytest.mark.parametrize(
+    ('usage_limits', 'match'),
+    [
+        pytest.param(UsageLimits(input_tokens_limit=50), 'Exceeded the input_tokens_limit of 50', id='tokens'),
+        pytest.param(UsageLimits(cost_limit=Decimal('0.0005')), r'Exceeded the `cost_limit` of 0\.0005', id='cost'),
+    ],
+)
+async def test_a_rejected_attempt_over_a_limit_ends_the_run_before_the_next_attempt(
+    usage_limits: UsageLimits, match: str
+):
+    """The limits are checked again before the next attempt, so the backup model isn't called."""
+
+    def backup(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise AssertionError('the backup model should not be called')  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(_billed_rejection), capabilities=[ModelFallback(FunctionModel(backup), fallback_on=reject_nope)]
+    )
+    with pytest.raises(UsageLimitExceeded, match=match):
+        await agent.run('x', usage_limits=usage_limits)
+
+
 async def test_tokens_are_counted_for_each_candidate():
     counted: list[str] = []
 
