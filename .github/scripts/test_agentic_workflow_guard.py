@@ -36,6 +36,7 @@ from agentic_workflow_guard import (
     check_compiler_versions,
     check_daily_aic_guardrail,
     check_dangling_needs,
+    check_engine_runtime_lock,
     check_engine_sys_path_order,
     check_job_timeout_env,
     check_lock_regenerated,
@@ -768,36 +769,93 @@ def test_compiled_runner_contract_rejects_the_legacy_runner(tmp_path: Path):
     assert 'public Pax harness' in violations[0].message
 
 
-_PUBLIC_ENGINE_LOCK = """
+_PUBLIC_ENGINE_EXECUTION = """
 jobs:
   agent:
     env:
-      GH_AW_ENGINE_VERSION: '0.70.0'
+      GH_AW_ENGINE_VERSION: '0.76.0'
     steps:
       - id: agentic_execution
         run: >-
           awf --exclude-env ANTHROPIC_API_KEY
           --capture-command-output '${RUNNER_TEMP}/gh-aw-protected-capture-${GH_AW_PROTECTED_CAPTURE_ID}'
-          -- /bin/bash -c 'exec node /tmp/gh-aw/actions/pydantic-ai_harness.cjs clai2'
+          -- /bin/bash -c 'exec node /tmp/gh-aw/actions/pydantic-ai_harness.cjs pax'
         env:
           PAI_AGENT: pydantic_ai_gh_aw_shim.agent:agent
           PAI_RESULT_METADATA: pydantic_ai_gh_aw_shim.agent:result_metadata
           PAI_OTEL_EXPORT_PATH: /tmp/gh-aw/pydantic-ai-private-otel.jsonl
           PYDANTIC_AI_OVERLOAD_FALLBACK_MODEL: glm-5.3-flash
           PAI_MODEL: anthropic/${{ vars.GH_AW_ZAI_MODEL }}
-          ANTHROPIC_API_KEY: ${{ steps.agent_start_health.outputs.account == 'backup' && secrets.ZAI_BACKUP_API_KEY || secrets.ZAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ZAI_API_KEY }}
           XDG_CONFIG_HOME: /tmp/gh-aw/clai2-config
           PYTHONPATH: /tmp/gh-aw/workflow-python
           PYDANTIC_AI_TASK_ID: stable-task
           GH_AW_PROTECTED_SESSION_CAPTURE: 1
           GH_AW_PROTECTED_CAPTURE_ID: run-attempt-job
 """
+_LOCKED_RUNTIME_STEP = """
+      - name: Install the engine runtime from its hash-locked requirements
+        run: |
+          set -euo pipefail
+          # Without `ref`, the contents API serves the default branch.
+          gh api -H 'Accept: application/vnd.github.raw+json' \\
+            "repos/${GITHUB_REPOSITORY}/contents/.github/workflows/shared/engine-zai-requirements.txt" \\
+            > "$RUNNER_TEMP/engine-zai-requirements.txt"
+          python3 -P -m pip install --quiet --user --disable-pip-version-check \\
+            --require-hashes --no-deps --only-binary :all: -r "$RUNNER_TEMP/engine-zai-requirements.txt"
+"""
+# The engine definition's own install, which the locked install satisfies.
+_ENGINE_INSTALL_STEP = """
+      - name: Preinstall Pydantic AI coder agent
+        run: |
+          python3 -P -m pip install --quiet --user "pydantic-ai-harness[coder]==${GH_AW_ENGINE_VERSION}"
+          "$HOME/.local/bin/pax" --help
+"""
+_PUBLIC_ENGINE_LOCK = _PUBLIC_ENGINE_EXECUTION + _LOCKED_RUNTIME_STEP + _ENGINE_INSTALL_STEP
 
 
 def test_compiled_runner_contract_accepts_the_public_engine(tmp_path: Path):
     """The public engine retains policy, model and proxy credential exclusion."""
     lock = _write(tmp_path / 'w.lock.yml', _PUBLIC_ENGINE_LOCK)
     assert check_compiled_runner_contract(lock) == []
+    assert check_engine_runtime_lock(lock) == []
+
+
+@pytest.mark.parametrize(
+    ('old', 'new'),
+    [
+        pytest.param(_LOCKED_RUNTIME_STEP, '', id='no-locked-install'),
+        pytest.param(
+            _LOCKED_RUNTIME_STEP + _ENGINE_INSTALL_STEP,
+            _ENGINE_INSTALL_STEP + _LOCKED_RUNTIME_STEP,
+            id='engine-install-first',
+        ),
+        pytest.param('--require-hashes ', '', id='no-hashes'),
+        pytest.param(' --only-binary :all:', '', id='sdists'),
+        pytest.param(
+            '-r "$RUNNER_TEMP/engine-zai-requirements.txt"',
+            '-r .github/workflows/shared/engine-zai-requirements.txt',
+            id='workspace-lock',
+        ),
+        pytest.param(
+            'engine-zai-requirements.txt" \\\n', 'engine-zai-requirements.txt?ref=${GITHUB_SHA}" \\\n', id='ref-lock'
+        ),
+    ],
+)
+def test_engine_runtime_lock_requires_the_locked_install_first(tmp_path: Path, old: str, new: str):
+    """The engine's own install by name must find every package the locked install put there."""
+    lock = _write(tmp_path / 'w.lock.yml', _PUBLIC_ENGINE_LOCK.replace(old, new))
+    violations = check_engine_runtime_lock(lock)
+    assert [violation.check for violation in violations] == ['engine-runtime-lock']
+    assert 'fetched from the default branch, with `--require-hashes --no-deps`, wheels only' in violations[0].message
+
+
+def test_compiled_runner_contract_rejects_the_clai2_command(tmp_path: Path):
+    """The engine at the pinned revision runs `pax`; a lock compiled from an earlier revision runs `clai2`."""
+    lock = _write(tmp_path / 'w.lock.yml', _PUBLIC_ENGINE_LOCK.replace('harness.cjs pax', 'harness.cjs clai2'))
+    violations = check_compiled_runner_contract(lock)
+    assert [violation.check for violation in violations] == ['compiled-runner-contract']
+    assert 'public Pax harness' in violations[0].message
 
 
 def test_compiled_runner_contract_rejects_the_variable_of_older_locks(tmp_path: Path):
@@ -808,35 +866,31 @@ def test_compiled_runner_contract_rejects_the_variable_of_older_locks(tmp_path: 
     assert 'the Z.ai model from `vars.GH_AW_ZAI_MODEL`, selected through Anthropic' in violations[0].message
 
 
-@pytest.mark.parametrize('version', ['0.64.0', '0.70.0', '0.71.1', 'invalid'])
+@pytest.mark.parametrize('version', ['0.72.0', '0.73.0', '0.76.1', 'invalid'])
 def test_compiled_runner_contract_allows_compatible_runtime_upgrades(tmp_path: Path, version: str):
-    lock = _write(tmp_path / 'w.lock.yml', _PUBLIC_ENGINE_LOCK.replace('0.70.0', version))
+    lock = _write(tmp_path / 'w.lock.yml', _PUBLIC_ENGINE_LOCK.replace('0.76.0', version))
     violations = check_compiled_runner_contract(lock)
-    assert bool(violations) == (version in {'0.64.0', 'invalid'})
+    assert bool(violations) == (version in {'0.72.0', 'invalid'})
 
 
 @pytest.mark.parametrize(
     'credential',
     [
-        pytest.param('${{ secrets.ZAI_API_KEY }}', id='primary-only'),
         pytest.param(
-            "${{ steps.agent_start_health.outputs.account == 'backup' && secrets.ZAI_API_KEY || secrets.ZAI_BACKUP_API_KEY }}",
-            id='swapped-accounts',
+            "${{ steps.agent_start_health.outputs.account == 'backup' && secrets.ZAI_BACKUP_API_KEY || secrets.ZAI_API_KEY }}",
+            id='account-selected-key',
         ),
-        pytest.param(
-            "${{ needs.provider_health.outputs.account == 'backup' && secrets.ZAI_BACKUP_API_KEY || secrets.ZAI_API_KEY }}",
-            id='stale-gate-account',
-        ),
+        pytest.param('${{ secrets.OPENCODE_API_KEY }}', id='another-secret'),
     ],
 )
-def test_compiled_runner_contract_requires_the_account_selected_key(tmp_path: Path, credential: str):
-    """The proxy gets the backup key exactly when the agent-start recheck selected the backup account."""
+def test_compiled_runner_contract_requires_the_zai_key(tmp_path: Path, credential: str):
+    """The proxy gets the Coding Plan key, never a key an earlier lock selected by account or another secret."""
     workflow = yaml.safe_load(_PUBLIC_ENGINE_LOCK)
     workflow['jobs']['agent']['steps'][0]['env']['ANTHROPIC_API_KEY'] = credential
     lock = _write(tmp_path / 'w.lock.yml', yaml.safe_dump(workflow))
     violations = check_compiled_runner_contract(lock)
     assert [violation.check for violation in violations] == ['compiled-runner-contract']
-    assert 'account-selected Z.ai key' in violations[0].message
+    assert 'injection of the Z.ai key at the provider proxy' in violations[0].message
 
 
 @pytest.mark.parametrize('variable', ['GH_AW_PROTECTED_SESSION_CAPTURE', 'GH_AW_PROTECTED_CAPTURE_ID'])
@@ -893,11 +947,11 @@ def test_compiled_runner_contract_rejects_an_unavailable_policy(tmp_path: Path, 
 @pytest.mark.parametrize(
     'command',
     [
-        "echo 'pydantic-ai_harness.cjs clai2 --exclude-env ANTHROPIC_API_KEY'\nawf -- /tmp/legacy-launcher",
-        'awf -- /bin/bash -c \'echo "--exclude-env ANTHROPIC_API_KEY"; node /tmp/gh-aw/actions/pydantic-ai_harness.cjs clai2\'',
-        'awf --exclude-env ANTHROPIC_API_KEY -- /bin/bash -c \'echo "pydantic-ai_harness.cjs clai2"; /tmp/legacy-launcher\'',
-        '# pydantic-ai_harness.cjs clai2 --exclude-env ANTHROPIC_API_KEY\nawf -- /tmp/legacy-launcher',
-        "awf -- /bin/bash -c 'node /tmp/gh-aw/actions/pydantic-ai_harness.cjs clai2' --exclude-env ANTHROPIC_API_KEY",
+        "echo 'pydantic-ai_harness.cjs pax --exclude-env ANTHROPIC_API_KEY'\nawf -- /tmp/legacy-launcher",
+        'awf -- /bin/bash -c \'echo "--exclude-env ANTHROPIC_API_KEY"; node /tmp/gh-aw/actions/pydantic-ai_harness.cjs pax\'',
+        'awf --exclude-env ANTHROPIC_API_KEY -- /bin/bash -c \'echo "pydantic-ai_harness.cjs pax"; /tmp/legacy-launcher\'',
+        '# pydantic-ai_harness.cjs pax --exclude-env ANTHROPIC_API_KEY\nawf -- /tmp/legacy-launcher',
+        "awf -- /bin/bash -c 'node /tmp/gh-aw/actions/pydantic-ai_harness.cjs pax' --exclude-env ANTHROPIC_API_KEY",
     ],
 )
 def test_compiled_runner_contract_rejects_decoy_command_text(tmp_path: Path, command: str):
@@ -920,7 +974,6 @@ def test_each_workflow_exports_primary_and_detector_telemetry(lock: Path):
     assert 'gh_aw_opencode_detect.py' in detector['run']
     assert detector['env']['OPENCODE_API_KEY'] == '${{ secrets.OPENCODE_API_KEY }}'
     assert detector['env']['ZAI_API_KEY'] == '${{ secrets.ZAI_API_KEY }}'
-    assert detector['env']['ZAI_BACKUP_API_KEY'] == '${{ secrets.ZAI_BACKUP_API_KEY }}'
     assert 'DEEPINFRA_API_KEY' not in detector['env']
     assert detector['continue-on-error'] is True
     reporter = next(
@@ -1935,7 +1988,6 @@ Prompt
 _GATE_ENV: dict[str, str] = {
     'GITHUB_TOKEN': '${{ github.token }}',
     'ZAI_API_KEY': '${{ secrets.ZAI_API_KEY }}',
-    'ZAI_BACKUP_API_KEY': '${{ secrets.ZAI_BACKUP_API_KEY }}',
     'GITHUB_WORKFLOW': '${{ github.workflow }}',
     'PYDANTIC_AI_RUN_ATTEMPT': '${{ github.run_attempt }}',
     'PYDANTIC_AI_TASK_KEY': '${{ github.workflow }}:${{ github.event_name }}',
@@ -1979,12 +2031,6 @@ def _agent_start_steps(
             'continue-on-error': True,
         },
         stop,
-        {
-            'name': AGENT_START_HEALTH_STEPS[3],
-            'if': f"steps.agent_start_health_artifact.outcome == 'failure' && steps.{recheck_id}.outputs.account "
-            '!= needs.provider_health.outputs.account',
-            'run': 'echo "::error::hidden account"\nexit 1\n',
-        },
     ]
 
 
@@ -1996,7 +2042,6 @@ def _write_agent_start_workflow(
     )
     jobs: dict[str, object] = {
         'provider_health': {
-            'outputs': {'account': '${{ steps.health.outputs.account }}'},
             'steps': [{'id': 'health', 'env': gate_env, 'run': 'python3 controller check'}],
         },
         'agent': {'needs': ['activation', 'provider_health'], 'steps': agent_steps},
@@ -2069,12 +2114,7 @@ def test_provider_health_agent_start_catches_the_queued_ci_review_defect(tmp_pat
         ),
         pytest.param(
             [*_agent_start_steps(recheck_id='provider_recheck'), *_SHIPPED_AGENT_STEPS],
-            id='recheck-id-the-engine-key-does-not-read',
-        ),
-        pytest.param([*_agent_start_steps()[:3], *_SHIPPED_AGENT_STEPS], id='hidden-account-runs'),
-        pytest.param(
-            [*_agent_start_steps()[:3], {**_agent_start_steps()[3], 'continue-on-error': True}, *_SHIPPED_AGENT_STEPS],
-            id='hidden-account-stop-continues',
+            id='renamed-recheck-id',
         ),
     ],
 )
@@ -2089,25 +2129,11 @@ def test_provider_health_agent_start_rejects_a_recheck_that_cannot_stop_inferenc
     ]
 
 
-@pytest.mark.parametrize('key', ['ZAI_API_KEY', 'ZAI_BACKUP_API_KEY'])
-def test_provider_health_agent_start_requires_both_keys_in_the_gate(tmp_path: Path, key: str):
-    """A gate and recheck without a key cannot select that account, even when their environments agree."""
+def test_provider_health_agent_start_requires_the_key_in_the_gate(tmp_path: Path):
+    """A gate and recheck without the Z.AI key cannot check its quota, even when their environments agree."""
     workflows = tmp_path / '.github' / 'workflows'
-    env = {name: value for name, value in _GATE_ENV.items() if name != key}
+    env = {name: value for name, value in _GATE_ENV.items() if name != 'ZAI_API_KEY'}
     _write_agent_start_workflow(workflows, [*_agent_start_steps(env=env), *_SHIPPED_AGENT_STEPS], gate_env=env)
-
-    assert [violation.check for violation in check_provider_health_agent_start(workflows)] == [
-        'provider-health-agent-start'
-    ]
-
-
-def test_provider_health_agent_start_requires_the_gate_account_output(tmp_path: Path):
-    """Without the gate's account, the job cannot tell that a failed replacement hides the recheck's account."""
-    workflows = tmp_path / '.github' / 'workflows'
-    lock = _write_agent_start_workflow(workflows, [*_agent_start_steps(), *_SHIPPED_AGENT_STEPS])
-    workflow = yaml.safe_load(lock.read_text(encoding='utf-8'))
-    del workflow['jobs']['provider_health']['outputs']
-    _write(lock, yaml.safe_dump(workflow, sort_keys=False))
 
     assert [violation.check for violation in check_provider_health_agent_start(workflows)] == [
         'provider-health-agent-start'
@@ -2118,7 +2144,6 @@ _RECORD_ENV: dict[str, str] = {key: value for key, value in _GATE_ENV.items() if
 _RECORD_RUN = (
     'python3 -I .github/scripts/agent_provider_health.py record \\\n'
     '  --agent-session agent/agent-session.jsonl \\\n'
-    '  --health-artifact provider-health/provider-health.json \\\n'
     '  --output provider-health/run-result.json\n'
 )
 # The authored condition inside gh-aw's clean-detection guard, as the compiled lock carries it.
@@ -2279,16 +2304,6 @@ def test_provider_health_host_result_accepts_the_shipped_record_job(tmp_path: Pa
         pytest.param(
             _host_result_job(env={key: value for key, value in _RECORD_ENV.items() if key != 'ZAI_API_KEY'}),
             id='no-zai-key',
-        ),
-        pytest.param(
-            _host_result_job(env={key: value for key, value in _RECORD_ENV.items() if key != 'ZAI_BACKUP_API_KEY'}),
-            id='no-backup-key',
-        ),
-        pytest.param(
-            _host_result_job(
-                run=_RECORD_RUN.replace('  --health-artifact provider-health/provider-health.json \\\n', '')
-            ),
-            id='record-without-the-engine-account',
         ),
         pytest.param(
             _host_result_job(env={**_RECORD_ENV, 'PYDANTIC_AI_TASK_KEY': '${{ github.workflow }}'}),
@@ -2621,13 +2636,11 @@ jobs:
       - if: github.event_name == 'schedule'
         env:
           ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
-          ZAI_BACKUP_API_KEY: ${{ secrets.ZAI_BACKUP_API_KEY }}
         run: python3 .github/scripts/agent_provider_health.py monitor
       - if: github.event_name == 'workflow_dispatch'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
-          ZAI_BACKUP_API_KEY: ${{ secrets.ZAI_BACKUP_API_KEY }}
           ISSUE_NUMBER: ${{ inputs.recover_issue }}
         run: |
           python3 .github/scripts/agent_provider_health.py monitor \

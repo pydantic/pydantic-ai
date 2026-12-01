@@ -26,6 +26,7 @@ from pydantic_ai.exceptions import (
     ModelConnectionError,
     ModelContextWindowExceededError,
     ModelEmptyResponseError,
+    ModelFeatureUnsupportedError,
     ModelHTTPError,
     ModelInvalidResponseError,
     ModelNotFoundError,
@@ -34,6 +35,7 @@ from pydantic_ai.exceptions import (
     ModelRateLimitError,
     ModelRequestRejectedError,
     ModelRequestTimeout,
+    ModelSchemaTooComplexError,
     ModelServerError,
     ModelTimeoutError,
     ModelUnavailableError,
@@ -270,6 +272,10 @@ def test_exceptions_hashable(exc_factory: Callable[[], Any]):
             {'model_name': 'gpt-4', 'message': 'Invalid response', 'body': {'choices': None}},
         ),
         (
+            lambda: ModelFeatureUnsupportedError('gpt-4', 'tool_output', 'Tool output is not supported by this model.'),
+            {'model_name': 'gpt-4', 'feature': 'tool_output', 'message': 'Tool output is not supported by this model.'},
+        ),
+        (
             lambda: InlinedSchemaTooLargeError("The JSON schema of tool 'x'", 'Leave it out.'),
             {'subject': "The JSON schema of tool 'x'", 'remedy': 'Leave it out.'},
         ),
@@ -305,6 +311,7 @@ def test_exceptions_hashable(exc_factory: Callable[[], Any]):
         'OutputTokenLimitExceeded',
         'ModelEmptyResponseError',
         'ModelInvalidResponseError',
+        'ModelFeatureUnsupportedError',
         'InlinedSchemaTooLargeError',
     ],
 )
@@ -916,12 +923,16 @@ _HTTP_CATEGORIES = [
     ModelRequestRejectedError,
     ModelAuthenticationError,
     ModelNotFoundError,
+    ModelSchemaTooComplexError,
 ]
 
 
-@pytest.mark.parametrize('category', [ModelContextWindowExceededError, ModelAuthenticationError, ModelNotFoundError])
+@pytest.mark.parametrize(
+    'category',
+    [ModelContextWindowExceededError, ModelAuthenticationError, ModelNotFoundError, ModelSchemaTooComplexError],
+)
 def test_rejection_subcategories_are_rejected_requests(category: type[ModelRequestRejectedError]):
-    """An overflow, a rejected credential and an unknown model are rejected requests, with or without a status."""
+    """An overflow, a rejected credential, an unknown model and a schema too complex to compile are rejected requests."""
     assert isinstance(category('gpt-4', 'rejected'), ModelRequestRejectedError)
     http_error = ModelHTTPError.for_category(category, status_code=400, model_name='gpt-4')
     assert isinstance(http_error, ModelRequestRejectedError) and isinstance(http_error, category)
@@ -1007,3 +1018,11 @@ def test_model_response_errors_are_model_api_errors_and_unexpected_model_behavio
     assert (error.model_name, error.message, error.body) == ('gpt-4', 'Unusable response', '<html>Bad gateway</html>')
     assert str(error) == 'Unusable response'
     assert str(error_type('gpt-4', 'Unusable response')) == 'Unusable response'
+
+
+def test_model_feature_unsupported_error_is_a_user_error_and_a_model_api_error():
+    """An existing `except UserError` keeps catching it, and a default `fallback_on` (`ModelAPIError`) falls back on it."""
+    error = ModelFeatureUnsupportedError('m', 'tool_output', 'Tool output is not supported by this model.')
+    assert isinstance(error, UserError)
+    assert isinstance(error, ModelAPIError)
+    assert repr(error) == "ModelFeatureUnsupportedError('Tool output is not supported by this model.')"

@@ -2,6 +2,7 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import dataclasses
+import functools
 import inspect
 import time
 import weakref
@@ -30,12 +31,11 @@ from contextvars import Context, ContextVar, copy_context
 from copy import copy, deepcopy
 from dataclasses import field, replace
 from datetime import datetime
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any, Generic, Literal, NamedTuple, NoReturn, TypeAlias, TypeGuard, assert_never, cast
 from weakref import WeakValueDictionary
 
 import anyio
-import pydantic_core
 from opentelemetry.trace import Tracer
 from pydantic import ValidationError
 from typing_extensions import TypeVar
@@ -53,9 +53,16 @@ from pydantic_ai._instrumentation import (
     mcp_telemetry_url_tool_names,
     mcp_telemetry_url_toolset_ids,
     open_request_policy,
+    record_exception,
+    set_error_status,
 )
-from pydantic_ai._model_request_attempts import AttemptStart, carried_attempts
-from pydantic_ai._parts_manager import stamp_and_type_call_part, ui_visibility_stamps
+from pydantic_ai._model_request_attempts import AttemptStart, carried_attempts, failed_attempt
+from pydantic_ai._parts_manager import (
+    output_tool_part_kinds,
+    stamp_and_type_call_part,
+    tool_part_kinds,
+    ui_visibility_stamps,
+)
 from pydantic_ai._tool_execution import last_response_index, process_tool_calls
 from pydantic_ai._utils import (
     ScopedTask,
@@ -69,6 +76,7 @@ from pydantic_ai._utils import (
 from pydantic_ai._uuid import uuid7
 from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader
 from pydantic_ai.capabilities.abstract import AbstractCapability, ModelSelector
+from pydantic_ai.capabilities.compaction import CompactionModelRequest, CompactionRequest, CompactionResult
 from pydantic_ai.models import (
     CompletedStreamedResponse,
     ModelRequestContext,
@@ -99,8 +107,15 @@ from . import (
 )
 from ._appended_messages import AppendedMessages
 from ._cancel import RunCancellation
+from ._capability_loads import deferred_capability_ids, keep_loaded_state
 from ._capability_parts import has_capability_parts
-from ._context_size import context_input_tokens
+from ._compaction_requests import CompactionRequests, RequestedCompaction
+from ._compaction_view import CompactionView
+from ._context_size import (
+    context_input_tokens,
+    context_tokens,
+    mark_context_input_tokens,
+)
 from ._conversation_marks import stored_boundary
 from ._deferred_capabilities import (
     _parse_loaded_capabilities,  # pyright: ignore[reportPrivateUsage]
@@ -124,6 +139,7 @@ from ._run_context import (
     EventStreamBuffer,
     dispatch_event_stream,
     recorded_workspace_ref,
+    set_current_request_attempt,
     set_current_run_context,
 )
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
@@ -157,7 +173,8 @@ from .models._continuation import (
     resumed_response,
 )
 from .models._request_timeout import enforce_request_deadline, start_request_deadline, without_carried_deadline
-from .models.wrapper import WrapperModel, serving_wrapper_scope
+from .models._unwrap import unwrap_model
+from .models.wrapper import serving_wrapper_scope
 from .output import OutputDataT, OutputSpec, PendingModelResponse, StructuredOutputMode
 from .settings import ModelSettings, ThinkingEffort
 from .tools import (
@@ -252,9 +269,9 @@ def set_agent_graph_sleep(sleep_func: AgentGraphSleepFunc) -> Generator[None]:
     """Set a custom async sleep function for agent graph delays.
 
     By default, the agent graph uses `anyio.sleep` when it needs to wait during
-    a run. Durable execution frameworks (Temporal, Prefect, DBOS, Restate, etc.)
-    should use this context manager to register their own durable sleep so that
-    delays survive workflow replays and don't waste activity time.
+    a run. A durability capability registers its engine's durable sleep here for
+    its runs, from `BaseDurabilityCapability.durable_sleep`, so that delays survive
+    workflow replays and don't waste activity time.
 
     Example:
     ```python
@@ -614,7 +631,7 @@ class _AttemptBaseline:
         step's model may not be supported by, or mean the same to, another one. Only the factory sees the model
         serving the attempt as `ctx.model`; to everything else, `RunContext.model` stays the step's model.
         """
-        if not self.native_tool_factories or _unwrap_model(request_context.model) is _unwrap_model(self.model):
+        if not self.native_tool_factories or unwrap_model(request_context.model) is unwrap_model(self.model):
             return
         attempt_context = _attempt_run_context(run_context, request_context)
         parameters = request_context.model_request_parameters
@@ -940,6 +957,345 @@ class _FailedAttempts:
         group.attempts = list(self.log.attempts)
 
 
+@dataclasses.dataclass
+class _PreparedAttempt:
+    """An attempt as the `prepare_model_request` hooks left it, before compaction, model wrappers and token counting.
+
+    The rest of the preparation starts from this, so an attempt retried after a context overflow is prepared again for
+    the same model, from the same request, without running the hooks again.
+    """
+
+    model: models.Model
+    model_id: str | None
+    messages: list[_messages.ModelMessage]
+    model_settings: ModelSettings | None
+    model_request_parameters: models.ModelRequestParameters
+
+    @classmethod
+    def capture(cls, request_context: ModelRequestContext) -> _PreparedAttempt:
+        return cls(
+            model=request_context.model,
+            model_id=request_context.model_id,
+            messages=list(request_context.messages),
+            model_settings=request_context.model_settings,
+            model_request_parameters=request_context.model_request_parameters,
+        )
+
+    def restore(self, request_context: ModelRequestContext) -> None:
+        request_context.model = self.model
+        request_context._serving_wrapper = None  # pyright: ignore[reportPrivateUsage]
+        request_context.model_id = self.model_id
+        request_context.messages = list(self.messages)
+        request_context.model_settings = self.model_settings.copy() if self.model_settings is not None else None
+        request_context.model_request_parameters = self.model_request_parameters
+
+
+@dataclasses.dataclass
+class _AttemptCompaction:
+    """What the `compact_history` hooks did for one attempt at a request, kept until the attempt is accepted or discarded.
+
+    The compacted history is sent with the attempt, and replaces the run's history only once a response to it is
+    kept: a compaction for a model that then fails was made for that model's context window and provider, so it's
+    dropped with the attempt, and the next attempt compacts again for its own model.
+    """
+
+    requested: RequestedCompaction | None = None
+    """The pending request, which is settled when the attempt is accepted, or `None` when there was none."""
+    result: CompactionResult | None = None
+    """What the capability that compacted returned, or `None` when none did."""
+    committed: list[_messages.ModelMessage] | None = None
+    """The history to commit: the compacted one, with the persistent originals of what it kept."""
+    sent: list[_messages.ModelMessage] | None = None
+    """The messages to send: the compacted history, with this request's own edits to what it kept."""
+    record: _messages.CompactionRecord | None = None
+    """What the run result reports about the compaction once it's kept."""
+    error: exceptions.ModelAPIError | None = None
+    """The error compacting failed with, which fails the attempt."""
+    billed: _messages.ModelResponse | None = None
+    """The record the compaction's usage was committed with, at the provider boundary."""
+
+    def commit(self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]]) -> None:
+        """Replace the run's history with the compacted one, now that a response to it is kept."""
+        # A compaction that failed sent nothing compacted, so the request stays pending for the next request.
+        if self.requested is not None and self.error is None:
+            ctx.state.compaction_requests.settle(self.requested)
+        if self.committed is None or self.record is None or self.record.replaced is None:
+            return
+        history = ctx.state.message_history
+        # The history the compaction replaced is the start of the run's: what hooks appended to it since, like an
+        # `after_model_request` hook's `ctx.messages.append(...)`, is kept after the compacted history.
+        compacted = len(self.record.replaced)
+        removed = compacted - len(self.committed)
+        # In place: `capture_run_messages` and every `RunContext` of the run hold this list.
+        history[:] = [*self.committed, *history[compacted:]]
+        # Located again where the part now is in the run's history, so the record can't disagree with it.
+        position = _part_position(history, self.record.part)
+        self.record.part_message_index, self.record.part_index = position
+        ctx.state.compactions.append(self.record)
+        if ctx.deps.resumed_request_index is not None:
+            # As after the before-chain: the request a run resumes from history is the last one, which compaction keeps.
+            shifted = ctx.deps.resumed_request_index - removed
+            ctx.deps.resumed_request_index = shifted if shifted >= 0 else None
+        ctx.deps.new_message_index = _first_new_message_index(
+            history,
+            ctx.state.run_id,
+            resumed_request=ctx.deps.resumed_request,
+            resumed_request_index=ctx.deps.resumed_request_index,
+        )
+        # Tools are dispatched against what the history now shows as loaded and discovered, as the request saw it.
+        _refresh_loaded_capability_ids(ctx)
+        _refresh_discovered_tool_names(ctx)
+
+    def discard(self, request_context: ModelRequestContext) -> None:
+        """Count the discarded compaction's usage like that of a response a hook rejected to make another attempt."""
+        if self.billed is not None:
+            request_context._usage_response_ledger.rejected.append(self.billed)  # pyright: ignore[reportPrivateUsage]
+        self.result = self.committed = self.sent = self.record = self.billed = self.error = None
+
+    def restore(self, request_context: ModelRequestContext, prepared: _PreparedAttempt) -> None:
+        """Reset `request_context` to the request the `prepare_model_request` hooks left, with this compaction."""
+        prepared.restore(request_context)
+        if self.sent is not None:
+            request_context.messages = list(self.sent)
+            # A reader of the hooked request, like a trajectory judge, sees the request this compaction sends.
+            request_context._hooked_messages = list(self.sent)  # pyright: ignore[reportPrivateUsage]
+
+    def raise_error(self) -> None:
+        """Fail the attempt with the error compacting failed with, if it did."""
+        if self.error is not None:
+            raise self.error
+
+    def settle_failed(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]],
+        request_context: ModelRequestContext,
+        *,
+        error: BaseException,
+        response_kept: bool,
+    ) -> None:
+        """Settle the compaction of an attempt that ended with `error` instead of a response.
+
+        A response a hook retried with a retry prompt is kept in history, so the history it answered is too.
+        """
+        if isinstance(error, exceptions.ModelRetry) and response_kept:
+            self.commit(ctx)
+        else:
+            self.discard(request_context)
+
+    def take(self, other: _AttemptCompaction) -> None:
+        """Make `other` this attempt's compaction, in place, once this one has been discarded."""
+        self.requested = other.requested
+        self.result = other.result
+        self.committed = other.committed
+        self.sent = other.sent
+        self.record = other.record
+        self.error = other.error
+        self.billed = other.billed
+
+
+_OverflowRetry: TypeAlias = Callable[[exceptions.ModelContextWindowExceededError], Awaitable[bool]]
+"""Compacts an attempt the model rejected for exceeding its context window; returns whether to send it again."""
+
+
+@dataclasses.dataclass
+class _StreamAttempt:
+    """An attempt at opening a request step's stream, from its preparation until it's sent or moved on from."""
+
+    model: models.Model
+    """The model the `prepare_model_request` hooks picked, without capability wrappers, which a further attempt starts from."""
+    compaction: _AttemptCompaction
+    """What the `compact_history` hooks did for the attempt."""
+    retry_overflow: _OverflowRetry | None
+    """How to compact and send it again if the model rejects it for exceeding its context window, once."""
+    resend: bool = False
+    """Whether it's to be sent again, compacted after a context overflow."""
+
+    async def resend_overflowed(self, error: Exception, *, billed: bool) -> bool:
+        """Compact the attempt if `error` is a context overflow before any billed output, to send it once more."""
+        retry = self.retry_overflow
+        if retry is None or billed or not isinstance(error, exceptions.ModelContextWindowExceededError):
+            return False
+        self.retry_overflow = None
+        self.resend = await retry(error)
+        return self.resend
+
+
+def _same_message(a: _messages.ModelMessage, b: _messages.ModelMessage) -> bool:
+    return a is b or a == b
+
+
+def _check_compaction_result(result: CompactionResult, given: Sequence[_messages.ModelMessage]) -> int:
+    """Check that a compacted history keeps what core and the providers rely on, whichever capability compacted.
+
+    Returns where the messages kept as they were start: `result.kept_from`, or the default for it.
+    """
+    messages = result.messages
+    handler = result.handler
+    if not messages or not isinstance(messages[-1], _messages.ModelRequest):
+        raise exceptions.UserError(
+            f'The history compacted by {handler!r} must end with the request being answered, a `ModelRequest`.'
+        )
+    part = result.part
+    # A `ModelRequest` already refuses a `CompactionPart` naming a provider, so a provider's part can only be in the
+    # `ModelResponse` it arrived in, and ours in a request: where the post-compaction window starts for each.
+    latest = next(
+        (
+            (index, latest_part)
+            for index in reversed(range(len(messages)))
+            for latest_part in reversed(messages[index].parts)
+            if isinstance(latest_part, _messages.CompactionPart)
+        ),
+        None,
+    )
+    # By identity: the record locates the part in the committed history by it.
+    if latest is None or latest[1] is not part:
+        raise exceptions.UserError(
+            f'The history compacted by {handler!r} must contain its `CompactionResult.part` object itself, as its '
+            'latest `CompactionPart`: that is where the compacted history starts.'
+        )
+    if _is_empty_summary(part):
+        raise exceptions.UnexpectedModelBehavior(
+            f'The compaction by {handler!r} produced an empty summary, which would replace the history with nothing.'
+        )
+    holder = latest[0]
+    if isinstance(messages[holder], _messages.ModelRequest) and _standing_prompt_count(
+        messages
+    ) < _standing_prompt_count(given):
+        raise exceptions.UserError(
+            f'The history compacted by {handler!r} must open with the standing system prompt of the history it was '
+            'given, ahead of its `CompactionPart`: put the summary after the opening `SystemPromptPart`s, or the '
+            "system prompt is sent as user text to models that don't take it inline."
+        )
+    if (kept_from := result.kept_from) is None:
+        return _default_kept_from(messages, holder, given)
+    if not _keeps_unchanged_tail(messages, holder, kept_from, given):
+        raise exceptions.UserError(
+            f'The `kept_from` of the history compacted by {handler!r} must be after its `CompactionPart`, and the '
+            'messages from there on must be the last messages of the history it was given, unchanged.'
+        )
+    return kept_from
+
+
+def _standing_prompt_count(messages: Sequence[_messages.ModelMessage]) -> int:
+    """How many `SystemPromptPart`s the standing system prompt of `messages` has, as the request to a model counts it.
+
+    The requests a history starts with are merged into one before they're sent, so their parts are counted together.
+    """
+    return len(models._leading_standing_system_prompt(messages))  # pyright: ignore[reportPrivateUsage]
+
+
+class _PartPosition(NamedTuple):
+    message_index: int
+    part_index: int
+
+
+def _part_position(messages: Sequence[_messages.ModelMessage], part: _messages.CompactionPart) -> _PartPosition:
+    """Where `part` is in `messages`, by identity: the checks, the loads step and the commit all keep the object."""
+    for message_index, message in enumerate(messages):
+        for part_index, candidate in enumerate(message.parts):
+            if candidate is part:
+                return _PartPosition(message_index, part_index)
+    raise AssertionError('The compacted history was checked to contain its `CompactionPart`.')  # pragma: no cover
+
+
+def _drop_added_request(
+    record: _messages.CompactionRecord, added: _messages.ModelRequest, removed_at: int | None
+) -> None:
+    """Describe a `compact_history` run's compaction without the request the run added to compact with.
+
+    That request was in the history the compaction replaced. `removed_at` is where the run removed it from the
+    compacted history, or `None` when the compaction summarized it away, so the compacted history never held it.
+    """
+    # Set when the compaction was made; only a record loaded from a serialized result lacks it.
+    assert record.replaced is not None
+    replaced = [message for message in record.replaced if message is not added]
+    record.messages_before -= len(record.replaced) - len(replaced)
+    record.replaced = replaced
+    if removed_at is None:
+        return
+    record.messages_after -= 1
+    # It's after the part, in the kept tail, unless a handler wrote it out ahead of the messages it kept.
+    record.kept_from -= removed_at < record.kept_from
+    record.part_message_index -= removed_at < record.part_message_index
+
+
+def _compaction_timestamp(holder: _messages.ModelMessage, step_request: _messages.ModelRequest) -> datetime:
+    """When a compaction's usage is priced: a timestamp from the history, not the clock.
+
+    A durable replay or recovery reads the clock differently, which could price it differently and flip a cost limit.
+    The provider's compaction response has its own; a summary written into a request is priced at the step's own
+    request, which the request step always stamps before the attempt. The history's last message isn't used: a
+    `before_model_request` hook may have appended an unstamped request after it.
+    """
+    if isinstance(holder, _messages.ModelResponse):
+        return holder.timestamp
+    assert step_request.timestamp is not None
+    return step_request.timestamp
+
+
+def _is_empty_summary(part: _messages.CompactionPart) -> bool:
+    """Whether `part` stands for nothing: it has neither a summary nor a provider's encrypted content."""
+    has_summary = bool(part.content and part.content.strip())
+    return not has_summary and not (part.provider_details and 'encrypted_content' in part.provider_details)
+
+
+def _default_kept_from(
+    messages: Sequence[_messages.ModelMessage], holder: int, given: Sequence[_messages.ModelMessage]
+) -> int:
+    """Where the longest tail after the message holding the summary that the given history ends with starts."""
+    kept_from = len(messages)
+    while (
+        kept_from > holder + 1
+        and (kept := len(messages) - kept_from) < len(given)
+        and _same_message(messages[kept_from - 1], given[len(given) - kept - 1])
+    ):
+        kept_from -= 1
+    return kept_from
+
+
+def _keeps_unchanged_tail(
+    messages: Sequence[_messages.ModelMessage], holder: int, kept_from: int, given: Sequence[_messages.ModelMessage]
+) -> bool:
+    """Whether `messages[kept_from:]` comes after the summary and is the end of the given history, unchanged."""
+    kept = len(messages) - kept_from
+    return (
+        holder < kept_from <= len(messages)
+        and kept <= len(given)
+        and all(map(_same_message, messages[kept_from:], given[len(given) - kept :]))
+    )
+
+
+def _keep_capability_loads(
+    run_context: RunContext[Any],
+    original: list[_messages.ModelMessage],
+    compacted: list[_messages.ModelMessage],
+    kept_from: int,
+) -> tuple[list[_messages.ModelMessage], int]:
+    """Record again, after the compaction, the deferred capability loads and tool discoveries it dropped.
+
+    Whichever capability compacted. Returns the compacted history with the records, and where its kept messages start
+    now: the records go ahead of them, or, after a provider's compaction response and the requests following it, into
+    them, which ends the kept tail after them.
+    """
+    messages = keep_loaded_state(
+        original, compacted, kept_from=kept_from, deferred_ids=deferred_capability_ids(run_context)
+    )
+    if messages is compacted:
+        return compacted, kept_from
+    inserted = len(messages) - len(compacted)
+    index = next(
+        (index for index, (new, old) in enumerate(zip(messages, compacted)) if new is not old),
+        len(compacted),
+    )
+    return messages, (kept_from + inserted if index <= kept_from else index + inserted)
+
+
+def _latest_context_tokens(messages: Sequence[_messages.ModelMessage]) -> int | None:
+    """The context size the latest response in `messages` reported, or `None` without one."""
+    latest = next((message for message in reversed(messages) if isinstance(message, _messages.ModelResponse)), None)
+    return (context_tokens(latest) or None) if latest is not None else None
+
+
 @dataclasses.dataclass(kw_only=True)
 class GraphAgentState:
     """State kept across the execution of the agent graph."""
@@ -1007,6 +1363,11 @@ class GraphAgentState:
     """Internal: the default output mode each model's first request this run resolved to, keyed by model ID.
 
     See `_keep_default_output_mode`."""
+    compactions: list[_messages.CompactionRecord] = dataclasses.field(default_factory=list[_messages.CompactionRecord])
+    """The compactions this run kept, in order; see [`AgentRunResult.compactions`][pydantic_ai.agent.AgentRunResult.compactions]."""
+    compaction_requests: CompactionRequests = dataclasses.field(default_factory=CompactionRequests)
+    """Internal: the run's pending [`request_compaction`][pydantic_ai.tools.RunContext.request_compaction], shared by
+    reference into every `RunContext` this run as the private `_compaction_requests` field."""
     pending_messages: list[_enqueue.PendingMessage] = dataclasses.field(default_factory=list[_enqueue.PendingMessage])
     """Internal: queue used by [`PendingMessageDrainCapability`][pydantic_ai.capabilities._pending_messages.PendingMessageDrainCapability]
     for messages enqueued via [`enqueue`][pydantic_ai.tools.RunContext.enqueue] or [`AgentRun.enqueue`][pydantic_ai.run.AgentRun.enqueue]."""
@@ -1043,14 +1404,9 @@ class GraphAgentState:
             and model_response.parts
             and isinstance(tool_call := model_response.parts[-1], _messages.ToolCallPart)
             and (call is None or call.tool_call_id == tool_call.tool_call_id)
-            and isinstance(tool_call.args, str)
-            and tool_call.args
+            and _output.are_tool_call_args_cut_off(tool_call)
         ):
-            # Only JSON that doesn't parse was cut off: complete JSON the schema rejects is retried like any other.
-            try:
-                pydantic_core.from_json(tool_call.args)
-            except ValueError:
-                raise exceptions.IncompleteToolCall(_output.incomplete_tool_call_message(self.last_max_tokens))
+            raise exceptions.IncompleteToolCall(_output.incomplete_tool_call_message(self.last_max_tokens))
 
     def consume_output_retry(
         self,
@@ -1075,9 +1431,18 @@ class GraphAgentState:
             message = f'Exceeded maximum output retries ({max_output_retries})'
             raise exceptions.UnexpectedModelBehavior(message) from error
         if isinstance(feedback, _messages.RetryFeedbackPart):  # pragma: no branch
-            feedback.retry = dataclasses.replace(
-                feedback.retry, attempt=self.output_retries_used, max_retries=max_output_retries
-            )
+            self.stamp_output_retry(max_output_retries, feedback, attempt=self.output_retries_used)
+
+    def stamp_output_retry(
+        self, max_output_retries: int, feedback: _messages.RetryFeedbackPart, *, attempt: int | None = None
+    ) -> None:
+        """Stamp `feedback` with the output retry `attempt` it is, by default the one the next retry would consume.
+
+        A retry that would exceed the budget isn't stamped, as `consume_output_retry` doesn't stamp it.
+        """
+        attempt = self.output_retries_used + 1 if attempt is None else attempt
+        if attempt <= max_output_retries:
+            feedback.retry = dataclasses.replace(feedback.retry, attempt=attempt, max_retries=max_output_retries)
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -1226,6 +1591,13 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
     first output of the response being handled (see `ModelRequestNode` and `CallToolsNode`)."""
     final_result_reached: bool = dataclasses.field(default=False, repr=False)
     """Whether the run has its final result, after which `RunContext.submit_output` is refused."""
+    compaction_only: bool = dataclasses.field(default=False, repr=False)
+    """Whether the run is one of [`compact_history`][pydantic_ai.agent.AbstractAgent.compact_history]'s, which ends
+    after its first request step's compaction instead of sending that request."""
+    added_compaction_request: _messages.ModelRequest | None = dataclasses.field(default=None, repr=False)
+    """The request a `compact_history` run added after the history's last response to compact it with, which the run
+    removes when it ends, with whatever it holds, like the statement of an appending dynamic system prompt that
+    changed: the next run on the history states it again."""
     prepared_output_tool_defs: list[ToolDefinition] | None = dataclasses.field(default=None, repr=False)
     """The output tools as this step's `prepare_output_tools` hooks left them, recorded once they're prepared.
 
@@ -1359,6 +1731,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
             return await self._handle_deferred_tool_results(self.deferred_tool_results, messages, ctx)
 
         messages[:] = _repair_interrupted_tail(messages, has_new_prompt=self.user_prompt is not None)
+        _check_compactable(ctx, messages, answered_at_pause)
 
         next_message: _messages.ModelRequest | None = None
         is_resuming_without_prompt = False
@@ -1402,8 +1775,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
                         # of instructions.  Instructions will be applied by ModelRequestNode.run() on
                         # the subsequent request after tool results are collected.
                         return CallToolsNode[DepsT, NodeRunEndT](last_message)
-                    instruction_parts = await _get_instructions(ctx, run_context)
-                    if not instruction_parts:
+                    if not await _continues_with_a_request(ctx, run_context):
                         # No pending tool calls and no instructions — nothing new to send to the model.
                         return CallToolsNode[DepsT, NodeRunEndT](last_message)
                 elif last_message.state == 'suspended':
@@ -1438,7 +1810,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
             if self.user_prompt is not None:
                 parts.append(_messages.UserPromptPart(self.user_prompt))
 
-            next_message = _messages.ModelRequest(parts=parts)
+            next_message = _added_request(ctx, parts)
 
         return ModelRequestNode[DepsT, NodeRunEndT](
             request=next_message, is_resuming_without_prompt=is_resuming_without_prompt
@@ -1584,6 +1956,50 @@ def _with_system_prompt_statements(
     return replace(request, parts=[*opening, *parts])
 
 
+async def _continues_with_a_request(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]], run_context: RunContext[DepsT]
+) -> bool:
+    """Whether a run given a history that ends with a response without tool calls, and no prompt, makes a request.
+
+    It does when there are instructions to send, and in a `compact_history` run, to compact the history with.
+    """
+    return ctx.deps.compaction_only or bool(await _get_instructions(ctx, run_context))
+
+
+def _added_request(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]], parts: list[_messages.ModelRequestPart]
+) -> _messages.ModelRequest:
+    """The request a run adds after the history it was given, recorded when the run is a `compact_history` one's."""
+    request = _messages.ModelRequest(parts=parts)
+    if ctx.deps.compaction_only:
+        ctx.deps.added_compaction_request = request
+    return request
+
+
+def _check_compactable(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]],
+    messages: Sequence[_messages.ModelMessage],
+    answered_at_pause: tuple[_ToolCallKey, ...] | None,
+) -> None:
+    """In a `compact_history` run, refuse a history it can't compact without continuing it first."""
+    if not ctx.deps.compaction_only:
+        return
+    if not messages:
+        raise exceptions.UserError('There is no message history to compact.')
+    last_message = messages[-1]
+    if answered_at_pause is not None or (isinstance(last_message, _messages.ModelResponse) and last_message.tool_calls):
+        raise exceptions.UserError(
+            'Cannot compact a message history that ends with unprocessed tool calls. Run the agent with it to '
+            'execute them, pass `deferred_tool_results` if they were deferred, or call '
+            '`pydantic_ai.messages.repair_messages()` on the history first to close them out.'
+        )
+    if isinstance(last_message, _messages.ModelResponse) and last_message.state == 'suspended':
+        raise exceptions.UserError(
+            'Cannot compact a message history that ends in a suspended response. Resume it first by running the '
+            'agent with this message history and no new prompt.'
+        )
+
+
 def _repair_interrupted_tail(
     messages: list[_messages.ModelMessage], *, has_new_prompt: bool
 ) -> list[_messages.ModelMessage]:
@@ -1637,7 +2053,11 @@ def _answered_at_pause(history: Sequence[_messages.ModelMessage]) -> tuple[_Tool
     response = history[index]
     assert isinstance(response, _messages.ModelResponse)
     requests = [message for message in history[index + 1 :] if isinstance(message, _messages.ModelRequest)]
-    if response.state != 'complete' or not all(_is_deferred_pause_record(request) for request in requests):
+    # A response whose stream ended before the provider's terminal event is `'incomplete'`, yet the run still ran its
+    # calls and paused on it.
+    if response.state not in ('complete', 'incomplete') or not all(
+        _is_deferred_pause_record(request) for request in requests
+    ):
         return None
     call_ids = {call.tool_call_id for call in response.tool_calls}
     answered = [
@@ -1890,12 +2310,6 @@ _NativeToolFactoryResult: TypeAlias = tuple[NativeToolFunc[DepsT], AbstractNativ
 """A native tool factory, and what it resolved to."""
 
 
-def _unwrap_model(model: models.Model) -> models.Model:
-    while isinstance(model, WrapperModel):
-        model = model.wrapped
-    return model
-
-
 async def _resolve_native_tool_factory(
     factory: NativeToolFunc[DepsT], run_context: RunContext[DepsT]
 ) -> AbstractNativeTool | None:
@@ -2044,12 +2458,70 @@ def _keep_default_output_mode(
             # models other than Claude, and Gemini before 3 rejects them alongside a native tool added mid-run.
             return params
         return kept
-    with suppress_unsupported_setting_warnings():
-        _, prepared = model.prepare_request(model_settings, params)
+    try:
+        with suppress_unsupported_setting_warnings():
+            _, prepared = model.prepare_request(model_settings, params)
+    except exceptions.ModelFeatureUnsupportedError:
+        # The model can't serve the mode it resolves to. The request raises this again when it's attempted, where an
+        # `on_model_request_error` hook like `ModelFallback`'s can move it to another model.
+        return params
     # `FallbackModel` leaves it to whichever model ends up answering.
     if (mode := prepared.output_mode) in ('tool', 'native', 'prompted'):
         state.default_output_modes[model_id] = mode
     return params
+
+
+def _inferred_output_params(params: models.ModelRequestParameters) -> models.ModelRequestParameters | None:
+    """`params` if the model is left to infer their output mode, as for an `output_type` that doesn't choose one."""
+    # Its own function to keep `ModelRequestNode._prepare_attempt` from growing more complex.
+    return params if params.output_mode == 'auto' else None
+
+
+def _can_switch_to_tool_output(
+    request_context: ModelRequestContext, inferred_params: models.ModelRequestParameters | None
+) -> bool:
+    """Whether a rejection of the attempt's schema as too complex can be acted on by switching to Tool Output.
+
+    That's when the attempt sends Native Output that the model inferred, now or on the run's first request to it, to
+    a model that raises `ModelSchemaTooComplexError` for such a rejection (see `_switch_to_tool_output`).
+    """
+    if inferred_params is None or not unwrap_model(request_context.model)._classifies_schema_too_complex():  # pyright: ignore[reportPrivateUsage]
+        return False
+    params = request_context.model_request_parameters
+    if params.output_mode == 'auto':
+        with suppress_unsupported_setting_warnings():
+            _, params = request_context.model.prepare_request(request_context.model_settings, params)
+    return params.output_mode == 'native'
+
+
+def _switch_to_tool_output(
+    state: GraphAgentState,
+    request_context: ModelRequestContext,
+    inferred_params: models.ModelRequestParameters | None,
+    error: Exception,
+) -> bool:
+    """Whether to attempt the request again in Tool Output, as the run now keeps for its model.
+
+    A provider like Anthropic compiles a Native Output schema into a grammar, and can reject one as too complex
+    (`ModelSchemaTooComplexError`). When the model inferred Native Output, rather than the `output_type` choosing it,
+    Tool Output doesn't compile the schema, so the run uses it for the rest of its requests to the model: from its
+    second request on, the run sends the mode it keeps (see `_keep_default_output_mode`). The kept mode only changes
+    from Native to Tool Output, so a request is attempted again this way at most once.
+    """
+    if not isinstance(error, exceptions.ModelSchemaTooComplexError) or not _can_switch_to_tool_output(
+        request_context, inferred_params
+    ):
+        return False
+    assert inferred_params is not None
+    model = request_context.model
+    try:
+        with suppress_unsupported_setting_warnings():
+            model.prepare_request(request_context.model_settings, inferred_params.with_default_output_mode('tool'))
+    except exceptions.UserError:
+        # Tool Output isn't valid for this request either, e.g. on a model that doesn't support tools.
+        return False
+    state.default_output_modes[model.model_id] = 'tool'
+    return True
 
 
 # --- Innermost model-call helpers ---
@@ -2186,21 +2658,29 @@ def _billed_by_request(
     return billed_beyond(response, resumed)
 
 
-def _record_billed_usage(
-    usage: _usage.RunUsage,
-    billed: _messages.ModelResponse,
-    *,
-    described: Sequence[_messages.ModelRequestAttempt] = (),
-) -> None:
-    """Record a response's billed usage, and that of the attempts that failed before it.
+def _without_described(
+    billed: _messages.ModelResponse, described: Sequence[_messages.ModelRequestAttempt]
+) -> _messages.ModelResponse:
+    """`billed` without the `described` attempts, whose usage was committed when they failed.
 
-    `described` are attempts whose usage was already committed when they failed, so they're left out.
+    A response that isn't streamed is recorded before they're attached to it. Leaving them off a streamed one's record
+    too means neither the run's usage nor a wrapper accounting for billed responses counts them again.
     """
-    # Attempts that failed before the response, such as responses a `FallbackModel` rejected, were billed too.
-    _record_attempts_usage(
-        usage,
-        [attempt for attempt in billed.failed_attempts or () if not any(attempt is counted for counted in described)],
+    if not described or not billed.failed_attempts:
+        return billed
+    return replace(
+        billed,
+        failed_attempts=[
+            attempt for attempt in billed.failed_attempts if not any(attempt is counted for counted in described)
+        ]
+        or None,
     )
+
+
+def _record_billed_usage(usage: _usage.RunUsage, billed: _messages.ModelResponse) -> None:
+    """Record a response's billed usage, and that of the attempts that failed before it."""
+    # Attempts that failed before the response, such as responses a `FallbackModel` rejected, were billed too.
+    _record_attempts_usage(usage, billed.failed_attempts)
     _usage_attribution.record_usage(usage, billed.usage)
 
 
@@ -2296,7 +2776,11 @@ async def model_request(  # noqa: C901
     # One `request_timeout` deadline covers the whole continuation chain, including the waits between segments. A
     # `FallbackModel` starts one per model it tries instead, and carries the picked model's on its suspended responses.
     deadline = start_request_deadline(model, request_context.model_settings, stream=False)
-    with set_current_run_context(run_context), enforce_request_deadline(deadline):
+    with (
+        set_current_run_context(run_context),
+        set_current_request_attempt(request_context.attempt),
+        enforce_request_deadline(deadline),
+    ):
         while True:
             if response is None:
                 messages = base_messages
@@ -2331,11 +2815,12 @@ async def model_request(  # noqa: C901
                 if (delay := model.continuation_delay(response)) and (requested or not return_pending):
                     try:
                         await _agent_graph_sleep(delay)
-                    except BaseException:
+                    except BaseException as error:
                         # A `CancelledError` (or any error) raised while parked in the inter-poll
                         # sleep sits outside the request's cancel guard below, so cancel the job
-                        # here too before propagating.
-                        await cancel_suspended_job(model, response)
+                        # here too before propagating, unless the sleep suspended a durable run that
+                        # continues the job later.
+                        await cancel_abandoned_job(model, response, error)
                         raise
                 messages = [*base_messages, response]
             else:
@@ -2613,6 +3098,24 @@ def _record_carried_attempts(
         request_context._usage_response_ledger.attempts.extend(attempts)  # pyright: ignore[reportPrivateUsage]
 
 
+def _record_lazily_opened_attempts(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]],
+    request_context: ModelRequestContext,
+    stream: models.StreamedResponse,
+) -> None:
+    """Count the usage of the attempts a model made opening `stream` while the consumer was iterating it.
+
+    A model like a `FallbackModel` opens the stream only once the consumer iterates it when no error hook primes it, so
+    the attempt loop never saw its attempts. Only those that came out of `stream` count: an error the consumer raised
+    through it, like another run's `FallbackExceptionGroup`, carries attempts this run wasn't billed for.
+    """
+    if not isinstance(stream, _ContinuationStreamedResponse):
+        return
+    attempts = stream.open_failure_attempts
+    _record_attempts_usage(ctx.state.usage, attempts)
+    request_context._usage_response_ledger.attempts.extend(attempts)  # pyright: ignore[reportPrivateUsage]
+
+
 _RUN_SUBMISSION_TOOL_CALL_ID = 'pyd_ai_run_output_submission'
 """The tool call ID output hooks see for a submission made outside a tool call.
 
@@ -2623,6 +3126,17 @@ class _OutputSubmitted(Exception):
     """Raised before a model request is sent once the run's output was submitted outside a tool call.
 
     `ModelRequestNode` catches it, like `SkipModelRequest`, and ends the run instead of sending the request.
+    """
+
+
+class _Compacted(BaseException):
+    """Raised once a `compact_history` run's compaction step is done, instead of sending its request.
+
+    `ModelRequestNode` catches it, like `_OutputSubmitted`, and ends the run. It's raised from within the
+    `wrap_model_request` chain, which builds the model the compaction runs with (a durable one under durable
+    execution), so it passes through those hooks. It's a `BaseException`, like `asyncio.CancelledError`, so a hook
+    catching `Exception` around its handler doesn't take it for a failed request, and `Instrumentation` doesn't
+    record it as the request span's error.
     """
 
 
@@ -2667,6 +3181,52 @@ async def _outside_attempts(awaitable: Awaitable[T]) -> T:
             '`after_model_request`: `before_model_request` and `wrap_model_request` run once per request step, '
             'before any attempt. To use another model for the whole step, set `request_context.model` instead.'
         ) from retry
+
+
+ResponseRejection: TypeAlias = Callable[
+    [_messages.ModelResponse, bool, int], Awaitable[_messages.ModelResponseRejectedEvent | None]
+]
+"""Awaited by a request step's `AgentStream` once its model stream has finished or been cut short, with what it
+streamed, whether it was cut short and the attempt that streamed it, for the event reporting that its response was
+rejected, if it was."""
+
+
+@dataclasses.dataclass
+class _HandlerVerdict:
+    """Whether the streaming handler has finished, and whether it asked the model again.
+
+    It asks again when `after_model_request`, or a failure the handler converted, raises `ModelRetry`. The stream
+    reads this to report a rejection without waiting on the rest of `wrap_model_request`.
+    """
+
+    finished: anyio.Event = field(default_factory=anyio.Event)
+    retried: bool = False
+
+    async def track(self, handler: Awaitable[_messages.ModelResponse]) -> _messages.ModelResponse:
+        """Await `handler`, recording how it finished."""
+        try:
+            return await handler
+        except exceptions.ModelRetry:
+            self.retried = True
+            raise
+        finally:
+            self.finished.set()
+
+
+def _rejected_response_event(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]],
+    response: _messages.ModelResponse,
+    reason: _messages.RetryFeedbackPart | _messages.ModelRequestAttempt,
+    *,
+    attempt: int,
+) -> _messages.ModelResponseRejectedEvent:
+    """Report that `response`, produced by attempt `attempt` at the current run step, was rejected for `reason`.
+
+    `attempt` is the one the response's model-stream events carry in their `origin`.
+    """
+    return _messages.ModelResponseRejectedEvent(
+        response=response, reason=reason, run_step=ctx.state.run_step, attempt=attempt
+    )
 
 
 def _display_first_run_banner(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]]) -> None:
@@ -2743,8 +3303,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
     """The native tool factories this request step resolved for its model, and what each resolved to."""
     _serving_model: models.Model | None = field(default=None, init=False, repr=False)
     """The model the latest attempt was sent to, with the capabilities' model wrappers."""
+    _serving_attempt: int = field(default=1, init=False, repr=False)
+    """Which attempt at the request step the latest attempt is, as `ModelRequestContext.attempt` counts it."""
     _serving_model_id: str | None = field(default=None, init=False, repr=False)
     """The identifier of the model the latest attempt was sent to, which the response it produces records as `model_id`."""
+    _inferred_output_params: models.ModelRequestParameters | None = field(default=None, init=False, repr=False)
+    """The latest attempt's request parameters before the model inferred their output mode, if it did."""
     _resolved_loaded_parts: dict[str, list[_messages.InstructionPart]] = field(
         repr=False, init=False, default_factory=dict[str, list[_messages.InstructionPart]]
     )
@@ -2756,6 +3320,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         repr=False, init=False, default_factory=dict[str, _messages.Authority]
     )
     """The capabilities below operator authority whose instructions this request resolved, by their block's id."""
+    _attempt_start: AttemptStart | None = field(default=None, init=False, repr=False)
+    """When the attempt whose stream was handed to the consumer started."""
+    _rejection_feedback: tuple[exceptions.ModelRetry, _messages.RetryFeedbackPart] | None = field(
+        default=None, init=False, repr=False
+    )
+    """The feedback a `ModelRetry` that rejected the streamed response was reported with, which the retry then sends."""
     _step_instruction_parts: list[_messages.InstructionPart] | None = field(repr=False, init=False, default=None)
     """The instruction parts this request step resolved for its model, before the hooks ran, without the loaded ones."""
     _step_toolset_instruction_parts: list[_messages.InstructionPart] = field(
@@ -2848,17 +3418,21 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # Set when the consumer stops the stream by raising, before the graph task cancels the handler.
         stream_error: BaseException | None = None
         _interrupted_response: _messages.ModelResponse | None = None
+        # The attempts this step's loop moved on from, whose usage was committed when they failed. Attempts the model
+        # itself carries on the stream are counted with it.
+        described_attempts: Sequence[_messages.ModelRequestAttempt] = ()
         # The pending response the request returned, which the run ends with unless a hook rejects it.
         _pending: tuple[ModelRequestContext, _messages.ModelResponse] | None = None
         time_to_first_chunk: float | None = None
         accounted_responses: list[_messages.ModelResponse] = []
         before_model_request_context: list[tuple[ContextVar[Any], Any]] = []
+        handler_verdict = _HandlerVerdict()
 
         async def _streaming_handler(
             req_ctx: ModelRequestContext,
         ) -> _messages.ModelResponse:
             nonlocal _handler_called, _handler_response, _handler_request_context, _handler_usage_recorded
-            nonlocal _stream_cut_short, time_to_first_chunk, _interrupted_response, _pending
+            nonlocal _stream_cut_short, time_to_first_chunk, _interrupted_response, _pending, described_attempts
             if _handler_called:
                 raise exceptions.UserError('`wrap_model_request` may call its handler only once')
             _handler_called = True
@@ -2880,14 +3454,17 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             )
             try:
                 async with AsyncExitStack() as stream_stack:
-                    # `described_attempts` are the attempts this step's loop moved on from, whose usage was committed
-                    # when they failed. Attempts the model itself carries on the stream are counted with it.
                     sr, req_ctx, request_start, described_attempts = await self._open_stream(
                         ctx, run_context, req_ctx, baseline=baseline, stream_stack=stream_stack, handoff=handoff
                     )
                     self._did_stream = True
                     agent_stream = self._build_agent_stream(
-                        ctx, sr, req_ctx.model_request_parameters, model_id=self._serving_model_id
+                        ctx,
+                        sr,
+                        req_ctx.model_request_parameters,
+                        model_id=self._serving_model_id,
+                        rejection=rejection,
+                        attempt=req_ctx.attempt,
                     )
                     agent_stream_holder.append(agent_stream)
                     stream_ready.set()
@@ -2915,9 +3492,17 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                     # response afterwards.
                     _interrupted_response = _interrupted_stream_response(stream_error, agent_stream_holder[0].response)
                     req_ctx._usage_response_ledger.responses.append(  # pyright: ignore[reportPrivateUsage]
-                        _billed_by_request(_interrupted_response, req_ctx.messages)
+                        _without_described(
+                            _billed_by_request(_interrupted_response, req_ctx.messages), described_attempts
+                        )
                     )
                     capture_model_response_span_context(req_ctx, _interrupted_response, time_to_first_chunk)
+                    _record_lazily_opened_attempts(
+                        ctx,
+                        req_ctx,
+                        agent_stream_holder[0]._raw_stream_response,  # pyright: ignore[reportPrivateUsage]
+                    )
+                    self._record_model_stream_failure(agent_stream_holder[0]._raw_stream_response)  # pyright: ignore[reportPrivateUsage]
                 raise
             # Streaming core errors surface in the consumer task, which cancels this wrap task;
             # `on_model_request_error` cannot recover an error after streaming has begun.
@@ -2926,9 +3511,13 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             _handler_usage_recorded = True
             # The attempts the stream was handed over with are described, not billed again.
             self._record_response_usage(ctx, response, request_context=req_ctx, described=described_attempts)
+            agent_stream._response_usage_recorded = True  # pyright: ignore[reportPrivateUsage]
             accounted_responses.append(response)
             capture_model_response_span_context(req_ctx, response, time_to_first_chunk)
             return await _after_streamed_model_request(ctx.deps.root_capability, run_context, req_ctx, response)
+
+        def _tracked_handler(req_ctx: ModelRequestContext) -> Awaitable[_messages.ModelResponse]:
+            return handler_verdict.track(_streaming_handler(req_ctx))
 
         wrap_request_context = request_context
         root_capability = ctx.deps.root_capability
@@ -2936,10 +3525,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             wrap_awaitable = root_capability.wrap_model_request(
                 run_context,
                 request_context=wrap_request_context,
-                handler=_streaming_handler,
+                handler=_tracked_handler,
             )
         else:
-            wrap_awaitable = _streaming_handler(wrap_request_context)
+            wrap_awaitable = _tracked_handler(wrap_request_context)
         # The stream teardown waits for the request through `ScopedTask`, so a cancelled `anyio` scope around the
         # consumer can't cut the model stream's shielded close short.
         wrap = ScopedTask(_outside_attempts(wrap_awaitable))
@@ -2957,6 +3546,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 return e.response
             except exceptions.ModelRetry:
                 return None
+
+        rejection = functools.partial(
+            self._stream_rejection, ctx, stream_done=stream_done, handler=handler_verdict, wrap=wrap
+        )
 
         # Wait for handler to start or wrap to complete (short-circuit).
         # If outer cancellation arrives during this wait, drain both tasks before re-raising
@@ -2999,7 +3592,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # wrap_model_request completed without calling handler — short-circuited or raised SkipModelRequest
             try:
                 model_response = _short_circuited_response(wrap.task)
-            except (_OutputSubmitted, exceptions.ModelRetry) as e:
+            except (_OutputSubmitted, _Compacted, exceptions.ModelRetry) as e:
                 self._did_stream = True
                 await self._end_step_without_response(ctx, e)
                 # Must still yield from @asynccontextmanager — yield an empty stream
@@ -3038,7 +3631,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 await agent_stream.aclose_events()
             self.last_request_context = wrap_request_context
             await self._finish_handling(
-                ctx, model_response, accounted_responses, record_usage=not _handler_usage_recorded
+                ctx,
+                model_response,
+                accounted_responses,
+                record_usage=not _handler_usage_recorded,
+                attempt=agent_stream._attempt,  # pyright: ignore[reportPrivateUsage]
             )
             assert self._result is not None
             return
@@ -3074,7 +3671,13 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                             # A genuine failure rather than a walk-away: cancel the still-live job so it doesn't leak.
                             await _cancel_interrupted_job(wrap_request_context, partial)
                         self._commit_interrupted_response(
-                            ctx, partial, recorded, (_handler_request_context or wrap_request_context).messages
+                            ctx,
+                            partial,
+                            recorded,
+                            (_handler_request_context or wrap_request_context).messages,
+                            described=described_attempts,
+                            # An `after_model_request` verdict at the end of the model stream recorded it already.
+                            record_billed_usage=not _handler_usage_recorded,
                         )
                 else:
                     try:
@@ -3108,6 +3711,13 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                         # `ModelRetry` — then there's no response to preserve in history.
                         if _handler_response is not None:  # pragma: no branch
                             self._append_response(ctx, _handler_response, record_usage=not _handler_usage_recorded)
+                            agent_stream = agent_stream_holder[0]
+                            self._report_late_rejection(
+                                ctx,
+                                agent_stream.response,
+                                e,
+                                attempt=agent_stream._attempt,  # pyright: ignore[reportPrivateUsage]
+                            )
                         await self._build_retry_node(ctx, e)
                     except BaseException:
                         await _settle_pending(_pending, None)
@@ -3120,6 +3730,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                             accounted_responses,
                             _pending,
                             record_usage=not _handler_usage_recorded,
+                            attempt=agent_stream_holder[0]._attempt,  # pyright: ignore[reportPrivateUsage]
                         )
                         assert self._result is not None
             finally:
@@ -3127,24 +3738,48 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 # leaves the capability chain suspended. Close it now that the node is done with it.
                 await agent_stream_holder[0].aclose_events()
 
+    @staticmethod
+    def _record_model_stream_failure(stream: models.StreamedResponse) -> None:
+        """Record the error a streamed request's model stream failed with on the request's span, if one is open.
+
+        The stream fails in the task consuming it, which then cancels the task holding the span, so the error reaches
+        the span only as that cancellation, which leaves it without a status. Called before the cancellation propagates,
+        to record the error as a request that isn't streamed does. An error the consumer raises itself isn't the
+        stream's.
+        """
+        if (
+            isinstance(stream, _ContinuationStreamedResponse)
+            and (failure := stream.iteration_error) is not None
+            and (policy := open_request_policy()) is not None
+        ):
+            record_exception(policy.span, failure, include_content=policy.include_content, escaped=False)
+            set_error_status(policy.span, failure, include_content=policy.include_content)
+
     def _commit_interrupted_response(
         self,
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]],
         streamed: _messages.ModelResponse,
         recorded: _messages.ModelResponse,
         request_messages: Sequence[_messages.ModelMessage],
+        *,
+        described: Sequence[_messages.ModelRequestAttempt] = (),
+        record_billed_usage: bool = True,
     ) -> None:
         """Commit the response an interrupted stream produced so far, without checking usage limits.
 
         `streamed` is the stream's response so far, and `recorded` is it as `_interrupted_stream_response` recorded it.
         `request_messages` are the messages the stream was requested with, which end in the suspended response it
-        resumed, if any.
+        resumed, if any. `described` are the failed attempts whose usage was committed when they failed.
+        `record_billed_usage` is `False` when the handler already added the response's usage to the run's.
         """
         recorded.run_id = ctx.state.run_id
         recorded.conversation_id = ctx.state.conversation_id
         recorded.model_id = recorded.model_id or self._serving_model_id
         recorded.workspace_ref = ctx.deps.workspace_ref
-        _record_billed_usage(ctx.state.usage, _billed_by_request(recorded, request_messages))
+        if record_billed_usage:
+            _record_billed_usage(
+                ctx.state.usage, _without_described(_billed_by_request(recorded, request_messages), described)
+            )
         if recorded.parts:
             # The agent acted on what was streamed before the interruption, so the step counts;
             # a stream that failed before producing anything doesn't.
@@ -3154,15 +3789,17 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
     async def _end_step_without_response(
         self,
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
-        error: _OutputSubmitted | exceptions.ModelRetry,
+        error: _OutputSubmitted | _Compacted | exceptions.ModelRetry,
     ) -> None:
         """End a streamed step whose request a model request hook stopped before it was sent.
 
-        A hook either submitted the run's output or raised `ModelRetry`. No response is committed, so the
-        step is not counted in `usage.requests`.
+        A hook either submitted the run's output or raised `ModelRetry`, or the step was a `compact_history` run's
+        compaction. No response is committed, so the step is not counted in `usage.requests`.
         """
         if isinstance(error, _OutputSubmitted):
             self._end_with_submitted_output(ctx)
+        elif isinstance(error, _Compacted):
+            self._end_after_compaction(ctx)
         else:
             await self._build_retry_node(ctx, error)
 
@@ -3189,10 +3826,16 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         model_request_parameters: models.ModelRequestParameters,
         *,
         model_id: str | None = None,
+        rejection: ResponseRejection | None = None,
+        attempt: int = 1,
     ) -> result.AgentStream[DepsT, T]:
-        """Build an AgentStream from the given stream response and context, which came from the model `model_id` identifies."""
+        """Build an AgentStream from the given stream response and context.
+
+        The response came from the model `model_id` identifies, at the request step's attempt `attempt`.
+        """
         return result.AgentStream[DepsT, T](
             _raw_stream_response=stream_response,
+            _rejection=rejection,
             _output_schema=ctx.deps.output_schema,
             _model_request_parameters=model_request_parameters,
             _output_validators=ctx.deps.output_validators,
@@ -3205,6 +3848,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             _metadata_getter=lambda: ctx.state.metadata,
             _event_stream_buffer_getter=lambda: ctx.state.event_stream_buffer,
             _max_tokens_getter=lambda: ctx.state.last_max_tokens,
+            _attempt=attempt,
         )
 
     async def _make_request(
@@ -3250,6 +3894,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             except _OutputSubmitted:
                 await _settle_pending(state.pending, None)
                 return self._end_with_submitted_output(ctx)
+            except _Compacted:
+                return self._end_after_compaction(ctx)
             except exceptions.ModelRetry:
                 raise  # Propagate to outer handler
         except exceptions.ModelRetry as e:
@@ -3273,6 +3919,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             state.pending,
             record_usage=not state.usage_recorded,
             described=state.described_attempts,
+            attempt=self._serving_attempt,
         )
 
     async def _request_attempts(
@@ -3305,7 +3952,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             state.response = None
             state.usage_recorded = False
             try:
-                request_context, attempt_model = await self._prepare_attempt(ctx, run_context, request_context)
+                request_context, attempt_model, compaction, prepared = await self._prepare_and_compact_attempt(
+                    ctx, run_context, request_context
+                )
             except exceptions.RetryModelRequest as retry:
                 # A `prepare_model_request` hook asked for another model before this attempt was sent.
                 await self._start_next_attempt(ctx, request_context, retry)
@@ -3316,14 +3965,41 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 self._raise_usage_limit_exceeded(ctx, unrecovered)
                 raise
             capture_model_request_span_context(request_context)
+            retry_overflow = self._overflow_retry(ctx, run_context, request_context, prepared, compaction)
             try:
-                return await self._request_attempt(ctx, run_context, request_context, state, failed)
+                response = await self._request_attempt(
+                    ctx, run_context, request_context, state, failed, compaction, retry_overflow
+                )
             except exceptions.RetryModelRequest as retry:
+                compaction.discard(request_context)
                 # The next attempt is wrapped afresh, for whichever model serves it.
                 request_context.model = attempt_model
                 request_context._serving_wrapper = None  # pyright: ignore[reportPrivateUsage]
                 baseline.rewind_suspended()
                 await self._start_next_attempt(ctx, request_context, retry)
+                continue
+            except BaseException as error:
+                compaction.settle_failed(ctx, request_context, error=error, response_kept=state.response is not None)
+                raise
+            compaction.commit(ctx)
+            return response
+
+    def _overflow_retry(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        run_context: RunContext[DepsT],
+        request_context: ModelRequestContext,
+        prepared: _PreparedAttempt,
+        compaction: _AttemptCompaction,
+    ) -> _OverflowRetry | None:
+        """How to compact and resend this attempt if the model rejects it for exceeding its context window.
+
+        `None` when no capability has a `compact_history` hook that can run, like one of a deferred capability that
+        isn't loaded.
+        """
+        if not ctx.deps.root_capability._handles_compact_history(run_context):  # pyright: ignore[reportPrivateUsage]
+            return None
+        return partial(self._retry_overflow, ctx, run_context, request_context, prepared, compaction)
 
     async def _request_attempt(
         self,
@@ -3332,8 +4008,15 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         request_context: ModelRequestContext,
         state: _HandlerState,
         failed: _FailedAttempts,
+        compaction: _AttemptCompaction,
+        retry_overflow: _OverflowRetry | None,
     ) -> _messages.ModelResponse:
-        """Make one attempt: call the model, then run the error or after hooks on the outcome."""
+        """Make one attempt: call the model, then run the error or after hooks on the outcome.
+
+        An attempt whose compaction failed fails with that error, without calling the model. One the model rejects for
+        exceeding its context window before any output is compacted and sent to the same model once more, with
+        `retry_overflow`, before the error hooks see the overflow: compacting is how this model can still serve it.
+        """
 
         # `model_request` resolves any suspended → complete continuation chain (Anthropic
         # `pause_turn`, OpenAI background mode) and returns the final merged response, so
@@ -3348,38 +4031,30 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # response, or the error, also when a hook recovered from it (a recovered response was never billed).
         outcome: Exception | _messages.ModelResponse
         try:
-            async with _serving_scope(request_context):
-                outcome = await model_request(
-                    request_context.model,
-                    request_context=request_context,
-                    run_context=run_context,
-                    on_progress=on_progress,
-                    return_pending=ctx.deps.output_schema.allows_pending_model_response,
-                )
-                # Before the wrapper is exited, so a pending response is still settled if exiting it fails.
-                state.pending = _pending_snapshot(request_context, outcome)
+            outcome = await self._send_attempt(ctx, run_context, request_context, state, on_progress, compaction)
             # Committed before the earlier attempts are attached, so their usage isn't counted twice.
             state.record(ctx, outcome, request_context)
             response = failed.log.attach(outcome)
         except (exceptions.ModelRetry, exceptions.RetryModelRequest):
             raise
+        except exceptions.ModelContextWindowExceededError as overflow:
+            # Before the error hooks see it: compacting is how this model can still serve the request.
+            outcome, response = await self._resend_overflowed(
+                ctx,
+                run_context,
+                request_context,
+                state,
+                failed,
+                start,
+                on_progress,
+                compaction,
+                retry_overflow,
+                overflow,
+            )
         except BaseException as e:
-            # The segments of a continued response were billed, however the request stopped: by an error, a usage
-            # limit, or the run being cancelled or timing out. So were the responses a `FallbackModel` rejected.
-            _record_carried_attempts(ctx, request_context, e)
-            if state.response is not None:
-                state.record(ctx, state.response, request_context)
-            if not isinstance(e, Exception):
-                raise
-            outcome = e
-            try:
-                recovered = await self._recover_model_request_error(ctx, run_context, request_context, e, failed, start)
-            except BaseException:
-                # The escaping error's traceback holds this frame; its outcome alias would close a cycle.
-                del outcome
-                raise
-            # Not billed, so its usage is committed with the step's response, without the attempts it carries.
-            response = failed.log.attach(recovered)
+            outcome, response = await self._recover_attempt_error(
+                ctx, run_context, request_context, state, failed, start, e
+            )
         state.response = response
         capture_model_response_span_context(request_context, response)
         try:
@@ -3396,6 +4071,114 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             await self._cancel_rejected_job(request_context, outcome, state)
             self._raise_usage_limit_exceeded(ctx, unrecovered)
             raise
+
+    async def _send_attempt(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        run_context: RunContext[DepsT],
+        request_context: ModelRequestContext,
+        state: _HandlerState,
+        on_progress: Callable[[_messages.ModelResponse], None],
+        compaction: _AttemptCompaction,
+    ) -> _messages.ModelResponse:
+        """Send the attempt to its model, or fail it with the error compacting it failed with."""
+        compaction.raise_error()
+        async with _serving_scope(request_context):
+            outcome = await model_request(
+                request_context.model,
+                request_context=request_context,
+                run_context=run_context,
+                on_progress=on_progress,
+                return_pending=ctx.deps.output_schema.allows_pending_model_response,
+            )
+            # Before the wrapper is exited, so a pending response is still settled if exiting it fails.
+            state.pending = _pending_snapshot(request_context, outcome)
+        return outcome
+
+    async def _recover_attempt_error(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        run_context: RunContext[DepsT],
+        request_context: ModelRequestContext,
+        state: _HandlerState,
+        failed: _FailedAttempts,
+        start: AttemptStart,
+        error: BaseException,
+    ) -> tuple[Exception, _messages.ModelResponse]:
+        """Count what the failed attempt was billed, and let the error hooks recover from `error`.
+
+        Returns `error`, which the attempt is recorded as failing with should a hook move on from it, and the response
+        the hooks recovered with. Cancellation and other errors that aren't failures are raised once counted.
+        """
+        try:
+            # The segments of a continued response were billed, however the request stopped: by an error, a usage
+            # limit, or the run being cancelled or timing out. So were the responses a `FallbackModel` rejected.
+            _record_carried_attempts(ctx, request_context, error)
+            if state.response is not None:
+                state.record(ctx, state.response, request_context)
+            if not isinstance(error, Exception):
+                raise error
+            recovered = await self._recover_model_request_error(ctx, run_context, request_context, error, failed, start)
+        except BaseException:
+            # The escaping error's traceback holds this frame; keeping `error` would close a cycle.
+            del error
+            raise
+        # Not billed, so its usage is committed with the step's response, without the attempts it carries.
+        return error, failed.log.attach(recovered)
+
+    async def _resend_overflowed(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        run_context: RunContext[DepsT],
+        request_context: ModelRequestContext,
+        state: _HandlerState,
+        failed: _FailedAttempts,
+        start: AttemptStart,
+        on_progress: Callable[[_messages.ModelResponse], None],
+        compaction: _AttemptCompaction,
+        retry_overflow: _OverflowRetry | None,
+        overflow: exceptions.ModelContextWindowExceededError,
+    ) -> tuple[Exception | _messages.ModelResponse, _messages.ModelResponse]:
+        """Compact an attempt the model rejected for exceeding its context window, and send it to that model once more.
+
+        Returns what the attempt is recorded as failing with, should a hook move on from it, and its response. Without a
+        compacted request to send, or when the overflow came after output, the error hooks get the overflow instead,
+        and an overflow on the resent request goes to them too.
+        """
+        try:
+            if retry_overflow is None or state.response is not None or not await retry_overflow(overflow):
+                return await self._recover_attempt_error(
+                    ctx, run_context, request_context, state, failed, start, overflow
+                )
+            _record_carried_attempts(ctx, request_context, overflow)
+            return await self._resend_attempt(
+                ctx, run_context, request_context, state, failed, start, on_progress, compaction
+            )
+        except BaseException:
+            # The escaping error's traceback holds this frame; keeping `overflow` would close a cycle.
+            del overflow
+            raise
+
+    async def _resend_attempt(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        run_context: RunContext[DepsT],
+        request_context: ModelRequestContext,
+        state: _HandlerState,
+        failed: _FailedAttempts,
+        start: AttemptStart,
+        on_progress: Callable[[_messages.ModelResponse], None],
+        compaction: _AttemptCompaction,
+    ) -> tuple[Exception | _messages.ModelResponse, _messages.ModelResponse]:
+        """Send an attempt compacted after a context overflow once more; the error hooks get what it fails with."""
+        try:
+            outcome = await self._send_attempt(ctx, run_context, request_context, state, on_progress, compaction)
+            state.record(ctx, outcome, request_context)
+            return outcome, failed.log.attach(outcome)
+        except (exceptions.ModelRetry, exceptions.RetryModelRequest):
+            raise
+        except BaseException as e:
+            return await self._recover_attempt_error(ctx, run_context, request_context, state, failed, start, e)
 
     @staticmethod
     async def _cancel_rejected_job(
@@ -3644,6 +4427,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         finally:
             # Only the before-chain keeps the old write-back; wrap and after hooks get a request-only list.
             mirrored_messages.detach()
+        # What `deliver_asap_messages` appends below lands after the request being prepared, so the resumed
+        # request's position is counted against the history as the before-chain left it.
+        persistent_messages_after_processing = len(ctx.state.message_history)
         # The drain capability ran ahead of the other hooks, so `'asap'` content a `before_model_request` hook
         # enqueued would wait for the next request. Delivering it now puts it in this request and in history with
         # one call, which is what a request-scoped reminder needs.
@@ -3704,18 +4490,18 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 # `message_history` *is* the request being sent, so it's prior context, not new. Track it
                 # two ways so `_first_new_message_index` can exclude it however capabilities/processors
                 # mutate the list: by object (identity/value, survives reordering and removal) and by
-                # position (survives an in-place rebuild that changes its fields). It's the last message
-                # here, before the model output is appended, so its index is `len(messages) - 1`.
+                # position (survives an in-place rebuild that changes its fields). It's the last message the
+                # before-chain left, ahead of any `'asap'` content delivered after it.
                 ctx.deps.resumed_request = self.request
-                ctx.deps.resumed_request_index = len(ctx.state.message_history) - 1
+                ctx.deps.resumed_request_index = persistent_messages_after_processing - 1
             elif ctx.deps.resumed_request_index is not None:
                 # Later steps (e.g. a tool-call loop) may prepend/truncate/rebuild messages ahead of the
                 # resumed request, shifting it. Translate the pinned index by the net count change; drop
                 # it (falling back to object/value matching, then run_id) if processing removed the
-                # resumed request itself. The object reference is left untouched — it still points at the
-                # step-1 request, so identity/value matching keeps working across steps.
+                # resumed request itself. The object reference is left untouched — it points at the request
+                # as the resuming step left it, so identity/value matching keeps working across steps.
                 shifted = ctx.deps.resumed_request_index - (
-                    persistent_messages_before_processing - len(ctx.state.message_history)
+                    persistent_messages_before_processing - persistent_messages_after_processing
                 )
                 ctx.deps.resumed_request_index = shifted if shifted >= 0 else None
 
@@ -3732,6 +4518,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 resumed_request=ctx.deps.resumed_request,
                 resumed_request_index=ctx.deps.resumed_request_index,
             )
+            self._track_resumed_request(ctx)
         else:
             if not (
                 messages
@@ -3777,6 +4564,22 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         self.last_request_context = original_request_context
 
         return request_context
+
+    def _track_resumed_request(self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]) -> None:
+        """On the step that resumes from history, track the resumed request as the before-chain left it.
+
+        A rebuild on this step, like system-prompt reinjection's, replaces the request with a new object, which
+        later steps could otherwise only find by its position, and a position only follows changes ahead of it.
+        """
+        # On this step the pinned position is the last message the before-chain left, and only `'asap'` content is
+        # added after it, so a non-zero index is always one past the request located by identity, value or position.
+        index = ctx.deps.new_message_index
+        if (
+            self.is_resuming_without_prompt
+            and index > 0
+            and isinstance(located := ctx.state.message_history[index - 1], _messages.ModelRequest)
+        ):
+            ctx.deps.resumed_request = located
 
     async def _record_instructions_and_settings(
         self,
@@ -3898,7 +4701,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         the attempt was sent, so the accepted attempt's instructions and settings are the ones in history.
         """
         recording = self._step_recording
-        if _unwrap_model(request_context.model) is _unwrap_model(baseline.model):
+        if unwrap_model(request_context.model) is unwrap_model(baseline.model):
             if recording is not None and self._recorded_for_other_model:
                 # Back at the step's model after an attempt at another: record what the step resolved for it again.
                 recording.record(
@@ -3930,12 +4733,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 request_context.model_request_parameters, instruction_parts=_copy_container(recording.sent or [])
             )
 
-    async def _prepare_attempt(
+    async def _prepare_and_compact_attempt(
         self,
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
         run_context: RunContext[DepsT],
         request_context: ModelRequestContext,
-    ) -> tuple[ModelRequestContext, models.Model]:
+    ) -> tuple[ModelRequestContext, models.Model, _AttemptCompaction, _PreparedAttempt]:
         """Prepare one attempt at the request for the model that is about to serve it.
 
         Everything here depends on `request_context.model`, so it runs again for every attempt
@@ -3944,14 +4747,60 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         attempt never inherits preparation done for a different model.
 
         Returns the prepared request, whose model is wrapped by the capabilities'
-        [`get_wrapper_model`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_model], and the model the
-        `prepare_model_request` hooks picked, without those wrappers, which a further attempt starts from.
+        [`get_wrapper_model`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_model], the model the
+        `prepare_model_request` hooks picked, without those wrappers, which a further attempt starts from, and
+        what the `compact_history` hooks did for this attempt, which the caller commits or discards with it, and the
+        request as the `prepare_model_request` hooks left it, which a retry after a context overflow starts from. When
+        compacting failed, the rest of the preparation is skipped: the attempt fails with that error.
         """
         root_capability = ctx.deps.root_capability
         processed_context = await root_capability.prepare_model_request(run_context, request_context)
         _raise_if_output_submitted(ctx)
         # Like the before-chain, a hook may return a copy: keep the object outer wrappers hold.
         attempt_model = processed_context.model
+        request_context.model = attempt_model
+        request_context.messages = list(processed_context.messages)
+        request_context._hooked_messages = list(request_context.messages)  # pyright: ignore[reportPrivateUsage]
+        request_context.model_settings = processed_context.model_settings or None
+        request_context.model_request_parameters = processed_context.model_request_parameters
+        request_context.model_id = processed_context.model_id
+        prepared = _PreparedAttempt.capture(request_context)
+
+        # After the whole `prepare_model_request` chain, so it's for the model serving this attempt, after a sticky
+        # or pinned redirect and as durability left it, and before the batch wrapper and token counting. The caller
+        # resolved that model's instructions and settings first (`_prepare_for_attempt_model`), so the conversation
+        # request a handler compacts with is the one this model is sent.
+        # For this attempt's model already, in case compacting fails and an error hook recovers without sending it:
+        # `_prepare_attempt` replaces them with the wrapped model when it is sent.
+        self._serving_model = prepared.model
+        self._serving_model_id = prepared.model_id or prepared.model.model_id
+        self._serving_attempt = request_context.attempt
+        compaction = _AttemptCompaction()
+        await self._compact_attempt(ctx, run_context, request_context, prepared, compaction)
+        if ctx.deps.compaction_only and compaction.error is None:
+            # Nothing is sent, so the compaction is kept now. One that failed is the attempt's error, which the error
+            # hooks and fallback models act on as for any request, before the next attempt compacts again.
+            compaction.commit(ctx)
+            raise _Compacted
+        if compaction.error is None:
+            compaction.restore(request_context, prepared)
+            await self._prepare_attempt(ctx, run_context, request_context, prepared)
+        return request_context, attempt_model, compaction, prepared
+
+    async def _prepare_attempt(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        run_context: RunContext[DepsT],
+        request_context: ModelRequestContext,
+        prepared: _PreparedAttempt,
+    ) -> None:
+        """Prepare the attempt for sending: model wrappers, the model's message preparation and token counting.
+
+        `request_context` is the request as the `prepare_model_request` hooks left it, with its compaction applied;
+        `prepared` is the model they picked, before those wrappers.
+        """
+        root_capability = ctx.deps.root_capability
+
         # After `prepare_model_request`, so capability model wrappers apply to the model serving this attempt, including
         # one a hook moved the request to, like `ModelFallback`'s next candidate.
         wrappers: list[tuple[models.Model, models.Model]] = []
@@ -3962,24 +4811,20 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             wrappers.append((wrapper, model))
             return wrapper
 
-        request_context.model = attempt_model._with_serving_wrapper(wrap)  # pyright: ignore[reportPrivateUsage]
+        request_context.model = prepared.model._with_serving_wrapper(wrap)  # pyright: ignore[reportPrivateUsage]
         self._serving_model = request_context.model
-        self._serving_model_id = processed_context.model_id or attempt_model.model_id
+        self._serving_model_id = prepared.model_id or prepared.model.model_id
         # The wrapper is entered around each call it serves for this attempt, like a model passed to the agent is
         # around a run. One applied on this side of a durable unit only answers questions like `continuation_delay`,
         # and the unit enters the one that sends the request.
         request_context._serving_wrapper = next(  # pyright: ignore[reportPrivateUsage]
             (wrapped for wrapped in wrappers if wrapped[0] is request_context.model), None
         )
-        request_context.messages = list(processed_context.messages)
-        request_context._hooked_messages = list(request_context.messages)  # pyright: ignore[reportPrivateUsage]
-        request_context.model_settings = processed_context.model_settings or None
-        request_context.model_request_parameters = processed_context.model_request_parameters
-        request_context.model_id = processed_context.model_id
 
         model = request_context.model
         messages = request_context.messages
         model_settings = request_context.model_settings
+        self._inferred_output_params = _inferred_output_params(request_context.model_request_parameters)
         # Per attempt, since the default output mode a request keeps is that of the model serving it.
         model_request_parameters = models._with_framing_announcement(  # pyright: ignore[reportPrivateUsage]
             _keep_default_output_mode(ctx.state, model, model_settings, request_context.model_request_parameters),
@@ -3998,14 +4843,14 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             messages = _clean_message_history(list(messages), repair_last_response=True)
             model_request_parameters = _with_outgoing_reveal_state(model_request_parameters, messages)
             request_context.model_request_parameters = model_request_parameters
-            prepared = model.prepare_messages(messages, model_request_parameters)
+            adapted = model.prepare_messages(messages, model_request_parameters)
             # This pass folds a `ModelRequest` that `prepare_messages` inserted into the request ahead of
             # it, behind that request's `CachePoint`, so an inserted message isn't guaranteed to reach the
             # wire as a turn of its own. A rewrite that needs its own turn belongs in the adapter, where
             # the rendered position is known (see the carried reasoning in
             # `AnthropicModel._append_model_response_turns`).
             messages = (
-                _clean_message_history(prepared, repair_last_response=True) if prepared is not messages else prepared
+                _clean_message_history(adapted, repair_last_response=True) if adapted is not messages else adapted
             )
             request_context.messages = messages
 
@@ -4084,7 +4929,161 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
 
         self.last_request_context = request_context
 
-        return request_context, attempt_model
+    async def _compact_attempt(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        run_context: RunContext[DepsT],
+        request_context: ModelRequestContext,
+        prepared: _PreparedAttempt,
+        compaction: _AttemptCompaction,
+        *,
+        overflow: bool = False,
+    ) -> None:
+        """Run the `compact_history` hooks for this attempt, if compaction was requested, into `compaction`.
+
+        See [`RunContext.request_compaction`][pydantic_ai.tools.RunContext.request_compaction]. The events, the checks
+        on the result and its usage are core's, so they hold whichever capability compacted. With `overflow`, the
+        model rejected the attempt for exceeding its context window, so it's compacted whether or not that was
+        requested, with reason `'context_overflow'`.
+        """
+        requests = ctx.state.compaction_requests
+        pending = requests.requested
+        requested = (
+            RequestedCompaction(reason='context_overflow', focus=pending.focus if pending is not None else None)
+            if overflow
+            else pending
+        )
+        # A continuation completes a turn the provider already has, so it can't be sent a different history. That
+        # also covers a batch request waiting for its batch's result: it's a suspended response the step resumes.
+        if requested is None or resumed_response(prepared.messages) is not None:
+            return
+        if not ctx.deps.root_capability._handles_compact_history(run_context):  # pyright: ignore[reportPrivateUsage]
+            # Nothing could serve it, so no compaction starts: a start event would never be followed by an end.
+            # An overflow only gets here when a hook can run (see `_overflow_retry`), so this is a pending request.
+            assert pending is not None
+            requests.drop_unserved(pending)
+            return
+        # Made from the persistent history as this request shows it, without what only this request adds, so nothing
+        # request-only reaches the history through the compaction. See `CompactionView`.
+        view = CompactionView.of(ctx.state.message_history, prepared.messages)
+        history = view.history
+        # Before the batch wrapper is applied, so a compaction call is never batched: a pending compaction is
+        # nothing the history could hold. Under durable execution it's the model durability wrapped, which runs a
+        # compaction call as a durable model operation whose model isn't wrapped for serving either.
+        model = prepared.model
+        tokens_before = _latest_context_tokens(history)
+        start = _messages.CompactionStartEvent(
+            reason=requested.reason,
+            focus=requested.focus,
+            model_name=model.model_name,
+            provider_name=model.system,
+            messages_before=len(history),
+            tokens_before=tokens_before,
+        )
+        await run_context._publish_event(start)  # pyright: ignore[reportPrivateUsage]
+        if start.cancelled:
+            if not overflow:
+                requests.settle(requested)
+            return
+
+        compaction.requested = pending
+        request = CompactionRequest(
+            reason=requested.reason,
+            focus=requested.focus,
+            messages=list(view.messages),
+            conversation_request=CompactionModelRequest(
+                model=model, settings=prepared.model_settings, parameters=prepared.model_request_parameters
+            ),
+        )
+        try:
+            result = await ctx.deps.root_capability.compact_history(run_context, request)
+        except exceptions.ModelAPIError as error:
+            # A failed attempt, like an error from the model it's for, so `ModelFallback` can move on to another one.
+            compaction.error = error
+            return
+        if result is None:
+            return
+        kept_from = _check_compaction_result(result, view.messages)
+        committed, committed_kept_from = _keep_capability_loads(
+            run_context, history, view.committed(result.messages, kept_from), kept_from
+        )
+        sent, _ = _keep_capability_loads(run_context, view.view, view.sent(result.messages, kept_from), kept_from)
+        holder = next(message for message in result.messages if result.part in message.parts)
+        if isinstance(holder, _messages.ModelResponse) and all(
+            isinstance(part, _messages.CompactionPart) for part in holder.parts
+        ):
+            # A response that is only a compaction leaves behind just its summary, not the history it was given, so
+            # its context size is the summary's: a size trigger reading it doesn't fire again straight away.
+            mark_context_input_tokens(holder, 0)
+        compaction.result = result
+        compaction.committed = committed
+        compaction.sent = sent
+        # Where the part is in what's committed: the end event reports it before the commit, which writes this history
+        # at the start of the run's, so the position holds after it too.
+        position = _part_position(committed, result.part)
+        compaction.record = record = _messages.CompactionRecord(
+            part=result.part,
+            handler=result.handler,
+            reason=requested.reason,
+            model_name=model.model_name,
+            provider_name=model.system,
+            messages_before=len(history),
+            messages_after=len(committed),
+            kept_from=committed_kept_from,
+            part_message_index=position.message_index,
+            part_index=position.part_index,
+            replaced=history,
+            metadata=result.metadata,
+        )
+        # Committed at the provider boundary, like a response: billed whether or not the attempt is accepted.
+        compaction.billed = _messages.ModelResponse(
+            parts=[result.part],
+            usage=result.usage,
+            model_name=model.model_name,
+            provider_name=model.system,
+            provider_url=model.base_url,
+            timestamp=_compaction_timestamp(holder, self.request),
+        )
+        self._record_response_usage(ctx, compaction.billed, request_context=request_context)
+        # Before the request is sent, like the check a later attempt gets for an earlier one's rejected response.
+        ctx.deps.usage_limits.check_tokens(ctx.state.usage)
+        ctx.deps.usage_limits.check_cost(ctx.state.usage, warn_if_cost_unavailable=False)
+        await run_context._publish_event(  # pyright: ignore[reportPrivateUsage]
+            _messages.CompactionEndEvent(
+                # The same object `AgentRunResult.compactions` lists once the attempt is kept.
+                record=record,
+                tokens_before=tokens_before,
+                summary_tokens=result.usage.output_tokens or None,
+                usage=result.usage,
+            )
+        )
+
+    async def _retry_overflow(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        run_context: RunContext[DepsT],
+        request_context: ModelRequestContext,
+        prepared: _PreparedAttempt,
+        compaction: _AttemptCompaction,
+        overflow: exceptions.ModelContextWindowExceededError,
+    ) -> bool:
+        """Compact an attempt the model rejected for exceeding its context window, to send it to the same model again.
+
+        The attempt's own compaction, if any, is discarded for the new one. Returns whether there's a compacted
+        request to send; when no capability compacted, the attempt is left as it was, to fail with the overflow. When
+        compacting failed, that's noted on the overflow, which is still what the attempt failed with.
+        """
+        retry = _AttemptCompaction()
+        await self._compact_attempt(ctx, run_context, request_context, prepared, retry, overflow=True)
+        if retry.result is None:
+            if retry.error is not None:
+                overflow.add_note(f'Compacting the request to retry it failed: {retry.error!r}')
+            return False
+        compaction.discard(request_context)
+        compaction.take(retry)
+        compaction.restore(request_context, prepared)
+        await self._prepare_attempt(ctx, run_context, request_context, prepared)
+        return True
 
     async def _open_stream(
         self,
@@ -4108,21 +5107,13 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         that produced it, the instant the request was issued, and the attempts this loop moved on from.
         """
         failed = _FailedAttempts()
+        attempt: _StreamAttempt | None = None
         while True:
-            baseline.restore(request_context)
-            await baseline.resolve_native_tools(run_context, request_context)
-            await self._prepare_for_attempt_model(ctx, run_context, request_context, baseline)
-            try:
-                request_context, attempt_model = await self._prepare_attempt(ctx, run_context, request_context)
-            except exceptions.RetryModelRequest as retry:
-                # A `prepare_model_request` hook asked for another model before this attempt was sent.
-                await self._start_next_attempt(ctx, request_context, retry)
+            if (
+                attempt := await self._next_stream_attempt(ctx, run_context, request_context, baseline, failed, attempt)
+            ) is None:
                 continue
-            except exceptions.FallbackExceptionGroup as unrecovered:
-                # A hook found no model left to attempt before this attempt was sent.
-                failed.list_on(unrecovered)
-                self._raise_usage_limit_exceeded(ctx, unrecovered)
-                raise
+            attempt_model, compaction = attempt.model, attempt.compaction
             # After the before-chain and `prepare_model_request`, so the check applies to the model
             # actually being called (a hook or an earlier attempt may have swapped it).
             _ensure_model_supports_streaming(request_context.model)
@@ -4135,6 +5126,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             attempt_stack = AsyncExitStack()
             opened: _ContinuationStreamedResponse | None = None
             try:
+                compaction.raise_error()
                 # `model_request_stream` stitches the (possibly suspended → complete) segments
                 # into one continuous stream, so the whole chain is presented as a single
                 # `AgentStream` and the model-request hooks wrap it once.
@@ -4148,9 +5140,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                     )
                 )
                 opened = sr
-                if ctx.deps.root_capability._handles_model_request_error(run_context, request_context):  # pyright: ignore[reportPrivateUsage]
-                    # Only worth opening early when a hook can act on a failure to open: otherwise the
-                    # stream keeps opening lazily, once the consumer starts iterating it.
+                if attempt.retry_overflow is not None or self._recovers_failure_to_open(
+                    ctx, run_context, request_context
+                ):
+                    # Only worth opening early when a failure to open can be acted on (a hook, a switch to Tool
+                    # Output, or compacting a context overflow to send it again): otherwise the stream keeps opening
+                    # lazily, once the consumer starts iterating it.
                     outcome: asyncio.Future[Exception | None] = asyncio.get_running_loop().create_future()
                     handoff.offers.put_nowait(_StreamOffer(sr, outcome))
                     if (error := await outcome) is not None:
@@ -4160,17 +5155,20 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 _record_carried_attempts(ctx, request_context, e)
                 # A stream the consumer stopped while it was primed is committed by the consuming task, billed usage
                 # included, so only a failure records it here.
-                if isinstance(e, Exception) and opened is not None and (partial := opened.get()).usage.has_values():
-                    # Priming got past a segment the provider billed, like a suspended one, before the stream failed.
-                    self._record_response_usage(ctx, partial, request_context=request_context)
+                billed = self._record_primed_usage(ctx, request_context, e, opened)
                 # Cancellation and control flow aren't failures to open for the error hooks to handle.
                 if not isinstance(e, Exception) or isinstance(e, (exceptions.ModelRetry, exceptions.RetryModelRequest)):
+                    compaction.discard(request_context)
                     raise
+                # Before the error hooks see it, as for a request that isn't streamed.
+                if await attempt.resend_overflowed(e, billed=billed):
+                    continue
                 try:
                     recovered = await self._recover_model_request_error(
                         ctx, run_context, request_context, e, failed, start
                     )
                 except exceptions.RetryModelRequest as retry:
+                    compaction.discard(request_context)
                     # The next attempt is wrapped afresh, for whichever model serves it.
                     request_context.model = attempt_model
                     request_context._serving_wrapper = None  # pyright: ignore[reportPrivateUsage]
@@ -4178,6 +5176,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                     await self._start_next_attempt(ctx, request_context, retry)
                     continue
                 except Exception as error:
+                    compaction.discard(request_context)
                     handoff.open_error = error
                     raise
                 # A hook recovered the failure with a complete response; replay it as a stream so the
@@ -4188,10 +5187,80 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                     replay_events=True,
                 )
                 failed.log.attach_to_stream(replay)
+                self._attempt_start = start
+                compaction.commit(ctx)
                 return replay, request_context, request_start, failed.log.attempts
             stream_stack.push_async_exit(attempt_stack)
             failed.log.attach_to_stream(sr)
+            self._attempt_start = start
+            # Handed over to the consumer, so this is the attempt that answers the request.
+            compaction.commit(ctx)
             return sr, request_context, request_start, failed.log.attempts
+
+    async def _next_stream_attempt(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        run_context: RunContext[DepsT],
+        request_context: ModelRequestContext,
+        baseline: _AttemptBaseline,
+        failed: _FailedAttempts,
+        previous: _StreamAttempt | None,
+    ) -> _StreamAttempt | None:
+        """Prepare the next attempt at opening the stream, or `None` when a hook moved on before it was sent.
+
+        After a context overflow was compacted, the next attempt is `previous`, sent to the same model again.
+        """
+        if previous is not None and previous.resend:
+            previous.resend = False
+            return previous
+        baseline.restore(request_context)
+        await baseline.resolve_native_tools(run_context, request_context)
+        await self._prepare_for_attempt_model(ctx, run_context, request_context, baseline)
+        try:
+            _, attempt_model, compaction, prepared = await self._prepare_and_compact_attempt(
+                ctx, run_context, request_context
+            )
+        except exceptions.RetryModelRequest as retry:
+            # A `prepare_model_request` hook asked for another model before this attempt was sent.
+            await self._start_next_attempt(ctx, request_context, retry)
+            return None
+        except exceptions.FallbackExceptionGroup as unrecovered:
+            # A hook found no model left to attempt before this attempt was sent.
+            failed.list_on(unrecovered)
+            self._raise_usage_limit_exceeded(ctx, unrecovered)
+            raise
+        return _StreamAttempt(
+            attempt_model, compaction, self._overflow_retry(ctx, run_context, request_context, prepared, compaction)
+        )
+
+    def _record_primed_usage(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        request_context: ModelRequestContext,
+        error: BaseException,
+        opened: _ContinuationStreamedResponse | None,
+    ) -> bool:
+        """Count what priming a stream that then failed was billed for, and return whether it was billed anything."""
+        if (
+            not isinstance(error, Exception)
+            or opened is None
+            or not (partial_response := opened.get()).usage.has_values()
+        ):
+            return False
+        # Priming got past a segment the provider billed, like a suspended one, before the stream failed.
+        self._record_response_usage(ctx, partial_response, request_context=request_context)
+        return True
+
+    def _recovers_failure_to_open(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        run_context: RunContext[DepsT],
+        request_context: ModelRequestContext,
+    ) -> bool:
+        """Whether a hook, or a switch to Tool Output (see `_switch_to_tool_output`), can act on a failure to open."""
+        return ctx.deps.root_capability._handles_model_request_error(  # pyright: ignore[reportPrivateUsage]
+            run_context, request_context
+        ) or _can_switch_to_tool_output(request_context, self._inferred_output_params)
 
     async def _start_next_attempt(
         self,
@@ -4219,6 +5288,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # next request step, matching `FallbackModel`, rather than sticking to whichever
             # candidate happened to serve this one.
             request_context.model_id = model_id
+            request_context._model_id_resolved_to = model if model_id is not None else None  # pyright: ignore[reportPrivateUsage]
 
         request_context.attempt += 1
 
@@ -4262,15 +5332,16 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         pending: tuple[ModelRequestContext, _messages.ModelResponse] | None,
         *,
         record_usage: bool,
+        attempt: int,
         described: Sequence[_messages.ModelRequestAttempt] = (),
-    ) -> CallToolsNode[DepsT, NodeRunEndT] | ModelRequestNode[DepsT, NodeRunEndT]:
+    ) -> CallToolsNode[DepsT, NodeRunEndT] | ModelRequestNode[DepsT, NodeRunEndT] | SetFinalResult[DepsT, NodeRunEndT]:
         """`_finish_handling`, then settle the pending response the request returned, if any, with `response`.
 
         A pending response the hooks accepted is only settled once the run ends, as the run may still end another way.
         """
         try:
             next_node = await self._finish_handling(
-                ctx, response, accounted_responses, record_usage=record_usage, described=described
+                ctx, response, accounted_responses, record_usage=record_usage, attempt=attempt, described=described
             )
         except BaseException:
             # A usage limit the response crossed stops the run, so nothing will collect it.
@@ -4291,8 +5362,14 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         accounted_responses: Sequence[_messages.ModelResponse],
         *,
         record_usage: bool,
+        attempt: int,
         described: Sequence[_messages.ModelRequestAttempt] = (),
-    ) -> CallToolsNode[DepsT, NodeRunEndT] | ModelRequestNode[DepsT, NodeRunEndT]:
+    ) -> CallToolsNode[DepsT, NodeRunEndT] | ModelRequestNode[DepsT, NodeRunEndT] | SetFinalResult[DepsT, NodeRunEndT]:
+        """Commit `response`, produced by attempt `attempt` at this step, and hand it to the node that acts on it."""
+        if ctx.deps.compaction_only:
+            # A response, as a hook answered the request itself or recovered from a failed compaction: in a
+            # `compact_history` run, nothing compacted, and the response is discarded rather than acted on.
+            return self._end_after_compaction(ctx)
         assert self.last_request_context is not None
         # A response a capability supplied, or one a hook replaced, has unstamped calls; the model's own are stamped.
         response = _stamp_ui_visibility(response, self.last_request_context.model_request_parameters)
@@ -4317,11 +5394,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # Set the `_result` attribute since we can't use `return` in an async iterator
         self._result = CallToolsNode(response)
         self._result._serving_model = self._serving_model  # pyright: ignore[reportPrivateUsage]
+        self._result._attempt = attempt  # pyright: ignore[reportPrivateUsage]
 
         return self._result
 
-    @staticmethod
     async def _recover_model_request_error(
+        self,
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
         run_context: RunContext[DepsT],
         request_context: ModelRequestContext,
@@ -4337,6 +5415,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             request_context._usage_response_ledger.attempts.extend(error.attempts)  # pyright: ignore[reportPrivateUsage]
         root_capability = ctx.deps.root_capability
         try:
+            if _switch_to_tool_output(ctx.state, request_context, self._inferred_output_params, error):
+                # Before the hooks, so `ModelFallback` only moves on once the same model also failed in Tool Output.
+                raise exceptions.RetryModelRequest()
             if not root_capability._handles_model_request_error(run_context, request_context):  # pyright: ignore[reportPrivateUsage]
                 raise error
             # Before `after_model_request` and the streamed replay, as `Model.request()`'s own response is stamped.
@@ -4410,11 +5491,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         them only describes it.
         """
         fill_response_cost(response)
-        billed = response
+        billed = _without_described(
+            response if request_context is None else _billed_by_request(response, request_context.messages), described
+        )
         if request_context is not None:
-            billed = _billed_by_request(response, request_context.messages)
             request_context._usage_response_ledger.responses.append(billed)  # pyright: ignore[reportPrivateUsage]
-        _record_billed_usage(ctx.state.usage, billed, described=described)
+        _record_billed_usage(ctx.state.usage, billed)
 
     @staticmethod
     def _enforce_usage_limits(
@@ -4435,6 +5517,99 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             for response in responses:
                 ctx.deps.usage_limits.check_per_request_input_tokens(context_input_tokens(response))
 
+    async def _stream_rejection(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        streamed: _messages.ModelResponse,
+        cut_short: bool,
+        attempt: int,
+        *,
+        stream_done: anyio.Event,
+        handler: _HandlerVerdict,
+        wrap: ScopedTask[_messages.ModelResponse],
+    ) -> _messages.ModelResponseRejectedEvent | None:
+        """The hooks' verdict on the streamed response, once the model stream has finished or been abandoned.
+
+        Reported as a rejection when they ask the model again with `ModelRetry`, or when `wrap_model_request`
+        cut the stream short to answer with a response of its own. Only reports the verdict: the stream's
+        teardown acts on it, raising any other error, once the consumer is done with the stream.
+        """
+        if not cut_short:
+            if not ctx.deps.root_capability._has_after_model_request:  # pyright: ignore[reportPrivateUsage]
+                # Nothing can reject the response inside the handler, so it finishes once the consumer leaves the
+                # stream, as it always has. A retry `wrap_model_request` decides on is reported from there.
+                return None
+            # The consumer has seen the whole response, so let the handler finish as it would once the consumer
+            # leaves the stream, and `after_model_request` pass its verdict before the stream ends. The rest of
+            # `wrap_model_request` is only waited for when the handler asked the model again: a wrapper can still
+            # be busy otherwise, like a parallel input guardrail, and its verdict is acted on once the consumer
+            # is done with the stream.
+            stream_done.set()
+            await handler.finished.wait()
+            if not handler.retried:
+                return None
+        elif not streamed.parts:
+            # Cut short before the model produced anything, so the consumer has nothing to set apart.
+            return None
+        try:
+            # Shielded so a cancelled consumer leaves `wrap.task` to the stream teardown.
+            await asyncio.shield(wrap.task)
+        except exceptions.ModelRetry as e:
+            return self._reject_with_retry(ctx, streamed, e, attempt=attempt)
+        except Exception:
+            # On a cut-short stream, only a skip gets here, which replaces the response as a returned response
+            # does: any other error was already raised to the consumer by the replacement. On a finished stream,
+            # it's an error `wrap_model_request` raised instead of the handler's retry, which the teardown raises.
+            pass
+        if not cut_short:
+            # `wrap_model_request` recovered from the handler's retry.
+            return None
+        assert self._serving_model is not None and self._attempt_start is not None
+        # `kind` keeps its default, `'fallback'`: a replacement is not another attempt at the same model.
+        reason = failed_attempt(
+            self._serving_model, streamed, start=self._attempt_start, duration=self._attempt_start.elapsed()
+        )
+        return _rejected_response_event(ctx, streamed, reason, attempt=attempt)
+
+    def _reject_with_retry(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        response: _messages.ModelResponse,
+        error: exceptions.ModelRetry,
+        *,
+        attempt: int,
+    ) -> _messages.ModelResponseRejectedEvent:
+        """Reject `response`, streamed by attempt `attempt`, for `error`, returning the event that reports it.
+
+        Stamps the feedback the retry will send, and remembers it so `_build_retry_node` sends that same part.
+        """
+        feedback = _messages.RetryFeedbackPart(content=error.message, retry=_messages.RetryInfo(cause='model_retry'))
+        ctx.state.stamp_output_retry(ctx.deps.max_output_retries, feedback)
+        self._rejection_feedback = (error, feedback)
+        return _rejected_response_event(ctx, response, feedback, attempt=attempt)
+
+    def _report_late_rejection(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        response: _messages.ModelResponse,
+        error: exceptions.ModelRetry,
+        *,
+        attempt: int,
+    ) -> None:
+        """Report that `response`, streamed by attempt `attempt`, was rejected for `error`, unless the stream reported it already.
+
+        That's a rejection decided after the stream ended, by `wrap_model_request` or after the consumer left
+        the stream early. It's buffered so it reaches the consumer ahead of the retry's events.
+        """
+        if self._reported_feedback(error) is None:
+            ctx.state.event_stream_buffer.append(self._reject_with_retry(ctx, response, error, attempt=attempt))
+
+    def _reported_feedback(self, error: exceptions.ModelRetry) -> _messages.RetryFeedbackPart | None:
+        """The feedback the stream reported the response's rejection for `error` with, which the retry then sends."""
+        if self._rejection_feedback is not None and self._rejection_feedback[0] is error:
+            return self._rejection_feedback[1]
+        return None
+
     def _end_with_submitted_output(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     ) -> SetFinalResult[DepsT, NodeRunEndT]:
@@ -4442,6 +5617,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
 
         The request stays in history, so the tool returns it carries still answer their calls.
         """
+        if ctx.deps.compaction_only:
+            # A `compact_history` run has no output, so the submission ends it as a hook declining would.
+            return self._end_after_compaction(ctx)
         submission = ctx.deps.run_submission
         assert submission is not None and submission.status == 'accepted'
         # No response will answer this step's request-scoped prompts.
@@ -4449,18 +5627,51 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         self._result = SetFinalResult(result.FinalResult(cast(NodeRunEndT, submission.output)))
         return self._result
 
+    def _end_after_compaction(
+        self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
+    ) -> SetFinalResult[DepsT, NodeRunEndT]:
+        """End a `compact_history` run after its compaction step, without an output.
+
+        A `compact_history` run never continues the conversation, so its step ends the run however it ends: after
+        compacting, by raising `_Compacted` from the attempt, or any other way before that, like a hook answering the
+        request itself, asking for a retry or submitting an output, as when nothing compacts.
+
+        The run's history is the compacted one, or the one it was given when nothing compacted it: the request the run
+        added to compact it with is removed, as no response will answer it.
+        """
+        history = ctx.state.message_history
+        if (added := ctx.deps.added_compaction_request) is not None:
+            # By identity: a compaction keeps what it doesn't summarize as it was. It can have summarized the request
+            # away, when a hook queued a message after it, which is then the request being answered.
+            removed_at = next((index for index, message in enumerate(history) if message is added), None)
+            if removed_at is not None:
+                del history[removed_at]
+                ctx.state.appended_messages.replace(added, None)
+                ctx.deps.new_message_index = min(ctx.deps.new_message_index, len(history))
+            # The run ends right after its compaction step, so there's at most the one compaction it kept.
+            for record in ctx.state.compactions:
+                _drop_added_request(record, added, removed_at)
+        _drop_unanswered_request_scoped_prompts(ctx.state)
+        self._result = SetFinalResult(result.FinalResult(cast(NodeRunEndT, None)))
+        return self._result
+
     async def _build_retry_node(
         self,
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
         error: exceptions.ModelRetry,
-    ) -> ModelRequestNode[DepsT, NodeRunEndT]:
+    ) -> ModelRequestNode[DepsT, NodeRunEndT] | SetFinalResult[DepsT, NodeRunEndT]:
         """Build a retry ModelRequestNode from a ModelRetry exception.
 
         Increments the retry counter and creates a new request with a `RetryFeedbackPart`.
         """
+        if ctx.deps.compaction_only:
+            # A retry would make another request step, with the feedback in the history.
+            return self._end_after_compaction(ctx)
         self._emit_capability_load_records(ctx)
         _discard_output_submitted_during_step(ctx)
-        m = _messages.RetryFeedbackPart(content=error.message, retry=_messages.RetryInfo(cause='model_retry'))
+        m = self._reported_feedback(error) or _messages.RetryFeedbackPart(
+            content=error.message, retry=_messages.RetryInfo(cause='model_retry')
+        )
         ctx.state.consume_output_retry(ctx.deps.max_output_retries, error=error, feedback=m)
         # A retry without a response gives up on this step, so its request-scoped parts go with it. When the
         # response was kept in history it answers them, and this is a no-op.
@@ -4503,6 +5714,9 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
     _stream_error: BaseException | None = field(default=None, init=False, repr=False)
     _serving_model: models.Model | None = field(default=None, init=False, repr=False)
     """The model the attempt that produced `model_response` was sent to, when this run made that attempt."""
+    _attempt: int = field(default=1, init=False, repr=False)
+    """Which attempt at its request step produced `model_response`, as `ModelResponseOrigin.attempt` counts it, when
+    this run made that attempt."""
 
     async def run(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
@@ -4523,6 +5737,13 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     ) -> AsyncGenerator[AsyncIterator[_messages.AgentStreamEvent]]:
         """Process the model response and yield events for the start and end of each function tool call."""
+        if ctx.deps.compaction_only:
+            # A `compact_history` run's only step is a model request step, which ends the run. A node hook that
+            # replaced it with this one would have it run tools, which a compaction must never do.
+            raise exceptions.UserError(
+                'A `compact_history()` run reached tool execution, as a node hook replaced its model request step: '
+                'it can only compact the history.'
+            )
         stream = self._wrapped_stream(ctx)
         try:
             yield stream
@@ -4634,6 +5855,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
                             ctx, result.FinalResult(cast(NodeRunEndT, result_data)), []
                         )
                     except ToolRetryError as e:
+                        yield self._reject_response(ctx, e)
                         ctx.state.consume_output_retry(ctx.deps.max_output_retries, error=e, feedback=e.tool_retry)
                         self._next_node = ModelRequestNode[DepsT, NodeRunEndT](
                             _messages.ModelRequest(parts=[e.tool_retry])
@@ -4743,6 +5965,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
                 _raise_if_cut_off_output(
                     self.model_response, e, output_schema=output_schema, max_tokens=ctx.state.last_max_tokens
                 )
+                yield self._reject_response(ctx, e)
                 ctx.state.consume_output_retry(ctx.deps.max_output_retries, error=e, feedback=e.tool_retry)
                 self._next_node = ModelRequestNode[DepsT, NodeRunEndT](_messages.ModelRequest(parts=[e.tool_retry]))
 
@@ -4760,6 +5983,22 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             self._stream_error = e
             ctx.deps.failed_tool_nodes[id(self)] = self
             raise
+
+    def _reject_response(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        error: ToolRetryError,
+    ) -> _messages.ModelResponseRejectedEvent:
+        """Reject a response with no usable output for `error`, returning the event that reports it.
+
+        Stamps the feedback the retry will send. The rejection is reported ahead of the retry, so also when the
+        retry budget is used up, before the run fails with that error.
+        """
+        feedback = error.tool_retry
+        # A retry that answers no tool call always travels as feedback.
+        assert isinstance(feedback, _messages.RetryFeedbackPart)
+        ctx.state.stamp_output_retry(ctx.deps.max_output_retries, feedback)
+        return _rejected_response_event(ctx, self.model_response, feedback, attempt=self._attempt)
 
     def _events_for_response(
         self,
@@ -5182,6 +6421,7 @@ def build_run_context(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT
         loaded_capability_ids=ctx.deps.loaded_capability_ids,
         discovered_tool_names=ctx.deps.discovered_tool_names,
         pending_messages=ctx.state.pending_messages,
+        _compaction_requests=ctx.state.compaction_requests,
         _cancellation=ctx.deps.cancellation,
         _durable_operations=ctx.deps.durable_operations,
         _run_capabilities_by_id=ctx.deps.run_capabilities_by_id,
@@ -5196,7 +6436,7 @@ def build_run_context(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT
     validation_context = build_validation_context(ctx.deps.validation_context, run_context)
     # Only `validation_context` may be passed to `replace`: it shallow-copies, preserving the shared
     # identity of the mutable members passed by reference above — `loaded_capability_ids`,
-    # `discovered_tool_names`, `pending_messages`, `_cancellation`, `_event_stream_buffer`,
+    # `discovered_tool_names`, `pending_messages`, `_compaction_requests`, `_cancellation`, `_event_stream_buffer`,
     # `_mcp_tool_defs_cache`, `_appended_messages`, `_durable_operations`, `_run_capabilities_by_id` (see the
     # invariant on `GraphAgentDeps.loaded_capability_ids`). Never add any of them as a `replace` kwarg — forking
     # the object would silently break in-step capability loads / tool reveals / message enqueues /
@@ -6073,7 +7313,9 @@ def _build_agent_graph(
 def _apply_tool_defs_to_call_parts(
     response: _messages.ModelResponse, model_request_parameters: models.ModelRequestParameters
 ) -> _messages.ModelResponse:
-    """Stamp each `ToolCallPart` with its tool's `ui_visibility`, and promote a base one to its typed subclass.
+    """Stamp each `ToolCallPart` with its tool's `ui_visibility` and kind, and promote a base one to its typed subclass.
+
+    A function tool's kind is its `ToolDefinition.tool_kind`; an output tool's is `'output'`.
 
     Lives here rather than in each model adapter so adapter authors emit base
     `ToolCallPart`s freely and the framework owns the typed-identity translation. Streaming
@@ -6082,9 +7324,7 @@ def _apply_tool_defs_to_call_parts(
     the same typed end state — `isinstance(part, ToolSearchCallPart)` is true from the
     moment the call is emitted by the model.
     """
-    tool_kind_by_name: dict[str, _messages.ToolPartKind] = {
-        td.name: td.tool_kind for td in model_request_parameters.function_tools if td.tool_kind
-    }
+    tool_kind_by_name = tool_part_kinds(model_request_parameters)
     return _stamp_and_type_call_parts(response, tool_kind_by_name, ui_visibility_stamps(model_request_parameters))
 
 
@@ -6093,10 +7333,13 @@ def _stamp_ui_visibility(
 ) -> _messages.ModelResponse:
     """Stamp each `ToolCallPart` of a response a capability supplied instead of `Model.request()` with its tool's `ui_visibility`.
 
-    Only the stamp is written: those calls keep the typing they came with, as execution types each call from its tool
-    (`ToolManager._with_tool_kind_and_visibility`).
+    Function tool calls keep the typing they came with, as execution types each call from its tool
+    (`ToolManager._with_tool_kind_and_visibility`). An output tool call gets the `'output'` kind here: it has no typed
+    subclass and its definition declares no kind, so execution can't give it one, and its return copies it from the call.
     """
-    return _stamp_and_type_call_parts(response, {}, ui_visibility_stamps(model_request_parameters))
+    return _stamp_and_type_call_parts(
+        response, output_tool_part_kinds(model_request_parameters), ui_visibility_stamps(model_request_parameters)
+    )
 
 
 def _stamp_and_type_call_parts(
@@ -6207,11 +7450,13 @@ def _first_new_message_index(
        in-place rebuild that changes the request's fields (e.g. system-prompt reinjection),
        which defeats both matches above.
 
-    Falling back to the first message carrying the current `run_id` is the last resort. Note the
-    layers cover different *single* mutations: a rebuild that also shifts the request's position
-    by adding/removing messages after it on the same step defeats all three, and detection falls
-    back to `run_id` (which includes the resumed request); this is rarer than any layer's own
-    blind spot and no built-in capability triggers it.
+    Falling back to the first message carrying the current `run_id` is the last resort. The resuming
+    step then tracks the request it located, so a rebuild on that step leaves identity matching
+    working on later steps. Note the layers cover different *single* mutations: a rebuild on the
+    same step as messages are added or removed after the request defeats all three, and the boundary
+    lands off the request. `ReinjectSystemPrompt(replace_existing=True)` rebuilds the history's first
+    request on every step, so when that is the resumed request, a history processor that adds or
+    removes a message after it triggers this: https://github.com/pydantic/pydantic-ai/issues/15205.
     """
     if resumed_request is not None:
         for index, message in enumerate(messages):
