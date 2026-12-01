@@ -20,7 +20,7 @@ When there is no clear exploitation path, we harden the code as a bug instead, e
 - denial of service and resource exhaustion;
 - your own secrets or content appearing in your own traces or logs;
 - an address, range, or encoding that an existing block list does not cover yet;
-- gaps in browser egress policies beyond the default private-address block, which are defense in depth;
+- browser traffic that an egress policy's documentation says it doesn't cover, such as DNS rebinding;
 - prompt injection, including text that imitates the application's instructions or a chat-template turn, that gets past none of the controls above;
 - reports that need the attacker to already hold a secret, such as an unguessable identifier;
 - reports that need a secure default turned off, or a configuration the documentation advises against.
