@@ -18,6 +18,7 @@ from pydantic_ai_harness.experimental.acp._client_toolsets import (
 from pydantic_ai_harness.experimental.acp._permission import ToolCallPermission, default_permission_scope
 from pydantic_ai_harness.experimental.acp._presentation import (
     ToolCallPresentation,
+    ToolCallPresenter,
     chain_presenters,
     default_coding_presenter,
 )
@@ -39,6 +40,7 @@ __all__ = [
     'StoredSession',
     'ToolCallPermission',
     'ToolCallPresentation',
+    'ToolCallPresenter',
     'acp_filesystem',
     'acp_terminal',
     'chain_presenters',

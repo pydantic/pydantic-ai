@@ -17,12 +17,23 @@ import pytest
 from acp import schema
 from inline_snapshot import snapshot
 
-from pydantic_ai.messages import ModelMessage, ToolReturnPart
-from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai.usage import UsageLimits
+from pydantic_ai.messages import ModelMessage, ToolCallPart, ToolReturnPart
+from pydantic_ai.models.function import (
+    AgentInfo,
+    DeltaThinkingCalls,
+    DeltaThinkingPart,
+    DeltaToolCall,
+    DeltaToolCalls,
+    FunctionModel,
+)
+from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai_harness.experimental.acp import ToolCallPresentation
 from pydantic_ai_pax.cli import acp as pax_acp, login as pax_login
 from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, PaxACPAgent, open_acp_agent
+from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.context_window import ContextWindowModel
+from pydantic_ai_pax.plugins import ACPSurface, Plugin, PluginHost, load_plugin
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
@@ -456,3 +467,254 @@ async def test_pax_acp_passes_the_registry_auth_check_over_stdio(tmp_path: Path)
         }
     ]
     assert session['sessionId'] == IsStr()
+
+
+def test_plugin_get_acp_surface_default_and_override() -> None:
+    from io import StringIO
+
+    from rich.console import Console
+
+    class PlainPlugin(Plugin):
+        pass
+
+    surface = ACPSurface(models=('openai:gpt-5.2',))
+
+    class SurfacePlugin(Plugin):
+        def get_acp_surface(self) -> ACPSurface | None:
+            return surface
+
+    host = PluginHost(name='test', console=Console(file=StringIO()), settings={})
+    assert load_plugin(PlainPlugin, host).acp_surface is None
+    assert load_plugin(SurfacePlugin, host).acp_surface is surface
+
+
+async def test_acp_settings_configure_capabilities_models_and_approval(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set('acp.approval', 'full')
+    store.set('acp.prompt.image', True)
+    store.set('acp.prompt.audio', True)
+    store.set('acp.prompt.embedded_context', True)
+    store.set('acp.models', 'saved')
+    store.set('acp.connect_client_mcp_servers', True)
+    store.add_model(name='anthropic:claude-sonnet-4-6')
+
+    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            init = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+
+    assert init.agent_capabilities is not None
+    assert init.agent_capabilities.prompt_capabilities == schema.PromptCapabilities(
+        image=True, audio=True, embedded_context=True
+    )
+    assert init.agent_capabilities.mcp_capabilities == schema.McpCapabilities(http=True, sse=True)
+    assert session.config_options is not None
+    assert len(session.config_options) == 1
+    model_option = session.config_options[0]
+    assert isinstance(model_option, schema.SessionConfigOptionSelect)
+    assert [opt.value for opt in model_option.options] == ['test', 'anthropic:claude-sonnet-4-6']
+
+    # Verify `acp.approval='full'` runs tools without asking permission.
+    store.set('acp.models', 'none')
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if (answer := _answered(messages)) is not None:
+            yield f'done: {answer.strip()}'
+            return
+        yield {0: DeltaToolCall(name='shell', json_args=json.dumps({'command': 'echo ok'}), tool_call_id='c1')}
+
+    model = FunctionModel(stream_function=stream)
+    async with open_acp_agent(workspace=tmp_path, model=model, store=store, usage_limits=UsageLimits()) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+            response = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('run')])
+
+    assert response.stop_reason == 'end_turn'
+    assert client.asked == []
+    assert 'done: ok' in client.text()
+
+
+def test_connect_mcp_servers_builds_toolsets_and_reports_unsupported(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    servers = [
+        schema.McpServerStdio(
+            name='local',
+            command='echo',
+            args=['hi'],
+            env=[schema.EnvVariable(name='FOO', value='bar')],
+        ),
+        schema.HttpMcpServer(
+            type='http',
+            name='remote-http',
+            url='https://example.com/mcp',
+            headers=[schema.HttpHeader(name='Authorization', value='Bearer x')],
+        ),
+        schema.SseMcpServer(
+            type='sse',
+            name='remote-sse',
+            url='https://example.com/sse',
+            headers=[],
+        ),
+        schema.AcpMcpServer(type='acp', name='acp-native', id='acp-1'),
+    ]
+    toolsets = pax_acp._connect_mcp_servers(servers, tmp_path)  # pyright: ignore[reportPrivateUsage]
+    assert [t.id for t in toolsets] == ['local', 'remote-http', 'remote-sse']
+    assert 'Unsupported client MCP server transport: acp-native.' in capsys.readouterr().err
+
+
+async def test_acp_surface_composition_precedence_and_presenter_chaining(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    seen_usage: list[RunUsage] = []
+
+    def first_presenter(call: ToolCallPart) -> ToolCallPresentation | None:
+        if call.tool_name == 'custom_tool':
+            return ToolCallPresentation(kind='search', title='First presenter')
+        return None
+
+    def second_presenter(call: ToolCallPart) -> ToolCallPresentation | None:
+        if call.tool_name == 'shell':
+            return ToolCallPresentation(kind='execute', title='Second presenter shell')
+        return None
+
+    def custom_usage(usage: RunUsage) -> schema.UsageUpdate:
+        seen_usage.append(usage)
+        return schema.UsageUpdate(session_update='usage_update', used=usage.input_tokens, size=128_000)
+
+    first = ACPSurface(
+        prompt_capabilities=schema.PromptCapabilities(image=True),
+        tool_presenter=first_presenter,
+        commands=(
+            Command(name='ping', description='Reply pong', handler=lambda args: f'pong {" ".join(args)}'.strip()),
+        ),
+        usage=custom_usage,
+    )
+    second = ACPSurface(
+        prompt_capabilities=schema.PromptCapabilities(audio=True),
+        tool_presenter=second_presenter,
+        commands=(Command(name='ignored', description='Ignored', handler=lambda _: 'no'),),
+        usage=lambda _: schema.UsageUpdate(session_update='usage_update', used=0, size=1),
+    )
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if (answer := _answered(messages)) is not None:
+            yield f'ran: {answer.strip()}'
+            return
+        yield {0: DeltaToolCall(name='shell', json_args=json.dumps({'command': 'echo hi'}), tool_call_id='s1')}
+
+    model = FunctionModel(stream_function=stream)
+    async with open_acp_agent(
+        workspace=tmp_path, model=model, store=store, usage_limits=UsageLimits(), surfaces=(first, second)
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+            init = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+            cmd_resp = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('/ping world')])
+            turn_resp = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('run shell')])
+
+    assert init.agent_capabilities is not None
+    # First non-None prompt_capabilities wins.
+    assert init.agent_capabilities.prompt_capabilities == schema.PromptCapabilities(image=True)
+    # First non-None commands wins, advertised via AvailableCommandsUpdate, and dispatched on /ping.
+    cmd_updates = [u for u in client.updates if isinstance(u, schema.AvailableCommandsUpdate)]
+    assert len(cmd_updates) == 1
+    assert [(c.name, c.description) for c in cmd_updates[0].available_commands] == [('ping', 'Reply pong')]
+    assert cmd_resp.stop_reason == 'end_turn'
+    assert 'pong world' in client.text()
+    # Second presenter chained after first and presented `shell`.
+    assert client.asked == ['Second presenter shell']
+    assert turn_resp.stop_reason == 'end_turn'
+    # First non-None usage wins.
+    usage_updates = [u for u in client.updates if isinstance(u, schema.UsageUpdate)]
+    assert len(usage_updates) == 1
+    assert usage_updates[0].size == 128_000
+    assert len(seen_usage) == 1
+
+    # First non-None `models` wins over later plugins and `acp.models`.
+    async with open_acp_agent(
+        workspace=tmp_path,
+        model='test',
+        store=store,
+        usage_limits=UsageLimits(),
+        surfaces=(
+            ACPSurface(models=('openai:gpt-5.2', 'anthropic:claude-sonnet-4-6')),
+            ACPSurface(models=('google-gla:gemini-2.5-pro',)),
+        ),
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+    assert session.config_options is not None
+    opt = session.config_options[0]
+    assert isinstance(opt, schema.SessionConfigOptionSelect)
+    assert [o.value for o in opt.options] == ['openai:gpt-5.2', 'anthropic:claude-sonnet-4-6']
+
+
+async def test_thought_chunks_and_default_usage_update_work_by_default(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    calls = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaThinkingCalls]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield {0: DeltaThinkingPart(content='thinking deeply')}
+        else:
+            yield 'final answer'
+
+    model = ContextWindowModel(FunctionModel(stream_function=stream), window=64_000)
+    async with open_acp_agent(
+        workspace=tmp_path,
+        model=model,
+        store=store,
+        usage_limits=UsageLimits(),
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+            response = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hello')])
+
+    assert response.stop_reason == 'end_turn'
+    thoughts = ''.join(
+        u.content.text
+        for u in client.updates
+        if isinstance(u, schema.AgentThoughtChunk) and isinstance(u.content, schema.TextContentBlock)
+    )
+    assert thoughts == 'thinking deeply'
+    usage_updates = [u for u in client.updates if isinstance(u, schema.UsageUpdate)]
+    assert len(usage_updates) == 1
+    assert usage_updates[0].size == 64_000
+    assert usage_updates[0].used >= 0
+
+
+@pytest.mark.parametrize(
+    'surface, exc_type',
+    [
+        pytest.param(ACPSurface(prompt_capabilities='bad'), TypeError, id='bad-prompt-caps'),  # type: ignore[arg-type]
+        pytest.param(ACPSurface(tool_presenter='not-callable'), TypeError, id='bad-presenter'),  # type: ignore[arg-type]
+        pytest.param(ACPSurface(models='openai:gpt-5.2'), TypeError, id='models-str'),
+        pytest.param(ACPSurface(models=('',)), ValueError, id='models-empty'),
+        pytest.param(ACPSurface(commands=('not-a-command',)), TypeError, id='bad-command'),  # type: ignore[arg-type]
+        pytest.param(
+            ACPSurface(
+                commands=(
+                    Command(name='dup', description='a', handler=lambda _: ''),
+                    Command(name='dup', description='b', handler=lambda _: ''),
+                )
+            ),
+            ValueError,
+            id='duplicate-commands',
+        ),
+        pytest.param(ACPSurface(usage='not-callable'), TypeError, id='bad-usage'),  # type: ignore[arg-type]
+    ],
+)
+async def test_invalid_acp_surface_fails_before_initialize(
+    tmp_path: Path, surface: ACPSurface, exc_type: type[Exception]
+) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    with pytest.raises(exc_type):
+        async with open_acp_agent(
+            workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits(), surfaces=(surface,)
+        ):
+            pass  # pragma: no cover

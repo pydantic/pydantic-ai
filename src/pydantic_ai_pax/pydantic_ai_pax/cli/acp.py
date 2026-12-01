@@ -1,26 +1,47 @@
-"""`pax acp`: the stock agent served to an Agent Client Protocol client, such as an editor, on stdin and stdout.
+"""`pax acp`: Pax served to an Agent Client Protocol client, such as an editor, on stdin and stdout.
 
 stdout carries the protocol alone, so anything else Pax says goes to stderr.
 """
 
+import asyncio
+import contextlib
 import sys
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import acp
 from acp import schema
 from anyio import to_thread
 
+from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability
-from pydantic_ai.models import Model
-from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness.experimental.acp import ACPSession, ACPSessionConfig, PydanticAIACPAgent
+from pydantic_ai.messages import ModelResponse
+from pydantic_ai.models import Model, infer_model_profile
+from pydantic_ai.toolsets import AbstractToolset
+from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai_harness.experimental.acp import (
+    ACPSession,
+    ACPSessionConfig,
+    McpServer,
+    PydanticAIACPAgent,
+    ToolCallPresenter,
+    chain_presenters,
+    default_coding_presenter,
+)
+from pydantic_ai_harness.experimental.acp._content import PromptContentBlock
+from pydantic_ai_harness.experimental.acp._session import McpServers, SessionConfigFunc
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_pax.app import open_stock_agent
 from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
+from pydantic_ai_pax.commands import Command, Commands, is_command_input
+from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.context_window import saved_context_window
+from pydantic_ai_pax.plugins import ACPSurface
 from pydantic_ai_pax.runtime.session import local_workspace
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
 
@@ -35,15 +56,251 @@ arguments, giving `pax --login`. Both sign in and exit, as the RFD asks.
 """
 
 
+@dataclass(frozen=True, kw_only=True)
+class _ComposedSurface:
+    """Validated ACP surface composed from loaded plugins over `acp.*` settings and Pax defaults."""
+
+    prompt_capabilities: schema.PromptCapabilities
+    mcp_capabilities: schema.McpCapabilities | None
+    tool_presenter: ToolCallPresenter
+    models: tuple[str, ...] | Literal['all'] | None
+    commands: Commands
+    usage: Callable[[RunUsage], schema.UsageUpdate] | None
+
+
+def _validate_prompt_capabilities(value: object) -> schema.PromptCapabilities:
+    if not isinstance(value, schema.PromptCapabilities):
+        raise TypeError(
+            f'ACPSurface.prompt_capabilities must be acp.schema.PromptCapabilities, got {type(value).__name__}'
+        )
+    return schema.PromptCapabilities.model_validate(value.model_dump(by_alias=True))
+
+
+def _validate_models(value: object) -> tuple[str, ...]:
+    if isinstance(value, str | bytes) or not isinstance(value, Sequence):
+        raise TypeError(f'ACPSurface.models must be a sequence of model names, got {type(value).__name__}')
+    items: Sequence[object] = value  # pyright: ignore[reportUnknownVariableType]
+    result: list[str] = []
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f'ACPSurface.models entries must be non-empty strings, got {item!r}')
+        result.append(item)
+    return tuple(dict.fromkeys(result))
+
+
+def _validate_commands(commands: Sequence[Command]) -> Commands:
+    registry = Commands()
+    available: list[schema.AvailableCommand] = []
+    for cmd in commands:
+        if not isinstance(cmd, Command):
+            raise TypeError(f'ACPSurface.commands entries must be Command instances, got {type(cmd).__name__}')
+        registry.register(cmd)
+        available.append(schema.AvailableCommand(name=cmd.name, description=cmd.description))
+    schema.AvailableCommandsUpdate(session_update='available_commands_update', available_commands=available)
+    return registry
+
+
+def _default_models(
+    settings: Settings, store: SettingsStore, default_model: Model | str | None
+) -> tuple[str, ...] | Literal['all'] | None:
+    if settings.acp_models == 'all':
+        return 'all'
+    if settings.acp_models == 'saved':
+        saved = store.models()
+        ordered = [default_model, *saved] if isinstance(default_model, str) else saved
+        return tuple(dict.fromkeys(ordered)) or None
+    return None
+
+
+def _collect_presenters(surfaces: Sequence[ACPSurface]) -> ToolCallPresenter:
+    presenters: list[ToolCallPresenter] = []
+    for surface in surfaces:
+        if surface.tool_presenter is None:
+            continue
+        if not callable(surface.tool_presenter):
+            raise TypeError(f'ACPSurface.tool_presenter must be callable, got {type(surface.tool_presenter).__name__}')
+        presenters.append(surface.tool_presenter)
+    return chain_presenters(*presenters, default_coding_presenter) if presenters else default_coding_presenter
+
+
+def _validate_usage_builder(
+    value: Callable[[RunUsage], schema.UsageUpdate],
+) -> Callable[[RunUsage], schema.UsageUpdate]:
+    if not callable(value):
+        raise TypeError(f'ACPSurface.usage must be callable, got {type(value).__name__}')
+    return value
+
+
+def _compose_surface(
+    surfaces: Sequence[ACPSurface],
+    *,
+    settings: Settings,
+    store: SettingsStore,
+    default_model: Model | str | None,
+    default_commands: Sequence[Command] = (),
+) -> _ComposedSurface:
+    """Compose plugin `ACPSurface`s over defaults and validate against the ACP schema before `initialize`.
+
+    Presenters chain in load order ahead of `default_coding_presenter`; the first non-`None` value wins for
+    every other field.
+    """
+    raw_prompt_caps = next((s.prompt_capabilities for s in surfaces if s.prompt_capabilities is not None), None)
+    prompt_caps = (
+        _validate_prompt_capabilities(raw_prompt_caps)
+        if raw_prompt_caps is not None
+        else schema.PromptCapabilities(
+            image=settings.acp_prompt_image,
+            audio=settings.acp_prompt_audio,
+            embedded_context=settings.acp_prompt_embedded_context,
+        )
+    )
+    mcp_caps = schema.McpCapabilities(http=True, sse=True) if settings.acp_connect_client_mcp_servers else None
+    schema.AgentCapabilities(
+        prompt_capabilities=prompt_caps,
+        mcp_capabilities=mcp_caps or schema.McpCapabilities(),
+    )
+
+    raw_models = next((s.models for s in surfaces if s.models is not None), None)
+    models = _validate_models(raw_models) if raw_models is not None else _default_models(settings, store, default_model)
+    if isinstance(models, tuple) and models:
+        schema.SessionConfigOptionSelect(
+            id='model',
+            name='Model',
+            type='select',
+            current_value=models[0],
+            options=[schema.SessionConfigSelectOption(value=m, name=m) for m in models],
+        )
+
+    raw_commands = next((s.commands for s in surfaces if s.commands is not None), None)
+    registry = _validate_commands(default_commands if raw_commands is None else raw_commands)
+    raw_usage = next((s.usage for s in surfaces if s.usage is not None), None)
+    usage = _validate_usage_builder(raw_usage) if raw_usage is not None else None
+    return _ComposedSurface(
+        prompt_capabilities=prompt_caps,
+        mcp_capabilities=mcp_caps,
+        tool_presenter=_collect_presenters(surfaces),
+        models=models,
+        commands=registry,
+        usage=usage,
+    )
+
+
+def _context_window(store: SettingsStore, model: Model | str | None) -> int | None:
+    if isinstance(model, str):
+        saved = saved_context_window(store, model)
+        return saved or infer_model_profile(model).get('context_window')
+    if isinstance(model, Model):
+        return model.context_window
+    return None
+
+
+def _connect_mcp_servers(servers: Sequence[McpServer], folder: Path) -> list[AbstractToolset[None]]:
+    from pydantic_ai.mcp import MCPToolset
+    from pydantic_ai_pax.mcp.client import SSETransport, StdioTransport, StreamableHttpTransport, http_client
+
+    toolsets: list[AbstractToolset[None]] = []
+    unsupported: list[str] = []
+    for server in servers:
+        if isinstance(server, schema.McpServerStdio):
+            transport: StdioTransport | StreamableHttpTransport | SSETransport = StdioTransport(
+                command=server.command,
+                args=list(server.args),
+                env={var.name: var.value for var in server.env} or None,
+                cwd=str(folder),
+                keep_alive=False,
+            )
+            toolsets.append(MCPToolset(transport, id=server.name))
+        elif isinstance(server, schema.HttpMcpServer):
+            transport = StreamableHttpTransport(
+                url=server.url,
+                headers={header.name: header.value for header in server.headers} or None,
+                httpx_client_factory=http_client,
+            )
+            toolsets.append(MCPToolset(transport, id=server.name))
+        elif isinstance(server, schema.SseMcpServer):
+            transport = SSETransport(
+                url=server.url,
+                headers={header.name: header.value for header in server.headers} or None,
+                httpx_client_factory=http_client,
+            )
+            toolsets.append(MCPToolset(transport, id=server.name))
+        else:
+            unsupported.append(server.name)
+    if unsupported:
+        print(f'Unsupported client MCP server transport: {", ".join(unsupported)}.', file=sys.stderr)
+    return toolsets
+
+
 class PaxACPAgent(PydanticAIACPAgent[None, str]):
-    """Harness's ACP adapter, offering Terminal Auth to a client that supports it.
+    """Harness's ACP adapter with Terminal Auth, slash commands, and usage updates.
 
     The client runs `pax acp --login` (or `pax --login`) in a terminal: the sign-in picker, which exits when done.
-    Only the sign-ins kept with your credentials reach `open_stock_agent`'s models: `openai-codex`,
-    `github-copilot`, and `PROVIDER@PROFILE` for `PROVIDER@PROFILE:MODEL`. A `/keys` entry reaches a model only
-    through `/model settings`, in the settings database `open_stock_agent` does not read, so it is not offered.
     `authenticate` stays harness's no-op: credentials are read when a turn runs.
     """
+
+    def __init__(
+        self,
+        agent: AbstractAgent[None, str],
+        *,
+        name: str | None = None,
+        version: str = '0.1.0',
+        session_config: SessionConfigFunc[None] | None = None,
+        prompt_capabilities: schema.PromptCapabilities | None = None,
+        mcp_capabilities: schema.McpCapabilities | None = None,
+        tool_presenter: ToolCallPresenter | None = None,
+        models: Sequence[str] | Literal['all'] | None = None,
+        usage_limits: UsageLimits | None = None,
+        commands: Commands | None = None,
+        usage_builder: Callable[[RunUsage], schema.UsageUpdate] | None = None,
+        context_window: Callable[[str | None], int | None] | None = None,
+    ) -> None:
+        super().__init__(
+            agent,
+            name=name,
+            version=version,
+            session_config=session_config,
+            prompt_capabilities=prompt_capabilities,
+            mcp_capabilities=mcp_capabilities,
+            tool_presenter=tool_presenter,
+            models=models,
+            usage_limits=usage_limits,
+        )
+        self._commands = commands or Commands()
+        self._usage_builder = usage_builder
+        self._context_window = context_window
+        self._background_tasks: set[asyncio.Task[None]] = set()
+
+    def _available_commands(self) -> list[schema.AvailableCommand]:
+        return [
+            schema.AvailableCommand(name=cmd.name, description=cmd.description)
+            for cmd in self._commands
+            if cmd.available()
+        ]
+
+    def _schedule_available_commands(self, session_id: str) -> None:
+        available = self._available_commands()
+        if not available or self._conn is None:
+            return
+        conn = self._conn
+        update = schema.AvailableCommandsUpdate(
+            session_update='available_commands_update',
+            available_commands=available,
+        )
+
+        async def _send() -> None:
+            if self.session_history(session_id) is None:
+                return
+            with contextlib.suppress(Exception):
+                await conn.session_update(session_id=session_id, update=update)
+
+        loop = asyncio.get_running_loop()
+
+        def _start() -> None:
+            task = loop.create_task(_send())
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+
+        loop.call_soon(_start)
 
     async def initialize(
         self,
@@ -68,6 +325,95 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
         )
         return response.model_copy(update={'auth_methods': [method]})
 
+    async def new_session(
+        self,
+        cwd: str,
+        additional_directories: list[str] | None = None,
+        mcp_servers: McpServers = None,
+        **kwargs: object,
+    ) -> schema.NewSessionResponse:
+        response = await super().new_session(
+            cwd=cwd,
+            additional_directories=additional_directories,
+            mcp_servers=mcp_servers,
+            **kwargs,
+        )
+        self._schedule_available_commands(response.session_id)
+        return response
+
+    async def load_session(
+        self,
+        cwd: str,
+        session_id: str,
+        mcp_servers: McpServers = None,
+        additional_directories: list[str] | None = None,
+        **kwargs: object,
+    ) -> schema.LoadSessionResponse | None:
+        response = await super().load_session(
+            cwd=cwd,
+            session_id=session_id,
+            mcp_servers=mcp_servers,
+            additional_directories=additional_directories,
+            **kwargs,
+        )
+        self._schedule_available_commands(session_id)
+        return response
+
+    async def _dispatch_command(
+        self, session_id: str, prompt: list[PromptContentBlock]
+    ) -> schema.PromptResponse | None:
+        if len(prompt) != 1 or not isinstance(prompt[0], schema.TextContentBlock):
+            return None
+        text = prompt[0].text.strip()
+        if not is_command_input(text):
+            return None
+        name = text.split(maxsplit=1)[0][1:]
+        if self._commands.get(name) is None:
+            return None
+        if self.session_history(session_id) is None:
+            raise acp.RequestError.invalid_params({'session_id': session_id})
+        output = await self._commands.execute_async(text)
+        if output and self._conn is not None:
+            await self._conn.session_update(session_id=session_id, update=acp.update_agent_message_text(output))
+        return schema.PromptResponse(stop_reason='end_turn')
+
+    def _build_usage_update(self, session_id: str, usage: schema.Usage) -> schema.UsageUpdate | None:
+        if self._usage_builder is not None:
+            run_usage = RunUsage(
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                cache_read_tokens=usage.cached_read_tokens or 0,
+                cache_write_tokens=usage.cached_write_tokens or 0,
+            )
+            built = self._usage_builder(run_usage)
+            if not isinstance(built, schema.UsageUpdate):
+                raise TypeError(f'ACPSurface.usage must return acp.schema.UsageUpdate, got {type(built).__name__}')
+            return schema.UsageUpdate.model_validate(built.model_dump(by_alias=True))
+        if self._context_window is None:
+            return None
+        option = self.session_model_option(session_id)
+        size = self._context_window(option.current_value if option is not None else None)
+        if size is None or size <= 0:
+            return None
+        history = self.session_history(session_id) or ()
+        last_response = next((msg for msg in reversed(history) if isinstance(msg, ModelResponse)), None)
+        used = last_response.usage.input_tokens if last_response is not None else usage.input_tokens
+        return schema.UsageUpdate(session_update='usage_update', used=max(0, used), size=size)
+
+    async def prompt(
+        self,
+        session_id: str,
+        prompt: list[PromptContentBlock],
+        **kwargs: object,
+    ) -> schema.PromptResponse:
+        if (command_response := await self._dispatch_command(session_id, prompt)) is not None:
+            return command_response
+        response = await super().prompt(session_id=session_id, prompt=prompt, **kwargs)
+        if response.usage is not None and self._conn is not None:
+            if (usage_update := self._build_usage_update(session_id, response.usage)) is not None:
+                await self._conn.session_update(session_id=session_id, update=usage_update)
+        return response
+
 
 def _runs_terminal_auth(capabilities: schema.ClientCapabilities | None) -> bool:
     """Whether the client can run a terminal authentication method, so the agent may offer one.
@@ -82,59 +428,88 @@ def _runs_terminal_auth(capabilities: schema.ClientCapabilities | None) -> bool:
     return (capabilities.field_meta or {}).get('terminal-auth') is True
 
 
-async def _session_config(session: ACPSession, *, store: SettingsStore) -> ACPSessionConfig[None]:
+async def _session_config(
+    session: ACPSession, *, store: SettingsStore, connect_mcp_servers: bool = False
+) -> ACPSessionConfig[None]:
     """Root a session's tools at the folder the client opened, with the trust you gave that folder before.
 
     Pax does not put its trust question to an ACP client, so, as with `pax -p`, a folder you never decided about
-    stays untrusted, and stderr says so. The MCP servers a client offers are not connected yet; stderr names them.
+    stays untrusted, and stderr says so. Client MCP servers are connected only when `acp.connect_client_mcp_servers`
+    is enabled; otherwise stderr names them.
     """
     folder = Path(session.cwd)
     trust = await to_thread.run_sync(lambda: WorkspaceTrust.saved(store, folder))
     if (notice := undecided_notice(trust)) is not None:
         print(notice, file=sys.stderr)
+    toolsets: list[AbstractToolset[None]] = []
     if session.mcp_servers:
-        names = ', '.join(server.name for server in session.mcp_servers)
-        print(f'The MCP servers the client offered are not connected: {names}.', file=sys.stderr)
+        if connect_mcp_servers:
+            toolsets = _connect_mcp_servers(session.mcp_servers, folder)
+        else:
+            names = ', '.join(server.name for server in session.mcp_servers)
+            print(f'The MCP servers the client offered are not connected: {names}.', file=sys.stderr)
     # With nothing configured beside it, this is the folder's `LocalWorkspace`, which replaces the launch directory's.
     workspace: AgentCapability[None] | None = local_workspace([], folder, authority=trust.authority)
     # Cannot fail: with `configured` empty, `local_workspace` always returns a `LocalWorkspace` (a `WindowsWorkspace`
     # on Windows), never `None` or a capability function. The assert only narrows the declared return type.
     assert workspace is not None and not callable(workspace)
-    return ACPSessionConfig(deps=None, capabilities=[workspace])
+    return ACPSessionConfig(deps=None, capabilities=[workspace], toolsets=toolsets)
 
 
 @asynccontextmanager
 async def open_acp_agent(
-    *, workspace: Path, model: Model | str | None, store: SettingsStore, usage_limits: UsageLimits
+    *,
+    workspace: Path,
+    model: Model | str | None,
+    store: SettingsStore,
+    usage_limits: UsageLimits,
+    surfaces: Sequence[ACPSurface] = (),
+    commands: Sequence[Command] = (),
 ) -> AsyncGenerator[PaxACPAgent]:
-    """The ACP adapter over the stock agent, open until the context exits.
+    """The ACP adapter over the agent, open until the context exits.
 
     `workspace` is where `pax acp` started; each session replaces it with the folder the client opens.
-
-    Every file write and shell command is held for approval, which the adapter asks the client for. `sub_agents`
-    is off: a delegated task cannot pass an approval up to the client yet
-    (https://github.com/pydantic/pydantic-ai/issues/4302).
+    `acp.*` settings from `store` configure approval policy, sub-agents, prompt capabilities, model list,
+    and client MCP server connection. Loaded plugins' `ACPSurface`s compose over those defaults and are
+    validated against the ACP schema before `initialize`.
     """
+    settings = store.load()
+    composed = _compose_surface(
+        surfaces,
+        settings=settings,
+        store=store,
+        default_model=model,
+        default_commands=commands,
+    )
     async with open_stock_agent(
         workspace=workspace,
         model=model,
-        capabilities=[Permissions[None]('read-only')],
-        plugin_settings={'coder': {'sub_agents': False}},
+        capabilities=[Permissions[None](settings.acp_approval)],
+        plugin_settings={'coder': {'sub_agents': settings.acp_sub_agents}},
     ) as agent:
         yield PaxACPAgent(
             agent,
             # The agent's identity, which a distribution of Pax replaces; the command that opens it may differ.
             name=agent_name(),
             version=installed().version,
-            session_config=lambda session: _session_config(session, store=store),
+            session_config=lambda session: _session_config(
+                session, store=store, connect_mcp_servers=settings.acp_connect_client_mcp_servers
+            ),
+            prompt_capabilities=composed.prompt_capabilities,
+            mcp_capabilities=composed.mcp_capabilities,
+            tool_presenter=composed.tool_presenter,
+            models=composed.models,
             usage_limits=usage_limits,
+            commands=composed.commands,
+            usage_builder=composed.usage,
+            context_window=lambda selected: _context_window(store, selected or model),
         )
 
 
 async def serve_acp(
     *, workspace: Path, model: Model | str | None, store: SettingsStore, usage_limits: UsageLimits
 ) -> None:
-    """Serve the stock agent over ACP on stdin and stdout until the client disconnects."""
+    """Serve the agent over ACP on stdin and stdout until the client disconnects."""
     async with open_acp_agent(workspace=workspace, model=model, store=store, usage_limits=usage_limits) as adapter:
         # `session/close` is still unstable in the ACP SDK, whose router rejects it without this, as harness's does.
         await acp.run_agent(adapter, use_unstable_protocol=True)

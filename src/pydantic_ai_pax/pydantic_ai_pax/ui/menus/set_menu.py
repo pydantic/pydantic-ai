@@ -4,7 +4,14 @@ from collections.abc import Callable, Collection
 
 from pydantic_ai.models import known_model_names
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.config import SETTING_FIELDS, TOOL_CALL_DISPLAYS, UPDATE_CHANNELS, Settings
+from pydantic_ai_pax.config import (
+    ACP_MODELS,
+    PERMISSION_MODES,
+    SETTING_FIELDS,
+    TOOL_CALL_DISPLAYS,
+    UPDATE_CHANNELS,
+    Settings,
+)
 from pydantic_ai_pax.config.api_keys import set_api_key
 from pydantic_ai_pax.config.input_bindings import (
     BUSY_DELIVERIES,
@@ -65,6 +72,10 @@ class SettingsSource:
                     choices = QUESTION_SUBMITS
                 case 'input.questions':
                     choices = QUESTION_PLACEMENTS
+                case 'acp.approval':
+                    choices = PERMISSION_MODES
+                case 'acp.models':
+                    choices = ACP_MODELS
                 case _:
                     choices = ()
             rows.append(

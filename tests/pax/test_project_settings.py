@@ -399,6 +399,13 @@ APPROVED_ONLY: dict[str, JsonValue] = {
     'sessions.naming': False,
     'sessions.naming_model': 'test:namer',
     'run.decision_model': 'system-one:nimble',
+    'acp.approval': 'full',
+    'acp.sub_agents': True,
+    'acp.prompt.image': True,
+    'acp.prompt.audio': True,
+    'acp.prompt.embedded_context': True,
+    'acp.models': 'saved',
+    'acp.connect_client_mcp_servers': True,
 }
 """A non-default value for each key that waits for approval, by `/set` key."""
 

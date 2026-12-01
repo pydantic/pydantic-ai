@@ -2767,6 +2767,7 @@ contributes nothing:
 | `get_spinners()` | working animations offered by `/spinner` |
 | `get_model_providers()` | `PREFIX:NAME` models Pax can run |
 | `get_side_panels()` | pages the web UI shows beside the conversation |
+| `get_acp_surface()` | prompt capabilities, tool presentation, models, commands, and usage updates for `pax acp` |
 | `configure()` | the settings menu `/plugins` opens |
 | `on_session_start` / `on_session_end` / `on_turn_start` / `on_turn_end` / `on_conversation_changed` / `on_command_end` / `on_plugin_load_failed` / `on_task_progress` / `on_fork_end` / `on_install_progress` | handlers for Pax's own moments |
 
@@ -3840,6 +3841,29 @@ from pydantic_ai_pax.ui.rendering.status import StatusLink, StatusSegment
 class Docs(Plugin):
     def get_status_segments(self) -> Sequence[StatusSegment]:
         return (lambda: StatusLink(text='docs', url='https://pydantic.dev/docs/ai/'),)
+```
+
+### Contribute to the ACP surface: `get_acp_surface()`
+
+Return an `ACPSurface` to describe how a plugin's tools, models, prompt capabilities, commands, or
+usage updates appear in `pax acp`. `open_acp_agent` composes loaded plugins' surfaces in load order
+over Pax's `acp.*` settings (`tool_presenter`s chain ahead of the default coding presenter; the
+first non-`None` value wins for every other field) and validates the result against the ACP schema
+before `initialize`.
+
+```python
+from acp import schema
+
+from pydantic_ai_harness.experimental.acp import ToolCallPresentation
+from pydantic_ai_pax.plugins import ACPSurface, Plugin
+
+
+class CustomACP(Plugin):
+    def get_acp_surface(self) -> ACPSurface:
+        return ACPSurface(
+            prompt_capabilities=schema.PromptCapabilities(image=True),
+            tool_presenter=lambda call: ToolCallPresentation(kind='search') if call.tool_name == 'lookup' else None,
+        )
 ```
 
 ### Show a page beside the conversation: `get_side_panels()`

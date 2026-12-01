@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import islice
 from pathlib import Path
-from typing import ClassVar, Generic, Literal, Never, Protocol, Self, TypeVar, cast, get_args, get_origin
+from typing import TYPE_CHECKING, ClassVar, Generic, Literal, Never, Protocol, Self, TypeVar, cast, get_args, get_origin
 from uuid import uuid4
 
 from anyio import to_thread
@@ -37,6 +37,11 @@ from pydantic_ai_pax.models import CLAI_PROVIDERS, LOGIN_ALIASES, LOGINS
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.ui.rendering.spinners import Spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusSegment
+
+if TYPE_CHECKING:
+    from acp import schema as acp_schema
+
+    from pydantic_ai_harness.experimental.acp._presentation import ToolCallPresenter
 
 DepsT = DefaultTypeVar('DepsT', default=None)
 ModelT = TypeVar('ModelT', bound=BaseModel)
@@ -189,6 +194,21 @@ class SidePanel:
     title: str
     view: Callable[[], Awaitable[PanelView]]
     icon: PanelIcon = 'panel'
+
+
+@dataclass(frozen=True, kw_only=True)
+class ACPSurface:
+    """What a plugin contributes to `pax acp`; return it from `Plugin.get_acp_surface`.
+
+    `open_acp_agent` composes loaded plugins' surfaces in load order: `tool_presenter`s chain ahead of the
+    default coding presenter, and the first non-`None` value wins for every other field.
+    """
+
+    prompt_capabilities: 'acp_schema.PromptCapabilities | None' = None
+    tool_presenter: 'ToolCallPresenter | None' = None
+    models: Sequence[str] | None = None
+    commands: Sequence[Command] | None = None
+    usage: 'Callable[[RunUsage], acp_schema.UsageUpdate] | None' = None
 
 
 PluginOrigin = Literal['built-in', 'project', 'drop-in', 'installed']
@@ -1365,6 +1385,10 @@ class Plugin(Generic[SettingsT, DepsT]):
         """Pages the web UI offers beside the conversation, such as a live view of this session's traces."""
         return ()
 
+    def get_acp_surface(self) -> ACPSurface | None:
+        """What this plugin contributes to `pax acp`; `None` means nothing."""
+        return None
+
     def render(self, event: AgentStreamEvent) -> RenderableType | None:
         """Draw an event yourself; return `None` to fall back to the default display."""
         return None
@@ -1498,6 +1522,7 @@ class LoadedPlugin(Generic[DepsT]):
     model_providers: tuple[ModelProvider, ...]
     logins: tuple[PluginLogin, ...]
     side_panels: tuple[SidePanel, ...]
+    acp_surface: ACPSurface | None = None
 
     @property
     def host(self) -> PluginHost[DepsT]:
@@ -1539,6 +1564,7 @@ def collect(plugin: Plugin[BaseModel, DepsT]) -> LoadedPlugin[DepsT]:
         model_providers=tuple(plugin.get_model_providers()),
         logins=tuple(plugin.get_logins()),
         side_panels=tuple(plugin.get_side_panels()),
+        acp_surface=plugin.get_acp_surface(),
     )
 
 

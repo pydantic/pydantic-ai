@@ -4232,6 +4232,11 @@ What it serves:
   key, run `pax --login PROVIDER@PROFILE` in a terminal yourself. A client says it can run Terminal
   Auth with `auth.terminal`, or with `_meta["terminal-auth"]`, as older clients and the ACP
   Registry's check do.
+- **Policy settings**: `acp.approval` (`read-only`, `auto`, `full`; default `read-only`),
+  `acp.sub_agents` (default `false`), `acp.prompt.image`, `acp.prompt.audio`,
+  `acp.prompt.embedded_context` (all `false` by default), `acp.models` (`none`, `saved`, `all`;
+  default `none`), and `acp.connect_client_mcp_servers` (default `false`) configure the ACP surface
+  through `/set`.
 - **Sessions are not saved**: they end with the connection, and `/resume` does not list them.
 
 `pax acp` cannot be combined with `-p`, `--web`, `--update`, `--resume`, `--continue`,

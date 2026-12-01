@@ -35,6 +35,7 @@ from pydantic_ai_pax.config.plugin_requirements import (
 from pydantic_ai_pax.config.settings_store import SettingsStore, canonical_plugin_declarations, canonical_plugin_id
 from pydantic_ai_pax.models.profiles import provider_of
 from pydantic_ai_pax.plugins import (
+    ACPSurface,
     ComposerAnswerer,
     Conversation,
     DepsT,
@@ -1010,6 +1011,10 @@ class SessionPlugins(Generic[DepsT]):
     def side_panels(self) -> dict[str, tuple[SidePanel, ...]]:
         """Loaded plugins' side panels, for `host.plugins`; see `PluginCatalog`."""
         return {name: loaded.side_panels for name, loaded in self._loaded.items() if loaded.side_panels}
+
+    def acp_surfaces(self) -> dict[str, ACPSurface]:
+        """Loaded plugins' ACP surfaces, in load order."""
+        return {name: loaded.acp_surface for name, loaded in self._loaded.items() if loaded.acp_surface is not None}
 
     async def edit_settings(self, name: str, edit: Callable[[SettingsMenu], Awaitable[ResultT]]) -> ResultT:
         """Edit through a loaded plugin's declared menu, then load it again if its settings changed; see `PluginCatalog`."""
