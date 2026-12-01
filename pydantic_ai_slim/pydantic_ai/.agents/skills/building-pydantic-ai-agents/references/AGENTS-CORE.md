@@ -162,6 +162,9 @@ async def check_orders_exist(ctx: RunContext[RefundDeps], output: list[Refund]) 
 - The validator may return a modified output; what it returns is `result.output`.
 - When the valid ids are known as the run starts and the model must pick one, `Choices` (above) puts them in the
   schema itself; a validator also covers ids nested in larger outputs and checks that need I/O.
+- For an id the model passes to a tool rather than returns as output, the same check goes in the tool's `args_validator=`
+  (raise `ModelRetry`), or a `Choices` parameter when the set is known as the run starts. See
+  [Validate or Require Approval Before Tool Execution](./TOOLS-ADVANCED.md#validate-or-require-approval-before-tool-execution).
 - To ground facts extracted from text you hold, give each fact a verbatim `quote` field and check in the validator
   that every quote, with whitespace collapsed, is a substring of the source. See
   [Checking quoted evidence against the source](https://pydantic.dev/docs/ai/core-concepts/output/#grounding-validators).
