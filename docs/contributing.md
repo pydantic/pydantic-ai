@@ -190,9 +190,10 @@ already near its limit swaps and comes out slower than the default. Unset the va
 `1` to go back to a single process: anything Pyright cannot read as a positive integer, `0` and
 `off` included, means `auto`.
 
-`PYRIGHT_PARTS` checks the root project in that many single-process runs, one after the other, each
-over a consecutive slice of Pyright's file list, so no single process holds every file's types. Only
-`make typecheck-pyright` reads it, as with `PYRIGHT_THREADS`.
+`PYRIGHT_PARTS` checks the root project in that many runs, one after the other, each over a
+consecutive slice of Pyright's file list, so no single process holds every file's types. Each run is
+single-process unless `PYRIGHT_THREADS` is set too. Only `make typecheck-pyright` reads it, as with
+`PYRIGHT_THREADS`.
 
 A process whose heap nears Node's limit, which defaults to about 4 GB on CI's runners, empties its
 whole type cache and re-evaluates what it still needs, which `--verbose` reports as `Emptying type

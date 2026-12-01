@@ -301,8 +301,10 @@ def main(run: Runner = run_command, clock: Clock = time.monotonic) -> int:
     return 0
 
 
-def check_in_parts(parts: int, command: Sequence[str], run: Runner = run_command, clock: Clock = time.monotonic) -> int:
-    """Check the root project with `command` in `parts` runs, one after the other, and return an exit code.
+def check_in_parts(
+    setting: str, command: Sequence[str], run: Runner = run_command, clock: Clock = time.monotonic
+) -> int:
+    """Check the root project with `command` in `setting` runs, one after the other, and return an exit code.
 
     Each run gets one consecutive slice of the files Pyright reports on, in the order Pyright
     lists them and sliced the way `--threads` first divides them between its workers. A process
@@ -312,11 +314,15 @@ def check_in_parts(parts: int, command: Sequence[str], run: Runner = run_command
     limit the whole project outgrows.
 
     Every part runs even after one fails, so a failure in one does not hide the errors in another.
-    Returns the last failing part's code, `0` when all pass, and `2` for fewer than one part, which
-    runs nothing.
+    Returns the last failing part's code, `0` when all pass, and `2` for a `setting` that does not
+    read as a positive number of runs, which runs nothing.
     """
+    try:
+        parts = int(setting)
+    except ValueError:
+        parts = 0
     if parts < 1:
-        print(f'`--parts` is {parts}, which is not a positive number of runs.')
+        print(f'`--parts` is `{setting}`, which is not a positive number of runs.')
         return 2
     project = _load_project()
     if project is None:
@@ -619,5 +625,6 @@ def _git(*arguments: str) -> str:
 
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--parts']:
-        sys.exit(check_in_parts(int(sys.argv[2]), sys.argv[3:]))
+        parts_setting, *pyright_command = sys.argv[2:] or ['']
+        sys.exit(check_in_parts(parts_setting, pyright_command))
     sys.exit(main())
