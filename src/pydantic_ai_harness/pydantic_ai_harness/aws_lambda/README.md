@@ -165,8 +165,8 @@ If `cancel_timeout` expires, the next invocation gets a fresh loop so loop-bound
 isolated, while the abandoned cleanup stays on a retired loop for its grace period. Any cleanup
 still running when the grace period ends is cancelled and left unfinished. Because retired-loop
 cleanup can overlap the next warm invocation, do not share mutable module-global state between the
-agent run and the handler, and expect external cleanup side effects (writing to a store, releasing a
-shared lock, or emitting a metric) to possibly land during a later invocation.
+agent run and the handler, and an external side effect from cleanup (writing to a store, releasing a
+shared lock, or emitting a metric) can land during a later invocation.
 
 Do not detach background work from a tool with `asyncio.create_task()` or unawaited executor work.
 Detached work is not checkpointed and can outlive the invocation that started it.
