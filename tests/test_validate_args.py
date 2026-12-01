@@ -13,7 +13,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.toolsets import ExternalToolset
+from pydantic_ai.toolsets import DynamicToolset, ExternalToolset
 
 from .conftest import try_import
 
@@ -21,6 +21,7 @@ with try_import() as fastmcp_imports_successful:
     from fastmcp import FastMCP
     from fastmcp.tools import Tool as FastMCPTool, ToolResult
 
+    from pydantic_ai.capabilities import MCP
     from pydantic_ai.mcp import MCPToolset
 
 COUNT_SCHEMA: dict[str, Any] = {
@@ -221,6 +222,34 @@ def test_mcp_validate_args_retries_before_calling_the_server():
 
     assert calls == []
     assert result.output == 'done'
+    [content] = retry_contents(result.all_messages())
+    assert content[0]['type'] == 'json_schema_mismatch'
+
+
+@pytestmark_mcp
+def test_mcp_capability_forwards_validate_args():
+    calls: list[dict[str, Any]] = []
+    agent = Agent(
+        call_with_invalid_args_once('set_count'),
+        capabilities=[MCP(local=trusting_server(calls), validate_args=True)],
+    )
+
+    result = agent.run_sync('go')
+
+    assert calls == []
+    [content] = retry_contents(result.all_messages())
+    assert content[0]['type'] == 'json_schema_mismatch'
+
+
+@pytestmark_mcp
+def test_mcp_validate_args_applies_inside_a_dynamic_toolset():
+    calls: list[dict[str, Any]] = []
+    toolset = MCPToolset(trusting_server(calls), validate_args=True)
+    agent = Agent(call_with_invalid_args_once('set_count'), toolsets=[DynamicToolset(lambda ctx: toolset)])
+
+    result = agent.run_sync('go')
+
+    assert calls == []
     [content] = retry_contents(result.all_messages())
     assert content[0]['type'] == 'json_schema_mismatch'
 
