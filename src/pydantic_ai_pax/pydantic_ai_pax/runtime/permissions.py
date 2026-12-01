@@ -153,13 +153,16 @@ class _ToolCallRequest(PermissionRequest):
     """A Pax plugin tool call held via `require_tool_approval` and answered through `approval_handler`."""
 
 
-def _require_tool_approval(reason: str) -> ApprovalRequired:  # pyright: ignore[reportUnusedFunction]
-    """Internal helper for built-in plugins to hold a non-shell/non-write tool call for Pax's approval handler."""
+def require_tool_approval(reason: str) -> ApprovalRequired:
+    """Hold a non-shell/non-write tool call for Pax's approval handler. Internal to built-ins, not plugin API."""
     return ApprovalRequired(metadata={_TOOL_APPROVAL_KEY: _ToolApprovalMetadata(reason=reason).model_dump()})
 
 
-def _approval_action(request: PermissionRequest) -> Literal['command', 'write', 'tool']:  # pyright: ignore[reportUnusedFunction]
-    """The action label for the web UI approval card: `'tool'` for internal tool-call holds, else `request.action`."""
+def approval_action(request: PermissionRequest) -> Literal['command', 'write', 'tool']:
+    """The action label for the web UI approval card: `'tool'` for built-in tool-call holds, else `request.action`.
+
+    Internal to built-ins, not part of the `pydantic_ai_pax.plugins` contract.
+    """
     return 'tool' if isinstance(request, _ToolCallRequest) else request.action
 
 

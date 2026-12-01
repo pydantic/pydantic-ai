@@ -220,7 +220,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             if self._tab is None:
                 try:
                     await self._start()
-                except (FileNotFoundError, OSError, RuntimeError) as e:
+                except (OSError, RuntimeError) as e:
                     raise ModelRetry(f'Could not start Chrome: {e}') from None
             assert self._tab is not None
             return self._tab

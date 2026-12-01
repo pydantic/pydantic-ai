@@ -42,11 +42,11 @@ from pydantic_ai_pax.runtime.permissions import (
     DENY,
     HEADER,
     UNANSWERED,
-    _require_tool_approval,  # pyright: ignore[reportPrivateUsage]
     approval_handler,
     approval_question,
     decision,
     proposed_diff,
+    require_tool_approval,
     session_permissions,
 )
 from pydantic_ai_pax.runtime.process import ClaiProcess
@@ -478,7 +478,7 @@ async def test_approval_handler_answers_require_tool_approval_calls(approved: bo
     @agent.tool(name='inspect_page')
     def inspect_page(ctx: RunContext[None], expression: str) -> str:
         if not ctx.tool_call_approved:
-            raise _require_tool_approval('External network access.')
+            raise require_tool_approval('External network access.')
         return f'ran {expression}'
 
     result = await agent.run('go')
@@ -533,7 +533,7 @@ async def test_web_browser_answerer_sends_tool_action_and_two_options() -> None:
     @agent.tool(name='inspect_page')
     def inspect_page(ctx: RunContext[None], expression: str) -> str:
         if not ctx.tool_call_approved:
-            raise _require_tool_approval('External network access.')
+            raise require_tool_approval('External network access.')
         return f'ran {expression}'
 
     async def answer_when_open() -> None:
