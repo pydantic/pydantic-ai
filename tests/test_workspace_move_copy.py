@@ -220,6 +220,22 @@ async def test_composed_copy_refuses_a_symlinked_directory_in_the_tree(tmp_path:
     assert os.path.islink(tmp_path / 'src' / 'loop')
 
 
+async def test_composed_copy_refuses_a_symlinked_source_into_its_own_target(tmp_path: Path) -> None:
+    """`link` leads to `src`, so copying it into `src/out` would copy `out` into itself at every level."""
+    (tmp_path / 'src').mkdir()
+    (tmp_path / 'src' / 'a.bin').write_text('a')
+    (tmp_path / 'link').symlink_to('src')
+    workspace = _workspace(tmp_path, 'commands-only')
+
+    with pytest.raises(ValueError, match=r"cannot copy '.*link' into itself"):
+        await workspace.copy('link', 'src/out')
+    with pytest.raises(ValueError, match=r"cannot copy '.*link' into itself"):
+        await workspace.move('link', 'src/out')
+
+    assert not (tmp_path / 'src' / 'out').exists()
+    assert (tmp_path / 'link').is_symlink()
+
+
 async def test_a_backend_with_commands_moves_and_copies_without_running_one() -> None:
     """A file operation never becomes a command, which a sandbox or a command approval policy would see."""
     backend = FakeWorkspace('commands', {'/workspace/a.txt': b'a'})

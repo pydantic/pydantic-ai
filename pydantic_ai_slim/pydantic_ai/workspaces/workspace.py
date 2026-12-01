@@ -796,8 +796,12 @@ class Workspace(WorkspaceBackend):
         if not is_dir:
             return await self._copy_file_through_file_methods(source, destination, mover=mover)
         paths = self.paths
-        await self.make_dir(destination)
         real_source = await self.realpath(source)
+        real_destination = paths.join(await self.realpath(paths.dirname(destination)), paths.basename(destination))
+        if is_within(real_destination, real_source, sep=paths.sep):
+            # `source` is a symlink to a directory that holds `destination`, so the copy would contain itself.
+            raise ValueError(f'cannot copy {source!r} into itself')
+        await self.make_dir(destination)
         for entry in await self.list_dir(source):
             if entry.is_dir and await self.realpath(entry.path) != paths.join(real_source, entry.name):
                 raise OSError(
