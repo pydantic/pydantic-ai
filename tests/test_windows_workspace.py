@@ -60,7 +60,7 @@ class TestWindowsCommands:
         assert 'missing.txt' in result.stderr
 
     async def test_windows_powershell_errors_are_text(self, tmp_path: Path) -> None:
-        """Windows PowerShell 5.1 writes CLIXML to stderr for an `-EncodedCommand` script, but text for this one."""
+        """Windows PowerShell 5.1 writes errors as text for a `-Command` scriptblock, and as CLIXML for `-EncodedCommand`."""
         backend = WindowsWorkspaceBackend(tmp_path, powershell='powershell.exe')
         result = await backend.run("Write-Warning 'careful'\nWrite-Error 'a <b> & _x000A_ \U0001f600'", shell=True)
         assert result.exit_code == 1
