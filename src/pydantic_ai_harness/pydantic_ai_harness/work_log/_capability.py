@@ -236,10 +236,12 @@ class WorkLog(AbstractCapability[AgentDepsT]):
     # record's key makes a retried write inside a durable unit, such as `run_code`'s, write once.
     # The clock is read here, inside the unit, so the unit's input is the same when an engine runs the
     # run again: Prefect keys a task by its input, and a timestamp from workflow code would change it.
+    # An input recorded by an earlier version still carries a timestamp, which this one replaces.
     @durable_operation('append')
     async def _append(self, ctx: RunContext[AgentDepsT], record: UnstampedWorkLogRecord) -> int:
         store, log_id = self._target(ctx)
-        return await store.append(log_id, WorkLogRecord(**record, timestamp=datetime.now(UTC).isoformat()))
+        stamped: WorkLogRecord = {**record, 'timestamp': datetime.now(UTC).isoformat()}
+        return await store.append(log_id, stamped)
 
     @durable_operation('search')
     async def _search(
