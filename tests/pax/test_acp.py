@@ -909,11 +909,12 @@ async def test_acp_binds_live_session_for_process_scoped_plugins(tmp_path: Path)
 
 
 async def test_acp_applies_chain_fallback_and_saved_instructions(tmp_path: Path) -> None:
-    """Saved `chain:` fallback chains and `run.instructions` apply in `pax acp`."""
+    """Saved `chain:` fallback chains and `run.instructions` apply in `pax acp`, even when other models are saved."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
     store = SettingsStore(tmp_path / 'config.db')
     store.set('run.instructions', 'USER_SAVED_INSTRUCTION')
+    store.add_model(name='openai:saved-other')
     store.save_chain(name='work', models=['broken:one', 'good:two'])
     store.plugins_dir.mkdir(parents=True)
     (store.plugins_dir / 'chain_providers.py').write_text(
@@ -942,6 +943,7 @@ async def test_acp_applies_chain_fallback_and_saved_instructions(tmp_path: Path)
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
             await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
 
+    assert session.config_options is None
     assert client.text() == 'fallback-ok has_inst=True'
 
 

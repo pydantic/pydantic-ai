@@ -270,8 +270,12 @@ _PROMPT_CAPABILITIES = schema.PromptCapabilities(embedded_context=True)
 
 
 async def _advertised_models(model: Model | str | None, *, store: SettingsStore) -> tuple[str, ...] | None:
-    """Selectable models for ACP's `model` config option: the configured model first, then saved non-chain models."""
-    if isinstance(model, Model):
+    """Selectable models for ACP's `model` config option: the configured model first, then saved non-chain models.
+
+    Returns `None` for a `Model` instance or a `chain:` selection, so ACP does not override the launch selection
+    with the first saved non-chain model.
+    """
+    if isinstance(model, Model) or (isinstance(model, str) and chain_name(model) is not None):
         return None
     saved = await to_thread.run_sync(store.models)
     candidates = (model, *saved) if model is not None else saved

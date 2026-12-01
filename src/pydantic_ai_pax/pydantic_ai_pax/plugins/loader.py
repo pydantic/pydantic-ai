@@ -461,14 +461,20 @@ class SessionPlugins(Generic[DepsT]):
             if ignored is not None:
                 _LOGGER.debug('%s', ignored)
         # A process-scoped plugin loaded for this launch alone, as `--web` loads `web`, joins every session.
+        await self._attach_shared(exclude=exclude)
+        # Observers can load after a failing plugin, so report only once startup loading finishes.
+        for failure in failures:
+            await self.fire(failure)
+
+    async def _attach_shared(self, *, exclude: Collection[str] = ()) -> None:
+        """Attach already-running process-scoped plugins to this session, skipping any in `exclude`."""
         for name, loaded in self._process.shared_plugins():
+            if name in exclude:
+                continue
             # After it has started: one that fails to start is not joined.
             async with self._process.loading(name):
                 if self._process.shared(name) is loaded:
                     await self.attach(name, loaded)
-        # Observers can load after a failing plugin, so report only once startup loading finishes.
-        for failure in failures:
-            await self.fire(failure)
 
     def wanted(self, entry: PluginEntry[DepsT]) -> bool:
         """Whether `entry` should be loaded: enabled, or named by `pax -x` for this launch.
@@ -662,12 +668,25 @@ class SessionPlugins(Generic[DepsT]):
         declaration = PluginSettings.model_validate({**saved.model_dump(), 'settings': applied.settings})
         return self._with_override(entry.name, declaration), ignored_notice(entry.name, applied.ignored)
 
+    def _without_overrides(
+        self, name: str, settings: dict[str, JsonValue], saved: Mapping[str, JsonValue]
+    ) -> dict[str, JsonValue]:
+        """Restore `saved` values for host-overridden keys so saving never persists a host override."""
+        if (override := self._settings_overrides.get(name)) is None:
+            return settings
+        cleaned = {key: value for key, value in settings.items() if key not in override}
+        for key in override:
+            if key in saved:
+                cleaned[key] = saved[key]
+        return cleaned
+
     def _save(
         self, entry: PluginEntry[DepsT], host: PluginHost[DepsT], settings: dict[str, JsonValue], *, launched: bool
     ) -> None:
         """Persist a host's saved settings, or, while `/plugins add` is trying them, update what it will save.
 
         Saved values this build ignored are written back unchanged, with their tags: it cannot judge them.
+        Host-level `settings_overrides` are not persisted; any saved values for those keys stay intact.
         A plugin `launched` for this launch only leaves the saved declaration as enabled or disabled as it is.
         """
         update: dict[str, object] = {'settings': settings, 'enabled': True}
@@ -678,13 +697,15 @@ class SessionPlugins(Generic[DepsT]):
             return
         # The declaration saved now, not at load: another Pax process may have replaced it since.
         stored = self._process.stored(entry.name)
+        cleaned = self._without_overrides(entry.name, settings, (stored or entry.declaration).settings)
         if launched:
             update['enabled'] = (stored or entry.declaration).enabled
         if stored is None:
+            update['settings'] = cleaned
             store.save_plugin(entry.declaration.model_copy(update=update), requires=host.requirements)
             return
         tags = stored_requirements(store.plugin_requirements(entry.name), stored.settings)
-        update['settings'] = {**settings, **withheld(stored.settings, tags)}
+        update['settings'] = {**cleaned, **withheld(stored.settings, tags)}
         store.save_plugin(stored.model_copy(update=update), requires=host.requirements)
 
     def _requirements(self, entry: PluginEntry[DepsT]) -> Requirements:
