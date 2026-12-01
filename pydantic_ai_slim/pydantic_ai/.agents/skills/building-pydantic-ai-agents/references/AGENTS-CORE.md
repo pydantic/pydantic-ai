@@ -55,7 +55,7 @@ If the user is choosing between output modes:
 
 ## Picking One of a Run-Time Set
 
-Use `Choices({key: description})` when the model has to pick one of a set that only exists once the run is under
+Use `Choices({key: description})` (2.46+) when the model has to pick one of a set that only exists once the run is under
 way — the records a search returned, the actions available on a screen. Each option carries its meaning into the
 schema, the output is validated against the keys, and it is a type, so the same value also works as a model field
 or a tool parameter — there, write `Annotated[str, Intent]` so type checkers see a `str`. For a set you know when you write the code, use a `Literal` or an `Enum` (with
@@ -372,7 +372,7 @@ Good defaults:
 - primary expensive/strong model, cheaper fallback for resilience
 - same prompt/output contract across both models
 - per-model settings only when the user actually needs them
-- `model_settings={'max_retries': 0}` on the agent, or on every candidate but the last, so the provider SDK's own
+- `model_settings={'max_retries': 0}` (2.58+) on the agent, or on every candidate but the last, so the provider SDK's own
   retries (2 by default on OpenAI, Anthropic, Groq and Cohere) don't hold up the fallback; Bedrock and xAI ignore it
   with an `UnsupportedSettingWarning`, so with one of those in the chain set it on the other candidates' `settings`
 - `fallback_on=(ModelAPIError, ContentFilterError, OutputTokenLimitExceeded, UnsupportedSettingWarning)` (the default plus
@@ -387,7 +387,7 @@ The answering response's `failed_attempts` lists the attempts the fallback moved
 cost limits, but not in the answering response's `usage`. Neither they nor failed attempts count towards
 `UsageLimits.request_limit`, which bounds the model responses the agent acts on, not requests sent to the provider.
 
-`UsageLimits` also takes `tool_calls_limit`, token limits (`input_tokens_limit`, `output_tokens_limit`, `total_tokens_limit`, `per_request_input_tokens_limit`) and `cost_limit`. To cap how many runs an agent executes at once, pass `Agent(max_concurrency=...)`; to cap concurrent requests to one model across agents in a process, wrap it in `ConcurrencyLimitedModel`. Both limit concurrency, not requests per minute, so still handle rate-limit errors.
+`UsageLimits` also takes `tool_calls_limit`, token limits (`input_tokens_limit`, `output_tokens_limit`, `total_tokens_limit`, `per_request_input_tokens_limit`) and `cost_limit` (2.23+). To cap how many runs an agent executes at once, pass `Agent(max_concurrency=...)`; to cap concurrent requests to one model across agents in a process, wrap it in `ConcurrencyLimitedModel`. Both limit concurrency, not requests per minute, so still handle rate-limit errors.
 
 To react to a specific kind of failure regardless of provider, catch an error category rather than inspecting status codes or provider exceptions: `ModelRateLimitError` (with `retry_after`), `ModelQuotaExceededError` (exhausted quota or billing, only when the provider says so; waiting won't help), `ModelUnavailableError` and its `ModelOverloadedError` (only when the provider says overloaded, e.g. HTTP 529), `ModelServerError` (other 5xx), `ModelConnectionError` (and its `ModelTimeoutError`, which includes an HTTP 408), or `ModelRequestRejectedError` (a 400/413/422 or other rejection that resending unchanged won't fix) and its `ModelAuthenticationError` (401/403, bad or unauthorized credentials), `ModelNotFoundError` (404, unknown model or resource), `ModelContextWindowExceededError` and `ModelSchemaTooComplexError` (the provider couldn't compile the strict schemas, like Anthropic's "schema is too complex" 400; when it rejects the Native Output a bare structured `output_type` inferred, the run sends the request again in Tool Output on the same model instead of raising it, before `ModelFallback` moves on; a `FallbackModel` handles the error itself instead, so use `ModelFallback` or wrap the type in `ToolOutput`). A specific category wins over the generic rejection: a 400 context overflow is a `ModelContextWindowExceededError`, and Anthropic's out-of-credits 400 is a `ModelQuotaExceededError`, not a rejection. A retry predicate can skip permanent failures with `isinstance(e, ModelRequestRejectedError | ModelQuotaExceededError)`. A successful request whose response the model can't use is a model error too: `ModelEmptyResponseError` (no response, e.g. an empty stream or no `choices`; often transient) or `ModelInvalidResponseError` (a response that doesn't match the API's schema); both are also `UnexpectedModelBehavior` for existing `except` clauses, while a response the agent loop rejects after the model returned it stays a plain `UnexpectedModelBehavior`. Some adapters still raise a plain `ModelAPIError` for the same kind of response (e.g. OpenRouter's `null` `choices`, or a non-JSON body on most providers), so catch `ModelAPIError` to handle all of them. All are `ModelAPIError`s, so `ModelFallback` and `FallbackModel` fall back on them by default; one that came with an HTTP status is also a `ModelHTTPError`, and a custom model can raise such a combined error with `ModelHTTPError.for_category(category, status_code=..., model_name=...)`. An error inside an already open stream gets the status the same error has before the stream opens, with `in_stream=True`, so errors don't depend on whether the request was streamed. Provider details are on `provider_error_code`, `provider_error_type`, and `body`; `retry_after` is on every `ModelAPIError`, `ModelHTTPError.provider_retry_hint` reads `x-should-retry`, and `ModelConnectionError.phase` (`'pool'`, `'connect'`, `'write'`, `'read'`) says whether the request may have reached the provider. Embedding models (`Embedder`) raise the same errors, and so does a realtime model whose connection the provider rejects with an HTTP status.
 
@@ -402,7 +402,7 @@ warnings.filterwarnings('error', category=UsageLimitUnavailableWarning)
 ```
 
 
-To bound how long one model can hold up the fallback, set `model_settings={'request_timeout': seconds}`. Unlike
+To bound how long one model can hold up the fallback, set `model_settings={'request_timeout': seconds}` (2.58+). Unlike
 `timeout`, which the provider SDK applies to each attempt and re-arms on every retry, it is one deadline enforced by
 Pydantic AI over all attempts at a request to one model, and over reading a streamed response through its last chunk
 (consumer time included). Expiry raises `ModelRequestTimeout` (a `ModelAPIError`), which `ModelFallback` and `FallbackModel` fall back on
