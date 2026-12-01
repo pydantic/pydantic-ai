@@ -1049,6 +1049,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         for clients that don't support them (e.g. Bedrock, Vertex). Thinking-block binding is likewise narrowed, but
         by client class rather than by base URL: its beta and drop-block retry are verified against
         Anthropic's Messages API, which a proxied or gateway `AsyncAnthropic` still reaches.
+
+        A `json_schema_transformer` from `_instance_profile_defaults` that moves a strict schema's draft-07
+        `definitions` is dropped when the resolved `supports_json_schema_output` is off, since tools then go out
+        without `strict`.
         """
         _profile = super().profile
         client = self._provider.client
@@ -1095,6 +1099,14 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     and not bedrock_lacks_claude_structured_output(self._model_name),
                 ),
             )
+        if _profile.get('json_schema_transformer') is _ClaudeAPIJsonSchemaTransformer and not _profile.get(
+            'supports_json_schema_output', False
+        ):
+            # `_map_tool_definition` then sends a strict tool without `strict`, where the `$ref`s may dangle, and a
+            # moved `dict` entry would be closed to `{}`.
+            _profile = merge_profile(
+                _profile, AnthropicModelProfile(json_schema_transformer=AnthropicJsonSchemaTransformer)
+            )
         return cast(AnthropicModelProfile, _profile)
 
     def _instance_profile_defaults(self, profile: ModelProfile) -> ModelProfile:
@@ -1139,7 +1151,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         `json_schema_transformer` moves a strict schema's draft-07 `definitions` under `$defs` on plain `AsyncAnthropic`
         clients, proxies and the Pydantic AI Gateway included. The move is verified on the Claude API only, so every
         other client class, the `AsyncAnthropic` subclasses included, keeps `AnthropicJsonSchemaTransformer`, and so
-        does a provider whose profile sets another transformer.
+        does a provider whose profile sets another transformer. `profile` drops it again when the resolved
+        `supports_json_schema_output` is off.
         """
         client = self._provider.client
         if 'deprecation' in profile and isinstance(client, _OWN_DEPRECATION_SCHEDULE_CLIENTS):

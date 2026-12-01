@@ -25,8 +25,9 @@ from pydantic_ai import Agent, DeferredToolRequests, ExternalToolset, RunContext
 from pydantic_ai._json_schema import JsonSchema
 from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.messages import ModelResponse, ThinkingPart
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.output import NativeOutput
-from pydantic_ai.profiles import ModelProfile, merge_profile
+from pydantic_ai.profiles import ModelProfile, ModelProfileSpec, merge_profile
 from pydantic_ai.providers import Provider
 from pydantic_ai.settings import ModelSettings
 
@@ -369,10 +370,101 @@ async def test_strict_tool_draft07_definitions_by_client(allow_model_requests: N
     ]
 
 
-def test_draft07_definitions_kept_by_another_transformer():
-    """A profile that sets another `json_schema_transformer` keeps it, from the provider's profile and the user's.
+def _without_structured_output(default: ModelProfile) -> ModelProfile:
+    return merge_profile(default, ModelProfile(supports_json_schema_output=False))
 
-    A unit test, as it checks profile resolution, which sends no request.
+
+@pytest.mark.parametrize(
+    ('model_name', 'profile'),
+    [
+        pytest.param('claude-sonnet-4-0', None, id='model'),
+        pytest.param('claude-haiku-4-5', ModelProfile(supports_json_schema_output=False), id='profile'),
+        pytest.param('claude-haiku-4-5', _without_structured_output, id='profile-callable'),
+    ],
+)
+def test_draft07_definitions_kept_in_tool_sent_without_strict(model_name: str, profile: ModelProfileSpec | None):
+    """A tool the model gets without `strict` keeps its `definitions`, as text, where a `dict` entry stays open.
+
+    Under `$defs`, `transform_schema()` would close the entry to `{}`. A unit test: what's under test is the schema the
+    request is prepared with.
+    """
+    model = AnthropicModel(model_name, provider=AnthropicProvider(api_key='x'), profile=profile)
+    tool = ToolDefinition(
+        name='save_labels',
+        parameters_json_schema={
+            'type': 'object',
+            'properties': {'labels': {'$ref': '#/definitions/Labels'}},
+            'required': ['labels'],
+            'definitions': {'Labels': {'type': 'object', 'additionalProperties': {'type': 'string'}}},
+        },
+        strict=True,
+    )
+
+    _, prepared = model.prepare_request(None, ModelRequestParameters(function_tools=[tool]))
+
+    [prepared_tool] = prepared.function_tools
+    assert prepared_tool.parameters_json_schema == snapshot(
+        {
+            'type': 'object',
+            'properties': {'labels': {'$ref': '#/definitions/Labels'}},
+            'additionalProperties': False,
+            'required': ['labels'],
+            'description': (
+                "{definitions: {'Labels': {'type': 'object', 'additionalProperties': {'type': 'string'}}}}"
+            ),
+        }
+    )
+
+
+def test_draft07_definitions_moved_in_tool_sent_with_strict_by_profile():
+    """A user's `supports_json_schema_output=True` sends the tool with `strict`, so its `definitions` move.
+
+    A unit test: what's under test is the schema the request is prepared with.
+    """
+    model = AnthropicModel(
+        'claude-sonnet-4-0',
+        provider=AnthropicProvider(api_key='x'),
+        profile=ModelProfile(supports_json_schema_output=True),
+    )
+    tool = ToolDefinition(
+        name='save_address',
+        parameters_json_schema={
+            'type': 'object',
+            'properties': {'home': {'$ref': '#/definitions/Address'}},
+            'required': ['home'],
+            'definitions': {
+                'Address': {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': ['city']}
+            },
+        },
+        strict=True,
+    )
+
+    _, prepared = model.prepare_request(None, ModelRequestParameters(function_tools=[tool]))
+
+    [prepared_tool] = prepared.function_tools
+    assert prepared_tool.parameters_json_schema == snapshot(
+        {
+            '$defs': {
+                'Address': {
+                    'type': 'object',
+                    'properties': {'city': {'type': 'string'}},
+                    'additionalProperties': False,
+                    'required': ['city'],
+                }
+            },
+            'type': 'object',
+            'properties': {'home': {'$ref': '#/$defs/Address'}},
+            'additionalProperties': False,
+            'required': ['home'],
+        }
+    )
+
+
+def test_draft07_definitions_kept_by_another_transformer():
+    """A profile that sets its own `json_schema_transformer` keeps it, from the provider's profile and the user's.
+
+    The user's wins even when it's the base class, which the moving transformer would otherwise replace. A unit test, as
+    it checks profile resolution, which sends no request.
     """
 
     class CustomTransformer(AnthropicJsonSchemaTransformer):
@@ -386,14 +478,14 @@ def test_draft07_definitions_kept_by_another_transformer():
             )
 
     from_provider = AnthropicModel('claude-haiku-4-5', provider=CustomProvider(api_key='x'))
-    from_user = AnthropicModel(
-        'claude-haiku-4-5',
-        provider=AnthropicProvider(api_key='x'),
-        profile=ModelProfile(json_schema_transformer=CustomTransformer),
-    )
-
     assert from_provider.profile.get('json_schema_transformer') is CustomTransformer
-    assert from_user.profile.get('json_schema_transformer') is CustomTransformer
+
+    for transformer in (CustomTransformer, AnthropicJsonSchemaTransformer):
+        user_profile = ModelProfile(json_schema_transformer=transformer)
+        specs: list[ModelProfileSpec] = [user_profile, lambda default, user=user_profile: merge_profile(default, user)]
+        for spec in specs:
+            from_user = AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(api_key='x'), profile=spec)
+            assert from_user.profile.get('json_schema_transformer') is transformer
 
 
 # =============================================================================
