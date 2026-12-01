@@ -1228,7 +1228,8 @@ class PlaywrightBrowserSession:
         `snapshot` would read along with the page.
         """
         for index, frame in enumerate(page.frames):
-            if self._is_off_web(frame.url) if index == 0 else self.withholds_subframe(frame.url):
+            withheld = self._is_off_web(frame.url) if index == 0 else self.withholds_subframe(frame.url)
+            if withheld:
                 return frame.url
         return None
 
