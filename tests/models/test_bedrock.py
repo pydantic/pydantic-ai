@@ -101,7 +101,6 @@ from ..conftest import IsDatetime, IsInstance, IsNow, IsStr, TestEnv, legacy_ret
 from .conftest import stream_bedrock_converse_mock
 
 with try_import() as imports_successful:
-    import boto3
     from botocore.awsrequest import AWSPreparedRequest, AWSResponse, HTTPHeaders
     from botocore.client import BaseClient
     from botocore.credentials import RefreshableCredentials
@@ -865,7 +864,9 @@ async def test_bedrock_request_client_side_error_not_wrapped(
 
 
 @pytest.mark.parametrize('stream', [False, True])
-async def test_bedrock_credential_refresh_error_falls_back(allow_model_requests: None, env: TestEnv, stream: bool):
+async def test_bedrock_credential_refresh_error_falls_back(
+    allow_model_requests: None, env: TestEnv, mocker: MockerFixture, stream: bool
+):
     """botocore refreshes expired credentials while it signs the request, so a failed refresh surfaces from the API call.
 
     Not a VCR test: the refresh fails before a request is sent.
@@ -875,8 +876,7 @@ async def test_bedrock_credential_refresh_error_falls_back(allow_model_requests:
     def refresh() -> dict[str, str]:
         raise CredentialRetrievalError(provider='container-role', error_msg='Read timed out')
 
-    session = BotocoreSession()
-    session._credentials = RefreshableCredentials(  # pyright: ignore[reportAttributeAccessIssue]
+    credentials = RefreshableCredentials(
         access_key='test-access-key',
         secret_key='test-secret-key',
         token='test-token',
@@ -884,10 +884,8 @@ async def test_bedrock_credential_refresh_error_falls_back(allow_model_requests:
         refresh_using=refresh,
         method='container-role',
     )
-    client: BedrockRuntimeClient = boto3.Session(botocore_session=session).client(  # pyright: ignore[reportUnknownMemberType]
-        'bedrock-runtime', region_name='us-east-1'
-    )
-    model = BedrockConverseModel('us.amazon.nova-micro-v1:0', provider=BedrockProvider(bedrock_client=client))
+    mocker.patch.object(BotocoreSession, 'get_credentials', return_value=credentials)
+    model = BedrockConverseModel('us.amazon.nova-micro-v1:0', provider=BedrockProvider(region_name='us-east-1'))
     agent = Agent(FallbackModel(model, TestModel(custom_output_text='from fallback')))
 
     if stream:
