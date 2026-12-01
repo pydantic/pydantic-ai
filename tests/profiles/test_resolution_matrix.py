@@ -114,6 +114,7 @@ with try_import() as openai_imports:
         AzureProvider,
         _AzureGrokJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
     )
+    from pydantic_ai.providers.bedrock_mantle import BedrockMantleProvider
     from pydantic_ai.providers.cerebras import CerebrasProvider
     from pydantic_ai.providers.crusoe import CrusoeProvider
     from pydantic_ai.providers.deepseek import DeepSeekProvider
@@ -755,6 +756,36 @@ def test_openrouter_gpt_6_2(model_name: str):
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+@pytest.mark.parametrize(
+    ('provider', 'model_name'),
+    [
+        ('azure', 'gpt-6.2-sol'),
+        ('azure', 'gpt-6.2-astra'),
+        ('bedrock-mantle', 'openai.gpt-6.2-sol'),
+        ('openrouter', 'openai/gpt-6.2-sol'),
+        ('vercel', 'openai/gpt-6.2-sol'),
+    ],
+)
+def test_gpt_6_2_stable_instructions_as_input_off_beyond_openai(provider: str, model_name: str):
+    """Providers other than OpenAI's own API don't set GPT-6.2's leading-input instructions flag.
+
+    `test_openai_gpt_6_2` pins the flag on `OpenAIProvider`, where the uncached top-level field was measured.
+    Other providers serving the same model keep the instructions in the top-level field until measured there.
+
+    Not a VCR test: this validates local provider-profile capability resolution.
+    """
+    provider_class = {
+        'azure': AzureProvider,
+        'bedrock-mantle': BedrockMantleProvider,
+        'openrouter': OpenRouterProvider,
+        'vercel': VercelProvider,
+    }[provider]
+    profile = provider_class.model_profile(model_name)
+    assert profile is not None
+    assert profile.get('openai_responses_stable_instructions_as_input', False) is False
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 @pytest.mark.parametrize('model_name', ['gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-6-astra'])
 def test_openai_gpt_5_6_reasoning_mode(model_name: str):
     """Not a VCR test: this validates local provider-profile capability resolution."""
@@ -1169,10 +1200,14 @@ def test_xai_grok_4_7():
 
 @pytest.mark.skipif(not mistral_imports(), reason='mistral not installed')
 def test_mistral_mistral_large():
+    """`mistral-large-latest` points at Large 4, which always reasons and takes graded efforts."""
     profile = MistralProvider.model_profile('mistral-large-latest')
     assert _normalize(profile) == snapshot(
         {
             'tool_call_id_length': 9,
+            'supports_thinking': True,
+            'thinking_always_enabled': True,
+            'mistral_reasoning_efforts': frozenset({'low', 'medium', 'high'}),
             'supports_inline_system_prompts': True,
         }
     )
@@ -1918,10 +1953,14 @@ def test_bedrock_minimax():
 
 @pytest.mark.skipif(not bedrock_imports(), reason='bedrock not installed')
 def test_bedrock_deepseek_v3_2():
-    """DeepSeek V3.2 via Bedrock: Bedrock-specific thinking override on top of upstream `deepseek_model_profile`."""
+    """DeepSeek V3.2 via Bedrock: Bedrock-specific thinking override and inline tool schemas on top of upstream `deepseek_model_profile`.
+
+    `test_bedrock_deepseek_v3_2_sends_object_tool_arguments_as_objects` covers the request this sends (#12273).
+    """
     profile = BedrockProvider.model_profile('deepseek.v3.2')
     assert _normalize(profile) == snapshot(
         {
+            'json_schema_transformer': InlineDefsJsonSchemaTransformer,
             'supports_thinking': True,
             'bedrock_thinking_variant': 'deepseek',
             'bedrock_supports_stop_sequences': False,
