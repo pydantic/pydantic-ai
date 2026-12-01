@@ -1667,9 +1667,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.images.retry_text = text
             self.console.print('Choose a model first: /set model <Tab>', style=theme.color(theme.WARNING))
             return False
+        images: list[BinaryContent] = []
         try:
             # Before waiting for the terminal: once the prompt left the queue, only this holds its images.
-            text, images = self.images.resolve(text)
+            # An agent's text is literal and carries no images, so a marker in it neither resolves nor attaches the user's.
+            if source is None:
+                text, images = self.images.resolve(text)
         except ValueError as exc:
             self.console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
             return False

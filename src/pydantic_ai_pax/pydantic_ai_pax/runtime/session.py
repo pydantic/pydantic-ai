@@ -1256,7 +1256,8 @@ class Session(Generic[DepsT, OutputT]):
         A prompt another agent wrote, from `source`, is saved as that agent's message, and the run gives it that voice.
         """
         if text is not None and source is not None:
-            return text, [agent_request(text, source, self._messages)], [AgentPrompt(text, source)]
+            voice: list[AgentCapability[DepsT]] = [AgentPrompt(text, source)]
+            return text, [agent_request(text, source, self._messages)], voice
         content = self._prompt_content(text, images)
         return content, [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else [], []
 

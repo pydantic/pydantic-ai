@@ -212,6 +212,13 @@ def test_approval_question_offers_the_three_choices() -> None:
             PermissionDecision(approved=True, remember=True),
         ),
         (
+            AskUserResponse(
+                answers=(AskUserAnswer(header=HEADER, selected=(APPROVE_SESSION,)),),
+                answered_by='the orchestrating agent',
+            ),
+            PermissionDecision(approved=False),
+        ),
+        (
             AskUserResponse(answers=(AskUserAnswer(header=HEADER, selected=(DENY,)),)),
             PermissionDecision(approved=False),
         ),

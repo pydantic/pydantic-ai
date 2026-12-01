@@ -14,8 +14,8 @@ from pydantic_ai.messages import (
     OperatorSource,
     UserPromptPart,
 )
-from pydantic_ai_harness.sub_agents._parent_message import (  # pyright: ignore[reportPrivateUsage]
-    _replace_part,
+from pydantic_ai_harness.sub_agents._parent_message import (
+    _replace_part,  # pyright: ignore[reportPrivateUsage]
     parent_message,
 )
 
@@ -57,7 +57,7 @@ def agent_request(text: str, source: str, history: Sequence[ModelMessage]) -> Mo
     return ModelRequest(parts=parts)
 
 
-class AgentPrompt(AbstractCapability[None]):
+class AgentPrompt(AbstractCapability[object]):
     """Gives a run that starts from a prompt another agent wrote the agent's voice.
 
     The run starts from the text as any run starts from its prompt, so `ctx.prompt` and other capabilities see it
@@ -69,7 +69,7 @@ class AgentPrompt(AbstractCapability[None]):
         self.source = source
 
     async def before_model_request(
-        self, ctx: RunContext[None], request_context: 'ModelRequestContext'
+        self, ctx: RunContext[object], request_context: 'ModelRequestContext'
     ) -> 'ModelRequestContext':
         if ctx.run_step != 1:
             return request_context
@@ -78,6 +78,8 @@ class AgentPrompt(AbstractCapability[None]):
         )
         prompt = next(part for part in request.parts if isinstance(part, UserPromptPart))
         # In history, and in the request about to be sent, which an earlier hook may have given a copy of it.
-        delivered = agent_request(self.text, self.source, ctx.messages).parts
+        # The prompt's current content, which an input guardrail may have redacted, not the text it started as.
+        assert isinstance(prompt.content, str), 'the run started from a text prompt'
+        delivered = agent_request(prompt.content, self.source, ctx.messages).parts
         _replace_part(prompt, delivered, [*ctx.messages, *request_context.messages])
         return request_context
