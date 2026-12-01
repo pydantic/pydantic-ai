@@ -88,6 +88,9 @@ ZAI = Provider(
     restart_on_rate_limit=True,
     declares_model=True,
 )
+# A second Coding Plan account, whose subscription ends 2026-12-18. A configured chain names its link right after a
+# `ZAI` link, so the two accounts take turns. `.github/workflows/AGENTS.md` says how to remove it.
+ZAI_BACKUP = replace(ZAI, secret_variable='ZAI_BACKUP_API_KEY', plan='the backup Coding Plan')
 # The entry a run's config declares for a model, when its provider declares the model. OpenCode 2.2.5's bundled catalog
 # lacks GLM-5.4 and gives a declared model it lacks a 200,000-token context and a 32,000-token output limit, so this
 # entry restores the limits https://models.dev/api.json lists for `zai-coding-plan/glm-5.4`. Its settings are the ones
@@ -134,7 +137,8 @@ MISTRAL = Provider(
 # douwebot passes no configured chain, so no douwebot receipt names a link's `review_engine`. Give each served model
 # its own `ReviewEngine` before douwebot runs a configured chain.
 CHAIN_LINKS = {
-    (provider.name, provider.secret_variable): provider for provider in (OPENCODE_GO, ZAI, OPENCODE_ZEN_FREE, MISTRAL)
+    (provider.name, provider.secret_variable): provider
+    for provider in (OPENCODE_GO, ZAI, ZAI_BACKUP, OPENCODE_ZEN_FREE, MISTRAL)
 }
 
 

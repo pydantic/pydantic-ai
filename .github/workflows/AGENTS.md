@@ -625,6 +625,7 @@ outside this table makes the whole value invalid:
 |---|---|---|
 | `opencode-go`, OpenCode Go | `OPENCODE_API_KEY` | `OpenCode Go` |
 | `zai-coding-plan`, the GLM Coding Plan | `ZAI_API_KEY` | `the Coding Plan` |
+| `zai-coding-plan`, a second GLM Coding Plan account | `ZAI_BACKUP_API_KEY` | `the backup Coding Plan` |
 | `opencode`, OpenCode Zen | `null` | `the OpenCode Zen free tier` |
 | `mistral`, Mistral's API | `MISTRAL_API_KEY` | `Mistral Vibe` |
 
@@ -640,6 +641,11 @@ the `PR Review Checks` cases included:
 - A link whose secret is empty is left out.
 - Consecutive entries on one model rotate by the run number plus the check's place in the `detect` matrix, so they
   take turns being tried first.
+- `ZAI_BACKUP_API_KEY` holds the key of a second Coding Plan account, whose subscription ends 2026-12-18. Pydanty and
+  the gh-aw workflows never use it. Name its link right after a `ZAI_API_KEY` link, so the two accounts take turns.
+  When the subscription ends, delete the secret, so the chain leaves the link out, and drop the link's entry from the
+  variable. Only then remove `ZAI_BACKUP` from `CHAIN_LINKS`, its row above and its secret in the review step's `env`:
+  an entry outside `CHAIN_LINKS` makes the whole value invalid.
 - The config of each configured link's run declares the link's model, so OpenCode 2.2.5 runs a model its bundled
   catalog lacks, such as `hy4-flash-free`. The declaration is the model's `MODEL_DECLARATIONS` entry, or empty for a
   model without one. An empty declaration leaves a model the catalog has unchanged.
