@@ -23,6 +23,7 @@ from pydantic_ai.usage import UsageLimits
 from pydantic_ai_pax.cli import acp as pax_acp, login as pax_login
 from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, PaxACPAgent, open_acp_agent
 from pydantic_ai_pax.config import PluginSettings, Settings
+from pydantic_ai_pax.config.project_settings import load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore, file_sha256
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr
@@ -573,8 +574,8 @@ async def test_acp_loads_saved_drop_in_and_launch_plugins_and_skips_ask_user(tmp
     assert 'delegate_task' not in seen_tools[1]
 
 
-async def test_acp_ignores_launch_directory_project_plugins(tmp_path: Path) -> None:
-    """`.clai/settings.json` project plugins in the launch directory do not load into an ACP session in another folder."""
+async def test_acp_ignores_launch_directory_project_settings(tmp_path: Path) -> None:
+    """Approved `.clai/settings.json` settings and plugins in the launch directory do not apply to ACP sessions."""
     launch, opened = tmp_path / 'launch', tmp_path / 'opened'
     launch.mkdir()
     opened.mkdir()
@@ -583,9 +584,17 @@ async def test_acp_ignores_launch_directory_project_plugins(tmp_path: Path) -> N
     proj_file.write_text(_instruction_plugin_source('LaunchProj', 'FROM_LAUNCH_PROJECT'), encoding='utf-8')
     (launch / '.clai').mkdir()
     (launch / '.clai' / 'settings.json').write_text(
-        json.dumps({'plugins': [{'id': 'launch_proj', 'factory': 'launch_proj', 'path': str(proj_file)}]}),
+        json.dumps(
+            {
+                'instructions': 'FROM_LAUNCH_PROJECT_SETTINGS',
+                'plugins': [{'id': 'launch_proj', 'factory': 'launch_proj', 'path': str(proj_file)}],
+            }
+        ),
         encoding='utf-8',
     )
+    store.approve_project_settings(launch, {'run.instructions': 'FROM_LAUNCH_PROJECT_SETTINGS'})
+    # Verify the approval actually takes effect for a path that reads project settings.
+    assert load_project_settings(launch, store=store).overrides == {'run.instructions': 'FROM_LAUNCH_PROJECT_SETTINGS'}
 
     seen: list[str] = []
 
@@ -602,18 +611,24 @@ async def test_acp_ignores_launch_directory_project_plugins(tmp_path: Path) -> N
             await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
 
     assert 'FROM_LAUNCH_PROJECT' not in seen[0]
+    assert 'FROM_LAUNCH_PROJECT_SETTINGS' not in seen[0]
 
 
 def test_pax_acp_cli_ignores_launch_directory_project_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli: CliRunner, served: list[PaxACPAgent], models: list[object]
 ) -> None:
-    """`pax acp` ignores `.clai/settings.json` in the launch directory."""
+    """`pax acp` ignores approved `.clai/settings.json` overrides in the launch directory."""
     launch = tmp_path / 'launch'
     (launch / '.clai').mkdir(parents=True)
     (launch / '.clai' / 'settings.json').write_text(
         json.dumps({'model': 'openai:from-launch-project', 'request_limit': 9}), encoding='utf-8'
     )
-    SettingsStore().approve_project_settings(launch, {'model': 'openai:from-launch-project', 'run.request_limit': 9})
+    store = SettingsStore()
+    store.approve_project_settings(launch, {'model': 'openai:from-launch-project', 'run.request_limit': 9})
+    assert load_project_settings(launch, store=store).overrides == {
+        'model': 'openai:from-launch-project',
+        'run.request_limit': 9,
+    }
     monkeypatch.chdir(launch)
     result = run_cli('acp')
     assert result.returncode == 0

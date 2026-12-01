@@ -28,7 +28,7 @@ from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import SETTING_FIELDS, Settings, resolve_settings
-from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
+from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.resolver import ModelResolver
@@ -60,7 +60,11 @@ arguments, giving `pax --login`. Both sign in and exit, as the RFD asks.
 
 
 class _SessionAgent(WrapperAgent[None, str]):
-    """Dispatches each ACP prompt to that session's bound `StockAgent` via a `ContextVar`."""
+    """Dispatches each ACP prompt to that session's bound `StockAgent` via a `ContextVar`.
+
+    Workaround while harness's `PydanticAIACPAgent` accepts a single agent and reads `self._agent` only inside
+    `prompt()`; once `ACPSessionConfig` supports a per-session agent, `_ManagedPaxACPAgent` can drop this wrapper.
+    """
 
     def __init__(
         self, fallback: AbstractAgent[None, str], current: ContextVar[AbstractAgent[None, str] | None]
@@ -113,8 +117,8 @@ class _ManagedPaxACPAgent(PaxACPAgent):
         *,
         session_context: Callable[[str], tuple[AbstractAgent[None, str] | None, LiveRuntime | None]],
         on_close: Callable[[str], Awaitable[None]],
-        name: str | None = None,
-        version: str = '0.0.0',
+        name: str,
+        version: str,
         session_config: Callable[[ACPSession], Awaitable[ACPSessionConfig[None]]] | None = None,
         usage_limits: UsageLimits | None = None,
     ) -> None:
@@ -305,8 +309,7 @@ async def open_acp_agent(
         else await to_thread.run_sync(lambda: resolve_settings(store.overrides(), stored=True))
     )
     console = Console(file=sys.stderr, force_terminal=False)
-    builtins = STOCK_PLUGINS if effective.acp_sub_agents else DEFAULT_PLUGINS
-    process = ProcessPlugins[None](store=store, builtin=builtins, launch=launch_plugins)
+    process = ProcessPlugins[None](store=store, builtin=STOCK_PLUGINS, launch=launch_plugins)
     if launch_plugins:
         process.check_launch({}, console=console)
 
