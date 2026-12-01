@@ -134,7 +134,9 @@ class _RunPressedButtons:
     """
 
 
-_RUN_PRESSED_BUTTONS: ContextVar[_RunPressedButtons | None] = ContextVar('_RUN_PRESSED_BUTTONS', default=None)
+_RUN_PRESSED_BUTTONS: ContextVar[_RunPressedButtons | None] = ContextVar(
+    'pydantic_ai_harness.computer_use.run_pressed_buttons', default=None
+)
 """The buttons of the run whose `wrap_run` releases them at its end.
 
 It isn't kept on the run's `for_run` copy of the capability. A durable engine runs the tool from the toolset the agent
@@ -301,10 +303,10 @@ class _ActionRunner:
             await self._run(action, last=last)
         except WorkspaceUnavailableError:
             raise
-        except WorkspaceError as e:
-            if pressing and isinstance(e, UnsupportedActionError):
+        except WorkspaceError as exc:
+            if pressing and isinstance(exc, UnsupportedActionError):
                 self.pressed.remove(pressing)  # the display refused the press, so nothing is pressed
-            return str(e) or type(e).__name__
+            return str(exc) or type(exc).__name__
         released = (
             action.button if isinstance(action, MouseUp | Click) else 'left' if isinstance(action, Drag) else None
         )
@@ -406,8 +408,8 @@ async def _read_display_size(display: Display) -> tuple[int, int]:
         return await display.display_size()
     except WorkspaceUnavailableError:
         raise
-    except WorkspaceError as e:
-        raise ToolFailed(f'Reading the display size failed, so no action ran: {e}') from e
+    except WorkspaceError as exc:
+        raise ToolFailed(f'Reading the display size failed, so no action ran: {exc}') from exc
 
 
 @asynccontextmanager
@@ -434,8 +436,8 @@ async def _final_screenshot(runner: _ActionRunner, summary: list[str]) -> tuple[
         png = await runner.settled_screenshot() or await runner.display.screenshot()
     except WorkspaceUnavailableError:
         raise
-    except WorkspaceError as e:
-        raise ToolFailed(' '.join([*summary, f'Taking the screenshot failed: {e}'])) from e
+    except WorkspaceError as exc:
+        raise ToolFailed(' '.join([*summary, f'Taking the screenshot failed: {exc}'])) from exc
     if (size := png_size(png)) is None:
         raise UserError(
             'The display returned a screenshot that is not a PNG. `Display.screenshot` must return PNG bytes.'
@@ -581,11 +583,11 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
         except UserError:
             # A configuration error, such as a model the engine doesn't know, isn't a failure of the call.
             raise
-        except BaseException as e:
+        except BaseException as exc:
             # The durable step failed, timed out, lost its worker or was cancelled, after any number of actions ran.
             _record_presses_for_run_end(ctx, actions)
-            if isinstance(e, Exception):
-                raise ToolFailed(_INTERRUPTED) from e
+            if isinstance(exc, Exception):
+                raise ToolFailed(_INTERRUPTED) from exc
             raise
         return outcome
 
@@ -596,8 +598,8 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
         """Everything a call does on the screen, as one durable step: the result and the buttons still pressed."""
         try:
             return await self._perform_call_on_display(ctx, actions, call_inputs)
-        except (ToolFailed, WorkspaceUnavailableError, UserError) as e:
-            return _FailedCall.carry(e)
+        except (ToolFailed, WorkspaceUnavailableError, UserError) as exc:
+            return _FailedCall.carry(exc)
 
     async def _perform_call_on_display(
         self, ctx: RunContext[AgentDepsT], actions: list[ComputerToolAction], call_inputs: _CallInputs
@@ -624,11 +626,11 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
                     raise ModelRetry(refused)
                 _record_presses_for_run_end(ctx, actions)
                 return await self._act_and_look(runner, actions, call_inputs)
-            except (ToolFailed, ModelRetry) as e:
+            except (ToolFailed, ModelRetry) as exc:
                 # A failed call releases every button that may be pressed, so only a successful call reports any.
                 released, stuck = await _release_buttons_after_failure(runner)
-                message = f'{e.message.rstrip(".")}. {released}' if released else e.message
-                return _FailedCall(message, 'retry' if isinstance(e, ModelRetry) else 'tool', maybe_pressed=stuck)
+                message = f'{exc.message.rstrip(".")}. {released}' if released else exc.message
+                return _FailedCall(message, 'retry' if isinstance(exc, ModelRetry) else 'tool', maybe_pressed=stuck)
             except BaseException:
                 # Cancelled, such as by the tool's timeout, or the workspace was lost.
                 await _release_buttons(display, runner.pressed)
@@ -712,8 +714,8 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
         """The display's size, as its own durable step, because the request's tools are prepared in workflow code."""
         try:
             width, height = await _read_display_size(_required_display(ctx))
-        except (ToolFailed, WorkspaceUnavailableError, UserError) as e:
-            return _FailedCall.carry(e)
+        except (ToolFailed, WorkspaceUnavailableError, UserError) as exc:
+            return _FailedCall.carry(exc)
         return width, height
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:

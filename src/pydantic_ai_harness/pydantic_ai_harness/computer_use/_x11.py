@@ -573,8 +573,8 @@ class X11DisplayDriver:
                     await self._run_display_command(cleanup)
                 except WorkspaceUnavailableError:
                     raise
-                except Exception as e:
-                    failures.append(str(e))
+                except Exception as error:
+                    failures.append(str(error))
         if releasing.cancelled_caught:
             failures.append(f'releasing took longer than {RELEASE_TIMEOUT} seconds')
         return failures

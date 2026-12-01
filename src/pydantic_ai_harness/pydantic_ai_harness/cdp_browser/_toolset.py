@@ -341,8 +341,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             raise ModelRetry(
                 f'Timed out after {timeout:g}s waiting for {wait_for_event!r}; the command returned {result!r}'
             ) from None
-        except CDPError as e:
-            raise ModelRetry(str(e)) from None
+        except CDPError as exc:
+            raise ModelRetry(str(exc)) from None
         finally:
             if event is not None:
                 event.cancel()

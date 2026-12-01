@@ -1853,18 +1853,18 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             )
         try:
             await ctx.submit_output(call_part.tool_name, call_part.args_as_dict())
-        except ToolRetryError as e:
-            rejection = e.tool_retry
+        except ToolRetryError as exc:
+            rejection = exc.tool_retry
             assert isinstance(rejection, ToolReturnPart), '`submit_output` answers the `run_code` call'
             execution.output_submission = rejection
             execution.nested_returns[tool_call_id] = replace(
                 rejection, tool_name=call_part.tool_name, tool_call_id=tool_call_id
             )
             raise RuntimeError('The output was rejected, so the code stopped here.') from None
-        except (UsageLimitExceeded, OutputBlocked) as e:
+        except (UsageLimitExceeded, OutputBlocked) as exc:
             # Both end the run, as they would outside the sandbox. Snippet code can catch them at the call
             # site, so the feed re-raises them once it stops.
-            execution.run_ending_error = e
+            execution.run_ending_error = exc
             raise
         execution.output_submission = 'accepted'
         execution.nested_returns[tool_call_id] = ToolReturnPart(
