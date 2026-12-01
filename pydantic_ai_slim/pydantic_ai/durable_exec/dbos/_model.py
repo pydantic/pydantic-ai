@@ -10,6 +10,7 @@ from pydantic_ai import (
     ModelMessage,
     ModelResponse,
 )
+from pydantic_ai._context_size import mark_context_window
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.models import CompletedStreamedResponse, Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models._request_timeout import RequestDeadline, open_durable_unit_stream
@@ -52,7 +53,9 @@ class DBOSModel(WrapperModel):
             model_request_parameters: ModelRequestParameters,
         ) -> ModelResponse:
             with durable_unit_scope():
-                return await super(DBOSModel, self).request(messages, model_settings, model_request_parameters)
+                response = await super(DBOSModel, self).request(messages, model_settings, model_request_parameters)
+            mark_context_window(response, self.wrapped.model_name, self.wrapped.context_window)
+            return response
 
         self._dbos_wrapped_request_step = wrapped_request_step
 
@@ -80,7 +83,9 @@ class DBOSModel(WrapperModel):
 
                     async for _ in streamed_response:
                         pass
-            return streamed_response.get()
+            response = streamed_response.get()
+            mark_context_window(response, self.wrapped.model_name, self.wrapped.context_window)
+            return response
 
         self._dbos_wrapped_request_stream_step = wrapped_request_stream_step
 

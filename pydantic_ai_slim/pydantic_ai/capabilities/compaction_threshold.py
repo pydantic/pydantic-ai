@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from typing import Any
 
+from pydantic_ai._context_size import recorded_context_window
 from pydantic_ai._token_estimate import estimate_context_tokens
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import ModelRequestContext
@@ -62,8 +63,10 @@ class CompactionThreshold(AbstractCapability[Any]):
     """The context window `fraction` is of, in place of the serving model's.
 
     Set it when the model's profile doesn't know the window, or knows one that requests don't get, like a beta-gated
-    one. Under durable execution, set it, or `tokens`, for a workflow a newer release may replay: a model's profile
-    can change between releases, and the decision with it.
+    one. Under durable execution, a model request records the window of the model that served it, and a replay
+    measures with that; before the history has one, as on a run's first request, the model's current window is used,
+    which another release or pricing data could change. Set this, or `tokens`, for a decision that holds on replay from
+    the first request on.
     """
 
     id: str | None = 'compaction_threshold'
@@ -74,6 +77,7 @@ class CompactionThreshold(AbstractCapability[Any]):
     """
 
     _warned_unknown_window: bool = field(default=False, init=False, repr=False, compare=False)
+    _warned_live_window: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.fraction is not None and self.tokens is not None:
@@ -96,7 +100,7 @@ class CompactionThreshold(AbstractCapability[Any]):
     async def prepare_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        limit = self._limit(request_context)
+        limit = self._limit(ctx, request_context)
         if limit is not None and (
             estimate_context_tokens(
                 request_context.messages, model_request_parameters=request_context.model_request_parameters
@@ -106,11 +110,11 @@ class CompactionThreshold(AbstractCapability[Any]):
             ctx.request_compaction(reason='threshold')
         return request_context
 
-    def _limit(self, request_context: ModelRequestContext) -> int | None:
+    def _limit(self, ctx: RunContext[Any], request_context: ModelRequestContext) -> int | None:
         """The tokens to compact past for this attempt, or `None` when the window `fraction` is of isn't known."""
         if self.tokens is not None:
             return self.tokens
-        window = self.context_window or request_context.model.context_window
+        window = self.context_window or self._window(ctx, request_context)
         if window is None:
             if not self._warned_unknown_window:
                 self._warned_unknown_window = True
@@ -124,3 +128,25 @@ class CompactionThreshold(AbstractCapability[Any]):
             return None
         fraction = self.fraction if self.fraction is not None else _DEFAULT_FRACTION
         return max(1, int(window * fraction))
+
+    def _window(self, ctx: RunContext[Any], request_context: ModelRequestContext) -> int | None:
+        """The serving model's context window: as a durable model request recorded it, or as the model reports it now.
+
+        Under durable execution, a model request records the window of the model that served it on its response, so
+        a replay reads the window the recorded run decided with. Before the history has one for this model, the window
+        is the model's own, which a release or pricing data with another window could change on replay.
+        """
+        model = request_context.model
+        if (recorded := recorded_context_window(request_context.messages, model.model_name)) is not None:
+            return recorded
+        window = model.context_window
+        if window is not None and ctx.in_durable_context and not self._warned_live_window:
+            self._warned_live_window = True
+            warnings.warn(
+                f'`CompactionThreshold` measured a `fraction` of the `context_window` model {model.model_name!r} '
+                'reports now, as no response in the history recorded one for it, so a replay with another release '
+                'or pricing data can decide differently. Set `context_window` or `tokens` on `CompactionThreshold` '
+                'for a decision that holds on replay.',
+                UserWarning,
+            )
+        return window

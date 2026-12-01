@@ -156,6 +156,37 @@ async def test_tokens_or_a_given_window_need_no_known_window(threshold: Compacti
     assert [record.reason for record in result.compactions] == ['threshold']
 
 
+@pytest.mark.parametrize(('recorded_for', 'compacted'), [('primary', True), ('another', False)])
+async def test_a_recorded_window_wins_over_the_live_one(recorded_for: str, compacted: bool):
+    """A window a durable model request recorded for the serving model is used in place of the one it reports now."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('hi')]),
+        ModelResponse(
+            parts=[TextPart('hello')],
+            usage=usage(900),
+            metadata={'__pydantic_ai__': {'context_window': {'model_name': recorded_for, 'tokens': WINDOW}}},
+        ),
+    ]
+    # 900 tokens is past 85% of the recorded window, and under that of the window the model reports now.
+    agent = agent_with(tool_then_text(20, window=100_000), CompactionThreshold(), KeepLatestTurn())
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        result = await agent.run('next', message_history=history)
+
+    assert [record.reason for record in result.compactions] == (['threshold'] if compacted else [])
+
+
+async def test_a_run_without_durable_execution_records_no_window():
+    """Outside durable execution there's no replay to decide the same on, so responses aren't stamped."""
+    result = await agent_with(tool_then_text(100), CompactionThreshold(), KeepLatestTurn()).run('hi')
+
+    assert [message.metadata for message in result.all_messages() if isinstance(message, ModelResponse)] == [
+        None,
+        None,
+    ]
+
+
 @pytest.mark.parametrize(
     ('kwargs', 'message'),
     [

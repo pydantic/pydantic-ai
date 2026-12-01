@@ -5823,6 +5823,7 @@ async def test_durability_agent_with_model_retry(allow_model_requests: None, cli
                     finish_reason='tool_call',
                     run_id=IsStr(),
                     conversation_id=IsStr(),
+                    metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
                 ),
                 ModelRequest(
                     parts=[
@@ -5874,6 +5875,7 @@ async def test_durability_agent_with_model_retry(allow_model_requests: None, cli
                     finish_reason='tool_call',
                     run_id=IsStr(),
                     conversation_id=IsStr(),
+                    metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
                 ),
                 ModelRequest(
                     parts=[
@@ -5917,6 +5919,7 @@ async def test_durability_agent_with_model_retry(allow_model_requests: None, cli
                     finish_reason='stop',
                     run_id=IsStr(),
                     conversation_id=IsStr(),
+                    metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
                 ),
             ]
         )

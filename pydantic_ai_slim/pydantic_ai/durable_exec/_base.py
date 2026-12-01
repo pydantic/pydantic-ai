@@ -84,6 +84,7 @@ from pydantic_ai.workspaces import Workspace
 from pydantic_ai.workspaces.workspace import workspace_layers
 
 from .. import _usage_attribution
+from .._context_size import mark_context_window
 from .._run_context import durable_unit_scope, in_durable_unit
 from ..models.wrapper import serving_wrapper_scope
 from ._capability_operation import (
@@ -2002,6 +2003,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         try:
             async with self._durable_model_scope(params.model_id, params.run_context, serving=True) as (model, _):
                 response = await model.request(params.messages, params.model_settings, params.model_request_parameters)
+                mark_context_window(response, model.model_name, model.context_window)
         except BaseException:
             await self._withdraw_unreturned_response(params, response)
             raise
@@ -2048,6 +2050,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                     response = streamed.get()
                 # Read again, for what closing the stream filled in.
                 response = streamed.get()
+                mark_context_window(response, model.model_name, model.context_window)
         except BaseException as error:
             if response is None and streamed is not None:
                 # The stream failed while it was consumed: its request may already have been submitted.

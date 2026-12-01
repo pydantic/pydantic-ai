@@ -2138,6 +2138,7 @@ async def test_dbos_agent_with_hitl_tool(allow_model_requests: None, dbos: DBOS)
                 finish_reason='tool_call',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
             ),
             ModelRequest(
                 parts=[
@@ -2190,6 +2191,7 @@ async def test_dbos_agent_with_hitl_tool(allow_model_requests: None, dbos: DBOS)
                 finish_reason='stop',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
             ),
         ]
     )
@@ -2293,6 +2295,7 @@ def test_dbos_agent_with_hitl_tool_sync(allow_model_requests: None, dbos: DBOS):
                 finish_reason='tool_call',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
             ),
             ModelRequest(
                 parts=[
@@ -2345,6 +2348,7 @@ def test_dbos_agent_with_hitl_tool_sync(allow_model_requests: None, dbos: DBOS):
                 finish_reason='stop',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
             ),
         ]
     )
@@ -2418,6 +2422,7 @@ async def test_dbos_agent_with_model_retry(allow_model_requests: None, dbos: DBO
                 finish_reason='tool_call',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
             ),
             ModelRequest(
                 parts=[
@@ -2469,6 +2474,7 @@ async def test_dbos_agent_with_model_retry(allow_model_requests: None, dbos: DBO
                 finish_reason='tool_call',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
             ),
             ModelRequest(
                 parts=[
@@ -2512,6 +2518,7 @@ async def test_dbos_agent_with_model_retry(allow_model_requests: None, dbos: DBO
                 finish_reason='stop',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
             ),
         ]
     )
@@ -8285,12 +8292,16 @@ async def test_dbos_compact_history_runs_the_compaction_as_a_step(dbos: DBOS) ->
     assert [step['function_name'] for step in steps] == snapshot(['durability_compact_history__model.compact_messages'])
 
 
-async def test_dbos_compaction_threshold_decides_the_same_on_recovery(dbos: DBOS) -> None:
-    """`CompactionThreshold` decides in the workflow, from recorded usage, and has no step of its own.
+async def test_dbos_compaction_threshold_decides_the_same_on_recovery(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`CompactionThreshold` decides in the workflow with the context window the model step recorded.
 
-    The history's last response reported 900 tokens of a 1000-token window, past the default 85%, so the run compacts
-    before its request. Recovering from the request step decides the same from the same history: the recorded
-    compaction step is replayed rather than called again, and the steps are the same.
+    The first request has no recorded window, so it measures with the one the model reports and warns once. Its step
+    records the window on its response, and the tool call it made reported 880 tokens of a 1000-token window, past the
+    default 85%, so the run compacts before its next request. Recovering from that request after the model's window
+    changed decides the same, from the recorded window: the recorded compaction step is replayed rather than called
+    again, and the steps are the same.
     """
     compactions: list[int] = []
 
@@ -8304,6 +8315,10 @@ async def test_dbos_compaction_threshold_decides_the_same_on_recovery(dbos: DBOS
             )
 
     def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(
+                parts=[ToolCallPart('lookup', {})], usage=RequestUsage(input_tokens=880, output_tokens=20)
+            )
         return ModelResponse(parts=[TextPart('answered')], usage=RequestUsage(input_tokens=40, output_tokens=5))
 
     model = CompactingModel(
@@ -8318,29 +8333,34 @@ async def test_dbos_compaction_threshold_decides_the_same_on_recovery(dbos: DBOS
         capabilities=[CompactionThreshold(), NativeCompaction(), DBOSDurability()],
     )
 
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'found'
+
     @DBOS.workflow()
     async def run_durably() -> list[tuple[str, str]]:
-        result = await agent.run(
-            'And now?',
-            message_history=[
-                ModelRequest(parts=[UserPromptPart('Hello DBOS')]),
-                ModelResponse(parts=[TextPart('Hello!')], usage=RequestUsage(input_tokens=880, output_tokens=20)),
-            ],
-        )
+        result = await agent.run('Hello DBOS')
         return [(record.reason, record.handler) for record in result.compactions]
 
     wfid = str(uuid.uuid4())
-    with SetWorkflowID(wfid):
+    with SetWorkflowID(wfid), pytest.warns(UserWarning, match='no response in the history recorded one') as warned:
         assert await run_durably() == [('threshold', 'native')]
+    assert len(warned) == 1
     steps = await dbos.list_workflow_steps_async(wfid)
     assert [step['function_name'] for step in steps] == snapshot(
-        ['durability_compaction_threshold__model.compact_messages', 'durability_compaction_threshold__model.request']
+        [
+            'durability_compaction_threshold__model.request',
+            'durability_compaction_threshold__model.compact_messages',
+            'durability_compaction_threshold__model.request',
+        ]
     )
 
+    # Another release or pricing data reports another window: measured with it, 880 tokens would be far under 85%.
+    monkeypatch.setattr(CompactingModel, 'context_window', property(lambda self: 100_000))
     request_step = max(step['function_id'] for step in steps)
     handle = await DBOS.fork_workflow_async(wfid, request_step)
     assert await handle.get_result() == [('threshold', 'native')]
-    assert compactions == [2]
+    assert compactions == [1]
     forked = await dbos.list_workflow_steps_async(handle.workflow_id)
     assert [step['function_name'] for step in forked] == [step['function_name'] for step in steps]
 

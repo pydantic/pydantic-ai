@@ -12,6 +12,7 @@ summarized, but the context it leaves behind is the summary, its output.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from . import _utils
@@ -30,7 +31,9 @@ __all__ = (
     'context_tokens',
     'mark_compaction_kept_messages',
     'mark_context_input_tokens',
+    'mark_context_window',
     'marked_context_input_tokens',
+    'recorded_context_window',
 )
 
 # Unlike the continuation replace marker in `models/_continuation.py`, this one persists into history, where
@@ -42,6 +45,10 @@ _INITIAL_INPUT_TOKENS_KEY = 'initial_input_tokens'
 # as they were. A response among them measured the history before the compaction, so context-size estimates don't
 # read it as the compacted history's size. Core sets it only when they include a response with usage.
 _COMPACTION_KEPT_MESSAGES_KEY = 'compaction_kept_messages'
+# Internal, not public API: on a response a durable model unit returned, the context window of the model that served
+# it, as `{'model_name': ..., 'tokens': ...}`. Measured inside the unit, so a replay reads the recorded window rather
+# than the one its own release or pricing data would resolve, and decides what the recorded run did.
+_CONTEXT_WINDOW_KEY = 'context_window'
 
 
 def mark_context_input_tokens(response: ModelResponse | StreamedResponse, input_tokens: int) -> None:
@@ -75,6 +82,37 @@ def compaction_kept_messages(holder: ModelMessage) -> int:
     if _utils.is_str_dict(namespace) and isinstance(kept := namespace.get(_COMPACTION_KEPT_MESSAGES_KEY), int):
         return kept
     return 0
+
+
+def mark_context_window(response: ModelResponse, model_name: str, context_window: int | None) -> None:
+    """Record on `response` the context window of the model named `model_name` that served it, if it's known.
+
+    Called inside the durable unit that made the request, so the window is part of the unit's recorded result.
+    """
+    if context_window is None:
+        return
+    metadata = response.metadata or {}
+    metadata.setdefault(_PYDANTIC_AI_METADATA_KEY, {})[_CONTEXT_WINDOW_KEY] = {
+        'model_name': model_name,
+        'tokens': context_window,
+    }
+    response.metadata = metadata
+
+
+def recorded_context_window(messages: Sequence[ModelMessage], model_name: str) -> int | None:
+    """The context window `mark_context_window` recorded on the latest response served by `model_name`, or `None`."""
+    for message in reversed(messages):
+        if not isinstance(message, ModelResponse):
+            continue
+        namespace = (message.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
+        recorded = namespace.get(_CONTEXT_WINDOW_KEY) if _utils.is_str_dict(namespace) else None
+        if (
+            _utils.is_str_dict(recorded)
+            and recorded.get('model_name') == model_name
+            and isinstance(tokens := recorded.get('tokens'), int)
+        ):
+            return tokens
+    return None
 
 
 def context_input_tokens(response: ModelResponse) -> int:

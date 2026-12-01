@@ -221,7 +221,10 @@ class _ThresholdModel(FunctionModel):
         )
 
     def _respond(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        return ModelResponse(parts=[TextPart('done')], usage=RequestUsage(input_tokens=40, output_tokens=2))
+        # The first run's answer reports the input tokens the workflow was started with, the second's few.
+        [prompt] = [part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)]
+        input_tokens = int(prompt) if isinstance(prompt, str) and prompt.isdigit() else 40
+        return ModelResponse(parts=[TextPart('done')], usage=RequestUsage(input_tokens=input_tokens, output_tokens=20))
 
     async def compact_messages(
         self, request_context: ModelRequestContext, *, instructions: str | None = None
@@ -244,41 +247,48 @@ _threshold_agent = Agent(
 class CompactionThresholdWorkflow:
     @workflow.run
     async def run(self, input_tokens: int) -> list[str]:
-        history: list[ModelMessage] = [
-            ModelRequest(parts=[UserPromptPart('Hello')]),
-            ModelResponse(parts=[TextPart('Hi')], usage=RequestUsage(input_tokens=input_tokens, output_tokens=20)),
-        ]
-        result = await _threshold_agent.run('And now?', message_history=history)
+        # The first run's request records the model's window on its response, which the second run decides with.
+        first = await _threshold_agent.run(str(input_tokens))
+        result = await _threshold_agent.run('And now?', message_history=first.all_messages())
         return [record.reason for record in result.compactions]
+
+
+_LIVE_WINDOW_WARNING = 'no response in the history recorded one'
 
 
 @pytest.mark.parametrize(
     ('input_tokens', 'reasons', 'activities'),
     [
-        (880, ['threshold'], ['model_compact_messages', 'model_request']),
-        (100, [], ['model_request']),
+        (880, ['threshold'], ['model_request', 'model_compact_messages', 'model_request']),
+        (100, [], ['model_request', 'model_request']),
     ],
 )
 async def test_compaction_threshold_decides_in_the_workflow_and_replays(
-    client: Client, input_tokens: int, reasons: list[str], activities: list[str]
+    client: Client, monkeypatch: pytest.MonkeyPatch, input_tokens: int, reasons: list[str], activities: list[str]
 ):
-    """`CompactionThreshold` decides in workflow code, from the history's recorded usage, with no activity of its own.
+    """`CompactionThreshold` decides in workflow code with the window the model activity recorded, and no activity of its own.
 
-    Past 85% of the window the compaction is an activity before the request, and under it there's none; a replay
-    makes the same decision, so it schedules the same activities.
+    Past 85% of the window the compaction is an activity before the request, and under it there's none. The replay
+    runs where the model reports another window, as another release or pricing data could: it still decides with
+    the recorded one, so it schedules the same activities. The first run's request has no recorded window, so it
+    warns once.
     """
-    async with Worker(
-        client, task_queue=TASK_QUEUE, workflows=[CompactionThresholdWorkflow], plugins=[AgentPlugin(_threshold_agent)]
-    ):
-        handle = await client.start_workflow(
-            CompactionThresholdWorkflow.run,
-            args=[input_tokens],
-            id=f'{CompactionThresholdWorkflow.__name__}-{input_tokens}',
+    with pytest.warns(UserWarning, match=_LIVE_WINDOW_WARNING):
+        async with Worker(
+            client,
             task_queue=TASK_QUEUE,
-            execution_timeout=timedelta(seconds=30),
-        )
-        assert await handle.result() == reasons
-        recorded = await handle.fetch_history()
+            workflows=[CompactionThresholdWorkflow],
+            plugins=[AgentPlugin(_threshold_agent)],
+        ):
+            handle = await client.start_workflow(
+                CompactionThresholdWorkflow.run,
+                args=[input_tokens],
+                id=f'{CompactionThresholdWorkflow.__name__}-{input_tokens}',
+                task_queue=TASK_QUEUE,
+                execution_timeout=timedelta(seconds=30),
+            )
+            assert await handle.result() == reasons
+            recorded = await handle.fetch_history()
 
     assert [
         event.activity_task_scheduled_event_attributes.activity_type.name
@@ -286,7 +296,10 @@ async def test_compaction_threshold_decides_in_the_workflow_and_replays(
         if event.HasField('activity_task_scheduled_event_attributes')
     ] == [f'agent__temporal_compaction_threshold__{activity}' for activity in activities]
 
-    await Replayer(workflows=[CompactionThresholdWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(recorded)
+    # Measured with this window, 880 tokens would be far under 85% of it.
+    monkeypatch.setattr(FunctionModel, 'context_window', property(lambda self: 100_000))
+    with pytest.warns(UserWarning, match=_LIVE_WINDOW_WARNING):
+        await Replayer(workflows=[CompactionThresholdWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(recorded)
 
 
 def _answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
