@@ -570,7 +570,18 @@ async def test_acp_loads_saved_drop_in_and_launch_plugins_and_skips_ask_user(tmp
     assert 'FROM_DISABLED_PLUGIN' not in seen_instructions[0]
     assert 'FROM_ASK_USER_PLUGIN' not in seen_instructions[0]
 
-    # Explicit stock-only opt-out excludes user plugins.
+    # Explicit stock-only opt-out excludes user plugins and rejects launch_plugins.
+    with pytest.raises(ValueError, match='--stock cannot be combined with launch_plugins'):
+        async with open_acp_agent(
+            workspace=workspace,
+            model=model,
+            store=store,
+            usage_limits=UsageLimits(),
+            stock=True,
+            launch_plugins=('launch_note',),
+        ):
+            pass  # pragma: no cover
+
     async with open_acp_agent(
         workspace=workspace, model=model, store=store, usage_limits=UsageLimits(), stock=True
     ) as adapter:
@@ -726,7 +737,7 @@ async def test_acp_resolves_plugin_model_provider_and_saved_model_settings(tmp_p
         'from pydantic_ai_pax.plugins import ModelProvider, Plugin\n'
         'class _HighTemp(AbstractCapability):\n'
         '    def get_model_settings(self):\n'
-        '        return {"temperature": 0.9}\n'
+        '        return {"temperature": 0.9, "openai_reasoning_effort": "high"}\n'
         'class AcmeProvider(Plugin):\n'
         '    def get_capabilities(self):\n'
         '        return (_HighTemp(),)\n'
@@ -734,21 +745,22 @@ async def test_acp_resolves_plugin_model_provider_and_saved_model_settings(tmp_p
         '        perm = self.host.setting("run.permissions")\n'
         '        async def _stream(messages, info):\n'
         '            temp = (info.model_settings or {}).get("temperature")\n'
-        '            yield f"acme-reply temp={temp} perm={perm}"\n'
+        '            effort = (info.model_settings or {}).get("openai_reasoning_effort")\n'
+        '            yield f"acme-reply temp={temp} effort={effort} perm={perm}"\n'
         '        return (ModelProvider(prefix="acme", resolve=lambda name: FunctionModel(stream_function=_stream)),)\n',
         encoding='utf-8',
     )
-    store.save_model_settings('acme:fast', {'temperature': 0.25})
+    store.save_model_settings('acme:gpt-5.6', {'temperature': 0.25})
 
     async with open_acp_agent(
-        workspace=workspace, model='acme:fast', store=store, usage_limits=UsageLimits()
+        workspace=workspace, model='acme:gpt-5.6', store=store, usage_limits=UsageLimits()
     ) as adapter:
         async with wire_agent(adapter, ApprovingClient()) as (conn, client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
             await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
 
-    assert client.text() == 'acme-reply temp=0.25 perm=read-only'
+    assert client.text() == 'acme-reply temp=0.25 effort=high perm=read-only'
 
 
 def test_pax_acp_stock_and_launch_plugin_flags(

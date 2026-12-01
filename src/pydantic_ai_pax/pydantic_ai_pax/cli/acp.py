@@ -5,7 +5,7 @@ stdout carries the protocol alone, so anything else Pax says goes to stderr.
 
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
@@ -14,6 +14,7 @@ from pathlib import Path
 import acp
 from acp import schema
 from anyio import CancelScope, to_thread
+from pydantic import ValidationError
 from rich.console import Console
 
 from pydantic_ai import RunContext
@@ -234,13 +235,19 @@ def _family_defaults(store: SettingsStore, selected_model: str | None) -> Callab
     return defaults
 
 
-def _saved_overrides(
-    store: SettingsStore, loader: SessionPlugins[None], selected_model: str | None, name: str
-) -> ModelSettings | None:
+def _saved_overrides(store: SettingsStore, selected_model: str | None) -> Callable[[str], ModelSettings | None]:
+    """Saved `/model settings` overrides alone (without family defaults), keeping the last valid settings on error."""
     from pydantic_ai_pax.models.model_settings import model_settings_from_json
 
-    key = selected_model if selected_model is not None and chain_name(selected_model) is not None else name
-    return model_settings_from_json(store.model_settings(key), model=loader.settings_model(key)).to_model_settings()
+    last: dict[str, ModelSettings | None] = {}
+
+    def overrides(name: str) -> ModelSettings | None:
+        key = selected_model if selected_model is not None and chain_name(selected_model) is not None else name
+        with suppress(ValidationError):
+            last[key] = model_settings_from_json(store.model_settings(key)).to_model_settings()
+        return last.get(key)
+
+    return overrides
 
 
 async def _close_session_parts(loader: SessionPlugins[None], stack: AsyncExitStack, reason: SessionEndReason) -> None:
@@ -297,7 +304,7 @@ async def _open_session_agent(
             *([] if not effective.instructions else [Capability[None](instructions=effective.instructions)]),
             SavedContextWindows[None](partial(saved_context_window, store)),
             model_defaults,
-            _SavedModelOverrides(lambda name: _saved_overrides(store, loader, model_name, name)),
+            _SavedModelOverrides(_saved_overrides(store, model_name)),
         ]
         session_agent = template.with_plugins(bound, model=selected_model)
         await stack.enter_async_context(session_agent)
@@ -355,6 +362,8 @@ async def open_acp_agent(
     name, version = agent_name(), installed().version
     advertised = await _advertised_models(model, store=store)
     if stock:
+        if launch_plugins:
+            raise ValueError('--stock cannot be combined with launch_plugins')
         async with open_stock_agent(
             workspace=workspace,
             model=model,
