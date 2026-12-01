@@ -217,12 +217,9 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
         if splash is not None:
             splash.stop()
     _held = hold_environment()  # Open until exit, so `/update` elsewhere does not replace the code this one runs.
-    relaunched = _pop_env(
-        _RELAUNCH_WORKTREE, _LEGACY_RELAUNCH_WORKTREE
-    )  # Popped so tools and later launches never see it.
-    served = _web_handoff(
-        _pop_env(_RELAUNCH_WEB, _LEGACY_RELAUNCH_WEB)
-    )  # Likewise, and the model never reads the token.
+    # Popped so tools and later launches never see them, and the model never reads the web token.
+    relaunched = _pop_env(_RELAUNCH_WORKTREE, _LEGACY_RELAUNCH_WORKTREE)
+    served = _web_handoff(_pop_env(_RELAUNCH_WEB, _LEGACY_RELAUNCH_WEB))
     moved_to = _pop_env(_RELAUNCH_WORKSPACE, _LEGACY_RELAUNCH_WORKSPACE)
     worktree = launched = None
     try:

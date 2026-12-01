@@ -59,9 +59,9 @@ class ClaudeProjectFile(BaseModel):
         return self.mcpServers
 
 
-_MCP_SOURCES: tuple[tuple[Path | tuple[Path, ...], type[ProjectFile | ClaudeProjectFile]], ...] = (
+_MCP_SOURCES: tuple[tuple[tuple[Path, ...], type[ProjectFile | ClaudeProjectFile]], ...] = (
     ((PROJECT_MCP_FILE, LEGACY_PROJECT_MCP_FILE), ProjectFile),
-    (CLAUDE_MCP_FILE, ClaudeProjectFile),
+    ((CLAUDE_MCP_FILE,), ClaudeProjectFile),
 )
 
 
@@ -107,7 +107,7 @@ class MCPStore:
         return True
 
     def project_files(self) -> list[Path]:
-        """The nearest copy of each `PROJECT_MCP_FILES` name between the workspace and the git root."""
+        """The nearest file of each project MCP source (`.pax/mcp_servers.json` or its `.clai/` fallback, and `.mcp.json`)."""
         return list(self._project_files())
 
     def _project_files(self) -> dict[Path, type[ProjectFile | ClaudeProjectFile]]:
