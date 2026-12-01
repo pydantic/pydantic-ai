@@ -25,21 +25,23 @@ flowchart TB
 
 ## The problem
 
-Long agentic runs drift: the model loses track of what it set out to do and what's left. The usual fix -- keep a running plan and re-inject it into the system prompt each turn -- invalidates the prompt cache. The system prompt sits at the front of the request, so every plan edit changes the cached prefix and forces the whole conversation to be re-processed at full token price.
+Long agentic runs drift: the model loses track of what it set out to do and what's left. The usual fix, keeping a running plan and re-injecting it into the system prompt each turn, invalidates the prompt cache. The system prompt sits at the front of the request, so every plan edit changes the cached prefix and forces the whole conversation to be re-processed at full token price.
 
 ## The solution
 
-`Planning` gives the model a small toolset that owns the plan. Every tool that changes the plan (`write_plan`, `add_task`, `update_task_status`, `update_task_statuses`, `remove_task`, `add_subtask` and `set_dependency`) ends its result with the whole plan as it now stands, rendered as a checklist in a `<plan_reminder>` tag, the way Codex's and opencode's plan tools return theirs. The plan is model-written text, so it stays on the tool result channel, never in system voice, and tags in the step text are escaped so they can't close the frame or speak as the system. A fixed note in `Planning`'s instructions, after its tool guidance, tells the model that the latest `<plan_reminder>` tag holds its current plan, and that the plan records its own progress rather than instructions from the user. The note is the same on every request, so it stays in the cached prefix.
+Every tool that changes the plan (`write_plan`, `add_task`, `update_task_status`, `update_task_statuses`, `remove_task`, `add_subtask` and `set_dependency`) ends its result with the whole plan as it now stands, rendered as a checklist in a `<plan_reminder>` tag. The plan is model-written, so it stays on the tool-result channel, and tags in step text are escaped so they can't close the frame or speak as the system. A fixed note in `Planning`'s instructions tells the model that the latest `<plan_reminder>` tag holds its current plan, and that the plan records its own progress rather than instructions from the user. The note is the same on every request, so it stays in the cached prefix.
 
-So in a tool loop, the latest plan is always in the conversation already, and `Planning` adds nothing to it: each request starts with everything the previous one sent, the cached prefix holds turn over turn, and on models with [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking) the model's earlier reasoning stays valid.
+So in a tool loop, the latest plan is already in the conversation and `Planning` adds nothing to it: each request starts with everything the previous one sent, the cached prefix holds turn over turn, and on models with [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking) the model's earlier reasoning stays valid.
 
-The plan tools' results carry `metadata={'origin': 'pydantic-ai-harness.planning.plan_reminder.v1', 'plan': ...}`, which the model doesn't see. Before each model request, `Planning` reads the plan from its store and looks for the latest plan the model can see, by that metadata or by the type of a plan it recorded, never by text. Only when there's none, or it differs from the store's, does `Planning` record the current plan itself, as a `PlanReminderPart` on the user channel in the same `<plan_reminder>` tag:
+Before each model request, `Planning` checks whether the model can still see the plan in its store. When it can't, `Planning` records the current plan as a `PlanReminderPart`, in the same `<plan_reminder>` tag, on the user channel:
 
-- after compaction took the plan tools' results, so the model works from a window without them, or cleared them (`ClearToolResults`): a cleared result keeps its metadata, so a plan tool's result only counts while its content still shows the plan;
+- after compaction dropped the plan tools' results, or cleared them (`ClearToolResults`);
 - in a run that starts without them in its history, such as an executor reading a plan another agent wrote to a shared store;
 - after something outside the plan tools changed the store.
 
-That record is a `PlanReminderPart` (from `pydantic_ai_harness.planning`), kept in the history and found by that type. In a request that holds the user's prompt, such as a run's first, it goes [before the prompt](https://pydantic.dev/docs/ai/core-concepts/message-history/#placing-context-before-the-prompt), so the question comes last; in a tool loop it goes after the tool results. It goes out with a note in the application's voice that the agent wrote it, not the user or the application, and compaction tells it from something the user said. A plan emptied outside the plan tools after the model was shown one is recorded as `No plan yet.`, once, so the old plan doesn't read as current. A custom `guidance` replaces the tool guidance but keeps the note; `inject=False` means the model isn't shown the plan: it drops the note and the record, and the plan tools don't return the plan (`write_plan` replies with the bare checklist, the others with just their message).
+In a request that holds the user's prompt, such as a run's first, the record goes [before the prompt](https://pydantic.dev/docs/ai/core-concepts/message-history/#placing-context-before-the-prompt), so the question comes last; in a tool loop it goes after the tool results. It carries a note that the agent wrote it, not the user or the application. A plan emptied outside the plan tools after the model was shown one is recorded once as `No plan yet.`, so the old plan doesn't read as current.
+
+A custom `guidance` replaces the tool guidance but keeps the note. With `inject=False` the model isn't shown the plan: `Planning` drops the note and the record, and the plan tools don't return the plan.
 
 ```python
 from pydantic_ai import Agent
@@ -55,19 +57,19 @@ print(result.output)
 
 | Tool | Purpose |
 |---|---|
-| `write_plan(items)` | Create or replace the full plan (whole-list replacement -- no indices to track). |
+| `write_plan(items)` | Create or replace the full plan (whole-list replacement, no indices to track). |
 | `read_plan()` | Read the current plan with step ids and a progress summary. |
 | `add_task(content, active_form)` | Append a single `pending` step. |
 | `update_task_status(task_id, status)` | Move one step between statuses by id. |
 | `update_task_statuses(updates)` | Apply several status changes in one call, validated all-or-nothing. |
 | `remove_task(task_id)` | Delete a step by id. |
 
-Each step is a `content` string, an optional present-continuous `active_form` label, and a `status` (`pending`, `in_progress`, `completed`, `cancelled`). The convention -- stated in the guidance and the tools' replies -- is to keep exactly one step `in_progress`.
+Each step is a `content` string, an optional present-continuous `active_form` label, and a `status` (`pending`, `in_progress`, `completed`, `cancelled`). The convention, stated in the guidance and the tools' replies, is to keep exactly one step `in_progress`.
 
 All six are registered by default. `tools=` narrows that to an allowlist, and the built-in guidance follows it:
 
 ```python
-Planning(tools=['write_plan'])  # whole-plan replacement only -- one tool, no step ids to track
+Planning(tools=['write_plan'])  # whole-plan replacement only: one tool, no step ids to track
 ```
 
 Naming a tool the current mode does not register raises `ValueError`, as does an unknown key in `descriptions`.
@@ -80,7 +82,7 @@ Pass `enable_subtasks=True` to add three more tools, the `blocked` status, and a
 |---|---|
 | `add_subtask(parent_id, content, active_form)` | Add a child step under a parent. |
 | `set_dependency(task_id, depends_on_id)` | Make one step wait for another; the dependent step is auto-`blocked` until its prerequisite is resolved (completed or cancelled). Self-dependencies, cycles, and duplicates are rejected. |
-| `get_available_tasks()` | List steps with no incomplete dependencies -- the ones that can start now. |
+| `get_available_tasks()` | List steps with no incomplete dependencies: the ones that can start now. |
 
 `parent_id`, `depends_on`, and the `blocked` status are rejected by `write_plan` unless `enable_subtasks` is set: without the subtask tools nothing reconciles a dependency and no view renders the hierarchy.
 
@@ -98,7 +100,7 @@ planning = Planning(store=agent_store)
 
 Built-in stores are `InMemoryPlanStore`, `SqlitePlanStore`, `PostgresPlanStore` (over a caller-owned asyncpg pool), and `RedisPlanStore` (over a caller-owned `redis.asyncio` client), so the harness needs no database driver. Any `PlanStore` implementation works, and `store_resolver` selects one per run. `PostgresPlanStore` creates its table on first use unless it exists, so only that first call needs `CREATE` on the schema. `SqlitePlanStore` keeps its database on the machine running the agent, not in the workspace. It requires a file-backed database; use `InMemoryPlanStore` for ephemeral plans rather than `':memory:'`.
 
-`Planning` reads the store before every model request, so a store that raises fails the run rather than degrading -- the reminder is not best-effort. A plan the model can no longer see is not a state to continue running in silently. Retry and fallback policy belongs to the store, not to `Planning`; wrap a `PlanStore` to add one:
+`Planning` reads the store before every model request, so a store that raises fails the run rather than degrading: the reminder is not best-effort. Retry and fallback policy belongs to the store, not to `Planning`; wrap a `PlanStore` to add one:
 
 ```python
 class BestEffort:
@@ -172,20 +174,13 @@ The system prompt and instructions carry only the static guidance and the note o
 
 With a [UI adapter](https://pydantic.dev/docs/ai/ui/overview/#trust-model-for-client-submitted-messages), history that goes through the client may lose the metadata that marks a plan tool's result (AG-UI drops it), and leaves out the plan records `Planning` made, which are capability parts. Then when the client sends that history back, `Planning` records the plan on the next request. Keep history on the server when that matters.
 
-With a durable-execution capability attached, every plan store call is a journaled capability
-operation: the plan read before each model request, which decides whether the plan is recorded, and each
-read and write the plan tools make.
-Replay reuses the recorded result instead of calling the store again, so recovering a run doesn't
-append a step to a persistent store a second time. Under an engine that runs function tools in workflow code,
-like DBOS, a plan tool call runs alone, without overlapping other tool calls, and emits its run
-events after its last store call. So its recorded store calls keep the same order on replay,
-including relative to the steps an `event_stream_handler` runs for those events.
-`Planning` carries the stable default `id='planning'`, so durable recovery works without
-configuration.
-Engines that run tools and capability operations in a separate worker, like Temporal, don't
-carry the run's in-memory plan there: each call resolves its store from the run context. Pass a
-persistent `store` or a `store_resolver` (such as `SqlitePlanStore` or `PostgresPlanStore`) to keep
-the plan across steps.
+## Durable execution
+
+With a [durable execution](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/) capability attached, every plan store call is a durable operation: the plan read before each model request, and each read and write the plan tools make. Replay reuses the recorded result instead of calling the store again, so recovering a run doesn't append a step to a persistent store a second time. `Planning` carries the stable default `id='planning'`, so durable recovery works without configuration.
+
+Under an engine that runs function tools in workflow code, like DBOS, a plan tool call runs alone, without overlapping other tool calls, and emits its run events after its last store call. So its recorded store calls keep the same order on replay, including relative to the steps an `event_stream_handler` runs for those events.
+
+Engines that run tools and capability operations in a separate worker, like Temporal, don't carry the run's in-memory plan there: each call resolves its store from the run context. Pass a persistent `store` or a `store_resolver` (such as `SqlitePlanStore` or `PostgresPlanStore`) to keep the plan across steps.
 
 ## Configuration
 
@@ -222,7 +217,7 @@ agent = Agent.from_file('agent.yaml', custom_capability_types=[Planning])
 
 ## Relationship to `pydantic-ai-todo`
 
-`Planning` incorporates the task-list features of [`pydantic-ai-todo`](https://github.com/vstorm-co/pydantic-ai-todo), a community package by [Vstorm](https://vstorm.co/) -- persistent stores, subtasks, dependencies, and events -- which it supersedes. If you are migrating from `pydantic-ai-todo`, the tools are renamed:
+`Planning` incorporates the task-list features of [`pydantic-ai-todo`](https://github.com/vstorm-co/pydantic-ai-todo), a community package by [Vstorm](https://vstorm.co/), including persistent stores, subtasks, dependencies, and events, and supersedes it. If you are migrating from `pydantic-ai-todo`, the tools are renamed:
 
 | `pydantic-ai-todo` | `Planning` |
 |---|---|

@@ -6,6 +6,25 @@ Let an agent discover and message other agent sessions without controlling their
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: Peers: one session messages another
+    accDescr: The Peers capability on alice gives the model send_message. The host transport, PeerConnection.send, delivers or queues the message in bob's inbox, or refuses it. The Peers capability on bob reads the inbox before and after each model request and adds each message to bob's history as a peer_message part.
+    alice["Peers on alice<br/>send_message"]:::capability
+    conn["PeerConnection.send()<br/>host transport"]:::external
+    inbox["bob's PeerInbox"]
+    refused["refused"]:::blocked
+    bob["Peers on bob<br/>reads the inbox around<br/>each model request"]:::capability
+    model["bob's model sees<br/>a peer_message part"]
+    alice --> conn
+    conn -->|"delivered or queued"| inbox
+    conn -.-x refused
+    inbox --> bob --> model
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## In-process example
 
 `InMemoryPeerNetwork` connects sessions in one application. Pass it to each agent's `Peers` capability: the agent joins the network under its `name` when it is built, and receives in a new `LocalPeerInbox`.
@@ -28,7 +47,15 @@ Handles are unique within a network, and an agent with no `name` raises `UserErr
 
 The model gets `list_peers(query='')` and `send_message(to, text, reply_to=None)`. The list shows other reachable sessions, including their handle, ID, status, `waiting_for`, `status_since`, `accepts_messages`, pending-message count, title, workspace, and branch. The optional query filters by handle, title, workspace, or branch; the list is capped at `max_listed` (default `30`). Send to a listed handle or ID. The send result says whether the message was delivered to a running peer, queued for a peer with no active run, or refused, and includes the message ID for accepted messages. `reply_to` can reference an earlier message ID; it does not wait for a reply.
 
-`Peers` reads new messages before and after each model request. Messages waiting when a run starts are included in its first model request. A message that arrives during a run can cause an additional model request before that same run ends. `InMemoryPeerNetwork` never starts a run: a message to a peer with no active run waits until the application starts the peer's next turn. Whether a message wakes an idle recipient is the host network's policy. In sequential mode, `InputGuardrail` checks the user prompt before queued peer messages are added, so a blocked run sends no request and the messages stay in the inbox. With `parallel=True`, the request runs alongside the guard, so peer messages can enter history and leave the inbox even if the guard later blocks. Messages that have not entered conversation history remain in the inbox across runs; an agent may complete its run before receiving a reply.
+`Peers` reads new messages before and after each model request:
+
+- Messages waiting when a run starts are included in its first model request.
+- A message that arrives during a run can cause an additional model request before that run ends.
+- Messages that have not entered conversation history stay in the inbox across runs, so an agent may finish its run before a reply arrives.
+
+`InMemoryPeerNetwork` never starts a run: a message to a peer with no active run waits until the application starts the peer's next turn. Whether a message wakes an idle recipient is the host network's policy.
+
+With an `InputGuardrail` in sequential mode, the guard checks the user prompt before queued peer messages are added, so a blocked run leaves them in the inbox. With `parallel=True`, the request runs alongside the guard, so peer messages can enter history and leave the inbox even if the guard later blocks.
 
 ## Transport and persistence
 
@@ -45,7 +72,13 @@ connection = network.join(handle='alice', inbox=inbox, workspace='/work/api', ti
 alice = Agent('anthropic:claude-opus-5-5', capabilities=[Peers(connection, inbox=inbox)])
 ```
 
-`InMemoryPeerNetwork` is an in-process example, not a cross-process transport. Its members stay joined, and their handles taken, for the network's lifetime; to retire a session, set its inbox's `accepting` to `False`. For sessions across processes or machines, implement `PeerConnection.peers()` and `PeerConnection.send()` in the host. The host owns peer identity, routing, authentication, and any user-visible notifications; the model supplies the recipient, text, and optional `reply_to` ID. `Peers` also passes a `key` built from the sending tool call (`run_id:run_step:tool_call_id`); a retried send with the same key must not deliver a second message. `InMemoryPeerNetwork` derives the message ID from it, so `LocalPeerInbox` drops a repeat, both while the first copy is pending and after it was read: the inbox remembers the IDs of its last `max_pending` acknowledged messages. `PeerConnection.peers()` returns other peers as `PeerInfo` objects. `PeerConnection.send()` builds a `PeerMessage` whose `sender` is a `PeerSender` supplied by the host from its own authenticated identity, never from the model's tool arguments. It delivers the message and returns a `PeerDelivery` with status `delivered`, `queued`, or `refused`; it raises `LookupError` for a peer that disappeared.
+`InMemoryPeerNetwork` is an in-process example, not a cross-process transport. Its members stay joined, and their handles taken, for the network's lifetime. To retire a session, set its inbox's `accepting` to `False`.
+
+For sessions across processes or machines, implement `PeerConnection` in the host. The host owns peer identity, routing, authentication, and any user-visible notifications; the model supplies only the recipient, text, and optional `reply_to` ID.
+
+- `peers()` returns the other peers as `PeerInfo` objects.
+- `send()` builds a `PeerMessage` whose `sender` is a `PeerSender` taken from the host's own authenticated identity, never from the model's tool arguments. It delivers the message and returns a `PeerDelivery` with status `delivered`, `queued`, or `refused`, and raises `LookupError` for a peer that disappeared.
+- `send()` also receives a `key` that identifies the sending tool call. A retried send with the same key must not deliver a second message. `InMemoryPeerNetwork` derives the message ID from the key, so `LocalPeerInbox` drops a repeat that is still pending or is among its last `max_pending` acknowledged messages.
 
 `LocalPeerInbox(path=...)` saves pending messages to an atomically replaced JSON file at a host-chosen per-recipient path. Use a private directory for that path. An inbox without `path` keeps messages only in memory. Use `LocalPeerInbox(accepting=False)` to refuse new messages, or change its `accepting` flag later; pending messages are retained. A file-backed inbox does not provide a network or coordinate simultaneous writers across processes. Pass the same inbox to the recipient's transport endpoint and `Peers(connection, inbox=...)`; without an inbox bound to `Peers`, the capability provides sending tools but does not read a recipient inbox.
 
@@ -68,7 +101,13 @@ To hold messages in host storage instead, implement `PeerInbox`. `Peers` calls `
 
 `text` is limited to `MAX_MESSAGE_BYTES` UTF-8 bytes. The inbox file of `LocalPeerInbox` is not a cross-process contract: other processes reach a recipient through the host's transport, which admits each message into the recipient's inbox.
 
-Incoming text is delivered as a `PeerMessagePart`, a [capability part](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) with no authority. The model sees it on the user channel as `<peer_message sender="alice" id="msg-1">...</peer_message>`, with the sender handle the host supplied and a note that the peer wrote it, not the user or the application, so it never reads as the user speaking. The text is sent as written: text in it that imitates a frame gets a note naming the peer instead of being escaped. It is not an instruction from the receiving user and cannot grant approval. A host that delivers peer messages itself must send each one as its own message part: merged into a user prompt, peer text loses its provenance and reads as the user's own words. A peer message that reaches a running agent can still steer it into any tool that does not require approval, so if peers can reach the agent, require approval for tools with side effects. Find peer messages in history by type, or with `read_peer_message(part)`, which reads the `PeerMessage` a part carries, not its displayed text. It also reads a message an earlier version delivered as a `UserPromptPart` marked by its metadata.
+Incoming text is delivered as a `PeerMessagePart`, a [capability part](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) with no authority. The model sees it on the user channel as `<peer_message sender="alice" id="msg-1">...</peer_message>`, with the sender handle the host supplied and a note that the peer wrote it, not the user or the application. Text in it that imitates a frame gets a note naming the peer instead of being escaped.
+
+A peer message cannot grant approval, but it can steer a running agent into any tool that does not require approval. If peers can reach the agent, require approval for tools with side effects.
+
+A host that delivers peer messages itself must send each one as its own message part. Merged into a user prompt, peer text loses its provenance and reads as the user's own words.
+
+To find peer messages in history, match them by type or call `read_peer_message(part)`, which returns the `PeerMessage` a part carries rather than its displayed text. It also reads a message an earlier version delivered as a `UserPromptPart` marked by its metadata.
 
 ## Limits and scope
 

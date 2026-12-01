@@ -6,6 +6,24 @@ Keep an unattended agent working until a caller-defined completion check accepts
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: Goal: verify the final answer before the run returns
+    accDescr: The model produces a final answer. Goal passes it to the verify callable. If verify returns None, agent.run returns the answer. If verify returns a gap, Goal sends the goal and the gap back to the model as a retry, and the model keeps working with tools. When the output retries run out, the run raises UnexpectedModelBehavior instead of returning an unverified answer.
+    model["Model<br/>works with tools"]
+    answer["final answer"]
+    verify["Goal(verify=...)<br/>completion check"]:::capability
+    done["agent.run() returns<br/>accepted answer"]
+    exhausted["output retries exhausted<br/>UnexpectedModelBehavior"]:::blocked
+    model --> answer --> verify
+    verify -->|"None"| done
+    verify -->|"gap: ModelRetry<br/>with the goal"| model
+    verify -.-x exhausted
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Define completion
 
 Supply an explicit `goal` and an async `verify(ctx, output)` callable. Without `verify`, `Goal` only adds the goal instructions and never vetoes an answer. The verifier returns `None` to accept the output, or a nonempty string describing what remains. It receives the processed output unchanged, including structured outputs, and can inspect dependencies and message history through `RunContext`; [durable execution](#durable-execution) changes some of this.

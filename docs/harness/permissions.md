@@ -11,6 +11,27 @@ Ask a person before the agent writes files or runs commands, by permission mode,
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: Permissions: allow, ask about, or deny each tool call
+    accDescr: Permissions checks each tool call against the rules, then the permission mode. An allowed call runs. A file write or command that asks is held with ApprovalRequired and goes to the approver through approval_ask; an approved call runs. Other held calls are left for the next handler. A call denied by a rule or by the approver does not run, and the model gets a tool result saying so.
+    call["tool call"]
+    perms["Permissions<br/>rules, then mode"]:::capability
+    held["held with<br/>ApprovalRequired"]
+    person["approver<br/>through approval_ask"]:::external
+    run["call runs"]
+    denied["denied by a rule<br/>or by the approver"]:::blocked
+    call --> perms
+    perms -->|"allow"| run
+    perms -->|"ask (file write<br/>or command)"| held --> person
+    person -->|"approved"| run
+    person -.-x denied
+    perms -.-x denied
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## The problem
 
 A coding agent's [`FileSystem`](filesystem.md) and [`Shell`](shell.md) tools run with your permissions as soon as the model calls them. Sometimes that is what you want; sometimes you want to watch what the agent does and stop a `rm -rf` or a `git push` before it happens. Marking each tool `requires_approval=True` asks about every call, including the harmless `ls`, so the person stops reading the requests.
@@ -57,11 +78,19 @@ agent = Agent(
 )
 ```
 
-`approval_ask` asks the approver about each held call in turn, and returns its answers in place. A denied call does not run, and the model gets a tool result saying the user denied it, with the person's `reason` when they gave one. A `PermissionDecision` with `remember=True` also lets later calls of the same tool on the same command or path run without asking, for the rest of the conversation (by the run's `conversation_id`). That memory is the `remembered` set, which you can pass in to own: share it, clear it, or drop it with the conversation. It lives in this process, so inside a durable execution workflow the approval is kept in the message history instead, in the metadata of the approved call's `ToolReturnPart`: it holds when the workflow replays, and in a later run given that history. Since a marker in the history skips asking, only pass in history you trust; compaction that drops the part makes the call ask again.
+`approval_ask` asks the approver about each held call in turn, and returns its answers in place. A denied call does not run, and the model gets a tool result saying the user denied it, with the person's `reason` when they gave one.
+
+A `PermissionDecision` with `remember=True` also lets later calls of the same tool on the same command or path run without asking, for the rest of the conversation (by the run's `conversation_id`):
+
+- Outside durable execution, the approval is kept in the `remembered` set, in this process. Pass your own set in to share it, clear it, or drop it with the conversation.
+- Inside a durable execution workflow, the approval is kept in the message history, in the metadata of the approved call's `ToolReturnPart`. It holds when the workflow replays, and in a later run given that history. Since a marker in the history skips asking, only pass in history you trust. Compaction that drops the part makes the call ask again.
 
 Approvals that other capabilities ask for, such as a tool registered with `requires_approval=True`, are left for the next handler.
 
-In a [durable](../durable_execution/overview.md) run, `approval_ask` takes a resume token, so the engine records its answer. Only AWS Lambda durable functions with [`AWSLambdaDurability`](aws-lambda.md#approvals) support that so far; other engines refuse a handler that takes a token with a `UserError` (see [Engines](../capabilities/handle-deferred-tool-calls.md#engines)), so there pass the two-parameter handler `HandleDeferredToolCalls(lambda ctx, requests: ask_permissions(requests, approve))` instead. On Lambda, `approval_ask` runs in the step that records its answer, so its approver must answer quickly, and the callback created for the wait stays open: set `HandleDeferredToolCalls(..., timeout=...)` so it expires. To wait for a person there, write a handler that takes the token and hands it on, and use `permission_requests` to find the held calls in the requests it gets. The answer it resolves the token with can approve or deny them, but not remember an approval for the conversation: only `ask_permissions` and `approval_ask` record `remember=True`.
+In a [durable](../durable_execution/overview.md) run, `approval_ask` takes a resume token, so the engine records its answer:
+
+- **AWS Lambda**: [`AWSLambdaDurability`](aws-lambda.md#approvals) is the only engine that supports this so far. `approval_ask` runs in the step that records its answer, so its approver must answer quickly. The callback created for the wait stays open, so set `HandleDeferredToolCalls(..., timeout=...)` to make it expire. To wait for a person, write a handler that takes the token and hands it on, and use `permission_requests` to find the held calls in the requests it gets. The answer it resolves the token with can approve or deny them, but not remember an approval: only `ask_permissions` and `approval_ask` record `remember=True`.
+- **Other engines** refuse a handler that takes a token with a `UserError` (see [Engines](../capabilities/handle-deferred-tool-calls.md#engines)). Pass the two-parameter handler `HandleDeferredToolCalls(lambda ctx, requests: ask_permissions(requests, approve))` instead.
 
 ## Which calls are checked
 
@@ -131,7 +160,13 @@ A `command` rule only matches tools that declare a shell command argument (see [
 - A command runs by rule only when an `'allow'` rule matches every simple command in it. An allow rule matches a simple command that starts with its words and has no redirection other than to `/dev/null` or a file descriptor. So `PermissionRule('allow', command='git status')` lets `ls && git status --short` run when `ls` is allowed too, but not `git status > ~/.bashrc` or `FOO=1 git status`.
 - An `'ask'` or `'deny'` rule matches a simple command that contains its first word followed by its other words in order, other words allowed in between. A short-option cluster such as `-rf` matches the same options in any grouping or case (`-fr`, `-Rf`, `-r -f`). So `sudo rm -rf /` and `ls; rm -fr /` match `'rm -rf'`, `git -C repo push` matches `'git push'`, its first word also matches a path ending in it, such as `/bin/rm`, and a pattern with a literal character matches the words it could expand to, so `sudo /bin/r[m] -rf x` matches too, while a bare `*` matches no rule word.
 - A rule also matches the text inside one quoted word, as in `sh -c "rm -rf /"`. That text may be data, such as a commit message or a search pattern, so a deny rule matched only there asks instead, and `git commit -m "push the fix"` doesn't match `'git push'`, whose words come from two places.
-- Some commands are too complex to split: those with `$` (expansions, substitutions, and `$'...'` quoting), backticks, quoted or escaped operators (`echo '|'`), brace expansion (`{rm,-rf,x}`), a pattern in a command name (`/bin/r[m]`), process substitution, subshells, here-documents, line breaks or carriage returns, or unbalanced quotes. Any command on a `'windows'` workspace is one too, since PowerShell quotes differently, and its words are compared ignoring case. No `command` rule allows such a command. Its text is checked against the ask and deny rules with quotes removed, so `python -c 'a(); rm -rf x'` still matches `'rm -rf'`, as an ask since the match is in quoted text. When part of it is expanded by the shell (`$` or a backtick outside single quotes, brace expansion, a line continuation, or a pattern in a command name), a rule's words could be hidden, so it asks whenever ask or deny command rules apply to the tool. Otherwise, with no rule matching, the mode decides, so `grep -E 'a|b' x.py` or a multi-line script runs in `'full'` with only a deny rule.
+
+A command that is too complex to split is judged differently. It is one when it has `$` (expansions, substitutions, and `$'...'` quoting), backticks, quoted or escaped operators (`echo '|'`), brace expansion (`{rm,-rf,x}`), a pattern in a command name (`/bin/r[m]`), process substitution, subshells, here-documents, line breaks or carriage returns, or unbalanced quotes. Every command on a `'windows'` workspace is too, since PowerShell quotes differently; its words are compared ignoring case. For such a command:
+
+- No `command` rule allows it.
+- Its text, with quotes removed, is checked against the ask and deny rules. So `python -c 'a(); rm -rf x'` still matches `'rm -rf'`, as an ask since the match is in quoted text.
+- When the shell expands part of it (`$` or a backtick outside single quotes, brace expansion, a line continuation, or a pattern in a command name), the expansion could hide a rule's words. So it asks whenever ask or deny command rules apply to the tool.
+- Otherwise, when no rule matches, the mode decides. So `grep -E 'a|b' x.py` or a multi-line script runs in `'full'` with only a deny rule.
 
 An allow rule trusts everything after its words, so allowing `find` also allows `find . -delete`: allow the narrowest commands you can. Deny rules match words, not behavior, so `rm --recursive --force` does not match `'rm -rf'`. Rules are checked when a call is about to run, so calls to [external tools](../deferred-tools.md#external-tool-execution), which your application runs, are not checked. Like `ask_commands`, rules are a convenience, not a sandbox.
 

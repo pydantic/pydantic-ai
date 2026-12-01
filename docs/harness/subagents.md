@@ -265,7 +265,10 @@ The next run resumes the sub-agent from its own history with those answers, so t
 
 - Every call the sub-agent waits on needs an answer: `delegated_results()` raises `ValueError` otherwise. Deny a call with `False` or `ToolDenied`.
 - Only the sub-agent decides which of its calls need approval. Approving the delegate call itself, for example with `build_results(approve_all=True)` on the parent's requests or through an approval gate on the delegate tool, approves none of them: the delegation runs the task again, and passes on the calls it stops on.
-- The sub-agent's history waits on the server, in `deferred_state_store`, until the answers arrive. A resume takes it out of the store before the sub-agent runs, so the answers resume it at most once: two submissions of the same answers can't both resume it, and if the resumed delegation fails, a retry raises `UserError` rather than run approved calls again. Approving the delegate call itself then runs the task afresh. The delegate call's metadata carries only its ID, the sub-agent's name and its pending calls, the ones the caller is asked about. A resume accepts only a state in that store, saved by the same delegate call for the same sub-agent and task, with answers only to the calls the sub-agent asked about. Anything else raises `UserError`. Unset, each `SubAgents` keeps the states in memory (`InMemoryDeferredStateStore`, at most 1000 for at most a day by default), so resume through the same instance, in the same process; pass a `DeferredStateStore` of your own, such as one backed by your database, to resume in another. A resume runs the sub-agent and tools registered under the same names at resume time, not the ones that deferred the calls: a later process or deployment that keeps those names but replaces their implementation runs the approved calls with the new one.
+- The sub-agent's history waits on the server, in `deferred_state_store`, until the answers arrive. The delegate call's metadata carries only its ID, the sub-agent's name, and the pending calls the caller is asked about. Unset, each `SubAgents` keeps the states in memory (`InMemoryDeferredStateStore`, at most 1000 for at most a day by default), so resume through the same instance, in the same process. Pass a `DeferredStateStore` of your own, such as one backed by your database, to resume in another.
+- A resume takes the state out of the store before the sub-agent runs, so the answers resume it at most once. If the resumed delegation fails, a retry raises `UserError` rather than run approved calls again; approving the delegate call itself then runs the task afresh.
+- A resume accepts only a state saved by the same delegate call for the same sub-agent and task, with answers only to the calls the sub-agent asked about. Anything else raises `UserError`.
+- A resume runs the sub-agent and tools registered under the same names at resume time, not the ones that deferred the calls. A later process or deployment that keeps those names but replaces their implementation runs the approved calls with the new one.
 - The delegation that stops emits a `DelegationFinishedEvent` with outcome `failed`, whose `output` says the sub-agent is waiting for answers, and the sub-agent's usage up to that point counts like any delegation's. The resumed run is a new delegation, with its own events.
 - Durable execution and `task_control` don't support it: `forward_deferred_calls=True` with either raises an error.
 
@@ -392,7 +395,22 @@ These events and `AgentCreatedEvent` are not cut at `MAX_EVENT_TEXT_CHARS`: each
 
 Events a listener can change are dispatched immediately, so its decisions take effect. A vetoed message is not sent, and the model is told why. With a bound `DelegationTasks`, `DelegationStartedEvent` and `DelegationFinishedEvent` go to its observer only (see [Managed delegation sessions](#managed-delegation-sessions)); with the run's own owner, they go to the run.
 
-Earlier releases named some of these differently. The old class names still import from the deprecated `pydantic_ai_harness.subagents` path, with a `HarnessDeprecationWarning`: `SubAgentMessage`, `ParentMessage` and `ChildMessage` (each now ends in `Event`), `TaskFollowUpEvent` (`TaskResumedEvent`), `TaskMessageEvent` (`TaskSteeredEvent`), `TaskAnswerEvent` (`TaskAnsweredEvent`), `TaskCancelRequestEvent` (`TaskCancelRequestedEvent`), `TaskForceCancelEvent` (`TaskForceCancelRequestedEvent`), `TaskQuestionEvent` (`TaskQuestionAskedEvent`) and `TaskRetryEvent` (`TaskRetriedEvent`). Each event's `kind` is unchanged. `AgentCreatedEvent.name` is now `agent_name`, and `parent_id` on `DelegationStartedEvent` and `DelegationFinishedEvent` is now `parent_task_id`: the old attributes still read, with the same warning, and an event serialized under an old key still loads. Constructors take the new keyword only, and events serialize under the new keys: update code that reads a serialized event by key, and upgrade any process that loads events this release writes.
+Earlier releases named some of these differently. The old names still import from the deprecated `pydantic_ai_harness.subagents` path, with a `HarnessDeprecationWarning`, and each event's `kind` is unchanged:
+
+| Old name | New name |
+|---|---|
+| `SubAgentMessage`, `ParentMessage`, `ChildMessage` | the same name ending in `Event` |
+| `TaskFollowUpEvent` | `TaskResumedEvent` |
+| `TaskMessageEvent` | `TaskSteeredEvent` |
+| `TaskAnswerEvent` | `TaskAnsweredEvent` |
+| `TaskCancelRequestEvent` | `TaskCancelRequestedEvent` |
+| `TaskForceCancelEvent` | `TaskForceCancelRequestedEvent` |
+| `TaskQuestionEvent` | `TaskQuestionAskedEvent` |
+| `TaskRetryEvent` | `TaskRetriedEvent` |
+| `AgentCreatedEvent.name` | `AgentCreatedEvent.agent_name` |
+| `parent_id` on `DelegationStartedEvent` and `DelegationFinishedEvent` | `parent_task_id` |
+
+The old attributes still read, with the same warning, and an event serialized under an old key still loads. Constructors take the new keyword only, and events serialize under the new keys: update code that reads a serialized event by key, and upgrade any process that loads events this release writes.
 
 ```python
 from pydantic_ai.capabilities import AbstractCapability, on_event
@@ -544,7 +562,7 @@ async def show_saved_tasks():
 ### Usage and scope
 
 - Managed children with `forward_usage=True` share live usage accounting and inherit parent ceilings. A per-child budget becomes an absolute ceiling at launch: concurrent sibling spend may reach it earlier, but cannot bypass the parent's budget. Unmanaged per-child accounting is unchanged.
-- A locally run child that inherits `count_tokens_before_request=True` from the run's limits checks each request against the token and cost ceilings before sending it, when its model implements `count_tokens`. When a child run raises `NotImplementedError` before its first request (such as a child model without `count_tokens`, or an `openai-codex:` or `openai-chatgpt:` model, whose provider serves no token counting), the delegation starts the child once more without the up-front count (under a new run ID when the delegation is a task), so those ceilings are checked against each response's usage instead. There is no second start once the `usage` the child counts into has counted a request since the child started, so a tool that raises `NotImplementedError` does not run twice; with `forward_usage=True`, a sibling's request in that window also rules it out. Under durable execution, a delegation to `self` can run its child's token counts through the engine, which reports an `openai-codex:` or `openai-chatgpt:` model's count error as a `UserError`, so that child fails as a top-level run would. This happens on DBOS and Prefect for every delegation to `self`, and on Temporal when `self` is the only delegate or `dynamic_agents` or `task_control` is set ([#14194](https://github.com/pydantic/pydantic-ai/issues/14194)). A per-child `usage_limits` that sets `count_tokens_before_request=True` itself is kept, so on such a model the child fails as a top-level run would. A remote worker applies the announced limits as received, so on a model without `count_tokens` the remote task fails.
+- A locally run child that inherits `count_tokens_before_request=True` from the run's limits checks each request against the token and cost ceilings before sending it, when its model implements `count_tokens`. When the child's model can't count tokens (such as a model without `count_tokens`, or an `openai-codex:` or `openai-chatgpt:` model), the delegation starts the child once more without the up-front count, so those ceilings are checked against each response's usage instead. That second start happens only while the shared `usage` has counted no request since the child started (with `forward_usage=True`, a sibling's request also counts), so no tool runs twice. The child fails as a top-level run would instead when its own `usage_limits` sets `count_tokens_before_request=True`, or, on an `openai-codex:` or `openai-chatgpt:` model, under durable execution when it is a delegation to `self` on DBOS or Prefect, or on Temporal when `self` is the only delegate or `dynamic_agents` or `task_control` is set. A remote worker applies the announced limits as received, so on a model without `count_tokens` the remote task fails.
 - `agents`, `aliases`, and `instructions` extend the roster and guidance only inside the bound scope; they do not add delegation to an agent without `SubAgents`.
 - For a `SubAgent(read_only=True)` delegate, give the agent only trusted read-only capabilities, since arbitrary Python tools can bypass the workspace API. Pax's Explore and Plan specialists use filesystem readers and expose no shell, code execution, or parent plugin tools.
 - Core's agent, model, and tool spans provide execution telemetry; task IDs, parent IDs, and child run IDs provide correlation. The owner adds no logging exporter.
@@ -596,7 +614,7 @@ orchestrator = Agent(
 )
 ```
 
-Definitions are read at the start of every run from the run's [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/), so a sandbox's agent files are found and nothing is read from your home directory. To read them from elsewhere, such as definitions that ship with your application, pass `workspace=LocalWorkspaceBackend('/app')`.
+Definitions are read at the start of every run from the run's [workspace](../workspace.md), so a sandbox's agent files are found and nothing is read from your home directory. To read them from elsewhere, such as definitions that ship with your application, pass `workspace=LocalWorkspaceBackend('/app')`.
 
 A definition file below `'operator'` [authority](../workspace-custom.md#workspace-authority) in the workspace it's read from, such as one in a repository the operator doesn't control, is not loaded, and the run warns naming it: a definition's body becomes a delegate's instructions, and its description is listed in the parent's. It's left out before names are compared, so it can't shadow an operator's definition of the same name. Read the folders from a workspace the operator controls with `workspace=` instead.
 
@@ -688,77 +706,9 @@ SubAgents(agent_folders='agents', tool_resolver=resolve)
 
 When a name appears in more than one source, the higher-precedence one wins and the others are skipped with a warning: explicit `agents` first; then, for convention discovery, the workspace's `.agents/`, `.claude/`, and `.codex/` folders in that order, or, for a path sequence, earlier folders first. A duplicate name within the explicit `agents` is an error.
 
-## Configuration
-
-```python {names="defined"}
-from pydantic_ai_harness import SubAgents
-
-SubAgents(
-    agents=(),  # Sequence[SubAgent[AgentDepsT]]: each pairs an agent with its run controls
-    models={},  # Mapping[str, Model | str | ModelOption]: per-delegation model menu (off when empty)
-    agent_folders=None,  # folder-name str ('agents' is conventional) | Sequence[str | Path] workspace paths | None
-    agent_overrides={},  # Mapping[str, AgentOverride]: per-disk-agent model/effort override
-    tool_resolver=None,  # Callable[[str], Sequence[AgentToolset[object]] | None]: disk-agent tool mapping
-    forward_usage=True,  # share the parent's usage with sub-agent runs
-    inherit_tools=False,  # deprecated: use include_self=True, or tool_resolver for disk agents
-    shared_capabilities=(),  # capabilities applied to every sub-agent run
-    event_stream_handler=None,  # forwarded to each sub-agent run to stream its events
-    tool_name='delegate_task',
-    id='sub_agents',  # capability ID; durable execution needs one
-    tool_retries=2,  # delegate-tool retries after a sub-agent error before aborting (None inherits the agent default)
-    contain_errors=False,  # default for SubAgent.contain_errors: contain an unexpected crash as a bounded retry
-    workspace=None,  # WorkspaceBackend to read agent_folders from instead of the run's workspace
-    workspace_resolver=None,  # async (ctx, request: DelegationWorkspaceRequest) -> Workspace
-    forward_deferred_calls=False,  # pass a sub-agent's deferred tool calls to the caller, and resume it
-    deferred_state_store=None,  # DeferredStateStore holding a waiting sub-agent's history; None keeps it in memory
-    include_self=False,  # also list the running agent itself as the delegate `self`
-    max_depth=3,  # delegation levels, counting the top-level run
-    task_control=None,  # TaskControl: background tasks, task-control tools, questions, and task events
-    dynamic_agents=None,  # DynamicAgents: let the model create sub-agents with `create_agent`
-)
-```
-
-```python {names="defined"}
-from pydantic_ai import Agent
-from pydantic_ai_harness import SubAgent
-
-agent = Agent('{{ anthropic:large }}')
-
-SubAgent(
-    agent,  # AbstractAgent[AgentDepsT, Any]: the child agent to run
-    name=None,  # delegate name; defaults to the agent's own `name`
-    description=None,  # prompt-listing description; defaults to the agent's own `description`
-    models=None,  # Sequence[str]: menu keys this delegate may run on; the first is its default
-    usage_limits=None,  # per-delegation request/token budget (isolated accounting)
-    timeout_seconds=None,  # per-delegation wall-clock budget
-    max_calls=None,  # max delegations to this sub-agent per parent run
-    on_failure=None,  # steering message for soft outcomes of this delegate
-    contain_errors=None,  # contain an unexpected crash as a bounded retry; None inherits the SubAgents default
-    on_model_error=None,  # 'retry' or 'return' for a child soft model error; None: 'return' iff on_failure is set
-    read_only=False,  # wrap the child's workspace in ReadOnlyWorkspace
-    resumable=True,  # whether a finished task can be resumed, with a task owner
-    can_ask_questions=True,  # give the sub-agent `ask_parent`, with task_control
-    keep_partial_output=False,  # pass on the child's last text when its timeout or usage budget stops it
-)
-```
-
-```python {names="defined"}
-from pydantic_ai_harness.sub_agents import TaskControl
-
-TaskControl(
-    remote_agents=(),  # Sequence[RemoteSubAgent]: agents a SubAgentWorker serves
-    transport=None,  # SubAgentTransport reaching that worker, required with remote_agents
-    accept_timeout=30.0,  # seconds a remote task waits for a worker to pick it up
-    auto_background_after=None,  # seconds a delegation waits before its task moves to the background
-    max_running_tasks=None,  # tasks a conversation may run at once, across its delegation tree
-    forward_events=False,  # forward the events of task runs as TaskProgressEvent
-)
-```
-
-`SubAgents` is not serializable through the [agent spec](../agent-spec.md), since it holds live `Agent` instances, so `get_serialization_name()` returns `None`.
-
 ## Notes
 
+- `SubAgents` is not serializable through the [agent spec](../agent-spec.md), since it holds live `Agent` instances, so `get_serialization_name()` returns `None`.
 - Sub-agents can have their own `SubAgents`, forming a tree. Each `SubAgents` stops offering delegation at its own `max_depth`, so a delegate with a higher limit can go deeper than its parent's. Share `usage` (the default) and set `usage_limits` on the top-level run to bound the whole tree.
 - Delegations the model issues in parallel run as independent sub-agent runs.
 
