@@ -187,9 +187,11 @@ print(result.output)
 
 Pydantic AI does not validate tool arguments here; it passes them as keyword arguments.
 
+`Tool.from_schema` also accepts the tool options available on [`Tool`][pydantic_ai.tools.Tool], such as `strict`, `max_retries`, `prepare`, `requires_approval`, `metadata`, `timeout`, `defer_loading`, `tool_kind`, `durable`, `ui_visibility`, and `include_return_schema`. The options that only make sense when the schema is generated from the function itself — `docstring_format`, `require_parameter_descriptions`, and `schema_generator` — are not applicable here.
+
 ## Strict Mode {#strict-mode}
 
-Some providers support a *strict* mode for tool calls that constrains the model so its tool-call arguments always conform to the tool's JSON schema. Rather than letting the model generate arguments freely and validating them after the fact, the provider restricts generation so that out-of-schema arguments aren't produced in the first place. This is controlled by the `strict` flag, available on every tool registration mechanism ([`@agent.tool`][pydantic_ai.agent.Agent.tool], [`@agent.tool_plain`][pydantic_ai.agent.Agent.tool_plain], [`Tool`][pydantic_ai.tools.Tool], [`FunctionToolset.add_function`][pydantic_ai.toolsets.function.FunctionToolset.add_function], etc.) and on [`ToolDefinition`][pydantic_ai.tools.ToolDefinition]:
+Some providers support a *strict* mode for tool calls that constrains the model so its tool-call arguments always conform to the tool's JSON schema. Rather than letting the model generate arguments freely and validating them after the fact, the provider restricts generation so that out-of-schema arguments aren't produced in the first place. This is controlled by the `strict` flag, available on every tool registration mechanism ([`@agent.tool`][pydantic_ai.agent.Agent.tool], [`@agent.tool_plain`][pydantic_ai.agent.Agent.tool_plain], [`Tool`][pydantic_ai.tools.Tool], [`Tool.from_schema`][pydantic_ai.tools.Tool.from_schema], [`FunctionToolset.add_function`][pydantic_ai.toolsets.function.FunctionToolset.add_function], etc.) and on [`ToolDefinition`][pydantic_ai.tools.ToolDefinition]:
 
 ```python
 from pydantic import BaseModel
