@@ -699,9 +699,9 @@ each completed turn. Use async `run_acp_stdio` inside a running loop. Silence th
 `pydantic_ai_harness.experimental` itself does not warn).
 
 For a ready-made coding agent over ACP, Pax's `pax acp` (or `uvx pydantic-ai-pax acp`) serves Pax through
-this adapter with the user's loaded plugins (excluding `ask_user`; pass `--stock` for the stock agent alone),
-each session rooted at the folder the client opens and tool approval governed by `acp.approval` (default
-`read-only`, where every file write and shell command asks the client first).
+this adapter with the user's loaded plugins (excluding `ask_user` and `web`; pass `--stock` for the stock
+agent alone), each session rooted at the folder the client opens and tool approval governed by
+`acp.approval` (default `read-only`, where every file write and shell command asks the client first).
 
 ## GitHub Agentic Workflows
 

@@ -203,7 +203,7 @@ class ACPSurface:
     `open_acp_agent` composes loaded plugins' surfaces in load order with `acp.*` settings:
 
     - `tool_presenter`s chain ahead of `default_coding_presenter`.
-    - `prompt_capabilities` are OR-merged field-by-field across `acp.prompt.*` settings and every plugin surface.
+    - `prompt_capabilities`: explicit `acp.prompt.*` user overrides win; unset keys are OR-merged field-by-field across defaults and every plugin surface.
     - `models`: an explicit `acp.models` user override wins; otherwise the first non-`None` plugin list wins.
     - `commands`: concatenated in load order across all plugin surfaces (duplicate names raise `ValueError`).
     - `usage`: the first non-`None` value wins.

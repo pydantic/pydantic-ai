@@ -128,22 +128,19 @@ def _merge_prompt_capabilities(
 ) -> schema.PromptCapabilities:
     """Resolve `prompt_capabilities`: explicit user `acp.prompt.*` overrides win; unset keys OR-merge with plugins."""
     plugin_caps = [s.prompt_capabilities for s in surfaces if s.prompt_capabilities is not None]
-    image = (
-        settings.acp_prompt_image
-        if 'acp.prompt.image' in explicit_overrides
-        else settings.acp_prompt_image or any(bool(c.image) for c in plugin_caps)
+
+    def _flag(key: str, setting: bool, plugin_values: Sequence[bool | None]) -> bool:
+        return setting if key in explicit_overrides else setting or any(bool(v) for v in plugin_values)
+
+    return schema.PromptCapabilities(
+        image=_flag('acp.prompt.image', settings.acp_prompt_image, [c.image for c in plugin_caps]),
+        audio=_flag('acp.prompt.audio', settings.acp_prompt_audio, [c.audio for c in plugin_caps]),
+        embedded_context=_flag(
+            'acp.prompt.embedded_context',
+            settings.acp_prompt_embedded_context,
+            [c.embedded_context for c in plugin_caps],
+        ),
     )
-    audio = (
-        settings.acp_prompt_audio
-        if 'acp.prompt.audio' in explicit_overrides
-        else settings.acp_prompt_audio or any(bool(c.audio) for c in plugin_caps)
-    )
-    embedded_context = (
-        settings.acp_prompt_embedded_context
-        if 'acp.prompt.embedded_context' in explicit_overrides
-        else settings.acp_prompt_embedded_context or any(bool(c.embedded_context) for c in plugin_caps)
-    )
-    return schema.PromptCapabilities(image=image, audio=audio, embedded_context=embedded_context)
 
 
 def _resolve_models(
@@ -367,7 +364,7 @@ async def _open_plugin_agent(
         Settings,
     ]
 ]:
-    """Open the ACP agent with the shell's plugin loader (`ask_user` excluded, `coder.sub_agents` from `acp.sub_agents`)."""
+    """Open the ACP agent with the shell's plugin loader (`ask_user` and `web` excluded, `coder.sub_agents` from `acp.sub_agents`)."""
     root = workspace.resolve()
     resolved_project = (
         project if project is not None else await to_thread.run_sync(lambda: load_project_settings(root, store=store))
@@ -416,7 +413,7 @@ async def _open_plugin_agent(
     models.plugins = loader.model_providers
     reason: SessionEndReason = 'error'
     try:
-        await loader.load_all(exclude=('ask_user',))
+        await loader.load_all(exclude=('ask_user', 'web'))
         plugin_capabilities = tuple(loader.run_capabilities())
         permissions = Permissions[None](effective.acp_approval)
         bound: list[AgentCapability[None]] = [
@@ -509,7 +506,7 @@ async def open_acp_agent(
     """The ACP adapter over Pax, open until the context exits.
 
     `workspace` is where `pax acp` started; each session replaces it with the folder the client opens.
-    By default, loads the user's enabled, drop-in, and approved project plugins (excluding `ask_user`), with
+    By default, loads the user's enabled, drop-in, and approved project plugins (excluding `ask_user` and `web`), with
     `acp.*` settings configuring approval policy, sub-agents, prompt capabilities, model list, and client
     MCP server connection. Loaded plugins' `ACPSurface`s compose over those defaults and are validated
     against the ACP schema before `initialize`. Pass `stock=True` to opt out and serve `open_stock_agent`.

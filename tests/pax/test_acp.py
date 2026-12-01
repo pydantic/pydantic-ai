@@ -1362,6 +1362,29 @@ def test_connect_mcp_servers_requires_approval_unless_full(tmp_path: Path) -> No
     assert isinstance(_connect_mcp_servers(servers, tmp_path, approval='full')[0], MCPToolset)
 
 
+async def test_web_plugin_excluded_so_client_still_receives_approvals(tmp_path: Path) -> None:
+    """Enabling the built-in `web` plugin does not intercept ACP approvals because `web` is excluded in `pax acp`."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_plugin(PluginSettings(id='web', factory='pydantic_ai_pax.builtin_plugins.web', enabled=True))
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if (answer := _answered(messages)) is not None:
+            yield f'done: {answer.strip()}'
+            return
+        yield {0: DeltaToolCall(name='shell', json_args=json.dumps({'command': 'echo ok'}), tool_call_id='w1')}
+
+    model = FunctionModel(stream_function=stream)
+    async with open_acp_agent(workspace=tmp_path, model=model, store=store, usage_limits=UsageLimits()) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+            resp = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('run')])
+
+    assert resp.stop_reason == 'end_turn'
+    assert client.asked == ['shell']
+    assert 'done: ok' in client.text()
+
+
 async def test_duplicate_acp_commands_across_plugins_fail_loudly(tmp_path: Path) -> None:
     """Duplicate command names across two plugins' `ACPSurface.commands` raise `ValueError` at launch."""
     store = SettingsStore(tmp_path / 'config.db')

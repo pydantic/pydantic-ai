@@ -4221,7 +4221,8 @@ What it serves:
   folder in `pax`, and a folder you never decided about stays untrusted, which stderr says. See
   [Folder trust](#folder-trust).
 - **Plugins follow `pax plugins`**: saved declarations, drop-in plugins, and approved project
-  `.clai/settings.json` plugins load just as in the shell, excluding `ask_user` (which needs a terminal).
+  `.clai/settings.json` plugins load just as in the shell, excluding `ask_user` and `web` (which
+  need a terminal or browser server).
   `coder`'s `sub_agents` stays off by default via `acp.sub_agents` (`false` by default), since
   a delegated task cannot yet pass an approval up to the client
   ([#4302](https://github.com/pydantic/pydantic-ai/issues/4302)). Pass `--stock` to opt out and serve
