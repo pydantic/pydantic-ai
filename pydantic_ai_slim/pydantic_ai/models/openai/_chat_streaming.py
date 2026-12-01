@@ -233,14 +233,14 @@ class OpenAIStreamedResponse(StreamedResponse):
         )
 
     def validate_response(self) -> AsyncIterable[ChatCompletionChunk]:
-        """Yield the chunks of the streamed response, validated.
+        """Yield the chunks of the streamed response.
 
         Override this in a subclass to repair chunks from an OpenAI-compatible server that don't match the OpenAI
         schema, by wrapping `super().validate_response()` in an async generator that edits and yields each chunk (or
         build `ChatCompletionChunk`s from your own validation of the raw payload).
 
-        By default, the chunks pass through unchanged, since the OpenAI SDK has already parsed them as
-        `ChatCompletionChunk`s.
+        By default, the chunks pass through unchanged. The OpenAI SDK builds them as `ChatCompletionChunk`s without
+        validating them, so a field that doesn't match the schema arrives as the server sent it, ready to repair here.
         """
         return self._response
 

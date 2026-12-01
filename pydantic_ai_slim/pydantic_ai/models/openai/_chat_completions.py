@@ -155,8 +155,8 @@ class LenientChatCompletion(chat.ChatCompletion):
 class LenientChatCompletionChunk(ChatCompletionChunk):
     """A `ChatCompletionChunk` that tolerates the deviations OpenAI-compatible servers are known to send.
 
-    It accepts any string as `service_tier`. Chunks of a streamed response are otherwise validated by the OpenAI SDK
-    as they arrive; a subclass of
+    It accepts any string as `service_tier`. The OpenAI SDK builds the chunks of a streamed response without
+    validating them; a subclass of
     [`OpenAIStreamedResponse`][pydantic_ai.models.openai.OpenAIStreamedResponse] can repair them in
     [`validate_response`][pydantic_ai.models.openai.OpenAIStreamedResponse.validate_response].
     """
