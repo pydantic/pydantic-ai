@@ -4720,7 +4720,9 @@ What applies under `pax acp`:
 - `prepare()`, `get_capabilities()` (tools, instructions, agent-run hooks, and workspaces;
   a plugin-supplied workspace is preserved instead of replaced by a local workspace), and
   `get_model_providers()`
-- `on_session_start` when the ACP server starts and `on_session_end` when it stops
+- Loaded per ACP session with `host.workspace` set to the folder the client opened
+  (`session.cwd`): `on_session_start` fires when the session opens (once for process-scoped
+  plugins) and `on_session_end` fires on `session/close` or when the ACP server stops
 
 What does not apply under `pax acp`:
 

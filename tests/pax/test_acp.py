@@ -354,7 +354,10 @@ def test_options_login_cannot_take(run_cli: CliRunner, logins: list[list[str]], 
         args = ['--login=openai@work', *args]
     result = run_cli(*args)
     assert result.returncode == 2
-    assert '--login can only be combined with acp, --model, --request-limit, and --database' in result.stderr
+    assert (
+        '--login can only be combined with acp (with --stock or --plugin), --model, --request-limit, and --database'
+        in result.stderr
+    )
     assert logins == []
 
 
@@ -758,3 +761,95 @@ async def test_acp_respects_plugin_supplied_workspace(tmp_path: Path) -> None:
             await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('Where are you?')])
 
     assert client.text().splitlines()[0] == f'ran in {plugin_dir.resolve()}'
+
+
+async def test_acp_scopes_plugins_to_session_cwd_and_closes_on_session_close(tmp_path: Path) -> None:
+    """Each ACP session loads plugins rooted at `session.cwd` (not launch dir) and closes them on `session/close`."""
+    launch, opened = tmp_path / 'launch', tmp_path / 'opened'
+    for folder, skill_name in ((launch, 'launch-only'), (opened, 'opened-only')):
+        skill_dir = folder / '.agents' / 'skills' / skill_name
+        skill_dir.mkdir(parents=True)
+        (skill_dir / 'SKILL.md').write_text(
+            f'---\nname: {skill_name}\ndescription: Skill for {skill_name}\n---\nBody\n'
+        )
+    log_file = tmp_path / 'lifecycle.log'
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(opened, trusted=True)
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'scope_probe.py').write_text(
+        'from pathlib import Path\n'
+        'from anyio import to_thread\n'
+        'from pydantic_ai_pax.plugins import Plugin, SessionEnd, SessionStart\n'
+        f'LOG = Path({str(log_file)!r})\n'
+        'def _append(line: str) -> None:\n'
+        '    with LOG.open("a", encoding="utf-8") as f:\n'
+        '        f.write(line + "\\n")\n'
+        'class ScopeProbe(Plugin):\n'
+        '    async def on_session_start(self, event: SessionStart) -> None:\n'
+        '        await to_thread.run_sync(_append, f"start:{self.host.workspace}")\n'
+        '    async def on_session_end(self, event: SessionEnd) -> None:\n'
+        '        await to_thread.run_sync(_append, f"end:{event.reason}:{self.host.workspace}")\n',
+        encoding='utf-8',
+    )
+
+    seen_instructions: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        seen_instructions.append(info.instructions or '')
+        yield 'ok'
+
+    async with open_acp_agent(
+        workspace=launch, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(opened), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+            await conn.close_session(session_id=session.session_id)
+
+    assert 'opened-only' in seen_instructions[0]
+    assert 'launch-only' not in seen_instructions[0]
+    assert log_file.read_text(encoding='utf-8').splitlines() == [
+        f'start:{opened.resolve()}',
+        f'end:exit:{opened.resolve()}',
+    ]
+
+
+async def test_acp_refuses_unchecked_named_delegate_when_sub_agents_enabled(tmp_path: Path) -> None:
+    """`KeepDelegatesChecked` blocks named delegates that would bypass `Permissions('read-only')` even with `acp.sub_agents=True`."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set('acp.sub_agents', True)
+    store.save_plugin(
+        PluginSettings(
+            id='coder',
+            factory='pydantic_ai_pax.builtin_plugins.coder',
+            settings={'repo_context': False, 'sub_agents': True, 'review_agent': True},
+        )
+    )
+
+    tool_returns: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if (answer := _answered(messages)) is not None:
+            tool_returns.append(answer)
+            yield 'done'
+            return
+        yield {
+            0: DeltaToolCall(
+                name='delegate_task',
+                json_args=json.dumps({'agent_name': 'review', 'task': 'review this'}),
+                tool_call_id='del1',
+            )
+        }
+
+    async with open_acp_agent(
+        workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('review')])
+
+    assert tool_returns and 'Delegation is off while /permissions is read-only' in tool_returns[0]

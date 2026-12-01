@@ -4219,9 +4219,10 @@ What it serves:
   folder in `pax`, and a folder you never decided about stays untrusted, which stderr says. See
   [Folder trust](#folder-trust).
 - **Plugins follow `pax plugins` for capabilities and model providers**: saved declarations, drop-in
-  plugins, and `-x` / `--plugin` launches load (excluding `ask_user`, which needs a terminal). Their
+  plugins, and `-x` / `--plugin` launches load per ACP session with `host.workspace` set to the
+  folder the client opened (`session.cwd`), excluding `ask_user` (which needs a terminal). Their
   `get_capabilities()` (tools, instructions, agent-run hooks, workspaces) and `get_model_providers()`
-  apply, and `on_session_start` / `on_session_end` fire when the ACP server starts and stops.
+  apply, and `on_session_start` / `on_session_end` fire when each ACP session opens and closes.
   Terminal and shell-owned surfaces do not apply under ACP: `/commands` (`get_commands`), `render`,
   status segments, spinners, side panels, project `.clai/settings.json` (each ACP session opens its
   own folder), and shell-owned moments (`on_turn_start`, `on_turn_end`, `on_conversation_changed`,

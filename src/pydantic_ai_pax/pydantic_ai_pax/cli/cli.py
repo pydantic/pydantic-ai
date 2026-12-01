@@ -847,7 +847,8 @@ def _validate_login_args(args: argparse.Namespace, parser: argparse.ArgumentPars
         or (args.plugin and args.command != 'acp')
     ):
         parser.error(
-            '--login can only be combined with acp, --model, --request-limit, and --database: it signs in and exits'
+            '--login can only be combined with acp (with --stock or --plugin), --model, --request-limit, and'
+            ' --database: it signs in and exits'
         )
 
 
