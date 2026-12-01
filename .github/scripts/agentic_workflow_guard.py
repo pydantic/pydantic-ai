@@ -169,7 +169,7 @@ PULL_REQUEST_EVENTS = ('pull_request', 'merge_group')
 # gh-aw's `Checkout PR branch` script, and the commands that can put other content in the workspace.
 PULL_REQUEST_CHECKOUT = re.compile(
     r'checkout_pr_branch\.cjs|\bgh\s+(?:pr\s+checkout|repo\s+clone)(?![\w-])|'
-    r'\bgit(?:\s+-[cC]\s+\S+|\s+-[\w-]+(?:=\S+)?)*\s+'
+    r'\bgit(?:\s+-[cC]\s+[^\s-]\S*|\s+-[\w-]+(?:=\S+)?)*\s+'
     r'(?:am|apply|checkout|cherry-pick|clone|merge|pull|read-tree|rebase|reset|restore|switch|worktree)(?![\w-])'
 )
 # The actions an agent job may run on a pull request checkout. None of them sets up a tool.

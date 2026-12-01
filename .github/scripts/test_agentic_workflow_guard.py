@@ -1112,7 +1112,10 @@ def test_agent_setup_checkout_reads_the_checkout_ref(
         ('git -c advice.detachedHead=false switch --detach "$HEAD_SHA"', False),
         ('git fetch origin "$HEAD_SHA" && git \\\n  reset --hard FETCH_HEAD', False),
         ('gh pr checkout "$PR"', False),
+        ('git' + ' -C --=!' * 2_000 + ' status', True),
+        ('git' + ' -C --=!' * 2_000 + ' checkout "$HEAD_SHA"', False),
     ],
+    ids=lambda value: value[:40] if isinstance(value, str) else None,
 )
 def test_agent_setup_checkout_reads_git_commands(tmp_path: Path, run: str, accepted: bool):
     message = _setup_checkout_message(tmp_path, 'workflow_dispatch', [{'run': run}, _SETUP_NODE_STEP])
