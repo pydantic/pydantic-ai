@@ -16,7 +16,6 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 
 import pytest
-from google.genai import types as google_types
 from pydantic import BaseModel
 
 from pydantic_ai import Agent
@@ -32,7 +31,6 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models.google import _grounding_searches  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.output import NativeOutput, ToolOutput
 from pydantic_ai.usage import RequestUsage
@@ -42,7 +40,9 @@ from ...conftest import IsDatetime, IsList, IsStr, RequestCapture, try_import
 from ..citation_utils import IsCitationList
 
 with try_import() as imports_successful:
-    from pydantic_ai.models.google import GoogleModel
+    from google.genai import types as google_types
+
+    from pydantic_ai.models.google import GoogleModel, _grounding_searches  # pyright: ignore[reportPrivateUsage]
     from pydantic_ai.providers.google import GoogleProvider
 
 if TYPE_CHECKING:
