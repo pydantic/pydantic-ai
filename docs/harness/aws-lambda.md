@@ -150,12 +150,12 @@ as a provider's cached HTTP client stay valid between them. A run abandoned by a
 error is cancelled before the handler returns, and `run_durable` waits `cancel_timeout` seconds (5
 by default) for it to unwind. Raise `cancel_timeout` if cleanup is slow.
 
-If `cancel_timeout` expires, the next invocation gets a fresh loop so loop-bound resources stay
-isolated, while the abandoned cleanup stays on a retired loop for its grace period. Any cleanup
-still running when the grace period ends is cancelled and left unfinished. Because retired-loop
-cleanup can overlap the next warm invocation, do not share mutable module-global state between the
-agent run and the handler, and an external side effect from cleanup (writing to a store, releasing a
-shared lock, or emitting a metric) can land during a later invocation.
+If cleanup outlasts `cancel_timeout`, the next invocation gets a fresh loop so loop-bound resources
+stay isolated, while the abandoned cleanup stays on a retired loop for its grace period. Any cleanup
+still running when the grace period ends is cancelled and left unfinished. Retired-loop cleanup can
+overlap the next warm invocation, so do not share mutable module-global state between the agent run
+and the handler. An external side effect from cleanup (writing to a store, releasing a shared lock,
+or emitting a metric) can also land during a later invocation.
 
 Do not detach background work from a tool with `asyncio.create_task()` or unawaited executor work.
 Detached work is not checkpointed and can outlive the invocation that started it.
