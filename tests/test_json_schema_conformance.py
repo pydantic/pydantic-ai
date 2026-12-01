@@ -242,7 +242,10 @@ def _dangling_refs(cls: type[JsonSchemaTransformer], *, strict: bool | None = No
     list-form subschema: https://github.com/pydantic/pydantic-ai/pull/8379 and
     https://github.com/pydantic/pydantic-ai/pull/9560 left those as they are.
     """
-    loud: tuple[type[Exception], ...] = (UserError,) if strict is None else (UserError, ValueError, TypeError)
+    sdk_rejects = strict is True and cls is TRANSFORMERS.get(
+        'pydantic_ai.providers.anthropic.AnthropicJsonSchemaTransformer'
+    )
+    loud: tuple[type[Exception], ...] = (UserError, ValueError, TypeError) if sdk_rejects else (UserError,)
     dangling: dict[str, list[str]] = {}
     for case, schema in CORPUS.items():
         try:

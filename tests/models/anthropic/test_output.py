@@ -20,6 +20,7 @@ import pytest
 from pydantic import BaseModel, Field, JsonValue
 
 from pydantic_ai import Agent, DeferredToolRequests, ExternalToolset, RunContext, ToolDefinition
+from pydantic_ai._json_schema import JsonSchema
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelResponse, ThinkingPart
 from pydantic_ai.output import NativeOutput
@@ -178,7 +179,7 @@ async def test_strict_tool_draft07_definitions(
     `transform_schema()` keeps only `$defs`, and Anthropic rejects a `$ref` into `definitions` it moved into the
     description with a 400. `pydantic.v1` and zod v4, through the MCP TypeScript SDK, write `definitions`.
     """
-    address: dict[str, Any] = {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': ['city']}
+    address: JsonSchema = {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': ['city']}
     tool = ToolDefinition(
         name='save_addresses',
         description='Save the home and work addresses.',

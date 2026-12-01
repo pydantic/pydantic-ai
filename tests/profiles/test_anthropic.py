@@ -26,6 +26,8 @@ from packaging.version import Version
 from pydantic import BaseModel, Field
 
 from pydantic_ai import BoolCriteria, Choices, UseEnumMemberDocstrings
+from pydantic_ai._json_schema import JsonSchema
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import GenerateToolJsonSchema
 
 from .._inline_snapshot import Is, snapshot
@@ -379,7 +381,7 @@ def test_strict_none_simple_schema():
 # =============================================================================
 
 
-def _tree_schema(definitions_key: Literal['$defs', 'definitions']) -> dict[str, Any]:
+def _tree_schema(definitions_key: Literal['$defs', 'definitions']) -> JsonSchema:
     """A schema with a recursive subschema and a `const`, both kept under `definitions_key`.
 
     zod v4, through the MCP TypeScript SDK, keeps recursive subschemas under draft-07 `definitions`.
@@ -443,7 +445,7 @@ def test_strict_true_draft07_definitions_name_collision():
     moves, `Spare`, which nothing points into, included. A `$ref` to a name `definitions` doesn't have is left as
     written, rather than bound to the `$defs` entry of that name.
     """
-    schema: dict[str, Any] = {
+    schema: JsonSchema = {
         'type': 'object',
         'properties': {
             'count': {'$ref': '#/$defs/W'},
@@ -497,7 +499,7 @@ def test_strict_true_unreferenced_draft07_definitions():
     It moves into the description, which Anthropic accepts. Under `$defs`, its untyped entry would make
     `transform_schema()` raise.
     """
-    schema: dict[str, Any] = {
+    schema: JsonSchema = {
         'type': 'object',
         'properties': {'name': {'type': 'string'}},
         'required': ['name'],
@@ -519,10 +521,11 @@ def test_strict_true_referenced_untyped_draft07_definition():
     """With strict=True, a referenced `definitions` entry `transform_schema()` can't type keeps the schema as written.
 
     Under `$defs`, `transform_schema()` rejects `{}`. Left in place, `definitions` folds into the description and its
-    `$ref` dangles, which Anthropic accepts in a tool the model gets without `strict`. A unit test: the fallback happens
-    in `walk()`, and the models whose requests go out without `strict` can't be recorded here.
+    `$ref` dangles, which Anthropic accepts in a tool the model gets without `strict`, and rejects with a 400 in a tool
+    sent with it. A unit test: the fallback happens in `walk()`, and the models whose requests go out without `strict`
+    can't be recorded here.
     """
-    schema: dict[str, Any] = {
+    schema: JsonSchema = {
         'type': 'object',
         'properties': {'value': {'$ref': '#/definitions/Anything'}},
         'required': ['value'],
@@ -545,7 +548,7 @@ def test_strict_true_draft07_definitions_fallback_raises_as_written_error():
 
     A unit test: the error is raised in `walk()`, before any request is built.
     """
-    schema: dict[str, Any] = {
+    schema: JsonSchema = {
         'type': 'object',
         'properties': {'value': {'$ref': '#/definitions/Anything'}, 'extra': {}},
         'required': ['value', 'extra'],
@@ -562,6 +565,18 @@ def test_draft07_definitions_kept_without_strict(strict: bool | None):
     transformed = AnthropicJsonSchemaTransformer(_tree_schema('definitions'), strict=strict).walk()
 
     assert transformed == _tree_schema('definitions')
+
+
+@pytest.mark.parametrize('strict', [None, False, True])
+@pytest.mark.parametrize('root', [[1, 2], 'x', None], ids=['list', 'str', 'none'])
+def test_malformed_root_raises_user_error(root: JsonSchema, strict: bool | None):
+    """A root that isn't an object or a boolean raises `JsonSchemaTransformer`'s `UserError`, whatever `strict` is.
+
+    Such a root arrives typed as a schema, from a plain-dict tool schema. A unit test: the error is raised in the
+    constructor, before any request is built.
+    """
+    with pytest.raises(UserError, match='Invalid JSON Schema at `<root>`: a schema must be an object or a boolean'):
+        AnthropicJsonSchemaTransformer(root, strict=strict)
 
 
 def test_constructor_takes_the_base_keyword_arguments():

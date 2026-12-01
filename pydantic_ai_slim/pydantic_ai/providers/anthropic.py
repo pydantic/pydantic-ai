@@ -366,8 +366,10 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
         # every entry goes under `$defs`, as if the schema had been written with `$defs`, and an entry whose name
         # `$defs` already uses gets a fresh `<name>_<n>`. A `definitions` that nothing outside points into is left to
         # `transform_schema()`, which Anthropic accepts, while an untyped entry under `$defs` would make it raise.
-        definitions = schema.get('definitions')
-        outside = {key: value for key, value in schema.items() if key != 'definitions'}
+        # A root that isn't an object is left as is, for the base class to reject with `UserError`.
+        root = schema if is_str_dict(schema) else {}
+        definitions = root.get('definitions')
+        outside = {key: value for key, value in root.items() if key != 'definitions'}
         defs = outside.get('$defs', {})
         as_written: JsonSchema | None = None
         if (
@@ -420,8 +422,8 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
             return transform_schema(schema)
         except (ValueError, TypeError):
             # `transform_schema()` rejects a moved entry it can't type, such as `{}`. Left in place, `definitions` folds
-            # into the description instead, leaving its `$ref`s dangling, which Anthropic accepts in a tool sent without
-            # `strict`, so the schema is transformed as written.
+            # into the description instead, leaving its `$ref`s dangling, so the schema is transformed as written:
+            # Anthropic accepts that in a tool sent without `strict`, and rejects it with a 400 in a tool sent with it.
             self.schema, self.defs = as_written, deepcopy(as_written.get('$defs', {}))
             self._definitions_as_written = None
             return transform_schema(super().walk())
