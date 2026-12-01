@@ -2945,11 +2945,28 @@ def _initial_input_tokens(response: GenerateContentResponse) -> int | None:
 
 
 def _grounding_searches(response: GenerateContentResponse) -> tuple[set[str], bool]:
-    """Return the unique non-empty Google Search grounding queries and whether any web source came back."""
+    """Return the unique non-empty Google Search grounding queries and whether any web source came back.
+
+    Responses that carry grounding metadata report their queries there. Responses without metadata — e.g.
+    when Gemini 3 returns native tool calls instead — are counted from their `web_search` tool-call parts.
+    """
     grounding = [c.grounding_metadata for c in response.candidates or [] if c.grounding_metadata is not None]
-    queries = {query for g in grounding for query in g.web_search_queries or [] if query.strip()}
-    returned_web_source = any(chunk.web and chunk.web.uri for g in grounding for chunk in g.grounding_chunks or [])
-    return queries, returned_web_source
+    if grounding:
+        queries = {query for g in grounding for query in g.web_search_queries or [] if query.strip()}
+        returned_web_source = any(chunk.web and chunk.web.uri for g in grounding for chunk in g.grounding_chunks or [])
+        return queries, returned_web_source
+    queries: set[str] = set()
+    for candidate in response.candidates or []:
+        if candidate.content is None:
+            continue
+        for part in candidate.content.parts or []:
+            tool_call = part.tool_call
+            if not tool_call or _resolve_native_tool_name(tool_call) != 'web_search':
+                continue
+            for query in (tool_call.args or {}).get('queries') or []:
+                if isinstance(query, str) and query.strip():
+                    queries.add(query)
+    return queries, bool(queries)
 
 
 def _set_web_search_usage(
