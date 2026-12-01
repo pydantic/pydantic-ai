@@ -741,8 +741,10 @@ def test_gpt_6_1_sol_sealed_system_blocks_on_every_route():
         }
     )
     # The rest of the family keeps the native role.
-    assert OpenAIProvider.model_profile('gpt-6.1-terra').get('supports_inline_system_prompts') is True
-    assert OpenRouterProvider.model_profile('openai/gpt-6-sol').get('supports_inline_system_prompts') is True
+    terra_profile = OpenAIProvider.model_profile('gpt-6.1-terra')
+    assert terra_profile is not None and terra_profile.get('supports_inline_system_prompts') is True
+    openrouter_sol_profile = OpenRouterProvider.model_profile('openai/gpt-6-sol')
+    assert openrouter_sol_profile is not None and openrouter_sol_profile.get('supports_inline_system_prompts') is True
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
