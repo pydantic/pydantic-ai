@@ -2511,13 +2511,12 @@ applies, but `pax config show` warns that it is not locked down.
 - **`defaults`**: values for settings, by their `/set` keys, that apply under everything you set yourself
   (your saved settings, a project file, and launch flags).
 - **`requirements.locked`**: `/set` keys whose value is the one in `defaults`, whatever else sets it. Each needs a
-  value in `defaults`. `run.permissions` cannot be locked; `max_permission_mode` is its limit.
+  value in `defaults`. `run.permissions` cannot be locked, since `max_permission_mode` is its limit, and neither can `model`: a later version adds requirements for models. A `model` in `defaults` is only a default.
 - **`version`**: a label you choose for the file's revision.
 
 Order, lowest to highest: Pax's defaults, `defaults`, your saved settings, the project file, launch flags, then the
 `locked` keys. These are refused with `Locked by your organization's managed settings (PATH).`, or, at launch, with
-a message that names the file: `/set` and `/config` of a locked key, `pax config set` and `reset` of one, `-m` or
-`--request-limit` when that setting is locked, a project file that sets one, and `/permissions` wider than
+a message that names the file: `/set` and `/config` of a locked key, `pax config set` and `reset` of one, `--request-limit` when that setting is locked, a project file that sets one, and `/permissions` wider than
 `max_permission_mode`. `pax config show` and `/config show` list what the file sets first, under
 `Managed by your organization (PATH)`.
 

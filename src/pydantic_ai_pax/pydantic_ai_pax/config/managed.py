@@ -21,6 +21,7 @@ One module holds the format, so a change to it touches one place. The file holds
 `defaults` and `locked` name settings by their `/set` keys, such as `run.request_limit`.
 """
 
+import functools
 import hashlib
 import os
 import sys
@@ -50,6 +51,7 @@ if TYPE_CHECKING:
 SetBy = Literal['managed', 'store', 'project', 'flag']
 """The layer that set a setting's value; a setting nothing set is absent, and reads as Pax's default."""
 FILE_NAME: Final = 'managed-settings.json'
+MODEL_SETTING: Final = 'model'
 
 
 class ManagedSettingsError(ValueError):
@@ -181,11 +183,22 @@ def _writable_by_user(path: Path) -> bool:
 def load_managed_settings(path: Path | None = None) -> LoadedManaged | None:
     """Read and validate the managed settings file; `None` when there is none.
 
+    Without a `path`, the file at `managed_settings_path()` is read once per process, as Pax reads it at startup only:
+    later calls return that result, so an edit applies at the next start and a bad `defaults` key warns once.
+
     An unreadable file, a file that is not valid JSON or does not match the format, an unknown key outside
     `defaults`, a bad rule string, and a bad `locked` entry raise `ManagedSettingsError`, which stops Pax
     starting. A `defaults` key Pax does not know, or a value it rejects, is dropped with a warning.
     """
-    path = managed_settings_path() if path is None else path
+    return _startup(managed_settings_path()) if path is None else _read(path)
+
+
+@functools.cache
+def _startup(path: Path) -> LoadedManaged | None:
+    return _read(path)
+
+
+def _read(path: Path) -> LoadedManaged | None:
     try:
         raw = path.read_bytes()
     except (FileNotFoundError, NotADirectoryError):
@@ -243,6 +256,8 @@ def _check_locked(locked: list[str], defaults: Mapping[str, JsonValue], *, path:
             problem = 'not a setting Pax knows'
         elif key == PERMISSIONS_SETTING:
             problem = 'cannot be locked: requirements.max_permission_mode sets its ceiling'
+        elif key == MODEL_SETTING:
+            problem = 'cannot be locked: a later version adds model requirements, which are the way to limit models'
         elif key not in defaults:
             problem = 'needs a valid value in defaults'
         else:
@@ -250,7 +265,7 @@ def _check_locked(locked: list[str], defaults: Mapping[str, JsonValue], *, path:
         raise ManagedSettingsError(f'{path}: requirements.locked {key}: {problem}')
 
 
-FLAG_NAMES: Final = {'model': '-m (or CLAI_MODEL)', 'run.request_limit': '--request-limit'}
+FLAG_NAMES: Final = {'run.request_limit': '--request-limit'}
 """The launch flags that set a setting, by `/set` key, for the message that refuses one."""
 
 

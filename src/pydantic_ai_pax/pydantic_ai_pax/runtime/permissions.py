@@ -67,6 +67,13 @@ DENY = 'Deny'
 UNANSWERED = 'No one could be asked to approve it here; /permissions full lets such calls run.'
 PROTECTED = "This may change Pax's own settings, which only you can approve."
 """The reason a call `Permissions` holds for `protected_paths` or `PROTECTED_COMMANDS` gives in its question."""
+PROTECTED_REASONS = frozenset(
+    {
+        'This command may change a protected path, so only a person can approve it.',
+        'This file write changes a protected path, so only a person can approve it.',
+    }
+)
+"""The reasons harness `Permissions` gives a call it holds for a protected path, copied so a reason can be told apart."""
 MANAGED_ASK = "Your organization's managed settings ask before this tool call, which only you can approve."
 """The reason a plain tool call a managed rule holds gives in its question, when the rule gives none."""
 
@@ -352,7 +359,7 @@ def approval_reason(request: PermissionRequest) -> str:
     `PROTECTED` for a change to a protected path, which Pax words as a change to its own settings. A managed rule or
     the managed ceiling, though also for a person only, says its own reason.
     """
-    return PROTECTED if request.person_only and 'protected path' in request.reason else request.reason
+    return PROTECTED if request.person_only and request.reason in PROTECTED_REASONS else request.reason
 
 
 def _question_text(request: PermissionRequest) -> str:

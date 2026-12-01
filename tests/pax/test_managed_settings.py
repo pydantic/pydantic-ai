@@ -40,6 +40,8 @@ from pydantic_ai_pax.runtime.permissions import (
     APPROVE,
     DENY,
     MANAGED_ASK,
+    PROTECTED,
+    PROTECTED_REASONS,
     PlainRequest,
     approval_handler,
     approval_question,
@@ -49,7 +51,7 @@ from pydantic_ai_pax.runtime.permissions import (
     session_permissions,
 )
 from pydantic_ai_pax.ui.rendering.status import Status
-from tests.pax.test_permissions import COMMAND, RAN, Person, calling, run_command
+from tests.pax.test_permissions import COMMAND, RAN, Person, calling, run, run_command
 
 LOCKED_BY = "Locked by your organization's managed settings"
 
@@ -73,6 +75,12 @@ def loaded(tmp_path: Path, body: Mapping[str, object] | str) -> LoadedManaged:
     managed = load_managed_settings(write_managed(tmp_path, body))
     assert managed is not None
     return managed
+
+
+@pytest.fixture(autouse=True)
+def fresh_startup_read() -> None:
+    """The file at `managed_settings_path()` is read once per process, so each test starts without that read."""
+    managed_module._startup.cache_clear()  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.fixture
@@ -170,6 +178,17 @@ def test_a_valid_file_loads_with_a_fingerprint(tmp_path: Path) -> None:
     ]
 
 
+def test_the_file_is_read_once_at_startup(tmp_path: Path, point_at) -> None:
+    path = point_at({'requirements': {'max_permission_mode': 'auto'}})
+    first = load_managed_settings()
+    assert first is not None and first.max_permission_mode == 'auto'
+    path.write_text('{"requirements": {"max_permission_mode": "read-only"}}')
+    assert load_managed_settings() is first
+    # An explicit path is always read.
+    fresh = load_managed_settings(path)
+    assert fresh is not None and fresh.max_permission_mode == 'read-only'
+
+
 def test_a_file_without_a_version_records_none(tmp_path: Path) -> None:
     assert 'pax.managed.version' not in loaded(tmp_path, {}).span_attributes()
 
@@ -195,7 +214,14 @@ def test_the_file_is_locked_down_unless_a_user_can_write_it(
         pytest.param({'requirements': {'permission_rules': {'deny': 'Bash'}}}, 'permission_rules', id='rule-type'),
         pytest.param({'requirements': {'locked': ['nope']}}, 'requirements.locked nope: not a setting', id='unknown'),
         pytest.param(
-            {'requirements': {'locked': ['model']}}, 'requirements.locked model: needs a valid value', id='no-default'
+            {'requirements': {'locked': ['run.tool_retries']}},
+            'requirements.locked run.tool_retries: needs a valid value',
+            id='no-default',
+        ),
+        pytest.param(
+            {'requirements': {'locked': ['model']}, 'defaults': {'model': 'openai:gpt-5.5'}},
+            'requirements.locked model: cannot be locked',
+            id='model',
         ),
         pytest.param(
             {'requirements': {'locked': ['run.request_limit']}, 'defaults': {'run.request_limit': 0}},
@@ -288,22 +314,26 @@ def test_a_launch_option_cannot_move_a_locked_key_but_a_flag_naming_one_refuses(
     managed = loaded(
         tmp_path,
         {
-            'requirements': {'locked': ['model', 'run.code_mode', 'run.request_limit']},
-            'defaults': {'model': 'openai:gpt-5.5', 'run.code_mode': True, 'run.request_limit': 9},
+            'requirements': {'locked': ['run.code_mode', 'run.request_limit']},
+            'defaults': {'run.code_mode': True, 'run.request_limit': 9},
         },
     )
     # `--agent` implies code mode off; the lock wins.
     assert layer_settings(store={}, project={}, implied={'run.code_mode': False}, managed=managed).settings.code_mode
-    for flags, named in (({'model': 'x:y'}, '-m'), ({'run.request_limit': 3}, '--request-limit')):
-        with pytest.raises(ManagedSettingsError, match=rf'{named}.*locked by your organization.*{managed.path.name}'):
-            layer_settings(store={}, project={}, flags=flags, managed=managed)
+    with pytest.raises(
+        ManagedSettingsError, match=rf'--request-limit.*locked by your organization.*{managed.path.name}'
+    ):
+        layer_settings(store={}, project={}, flags={'run.request_limit': 3}, managed=managed)
+    # A model is only a default, so `-m` and `--agent`'s own model are not refused.
+    assert layer_settings(store={}, project={}, flags={'model': 'x:y'}, managed=managed).settings.model == 'x:y'
 
 
 def test_the_cli_settings_use_the_same_merge(tmp_path: Path, store: SettingsStore, point_at) -> None:
-    point_at({'requirements': {'locked': ['model']}, 'defaults': {'model': 'openai:gpt-5.5'}})
-    assert cli._settings_for(store, model=None, request_limit=4)(ProjectSettings()).model == 'openai:gpt-5.5'  # pyright: ignore[reportPrivateUsage]
-    with pytest.raises(ManagedSettingsError, match='-m'):
-        cli._settings_for(store, model='anthropic:claude-opus-4-6', request_limit=None)(ProjectSettings())  # pyright: ignore[reportPrivateUsage]
+    point_at({'requirements': {'locked': ['run.request_limit']}, 'defaults': {'run.request_limit': 9, 'model': 'a:b'}})
+    assert cli._settings_for(store, model=None, request_limit=None)(ProjectSettings()).request_limit == 9  # pyright: ignore[reportPrivateUsage]
+    assert cli._settings_for(store, model='x:y', request_limit=None)(ProjectSettings()).model == 'x:y'  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(ManagedSettingsError, match='--request-limit'):
+        cli._settings_for(store, model=None, request_limit=4)(ProjectSettings())  # pyright: ignore[reportPrivateUsage]
 
 
 def test_launch_settings_keep_the_agent_model_unset(store: SettingsStore) -> None:
@@ -369,12 +399,6 @@ def test_a_locked_key_cannot_be_set_or_reset(tmp_path: Path, store: SettingsStor
         shown.reset_setting('run.request_limit')
     assert 'run.request_limit' not in store.overrides()
     assert shown.set_setting(['run.tool_retries', '5']).startswith('Saved')
-
-
-def test_a_locked_model_refuses_the_pickers_stored_default(tmp_path: Path, store: SettingsStore) -> None:
-    managed = loaded(tmp_path, {'requirements': {'locked': ['model']}, 'defaults': {'model': 'openai:gpt-5.5'}})
-    with pytest.raises(ValueError, match=LOCKED_BY):
-        context(store, managed, model='openai:gpt-5.5').set_setting(['model', 'openai:gpt-5.4'])
 
 
 def test_pax_config_refuses_a_locked_key_and_a_wider_mode(tmp_path: Path, store: SettingsStore) -> None:
@@ -462,6 +486,16 @@ def test_the_managed_file_is_a_protected_path(tmp_path: Path, store: SettingsSto
     spelled = {str(managed.path.absolute()), str(managed.path.resolve())}
     assert spelled <= set(protected_paths(store, managed))
     assert not spelled & set(protected_paths(store))
+
+
+async def test_a_protected_path_hold_gives_one_of_the_reasons_pax_recognises(tmp_path: Path) -> None:
+    """If the harness rewords a protected-path reason, `approval_reason` would stop saying `PROTECTED`."""
+    (tmp_path / '.pax').mkdir()
+    person = await run(tmp_path, ('write_file', {'path': '.pax/settings.json', 'content': '{}'}), mode='auto')
+    command = await run(tmp_path, ('run_command', {'command': 'echo x > .pax/settings.json'}), mode='auto')
+    reasons = {asked.reason for asked in [*person.asked, *command.asked]}
+    assert len(reasons) == 2 and reasons == PROTECTED_REASONS
+    assert {approval_reason(asked) for asked in [*person.asked, *command.asked]} == {PROTECTED}
 
 
 async def test_a_managed_deny_refuses_a_command_in_full(tmp_path: Path) -> None:
