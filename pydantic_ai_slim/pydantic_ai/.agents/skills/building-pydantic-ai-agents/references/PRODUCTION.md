@@ -69,7 +69,7 @@ isn't lost** in `SKILL.md`.
 
 ## Use the memory you already have
 
-If the application already stores what the agent needs to remember about an account, customer or other entity, that database is the agent's memory. Don't add a second store for it. Expose it as a typed, entity-scoped read (and write) tool whose entity comes from `ctx.deps`, not from a model-supplied argument, so the model can't ask for another entity's records. For data the model should read before the user's question, load the slice in your code and put it in the prompt, or enqueue it with `ctx.enqueue(..., placement='before_prompt')` (see [Capabilities and Hooks](./CAPABILITIES-AND-HOOKS.md)).
+If the application already stores what the agent needs to remember about an account, customer or other entity, that database is the agent's memory. Don't add a second store for it. Expose it as a typed, entity-scoped read (and write) tool whose entity comes from `ctx.deps`, not from a model-supplied argument, so the model can't ask for another entity's records. For data the model should read before the user's question, load the slice in your code and put it in the prompt, or enqueue it as a data capability part with `ctx.enqueue(..., placement='before_prompt')` (see [Capabilities and Hooks](./CAPABILITIES-AND-HOOKS.md)).
 
 ```python {test="skip" lint="skip"}
 from dataclasses import dataclass
