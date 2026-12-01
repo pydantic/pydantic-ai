@@ -41,7 +41,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUserAnswer
-from pydantic_ai_harness.sub_agents._parent_message import ParentMessagePart
+from pydantic_ai_harness.sub_agents import ParentMessagePart
 from pydantic_ai_pax.builtin_plugins import web as web_module
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin, live as live_module, workspace_tools as tools_module
 from pydantic_ai_pax.builtin_plugins.web.app import HEADER, create_app
