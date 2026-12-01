@@ -8478,6 +8478,21 @@ async def test_bedrock_zai_native_output(allow_model_requests: None, bedrock_pro
     assert not any(isinstance(part, ToolCallPart) for message in result.all_messages() for part in message.parts)
 
 
+async def test_bedrock_ergo_native_output(
+    allow_model_requests: None, bedrock_provider: BedrockProvider, vcr: Cassette
+) -> None:
+    class Answer(BaseModel):
+        code: str
+
+    model = BedrockConverseModel('global.amazon.ergo-1.0', provider=bedrock_provider)
+    agent = Agent(model, output_type=NativeOutput(Answer))
+    result = await agent.run('Return the code ERGO-842.')
+
+    assert result.output == Answer(code='ERGO-842')
+    sent = single_request_body(vcr)
+    assert sent['outputConfig']['textFormat']['type'] == 'json_schema'
+
+
 class _NestedInner(BaseModel):
     tags: list[str] = Field(json_schema_extra={'contains': {'type': 'string'}})
 
