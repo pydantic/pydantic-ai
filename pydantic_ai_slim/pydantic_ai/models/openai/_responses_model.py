@@ -406,8 +406,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> bool | None:
-        await self._websocket.exit()
-        return await super().__aexit__(exc_type, exc_val, exc_tb)
+        try:
+            await self._websocket.exit()
+        finally:
+            # A cancellation can cut closing a socket on another loop, and the provider is released all the same.
+            suppress = await super().__aexit__(exc_type, exc_val, exc_tb)
+        return suppress
 
     def _run_scope(self) -> AbstractAsyncContextManager[None]:
         return self._websocket.lease()
