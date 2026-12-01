@@ -8940,7 +8940,7 @@ def test_build_run_input_skips_unknown_message_role() -> None:
     """A message role from a newer protocol version is skipped while the rest of the history loads."""
     body = build_run_input_body(
         {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
-        {'id': 'msg-2', 'role': 'user', 'content': 'spoken'},
+        {'id': 'msg-2', 'role': 'user', 'content': 'spoken café 😀'},
     )
 
     with pytest.warns(UserWarning, match=r"does not support \(role='telepathy'\) was skipped"):
@@ -8949,7 +8949,7 @@ def test_build_run_input_skips_unknown_message_role() -> None:
     assert AGUIAdapter.load_messages(run_input.messages) == snapshot(
         [
             ModelRequest(
-                parts=[UserPromptPart(content='spoken', timestamp=IsDatetime())],
+                parts=[UserPromptPart(content='spoken café 😀', timestamp=IsDatetime())],
                 metadata={'__pydantic_ai__': {'ui_message_id': 'msg-2'}},
             )
         ]
@@ -9047,6 +9047,46 @@ def test_build_run_input_reports_every_unknown_tag_once() -> None:
         # neither failure mode is a `JSONDecodeError`, so an unguarded re-read turns a 422 into a 500.
         pytest.param(b'{"threadId": "\xff\xfe"}', id='not-utf8'),
         pytest.param(b'{"messages": ' + b'[' * 100_000 + b']' * 100_000 + b'}', id='nested-past-recursion-limit'),
+        # `json.dumps` writes a lone surrogate as an escape such as `\udce9`, which the primary parse
+        # rejects as invalid JSON but `json.loads` decodes, so skipping must not let it in.
+        pytest.param(
+            build_run_input_body(
+                {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
+                {'id': 'msg-2', 'role': 'user', 'content': 'caf\udce9'},
+            ),
+            id='lone-surrogate-in-text',
+        ),
+        pytest.param(
+            build_run_input_body(
+                {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
+                {
+                    'id': 'msg-2',
+                    'role': 'assistant',
+                    'toolCalls': [
+                        {
+                            'id': 'call-1',
+                            'type': 'function',
+                            'function': {'name': 'search', 'arguments': '{"q": "\udce9"}'},
+                        }
+                    ],
+                },
+            ),
+            id='lone-surrogate-in-tool-call-arguments',
+        ),
+        pytest.param(
+            build_run_input_body(
+                {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
+                {'id': 'msg-2', 'role': 'user', 'content': 'spoken', 'metadata': {'caf\udce9': 'extra'}},
+            ),
+            id='lone-surrogate-in-a-key',
+        ),
+        pytest.param(
+            build_run_input_body(
+                {'id': 'msg-1', 'role': 'telepathy', 'content': 'caf\udce9'},
+                {'id': 'msg-2', 'role': 'user', 'content': 'spoken'},
+            ),
+            id='lone-surrogate-in-the-skipped-message',
+        ),
     ],
 )
 def test_build_run_input_still_rejects_malformed_bodies(body: bytes) -> None:
@@ -10366,6 +10406,17 @@ def test_retired_binary_part_in_a_tool_message_is_rejected() -> None:
     }
     with pytest.raises(ValidationError, match='binary'):
         AGUIAdapter.build_run_input(build_run_input_body(tool_message))
+
+
+@requires_ag_ui('1.0.0')
+def test_retired_binary_part_beside_a_lone_surrogate_is_rejected() -> None:
+    """Translating a `binary` part re-reads the body, which must not admit a lone surrogate the primary parse rejects."""
+    content = [
+        {'type': 'text', 'text': 'caf\udce9'},
+        {'type': 'binary', 'mimeType': 'image/png', 'data': 'aGVsbG8='},
+    ]
+    with pytest.raises(ValidationError, match='surrogate'):
+        AGUIAdapter.build_run_input(build_run_input_body({'id': 'msg-1', 'role': 'user', 'content': content}))
 
 
 @requires_ag_ui('1.0.0')
