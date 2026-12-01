@@ -3310,7 +3310,7 @@ def test_run_context_queue_changes_need_a_live_queue(
 
 
 @dataclass(kw_only=True)
-class _ContextPart(DataCapabilityPart[str], namespace='test_before_prompt', name='context', tag='context'):
+class _ContextPart(DataCapabilityPart[str], namespace='test_before_prompt', name='context', tag='account_context'):
     pass
 
 
@@ -3515,9 +3515,9 @@ async def test_before_prompt_data_precedes_the_question_and_an_instruction_chang
         texts.append(text.strip().splitlines()[0][:60])
     assert texts == snapshot(
         [
-            '<context>',
+            '<account_context>',
             'memory 1',
-            '</context>',
+            '</account_context>',
             'Reply with one word: goodbye.',
             '<system verified><pyai:context id="agent:tone">',
         ]
