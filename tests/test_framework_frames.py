@@ -1193,12 +1193,12 @@ def test_escape_sealed_copies_leaves_text_without_a_seal_alone(text: str):
 
 @pytest.mark.parametrize('n', [100, 200])
 @pytest.mark.parametrize(
-    'adversarial',
-    [lambda n: '<system ' + 'verified ' * n + '<', lambda n: '<' * n, lambda n: '\uff1c' * n],
+    ('prefix', 'unit', 'suffix'),
+    [('<system ', 'verified ', '<'), ('', '<', ''), ('', '\uff1c', '')],
     ids=['unclosed-opener', 'brackets', 'full-width-brackets'],
 )
 def test_escape_sealed_copies_folds_each_tag_once(
-    n: int, adversarial: Callable[[int], str], monkeypatch: pytest.MonkeyPatch
+    n: int, prefix: str, unit: str, suffix: str, monkeypatch: pytest.MonkeyPatch
 ):
     """The scan folds each bracketed candidate once, so its work grows with the text, not with its square.
 
@@ -1212,7 +1212,7 @@ def test_escape_sealed_copies_folds_each_tag_once(
         return real_comparable(text)
 
     monkeypatch.setattr(_framing, '_comparable', counting)
-    text = adversarial(n)
+    text = prefix + unit * n + suffix
     assert escape_sealed_copies(text) == text
     assert len(folds) <= text.count('<') + text.count('\uff1c')
 
