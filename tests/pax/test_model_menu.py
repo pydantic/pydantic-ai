@@ -84,13 +84,11 @@ def test_catalog_only_suggests_supported_cloudflare_models(monkeypatch: pytest.M
     monkeypatch.setattr(
         'pydantic_ai_pax.models.model_catalog.get_snapshot', lambda: replace(snapshot, providers=providers)
     )
-    supported = {
-        'cloudflare:@cf/cloudflare/clef',
-        'cloudflare:@cf/cloudflare/clef-flash',
-        'cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct',
-    }
+    decisions = {'cloudflare-decisions:@cf/cloudflare/clef', 'cloudflare-decisions:@cf/cloudflare/clef-flash'}
+    supported = {'cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct'}
     priced = genai_prices_models()
     assert {model.name for model in priced if model.provider == 'cloudflare'} == supported
+    assert {model.name for model in priced if model.provider == 'cloudflare-decisions'} == decisions
     assert 'openai:catalog-only' in {model.name for model in priced}
     suggested = supported | {'cloudflare:@cf/qwen/qwen3-30b-a3b-fp8', 'cloudflare:@cf/openai/gpt-oss-20b'}
     assert {model.name for model in catalog() if model.provider == 'cloudflare'} == suggested

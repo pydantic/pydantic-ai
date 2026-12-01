@@ -63,7 +63,7 @@ class CloudflareClefModel(DecisionModel[httpx2.AsyncClient]):
         self,
         model_name: CloudflareClefModelName,
         *,
-        provider: Literal['cloudflare'] | CloudflareProvider = 'cloudflare',
+        provider: Literal['cloudflare', 'cloudflare-decisions'] | CloudflareProvider = 'cloudflare-decisions',
         profile: ModelProfileSpec | None = None,
         settings: ModelSettings | None = None,
     ):
@@ -71,7 +71,8 @@ class CloudflareClefModel(DecisionModel[httpx2.AsyncClient]):
 
         Args:
             model_name: The full Workers AI model ID, such as `@cf/cloudflare/clef-flash`.
-            provider: The provider to use for authentication, account URL, and HTTP client.
+            provider: The provider to use for authentication, account URL, and HTTP client:
+                `'cloudflare'` or `'cloudflare-decisions'` (the default), which both create one.
             profile: The model profile to use. Defaults to one selected by the provider.
             settings: Model-specific settings used as defaults for this model.
         """
@@ -99,8 +100,12 @@ class CloudflareClefModel(DecisionModel[httpx2.AsyncClient]):
 
     @property
     def system(self) -> str:
-        """The model provider."""
-        return self._provider.name
+        """The system / model provider: `'cloudflare-decisions'`, whatever the provider is called.
+
+        The Clef endpoint shares the account's Workers AI URL with the chat models, so this name tells a decision
+        response apart from a chat response.
+        """
+        return 'cloudflare-decisions'
 
     def _provider_model_profile(self) -> ModelProfile:
         # The provider profiles an unknown model ID as a chat model, which this endpoint is not.

@@ -4,14 +4,14 @@ description: 'Use native Cloudflare Workers AI chat, decision, embedding and ima
 
 # Cloudflare Workers AI
 
-Use the `cloudflare:` prefix with the interface for your task:
+Use the prefix and interface for your task:
 
-| Interface | Native Workers AI task | Adapter |
-| --- | --- | --- |
-| `Agent` | Chat, including supported vision inputs | [`CloudflareChatModel`][pydantic_ai.models.cloudflare.CloudflareChatModel] |
-| `Agent` | Clef decisions | [`CloudflareClefModel`][pydantic_ai.models.cloudflare_clef.CloudflareClefModel] |
-| `Embedder` | Text embeddings | [`CloudflareEmbeddingModel`][pydantic_ai.embeddings.cloudflare.CloudflareEmbeddingModel] |
-| `ImageGenerator` | Image generation and editing | [`CloudflareImageGenerationModel`][pydantic_ai.images.cloudflare.CloudflareImageGenerationModel] |
+| Interface | Prefix | Native Workers AI task | Adapter |
+| --- | --- | --- | --- |
+| `Agent` | `cloudflare:` | Chat, including supported vision inputs | [`CloudflareChatModel`][pydantic_ai.models.cloudflare.CloudflareChatModel] |
+| `Agent` | `cloudflare-decisions:` | Clef decisions | [`CloudflareClefModel`][pydantic_ai.models.cloudflare_clef.CloudflareClefModel] |
+| `Embedder` | `cloudflare:` | Text embeddings | [`CloudflareEmbeddingModel`][pydantic_ai.embeddings.cloudflare.CloudflareEmbeddingModel] |
+| `ImageGenerator` | `cloudflare:` | Image generation and editing | [`CloudflareImageGenerationModel`][pydantic_ai.images.cloudflare.CloudflareImageGenerationModel] |
 
 Any full Workers AI model ID is accepted; the autocomplete list is representative, and constructing a
 model makes no catalog request.
@@ -47,10 +47,9 @@ supports most Workers AI text-generation models. Tool calling, vision and struct
 depend on the selected model. Profiles are conservative for unlisted models; pass an explicit
 `profile` when enabling additional capabilities you have verified.
 
-`Agent` selects the decision adapter for `@cf/cloudflare/clef` and `@cf/cloudflare/clef-flash` and the
-chat adapter for every other model ID. `Agent` does not validate catalog tasks; embedding and image
-IDs require `Embedder` and `ImageGenerator` respectively. For a future decision model, construct
-`CloudflareClefModel` explicitly.
+With `Agent`, `cloudflare:` always selects the chat adapter, and `cloudflare-decisions:` the
+[decision adapter](#decisions). `Agent` does not validate catalog tasks; embedding and image IDs
+require `Embedder` and `ImageGenerator` respectively.
 
 ## Embeddings
 
@@ -105,13 +104,13 @@ The image models accept the following Cloudflare-specific settings:
 [decision models](decision.md): they answer yes/no, pick-one, and rubric questions with probabilities.
 Use an agent's `output_type` to define those questions.
 
-Select either model with the `cloudflare:` prefix:
+Select either model with the `cloudflare-decisions:` prefix:
 
 ```python {test="skip" gateway_toggle="skip"}
 from pydantic_ai import Agent
 
 agent = Agent(
-    'cloudflare:@cf/cloudflare/clef-flash',
+    'cloudflare-decisions:@cf/cloudflare/clef-flash',
     output_type=bool,
     instructions='Does this report describe an urgent production incident?',
 )
@@ -169,7 +168,7 @@ from typing import Literal
 from pydantic_ai import Agent, BinaryContent
 
 agent = Agent(
-    'cloudflare:@cf/cloudflare/clef-flash',
+    'cloudflare-decisions:@cf/cloudflare/clef-flash',
     output_type=Literal['kiwi', 'apple'],
     instructions='Which fruit is shown?',
 )

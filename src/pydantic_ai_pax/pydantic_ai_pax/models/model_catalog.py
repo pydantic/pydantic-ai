@@ -66,10 +66,8 @@ def check_installed(name: str) -> None:
     provider = provider_of(name)
     try:
         infer_provider_class(provider)
-        if provider == 'cloudflare' and name.partition(':')[2] not in (
-            '@cf/cloudflare/clef',
-            '@cf/cloudflare/clef-flash',
-        ):
+        if provider == 'cloudflare':
+            # Core imports the chat model's OpenAI SDK only when it builds the model; `cloudflare-decisions:` needs none.
             import_module('pydantic_ai.models.cloudflare')
     except ValueError:
         return  # Not a core provider, like Pax's own `vllm:`; the turn resolves or reports it.
@@ -99,20 +97,30 @@ def genai_prices_models() -> list[CatalogModel]:
         for model in provider.models:
             if model.deprecated or ':' in model.id:
                 continue
-            name = f'{provider.id}:{model.id}'
-            # Pricing rows do not identify tasks; only offer verified Agent model IDs here.
-            if provider.id == 'cloudflare' and name not in known_names:
+            if (name := _catalog_name(provider.id, model.id, known_names)) is None:
                 continue
             found.append(
                 CatalogModel(
                     name=name,
-                    provider=provider.id,
+                    provider=provider_of(name),
                     label=model.name or model.id,
                     context_window=model.context_window,
                     prices=str(model.prices),
                 )
             )
     return found
+
+
+def _catalog_name(provider_id: str, model_id: str, known_names: frozenset[str]) -> str | None:
+    """The name to offer a genai-prices row under, or `None` to leave it out.
+
+    Cloudflare's pricing rows do not identify tasks, so only verified Agent model IDs are offered, Clef under its own
+    `cloudflare-decisions:` prefix.
+    """
+    name = f'{provider_id}:{model_id}'
+    if provider_id != 'cloudflare':
+        return name
+    return next((ref for ref in (f'cloudflare-decisions:{model_id}', name) if ref in known_names), None)
 
 
 async def github_copilot_models() -> list[CatalogModel]:

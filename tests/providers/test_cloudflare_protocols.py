@@ -6,6 +6,7 @@ import pytest
 from pydantic_ai.embeddings import infer_embedding_model
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.images import infer_image_generation_model
+from pydantic_ai.models import infer_model
 from pydantic_ai.models.cloudflare_clef import CloudflareClefModel
 from pydantic_ai.providers.cloudflare import CloudflareProvider
 from pydantic_ai.providers.system_one import SystemOneProvider
@@ -26,6 +27,8 @@ async def test_inference_rejects_other_provider():
             infer_image_generation_model(
                 'cloudflare:@cf/black-forest-labs/flux-2-klein-4b', provider_factory=lambda _: provider
             )
+        with pytest.raises(UserError, match='Cloudflare models require a `CloudflareProvider`'):
+            infer_model('cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct', provider_factory=lambda _: provider)
 
 
 @pytest.mark.skipif(not imports_successful(), reason='OpenAI SDK not installed')

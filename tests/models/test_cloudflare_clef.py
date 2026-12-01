@@ -223,18 +223,19 @@ async def test_infer_model_with_connection_factory(monkeypatch: pytest.MonkeyPat
         assert issubclass(provider_class, CloudflareProvider)
         return provider_class(api_key='connection-token', base_url=ACCOUNT_URL, http_client=captured.model.client)
 
-    model = infer_model('cloudflare:@cf/cloudflare/clef-flash', provider_factory=factory)
+    model = infer_model('cloudflare-decisions:@cf/cloudflare/clef-flash', provider_factory=factory)
     assert isinstance(model, CloudflareClefModel)
+    assert model.system == 'cloudflare-decisions'
     result = await Agent(model, output_type=bool, instructions='Is this urgent?').run('Production is down.')
     assert result.output is True
-    assert prefixes == ['cloudflare']
+    assert prefixes == ['cloudflare-decisions']
     assert captured.requests[0].headers['authorization'] == 'Bearer connection-token'
 
 
 def test_infer_model_rejects_wrong_provider():
-    with pytest.raises(UserError, match='Cloudflare models require a `CloudflareProvider`'):
+    with pytest.raises(UserError, match='Cloudflare Decisions models require a `CloudflareProvider`'):
         infer_model(
-            'cloudflare:@cf/cloudflare/clef',
+            'cloudflare-decisions:@cf/cloudflare/clef',
             provider_factory=lambda _: SystemOneProvider(base_url='https://example.com'),
         )
 

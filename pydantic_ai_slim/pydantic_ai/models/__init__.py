@@ -3819,6 +3819,9 @@ def infer_model_profile(model: str) -> ModelProfile:
         )
     except (ValueError, UserError):
         return DEFAULT_PROFILE
+    if provider == 'cloudflare-decisions':
+        # `CloudflareProvider` profiles an unknown model ID as a chat model, as `CloudflareClefModel` corrects.
+        provider_profile = merge_profile(provider_profile, decision_model_profile(model_name))
     profile = provider_profile or DEFAULT_PROFILE
 
     if 'context_window' not in (provider_profile or {}):
@@ -3834,10 +3837,19 @@ def infer_model_profile(model: str) -> ModelProfile:
 
 
 def _decisions_model(
-    model_kind: Literal['openai-decisions', 'google-decisions'], model_name: str, provider: Provider[object]
+    model_kind: Literal['system-one', 'openai-decisions', 'google-decisions', 'cloudflare-decisions'],
+    model_name: str,
+    provider: Provider[object],
 ) -> Model:
-    """The model for a provider's decisions endpoint, which takes the provider its other models take."""
+    """The model for a decisions endpoint, on its own provider class or the one the provider's other models take."""
     match model_kind:
+        case 'system-one':
+            from ..providers.system_one import SystemOneProvider
+            from .system_one import SystemOneModel
+
+            if not isinstance(provider, SystemOneProvider):
+                raise UserError('System One models require a `SystemOneProvider`.')
+            return SystemOneModel(model_name, provider=provider)
         case 'openai-decisions':
             from ..providers.openai import OpenAIProvider
             from .openai_decisions import OpenAIDecisionsModel
@@ -3852,6 +3864,13 @@ def _decisions_model(
             if not isinstance(provider, GoogleProvider):
                 raise UserError('Google Decisions models require a `GoogleProvider`.')
             return GoogleDecisionsModel(model_name, provider=provider)
+        case 'cloudflare-decisions':
+            from ..providers.cloudflare import CloudflareProvider
+            from .cloudflare_clef import CloudflareClefModel
+
+            if not isinstance(provider, CloudflareProvider):
+                raise UserError('Cloudflare Decisions models require a `CloudflareProvider`.')
+            return CloudflareClefModel(model_name, provider=provider)
         case _:
             assert_never(model_kind)
 
@@ -3974,26 +3993,14 @@ def infer_model(  # noqa: C901
         from .typesafe import TypeSafeModel
 
         return TypeSafeModel(model_name, provider=provider)
-    elif model_kind == 'system-one':
-        from ..providers.system_one import SystemOneProvider
-        from .system_one import SystemOneModel
-
-        if not isinstance(provider, SystemOneProvider):
-            raise UserError('System One models require a `SystemOneProvider`.')
-        return SystemOneModel(model_name, provider=provider)
     elif model_kind == 'cloudflare':
         from ..providers.cloudflare import CloudflareProvider
+        from .cloudflare import CloudflareChatModel
 
         if not isinstance(provider, CloudflareProvider):
             raise UserError('Cloudflare models require a `CloudflareProvider`.')
-        if model_name in ('@cf/cloudflare/clef', '@cf/cloudflare/clef-flash'):
-            from .cloudflare_clef import CloudflareClefModel
-
-            return CloudflareClefModel(model_name, provider=provider)
-        from .cloudflare import CloudflareChatModel
-
         return CloudflareChatModel(model_name, provider=provider)
-    elif model_kind in ('openai-decisions', 'google-decisions'):
+    elif model_kind in ('system-one', 'openai-decisions', 'google-decisions', 'cloudflare-decisions'):
         return _decisions_model(model_kind, model_name, provider)
     elif model_kind == 'anthropic':
         from .anthropic import AnthropicModel

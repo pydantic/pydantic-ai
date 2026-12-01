@@ -51,7 +51,7 @@ Pass a name in the form `<provider>:<model>` to [`Agent`][pydantic_ai.Agent] to 
 | [Snowflake Cortex](snowflake.md) | Cloud platform | `snowflake:` |
 | [Stav](compatible-apis.md#stav) | Gateway | `stav:` |
 | [System One API](system-one.md) | [Decision models](decision.md) such as CLM, Laya, and Ollama's | `system-one:` |
-| [Cloudflare Workers AI](cloudflare.md) | Native chat and [decision models](decision.md), with separate embedding and image interfaces | `cloudflare:` |
+| [Cloudflare Workers AI](cloudflare.md) | Native chat and [decision models](decision.md), with separate embedding and image interfaces | `cloudflare:`, `cloudflare-decisions:` |
 | [Together AI](compatible-apis.md#together-ai) | Inference platform | `together:` |
 | [TypeSafe (Jev)](typesafe.md) | [Decision model](decision.md) | `typesafe:` |
 | [Vercel AI Gateway](compatible-apis.md#vercel-ai-gateway) | Gateway | `vercel:` |

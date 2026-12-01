@@ -21,7 +21,7 @@ def test_model_profile(model_name: str, context_window: int):
     assert profile.get('supports_text_output') is False
     assert profile.get('supports_audio_input') is False
     assert CloudflareProvider.model_profile(model_name) == profile
-    assert infer_model_profile(f'cloudflare:{model_name}') == profile
+    assert infer_model_profile(f'cloudflare-decisions:{model_name}') == profile
 
 
 def test_unknown_model():
@@ -71,3 +71,6 @@ def test_explicit_future_decision_model():
     model = CloudflareClefModel('@cf/cloudflare/clef-future', provider=provider)
     assert model.profile.get('supports_tools') is True
     assert model.profile.get('supports_text_output') is False
+    inferred = infer_model_profile('cloudflare-decisions:@cf/cloudflare/clef-future')
+    assert inferred.get('supports_tools') is True
+    assert inferred.get('supports_text_output') is False

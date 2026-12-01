@@ -20,5 +20,5 @@ def test_chat_checks_optional_sdk(monkeypatch: pytest.MonkeyPatch):
 def test_clef_does_not_require_chat_sdk(monkeypatch: pytest.MonkeyPatch):
     no_chat_import = Mock()
     monkeypatch.setattr('pydantic_ai_pax.models.model_catalog.import_module', no_chat_import)
-    check_installed('cloudflare:@cf/cloudflare/clef-flash')
+    check_installed('cloudflare-decisions:@cf/cloudflare/clef-flash')
     no_chat_import.assert_not_called()

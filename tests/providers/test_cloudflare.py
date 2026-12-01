@@ -49,7 +49,7 @@ def test_default_model_provider(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv('CLOUDFLARE_API_TOKEN', 'env-token')
     monkeypatch.setenv('CLOUDFLARE_ACCOUNT_ID', 'env-account')
     model = CloudflareClefModel('@cf/cloudflare/clef')
-    assert model.system == 'cloudflare'
+    assert model.system == 'cloudflare-decisions'
     assert model.model_name == '@cf/cloudflare/clef'
     assert model.base_url == 'https://api.cloudflare.com/client/v4/accounts/env-account'
 
