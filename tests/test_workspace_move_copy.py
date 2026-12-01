@@ -193,6 +193,33 @@ async def test_local_copy_leaves_no_partial_copy_when_it_fails(
     assert _tree(tmp_path) == before
 
 
+async def test_composed_move_and_copy_replace_a_symlink_rather_than_its_target(tmp_path: Path) -> None:
+    """Otherwise moving `a.txt` onto a link to it would write through the link and then delete the only copy."""
+    (tmp_path / 'a.txt').write_text('a')
+    (tmp_path / 'b.txt').write_text('b')
+    (tmp_path / 'to_a').symlink_to('a.txt')
+    (tmp_path / 'to_b').symlink_to('b.txt')
+    workspace = _workspace(tmp_path, 'commands-only')
+
+    await workspace.copy('a.txt', 'to_b')
+    await workspace.move('a.txt', 'to_a')
+
+    assert not (tmp_path / 'to_a').is_symlink()
+    assert not (tmp_path / 'to_b').is_symlink()
+    assert _tree(tmp_path) == {'b.txt': 'b', 'to_a': 'a', 'to_b': 'a'}
+
+
+async def test_composed_copy_refuses_a_symlinked_directory_in_the_tree(tmp_path: Path) -> None:
+    """`src/loop` leads back to `src`, so copying what it leads to would never end."""
+    (tmp_path / 'src').mkdir()
+    (tmp_path / 'src' / 'loop').symlink_to('.')
+
+    with pytest.raises(OSError, match='a symlink to a directory'):
+        await _workspace(tmp_path, 'commands-only').copy('src', 'dst')
+
+    assert os.path.islink(tmp_path / 'src' / 'loop')
+
+
 async def test_a_backend_with_commands_moves_and_copies_without_running_one() -> None:
     """A file operation never becomes a command, which a sandbox or a command approval policy would see."""
     backend = FakeWorkspace('commands', {'/workspace/a.txt': b'a'})

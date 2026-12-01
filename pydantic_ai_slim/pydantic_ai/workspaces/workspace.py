@@ -785,17 +785,35 @@ class Workspace(WorkspaceBackend):
     async def _copy_through_file_methods(
         self, source: str, destination: str, *, is_dir: bool, mover: SupportsMove | None
     ) -> None:
-        """Copy with this workspace's file methods, moving each file into place with `mover` when there is one."""
+        """Copy with this workspace's file methods, moving each file into place with `mover` when there is one.
+
+        A symlink to a directory inside a copied tree is refused: its target could be the tree itself, so
+        following it might never end, and the file methods can't make a symlink.
+        """
+        if not is_dir:
+            return await self._copy_file_through_file_methods(source, destination, mover=mover)
         paths = self.paths
-        if is_dir:
-            await self.make_dir(destination)
-            for entry in await self.list_dir(source):
-                await self._copy_through_file_methods(
-                    entry.path, paths.join(destination, entry.name), is_dir=entry.is_dir, mover=mover
+        await self.make_dir(destination)
+        real_source = await self.realpath(source)
+        for entry in await self.list_dir(source):
+            if entry.is_dir and await self.realpath(entry.path) != paths.join(real_source, entry.name):
+                raise OSError(
+                    f'cannot copy {entry.path!r}, a symlink to a directory, without a backend that copies itself'
                 )
-            return
+            await self._copy_through_file_methods(
+                entry.path, paths.join(destination, entry.name), is_dir=entry.is_dir, mover=mover
+            )
+
+    async def _copy_file_through_file_methods(
+        self, source: str, destination: str, *, mover: SupportsMove | None
+    ) -> None:
+        paths = self.paths
         data = await self.read_bytes(source)
         if mover is None:
+            # `write_bytes` writes through a symlink, so a link at `destination` is replaced rather than its target.
+            real_parent = await self.realpath(paths.dirname(destination))
+            if await self.realpath(destination) != paths.join(real_parent, paths.basename(destination)):
+                await self.remove(destination)
             await self.write_bytes(destination, data)
             return
         temporary = paths.join(paths.dirname(destination), f'.pydantic-ai-{uuid.uuid4().hex}.tmp')
