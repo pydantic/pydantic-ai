@@ -6,7 +6,7 @@ import json
 import os
 import re
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from decimal import Decimal
@@ -74,7 +74,13 @@ with try_import() as cohere_imports_successful:
 
 with try_import() as bedrock_imports_successful:
     from botocore.awsrequest import AWSPreparedRequest, AWSResponse, HTTPHeaders
-    from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
+    from botocore.exceptions import (
+        BotoCoreError,
+        ClientError,
+        CredentialRetrievalError,
+        EndpointConnectionError,
+        ReadTimeoutError,
+    )
     from urllib3 import HTTPResponse
 
     from pydantic_ai.embeddings.bedrock import (
@@ -1534,12 +1540,26 @@ class TestBedrock:
                 exceptions: tuple[BaseException, ...] = group_info.value.exceptions
                 assert all(isinstance(e, ValueError) for e in exceptions)
 
-    @pytest.mark.parametrize('error_type', ['read-timeout', 'endpoint-connection'])
-    async def test_transport_error(self, bedrock_provider: BedrockProvider, error_type: str):
-        """botocore raises transport failures as `BotoCoreError`, which maps to `ModelAPIError` like `BedrockConverseModel`."""
+    @pytest.mark.parametrize(
+        'make_error',
+        [
+            pytest.param(lambda: ReadTimeoutError(endpoint_url='https://bedrock.example'), id='read-timeout'),
+            pytest.param(
+                lambda: EndpointConnectionError(endpoint_url='https://bedrock.example'), id='endpoint-connection'
+            ),
+            pytest.param(
+                lambda: CredentialRetrievalError(provider='container-role', error_msg='Read timed out'),
+                id='credential-retrieval',
+            ),
+        ],
+    )
+    async def test_botocore_error(self, bedrock_provider: BedrockProvider, make_error: Callable[[], BotoCoreError]):
+        """A transport or credential refresh failure, a `BotoCoreError`, maps to `ModelAPIError` like `BedrockConverseModel`.
+
+        Not a VCR test: a cassette replays a recorded response, it cannot make botocore raise one of these errors.
+        """
         model = BedrockEmbeddingModel('amazon.titan-embed-text-v2:0', provider=bedrock_provider)
-        error_cls = ReadTimeoutError if error_type == 'read-timeout' else EndpointConnectionError
-        error = error_cls(endpoint_url='https://bedrock.example')
+        error = make_error()
 
         with patch.object(model.client, 'invoke_model', side_effect=error):
             with pytest.raises(ModelAPIError) as exc_info:

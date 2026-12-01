@@ -29,7 +29,9 @@ try:
         ClientError,
         ConnectionError as BotocoreConnectionError,
         ConnectTimeoutError,
+        CredentialRetrievalError,
         HTTPClientError,
+        MetadataRetrievalError,
         ReadTimeoutError,
     )
 except ImportError as _import_error:
@@ -695,6 +697,9 @@ class BedrockEmbeddingModel(EmbeddingModel):
             # botocore raises transport failures (timeouts, connection errors) as `BotoCoreError`, not `ClientError`.
             timeout = isinstance(e, (ReadTimeoutError, ConnectTimeoutError))
             raise _model_errors.connection_error(self.model_name, str(e), e, timeout=timeout) from e
+        except (CredentialRetrievalError, MetadataRetrievalError) as e:
+            # botocore refreshes temporary credentials while it signs a request.
+            raise ModelAPIError(model_name=self.model_name, message=str(e)) from e
 
         # Extract input token count from HTTP headers
         input_tokens = int(

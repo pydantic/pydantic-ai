@@ -49,8 +49,10 @@ with try_import() as imports_successful:
     from botocore.exceptions import (
         BotoCoreError,
         ClientError,
+        CredentialRetrievalError,
         EndpointConnectionError,
         EventStreamError,
+        MetadataRetrievalError,
         ReadTimeoutError,
     )
     from cohere import AsyncClientV2
@@ -3157,6 +3159,18 @@ def _bedrock_error(
             {ModelConnectionError},
             {'phase': 'connect'},
             id='connection',
+        ),
+        pytest.param(
+            lambda: CredentialRetrievalError(provider='container-role', error_msg='Read timed out'),
+            set[type[ModelAPIError]](),
+            {'message': 'Error when retrieving credentials from container-role: Read timed out'},
+            id='credential-retrieval',
+        ),
+        pytest.param(
+            lambda: MetadataRetrievalError(error_msg='Unable to retrieve token for use in IMDSv2 call'),
+            set[type[ModelAPIError]](),
+            {'message': 'Error retrieving metadata: Unable to retrieve token for use in IMDSv2 call'},
+            id='metadata-retrieval',
         ),
     ],
 )
