@@ -371,6 +371,32 @@ agent = Agent('{{ openai:medium }}', toolsets=[weather, calculator])
 
 The [`MCP` capability](../capabilities/mcp.md#tool-names) does the same with `tool_prefix='weather'`, or with `tool_prefix=True` to use its explicit `id=` as the prefix.
 
+## Skipping the connection with a kept tool list
+
+By default an `MCPToolset` connects to its server when an agent run starts, and lists its tools, once per run. With many servers, or slow ones, that costs a connection and a listing per server on every run, even when the model uses none of them, as with [deferred](../tools-advanced.md#tool-search) tools that are never loaded.
+
+If you already know the server's tools, pass them as `tools=` to build the agent's tools from that list without connecting. The session then opens lazily, at the first request that needs it, such as a tool call, and stays open until the toolset is exited, so a run that never calls the server never connects to it.
+
+Get the list from [`list_tools()`][pydantic_ai.mcp.MCPToolset.list_tools], once and ahead of time, for example when you deploy, and keep it wherever suits your app:
+
+```python {title="mcp_kept_tools.py" test="skip"}
+from pydantic_ai import Agent
+from pydantic_ai.mcp import MCPToolset
+
+# Once, ahead of time:
+tools = await MCPToolset('http://localhost:8000/mcp').list_tools()
+
+# On every run, which now connects only when the model calls one of the server's tools:
+toolset = MCPToolset('http://localhost:8000/mcp', tools=tools)
+agent = Agent('{{ openai:medium }}', toolsets=[toolset])
+```
+
+The tools are built from the list exactly as from a live listing, and work with [prefixes](#tool-prefixes-to-avoid-naming-conflicts), filtering and deferred loading, with [per-user `auth`](#per-user-authentication) (each run opens its own session at its first call). Keep these in mind:
+
+- The list is used as given: the toolset doesn't check it against the server, so keeping it up to date when the server's tools change is up to your app. A tool that's gone from the server fails when the model calls it, like any tool error.
+- [`list_tools()`][pydantic_ai.mcp.MCPToolset.list_tools] still asks the server, and [`is_running`][pydantic_ai.mcp.MCPToolset.is_running] is `True` as soon as the toolset is entered, before the session is open.
+- The server's [instructions](#server-instructions) are read as the session opens, so `tools=` can't be combined with `include_instructions=True`.
+
 ## Server instructions
 
 MCP servers can provide instructions during initialization that give context about how to best interact with the server's tools. These are accessible via [`MCPToolset.instructions`][pydantic_ai.mcp.MCPToolset.instructions] after the connection is established, and can be added to the agent's instructions by setting `include_instructions=True`:
