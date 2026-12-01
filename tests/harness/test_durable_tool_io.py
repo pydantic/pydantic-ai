@@ -5,14 +5,11 @@ capability routes it through a `durable_operation` or a workspace call. `DBOSEng
 a workflow, and recovers it by forking the workflow from a step, the way recovering a committed run
 re-executes it from after its last recorded step. `pydantic_ai.durable_exec.dbos._conformance` declares
 the cells that aren't `supported`. `tests/harness/test_durable_temporal_replay.py` runs the same suite
-under Temporal.
+under Temporal, and `tests/harness/test_durable_prefect.py` under Prefect.
 
 Planning's tools also run with an event stream handler, whose steps for the events a tool emits must
 replay in their recorded order. Shell's `shell` tool names its job in workflow code, so a recovered
 workflow must report the job it started.
-
-Prefect runs function tools in their own durable unit, which needs the toolset's `id`; until a Prefect
-suite runs the calls, the construction test below checks every case Temporal runs supplies one.
 """
 
 from __future__ import annotations
@@ -45,19 +42,16 @@ from pydantic_ai_harness.planning import (
 from pydantic_ai_harness.shell import Shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
-from ..append_only import skip_unless_installed
-from ..capability_cases import DURABLE_DBOS, DURABLE_TEMPORAL, ID_LESS_TOOLSETS, engine_table
-from ._contracts import CASES
-from ._durable_cases import BuiltInEngineSuite, build_case, suite_cases
+from ..capability_cases import DURABLE_DBOS, engine_table
+from ._durable_cases import BuiltInEngineSuite, suite_cases
 
 # Module scope registers the DBOS workflows, which DBOS requires before launch.
 try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
-    from pydantic_ai.durable_exec.prefect import PrefectDurability
 except ImportError:  # pragma: lax no cover
-    pytest.skip('dbos or prefect not installed', allow_module_level=True)
+    pytest.skip('dbos not installed', allow_module_level=True)
 
 
 def _launch(directory: Path, name: str) -> DBOS:
@@ -421,23 +415,3 @@ async def test_dbos_recovery_replays_plan_tool_events_in_recorded_order(
     steps = await dbos.list_workflow_steps_async(workflow_id)
     handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
     assert await handle.get_result(polling_interval_sec=0.01) == 'done'
-
-
-@pytest.mark.parametrize(
-    'name',
-    [
-        name
-        for name, case in sorted(CASES.items())
-        if DURABLE_TEMPORAL.applies(name, case) and name not in ID_LESS_TOOLSETS
-    ],
-)
-def test_prefect_wraps_every_toolset_temporal_does(name: str, tmp_path: Path) -> None:
-    """Prefect, like Temporal, runs each function tool in its own unit, named after the toolset's `id`, so it refuses
-    the same id-less toolsets."""
-    skip_unless_installed(name, CASES[name].requires)
-    Agent(
-        _call_tools(),
-        name=f'wrapped_{uuid.uuid4().hex}',
-        deps_type=type(None),
-        capabilities=[*build_case(name, tmp_path), PrefectDurability[None]()],
-    )

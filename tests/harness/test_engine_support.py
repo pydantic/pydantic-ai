@@ -65,6 +65,7 @@ DURABILITY_PACKAGES = ('pydantic_ai.durable_exec', *HARNESS_CAPABILITY_PACKAGES)
 SUITES: Mapping[Engine, tuple[str, str]] = {
     'dbos': ('tests/harness/test_durable_tool_io.py', 'TestDBOS'),
     'temporal': ('tests/harness/test_durable_temporal_replay.py', 'TestTemporal'),
+    'prefect': ('tests/harness/test_durable_prefect.py', 'TestPrefect'),
 }
 """The `DurableEngineSuite` subclass of each engine that runs the suite: its module and class."""
 
@@ -112,7 +113,7 @@ def test_every_durability_capability_has_a_suite() -> None:
     """
     assert set(SUITES).isdisjoint(PENDING_ENGINES)
     assert {*SUITES, *PENDING_ENGINES} == set(ENGINES) == set(ENGINE_CAPABILITIES)
-    assert PENDING_ENGINES == snapshot(('prefect', 'aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render'))
+    assert PENDING_ENGINES == snapshot(('aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render'))
     assert set(ENGINE_SUPPORT_MODULES) == set(ENGINES)
     for path, class_name in SUITES.values():
         tree = ast.parse((REPO_ROOT / path).read_text())
@@ -132,7 +133,7 @@ def test_measured_cells_only_go_up() -> None:
         {
             'dbos': 57,
             'temporal': 57,
-            'prefect': 0,
+            'prefect': 57,
             'aws_lambda': 0,
             'absurd': 0,
             'pgtask': 0,
