@@ -14,6 +14,7 @@ on `Interrupt.response_schema` and it validates `ResumeEntry.payload` inbound.
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import UTC
 from typing import TYPE_CHECKING, Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
@@ -21,6 +22,7 @@ from pydantic.alias_generators import to_camel
 from pydantic.json_schema import WithJsonSchema
 from pydantic_core import to_json
 
+from ..._approval_tickets import ApprovalTickets, IssuedTicket
 from ..._utils import is_list, is_str_dict
 from ...exceptions import UserError
 from ...messages import ToolCallPart
@@ -127,8 +129,14 @@ for _property in _RESUME_RESPONSE_SCHEMA['properties'].values():
     _property.pop('default', None)
 
 
-def approval_to_interrupt(call: ToolCallPart, requests: DeferredToolRequests) -> Interrupt:
+def approval_to_interrupt(
+    call: ToolCallPart, requests: DeferredToolRequests, ticket: IssuedTicket | None = None
+) -> Interrupt:
     """Build an AG-UI `Interrupt` from a pending approval `ToolCallPart` in `requests` (outbound).
+
+    With an approval `ticket`, the interrupt's `id` is the ticket's token after `INTERRUPT_ID_PREFIX`, since
+    the id is all a `ResumeEntry` sends back, and its `expires_at` is the ticket's expiry. Otherwise the id is
+    the tool call ID after the prefix.
 
     The `message` shows the arguments the model sent, each with the value the tool will receive from
     `requests.validated_args`. A default and an argument a validation hook added aren't in it, at any
@@ -151,8 +159,8 @@ def approval_to_interrupt(call: ToolCallPart, requests: DeferredToolRequests) ->
         args = sent_validated_values(args, only_value)
     # Otherwise `{name: ...}` is either the model's field `name` or the model wrapped under its parameter's
     # name, which only the tool's schema tells apart, so the message keeps the model's arguments.
-    return Interrupt(
-        id=f'{INTERRUPT_ID_PREFIX}{call.tool_call_id}',
+    interrupt = Interrupt(
+        id=f'{INTERRUPT_ID_PREFIX}{ticket.token if ticket is not None else call.tool_call_id}',
         reason='tool_call',
         tool_call_id=call.tool_call_id,
         message=f'Approve {call.tool_name}({to_json(args).decode()})?',
@@ -162,6 +170,9 @@ def approval_to_interrupt(call: ToolCallPart, requests: DeferredToolRequests) ->
         response_schema=deepcopy(_RESUME_RESPONSE_SCHEMA),
         metadata=requests.metadata.get(call.tool_call_id),
     )
+    if ticket is not None and ticket.expires_at is not None:
+        interrupt.expires_at = ticket.expires_at.astimezone(UTC).isoformat().replace('+00:00', 'Z')
+    return interrupt
 
 
 def sent_validated_values(sent: Any, validated: Any) -> Any:
@@ -182,14 +193,26 @@ def sent_validated_values(sent: Any, validated: Any) -> Any:
     return validated
 
 
-def interrupt_id_to_tool_call_id(interrupt_id: str) -> str:
-    """Reverse the `INTERRUPT_ID_PREFIX` convention applied in `approval_to_interrupt` (inbound)."""
+def interrupt_id_to_tool_call_id(interrupt_id: str, tickets: ApprovalTickets | None = None) -> str:
+    """Reverse the `INTERRUPT_ID_PREFIX` convention applied in `approval_to_interrupt` (inbound).
+
+    With `tickets`, what follows the prefix has to be an approval ticket they issued, and the tool call ID is
+    the one the ticket names. Otherwise a `UserError` rejects the request.
+    """
     if not interrupt_id.startswith(INTERRUPT_ID_PREFIX):
         raise UserError(
             f'ResumeEntry.interrupt_id {interrupt_id!r} does not start with the expected '
             f'{INTERRUPT_ID_PREFIX!r} prefix; cannot map it back to a tool call id.'
         )
-    return interrupt_id[len(INTERRUPT_ID_PREFIX) :]
+    suffix = interrupt_id[len(INTERRUPT_ID_PREFIX) :]
+    if tickets is None:
+        return suffix
+    if (ticket := tickets.read(suffix)) is None:
+        raise UserError(
+            'A `ResumeEntry.interrupt_id` carries no valid approval ticket: this server did not issue it for this '
+            'user. An approval or denial is only accepted for an interrupt the server sent.'
+        )
+    return ticket.tool_call_id
 
 
 def resume_entry_to_approval(entry: ResumeEntry) -> DeferredToolApprovalResult:
