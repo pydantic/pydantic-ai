@@ -1250,7 +1250,8 @@ jobs:
       # whole test modules to shards by the `test-durations-baseline` durations and `--ignore`s the
       # other shards' modules, so a shard's workers never collect them (`pytest-split` would have
       # every worker collect the whole suite, then deselect most of it). The 3.11 cells use four
-      # shards; every test module runs in exactly one shard per version.
+      # shards (three on a harness-only change); every test module runs in exactly one shard per
+      # version.
       # Everything under `tests/durable_exec` and every test marked `temporal` runs in
       # `test-durable-exec` instead: those tests pin xdist groups around real local servers, so
       # the chains they form would otherwise be this job's critical-path floor.
