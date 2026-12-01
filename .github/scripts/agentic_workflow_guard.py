@@ -185,7 +185,7 @@ SETUP_COMMAND = re.compile(
     r'uv|uvx|pip[\d.]*|pipx|poetry|pdm|hatch|rye|pixi|conda|mamba|virtualenv|'
     r'python[\d.]*(?!\s+-\w*[IP])|'
     r'fnm|nvm|volta|pyenv|asdf|mise|brew|cargo|gem|bundle|apt|apt-get'
-    r')(?![\w./-])|\binstall[\w-]*\.sh\b|(?<![\w/.}-])\.github/|^\s*\./|'
+    r')(?![\w./-])|\binstall[\w-]*\.sh\b|(?<![\w/.}-])\.github/|(?:^|[;&|])\s*\./|'
     r'(?<![\w./-])(?:bash|sh|source)\s+["\']?(?:\$\{?GITHUB_WORKSPACE\b|[\w.])',
     re.MULTILINE,
 )

@@ -1102,6 +1102,7 @@ def test_agent_setup_checkout_rejects_each_setup_step_after_the_pr_head(tmp_path
         {'run': 'bash "${GITHUB_WORKSPACE}/scripts/a.sh"'},
         {'run': 'source scripts/a.sh'},
         {'run': './scripts/a.sh'},
+        {'run': 'cd tools && ./setup.sh'},
         {'uses': 'actions/github-script@v9', 'with': {'script': "await exec.exec('npm', ['ci']);"}},
     ],
     ids=json.dumps,
@@ -1117,8 +1118,10 @@ def test_agent_setup_checkout_reads_the_rest_of_the_checkout_step(tmp_path: Path
     checkout = 'git fetch origin "$HEAD_SHA"\ngit checkout --detach "$HEAD_SHA"\n'
     before: list[dict[str, object]] = [{'name': 'Head', 'run': 'npm ci\n' + checkout}]
     after: list[dict[str, object]] = [{'name': 'Head', 'run': checkout + 'npm ci\n'}]
+    chained: list[dict[str, object]] = [{'run': 'git checkout --detach "$HEAD_SHA" && ./scripts/setup.sh'}]
     assert _setup_checkout_message(tmp_path, ['workflow_run'], before) is None
     assert _setup_checkout_message(tmp_path, ['workflow_run'], after) is not None
+    assert _setup_checkout_message(tmp_path, ['workflow_run'], chained) is not None
 
 
 @pytest.mark.parametrize(
