@@ -582,7 +582,11 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
 
         drop_unsupported_params(profile, model_settings)
 
-        with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
+        forced_tool_choice = tool_choice not in (None, 'auto', 'none')
+        with (
+            map_api_errors(self.model_name, self._provider.model_id_namespace, forced_tool_choice=forced_tool_choice),
+            map_decode_errors(self.model_name),
+        ):
             try:
                 extra_headers = _with_default_user_agent(model_settings.get('extra_headers', {}))
 
@@ -1016,6 +1020,9 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
 
     def _overrides_unified_effort(self, model_settings: Mapping[str, object]) -> bool:
         return bool(self._settings_overriding_thinking(model_settings))
+
+    def _classifies_rejected_tool_choice(self) -> bool:
+        return True
 
     def _supports_tool_forcing(
         self, model_settings: OpenAIChatModelSettings, model_request_parameters: ModelRequestParameters

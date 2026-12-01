@@ -1362,6 +1362,18 @@ class _HTTPModelSchemaTooComplexError(_CategorizedHTTPError, ModelSchemaTooCompl
     pass
 
 
+class _HTTPModelFeatureUnsupportedError(ModelFeatureUnsupportedError, _CategorizedHTTPError):
+    """An API's rejection of a forced `tool_choice`, which only `OpenAIChatModel` classifies this way."""
+
+    def __init__(self, status_code: int, model_name: str, body: object | None = None, **kwargs: Any):
+        # `ModelFeatureUnsupportedError` comes first so the MRO reads as the category, but its `__init__` takes no
+        # status, so `ModelHTTPError`'s runs directly.
+        self.feature = 'tool_choice'
+        ModelHTTPError.__init__(self, status_code, model_name, body, **kwargs)
+
+    __reduce__ = _CategorizedHTTPError.__reduce__
+
+
 _HTTP_CATEGORY_CLASSES: dict[type[ModelAPIError], type[_CategorizedHTTPError]] = {
     ModelRateLimitError: _HTTPModelRateLimitError,
     ModelQuotaExceededError: _HTTPModelQuotaExceededError,
@@ -1374,6 +1386,7 @@ _HTTP_CATEGORY_CLASSES: dict[type[ModelAPIError], type[_CategorizedHTTPError]] =
     ModelAuthenticationError: _HTTPModelAuthenticationError,
     ModelNotFoundError: _HTTPModelNotFoundError,
     ModelSchemaTooComplexError: _HTTPModelSchemaTooComplexError,
+    ModelFeatureUnsupportedError: _HTTPModelFeatureUnsupportedError,
 }
 
 
