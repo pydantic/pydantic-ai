@@ -5,15 +5,17 @@ The built-in `repo_context` plugin: the workspace's instruction files, through h
 
 from collections.abc import Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 import anyio
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
-from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.messages import CapabilityInstructionSource, InstructionDeltaPart, InstructionId
 from pydantic_ai.tools import RunContext
+from pydantic_ai_harness.coder._instructions import repo_context_sentences
 from pydantic_ai_harness.repo_context import ContextFilePart, RepoContext
 from pydantic_ai_pax.plugins import ConversationChanged, DepsT, Plugin, PluginHost, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime.session import supports_local_workspace
@@ -49,6 +51,20 @@ class RepoContextSettings(BaseModel):
     )
 
 
+@dataclass
+class _InstructionFileSentences(AbstractCapability[DepsT]):
+    """Tells the model what `RepoContext` loads, as `Coder` does for the `RepoContext` it bundles.
+
+    `coder` is declared with `repo_context: false` so instruction files load once, which also drops these sentences.
+    """
+
+    text: str
+    """Static, so it stays in the cached prompt prefix."""
+
+    def get_instructions(self) -> str:
+        return self.text
+
+
 class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
     """`RepoContext`, anchored at the run workspace's working directory like the `coder` plugin."""
 
@@ -60,7 +76,11 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         if not supports_local_workspace():
             return ()
-        return (self._for_run,)
+        settings = self.settings
+        sentences = repo_context_sentences(
+            RepoContext[DepsT](nested_traversal=settings.nested_traversal, nested_inject=settings.nested_inject)
+        )
+        return (self._for_run, _InstructionFileSentences[DepsT]('\n'.join(sentences)))
 
     def get_status_segments(self) -> Sequence[StatusSegment]:
         return (lambda: 'AGENTS.md updated' if self._reloaded_in is not None else '',)
