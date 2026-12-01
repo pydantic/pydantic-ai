@@ -132,18 +132,20 @@ for the next [`ModelRequest`][pydantic_ai.messages.ModelRequest].
 - **Framing and return values:** Each follow-up wraps returned text, files, and
   [`ToolReturn.content`][pydantic_ai.messages.ToolReturn.content] (adjacent text joined on separate
   lines) in `<tool_result tool_name="..." tool_call_id="...">` tags, adding `outcome="failed"` for
-  handled failures. Text that looks like the frame's own tag or an application frame such as
-  `<system>` is left in place with a note naming the tool as its author, so it can't close the
-  frame early or speak as the application. [`ToolReturn.metadata`][pydantic_ai.messages.ToolReturn.metadata]
-  is discarded.
+  handled failures, with a note that the tool wrote it (not the user or the application) so the
+  model reads it as the tool's output for that pending call rather than something the user said.
+  Text that looks like the frame's own tag or an application frame such as `<system>` is left in
+  place with a note naming the tool as its author, so it can't close the frame early or speak as
+  the application. [`ToolReturn.metadata`][pydantic_ai.messages.ToolReturn.metadata] is discarded.
 - **Errors and retries:** `ModelRetry`, `ToolFailed`, `ApprovalRequired`, and `CallDeferred` raised
   by the tool, plus those and `ValidationError` raised by a `before_tool_execute` or
   `after_tool_execute` hook, are delivered as failed follow-ups. `ModelRetry` and `ValidationError`
   count toward `retries` when delivered, and a result resets the count (the started message does
   neither, so `ctx.retry` and `ctx.last_attempt` match sequential tools). Any other tool exception
-  ends the run with the original exception; exhausted retries and `CancelledError` also end the run
-  at its next step after any in-flight model request finishes. A tool can call `ctx.cancel()` to
-  stop the run and its other background tools.
+  ends the run with the original exception; running out of retries or raising `CancelledError` also
+  ends the run. In all three cases, the run ends at its next step, so a model request already in
+  progress finishes first. A tool can call `ctx.cancel()` to stop the run and its other background
+  tools.
 
 A run waits for its background tools to finish, also when it pauses for deferred tools. A pending call
 counts toward `tool_calls_limit`. At a deferred-tool pause, the results are added to the message history
@@ -190,9 +192,10 @@ are dropped. Async tools must allow cancellation; ignoring it can prevent the ru
   listed after `BackgroundTools` run inside the background task and see the real result.
   `wrap_tool_execute` hooks of capabilities listed before it, and tool result events, see the
   started message.
-- Follow-ups are delivered on the user channel inside `<tool_result>` framing, where text imitating
-  a frame gets an authorship note, but untrusted tool output (such as a fetched web page) can still
-  contain prompt-injection text. Sanitize or constrain untrusted output inside the tool when needed.
+- Follow-ups are delivered on the user channel inside `<tool_result>` framing with an authorship
+  note (including on text imitating a frame), but untrusted tool output (such as a fetched web page)
+  can still contain prompt-injection text. Sanitize or constrain untrusted output inside the tool
+  when needed.
 - List `RepairToolArguments`, or `Coder`, which includes it, before `BackgroundTools`. Otherwise a
   malformed call that sets `run_in_background` is retried instead of repaired. A repaired call runs
   in the foreground.
