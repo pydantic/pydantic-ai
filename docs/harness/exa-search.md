@@ -329,11 +329,11 @@ With inline execution:
   prompt gives the model its run ID to follow up on.
 - **Cancellation on abort**: if the agent run is cancelled while polling, or
   polling fails with an unrecoverable error, the capability cancels any Exa
-  runs nothing will read (unfinished runs and timed-out runs left for
-  follow-up). This requires a `cancel` method on the `runs` client (provided
-  by `exa_py`) and waits up to 5 seconds for Exa to accept the cancellations.
-  Under durable execution, runs are left active so the engine can resume
-  waiting.
+  runs nothing will read (runs it hasn't finished polling, and runs it left for
+  the model to follow up on). This requires a `cancel` method on the `runs`
+  client (provided by `exa_py`) and waits up to about 5 seconds for Exa to
+  accept the cancellations. Under durable execution, runs are left active so
+  the engine can resume waiting.
 - **Ambiguous creation failures**: if creating a run fails after Exa may have
   accepted the request (a 5xx response or a post-send network error), the error
   is raised rather than retried so the model cannot start a duplicate run.
