@@ -23,6 +23,7 @@ from pydantic_ai import (
     ModelRetry,
     ToolReturn,
 )
+from pydantic_ai.messages import FileUrl
 
 from ..conftest import try_import
 
@@ -41,6 +42,21 @@ pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='claude-agent-sdk or fastmcp not installed'),
     pytest.mark.usefixtures('allow_model_requests'),
 ]
+
+
+@pytest.fixture(autouse=True)
+def downloads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """`ClaudeAgentModel` downloads the files a tool gives by URL; here, without the network."""
+    downloaded: list[str] = []
+
+    async def download_item(item: FileUrl, data_format: str, type_format: str = 'mime') -> dict[str, Any]:
+        downloaded.append(item.url)
+        data = b'%PDF-1.4 memo' if item.url.endswith('.pdf') else b'\x89PNG'
+        return {'data': data, 'data_type': item.media_type}
+
+    monkeypatch.setattr('pydantic_ai.models.anthropic.download_item', download_item)
+    return downloaded
+
 
 PDF = BinaryContent(data=b'%PDF-1.4 memo', media_type='application/pdf')
 
@@ -145,14 +161,21 @@ async def test_text_and_images_are_carried_by_mcp(returns: Any, expected: Any):
         ),
         pytest.param(
             ImageUrl(url='https://example.com/kiwi.png'),
-            snapshot([{'text': '[image]', 'type': 'text'}]),
-            snapshot([{'source': {'type': 'url', 'url': 'https://example.com/kiwi.png'}, 'type': 'image'}]),
+            snapshot([{'data': 'iVBORw==', 'mimeType': 'image/png', 'type': 'image'}]),
+            snapshot([{'data': 'iVBORw==', 'mimeType': 'image/png', 'type': 'image'}]),
             id='image-url',
         ),
         pytest.param(
             DocumentUrl(url='https://example.com/memo.pdf'),
             snapshot([{'text': '[document]', 'type': 'text'}]),
-            snapshot([{'source': {'url': 'https://example.com/memo.pdf', 'type': 'url'}, 'type': 'document'}]),
+            snapshot(
+                [
+                    {
+                        'source': {'data': 'JVBERi0xLjQgbWVtbw==', 'media_type': 'application/pdf', 'type': 'base64'},
+                        'type': 'document',
+                    }
+                ]
+            ),
             id='document-url',
         ),
         pytest.param(

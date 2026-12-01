@@ -4,6 +4,7 @@ import json
 import warnings
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
+from dataclasses import replace
 from typing import Literal, cast
 
 from typing_extensions import override
@@ -11,7 +12,7 @@ from typing_extensions import override
 from .. import usage
 from .._framing import noting_transport_tags
 from ..exceptions import UnsupportedSettingWarning
-from ..messages import ModelMessage, ModelResponse
+from ..messages import DocumentUrl, ImageUrl, ModelMessage, ModelRequest, ModelResponse, ToolReturnPart
 from ..profiles import ModelProfileSpec
 from ..settings import ModelSettings
 from . import ModelRequestParameters
@@ -142,7 +143,8 @@ class ClaudeAgentModel(AnthropicModel):
         # Claude Code adds `<system-reminder>` blocks of its own after the request leaves us, and Claude reads them as
         # the client's. A copy in text from a user, a tool or a file gets the standard lookalike note naming its author.
         with noting_transport_tags(_CLAUDE_CODE_TAGS):
-            return super().prepare_messages(messages, model_request_parameters)
+            prepared = super().prepare_messages(messages, model_request_parameters)
+        return [_with_tool_files_downloaded(message) for message in prepared]
 
     @override
     def _warn_unsupported_settings(
@@ -219,3 +221,26 @@ class ClaudeAgentModel(AnthropicModel):
         if claude_agent_settings.get('claude_agent_keep_transcripts'):
             prepared.extra_headers = {**prepared.extra_headers, KEEP_TRANSCRIPTS_HEADER: '1'}
         return prepared
+
+
+def _with_tool_files_downloaded(message: ModelMessage) -> ModelMessage:
+    """The message with the images and documents its tool results give by URL marked to be downloaded.
+
+    Claude Code hands the model a tool result's files only as data: a file by URL would reach it as a link.
+    """
+    if not isinstance(message, ModelRequest):
+        return message
+    parts = [_tool_return_downloaded(part) if isinstance(part, ToolReturnPart) else part for part in message.parts]
+    return replace(message, parts=parts)
+
+
+def _tool_return_downloaded(part: ToolReturnPart) -> ToolReturnPart:
+    if isinstance(part.content, list):
+        return replace(part, content=[_downloaded(item) for item in part.content])
+    return replace(part, content=_downloaded(part.content))
+
+
+def _downloaded(item: object) -> object:
+    if isinstance(item, ImageUrl | DocumentUrl) and not item.force_download:
+        return replace(item, force_download=True)
+    return item
