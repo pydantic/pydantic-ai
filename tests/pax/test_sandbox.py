@@ -2346,6 +2346,7 @@ class TestKubernetes:
         )
 
     async def test_create_reopen_delete(self, fake_cluster: 'FakeCluster', monkeypatch: pytest.MonkeyPatch) -> None:
+        fake_cluster.pools.add('pax-pool')
         monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pax-pool')
         monkeypatch.setenv('PAX_KUBERNETES_NAMESPACE', 'pax-sandboxes')
         monkeypatch.setenv('CLAI_KUBERNETES_NAMESPACE', 'legacy-sandboxes')
