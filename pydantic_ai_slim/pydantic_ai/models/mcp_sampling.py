@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 from .. import _mcp, exceptions
 from .._run_context import RunContext
 from ..messages import ModelMessage, ModelResponse
+from ..profiles import ModelProfile
 from ..settings import ModelSettings
 from . import Model, ModelRequestParameters, StreamedResponse
 
@@ -31,6 +32,10 @@ class MCPSamplingModel(Model):
 
     [MCP Sampling](https://modelcontextprotocol.io/docs/concepts/sampling)
     allows an MCP server to make requests to a model by calling back to the MCP client that connected to it.
+
+    This model doesn't send function tools or output tools to the client: a request that has them raises
+    [`ModelFeatureUnsupportedError`][pydantic_ai.exceptions.ModelFeatureUnsupportedError]. Prior tool calls and
+    results in `message_history` are still sent.
     """
 
     # MCP sampling messages carry text and images; see `_mcp.map_from_pai_messages`.
@@ -64,6 +69,10 @@ class MCPSamplingModel(Model):
     Max tokens is a required parameter for MCP Sampling, but optional on
     [`ModelSettings`][pydantic_ai.settings.ModelSettings], so this value is used as fallback.
     """
+
+    def _provider_model_profile(self) -> ModelProfile:
+        # `request` doesn't pass tools to `create_message`, so have `prepare_request` raise instead of dropping them.
+        return ModelProfile(supports_tools=False)
 
     async def request(
         self,

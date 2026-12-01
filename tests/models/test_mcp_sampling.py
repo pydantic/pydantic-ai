@@ -12,11 +12,17 @@ from pydantic_ai import (
     RetryInfo,
     SystemPromptPart,
     TextPart,
+    ToolOutput,
     UserPromptPart,
 )
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai.agent import Agent
-from pydantic_ai.exceptions import ModelInvalidResponseError, UnexpectedModelBehavior, UserError
+from pydantic_ai.exceptions import (
+    ModelFeatureUnsupportedError,
+    ModelInvalidResponseError,
+    UnexpectedModelBehavior,
+    UserError,
+)
 from pydantic_ai.messages import (
     AgentInstructionSource,
     FilePart,
@@ -74,6 +80,38 @@ async def test_unprojected_instruction_delta_raises():
             ModelRequestParameters(),
         )
     create_message.assert_not_called()
+
+
+def test_function_tools_raise():
+    create_message = AsyncMock()
+    agent = Agent(MCPSamplingModel(fake_session(create_message)))
+
+    @agent.tool_plain
+    def weather(city: str) -> str:
+        raise NotImplementedError
+
+    with pytest.raises(ModelFeatureUnsupportedError) as exc_info:
+        agent.run_sync('What is the weather?')
+    assert exc_info.value.feature == 'function_tools'
+    create_message.assert_not_called()
+
+
+def test_tool_output_raises():
+    create_message = AsyncMock()
+    agent = Agent(MCPSamplingModel(fake_session(create_message)), output_type=ToolOutput(int))
+    with pytest.raises(ModelFeatureUnsupportedError) as exc_info:
+        agent.run_sync('Pick a number')
+    assert exc_info.value.feature == 'tool_output'
+    create_message.assert_not_called()
+
+
+def test_no_tools_text_output_calls_create_message():
+    create_message = AsyncMock(
+        return_value=CreateMessageResult(role='assistant', content=TextContent(type='text', text='Hi'), model='test')
+    )
+    result = Agent(MCPSamplingModel(fake_session(create_message))).run_sync('Hello')
+    assert result.output == 'Hi'
+    create_message.assert_called_once()
 
 
 def test_assistant_text():
