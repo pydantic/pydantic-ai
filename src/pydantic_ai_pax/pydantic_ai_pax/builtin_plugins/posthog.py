@@ -226,7 +226,7 @@ class PostHogPlugin(Plugin[PostHogSettings]):
             self.host.console.print(usable, style=theme.color(theme.WARNING), markup=False)
 
     async def _command(self, args: list[str]) -> str:
-        settings = self.host.settings(PostHogSettings)
+        settings = self.current_settings()
         if args in ([], ['status']):
             return await anyio.to_thread.run_sync(_status, settings, abandon_on_cancel=True)
         message = await run_subcommand(browser(settings), args)

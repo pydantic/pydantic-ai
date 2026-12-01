@@ -19,6 +19,10 @@ from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capabi
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.sub_agents import SubAgents
+from pydantic_ai_pax.builtin_plugins.aoe import AoePlugin
+from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin
+from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
+from pydantic_ai_pax.builtin_plugins.logfire import LogfirePlugin
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, features
 from pydantic_ai_pax.config.features import check_feature_name
@@ -33,7 +37,7 @@ from pydantic_ai_pax.config.plugin_requirements import (
 )
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import PluginHost, SessionStart, TurnStart
+from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart, TurnStart
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError
 from pydantic_ai_pax.runtime.session import Session
@@ -566,3 +570,73 @@ async def test_untagged_setup_error_costs_one_turn_then_the_capability(tmp_path:
         assert delegates(shell.loader.capabilities())
     finally:
         await shell.loader.close('exit')
+
+
+def test_plugin_class_requires_passes_tags_through_from_host() -> None:
+    class Options(BaseModel):
+        mode: str = 'plain'
+        color: str = 'blue'
+
+    class Tagged(Plugin[Options]):
+        requires = {'mode': ['fancy-mode']}
+
+    class Child(Tagged):
+        pass
+
+    class Untagged(Plugin[Options]):
+        pass
+
+    class UnknownKey(Plugin[Options]):
+        requires = {'missing': ['fancy-mode']}
+
+    class BadFeature(Plugin[Options]):
+        requires = {'mode': ['Not A Name']}
+
+    assert Plugin.requires == {}
+    assert Tagged.requires == {'mode': ['fancy-mode']}
+    assert Child.requires == {'mode': ['fancy-mode']}
+
+    tagged_host = PluginHost[None](name='tagged', console=Console(file=io.StringIO()), settings={'mode': 'fancy'})
+    plugin = Tagged.from_host(tagged_host)
+    assert plugin.settings == Options(mode='fancy', color='blue')
+    assert tagged_host.requirements == {'mode': frozenset({'fancy-mode'})}
+
+    child_host = PluginHost[None](name='child', console=Console(file=io.StringIO()), settings={})
+    Child.from_host(child_host)
+    assert child_host.requirements == {'mode': frozenset({'fancy-mode'})}
+
+    preset = {'color': frozenset({'existing-feature'})}
+    untagged_host = PluginHost[None](
+        name='untagged', console=Console(file=io.StringIO()), settings={}, requirements=preset
+    )
+    Untagged.from_host(untagged_host)
+    assert untagged_host.requirements == preset
+
+    with pytest.raises(ValueError, match='Options has no setting missing'):
+        UnknownKey.from_host(PluginHost[None](name='bad', console=Console(file=io.StringIO()), settings={}))
+    with pytest.raises(ValueError, match='lowercase words'):
+        BadFeature.from_host(PluginHost[None](name='bad', console=Console(file=io.StringIO()), settings={}))
+
+
+def test_builtin_plugins_declare_class_level_requires() -> None:
+    for plugin_cls in (AoePlugin, CoderPlugin, CompactionPlugin, LogfirePlugin):
+        assert 'from_host' not in plugin_cls.__dict__
+        assert plugin_cls.requires
+        for required_features in plugin_cls.requires.values():
+            for feature in required_features:
+                assert feature in features.SUPPORTED_FEATURES
+
+    assert AoePlugin.requires == {'titles': ['aoe-titles']}
+    assert set(CoderPlugin.requires) == {
+        'task_control',
+        'skill_folders',
+        'disabled_skills',
+        'delegate_models',
+        'review_agent',
+    }
+    assert set(CompactionPlugin.requires) == {'background_compaction', 'background_start', 'threshold_tokens'}
+    assert set(LogfirePlugin.requires) == {'user_tag', 'account', 'httpx', 'variables_key'}
+
+    coder_host = PluginHost[None](name='coder', console=Console(file=io.StringIO()), settings={})
+    CoderPlugin[None].from_host(coder_host)
+    assert coder_host.requirements == {key: frozenset(val) for key, val in CoderPlugin.requires.items()}

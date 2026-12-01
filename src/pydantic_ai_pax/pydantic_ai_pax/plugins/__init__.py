@@ -223,7 +223,7 @@ class PluginInfo:
     settings_model: type[BaseModel] | None = None
     """Its settings model while loaded, unless it takes none; validate new settings with it for `save_settings`."""
     settings: BaseModel | None = None
-    """Its saved settings while loaded, as the plugin reads them with `host.settings`."""
+    """Its saved settings while loaded, as the plugin reads them with `current_settings` or `host.settings`."""
 
 
 class PluginCatalog(Protocol):
@@ -1175,7 +1175,7 @@ class PluginHost(Generic[DepsT]):
 
     @property
     def requirements(self) -> Requirements:
-        """Feature names each setting key needs, as declared with `settings(Model, requires=...)`."""
+        """Feature names each setting key needs, as declared on `Plugin.requires` or `settings(Model, requires=...)`."""
         return dict(self._requirements)
 
     def settings(self, model: type[ModelT], /, *, requires: Mapping[str, Iterable[str]] | None = None) -> ModelT:
@@ -1275,6 +1275,13 @@ class Plugin(Generic[SettingsT, DepsT]):
 
     settings_type: ClassVar[type[BaseModel]] = NoSettings
     """The settings model, read from the class's `Plugin[...]` parameter; there is no need to set it."""
+    requires: ClassVar[Mapping[str, Sequence[str]]] = {}
+    """Feature names each saved setting key needs, such as `{'mode': ['fancy-mode']}`.
+
+    `from_host` passes this to `host.settings(cls.settings_type, requires=...)`, so subclasses do
+    not need to override `from_host` just to tag settings. Keys are saved setting names (aliases
+    included); a build lacking a named feature ignores that setting and uses its default.
+    """
     scope: ClassVar[PluginScope] = 'session'
     """`'session'` builds the plugin once per live session; `'process'` once for the whole Pax.
 
@@ -1312,12 +1319,20 @@ class Plugin(Generic[SettingsT, DepsT]):
     @classmethod
     def from_host(cls, host: PluginHost[DepsT]) -> Self:
         """Build the plugin from the settings saved in its declaration, as the loader does."""
-        return cls(host, cast(SettingsT, host.settings(cls.settings_type)))
+        return cls(host, cast(SettingsT, host.settings(cls.settings_type, requires=cls.requires or None)))
 
     @property
     def settings(self) -> SettingsT:
-        """The settings the plugin loaded with. A settings menu reads fresh ones with `host.settings`."""
+        """The settings the plugin loaded with. Read fresh ones after `save_settings` with `current_settings()`."""
         return self._settings
+
+    def current_settings(self) -> SettingsT:
+        """Read and validate the plugin's current saved settings from the host.
+
+        Unlike `self.settings` (the snapshot this plugin loaded with), this reflects any changes
+        saved through `host.save_settings` since load.
+        """
+        return cast(SettingsT, self.host.settings(self.settings_type))
 
     async def prepare(self) -> None:
         """Read what the `get_*` methods need, such as files on disk, before Pax calls them.

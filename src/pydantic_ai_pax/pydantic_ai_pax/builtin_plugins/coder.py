@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import groupby
 from pathlib import Path
-from typing import Generic, Self
+from typing import Generic
 
 import anyio
 from pydantic import (
@@ -385,17 +385,14 @@ class _ProjectSkills(WrapperCapability[DepsT]):
 class CoderPlugin(Plugin[CoderSettings, DepsT]):
     """Harness `Coder` and `Skills`, a `/command` per skill, and a field editor for the preferences."""
 
-    @classmethod
-    def from_host(cls, host: PluginHost[DepsT]) -> Self:
-        # Tags the setting, so a build that cannot read it uses the default instead of failing to load `coder`.
-        requires = {
-            'task_control': [TASK_CONTROL_FEATURE],
-            'skill_folders': [SKILL_FOLDERS_FEATURE],
-            'disabled_skills': [DISABLED_SKILLS_FEATURE],
-            'delegate_models': [DELEGATE_MODELS_FEATURE],
-            'review_agent': [REVIEW_AGENT_FEATURE],
-        }
-        return cls(host, host.settings(CoderSettings, requires=requires))
+    # Tags each setting, so a build that cannot read it uses the default instead of failing to load `coder`.
+    requires = {
+        'task_control': [TASK_CONTROL_FEATURE],
+        'skill_folders': [SKILL_FOLDERS_FEATURE],
+        'disabled_skills': [DISABLED_SKILLS_FEATURE],
+        'delegate_models': [DELEGATE_MODELS_FEATURE],
+        'review_agent': [REVIEW_AGENT_FEATURE],
+    }
 
     def __init__(self, host: PluginHost[DepsT], settings: CoderSettings) -> None:
         super().__init__(host, settings)
