@@ -8,6 +8,7 @@ Detailed decision trees, comparison tables, and architecture overview for Pydant
 - [Decision Trees](#decision-trees)
   - [Choosing a Tool Registration Method](#choosing-a-tool-registration-method)
   - [Choosing an Output Mode](#choosing-an-output-mode)
+  - [Choosing How Many Agents](#choosing-how-many-agents)
   - [Choosing a Multi-Agent Pattern](#choosing-a-multi-agent-pattern)
   - [Choosing How to Extend Agent Behavior](#choosing-how-to-extend-agent-behavior)
   - [Choosing What to Load Eagerly](#choosing-what-to-load-eagerly)
@@ -71,6 +72,25 @@ Dynamic schema at runtime?
 │   └── Yes → Use Choices({key: description}) [Choice(description, value=...) to pick an action]
 └── Otherwise → Use StructuredDict(json_schema) [validate=True to check output against it; needs the jsonschema extra]
 ```
+
+### Choosing How Many Agents
+
+Ask this before choosing a multi-agent pattern. Take the first rung that does the job: each one down adds model calls that can disagree, and state that more than one place writes.
+
+```
+Can plain code decide it (a rule, a lookup, a calculation)?
+├── Yes → Write the code; no model call
+└── No → Is it one call with no tools and no retries?
+    ├── Yes → Use model_request (pydantic_ai.direct), or cache the output when the input repeats
+    └── No → Can one structured answer cover it?
+        ├── Yes → One agent with output_type=MyModel (field and model validators check it, and a failed check is a retry)
+        └── No → Does it need to look things up or act along the way?
+            ├── Yes → One agent with tools
+            └── No, the steps need different models, instructions, permissions or budgets
+                └── Several agents → see Choosing a Multi-Agent Pattern
+```
+
+Several agents that each extract a different fact from the same input is the most common over-split: they disagree, and no one owns the combined decision. Use one agent whose `output_type` holds all the facts. When a later step decides something from them, keep that in code between a typed extraction and the next agent (programmatic hand-off), not in another agent reading the same input.
 
 ### Choosing a Multi-Agent Pattern
 
