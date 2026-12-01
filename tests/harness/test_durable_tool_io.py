@@ -32,6 +32,7 @@ import pytest
 
 from pydantic_ai import Agent, AgentStreamEvent, RunContext, ToolDefinition
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, ValidatedToolArgs, durable_operation
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityEvent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_harness.planning import (
@@ -97,10 +98,16 @@ def _case_agent(name: str) -> Agent[None, str]:
     )
 
 
-_AGENTS: dict[str, Agent[None, str]] = {
-    name: _case_agent(name) for name, case in CASES.items() if DURABLE_DBOS.applies(name, case) and installed(name)
-}
+_AGENTS: dict[str, Agent[None, str]] = {}
 """The agent that makes each case's calls, for every case `DURABLE_DBOS` applies to whose dependency is installed."""
+_REFUSED: dict[str, str] = {}
+"""Why DBOS refused the agent of each case it did."""
+for _name, _case in CASES.items():
+    if DURABLE_DBOS.applies(_name, _case) and installed(_name):
+        try:
+            _AGENTS[_name] = _case_agent(_name)
+        except UserError as exc:
+            _REFUSED[_name] = str(exc)
 
 
 def _workflow(agent: Agent[None, str]) -> Callable[[], Awaitable[str]]:
@@ -124,6 +131,9 @@ async def test_dbos_recovery_does_not_repeat_tool_requests(
     name: str, dbos: DBOS, count_requests: Callable[[], Counter[str]]
 ) -> None:
     skip_unless_installed(name, CASES[name].requires)
+    if name in _REFUSED:
+        assert_holds(DURABLE_DBOS, name, [f'DBOS refuses the agent: {_REFUSED[name]}'])
+        return
     calls = CASES[name].calls
     assert calls is not None
     workflow_id = str(uuid.uuid4())
@@ -352,6 +362,15 @@ def test_prefect_wraps_every_toolset_temporal_does(name: str, tmp_path: Path) ->
     """Prefect, like Temporal, runs each function tool in its own unit, named after the toolset's `id`, so it refuses
     the same id-less toolsets."""
     skip_unless_installed(name, CASES[name].requires)
+    if name in _REFUSED:
+        with pytest.raises(UserError):
+            Agent(
+                _call_tools(),
+                name=f'wrapped_{uuid.uuid4().hex}',
+                deps_type=type(None),
+                capabilities=[*build_case(name, tmp_path), PrefectDurability[None]()],
+            )
+        return
     Agent(
         _call_tools(),
         name=f'wrapped_{uuid.uuid4().hex}',
