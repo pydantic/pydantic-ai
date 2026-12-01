@@ -12,7 +12,7 @@ in-memory model runs, which no provider exchange captures.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 import httpx
@@ -447,6 +447,54 @@ async def test_a_capability_its_for_run_replaced_is_recorded_with_what_it_became
                         ]
                     },
                 },
+            ],
+        }
+    )
+
+
+@dataclass
+class Keeper(AbstractCapability[Any]):
+    """A user capability whose `for_run` group keeps it, as itself or as a copy, beside another capability."""
+
+    copies_on: Literal['for_agent', 'for_run']
+
+    async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+        kept = replace(self) if self.copies_on == 'for_run' else self
+        return CombinedCapability([kept, Capability(id='other', instructions='Other.')])
+
+    def for_agent(self, agent: Any) -> AbstractCapability[Any]:
+        return replace(self) if self.copies_on == 'for_agent' else self
+
+
+@pytest.mark.parametrize('copies_on', ['for_agent', 'for_run'])
+async def test_a_capability_its_replacement_keeps_as_a_copy_is_recorded_once(
+    copies_on: Literal['for_agent', 'for_run'],
+) -> None:
+    """The copy `for_agent` or `for_run` made is the configured capability, not a second one inside it.
+
+    In-process composition of the capability tree, so no model request matters and there's nothing to record.
+    """
+    capability, exporter = instrumentation()
+    agent = Agent(TestModel(), capabilities=[capability, Keeper(copies_on, id='keeper')])
+
+    await agent.run('Hello')
+
+    assert run_span_composition(exporter)['capabilities'] == snapshot(
+        {
+            'pydantic_ai.capabilities.Instrumentation': [
+                {'id': 'instrumentation', 'defer_loading': False, 'active': True}
+            ],
+            'pydantic_ai.capabilities.ToolSearch': [{'id': 'tool_search', 'defer_loading': False, 'active': True}],
+            'pydantic_ai.capabilities.AbstractCapability': [
+                {
+                    'id': 'keeper',
+                    'user_class': 'tests.test_instrumentation_composition.Keeper',
+                    'defer_loading': False,
+                    'active': True,
+                    'members': {
+                        'pydantic_ai.capabilities.Capability': [{'id': 'other', 'defer_loading': False, 'active': True}]
+                    },
+                }
             ],
         }
     )

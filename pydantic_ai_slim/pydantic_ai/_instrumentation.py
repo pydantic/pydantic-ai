@@ -779,6 +779,8 @@ class _CapabilityRecorder:
         """By a run capability's `id()`, the configured capabilities it's recorded under, outermost first."""
         self.resolving: set[int] = set()
         """The `id()`s of the replaced capabilities `walk` is inside the replacements of."""
+        self.stand_ins: dict[int, AbstractCapability[Any]] = {}
+        """By a configured capability's `id()`, what its replacement holds in its place, which is the one registered."""
         self.owner_records: dict[int, CapabilityRecord] = {}
         self.owner_members: dict[int, dict[str, list[CapabilityRecord]]] = {}
 
@@ -789,6 +791,7 @@ class _CapabilityRecorder:
         from pydantic_ai.capabilities.combined import CombinedCapability, is_deferred_group
         from pydantic_ai.capabilities.wrapper import WrapperCapability
 
+        self.note_stand_in(capability, owners)
         if id(capability) in self.resolving:
             # Its replacement holds it, as Harness `FileSystem`'s holds it beside the `AnnounceWorkingDirectory` it
             # brings along: it's registered itself, so its own entry is the record holding the rest.
@@ -821,6 +824,25 @@ class _CapabilityRecorder:
         finally:
             self.resolving -= links
 
+    def note_stand_in(self, capability: AbstractCapability[Any], owners: tuple[AbstractCapability[Any], ...]) -> None:
+        """Note that `capability` takes the place of the configured capability whose replacement holds it, if it's it.
+
+        It is when it's the configured capability, one of what binding and `for_run` replaced it with, or a copy of it
+        that `for_run` made: an instance of the same class with the same `id`, or none. That's the one registered, so
+        it's the record, with the rest of the replacement as its members, instead of being recorded inside it.
+        """
+        from pydantic_ai.capabilities._resolutions import resolution_chain
+
+        if not owners or id(owners[-1]) not in self.resolving:
+            return
+        configured = owners[-1]
+        if (
+            any(link is capability for link in resolution_chain(configured, self.resolutions))
+            or type(capability) is type(configured)
+            and capability.id == configured.id
+        ):
+            self.stand_ins.setdefault(id(configured), capability)
+
     def leaf(self, capability_id: str, cls: type[AbstractCapability[Any]]) -> CapabilityRecord:
         recorded = _records_id(self.capabilities, capability_id, self.url_ids, include_content=self.include_content)
         record = _component_record(cls, capability_id if recorded else None, include_content=self.include_content)
@@ -846,7 +868,8 @@ class _CapabilityRecorder:
     ) -> dict[str, list[CapabilityRecord]]:
         """Where `capability_id`'s record goes: the members of the innermost of `owners`, whose records it adds."""
         target = records
-        for owner in owners:
+        for configured in owners:
+            owner = self.stand_ins.get(id(configured), configured)
             if (members := self.owner_members.get(id(owner))) is None:
                 record = self.owner_records[id(owner)] = self.owner(owner)
                 record['members'] = members = self.owner_members[id(owner)] = {}
@@ -862,7 +885,9 @@ class _CapabilityRecorder:
             owners = self.owners.get(id(capability), ())
             target = self.members_of(owners, capability_id, records)
             # One that holds others, such as a deferred group, is registered itself: its record is the owner's.
-            if (not owners or owners[-1] is not capability) and (cls := self.classes.get(capability_id)) is not None:
+            if (not owners or self.stand_ins.get(id(owners[-1]), owners[-1]) is not capability) and (
+                cls := self.classes.get(capability_id)
+            ) is not None:
                 target.setdefault(public_class_path(cls), []).append(self.leaf(capability_id, cls))
         # One whose pieces all rolled up, or merged into another's, holds nothing worth listing.
         for owner_key, members in self.owner_members.items():
