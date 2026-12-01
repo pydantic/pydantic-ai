@@ -15,8 +15,12 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, Hooks, ProcessHistory
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    AgentInstructionSource,
     BinaryContent,
+    CapabilityInstructionSource,
     CompactionPart,
+    InstructionDeltaPart,
+    InstructionId,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
@@ -47,6 +51,7 @@ from pydantic_ai_harness.system_reminders import (
     Reminder,
     ReminderFiredEvent,
     ReminderPart,
+    RestateChangedInstructions,
     SystemReminders,
 )
 from tests.conftest import IsDatetime, IsStr, try_import
@@ -2054,3 +2059,83 @@ class TestEndToEnd:
             'go'
         ]
         assert _request_scoped_texts(history) == ['stay focused', 'stay focused']
+
+
+class TestRestateChangedInstructions:
+    def test_repeats_a_changed_instruction_until_it_changes_back(self):
+        """Each request after a change ends with the instruction's current text, as written; none before or after."""
+        rule = {'text': 'Reply only in English.'}
+        seen: list[list[ModelMessage]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(messages)
+            return ModelResponse(parts=[TextPart('ok')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[SystemReminders[None](dynamic_reminders=[RestateChangedInstructions()])],
+        )
+
+        @agent.instructions(name='rule', on_change='append')
+        def current_rule() -> str:
+            return rule['text']
+
+        history = agent.run_sync('one').all_messages()
+        assert _request_scoped_texts(seen[-1]) == []
+
+        rule['text'] = 'From now on, reply only in German.'
+        history = agent.run_sync('two', message_history=history).all_messages()
+        assert _request_scoped_texts(seen[-1][-1:]) == ['From now on, reply only in German.']
+        history = agent.run_sync('three', message_history=history).all_messages()
+        assert _request_scoped_texts(seen[-1][-1:]) == ['From now on, reply only in German.']
+
+        rule['text'] = 'Reply only in English.'
+        agent.run_sync('four', message_history=history)
+        assert _request_scoped_texts(seen[-1][-1:]) == []
+
+    @pytest.mark.parametrize(
+        ('delta', 'restated'),
+        [
+            pytest.param(
+                InstructionDeltaPart(id=InstructionId(AgentInstructionSource(), name='rule'), content='new'),
+                'new',
+                id='added-mid-conversation',
+            ),
+            pytest.param(
+                InstructionDeltaPart(
+                    id=InstructionId(AgentInstructionSource(), name='rule'), content='new', authority='user'
+                ),
+                None,
+                id='below-operator',
+            ),
+            pytest.param(
+                InstructionDeltaPart(id=InstructionId(CapabilityInstructionSource('plan'), name='rule'), content='new'),
+                None,
+                id='capability',
+            ),
+            pytest.param(
+                InstructionDeltaPart(id=InstructionId(AgentInstructionSource(), name='rule'), content=None),
+                None,
+                id='withdrawn',
+            ),
+            pytest.param(
+                InstructionDeltaPart(id=InstructionId(AgentInstructionSource(), name='other'), content='new'),
+                None,
+                id='not-named',
+            ),
+        ],
+    )
+    def test_which_changes_are_repeated(self, delta: InstructionDeltaPart, restated: str | None):
+        messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('hi'), delta])]
+        assert RestateChangedInstructions(names=['rule'])(_ctx(messages=messages)) == restated
+
+    def test_repeats_every_changed_instruction_in_order_of_first_change(self):
+        def change(name: str, content: str) -> InstructionDeltaPart:
+            return InstructionDeltaPart(id=InstructionId(AgentInstructionSource(), name=name), content=content)
+
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[change('b', 'B1')]),
+            ModelRequest(parts=[change('a', 'A1')]),
+            ModelRequest(parts=[change('b', 'B2')]),
+        ]
+        assert RestateChangedInstructions()(_ctx(messages=messages)) == 'B2\n\nA1'
