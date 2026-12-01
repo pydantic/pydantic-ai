@@ -9379,6 +9379,52 @@ def test_bedrock_deepseek_default_output_mode_falls_back_while_thinking_on(bedro
         model.prepare_request(BedrockModelSettings(thinking=True), replace(params, output_mode='tool'))
 
 
+class _PickupAddress(BaseModel):
+    street: str
+    city: str
+
+
+async def test_bedrock_deepseek_v3_2_sends_object_tool_arguments_as_objects(
+    allow_model_requests: None, bedrock_provider: BedrockProvider
+) -> None:
+    """DeepSeek V3.2 gets inline tool schemas, so it sends an object argument as an object, not a JSON string (#12273)."""
+    model = BedrockConverseModel('deepseek.v3.2', provider=bedrock_provider)
+    agent = Agent(model, instructions='Complete the request with the tools. All the details are given.', retries=0)
+    pickups: list[_PickupAddress] = []
+
+    @agent.tool_plain
+    def schedule_pickup(order_id: str, pickup: _PickupAddress) -> str:
+        """Schedule a return pickup for an order."""
+        pickups.append(pickup)
+        return 'scheduled'
+
+    with _capture_bedrock_request_bodies(model) as sent_requests:
+        result = await agent.run(
+            'Schedule a return pickup for order A-1001. Pickup address: street 12 Main St, city Springfield.'
+        )
+
+    [tool] = sent_requests[0]['toolConfig']['tools']
+    assert tool['toolSpec']['inputSchema']['json'] == snapshot(
+        {
+            'additionalProperties': False,
+            'properties': {
+                'order_id': {'type': 'string'},
+                'pickup': {
+                    'properties': {'street': {'type': 'string'}, 'city': {'type': 'string'}},
+                    'required': ['street', 'city'],
+                    'title': '_PickupAddress',
+                    'type': 'object',
+                },
+            },
+            'required': ['order_id', 'pickup'],
+            'type': 'object',
+        }
+    )
+    [call] = [p for m in result.all_messages() for p in m.parts if isinstance(p, ToolCallPart)]
+    assert isinstance(call.args_as_dict()['pickup'], dict)
+    assert pickups == snapshot([_PickupAddress(street='12 Main St', city='Springfield')])
+
+
 def test_bedrock_zai_default_output_mode_falls_back_while_thinking_on(bedrock_provider: BedrockProvider) -> None:
     """A default output type falls back from Tool Output to Native Output while Z.AI GLM thinks.
 
