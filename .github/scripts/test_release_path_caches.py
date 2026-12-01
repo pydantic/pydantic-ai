@@ -24,7 +24,9 @@ SHIPPING_JOBS = {
     ('clai2-bleeding.yml', 'publish'): 'branch',
     ('clai2-web-bundle.yml', 'pull-request'): 'branch',
 }
-PUBLISHES = re.compile(r'\bgh release (?:create|upload)\b|\buv publish\b|\btwine upload\b|\bnpm publish\b')
+PUBLISHES = re.compile(
+    r'pypa/gh-action-pypi-publish@|\bgh release (?:create|upload)\b|\buv publish\b|\btwine upload\b|\bnpm publish\b'
+)
 
 # Actions a job on the path may use, with the inputs that turn their caches off. Add an action only after reading
 # whether it restores a cache.
@@ -184,15 +186,19 @@ def test_release_path_follows_artifacts():
 
 
 def test_every_publishing_job_is_a_shipping_job():
-    publishing = {
-        (path.name, name)
-        for path in sorted((GITHUB / 'workflows').glob('*.yml'))
-        if not path.name.endswith('.lock.yml')
-        for name, job in _workflow(path.name).jobs.items()
-        if any(step.action == 'pypa/gh-action-pypi-publish' or PUBLISHES.search(step.run) for step in job.steps)
+    files = [*(GITHUB / 'workflows').glob('*.yml'), *(GITHUB / 'actions').glob('*/action.yml')]
+    publishing_files = {
+        path.relative_to(GITHUB).as_posix() for path in files if PUBLISHES.search(path.read_text('utf-8'))
     }
-    assert publishing <= SHIPPING_JOBS.keys()
+    assert publishing_files == {'workflows/ci.yml', 'workflows/clai2-bleeding.yml'}
+    publishing = {
+        (workflow, name)
+        for workflow in ('ci.yml', 'clai2-bleeding.yml')
+        for name, job in _workflow(workflow).jobs.items()
+        if any(PUBLISHES.search(f'{step.uses} {step.run}') for step in job.steps)
+    }
     assert publishing == {('ci.yml', 'release'), ('clai2-bleeding.yml', 'publish')}
+    assert publishing <= SHIPPING_JOBS.keys()
 
 
 def test_web_ui_job_keeps_its_caches_on_branches():
