@@ -105,8 +105,8 @@ def _present_create_directory(args: Mapping[str, object]) -> ToolCallPresentatio
 
 
 def _present_list(args: Mapping[str, object]) -> ToolCallPresentation | None:
-    # `list_directory` takes only an optional `path`, so it has no required argument to validate
-    # against -- it is matched by name alone (a same-named custom tool would also render here).
+    # `list_directory` and `list_files` take only optional arguments (`path`, and `glob` for
+    # `list_files`), so they are matched by name alone (a same-named custom tool renders here too).
     path = _nonempty_str(args, 'path')
     locations = (_location(path),) if path is not None else ()
     return ToolCallPresentation(kind='search', locations=locations)
