@@ -5530,7 +5530,9 @@ class DataCapabilityPart(CapabilityPart, Generic[_DataContentT], _register=False
 
 
     @dataclass(kw_only=True)
-    class ProgressPart(DataCapabilityPart[str], namespace='tasks', attributes=('task_id',)):
+    class ProgressPart(
+        DataCapabilityPart[str], namespace='tasks', tag='progress_report', attributes=('task_id',)
+    ):
         task_id: str
 
 

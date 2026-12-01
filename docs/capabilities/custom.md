@@ -356,6 +356,7 @@ class ReviewFeedbackPart(
     DataCapabilityPart,
     namespace='reviewer',
     name='feedback',
+    tag='review_feedback',
     attributes=('reviewer',),
     note='The accompanying {frame} is feedback from an automated reviewer about your last step.',
 ):
