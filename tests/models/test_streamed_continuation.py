@@ -473,6 +473,32 @@ async def test_cost_limit_mid_continuation_cancels_job(
 
 
 @pytest.mark.parametrize('stream', [False, True])
+async def test_cost_limit_mid_continuation_prices_the_segment_before_checking(stream: bool) -> None:
+    """A segment that reports no cost of its own is priced before the check, so one over the limit alone stops the turn."""
+    model = _continuation_model(
+        stream,
+        [RequestUsage(input_tokens=100_000, output_tokens=n) for n in (3, 4, 5)],
+        model_name='claude-opus-4-6',
+        provider_name='anthropic',
+        timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    agent = Agent(model)
+    limits = UsageLimits(cost_limit=Decimal('0.4'))
+    with pytest.raises(UsageLimitExceeded, match='cost_limit'):
+        if stream:
+            async with agent.run_stream('go', usage_limits=limits) as result:
+                await result.get_output()
+        else:
+            await agent.run('go', usage_limits=limits)
+
+    assert [response.provider_response_id for response in model.cancelled] == ['r1']
+    if stream:
+        assert model.request_stream_calls == 1
+    else:
+        assert model.request_calls == 1
+
+
+@pytest.mark.parametrize('stream', [False, True])
 async def test_carried_cost_is_checked_before_resuming_suspended_history(stream: bool) -> None:
     """A conversation whose carried usage is already over the limit is refused before the model is called again.
 
@@ -540,6 +566,53 @@ async def test_resuming_suspended_history_does_not_count_its_cost_again(stream: 
         usage = (await Agent(model).run(message_history=history, usage_limits=limits)).usage
 
     assert (usage.input_tokens, usage.output_tokens, usage.cost) == (2, 1, Decimal('0.003'))
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_resuming_unpriced_suspended_history_counts_what_the_run_billed(stream: bool) -> None:
+    """A resumed response saved without its cost is priced before it's merged, so the run counts the new segment's cost."""
+    timestamp = datetime(2026, 1, 1, tzinfo=UTC)
+    seed = ModelResponse(
+        parts=[TextPart('partial')],
+        model_name='claude-opus-4-6',
+        provider_name='anthropic',
+        provider_response_id='r1',
+        usage=RequestUsage(input_tokens=100_000, output_tokens=3),
+        state='suspended',
+        timestamp=timestamp,
+    )
+    history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='go')]), seed]
+    # Anthropic `pause_turn`: the next segment is a separately billed request, under a new response id.
+    model = _ScriptedModel(
+        responses=[
+            replace(
+                seed,
+                parts=[TextPart('done')],
+                provider_response_id='r2',
+                usage=RequestUsage(input_tokens=100_000, output_tokens=4),
+                state='complete',
+            )
+        ],
+        segments=[_StreamSegment(['done'], 'complete', 'r2', input_tokens=100_000, output_tokens=4)],
+        model_name='claude-opus-4-6',
+        provider_name='anthropic',
+        timestamp=timestamp,
+    )
+
+    if stream:
+        async with Agent(model).run_stream(message_history=history) as result:
+            await result.get_output()
+        usage = result.usage
+        messages = result.all_messages()
+    else:
+        run_result = await Agent(model).run(message_history=history)
+        usage = run_result.usage
+        messages = run_result.all_messages()
+
+    assert usage.cost == snapshot(Decimal('0.500100'))
+    response = messages[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.usage.cost == snapshot(Decimal('1.000175'))
 
 
 async def test_cancel_mid_continuation_cancels_job_and_stops() -> None:
