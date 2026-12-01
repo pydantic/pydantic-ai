@@ -156,7 +156,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS,
         policy: EgressPolicy | None = None,
         id: str | None = None,
-        lazy: bool = False,
+        _lazy: bool = False,
     ):
         self.policy = policy if policy is not None else EgressPolicy()
         # CDP mistakes are common and cheap to correct, so allow a few in a row
@@ -165,7 +165,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self.chrome_path = chrome_path
         self.chrome_sandbox = chrome_sandbox
         self.allowed_methods = frozenset(allowed_methods)
-        self.lazy = lazy
+        self._lazy = _lazy
         self.add_function(self.browser_cdp, takes_ctx=False, name='browser_cdp')
         self._exit_stack: AsyncExitStack | None = None
         self._entered = 0
@@ -190,7 +190,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             allowed_methods=tuple(self.allowed_methods),
             policy=self.policy,
             id=self.id,
-            lazy=self.lazy,
+            _lazy=self._lazy,
         )
 
     async def _start(self) -> None:
@@ -226,7 +226,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             return self._tab
 
     async def __aenter__(self) -> Self:
-        if self._entered == 0 and not self.lazy:
+        if self._entered == 0 and not self._lazy:
             await self._start()
         self._entered += 1
         return self

@@ -17,6 +17,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCall
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.cdp_browser import CDPBrowser, _client as client_module
+from pydantic_ai_harness.permissions import PermissionMode
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.app import STOCK_PLUGINS
 from pydantic_ai_pax.builtin_plugins.cdp_browser import CDPBrowserPlugin, CDPBrowserSettings, CDPBrowserSource
@@ -25,7 +26,8 @@ from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
-from tests.harness.cdp_browser._fake_chrome import FakeChrome
+from pydantic_ai_pax.runtime.permissions import session_permissions
+from tests.harness.cdp_browser._fake_chrome import PAGE_SESSION, FakeChrome
 
 BUILTIN = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'cdp_browser')
 
@@ -174,13 +176,11 @@ async def test_deferred_load_reveals_tool_and_launches_browser_on_use(fake_chrom
     assert seen_tools[0] == ['load_capability']
     assert 'browser_cdp' in seen_tools[1]
     assert len(fake_chrome.launches) == 1
-    returns = [
-        part.content
-        for message in result.all_messages()
-        for part in message.parts
-        if isinstance(part, ToolReturnPart) and part.tool_name == 'browser_cdp'
-    ]
-    assert returns == [{'result': {'type': 'string', 'value': 'Example Domain'}}]
+    assert (
+        PAGE_SESSION,
+        'Runtime.evaluate',
+        {'expression': 'document.title', 'returnByValue': True},
+    ) in fake_chrome.received
 
 
 async def test_missing_chrome_returns_actionable_error_on_load(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -370,3 +370,56 @@ def test_settings_menu_edits_and_resets_every_field() -> None:
     for row in rows.values():
         source.reset(row)
     assert source.settings == CDPBrowserSettings()
+
+
+@pytest.mark.parametrize(('mode', 'allowed'), [('full', True), ('auto', False), ('read-only', False)])
+async def test_permissions_hold_browser_cdp_outside_full(
+    fake_chrome: FakeChrome, mode: PermissionMode, allowed: bool
+) -> None:
+    """`browser_cdp` runs without asking in `full` and is held for approval (denied when unattended) in `auto`/`read-only`."""
+    loaded = load_plugin(CDPBrowserPlugin, _host())
+    perms = session_permissions(lambda: mode)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        tools = {tool.name for tool in info.function_tools}
+        if 'browser_cdp' not in tools:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+        cdp_returns = [
+            part
+            for message in messages
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'browser_cdp'
+        ]
+        if not cdp_returns:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        'browser_cdp',
+                        {
+                            'method': 'Runtime.evaluate',
+                            'params': {'expression': 'document.title', 'returnByValue': True},
+                        },
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    result = await Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        capabilities=[*loaded.capabilities, *perms],
+    ).run('check page')
+    assert result.output == 'done'
+    [returned] = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'browser_cdp'
+    ]
+    if allowed:
+        assert returned.outcome == 'success'
+        assert len(fake_chrome.launches) == 1
+    else:
+        assert returned.outcome == 'denied'
+        assert 'approve' in str(returned.content).lower()
+        assert fake_chrome.launches == []

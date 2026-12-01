@@ -25,6 +25,7 @@ from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
 from pydantic_ai_pax.ui.menus.field_menu import first_error
 
 CAPABILITY_ID = 'cdp_browser'
+_DESCRIPTION = 'Drive a Chrome tab with raw Chrome DevTools Protocol commands (`browser_cdp`).'
 
 
 class CDPBrowserSettings(BaseModel):
@@ -131,6 +132,7 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
         return (
             CDPBrowser[DepsT](
                 id=CAPABILITY_ID,
+                description=_DESCRIPTION,
                 defer_loading=True,
                 headless=settings.headless,
                 chrome_path=settings.chrome_path,

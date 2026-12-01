@@ -20,6 +20,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from unittest.mock import Mock
 
 import anyio
 import pytest
@@ -53,6 +54,7 @@ from pydantic_ai_harness.cdp_browser import (
 from tests._ports import reserve_loopback_port
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import no_leaked_tasks
+from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness._legacy_durable_wrappers import (
     LEGACY_DURABLE_WRAPPERS,
     LegacyDurableWrapper,
@@ -1082,10 +1084,7 @@ class TestDeferredLoading:
     async def test_deferred_capability_does_not_launch_chrome_until_used(
         self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
     ):
-        def missing() -> str:
-            raise FileNotFoundError('Chrome not found')
-
-        monkeypatch.setattr(client_module, 'find_chrome', missing)
+        monkeypatch.setattr(client_module, 'find_chrome', Mock(side_effect=FileNotFoundError('Chrome not found')))
         seen_tools: list[list[str]] = []
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1097,6 +1096,7 @@ class TestDeferredLoading:
         assert seen_tools == [['load_capability']]
         assert chrome.launches == []
 
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
     async def test_deferred_capability_launches_chrome_on_first_tool_call_and_cleans_up(self, chrome: FakeChrome):
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             tools = sorted(tool.name for tool in info.function_tools)
@@ -1122,6 +1122,7 @@ class TestDeferredLoading:
         assert len(chrome.launches) == 1
         assert not profile_of(chrome).exists()
 
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
     async def test_lazy_toolset_launch_failure_returns_model_retry(self, monkeypatch: pytest.MonkeyPatch):
         def missing() -> str:
             raise FileNotFoundError('Chrome not found, set `CHROME_PATH`')
@@ -1132,16 +1133,34 @@ class TestDeferredLoading:
             tools = sorted(tool.name for tool in info.function_tools)
             if 'browser_cdp' not in tools:
                 return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
-            if len(messages) < 5:
+            cdp_returns = [
+                part
+                for message in messages
+                for part in message.parts
+                if isinstance(part, ToolReturnPart) and part.tool_name == 'browser_cdp'
+            ]
+            if not cdp_returns:
                 return ModelResponse(parts=[ToolCallPart('browser_cdp', evaluate('document.title'))])
             return ModelResponse(parts=[TextPart('failed gracefully')])
 
         result = await Agent(FunctionModel(respond), capabilities=[CDPBrowser(defer_loading=True)]).run('title?')
         assert result.output == 'failed gracefully'
-        returns = tool_returns(result.all_messages())
-        assert any('Chrome not found' in str(item) for item in returns)
+        cdp_returns = [
+            part
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'browser_cdp'
+        ]
+        assert len(cdp_returns) == 1
+        assert cdp_returns[0].outcome == 'retried'
+        assert 'Chrome not found' in str(cdp_returns[0].content)
 
     async def test_lazy_toolset_must_be_entered_before_tool_call(self):
-        toolset = CDPBrowserToolset[None](lazy=True)
+        """Calling `browser_cdp` on an un-entered lazy toolset raises `RuntimeError`.
+
+        Unit test rather than a VCR test: `Agent.run` always enters its toolsets, so this guard can only be
+        exercised by calling the toolset directly without an agent run (and no model API is involved).
+        """
+        toolset = CDPBrowser[None](defer_loading=True).get_toolset()
         with pytest.raises(RuntimeError, match='must be entered'):
             await toolset.browser_cdp('Runtime.evaluate', {'expression': '1'})

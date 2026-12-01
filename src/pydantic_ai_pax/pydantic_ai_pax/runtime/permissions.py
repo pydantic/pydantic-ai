@@ -34,6 +34,7 @@ from pydantic_ai_harness.permissions import (
     PermissionDecision,
     PermissionMode,
     PermissionRequest,
+    PermissionRule,
     Permissions,
     approval_ask,
     permission_requests,
@@ -77,7 +78,16 @@ def session_permissions(
     The runtime keeps them for the session, so approvals remembered for its conversations end with it. It binds the
     `DenyUnanswered` backstop only to runs no one can be asked in: see `unattended_only`.
     """
-    permissions = Permissions[AgentDepsT](lambda ctx: mode())
+    permissions = Permissions[AgentDepsT](
+        lambda ctx: mode(),
+        rules=(
+            PermissionRule[AgentDepsT](
+                'ask',
+                tools=lambda _ctx, td: mode() != 'full' and td.name == 'browser_cdp',
+                reason='Browser access can reach external hosts.',
+            ),
+        ),
+    )
     return (
         permissions,
         DenyUnansweredInSession[AgentDepsT](),
