@@ -468,12 +468,13 @@ class SessionPlugins(Generic[DepsT]):
     def wanted(self, entry: PluginEntry[DepsT]) -> bool:
         """Whether `entry` should be loaded: enabled, or named by `pax -x` for this launch.
 
+        With `only_launch`, only the named ones: nothing enabled loads unless `-x` names it.
+
         `-x` never loads the project's own declaration, which `declared` passes through as is: that waits
         for `/plugins enable`, which approves it. Once approved, the saved approval stands in for it.
         """
-        return entry.declaration.enabled or (
-            entry.name in self._process.launch and entry.declaration is not self._project.get(entry.name)
-        )
+        launched = entry.name in self._process.launch and entry.declaration is not self._project.get(entry.name)
+        return launched if self._process.only_launch else entry.declaration.enabled or launched
 
     def wanted_names(self) -> set[str]:
         """The names of the plugins `wanted` admits, for a caller that cannot name this loader's deps type."""

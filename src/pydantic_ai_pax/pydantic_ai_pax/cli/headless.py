@@ -61,7 +61,7 @@ async def run_headless(
 
     `resume_from` imports the `resume` session from Claude Code or Codex first.
 
-    A supplied `agent` runs with `deps` and without any plugins, like `chat(..., load_plugins=False)`.
+    A supplied `agent` runs with `deps` and with only the `launch_plugins` it names, none by default.
     `resume`, `session_id`, `fork_session`, and `launch_plugins` work as for `chat`, except that `resume` needs an ID.
 
     `output_format='text'` prints a `str` output as is and any other output as JSON;
@@ -72,7 +72,6 @@ async def run_headless(
         raise ValueError('A headless run needs an explicit `resume` (`--resume SESSION-ID`)')
     session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork_session)
     _report_pending(project)
-    load_plugins = agent is None
     stock = create_agent() if agent is None else None
     if settings.model is None and (stock.model if stock is not None else agent and agent.model) is None:
         raise ValueError('Choose a model with -m PROVIDER:NAME')
@@ -84,11 +83,12 @@ async def run_headless(
             console=Console(file=sink, force_terminal=False),
             settings=settings,
             store=store,
-            builtin_plugins=STOCK_PLUGINS if load_plugins else DEFAULT_PLUGINS,
+            builtin_plugins=STOCK_PLUGINS if agent is None else DEFAULT_PLUGINS,
             project=project,
             headless=True,
-            load_plugins=load_plugins,
+            load_plugins=_loads_plugins(agent, launch_plugins),
             launch_plugins=launch_plugins,
+            only_launch_plugins=agent is not None,
         )
         # Two calls, so each agent is typed with the deps it gets: the stock agent takes none.
         if agent is not None:
@@ -140,6 +140,11 @@ def _answer(output: object, output_format: OutputFormat) -> str:
     if output_format == 'json':
         return to_json({'output': output}, fallback=str).decode()
     return output if isinstance(output, str) else to_json(output, fallback=str).decode()
+
+
+def _loads_plugins(agent: object, launch_plugins: Sequence[str]) -> bool:
+    """The stock agent loads plugins; one you bring loads only the `launch_plugins` it names."""
+    return agent is None or bool(launch_plugins)
 
 
 async def _load_plugins(loader: SessionPlugins[None] | SessionPlugins[DepsT]) -> None:

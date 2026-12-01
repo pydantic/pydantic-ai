@@ -185,6 +185,7 @@ def _process(
     store: SettingsStore | None,
     builtin_plugins: Sequence[PluginSettings],
     launch_plugins: Sequence[str],
+    only_launch_plugins: bool,
 ) -> ClaiProcess[DepsT]:
     """The process a session joins: `process`, else a new one over `store` with `builtin_plugins` and `launch_plugins`."""
     if process is not None and store is not None:
@@ -193,6 +194,7 @@ def _process(
         store,
         builtin_plugins=tuple(PluginSettings.model_validate(plugin.model_dump()) for plugin in builtin_plugins),
         launch_plugins=launch_plugins,
+        only_launch_plugins=only_launch_plugins,
     )
 
 
@@ -302,6 +304,7 @@ def create_shell(
     signals: bool = True,
     settings_for: Callable[[ProjectSettings], Settings] | None = None,
     launch_plugins: Sequence[str] = (),
+    only_launch_plugins: bool = False,
     trust: WorkspaceTrust | None = None,
 ) -> 'SessionRuntime[DepsT, OutputT]':
     """Build one session's runtime, without attaching terminal input in headless mode.
@@ -312,7 +315,8 @@ def create_shell(
     `signals` lets Ctrl+C cancel this session's turns; only the session the terminal shows takes it.
     `settings_for` gives the settings Pax starts with beside a project file, which `/project` applies from.
     A `launch_plugins` name that no plugin has, or one only `project` declares, raises `ValueError`, as does
-    `launch_plugins` with `load_plugins=False`.
+    `launch_plugins` with `load_plugins=False`. With `only_launch_plugins`, the `launch_plugins` are the only
+    plugins loaded: no enabled built-in, saved, or drop-in one is.
     `trust` is whether you trust the session's directory; by default, what you decided before, else untrusted.
     """
     settings = (
@@ -320,7 +324,13 @@ def create_shell(
         if settings is not None
         else Settings(model=None)
     )
-    process = _process(process=process, store=store, builtin_plugins=builtin_plugins, launch_plugins=launch_plugins)
+    process = _process(
+        process=process,
+        store=store,
+        builtin_plugins=builtin_plugins,
+        launch_plugins=launch_plugins,
+        only_launch_plugins=only_launch_plugins,
+    )
     _check_launch(launch_plugins, process=process, project=project, load_plugins=load_plugins, console=console)
     store, conversations = process.store, process.conversations
     session = Session(

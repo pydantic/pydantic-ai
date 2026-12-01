@@ -74,7 +74,7 @@ Plugins add their own commands, such as `/notion login` or `/google_workspace`. 
 | `pax PROMPT`, `-p`, `--prompt [TEXT]` | Run one prompt without interaction and print only the answer; see [Headless mode](#headless-mode) |
 | `--output-format text\|json` | With a prompt, how the answer is printed; see [Headless mode](#headless-mode) |
 | `-a`, `--agent MODULE:ATTR` | Chat with your own Pydantic AI agent, or the agent and deps a factory returns; see [Your own agent](#your-own-agent) |
-| `-x`, `--plugin NAME` | Load this plugin for this launch only, even if disabled, without saving it; repeatable; see [Plugins for one launch](#plugins-for-one-launch) |
+| `-x`, `--plugin NAME` | Load this plugin for this launch only, even if disabled, without saving it; repeatable; with `--agent`, only these plugins load; see [Plugins for one launch](#plugins-for-one-launch) |
 | `--resume [SESSION-ID]` | Restore a saved session; no ID opens the browser |
 | `-c`, `--continue` | Restore the most recent saved session in this directory; see [Saved sessions](#saved-sessions-and-resume) |
 | `--resume-claude [SESSION-ID]`, `--resume-codex [SESSION-ID]` | Import and restore a Claude Code or Codex session |
@@ -3741,8 +3741,8 @@ Nothing saved changes: `/plugins list` shows a disabled plugin as `disabled,
 loaded for this launch`, and the next `pax` without `-x` leaves it off, even if
 the plugin saved its settings meanwhile. `/plugins disable NAME` or
 `/plugins remove NAME` turns it off for the rest of the launch, also through
-`/reload` and `/update`, and is saved as usual. `-x` can't be combined with
-`--agent`, which loads no plugins.
+`/reload` and `/update`, and is saved as usual. With `--agent`, `-x` names the
+only plugins that load; see [Your own agent](#your-own-agent).
 
 ### Built-in plugins at a glance
 
@@ -4113,8 +4113,16 @@ off. Nothing saved changes, so plain `pax` loads plugins as before. The agent
 keeps its own model unless `-m` or `CLAI_MODEL` selects another, and code mode
 starts off, whatever is saved; `/set run.code_mode true` turns it on. `-p`, `--resume`,
 and `--worktree` still apply; `config` and `plugins` subcommands reject `--agent`.
-To pass plugins, write a launcher that calls `chat` (see
-`customization.md`).
+
+To give the agent some of Pax's plugins, name them with `-x`, as in
+`pax --agent my_agents:make_reviewer -x sandbox -x logfire`, in the terminal or with
+`-p`. Then exactly those plugins load, whether enabled or not: nothing else
+does, and the stock `coder` and `ask_user` plugins load only if you name them. Plugin
+names work as for [`-x`](#plugins-for-one-launch): an unknown one fails before the
+first prompt, and a plugin the project declares waits for `/plugins enable NAME`.
+Pax does not check the plugins' tools against the agent's own, so a plugin that adds a
+tool the agent already has fails with the usual duplicate tool name error. To pass
+plugins from code instead, write a launcher that calls `chat` (see `customization.md`).
 
 ### Headless mode
 

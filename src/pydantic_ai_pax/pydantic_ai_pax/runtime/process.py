@@ -110,14 +110,18 @@ class ClaiProcess(Generic[DepsT]):
         *,
         builtin_plugins: Sequence[PluginSettings] = (),
         launch_plugins: Sequence[str] = (),
+        only_launch_plugins: bool = False,
     ) -> Self:
         """The process over `store`, by default the user's settings database, with `builtin_plugins` shipped.
 
         `launch_plugins` are loaded at the start of every session, enabled or not, without saving anything.
+        With `only_launch_plugins`, they are the only plugins any session loads.
         """
         store = store or SettingsStore()
         conversations = SqliteSessionStore(database=store.path.with_name('sessions.db'))
-        plugins = ProcessPlugins[DepsT](store=store, builtin=builtin_plugins, launch=launch_plugins)
+        plugins = ProcessPlugins[DepsT](
+            store=store, builtin=builtin_plugins, launch=launch_plugins, only_launch=only_launch_plugins
+        )
         plugins.live = live = LiveRuntimes(conversations=conversations)
         return cls(
             store=store,

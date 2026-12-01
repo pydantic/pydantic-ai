@@ -106,7 +106,7 @@ def run(*, splash: Splash | None = None) -> None:
         help=(
             'Chat with an existing Pydantic AI Agent instance, e.g. pydantic_ai.main:my_cool_agent, or with the '
             'agent and deps a zero-argument function returns as (agent, deps); '
-            "loads no plugins for this session and keeps the agent's model unless -m is given"
+            "loads no plugins unless -x names them, and keeps the agent's model unless -m is given"
         ),
     )
     parser.add_argument('-m', '--model', help='Provider-qualified model name')
@@ -116,7 +116,10 @@ def run(*, splash: Splash | None = None) -> None:
         action='append',
         default=[],
         metavar='NAME',
-        help='Load this plugin for this launch only, even if it is disabled; repeat for more; nothing is saved',
+        help=(
+            'Load this plugin for this launch only, even if it is disabled; repeat for more; nothing is saved. '
+            'With --agent, these are the only plugins loaded'
+        ),
     )
     parser.add_argument(
         '-p',
@@ -292,7 +295,8 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                 project=project,
                 resume=args.resume,
                 resume_from=args.resume_from,
-                load_plugins=imported is None,
+                load_plugins=imported is None or bool(args.plugin),
+                only_launch_plugins=imported is not None,
                 session_id=args.session_id,
                 fork_session=args.fork_session,
                 worktree=worktree,
@@ -858,9 +862,6 @@ def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
             '--resume, --continue, --session-id, --fork-session, --worktree, --agent, and --plugin cannot be combined'
             ' with config, plugins, or sessions'
         )
-    if args.agent is not None and args.plugin:
-        # `--agent` loads no plugins; giving its agent some needs a check that their tools don't clash with its own.
-        parser.error('--plugin cannot be combined with --agent')
     if args.update and (
         args.command
         or args.prompt is not None

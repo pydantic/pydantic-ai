@@ -13,7 +13,7 @@ from pydantic_ai import Agent, FunctionToolset
 from pydantic_ai.capabilities import Toolset
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax import app
-from pydantic_ai_pax.app import create_stock_agent
+from pydantic_ai_pax.app import DEFAULT_PLUGINS, create_stock_agent
 from pydantic_ai_pax.cli import cli, headless, web
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -41,6 +41,16 @@ class Probe(Plugin[ProbeSettings]):
 
     async def on_session_start(self, event: SessionStart) -> None:
         self.host.save_settings(ProbeSettings(started=self.settings.started + 1))
+
+
+class Other(Plugin[ProbeSettings]):
+    """Adds an `other` tool."""
+
+    def get_capabilities(self) -> Sequence[AgentCapability[None]]:
+        def other() -> str:  # pragma: no cover
+            return 'other'
+
+        return [Toolset(FunctionToolset([other]))]
 
 
 PROBE = PluginSettings(id='probe', factory='tests.pax.test_plugin_flag:Probe', enabled=False)
@@ -262,7 +272,6 @@ def test_plugins_reach_the_session(tmp_path: Path, run_cli: CliRunner, monkeypat
 @pytest.mark.parametrize(
     ('args', 'error'),
     [
-        (['-a', 'm:a', '-x', 'sandbox'], '--plugin cannot be combined with --agent'),
         (['-x', 'sandbox', 'plugins'], 'and --plugin cannot be combined with config, plugins, or sessions'),
         (['--update', '-x', 'sandbox'], '--request-limit, or --plugin'),
     ],
@@ -294,14 +303,127 @@ def test_plugins_reach_headless_and_web(tmp_path: Path, monkeypatch: pytest.Monk
 
 async def test_launch_plugins_need_plugins(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match='`launch_plugins` needs `load_plugins=True`'):
+        create_shell(
+            Agent(TestModel()),
+            deps=None,
+            plugins=(),
+            usage_limits=None,
+            console=Console(file=io.StringIO()),
+            settings=None,
+            store=SettingsStore(tmp_path / 'config.db'),
+            builtin_plugins=[],
+            project=ProjectSettings(),
+            load_plugins=False,
+            launch_plugins=['sandbox'],
+        )
+
+
+ENABLED = PluginSettings(id='enabled', factory='tests.pax.test_plugin_flag:Other')
+
+
+async def test_agent_loads_only_the_launched_plugins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`--agent` with `-x`: the named plugin loads, though disabled; one that is enabled does not."""
+    monkeypatch.chdir(tmp_path)
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_plugin(PROBE)
+    store.save_plugin(ENABLED)
+    shell = create_shell(
+        Agent(TestModel(call_tools=[])),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=store,
+        builtin_plugins=DEFAULT_PLUGINS,
+        project=ProjectSettings(),
+        headless=True,
+        launch_plugins=['probe'],
+        only_launch_plugins=True,
+    )
+    await shell.loader.load_all()
+    assert _loaded(shell) == ['probe']
+    # A reload keeps the launch's rule.
+    assert shell.process.plugins.only_launch
+    await shell.close('exit')
+
+
+async def test_a_project_plugin_needs_approval_under_agent(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    project = ProjectSettings(plugins=(PROBE.model_copy(update={'id': 'mine', 'enabled': True}),))
+    shell = create_shell(
+        Agent(TestModel(call_tools=[])),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=store,
+        builtin_plugins=[],
+        project=project,
+        headless=True,
+        launch_plugins=[],
+        only_launch_plugins=True,
+    )
+    await shell.loader.load_all()
+    assert _loaded(shell) == []
+    await shell.close('exit')
+    with pytest.raises(ValueError, match='mine: declared by the project; approve it with /plugins enable first'):
+        create_shell(
+            Agent(TestModel(call_tools=[])),
+            deps=None,
+            plugins=(),
+            usage_limits=None,
+            console=Console(file=io.StringIO()),
+            settings=None,
+            store=store,
+            builtin_plugins=[],
+            project=project,
+            headless=True,
+            launch_plugins=['mine'],
+            only_launch_plugins=True,
+        )
+
+
+async def test_headless_agent_loads_the_launched_plugin_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_plugin(PROBE)
+    store.save_plugin(ENABLED)
+    model = TestModel(call_tools=[], custom_output_text='done')
+    assert (
         await headless.run_headless(
             text='go',
             settings=Settings(model=None),
-            store=SettingsStore(tmp_path / 'config.db'),
+            store=store,
             project=ProjectSettings(),
-            agent=Agent(TestModel(), deps_type=type(None)),
-            launch_plugins=['sandbox'],
+            agent=Agent(model),
+            deps=None,
+            launch_plugins=['probe'],
         )
+        == 0
+    )
+    # `probe` is added to the agent's tools; the stock `coder` tools and the enabled plugin's are not.
+    assert _tools(model) == {'probe'}
+
+
+def test_cli_agent_with_plugins(tmp_path: Path, run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / 'my_agent_module.py').write_text(
+        'from pydantic_ai import Agent\nfrom pydantic_ai.models.test import TestModel\nagent = Agent(TestModel())\n'
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    seen: list[tuple[bool, bool, Sequence[str]]] = []
+
+    async def chat(
+        *args: object, load_plugins: bool, only_launch_plugins: bool, launch_plugins: Sequence[str], **kwargs: object
+    ) -> None:
+        seen.append((load_plugins, only_launch_plugins, launch_plugins))
+
+    monkeypatch.setattr('pydantic_ai_pax.app.chat', chat)
+    for extra in ([], ['-x', 'sandbox']):
+        result = run_cli('--database', str(tmp_path / 'config.db'), '-a', 'my_agent_module:agent', *extra, cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+    assert seen == [(False, True, []), (True, True, ['sandbox'])]
 
 
 class Saver(Probe):

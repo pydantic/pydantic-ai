@@ -374,16 +374,24 @@ class ProcessPlugins(Generic[DepsT]):
     """
 
     def __init__(
-        self, *, store: SettingsStore, builtin: Sequence[PluginSettings] = (), launch: Iterable[str] = ()
+        self,
+        *,
+        store: SettingsStore,
+        builtin: Sequence[PluginSettings] = (),
+        launch: Iterable[str] = (),
+        only_launch: bool = False,
     ) -> None:
         """`builtin` ships with Pax; the store overrides it, as it does each session's project declarations.
 
         `launch` names plugins every session loads at start even when disabled, as `pax -x NAME` asks for.
+        With `only_launch`, those are the only plugins any session loads, as `pax --agent MODULE:ATTR -x NAME` asks.
         """
         self.store = store
         self.builtin = canonical_plugin_declarations(builtin)
         self.launch: frozenset[str] = frozenset(canonical_plugin_id(name) for name in launch)
         """Plugins loaded at start for this launch only, enabled or not; nothing saved says they are enabled."""
+        self.only_launch = only_launch
+        """Whether `launch` is everything a session loads, enabled plugins included."""
         self.staged: dict[str, PluginSettings] = {}
         """A `/plugins add` declaration being tried before it is saved, so rejected settings never reach the store."""
         self.editing: set[str] = set()
