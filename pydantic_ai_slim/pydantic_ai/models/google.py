@@ -2957,7 +2957,7 @@ def _web_search_tool_calls(response: GenerateContentResponse) -> list[ToolCall]:
             continue
         for part in candidate.content.parts or []:
             tool_call = part.tool_call
-            if not tool_call or _resolve_native_tool_name(tool_call) != 'web_search':
+            if not tool_call or tool_call.tool_type != ToolType.GOOGLE_SEARCH_WEB:
                 continue
             tool_calls.append(tool_call)
     return tool_calls
