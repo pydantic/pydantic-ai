@@ -24,10 +24,11 @@ except ImportError as e:
 # the Mistral Small 4 and Medium 3.5 families, which accept only `'none'` and `'high'`. Mistral Large 4
 # also reasons but can't turn it off, so it has its own set, `_LARGE_4_MODELS`, below. Older
 # `mistral-small-*` / `mistral-medium-*` snapshots (e.g. `mistral-small-2506`, `mistral-medium-2505`)
-# don't support reasoning and are deliberately excluded; keep this set and `_LARGE_4_MODELS` together
-# in sync with the supported model ids reporting `capabilities.reasoning` on the Mistral `/v1/models`
-# API. The alias ids (`-latest`, `mistral-medium`, `mistral-medium-3`) resolve to a reasoning model on
-# the public API; on private deployments they may point to an older non-reasoning snapshot.
+# don't support reasoning and are deliberately excluded; keep this set, `_LARGE_4_MODELS`, `_GLM_5_3_MODELS`
+# and `_DEEPSEEK_V4_1_FLASH_MODEL` together in sync with the supported model ids reporting
+# `capabilities.reasoning` on the Mistral `/v1/models` API. The alias ids (`-latest`, `mistral-medium`,
+# `mistral-medium-3`) resolve to a reasoning model on the public API; on private deployments they may
+# point to an older non-reasoning snapshot.
 # `mistral-large-latest` points at Large 4: verified live 2026-12-01.
 # `magistral-medium-latest` and `magistral-small-latest` point at Medium 3.5 and Small 4 too: verified
 # live 2026-10-22, they reason only with `reasoning_effort='high'`, not at all without it or with
@@ -58,6 +59,20 @@ _ADJUSTABLE_REASONING_MODELS = frozenset(
 # See https://docs.mistral.ai/capabilities/reasoning/.
 _LARGE_4_MODELS = frozenset({'mistral-large-4', 'mistral-large-4-0', 'mistral-large-latest'})
 _LARGE_4_REASONING_EFFORTS: frozenset[MistralReasoningEffort] = frozenset({'low', 'medium', 'high'})
+
+# GLM-5.3 accepts `'low'`, `'high'` and `'max'` and rejects `'none'`, so like Large 4 it can't turn reasoning off.
+# `mistralai` leaves `'max'` out of the request, so the set leaves it out too and `'max'` gets `'high'`.
+# `zai-glm-5`, `zai-glm-latest` and `glm-5-latest` alias `zai-glm-5-3`: verified live 2026-12-01, `'low'` cuts
+# their reasoning and `'none'` is rejected. GLM-5.2 (`glm-5-2`, `zai-glm-5-2`) is unverified, so it is left out.
+# See https://docs.mistral.ai/capabilities/reasoning/.
+_GLM_5_3_MODELS = frozenset({'zai-glm-5-3', 'zai-glm-5-3-flash', 'zai-glm-5', 'zai-glm-latest', 'glm-5-latest'})
+_GLM_5_3_REASONING_EFFORTS: frozenset[MistralReasoningEffort] = frozenset({'low', 'high'})
+
+# DeepSeek V4.1 Flash reasons only when asked to. Verified live 2026-12-01, it accepts `'none'`, `'low'`, `'high'`,
+# `'xhigh'` and `'max'` and rejects `'minimal'` and `'medium'`. As for GLM-5.3, the set leaves out `'max'`, which
+# gets `'xhigh'`.
+_DEEPSEEK_V4_1_FLASH_MODEL = 'deepseek-v4-1-flash-1017'
+_DEEPSEEK_V4_1_FLASH_REASONING_EFFORTS: frozenset[MistralReasoningEffort] = frozenset({'none', 'low', 'high', 'xhigh'})
 
 # Models that Mistral's API serves without image input: it answers an image with a 400 ("Image input is not
 # enabled for this model"), so an image a tool returns would end the run instead of being replaced by a note.
@@ -110,6 +125,22 @@ class MistralProvider(Provider[Mistral]):
                     supports_thinking=True,
                     thinking_always_enabled=True,
                     mistral_reasoning_efforts=_LARGE_4_REASONING_EFFORTS,
+                ),
+            )
+        elif model_name in _GLM_5_3_MODELS:
+            profile = merge_profile(
+                profile,
+                MistralModelProfile(
+                    supports_thinking=True,
+                    thinking_always_enabled=True,
+                    mistral_reasoning_efforts=_GLM_5_3_REASONING_EFFORTS,
+                ),
+            )
+        elif model_name == _DEEPSEEK_V4_1_FLASH_MODEL:
+            profile = merge_profile(
+                profile,
+                MistralModelProfile(
+                    supports_thinking=True, mistral_reasoning_efforts=_DEEPSEEK_V4_1_FLASH_REASONING_EFFORTS
                 ),
             )
         # Set here rather than in `mistral_model_profile`, which other providers that serve some of these models

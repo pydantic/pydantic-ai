@@ -51,6 +51,35 @@ def test_large_4_models(model_name: str):
     assert profile.get('mistral_reasoning_efforts') == frozenset({'low', 'medium', 'high'})
 
 
+@pytest.mark.parametrize(
+    'model_name', ['zai-glm-5-3', 'zai-glm-5-3-flash', 'zai-glm-5', 'zai-glm-latest', 'glm-5-latest']
+)
+def test_glm_5_3_models(model_name: str):
+    """GLM-5.3 accepts `'low'`/`'high'` and rejects `'none'`, so it can't turn reasoning off.
+
+    It also accepts `'max'`, which the pinned `mistralai` can't send. Only the native provider says so: the shared
+    profile is also used by other providers that serve GLM-5.3, where these efforts weren't checked.
+    """
+    profile = MistralProvider.model_profile(model_name)
+    assert profile.get('supports_thinking') is True
+    assert profile.get('thinking_always_enabled') is True
+    assert profile.get('mistral_reasoning_efforts') == frozenset({'low', 'high'})
+    assert not mistral_model_profile(model_name).get('supports_thinking')
+
+
+def test_deepseek_v4_1_flash():
+    """DeepSeek V4.1 Flash on Mistral reasons only when asked to, and accepts `'none'` to keep it off.
+
+    It also accepts `'max'`, which the pinned `mistralai` can't send.
+    """
+    profile = MistralProvider.model_profile('deepseek-v4-1-flash-1017')
+    assert profile.get('supports_thinking') is True
+    assert not profile.get('thinking_always_enabled')
+    assert not profile.get('thinking_enabled_by_default')
+    assert profile.get('mistral_reasoning_efforts') == frozenset({'none', 'low', 'high', 'xhigh'})
+    assert not mistral_model_profile('deepseek-v4-1-flash-1017').get('supports_thinking')
+
+
 def test_adjustable_reasoning_not_on_shared_profile():
     """The shared profile must NOT advertise thinking for adjustable ids (see module docstring)."""
     assert not mistral_model_profile('mistral-small-latest').get('supports_thinking')

@@ -3969,7 +3969,9 @@ async def test_reasoning_effort_not_sent_for_always_on_model(
     assert isinstance(mock_client.chat_completion_kwargs[-1]['reasoning_effort'], MistralUnset)
 
 
-@pytest.mark.parametrize('model_name', ['mistral-small-latest', 'mistral-large-4'])
+@pytest.mark.parametrize(
+    'model_name', ['mistral-small-latest', 'mistral-large-4', 'deepseek-v4-1-flash-1017', 'zai-glm-5-3']
+)
 async def test_reasoning_effort_not_sent_without_config(allow_model_requests: None, model_name: str) -> None:
     """Without any thinking config, reasoning_effort should be UNSET."""
     c = completion_message(MistralAssistantMessage(content='hello', role='assistant'))
@@ -3987,6 +3989,8 @@ async def test_reasoning_effort_not_sent_without_config(allow_model_requests: No
     [
         pytest.param('mistral-small-latest', 'high', 'high', id='small-4-high'),
         pytest.param('mistral-large-4', False, 'low', id='large-4-disable'),
+        pytest.param('deepseek-v4-1-flash-1017', 'max', 'xhigh', id='deepseek-v4-1-flash-max'),
+        pytest.param('zai-glm-5-3', False, 'low', id='glm-5-3-disable'),
     ],
 )
 async def test_reasoning_effort_stream_with_unified_thinking(
@@ -4071,6 +4075,73 @@ async def test_large4_requested_efforts_map_to_closest_supported_level(
 
     A unit test, so every level on both ids is pinned without a recording each; `test_thinking_wire_contract.py`
     records the `False`, `'medium'` and unset cases against the API.
+    """
+    c = completion_message(MistralAssistantMessage(content='thought deeply', role='assistant'))
+    mock_client = MockMistralAI(completions=c)
+    m = MistralModel(model_name, provider=MistralProvider(mistral_client=cast(Mistral, mock_client)))
+    agent = Agent(m)
+
+    result = await agent.run('hello', model_settings=MistralModelSettings(thinking=thinking))
+    assert result.output == 'thought deeply'
+    assert mock_client.chat_completion_kwargs[-1]['reasoning_effort'] == expected_reasoning_effort
+
+
+@pytest.mark.parametrize(
+    'thinking, expected_reasoning_effort',
+    [
+        (False, 'none'),
+        ('minimal', 'low'),
+        ('low', 'low'),
+        ('medium', 'high'),
+        (True, 'high'),
+        ('high', 'high'),
+        ('xhigh', 'xhigh'),
+        ('max', 'xhigh'),
+    ],
+)
+async def test_deepseek_v4_1_flash_requested_efforts_map_to_closest_supported_level(
+    allow_model_requests: None, thinking: ThinkingLevel, expected_reasoning_effort: str
+) -> None:
+    """DeepSeek V4.1 Flash on Mistral accepts `'none'`/`'low'`/`'high'`/`'xhigh'`, so `thinking=False` sends `'none'`.
+
+    The API also accepts `'max'`, which the pinned `mistralai` can't send, so `'max'` sends `'xhigh'`.
+    A unit test, so every level is pinned without a recording each; `test_thinking_wire_contract.py` records the
+    `True`, `False` and `'max'` cases against the API.
+    """
+    c = completion_message(MistralAssistantMessage(content='thought deeply', role='assistant'))
+    mock_client = MockMistralAI(completions=c)
+    m = MistralModel('deepseek-v4-1-flash-1017', provider=MistralProvider(mistral_client=cast(Mistral, mock_client)))
+    agent = Agent(m)
+
+    result = await agent.run('hello', model_settings=MistralModelSettings(thinking=thinking))
+    assert result.output == 'thought deeply'
+    assert mock_client.chat_completion_kwargs[-1]['reasoning_effort'] == expected_reasoning_effort
+
+
+@pytest.mark.parametrize(
+    'model_name', ['zai-glm-5-3', 'zai-glm-5-3-flash', 'zai-glm-5', 'zai-glm-latest', 'glm-5-latest']
+)
+@pytest.mark.parametrize(
+    'thinking, expected_reasoning_effort',
+    [
+        (False, 'low'),
+        ('minimal', 'low'),
+        ('low', 'low'),
+        ('medium', 'high'),
+        (True, 'high'),
+        ('high', 'high'),
+        ('xhigh', 'high'),
+        ('max', 'high'),
+    ],
+)
+async def test_glm_5_3_requested_efforts_map_to_closest_supported_level(
+    allow_model_requests: None, model_name: str, thinking: ThinkingLevel, expected_reasoning_effort: str
+) -> None:
+    """GLM-5.3 on Mistral accepts `'low'`/`'high'` and can't turn reasoning off, so `thinking=False` sends `'low'`.
+
+    The API also accepts `'max'`, which the pinned `mistralai` can't send, so `'max'` sends `'high'`.
+    A unit test, so every level on every id is pinned without a recording each; `test_thinking_wire_contract.py`
+    records the `False` case on each id against the API.
     """
     c = completion_message(MistralAssistantMessage(content='thought deeply', role='assistant'))
     mock_client = MockMistralAI(completions=c)
