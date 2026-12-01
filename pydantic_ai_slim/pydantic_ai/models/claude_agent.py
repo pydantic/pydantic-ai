@@ -157,6 +157,13 @@ class ClaudeAgentModel(AnthropicModel):
                 UnsupportedSettingWarning,
                 stacklevel=3,
             )
+        if 'remaining' in cast('AnthropicModelSettings', model_settings or {}).get('anthropic_task_budget', {}):
+            warnings.warn(
+                f'The `remaining` of `anthropic_task_budget` is not supported by model {self.model_id!r} and will be '
+                'ignored: Claude Code takes only the `total`.',
+                UnsupportedSettingWarning,
+                stacklevel=3,
+            )
 
     @override
     def _run_scope(self) -> AbstractAsyncContextManager[None]:

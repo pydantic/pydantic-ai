@@ -183,7 +183,7 @@ class _TaskBudget(BaseModel):
     model_config = ConfigDict(extra='ignore')
 
     total: int
-    """Claude Code takes only the total: a `remaining` carried across compaction is dropped."""
+    """Claude Code takes only the total; `ClaudeAgentModel` warns about a `remaining`."""
 
 
 class _OutputConfig(BaseModel):
