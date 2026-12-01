@@ -5683,6 +5683,81 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
     __repr__ = dataclasses_no_defaults_repr
 
 
+def _has_no_actionable_output(response: _messages.ModelResponse) -> bool:
+    """Whether the response has no parts, or only thinking and text parts with empty content.
+
+    A `TextPart` with empty content carries no text output; adapters preserve such parts (e.g. when a gateway returns
+    a text item with `text: null`) so their IDs round-trip.
+    """
+    return all(
+        isinstance(p, _messages.ThinkingPart) or (isinstance(p, _messages.TextPart) and not p.content)
+        for p in response.parts
+    )
+
+
+@dataclasses.dataclass
+class _GatheredOutput:
+    """The output a model response carries, gathered from its parts by `_gather_output`."""
+
+    text: str = ''
+    text_before_native_tool_call: str = ''
+    compaction_text: str = ''
+    tool_calls: list[_messages.ToolCallPart] = field(default_factory=list[_messages.ToolCallPart])
+    files: list[_messages.BinaryContent] = field(default_factory=list[_messages.BinaryContent])
+
+
+def _set_aside_text_before_native_tool_call(output: _GatheredOutput) -> None:
+    """Set the text gathered so far aside, unless it's empty, and start gathering text again.
+
+    Text parts before a native tool call are essentially thoughts, not part of the final result output.
+    """
+    output.text_before_native_tool_call = output.text or output.text_before_native_tool_call
+    output.text = ''
+
+
+def _gather_output(response: _messages.ModelResponse) -> _GatheredOutput:
+    output = _GatheredOutput()
+    for part in response.parts:
+        match part:
+            case _messages.TextPart():
+                output.text += part.content
+            case _messages.ToolCallPart():
+                output.tool_calls.append(part)
+            case _messages.FilePart():
+                output.files.append(part.content)
+            case _messages.NativeToolCallPart():
+                # The part itself was already surfaced through `PartStartEvent` / `PartDeltaEvent`.
+                _set_aside_text_before_native_tool_call(output)
+            case _messages.NativeToolReturnPart():
+                # Already surfaced through `PartStartEvent` / `PartDeltaEvent`.
+                pass
+            case _messages.ThinkingPart():
+                pass
+            case _messages.CompactionPart():
+                if part.content:
+                    output.compaction_text += part.content
+            case _messages.SpeechPart():
+                # No standard model produces realtime audio parts, but a custom model (e.g. a
+                # `FunctionModel` bridging one) can. Its transcript is the response's text —
+                # `ModelResponse.text` already reads it that way — so treat it like a `TextPart`
+                # rather than judging the response empty and forcing a retry.
+                output.text += part.content
+            case _:
+                assert_never(part)
+
+    # Unless no text or function tool call follows the last native tool call: Gemini reports the searches
+    # that grounded its text in metadata after that text, so their calls come last. With function tool calls,
+    # the text is still commentary that `end_strategy='early'` mustn't take as the output.
+    if not output.tool_calls:
+        output.text = output.text or output.text_before_native_tool_call
+
+    # Use compaction content as text fallback when the response has no other
+    # actionable text (e.g. Anthropic pause_after_compaction=True)
+    if not output.text and output.compaction_text:
+        output.text = output.compaction_text
+    return output
+
+
 @dataclasses.dataclass
 class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
     """The node that processes a model response, and decides whether to end the run or make a new request."""
@@ -5783,194 +5858,12 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             )
         return self._wrapped_events_iterator
 
-    async def _run_stream(  # noqa: C901
+    async def _run_stream(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     ) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
         # `_wrapped_stream` builds this generator once per node, so there is no caching to do here.
-        output_schema = ctx.deps.output_schema
-
-        async def _run_stream() -> AsyncGenerator[_messages.AgentStreamEvent, None]:  # noqa: C901
-            if self.model_response.state == 'suspended' and output_schema.allows_pending_model_response:
-                # The provider is still working on the response, and the run was asked to end rather than wait.
-                pending = PendingModelResponse(response=self.model_response)
-                self._next_node = self._handle_final_result(ctx, result.FinalResult(cast(NodeRunEndT, pending)), [])
-                return
-            if self.model_response.state == 'suspended':
-                # A suspended turn is not a completed response to handle: its partial parts could
-                # match an output schema and end the run on mid-turn output while the provider's
-                # server-side job keeps running. This is reachable when a consumer detaches a
-                # streamed background run under `agent.iter` and then keeps driving the graph, handing
-                # this node the suspended response. Symmetric with `UserPromptNode`'s suspended guard.
-                raise exceptions.UserError(
-                    'Cannot handle a suspended model response as a completed turn. '
-                    'Resume it by running the agent with this message history and no new prompt.'
-                )
-
-            is_empty = not self.model_response.parts
-            # A `TextPart` with empty content carries no text output; adapters preserve such parts
-            # (e.g. when a gateway returns a text item with `text: null`) so their IDs round-trip.
-            is_blank_text_only = not is_empty and all(
-                isinstance(p, _messages.TextPart) and not p.content for p in self.model_response.parts
-            )
-            is_thinking_only = (
-                not is_empty
-                and not is_blank_text_only
-                and all(
-                    isinstance(p, _messages.ThinkingPart) or (isinstance(p, _messages.TextPart) and not p.content)
-                    for p in self.model_response.parts
-                )
-            )
-
-            if is_empty or is_blank_text_only or is_thinking_only:
-                # No actionable output was returned by the model.
-
-                # Don't retry if the token limit was exceeded, possibly during thinking.
-                if self.model_response.finish_reason == 'length':
-                    raise exceptions.OutputTokenLimitExceeded(
-                        f'Model token limit ({ctx.state.last_max_tokens or "provider default"}) exceeded before any response was generated. Increase the `max_tokens` model setting, or simplify the prompt to result in a shorter response that will fit within the limit.'
-                    )
-
-                # A refusal can arrive after the model has already emitted thinking (e.g. Anthropic's
-                # `stop_reason: 'refusal'`), so a thinking-only response is filtered too. Re-prompting it
-                # would only repeat the refused request.
-                if self.model_response.finish_reason == 'content_filter':
-                    body = _messages.ModelMessagesTypeAdapter.dump_json([self.model_response]).decode()
-                    message = _content_filter.content_filter_message(self.model_response.provider_details)
-                    raise exceptions.ContentFilterError(message, body=body)
-
-                # If the output type allows `None`, a response with no text output is a valid result:
-                # it signals that the model has nothing to say. Some models emit only thinking after
-                # completing the task via a tool call, and forcing a retry just makes them produce
-                # unnecessary follow-up text.
-                if output_schema.allows_none:
-                    run_context = _build_output_run_context(ctx)
-                    try:
-                        result_data = await _output.run_none_process_hooks(
-                            capability=ctx.deps.root_capability,
-                            run_context=run_context,
-                            schema=output_schema,
-                            output_validators=ctx.deps.output_validators,
-                        )
-                        self._next_node = self._handle_final_result(
-                            ctx, result.FinalResult(cast(NodeRunEndT, result_data)), []
-                        )
-                    except ToolRetryError as e:
-                        yield self._reject_response(ctx, e)
-                        ctx.state.consume_output_retry(ctx.deps.max_output_retries, error=e, feedback=e.tool_retry)
-                        self._next_node = ModelRequestNode[DepsT, NodeRunEndT](
-                            _messages.ModelRequest(parts=[e.tool_retry])
-                        )
-                    return
-
-                # For responses with no text output, fall through to the normal retry prompt
-                # below. That prompt is built from the output schema and available tools, so it
-                # tells the model which kinds of output are actually valid (text, tool call,
-                # and/or image) rather than assuming text is always an option.
-
-            text = ''
-            text_before_native_tool_call = ''
-            compaction_text = ''
-            tool_calls: list[_messages.ToolCallPart] = []
-            files: list[_messages.BinaryContent] = []
-
-            for part in self.model_response.parts:
-                if isinstance(part, _messages.TextPart):
-                    text += part.content
-                elif isinstance(part, _messages.ToolCallPart):
-                    tool_calls.append(part)
-                elif isinstance(part, _messages.FilePart):
-                    files.append(part.content)
-                elif isinstance(part, _messages.NativeToolCallPart):
-                    # Text parts before a native tool call are essentially thoughts,
-                    # not part of the final result output, so we reset the accumulated text.
-                    # The part itself was already surfaced through `PartStartEvent` / `PartDeltaEvent`.
-                    text_before_native_tool_call = text or text_before_native_tool_call
-                    text = ''
-                elif isinstance(part, _messages.NativeToolReturnPart):
-                    # Already surfaced through `PartStartEvent` / `PartDeltaEvent`.
-                    pass
-                elif isinstance(part, _messages.ThinkingPart):
-                    pass
-                elif isinstance(part, _messages.CompactionPart):
-                    if part.content:
-                        compaction_text += part.content
-                elif isinstance(part, _messages.SpeechPart):
-                    # No standard model produces realtime audio parts, but a custom model (e.g. a
-                    # `FunctionModel` bridging one) can. Its transcript is the response's text —
-                    # `ModelResponse.text` already reads it that way — so treat it like a `TextPart`
-                    # rather than judging the response empty and forcing a retry.
-                    text += part.content
-                else:
-                    assert_never(part)
-
-            # Unless no text or function tool call follows the last native tool call: Gemini reports the searches
-            # that grounded its text in metadata after that text, so their calls come last. With function tool calls,
-            # the text is still commentary that `end_strategy='early'` mustn't take as the output.
-            if not tool_calls:
-                text = text or text_before_native_tool_call
-
-            # Use compaction content as text fallback when the response has no other
-            # actionable text (e.g. Anthropic pause_after_compaction=True)
-            if not text and compaction_text:
-                text = compaction_text
-
-            try:
-                # We generally prioritize at least executing tool calls if they are present.
-                # This accounts for cases like Anthropic returns that might contain a text response
-                # and a tool call response, where the text response just indicates the tool call will happen.
-                # The exception is `end_strategy='early'`: if the response also carries a valid non-tool
-                # output (schema-validated text, or an image) alongside plain function tool calls, that
-                # output is already the final result, so `_handle_tool_calls` skips those tools and ends the
-                # run — matching the way `'early'` skips function tools once an output tool call succeeds.
-                # (Output tool calls and deferred tool calls are left to normal processing, so a co-emitted
-                # one still wins/surfaces rather than being preempted by the text.)
-                alternatives: list[str] = []
-                if tool_calls:
-                    response_output = (text, files) if ctx.deps.end_strategy == 'early' else None
-                    async with aclosing(
-                        self._handle_tool_calls(ctx, tool_calls, response_output=response_output)
-                    ) as events:
-                        async for event in events:
-                            yield event
-                    return
-                elif output_schema.toolset:
-                    alternatives.append(_messages._NO_OUTPUT_USE_OUTPUT_TOOL)  # pyright: ignore[reportPrivateUsage]
-                elif ctx.deps.tool_manager.tools is None or ctx.deps.tool_manager.tools:
-                    # tools is None when the tool manager is unprepared (e.g. UserPromptNode
-                    # skips to CallToolsNode, bypassing for_run_step); in that case we
-                    # default to suggesting tools to be safe
-                    alternatives.append(_messages._NO_OUTPUT_CALL_A_TOOL)  # pyright: ignore[reportPrivateUsage]
-
-                if output_schema.allows_image:
-                    if image := next((file for file in files if isinstance(file, _messages.BinaryImage)), None):
-                        self._next_node = await self._handle_image_response(ctx, image)
-                        return
-                    alternatives.append(_messages._NO_OUTPUT_RETURN_IMAGE)  # pyright: ignore[reportPrivateUsage]
-
-                if text_processor := output_schema.text_processor:
-                    if text:
-                        self._next_node = await self._handle_text_response(ctx, text, text_processor)
-                        return
-                    alternatives.insert(0, _messages._NO_OUTPUT_RETURN_TEXT)  # pyright: ignore[reportPrivateUsage]
-
-                # handle responses with only parts that don't constitute output.
-                # This can happen with models that support thinking mode when they don't provide
-                # actionable output alongside their thinking content. so we tell the model to try again.
-                m = _messages.RetryFeedbackPart(
-                    content=_messages._no_output_feedback_text(alternatives),  # pyright: ignore[reportPrivateUsage]
-                    retry=_messages.RetryInfo(cause='no_output'),
-                )
-                raise ToolRetryError(m)
-            except ToolRetryError as e:
-                _raise_if_cut_off_output(
-                    self.model_response, e, output_schema=output_schema, max_tokens=ctx.state.last_max_tokens
-                )
-                yield self._reject_response(ctx, e)
-                ctx.state.consume_output_retry(ctx.deps.max_output_retries, error=e, feedback=e.tool_retry)
-                self._next_node = ModelRequestNode[DepsT, NodeRunEndT](_messages.ModelRequest(parts=[e.tool_retry]))
-
         try:
-            async with aclosing(self._events_for_response(ctx, _run_stream)) as events:
+            async with aclosing(self._events_for_response(ctx)) as events:
                 async for event in events:
                     self.model_response.workspace_ref = ctx.deps.workspace_ref
                     yield event
@@ -5983,6 +5876,150 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             self._stream_error = e
             ctx.deps.failed_tool_nodes[id(self)] = self
             raise
+
+    async def _handle_response(
+        self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
+    ) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
+        """Run the response's tool calls, end the run on its output, or retry it, setting the next node."""
+        output_schema = ctx.deps.output_schema
+        if self.model_response.state == 'suspended' and output_schema.allows_pending_model_response:
+            # The provider is still working on the response, and the run was asked to end rather than wait.
+            pending = PendingModelResponse(response=self.model_response)
+            self._next_node = self._handle_final_result(ctx, result.FinalResult(cast(NodeRunEndT, pending)), [])
+            return
+        if self.model_response.state == 'suspended':
+            # A suspended turn is not a completed response to handle: its partial parts could
+            # match an output schema and end the run on mid-turn output while the provider's
+            # server-side job keeps running. This is reachable when a consumer detaches a
+            # streamed background run under `agent.iter` and then keeps driving the graph, handing
+            # this node the suspended response. Symmetric with `UserPromptNode`'s suspended guard.
+            raise exceptions.UserError(
+                'Cannot handle a suspended model response as a completed turn. '
+                'Resume it by running the agent with this message history and no new prompt.'
+            )
+
+        if _has_no_actionable_output(self.model_response):
+            try:
+                end = await self._end_without_output(ctx)
+            except ToolRetryError as e:
+                yield self._reject_response(ctx, e)
+                ctx.state.consume_output_retry(ctx.deps.max_output_retries, error=e, feedback=e.tool_retry)
+                self._next_node = ModelRequestNode[DepsT, NodeRunEndT](_messages.ModelRequest(parts=[e.tool_retry]))
+                return
+            if end is not None:
+                self._next_node = end
+                return
+            # For responses with no text output, fall through to the normal retry prompt
+            # below. That prompt is built from the output schema and available tools, so it
+            # tells the model which kinds of output are actually valid (text, tool call,
+            # and/or image) rather than assuming text is always an option.
+
+        output = _gather_output(self.model_response)
+        try:
+            # We generally prioritize at least executing tool calls if they are present.
+            # This accounts for cases like Anthropic returns that might contain a text response
+            # and a tool call response, where the text response just indicates the tool call will happen.
+            # The exception is `end_strategy='early'`: if the response also carries a valid non-tool
+            # output (schema-validated text, or an image) alongside plain function tool calls, that
+            # output is already the final result, so `_handle_tool_calls` skips those tools and ends the
+            # run — matching the way `'early'` skips function tools once an output tool call succeeds.
+            # (Output tool calls and deferred tool calls are left to normal processing, so a co-emitted
+            # one still wins/surfaces rather than being preempted by the text.)
+            if output.tool_calls:
+                response_output = (output.text, output.files) if ctx.deps.end_strategy == 'early' else None
+                async with aclosing(
+                    self._handle_tool_calls(ctx, output.tool_calls, response_output=response_output)
+                ) as events:
+                    async for event in events:
+                        yield event
+                return
+            self._next_node = await self._handle_non_tool_response(ctx, text=output.text, files=output.files)
+        except ToolRetryError as e:
+            _raise_if_cut_off_output(
+                self.model_response, e, output_schema=output_schema, max_tokens=ctx.state.last_max_tokens
+            )
+            yield self._reject_response(ctx, e)
+            ctx.state.consume_output_retry(ctx.deps.max_output_retries, error=e, feedback=e.tool_retry)
+            self._next_node = ModelRequestNode[DepsT, NodeRunEndT](_messages.ModelRequest(parts=[e.tool_retry]))
+
+    async def _end_without_output(
+        self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
+    ) -> End[result.FinalResult[NodeRunEndT]] | None:
+        """End the run on a response with no actionable output, if the output type allows `None`.
+
+        Returns `None` when the response is to be retried instead. Raises when the response can't be retried, and
+        `ToolRetryError` when a `None` output hook or validator asks for a retry.
+        """
+        # Don't retry if the token limit was exceeded, possibly during thinking.
+        if self.model_response.finish_reason == 'length':
+            raise exceptions.OutputTokenLimitExceeded(
+                f'Model token limit ({ctx.state.last_max_tokens or "provider default"}) exceeded before any response was generated. Increase the `max_tokens` model setting, or simplify the prompt to result in a shorter response that will fit within the limit.'
+            )
+
+        # A refusal can arrive after the model has already emitted thinking (e.g. Anthropic's
+        # `stop_reason: 'refusal'`), so a thinking-only response is filtered too. Re-prompting it
+        # would only repeat the refused request.
+        if self.model_response.finish_reason == 'content_filter':
+            body = _messages.ModelMessagesTypeAdapter.dump_json([self.model_response]).decode()
+            message = _content_filter.content_filter_message(self.model_response.provider_details)
+            raise exceptions.ContentFilterError(message, body=body)
+
+        # If the output type allows `None`, a response with no text output is a valid result:
+        # it signals that the model has nothing to say. Some models emit only thinking after
+        # completing the task via a tool call, and forcing a retry just makes them produce
+        # unnecessary follow-up text.
+        output_schema = ctx.deps.output_schema
+        if not output_schema.allows_none:
+            return None
+        run_context = _build_output_run_context(ctx)
+        result_data = await _output.run_none_process_hooks(
+            capability=ctx.deps.root_capability,
+            run_context=run_context,
+            schema=output_schema,
+            output_validators=ctx.deps.output_validators,
+        )
+        return self._handle_final_result(ctx, result.FinalResult(cast(NodeRunEndT, result_data)), [])
+
+    async def _handle_non_tool_response(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        *,
+        text: str,
+        files: list[_messages.BinaryContent],
+    ) -> ModelRequestNode[DepsT, NodeRunEndT] | End[result.FinalResult[NodeRunEndT]]:
+        """End the run on the output of a response without tool calls: an image, then text.
+
+        Raises `ToolRetryError` when that output is rejected, or when the response carries neither, with feedback
+        naming the kinds of output the model can give.
+        """
+        output_schema = ctx.deps.output_schema
+        alternatives: list[str] = []
+        if output_schema.toolset:
+            alternatives.append(_messages._NO_OUTPUT_USE_OUTPUT_TOOL)  # pyright: ignore[reportPrivateUsage]
+        elif ctx.deps.tool_manager.tools is None or ctx.deps.tool_manager.tools:
+            # tools is None when the tool manager is unprepared (e.g. UserPromptNode
+            # skips to CallToolsNode, bypassing for_run_step); in that case we
+            # default to suggesting tools to be safe
+            alternatives.append(_messages._NO_OUTPUT_CALL_A_TOOL)  # pyright: ignore[reportPrivateUsage]
+
+        if output_schema.allows_image:
+            if image := next((file for file in files if isinstance(file, _messages.BinaryImage)), None):
+                return await self._handle_image_response(ctx, image)
+            alternatives.append(_messages._NO_OUTPUT_RETURN_IMAGE)  # pyright: ignore[reportPrivateUsage]
+
+        if text_processor := output_schema.text_processor:
+            if text:
+                return await self._handle_text_response(ctx, text, text_processor)
+            alternatives.insert(0, _messages._NO_OUTPUT_RETURN_TEXT)  # pyright: ignore[reportPrivateUsage]
+
+        # handle responses with only parts that don't constitute output.
+        # This can happen with models that support thinking mode when they don't provide
+        # actionable output alongside their thinking content. so we tell the model to try again.
+        m = _messages.RetryFeedbackPart(
+            content=_messages._no_output_feedback_text(alternatives),  # pyright: ignore[reportPrivateUsage]
+            retry=_messages.RetryInfo(cause='no_output'),
+        )
+        raise ToolRetryError(m)
 
     def _reject_response(
         self,
@@ -6001,17 +6038,15 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
         return _rejected_response_event(ctx, self.model_response, feedback, attempt=self._attempt)
 
     def _events_for_response(
-        self,
-        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
-        handle_response: Callable[[], AsyncGenerator[_messages.AgentStreamEvent, None]],
+        self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     ) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
         """Handle the response, unless output was submitted outside a tool call, which ends the run instead.
 
-        A suspended response is always left to `handle_response`, which ends the run on it or refuses it.
+        A suspended response is always left to `_handle_response`, which ends the run on it or refuses it.
         """
         submission = ctx.deps.run_submission
         if self.model_response.state == 'suspended' or submission is None or submission.status != 'accepted':
-            return handle_response()
+            return self._handle_response(ctx)
         return self._end_with_run_submission(ctx, submission.output)
 
     async def _end_with_run_submission(
