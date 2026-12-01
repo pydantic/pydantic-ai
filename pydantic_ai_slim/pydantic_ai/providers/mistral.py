@@ -61,7 +61,7 @@ _LARGE_4_MODELS = frozenset({'mistral-large-4', 'mistral-large-4-0', 'mistral-la
 _LARGE_4_REASONING_EFFORTS: frozenset[MistralReasoningEffort] = frozenset({'low', 'medium', 'high'})
 
 # GLM-5.3 accepts `'low'`, `'high'` and `'max'` and rejects `'none'`, so like Large 4 it can't turn reasoning off.
-# `mistralai` leaves `'max'` out of the request, so the set leaves it out too and `'max'` gets `'high'`.
+# `mistralai` before 3.5 leaves `'max'` out of the request, so the set leaves it out too and `'max'` gets `'high'`.
 # `zai-glm-5`, `zai-glm-latest` and `glm-5-latest` alias `zai-glm-5-3`: verified live 2026-12-01, `'low'` cuts
 # their reasoning and `'none'` is rejected. GLM-5.2 (`glm-5-2`, `zai-glm-5-2`) is unverified, so it is left out.
 # See https://docs.mistral.ai/capabilities/reasoning/.

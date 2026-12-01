@@ -700,7 +700,7 @@ class MistralModel(Model[Mistral]):
     ) -> MistralReasoningEffort | MistralUnset:
         """Map the unified `thinking` setting to Mistral's `reasoning_effort`.
 
-        A model whose profile sets `mistral_reasoning_efforts` (Mistral Large 4) gets the closest effort it
+        A model whose profile sets `mistral_reasoning_efforts` (such as Mistral Large 4) gets the closest effort it
         accepts. Otherwise, a model with adjustable reasoning gets `'high'` or `'none'`, and a model that always
         reasons with no effort to set (the dated `magistral` ids) receives nothing, not even for `thinking=False`.
         """
