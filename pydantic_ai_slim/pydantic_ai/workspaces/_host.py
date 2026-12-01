@@ -3,11 +3,13 @@
 from __future__ import annotations as _annotations
 
 import asyncio
+import errno
 import os
 import shutil
 import stat as stat_module
+import uuid
 from collections.abc import AsyncGenerator, Awaitable, Mapping, Sequence
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from importlib.metadata import version
 from pathlib import Path
@@ -22,7 +24,9 @@ from .protocol import (
     CommandResult,
     FileEntry,
     SupportsCommands,
+    SupportsCopy,
     SupportsFilesystem,
+    SupportsMove,
     SupportsRealpath,
     WorkspaceBackend,
     WorkspaceCommand,
@@ -137,7 +141,9 @@ class _FileLock:
     users: int = 0
 
 
-class HostWorkspaceBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem, SupportsRealpath):
+class HostWorkspaceBackend(
+    WorkspaceBackend, SupportsCommands, SupportsFilesystem, SupportsRealpath, SupportsMove, SupportsCopy
+):
     """What `LocalWorkspaceBackend` and `WindowsWorkspaceBackend` share: subprocesses and files on this machine.
 
     Subclasses start a command and stop its process tree the platform's way.
@@ -199,23 +205,28 @@ class HostWorkspaceBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyste
         return target
 
     @asynccontextmanager
-    async def _file_lock(self, path: str) -> AsyncGenerator[None]:
-        """Serialize this backend's reads and writes of one file.
+    async def _file_lock(self, *paths: str) -> AsyncGenerator[None]:
+        """Serialize this backend's reads and writes of the files at `paths`.
 
         A write truncates in place from a worker thread, so parallel tool calls on the same file
         would otherwise interleave into mixed content or read a partial file. Keyed by the real
         path so aliases share a lock; an entry lives only while someone holds or waits on it.
+        Several files are locked in order of their keys, so two calls on the same files can't deadlock.
         """
-        key = await run_in_executor(os.path.realpath, path)
-        entry = self._file_locks.setdefault(key, _FileLock())
-        entry.users += 1
+        keys = sorted({await run_in_executor(os.path.realpath, path) for path in paths})
+        entries = [self._file_locks.setdefault(key, _FileLock()) for key in keys]
+        for entry in entries:
+            entry.users += 1
         try:
-            async with entry.lock:
+            async with AsyncExitStack() as stack:
+                for entry in entries:
+                    await stack.enter_async_context(entry.lock)
                 yield
         finally:
-            entry.users -= 1
-            if not entry.users:
-                del self._file_locks[key]
+            for key, entry in zip(keys, entries):
+                entry.users -= 1
+                if not entry.users:
+                    del self._file_locks[key]
 
     # File operations run in a thread: filesystem calls block, and must not stall the event loop.
 
@@ -248,11 +259,7 @@ class HostWorkspaceBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyste
         def write() -> None:
             target = self._path(path)
             self._ensure_alive()
-            try:
-                target.parent.mkdir(parents=True, exist_ok=True)
-            except FileExistsError as error:
-                # Only the parent itself existing as a file gets here; deeper ones raise `NotADirectoryError`.
-                raise NotADirectoryError(path) from error
+            self._make_parents(target, path)
             with suppress(FileNotFoundError):
                 # Opening a FIFO or device for writing would block or write somewhere unexpected.
                 mode = target.stat().st_mode
@@ -262,6 +269,14 @@ class HostWorkspaceBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyste
 
         async with self._file_lock(path):
             await run_in_executor(write)
+
+    @staticmethod
+    def _make_parents(target: Path, path: str) -> None:
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        except FileExistsError as error:
+            # Only the parent itself existing as a file gets here; deeper ones raise `NotADirectoryError`.
+            raise NotADirectoryError(path) from error
 
     async def stat(self, path: str) -> FileEntry:
         def stat() -> FileEntry:
@@ -321,6 +336,52 @@ class HostWorkspaceBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyste
                 target.unlink()  # files and symlinks (even to directories) unlink
 
         await run_in_executor(remove)
+
+    async def move(self, src: str, dst: str) -> None:
+        """Move with `os.replace`, which is atomic within one filesystem, or else `shutil.move`, which copies and removes."""
+
+        def move() -> None:
+            source, destination = self._path(src), self._path(dst)
+            self._ensure_alive()
+            self._make_parents(destination, dst)
+            try:
+                os.replace(source, destination)
+            except OSError as error:
+                if error.errno != errno.EXDEV:
+                    raise
+                shutil.move(source, destination)
+
+        async with self._file_lock(src, dst):
+            await run_in_executor(move)
+
+    async def copy(self, src: str, dst: str) -> None:
+        """Copy beside `dst` with `shutil.copy2` or `shutil.copytree`, then `os.replace` the copy into place.
+
+        `dst` changes at once, and symlinks are copied as symlinks.
+        """
+
+        def copy() -> None:
+            source, destination = self._path(src), self._path(dst)
+            self._ensure_alive()
+            self._make_parents(destination, dst)
+            temporary = destination.with_name(f'.pydantic-ai-{uuid.uuid4().hex}.tmp')
+            try:
+                if source.is_symlink():
+                    temporary.symlink_to(os.readlink(source))
+                elif source.is_dir():
+                    shutil.copytree(source, temporary, symlinks=True)
+                else:
+                    shutil.copy2(source, temporary)
+                os.replace(temporary, destination)
+            except BaseException:
+                if temporary.is_dir() and not temporary.is_symlink():
+                    shutil.rmtree(temporary, ignore_errors=True)
+                else:
+                    temporary.unlink(missing_ok=True)
+                raise
+
+        async with self._file_lock(src, dst):
+            await run_in_executor(copy)
 
     async def exists(self, path: str) -> bool:
         def check() -> bool:

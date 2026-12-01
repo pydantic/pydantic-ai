@@ -61,6 +61,12 @@ workspace access for a run on purpose, pass `workspace=UnavailableWorkspace(reas
 `run(..., cwd=path)` starts one command in another existing directory (relative to the working directory)
 on any backend, by changing into it through `sh`; a missing one raises `FileNotFoundError`.
 
+`move(src, dst)` and `copy(src, dst)` take `dst` as the new path (never a directory to put `src` in), replace a file
+there and raise `IsADirectoryError` for a directory there. They use the backend's optional `SupportsMove` /
+`SupportsCopy` (the local backend's `os.replace` is atomic within one filesystem, and its copy is renamed into place),
+else `mv`/`cp` in its shell, else read/write/remove, which isn't atomic. A `WrapperWorkspace` subclass that overrides
+`read_bytes`, `write_bytes`, `make_dir` or `remove` gets `move` and `copy` built from those overrides, so its policy holds.
+
 Pydantic AI Harness's `ComputerUse` gives the model a `computer` tool that drives the screen of the run's workspace.
 The workspace's backend must have a screen, as the harness's sandbox desktops do. The protocols a screen implements
 are in `pydantic_ai_harness.computer_use`. `LocalWorkspace` has no screen.

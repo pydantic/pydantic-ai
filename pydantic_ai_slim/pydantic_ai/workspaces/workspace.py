@@ -8,7 +8,8 @@ import posixpath
 import shlex
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import Protocol, cast
+from contextlib import suppress
+from typing import Literal, Protocol, cast
 
 import anyio
 from typing_extensions import get_protocol_members
@@ -21,7 +22,9 @@ from .protocol import (
     CommandResult,
     FileEntry,
     SupportsCommands,
+    SupportsCopy,
     SupportsFilesystem,
+    SupportsMove,
     SupportsPlatform,
     SupportsRealpath,
     SupportsRunInDirectory,
@@ -139,6 +142,9 @@ class _ShellFilesystem(SupportsFilesystem):
     This is the portability floor for command-capable workspaces. Backends should implement
     `SupportsFilesystem` when their provider has a native API: native calls avoid the shell's
     utility assumptions and the base64 transfer overhead used here to preserve arbitrary bytes.
+
+    It also moves and copies, which `Workspace.move` and `Workspace.copy` use for a backend with commands but
+    no `SupportsMove` or `SupportsCopy`.
 
     It needs a POSIX `sh` with `test` and `printf`, plus `base64`, `cp`, `dd`, `mv`, `rm`, `mkdir`,
     `find` and `wc`, and `readlink` for `realpath`. A path under a directory the command cannot search reads as missing:
@@ -343,6 +349,40 @@ class _ShellFilesystem(SupportsFilesystem):
             f'(test -e {quoted_path} || test -L {quoted_path}) && rm -rf {quoted_path}', shell=True
         )
         await self._raise_for_error(result, path, missing=True)
+
+    async def move(self, src: str, dst: str) -> None:
+        # `mv` renames within one filesystem, which is atomic; `Workspace.move` has checked that `dst` is no
+        # directory, so `mv` never moves into one.
+        quoted_source = shlex.quote(src)
+        result = await self._backend.run(
+            f'(test -e {quoted_source} || test -L {quoted_source}) && '
+            f'mkdir -p {shlex.quote(posixpath.dirname(dst))} && mv -f -- {quoted_source} {shlex.quote(dst)}',
+            shell=True,
+        )
+        await self._raise_for_error(result, src, missing=True)
+
+    async def copy(self, src: str, dst: str) -> None:
+        # Copy beside the target, then rename the copy into place, so `dst` changes at once.
+        quoted_source = shlex.quote(src)
+        parent = posixpath.dirname(dst)
+        quoted_temporary = shlex.quote(posixpath.join(parent, f'.pydantic-ai-{uuid.uuid4().hex}.tmp'))
+        try:
+            result = await self._backend.run(
+                f'(test -e {quoted_source} || test -L {quoted_source}) && mkdir -p {shlex.quote(parent)} && '
+                f'{{ cp -R -- {quoted_source} {quoted_temporary} && mv -f -- {quoted_temporary} {shlex.quote(dst)}; '
+                f'status=$?; rm -rf -- {quoted_temporary}; exit $status; }}',
+                shell=True,
+            )
+        except BaseException:
+            # The command removes its copy when it fails; an interrupted one may not have. As in
+            # `write_bytes`, shield only this bounded removal.
+            with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True):
+                try:
+                    await self._backend.run(f'rm -rf -- {quoted_temporary}', shell=True)
+                except Exception:
+                    pass
+            raise
+        await self._raise_for_error(result, src, missing=True)
 
     async def exists(self, path: str) -> bool:
         result = await self._backend.run(f'test -e {shlex.quote(path)}', shell=True)
@@ -703,6 +743,112 @@ class Workspace(WorkspaceBackend):
         """Remove a file, or a directory and its contents."""
         await self._filesystem.remove(await self.resolve(path))
 
+    async def move(self, src: str, dst: str) -> None:
+        """Move or rename a file or directory to `dst`, replacing a file there.
+
+        `dst` is the new path, never a directory to move into: a directory there raises `IsADirectoryError`, and a
+        file there when `src` is a directory raises `NotADirectoryError`. Missing parents of `dst` are created. A
+        missing `src` raises `FileNotFoundError`. Moving the working directory or one of its ancestors, or moving a
+        directory into itself, raises `ValueError`.
+
+        Uses the backend's [`SupportsMove`][pydantic_ai.workspaces.SupportsMove], else `mv` in its shell.
+        `LocalWorkspaceBackend` uses `os.replace`, and both it and `mv` rename atomically within one filesystem.
+        Without either, it copies through the file methods, as [`copy`][pydantic_ai.workspaces.Workspace.copy]
+        does, and then removes `src`, which is not atomic.
+        """
+        source, destination = await self.resolve(src), await self.resolve(dst)
+        backend = self._backend
+        if isinstance(backend, Workspace) and not self._transfers_through_file_methods():
+            # The wrapped workspace checks the paths, and the policies of the wrappers inside it apply.
+            return await backend.move(source, destination)
+        source_is_dir = await self._check_transfer(source, destination, 'move')
+        native = None if isinstance(backend, Workspace) else backend
+        if isinstance(native, SupportsMove):
+            await native.move(source, destination)
+        elif isinstance(native, SupportsCommands):
+            await _ShellFilesystem(native).move(source, destination)
+        else:
+            await self._copy_through_file_methods(source, destination, is_dir=source_is_dir, mover=None)
+            await self.remove(source)
+
+    async def copy(self, src: str, dst: str) -> None:
+        """Copy a file, or a directory tree, to `dst`, replacing a file there.
+
+        `dst` and the errors are as for [`move`][pydantic_ai.workspaces.Workspace.move]: copying the working
+        directory or one of its ancestors, or copying a directory into itself, raises `ValueError`.
+
+        Uses the backend's [`SupportsCopy`][pydantic_ai.workspaces.SupportsCopy], else `cp` in its shell.
+        `LocalWorkspaceBackend` and the shell copy beside `dst` and rename the copy into place, so `dst` changes
+        at once. Without either, it reads each file and writes it to its new path, making directories with
+        `make_dir`. If the backend has [`SupportsMove`][pydantic_ai.workspaces.SupportsMove], each file is written
+        beside its new path and moved into place, so no file is seen half-written.
+        """
+        source, destination = await self.resolve(src), await self.resolve(dst)
+        backend = self._backend
+        if isinstance(backend, Workspace) and not self._transfers_through_file_methods():
+            # The wrapped workspace checks the paths, and the policies of the wrappers inside it apply.
+            return await backend.copy(source, destination)
+        source_is_dir = await self._check_transfer(source, destination, 'copy')
+        native = None if isinstance(backend, Workspace) else backend
+        if isinstance(native, SupportsCopy):
+            await native.copy(source, destination)
+        elif isinstance(native, SupportsCommands):
+            await _ShellFilesystem(native).copy(source, destination)
+        else:
+            mover = native if isinstance(native, SupportsMove) else None
+            await self._copy_through_file_methods(source, destination, is_dir=source_is_dir, mover=mover)
+
+    def _transfers_through_file_methods(self) -> bool:
+        """Whether `move` and `copy` must use this workspace's own file methods rather than its backend's."""
+        return False
+
+    async def _check_transfer(self, source: str, destination: str, verb: Literal['move', 'copy']) -> bool:
+        """Refuse a move or copy that `move` and `copy` document as an error; return whether `source` is a directory."""
+        paths = self.paths
+        # Resolve the parents, not the entries, as `remove` does: a symlink is moved or copied as itself.
+        real_source = paths.join(await self.realpath(paths.dirname(source)), paths.basename(source))
+        real_destination = paths.join(await self.realpath(paths.dirname(destination)), paths.basename(destination))
+        if is_within(await self.working_dir(), real_source, sep=paths.sep):
+            raise ValueError(f'cannot {verb} the workspace root or its ancestor')
+        if is_within(real_destination, real_source, sep=paths.sep):
+            raise ValueError(f'cannot {verb} {source!r} onto or into itself')
+        source_is_dir = (await self.stat(source)).is_dir
+        try:
+            destination_is_dir = (await self.stat(destination)).is_dir
+        except FileNotFoundError:
+            return source_is_dir
+        if destination_is_dir:
+            raise IsADirectoryError(destination)
+        if source_is_dir:
+            raise NotADirectoryError(destination)
+        return source_is_dir
+
+    async def _copy_through_file_methods(
+        self, source: str, destination: str, *, is_dir: bool, mover: SupportsMove | None
+    ) -> None:
+        """Copy with this workspace's file methods, moving each file into place with `mover` when there is one."""
+        paths = self.paths
+        if is_dir:
+            await self.make_dir(destination)
+            for entry in await self.list_dir(source):
+                await self._copy_through_file_methods(
+                    entry.path, paths.join(destination, entry.name), is_dir=entry.is_dir, mover=mover
+                )
+            return
+        data = await self.read_bytes(source)
+        if mover is None:
+            await self.write_bytes(destination, data)
+            return
+        temporary = paths.join(paths.dirname(destination), f'.pydantic-ai-{uuid.uuid4().hex}.tmp')
+        try:
+            await self.write_bytes(temporary, data)
+            await mover.move(temporary, destination)
+        except BaseException:
+            # Shield only this bounded removal of the partial copy, as the shell filesystem does.
+            with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True), suppress(Exception):
+                await self.remove(temporary)
+            raise
+
     async def exists(self, path: str) -> bool:
         """Whether a file or directory exists at the path."""
         return await self._filesystem.exists(await self.resolve(path))
@@ -740,7 +886,13 @@ class Workspace(WorkspaceBackend):
 
 
 class WrapperWorkspace(Workspace):
-    """A workspace facade that composes another workspace."""
+    """A workspace facade that composes another workspace.
+
+    Override the operations to change, and the rest reach the wrapped workspace. A subclass that overrides
+    `read_bytes`, `write_bytes`, `make_dir` or `remove` gets whichever of `move` and `copy` it doesn't override
+    built from its own file methods, so its policy applies to them too, rather than from the wrapped workspace's
+    own, which would bypass it. Override `move` and `copy` as well to keep the backend's own, atomic ones.
+    """
 
     _backend: Workspace
 
@@ -750,6 +902,15 @@ class WrapperWorkspace(Workspace):
     @property
     def wrapped(self) -> Workspace:
         return self._backend
+
+    def _transfers_through_file_methods(self) -> bool:
+        cls = type(self)
+        return (
+            cls.read_bytes is not Workspace.read_bytes
+            or cls.write_bytes is not Workspace.write_bytes
+            or cls.make_dir is not Workspace.make_dir
+            or cls.remove is not Workspace.remove
+        )
 
 
 def workspace_layers(workspace: Workspace) -> list[type[object]]:

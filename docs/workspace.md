@@ -158,6 +158,8 @@ agent = Agent(
 - [`list_dir`][pydantic_ai.workspaces.Workspace.list_dir], [`stat`][pydantic_ai.workspaces.Workspace.stat],
   [`exists`][pydantic_ai.workspaces.Workspace.exists], [`make_dir`][pydantic_ai.workspaces.Workspace.make_dir]
   and [`remove`][pydantic_ai.workspaces.Workspace.remove] work with directories and entries.
+- [`move`][pydantic_ai.workspaces.Workspace.move] and [`copy`][pydantic_ai.workspaces.Workspace.copy] move
+  and copy files and directories, as [Moving and copying](#moving-and-copying) explains.
 
 ```python {title="file_tools.py" requires="workspace_agent.py"}
 from pydantic_ai import ModelRetry, RunContext
@@ -193,6 +195,25 @@ async def save_notes(ctx: RunContext, notes: str) -> str:
 - An environment that is gone, such as a sandbox deleted during a command, raises
   `WorkspaceUnavailableError` and ends the run. A command killed by a signal while its environment stays
   live returns its exit code instead.
+
+### Moving and copying
+
+`move(src, dst)` moves or renames a file or directory, and `copy(src, dst)` copies one, with everything in a
+directory. `dst` is the new path, not a directory to put `src` in:
+
+- A file at `dst` is replaced, and missing parent directories are created.
+- A directory at `dst` raises `IsADirectoryError`, so neither one deletes a directory.
+- A missing `src` raises `FileNotFoundError`. Moving or copying the working directory or one of its parents, or a
+  directory into itself, raises `ValueError`.
+
+How atomic they are depends on the backend:
+
+- `LocalWorkspace` renames with `os.replace`, so a move within one filesystem is atomic. It copies next to
+  `dst` and then renames the copy into place, so `dst` changes all at once.
+- A backend that runs commands but can't move or copy files itself, like most sandboxes, does the same with `mv`
+  and `cp`.
+- A backend that only has file operations copies by reading and writing each file. A move then copies and removes
+  `src`, so it isn't atomic.
 
 ## Pick up where you left off {#continuing-in-the-same-workspace}
 

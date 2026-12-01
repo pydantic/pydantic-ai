@@ -662,6 +662,42 @@ async def test_run_journals_cwd_and_checks_it_inside_the_unit(tmp_path: Path) ->
     assert JSON_CODEC.load(WorkspaceCall, JSON_CODEC.dump(WorkspaceCall, call)) == call
 
 
+async def test_move_and_copy_are_units_that_journal_both_paths(tmp_path: Path) -> None:
+    durability = FakeDurability()
+    agent = Agent(TestModel(), name='ws', capabilities=[LocalWorkspace(tmp_path), durability])
+    workspace = (await agent.run('go')).workspace
+    (tmp_path / 'a.txt').write_text('a')
+
+    await workspace.copy('a.txt', 'b.txt')
+    await workspace.move('b.txt', 'sub/c.txt')
+    with pytest.raises(FileNotFoundError):
+        await workspace.move('missing.txt', 'x.txt')
+
+    assert sorted(path.relative_to(tmp_path).as_posix() for path in tmp_path.rglob('*')) == [
+        'a.txt',
+        'sub',
+        'sub/c.txt',
+    ]
+    assert (tmp_path / 'sub' / 'c.txt').read_text() == 'a'
+    assert _workspace_units(durability) == ['ensure', 'copy', 'move', 'move']
+    assert [(call.method, call.path, call.destination) for call in durability.calls[1:]] == [
+        ('copy', 'a.txt', 'b.txt'),
+        ('move', 'b.txt', 'sub/c.txt'),
+        ('move', 'missing.txt', 'x.txt'),
+    ]
+    call = durability.calls[-1]
+    assert JSON_CODEC.load(WorkspaceCall, JSON_CODEC.dump(WorkspaceCall, call)) == call
+
+    # Once the container has ended, both go straight to the wrapped workspace.
+    bound = FakeDurability.from_agent(agent)
+    assert bound is not None
+    bound.in_container = False
+    await workspace.copy('a.txt', 'd.txt')
+    await workspace.move('d.txt', 'e.txt')
+    assert (tmp_path / 'e.txt').read_text() == 'a'
+    assert _workspace_units(durability) == ['ensure', 'copy', 'move', 'move']
+
+
 def test_non_utf8_bytes_round_trip_through_json_and_pickle() -> None:
     raw = b'\xff\xfe\x00binary'
     call = WorkspaceCall(method='write_bytes', path='/a', data=raw)
