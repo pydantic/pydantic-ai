@@ -314,19 +314,16 @@ class _Definition(BaseModel):
     engine: _Engine
 
 
-# The distribution each module comes from that the launcher imports when `PAI_OTEL_EXPORT_PATH` or
-# `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
-_TELEMETRY_DISTRIBUTIONS = {
-    'logfire': 'logfire',
-    'opentelemetry.context': 'opentelemetry-api',
-    'opentelemetry.exporter.otlp.json.file': 'opentelemetry-exporter-otlp-json-file',
-    'opentelemetry.propagate': 'opentelemetry-api',
-    'opentelemetry.sdk.trace.export': 'opentelemetry-sdk',
-}
-
-
 def test_the_lock_pins_every_distribution_the_launcher_imports_for_telemetry() -> None:
     """A distribution the lock leaves out is not installed, so the launcher's import of it fails."""
+    # Maps each module the launcher imports on its telemetry path to its distribution.
+    distributions = {
+        'logfire': 'logfire',
+        'opentelemetry.context': 'opentelemetry-api',
+        'opentelemetry.exporter.otlp.json.file': 'opentelemetry-exporter-otlp-json-file',
+        'opentelemetry.propagate': 'opentelemetry-api',
+        'opentelemetry.sdk.trace.export': 'opentelemetry-sdk',
+    }
     _, frontmatter, _ = (ENGINE / 'pydantic.md').read_text().split('---\n', 2)
     harness_script = _Definition.model_validate(yaml.safe_load(frontmatter)).engine.behaviors.harness_script
     launcher = re.search(r'const LAUNCHER = `(.*?)`;', harness_script, re.S)
@@ -339,9 +336,9 @@ def test_the_lock_pins_every_distribution_the_launcher_imports_for_telemetry() -
     )
     imported = {alias.name for node in ast.walk(telemetry) if isinstance(node, ast.Import) for alias in node.names}
     imported |= {node.module for node in ast.walk(telemetry) if isinstance(node, ast.ImportFrom) and node.module}
-    # A new import fails here until it names its distribution above.
+    # A new import fails here until `distributions` names its distribution.
     assert {module for module in imported if module.partition('.')[0] not in sys.stdlib_module_names} == set(
-        _TELEMETRY_DISTRIBUTIONS
+        distributions
     )
     pinned = set(re.findall(r'^([a-z0-9][a-z0-9._-]*)==', (ENGINE / 'requirements.txt').read_text(), re.M))
-    assert {module: name for module, name in _TELEMETRY_DISTRIBUTIONS.items() if name not in pinned} == {}
+    assert {module: name for module, name in distributions.items() if name not in pinned} == {}
