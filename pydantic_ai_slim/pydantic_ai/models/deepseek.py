@@ -656,10 +656,12 @@ class DeepSeekChatModel(OpenAIChatModel):
 
         @override
         def _into_message_param(self) -> chat.ChatCompletionAssistantMessageParam | None:
+            if self.web_tool_steps and not self.texts and not self.tool_calls:
+                # DeepSeek rejects `null` content in a message with no tool calls, even when it has web tool calls. The
+                # text keeps the message, and the thinking after the last step with it.
+                self.texts.append('')
             message_param = super()._into_message_param()
-            if self.web_tool_steps:
-                # DeepSeek rejects a message with no content, tool calls or thinking, even when it has web tool calls.
-                message_param = message_param or chat.ChatCompletionAssistantMessageParam(role='assistant', content='')
+            if message_param is not None and self.web_tool_steps:
                 message_param['server_tool_calls'] = [  # pyright: ignore[reportGeneralTypeIssues]
                     step.model_dump(mode='json', exclude_none=True) for step in self.web_tool_steps
                 ]

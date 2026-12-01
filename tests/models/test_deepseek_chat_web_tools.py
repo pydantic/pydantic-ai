@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from typing import Any
+from typing import NotRequired, TypedDict, TypeVar
 
 import httpx2
 import pytest
@@ -48,8 +48,16 @@ pytestmark = pytest.mark.skipif(not imports_successful(), reason='OpenAI SDK req
 
 CHAT_PATH = '/chat/completions'
 
+OutputT = TypeVar('OutputT')
 
-def _recorded_steps(vcr: Cassette) -> list[dict[str, Any]]:
+
+class _RecordedStep(TypedDict):
+    index: int
+    reasoning_content: NotRequired[str]
+    calls: list[dict[str, JsonValue]]
+
+
+def _recorded_steps(vcr: Cassette) -> list[_RecordedStep]:
     """The `server_tool_calls` DeepSeek returned in the first recorded response, streamed or not."""
     content = vcr.interactions[0].response.body.content
     if isinstance(content, str):
@@ -59,7 +67,7 @@ def _recorded_steps(vcr: Cassette) -> list[dict[str, Any]]:
     return content['choices'][0]['message']['server_tool_calls']
 
 
-async def _run(agent: Agent[None, Any], prompt: str, *, stream: bool) -> tuple[ModelResponse, list[ModelMessage]]:
+async def _run(agent: Agent[None, OutputT], prompt: str, *, stream: bool) -> tuple[ModelResponse, list[ModelMessage]]:
     """The first response of a run, and the run's messages after a serialization round trip."""
     if stream:
         async with agent.run_stream(prompt) as streamed:
@@ -221,7 +229,7 @@ async def test_web_search_thinking_history(
     steps = _recorded_steps(vcr)
     assert len(steps) > 1
     *step_thinking, last_thinking = [part.content for part in response.parts if isinstance(part, ThinkingPart)]
-    assert step_thinking == [step['reasoning_content'] for step in steps]
+    assert step_thinking == [step.get('reasoning_content') for step in steps]
     calls = [part for part in response.parts if isinstance(part, NativeToolCallPart)]
     assert [part.tool_call_id for part in calls] == [call['id'] for step in steps for call in step['calls']]
     assert _part_shapes(response) == [
@@ -566,6 +574,12 @@ def _thinking(content: str) -> ThinkingPart:
             [(0, None, ['a'])],
             None,
             id='calls-only',
+        ),
+        pytest.param(
+            [_thinking('first'), *_search_parts('a', step=0), _thinking('last')],
+            [(0, 'first', ['a'])],
+            'last',
+            id='cut-off-in-thinking',
         ),
     ],
 )
