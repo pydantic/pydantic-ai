@@ -50,6 +50,7 @@ ROLES = {
     'owner': _role('admin'),
     # #15444's author holds this role.
     'custom-maintainer': _role('maintain_with_advisories', base='maintain'),
+    'custom-triager': _role('triage_with_discussions', base='triage'),
     'custom-reader': _role('read_with_discussions', base='read'),
 }
 
@@ -193,6 +194,17 @@ CASES: list[Case] = [
         issue_timeline=[*PYDANTY_TRIAGE, _event('commented', 'writer')],
     ),
     Case(id='issue-author-labeled-by-a-maintainer', closed=False, issue_timeline=[_event('labeled', 'lead')]),
+    Case(
+        id='issue-author-commented-on-by-a-custom-role-that-can-write',
+        closed=False,
+        issue_timeline=[_event('commented', 'custom-maintainer')],
+    ),
+    # Engagement needs write: a custom role that can triage counts no more than the built-in triage role.
+    Case(
+        id='issue-author-commented-on-by-a-custom-role-that-cannot-write',
+        closed=True,
+        issue_timeline=[_event('commented', 'custom-triager'), _event('labeled', 'custom-reader')],
+    ),
     Case(
         id='issue-author-whose-issue-an-admin-assigned-to-someone-else',
         closed=False,

@@ -53,13 +53,14 @@ repo_role() {
   echo "$role"
 }
 
-# Prints whether a login has triage-or-higher access to this repo (`true` or `false`), then
-# its role name, and fails like `repo_role`. `.user.permissions.triage` answers for every
-# role: a custom role's `role_name` is its own name, such as `maintain_with_advisories`
-# (#15444), which no list of role names matches, and `.permission` reports triage as `read`.
+# Prints whether a login has triage-or-higher access to this repo, then whether it has
+# write-or-higher access (`true` or `false` each), then its role name, and fails like
+# `repo_role`. `.user.permissions` answers for every role: a custom role's `role_name` is
+# its own name, such as `maintain_with_advisories` (#15444), which no list of role names
+# matches, and `.permission` reports triage as `read`.
 repo_access() {
   local access
-  access=$(gh api "repos/${REPO}/collaborators/$1/permission" --jq '"\(.user.permissions.triage) \(.role_name)"' 2>/dev/null) || return 1
+  access=$(gh api "repos/${REPO}/collaborators/$1/permission" --jq '"\(.user.permissions.triage) \(.user.permissions.push) \(.role_name)"' 2>/dev/null) || return 1
   echo "$access"
 }
 
@@ -82,7 +83,7 @@ cannot_verify() {
 if ! AUTHOR_ACCESS=$(repo_access "$PR_AUTHOR"); then
   cannot_verify "Could not read ${PR_AUTHOR}'s role on this repo"
 fi
-read -r AUTHOR_CAN_TRIAGE AUTHOR_ROLE <<< "$AUTHOR_ACCESS"
+read -r AUTHOR_CAN_TRIAGE _ AUTHOR_ROLE <<< "$AUTHOR_ACCESS"
 case "$AUTHOR_CAN_TRIAGE" in
   true)
     echo "Author ${PR_AUTHOR} has ${AUTHOR_ROLE} access to this repo; skipping checks."
@@ -150,7 +151,7 @@ for REOPEN_ACTOR in $REOPEN_ACTORS; do
   if ! REOPEN_ACCESS=$(repo_access "$REOPEN_ACTOR"); then
     cannot_verify "Could not read ${REOPEN_ACTOR}'s role on this repo"
   fi
-  read -r REOPEN_CAN_TRIAGE REOPEN_ROLE <<< "$REOPEN_ACCESS"
+  read -r REOPEN_CAN_TRIAGE _ REOPEN_ROLE <<< "$REOPEN_ACCESS"
   case "$REOPEN_CAN_TRIAGE" in
     true)
       echo "PR was previously reopened by ${REOPEN_ACTOR} (role: ${REOPEN_ROLE}); a trusted collaborator deliberately kept this PR open, skipping checks."
@@ -247,14 +248,14 @@ close_for_missing_issue() {
 # only then; otherwise filing an issue is a way past the assignment rule that needs
 # nobody's sign-off (#12483 linked #12482, which its author filed one second
 # earlier, right after this guard closed their previous PR). Engagement needs
-# write-or-higher access on this repo. Triage, which the bypasses above trust,
-# doesn't count: labeling issues is that role's routine work, not a maintainer's
-# sign-off. Bots never count either: pydanty triages every new issue, commenting,
+# write-or-higher access on this repo (see `repo_access`), custom roles included.
+# Triage, which the bypasses above trust, doesn't count: labeling issues is that
+# role's routine work, not a maintainer's sign-off. Bots never count either: pydanty triages every new issue, commenting,
 # labeling and assigning a maintainer, before any maintainer has read it. Bots are
 # skipped before the role lookup, which 404s for them. An unreadable timeline or
 # role stops the run without acting (see `cannot_verify`).
 maintainer_engaged() {
-  local timeline actor role
+  local timeline actor access can_write role
   if ! timeline=$(gh api "repos/${REPO}/issues/$1/timeline" --paginate --jq '.[] | select(.event == "commented" or .event == "labeled" or .event == "assigned") | .actor.login' 2>/dev/null); then
     cannot_verify "Could not read the timeline of issue #$1"
   fi
@@ -264,11 +265,12 @@ maintainer_engaged() {
         continue
         ;;
     esac
-    if ! role=$(repo_role "$actor"); then
+    if ! access=$(repo_access "$actor"); then
       cannot_verify "Could not read ${actor}'s role on this repo"
     fi
-    case "$role" in
-      write | maintain | admin)
+    read -r _ can_write role <<< "$access"
+    case "$can_write" in
+      true)
         echo "${actor} (role: ${role}) has engaged on issue #$1."
         return 0
         ;;
