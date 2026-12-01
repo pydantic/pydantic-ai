@@ -451,6 +451,9 @@ jobs:
         id: pyright-rs
         if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' }}
         continue-on-error: true
+        # A step that times out fails, so a stalled download hands the check to pyright like any other
+        # failure here. From 2026-11-28 to 30 this step took at most 2 s on pull requests.
+        timeout-minutes: 2
         env:
           PYRIGHT_RS_RELEASE: v1.1.414-1
           PYRIGHT_RS_SHA256: 8eacc246abfabff2bfc1d2735b756050047471b1468cb29a7ddcf42c56ae3cdc
@@ -476,6 +479,9 @@ jobs:
         id: pyright-rs-check
         if: ${{ !cancelled() && steps.pyright-rs.outputs.path != '' }}
         continue-on-error: true
+        # As above: a stall hands the check to pyright instead of failing the pull request at the job's
+        # limit. From 2026-11-28 to 30 this step took at most 58 s on pull requests.
+        timeout-minutes: 5
         env:
           PYRIGHT: ${{ steps.pyright-rs.outputs.path }}
           # A failure here only hands the check to pyright and its own budget below, so a slowdown fails
