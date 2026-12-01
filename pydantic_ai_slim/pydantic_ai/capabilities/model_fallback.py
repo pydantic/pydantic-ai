@@ -218,14 +218,15 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
                 its models and passes, after which it raises a `UserError` rather than the last error.
             initial_delay: Seconds to wait before the second pass. The wait doubles for each pass after it, up to
                 `max_delay`, and a random part of up to half of it is taken off, as
-                [`RetryOnModelErrors`][pydantic_ai.capabilities.RetryOnModelErrors] does between attempts. When a
-                model in the pass that failed asked to wait longer in its error's
+                [`RetryOnModelErrors`][pydantic_ai.capabilities.RetryOnModelErrors] does between attempts. When a model
+                in the pass that failed asked to wait longer in its error's
                 [`retry_after`][pydantic_ai.exceptions.ModelAPIError.retry_after], the shortest such wait is used
-                instead, so the model that recovers first is tried again as soon as it can. A `retry_after` above
-                `max_delay` is left out, as that model can't recover in time, and no pass is started when every
-                model that may recover asked for more than `max_delay`, or when the wait would end after the run's
-                [deadline][pydantic_ai.tools.RunContext.deadline]. The wait goes through the agent's sleep, which a
-                durable execution engine replaces with a durable timer.
+                instead, so the model that recovers first is tried again as soon as it can. When a model in that pass
+                failed without a `retry_after`, the backoff alone is waited, as it may have recovered by then. A
+                `retry_after` above `max_delay` is left out, as that model can't recover in time, and no pass is started
+                when every model that may recover asked for more than `max_delay`, or when the wait would end after the
+                run's [deadline][pydantic_ai.tools.RunContext.deadline]. The wait goes through the agent's sleep, which
+                a durable execution engine replaces with a durable timer.
             max_delay: The longest wait before a pass, in seconds. As for `RetryOnModelErrors`, a model whose
                 `retry_after` is longer isn't waited for.
         """
@@ -487,8 +488,10 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
 
         A `retry_after` above `max_delay` is left out, as `RetryOnModelErrors` doesn't retry such an error either: that
         model can't recover in time, but another one in the pass may. The pass waits for the shortest of the rest, so
-        the model that recovers first is tried again as soon as it can, and for no less than the backoff. When every
-        transient error asked for more than `max_delay`, or the run would time out first, there is no next pass.
+        the model that recovers first is tried again as soon as it can, and for no less than the backoff. A transient
+        error without a `retry_after` may have recovered by the end of the backoff, so then the backoff alone is waited.
+        When every transient error asked for more than `max_delay`, or the run would time out first, there is no next
+        pass.
         """
         retry_afters: list[float | None] = [
             error.retry_after if isinstance(error, ModelAPIError) else None
@@ -501,7 +504,8 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
         delay = jittered_backoff(
             ctx, self._pass, initial_delay=self.initial_delay, max_delay=self.max_delay, key=f'pass:{self._pass}'
         )
-        if given := [retry_after for retry_after in in_time if retry_after is not None]:
+        given = [retry_after for retry_after in in_time if retry_after is not None]
+        if given and len(given) == len(in_time):
             delay = max(delay, min(given))
         if (remaining := ctx.remaining_time()) is not None and delay >= remaining:
             return None

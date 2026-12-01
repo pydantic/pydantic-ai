@@ -4012,6 +4012,18 @@ async def test_a_pass_waits_for_the_shortest_retry_after_of_the_pass_before():
     assert delays == [3]
 
 
+async def test_a_pass_waits_only_the_backoff_when_a_model_gave_no_retry_after():
+    """A model that failed without a `retry_after` may recover by the end of the backoff, so another's hint isn't waited."""
+    calls: list[str] = []
+    agent = Agent(
+        _fails_then_answers('a', 1, calls),
+        capabilities=[ModelFallback(_fails_then_answers('b', 1, calls, retry_after=7), passes=2, initial_delay=0)],
+    )
+    async with _recorded_sleeps() as delays:
+        assert (await agent.run('x')).output == 'a answered'
+    assert delays == [0]
+
+
 async def test_a_retry_after_above_max_delay_is_not_waited_for():
     """As `RetryOnModelErrors` doesn't retry it, a model asking for more than `max_delay` doesn't set the pass's wait."""
     calls: list[str] = []
