@@ -31,7 +31,7 @@ also run the agent on
 ```mermaid
 flowchart TB
     accTitle: Step Persistence: save a run so you can continue or fork it later
-    accDescr: An agent run goes through StepPersistence hooks, which write RunRecord, StepEvent, tool-effect, and complete snapshot records to a StepStore. If the worker crashes mid-tool-call, the started tool effect stays unresolved in the store. Later, your code calls list_runs and continue_run or fork_run to load the latest complete snapshot from the StepStore and start a new Agent.run with message_history.
+    accDescr: An agent run goes through StepPersistence hooks, which write RunRecord, StepEvent, tool-effect, and complete snapshot records to a StepStore. If the worker crashes mid-tool-call, the in-flight tool effect stays started. Later, your code calls list_runs and continue_run or fork_run to load the latest complete snapshot from the StepStore and start a new Agent.run with message_history.
     run(["Agent.run"])
     hooks["StepPersistence hooks<br/>RunRecord, StepEvents,<br/>tool effects, snapshots"]:::capability
     store[("StepStore<br/>runs, events,<br/>snapshots, tool effects")]:::external
@@ -41,7 +41,7 @@ flowchart TB
     run --> hooks
     hooks -->|"record each step"| store
     hooks -.-x|"mid-tool crash"| crash
-    store -->|"latest complete snapshot"| recover
+    store -->|"later: latest complete snapshot"| recover
     recover --> next
     classDef capability stroke:#E520E9,stroke-width:2px
     classDef external stroke:#0E9C86,stroke-width:2px
@@ -444,6 +444,8 @@ On its first write, `MongoStepStore` creates the indexes its collections need
   `(run_id, tool_call_id)` pairs.
 - Building indexes on populated collections adds latency and I/O on that first
   call.
+- `RunRecord.metadata` and `StepEvent.metadata` keys containing `.` or starting
+  with `$` require MongoDB 5.0 or later.
 
 Install MongoDB support:
 
@@ -472,6 +474,8 @@ pointing the store at an existing database:
   `SELECT` and `INSERT` on `{table}_media` unless you pass `media_store=None`. A
   role without `CREATE` on a database missing a table fails on the first
   operation, not at construction.
+- Processes starting together serialize schema creation rather than colliding in
+  the catalog.
 - `table` must match `[a-z_][a-z0-9_]*` and be at most 40 characters (lowercase
   only, since PostgreSQL folds unquoted identifiers). Anything else raises
   `ValueError` at construction.
@@ -716,50 +720,64 @@ async def move_heads(
 
 `pydantic_ai_harness.step_persistence.conversations` provides
 `SqliteSessionStore`, `ConversationSummary`, and `SavedConversation`, the
-local session store behind Pax's resume browser: alongside messages it keeps
-workspace, title, naming, and busy-process metadata. It was previously called
-`SqliteConversationStore` before the
-[conversation stores](../conversation_store/) took that name; the old name still
-imports with a `HarnessDeprecationWarning`. For conversations in an application,
-use core's `ConversationStore`; to copy heads already saved here, see
-[Moving sessions to a `ConversationStore`](#moving-sessions-to-a-conversationstore).
+local session store behind Pax's resume browser: alongside the messages it
+keeps Pax's workspace, title, naming, and busy-process metadata. It was
+called `SqliteConversationStore` before the [conversation
+stores](../conversation_store/) took that name; the old name still imports from
+this module, with a `HarnessDeprecationWarning`. For conversations in an
+application, use core's `ConversationStore`; to copy heads already saved here,
+see [Moving sessions to a `ConversationStore`](#moving-sessions-to-a-conversationstore).
 A conversation head is separate from run checkpoints: it includes accepted
-prompts and between-run edits such as compaction, so do not rebuild it by
+prompts and between-run edits such as compaction, so don't rebuild it by
 concatenating overlapping run snapshots.
 
 `save(summary=..., messages=...)` checks the content revision and returns the
-committed summary; a stale writer or deleted session raises `SessionConflict`.
-`get(conversation_id=...)` restores messages through the step-snapshot media
-format. `listing(query=..., limit=..., offset=...)` returns summaries without
-loading messages, searching user and assistant text (including text in
-multimodal prompts) and metadata case-insensitively without indexing tool
-output, reasoning, or discarded pre-compaction history; unknown metadata schema
-versions are rejected. `ConversationSummary.checkout` can store a `GitCheckout`
-(repository, name, checkout root, branch), and `ConversationSummary.created_at`
-is set on first save so `listing(order_by='created_at')` pages stably
-(conversations saved before the field existed read `None` until their next save
-sets it to the previous `updated_at`).
+committed summary; a stale writer or deleted session raises
+`SessionConflict`. `get(conversation_id=...)` restores messages through the
+step-snapshot media format. `listing(query=..., limit=..., offset=...)` returns
+summaries without loading messages. Search case-folds (Unicode) over saved user
+and assistant text, including text in multimodal prompts, and metadata, but not
+tool output, reasoning, or discarded pre-compaction history. Unknown metadata
+schema versions are rejected. `ConversationSummary.checkout` may hold the
+workspace's `GitCheckout` (repository, name, checkout root, branch), saved as
+given, so a browser can group the conversation by repository after the folder is
+removed.
 
-`name(source=..., title=..., ...)` cannot overwrite a newer content revision,
-newer name, or manual title, and leaves the activity timestamp alone.
-`delete(source=...)` atomically removes the conversation and its run records
-from the same SQLite database while keeping shared media; it is not secure
-erasure. A live local PID marks an unfinished conversation busy; this is not a
-distributed lease, so do not share the database between hosts.
+`ConversationSummary.created_at` is set on first save and kept after, so
+`listing(order_by='created_at')` pages stably and reusing an old conversation
+doesn't move it to the first page. Conversations saved before the field existed
+read `None` until their next save sets it to the previous `updated_at`.
+
+Naming has its own metadata version: `name(source=..., title=..., ...)` cannot
+overwrite a newer content revision, newer name, or manual title, and leaves the
+activity timestamp alone. `delete(source=...)` atomically removes the
+conversation and its run records from the same SQLite database, keeping shared
+media; it is not secure erasure. A live local PID marks an unfinished
+conversation busy. This is not a distributed lease: don't share the database
+between hosts. On Linux, a process started after the last save means the PID was
+reused, so the conversation is not busy; elsewhere PID reuse is conservatively
+treated as busy.
 
 `set_archived(conversation_id=..., archived=...)` sets or clears
-`ConversationSummary.archived_at` without modifying messages or activity
-timestamps; saving new content unarchives, and `listing(archived=...)` filters
-archived sessions. `ConversationSummary.forked_from` records a source
-conversation ID when copying a conversation and can be filtered with
-`listing(forked_from=...)`. The database is created owner-only where supported,
-is not encrypted, and has no automatic TTL or media garbage collection.
+`ConversationSummary.archived_at`, a metadata-only change that keeps messages,
+content revision, and activity timestamp, and deletes nothing. Saving new
+content unarchives. `listing(archived=False)` excludes archived conversations,
+`archived=True` lists only them, and the default `None` lists both.
+
+An application that copies a conversation may set
+`ConversationSummary.forked_from` to the source conversation's `id` (not a
+message); later saves keep it, and the application decides which copies record
+it. `listing(forked_from=...)` filters by it.
+
+The database is created owner-only where supported and is not encrypted. There
+is no automatic conversation TTL or media garbage collection.
 
 `pydantic_ai_harness.step_persistence.naming` is deprecated and emits
-`HarnessDeprecationWarning` on import; copy what you use before it is removed.
-Until then, join the `SessionNamer` worker before closing its model clients or
-storage, and note that failed or timed-out naming requests may still incur
-provider usage.
+`HarnessDeprecationWarning` on import; Pax now has its own copy, and the
+conversation store is unaffected. Copy what you use before the module is removed
+in a future release. Until then, `SessionNamer` users must join the worker
+before closing its model clients or storage; failed or timed-out naming requests
+may still incur provider usage.
 
 ## Earlier checkpoints and notifications
 
