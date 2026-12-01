@@ -6,6 +6,7 @@ Split out of `test_capabilities.py` per #7304.
 from __future__ import annotations
 
 import re
+import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -38,6 +39,7 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.capabilities._native_resolution import resolve_native_tool
 from pydantic_ai.capabilities.abstract import AbstractCapability
 from pydantic_ai.capabilities.combined import CombinedCapability
+from pydantic_ai.common_tools.web_fetch import web_fetch_tool
 from pydantic_ai.exceptions import (
     ModelRetry,
     UnexpectedModelBehavior,
@@ -76,7 +78,7 @@ from pydantic_ai.native_tools import (
 )
 from pydantic_ai.output import ToolOutput
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.tools import DeferredToolResults, ToolDefinition
+from pydantic_ai.tools import DeferredToolResults, Tool, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, PrefixedToolset
 from pydantic_ai.usage import RequestUsage, UsageLimits
 
@@ -644,6 +646,309 @@ class TestWebFetchCapability:
         assert isinstance(cap.local, Tool)
 
 
+def _fetch(url: str) -> str:
+    return url  # pragma: no cover
+
+
+_BUNDLED_FETCH_WITH_OTHER_DOMAINS = web_fetch_tool(allowed_domains=['other.com'], blocked_domains=['other.org'])
+
+
+class TestWebFetchDomainFiltersBesideLocal:
+    """Domain filters need a local tool that applies them, or the native tool."""
+
+    @pytest.mark.parametrize(
+        'capability',
+        [
+            pytest.param(lambda: WebFetch(local=_fetch, allowed_domains=['a.com']), id='callable-allowed'),
+            pytest.param(lambda: WebFetch(local=_fetch, blocked_domains=['a.com']), id='callable-blocked'),
+            pytest.param(lambda: WebFetch(local=Tool(_fetch), allowed_domains=['a.com']), id='tool'),
+            pytest.param(
+                lambda: WebFetch(local=_BUNDLED_FETCH_WITH_OTHER_DOMAINS, allowed_domains=['a.com']),
+                id='bundled-tool-other-domains',
+            ),
+        ],
+    )
+    async def test_raises_on_model_without_native_fetch(
+        self, allow_model_requests: None, capability: Callable[[], WebFetch[object]]
+    ):
+        agent = Agent(TestModel(profile=ModelProfile(supported_native_tools=frozenset())), capabilities=[capability()])
+        with pytest.raises(UserError, match=re.escape("Native tool(s) ['WebFetchTool'] not supported")):
+            await agent.run('fetch')
+
+    @pytest.mark.parametrize(
+        'capability',
+        [
+            pytest.param(
+                lambda: WebFetch(native=False, local=_fetch, allowed_domains=['a.com']), id='callable-allowed'
+            ),
+            pytest.param(
+                lambda: WebFetch(native=False, local=_fetch, blocked_domains=['a.com']), id='callable-blocked'
+            ),
+            pytest.param(lambda: WebFetch(native=False, local=Tool(_fetch), allowed_domains=['a.com']), id='tool'),
+            pytest.param(
+                lambda: WebFetch(native=False, local=_BUNDLED_FETCH_WITH_OTHER_DOMAINS, blocked_domains=['a.com']),
+                id='bundled-tool-other-domains',
+            ),
+        ],
+    )
+    def test_raises_with_native_disabled(self, capability: Callable[[], WebFetch[object]]):
+        with pytest.raises(UserError, match='requires `local=True`'):
+            capability()
+
+    def test_raises_without_web_fetch_group(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setitem(sys.modules, 'pydantic_ai.common_tools.web_fetch', None)
+        with pytest.raises(UserError, match='requires `local=True`'):
+            WebFetch(native=False, local=Tool(_fetch), allowed_domains=['a.com'])
+
+    def test_native_disabled_without_local_asks_for_one(self):
+        """`local=True` would keep the filters, so the error asks for a local tool rather than for native."""
+        with pytest.raises(UserError, match='requires an explicit local tool'):
+            WebFetch(native=False, allowed_domains=['a.com'])
+
+    @pytest.mark.parametrize(
+        'capability',
+        [
+            pytest.param(lambda: WebFetch(local=True, allowed_domains=['a.com']), id='bundled'),
+            pytest.param(
+                lambda: WebFetch(local=web_fetch_tool(allowed_domains=['a.com']), allowed_domains=['a.com']),
+                id='bundled-tool-same-domains',
+            ),
+            pytest.param(
+                lambda: replace(WebFetch(local=True, allowed_domains=['a.com']), max_content_tokens=10), id='replaced'
+            ),
+        ],
+    )
+    async def test_bundled_tool_applying_the_filters_stays_available(
+        self, allow_model_requests: None, capability: Callable[[], WebFetch[object]]
+    ):
+        model = TestModel(call_tools=[], profile=ModelProfile(supported_native_tools=frozenset()))
+        await Agent(model, capabilities=[capability()]).run('fetch')
+        params = model.last_model_request_parameters
+        assert params is not None
+        assert [tool.name for tool in params.function_tools] == ['web_fetch']
+
+
+_MCP_URL = 'https://mcp.example.com/api'
+
+
+async def _sent_native_tools(*capabilities: AbstractCapability[object]) -> list[AbstractNativeTool]:
+    """The native tools sent to a model that supports all of them."""
+    sent: list[AbstractNativeTool] = []
+
+    def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.extend(info.model_request_parameters.native_tools)
+        return ModelResponse(parts=[TextPart('done')])
+
+    profile = ModelProfile(supported_native_tools=frozenset({MCPServerTool, WebFetchTool, WebSearchTool, XSearchTool}))
+    await Agent(FunctionModel(respond, profile=profile), capabilities=capabilities).run('hello')
+    return sent
+
+
+class TestNativeRestrictions:
+    """A field that restricts the native tool has to be set to the same value on a tool passed as `native`."""
+
+    @pytest.mark.parametrize(
+        ('capability', 'field'),
+        [
+            pytest.param(
+                lambda: WebFetch(native=WebFetchTool(), allowed_domains=['a.com']),
+                'allowed_domains',
+                id='web-fetch-allowed-domains',
+            ),
+            pytest.param(
+                lambda: WebFetch(native=WebFetchTool(), blocked_domains=['a.com']),
+                'blocked_domains',
+                id='web-fetch-blocked-domains',
+            ),
+            pytest.param(lambda: WebFetch(native=WebFetchTool(), max_uses=3), 'max_uses', id='web-fetch-max-uses'),
+            pytest.param(
+                lambda: WebFetch(native=WebFetchTool(allowed_domains=['a.com']), allowed_domains=['b.com']),
+                'allowed_domains',
+                id='web-fetch-other-value',
+            ),
+            pytest.param(
+                lambda: WebSearch(native=WebSearchTool(), allowed_domains=['a.com']),
+                'allowed_domains',
+                id='web-search-allowed-domains',
+            ),
+            pytest.param(
+                lambda: WebSearch(native=WebSearchTool(), blocked_domains=['a.com']),
+                'blocked_domains',
+                id='web-search-blocked-domains',
+            ),
+            pytest.param(lambda: WebSearch(native=WebSearchTool(), max_uses=3), 'max_uses', id='web-search-max-uses'),
+            pytest.param(
+                lambda: WebSearch(native=WebSearchTool(), external_web_access=False),
+                'external_web_access',
+                id='web-search-external-web-access',
+            ),
+            pytest.param(
+                lambda: XSearch(native=XSearchTool(), allowed_x_handles=['a']),
+                'allowed_x_handles',
+                id='x-search-allowed-handles',
+            ),
+            pytest.param(
+                lambda: XSearch(native=XSearchTool(), excluded_x_handles=['a']),
+                'excluded_x_handles',
+                id='x-search-excluded-handles',
+            ),
+            pytest.param(
+                lambda: XSearch(native=XSearchTool(), allowed_x_handles=['a'], fallback_subagent_model='xai:grok-4.3'),
+                'allowed_x_handles',
+                id='x-search-fallback-subagent',
+            ),
+            pytest.param(
+                lambda: MCP(_MCP_URL, native=MCPServerTool(id='s', url=_MCP_URL), local=False, allowed_tools=['only']),
+                'allowed_tools',
+                id='mcp-allowed-tools',
+            ),
+            # The tool a capability built is an instance like any other on a copy of that capability.
+            pytest.param(
+                lambda: replace(WebFetch(allowed_domains=['a.com']), allowed_domains=['b.com']),
+                'allowed_domains',
+                id='replaced',
+            ),
+        ],
+    )
+    def test_instance_raises(self, capability: Callable[[], AbstractCapability[object]], field: str):
+        with pytest.raises(UserError, match=rf'sets `{field}`, but the `\w+` instance in `native` does not set'):
+            capability()
+
+    def test_error_names_every_field_and_no_value(self):
+        with pytest.raises(UserError) as exc_info:
+            WebFetch(native=WebFetchTool(), allowed_domains=['a.com'], max_uses=3)
+        assert str(exc_info.value) == snapshot(
+            '`WebFetch` sets `allowed_domains`, `max_uses`, but the `WebFetchTool` instance in `native` does not set the '
+            "same value. Set it on that tool too, or use `native=True` to build the tool from the capability's fields."
+        )
+
+    @pytest.mark.parametrize(
+        ('capability', 'field'),
+        [
+            pytest.param(
+                WebFetch(native=lambda ctx: WebFetchTool(), allowed_domains=['a.com']),
+                'allowed_domains',
+                id='web-fetch',
+            ),
+            pytest.param(
+                WebSearch(native=lambda ctx: WebSearchTool(), allowed_domains=['a.com']),
+                'allowed_domains',
+                id='web-search',
+            ),
+            pytest.param(
+                XSearch(native=lambda ctx: XSearchTool(), allowed_x_handles=['a']), 'allowed_x_handles', id='x-search'
+            ),
+            pytest.param(
+                XSearch(native=lambda ctx: XSearchTool(), allowed_x_handles=['a'], fallback_subagent_model=TestModel()),
+                'allowed_x_handles',
+                id='x-search-fallback-subagent',
+            ),
+            pytest.param(
+                MCP(
+                    _MCP_URL,
+                    native=lambda ctx: MCPServerTool(id='s', url=_MCP_URL),
+                    local=False,
+                    allowed_tools=['only'],
+                ),
+                'allowed_tools',
+                id='mcp',
+            ),
+        ],
+    )
+    async def test_function_raises(self, capability: AbstractCapability[object], field: str):
+        with pytest.raises(UserError, match=rf'sets `{field}`, but the `\w+` returned by the `native` function'):
+            await _sent_native_tools(capability)
+
+    @pytest.mark.parametrize(
+        ('capabilities', 'field'),
+        [
+            pytest.param(
+                [WebFetch(blocked_domains=['a.com']), WebFetch(native=WebFetchTool())],
+                'blocked_domains',
+                id='web-fetch',
+            ),
+            pytest.param(
+                [WebSearch(allowed_domains=['a.com']), WebSearch(native=WebSearchTool())],
+                'allowed_domains',
+                id='web-search',
+            ),
+            pytest.param(
+                [XSearch(allowed_x_handles=['a']), XSearch(native=XSearchTool())], 'allowed_x_handles', id='x-search'
+            ),
+        ],
+    )
+    async def test_instance_merged_with_restriction_raises(
+        self, capabilities: list[AbstractCapability[object]], field: str
+    ):
+        with pytest.raises(UserError, match=rf'sets `{field}`, but the `\w+` instance in `native` does not set'):
+            await _sent_native_tools(*capabilities)
+
+    @pytest.mark.parametrize(
+        ('capability', 'expected'),
+        [
+            pytest.param(
+                WebFetch(native=WebFetchTool(allowed_domains=['a.com', 'b.com']), allowed_domains=['b.com', 'a.com']),
+                WebFetchTool(allowed_domains=['a.com', 'b.com']),
+                id='instance-any-order',
+            ),
+            pytest.param(
+                WebFetch(native=WebFetchTool(allowed_domains=['a.com'], max_uses=3), max_uses=3),
+                WebFetchTool(allowed_domains=['a.com'], max_uses=3),
+                id='instance-with-more-restrictions',
+            ),
+            pytest.param(
+                WebSearch(native=WebSearchTool(external_web_access=False), external_web_access=False),
+                WebSearchTool(external_web_access=False),
+                id='instance-external-web-access',
+            ),
+            # `external_web_access=True` doesn't restrict the search.
+            pytest.param(
+                WebSearch(native=WebSearchTool(), external_web_access=True), WebSearchTool(), id='unrestricting'
+            ),
+            pytest.param(
+                XSearch(native=lambda ctx: XSearchTool(allowed_x_handles=['a']), allowed_x_handles=['a']),
+                XSearchTool(allowed_x_handles=['a']),
+                id='function',
+            ),
+            pytest.param(
+                MCP(
+                    native=MCPServerTool(id='s', url=_MCP_URL, allowed_tools=['only']),
+                    local=False,
+                    allowed_tools=['only'],
+                ),
+                MCPServerTool(id='s', url=_MCP_URL, allowed_tools=['only']),
+                id='mcp-instance',
+            ),
+            pytest.param(
+                replace(WebFetch(allowed_domains=['a.com']), native=True, allowed_domains=['b.com']),
+                WebFetchTool(allowed_domains=['b.com']),
+                id='replaced-native-true',
+            ),
+        ],
+    )
+    async def test_matching_tool_is_sent(self, capability: AbstractCapability[object], expected: AbstractNativeTool):
+        assert await _sent_native_tools(capability) == [expected]
+
+    async def test_function_returning_none_omits_the_tool(self):
+        assert await _sent_native_tools(WebFetch(native=lambda ctx: None, allowed_domains=['a.com'])) == []
+
+    def test_function_without_restrictions_is_kept(self):
+        def native(ctx: RunContext[object]) -> WebFetchTool:
+            return WebFetchTool()  # pragma: no cover
+
+        assert WebFetch(native=native).get_native_tools() == [native]
+
+    async def test_native_tool_of_a_subclass_is_sent(self):
+        """A subclass's own default native tool isn't one the user passed."""
+
+        @dataclass(init=False)
+        class DocsFetch(WebFetch[object]):
+            def _default_native(self) -> WebFetchTool:
+                return WebFetchTool(max_uses=1)
+
+        assert await _sent_native_tools(DocsFetch(allowed_domains=['a.com'])) == [WebFetchTool(max_uses=1)]
+
+
 class _NoRestrictionsModel(FunctionModel):
     """A model with native web search and fetch that applies none of their restricting settings, like Gemini."""
 
@@ -677,15 +982,26 @@ class TestUnsupportedNativeToolSettings:
         assert sent == []
 
     async def test_restricted_native_tool_uses_local_fallback(self):
-        """The local fallback runs in place of a native tool that would drop its domain filters."""
-
-        def web_fetch(url: str) -> str:
-            return url  # pragma: no cover
-
+        """The local fallback that applies the domain filters runs in place of a native tool that would drop them."""
         sent: list[tuple[list[str], list[AbstractNativeTool]]] = []
-        agent = Agent(self._model(sent), capabilities=[WebFetch(allowed_domains=['pydantic.dev'], local=web_fetch)])
+        agent = Agent(self._model(sent), capabilities=[WebFetch(allowed_domains=['pydantic.dev'], local=True)])
         await agent.run('fetch')
         assert sent == [(['web_fetch'], [])]
+
+    async def test_restricted_native_tool_rejects_local_tool_without_domain_filters(self):
+        """A `local` tool of the user's own doesn't apply the capability's domain filters, so it isn't a fallback."""
+        sent: list[tuple[list[str], list[AbstractNativeTool]]] = []
+        agent = Agent(self._model(sent), capabilities=[WebFetch(allowed_domains=['pydantic.dev'], local=_fetch)])
+        with pytest.raises(UserError, match=r'`WebFetchTool\.allowed_domains` not supported'):
+            await agent.run('fetch')
+        assert sent == []
+
+    async def test_restriction_on_native_tool_keeps_local_fallback(self):
+        """Filters on the native tool rather than the capability leave a `local` tool to apply its own."""
+        sent: list[tuple[list[str], list[AbstractNativeTool]]] = []
+        capability = WebFetch(native=WebFetchTool(allowed_domains=['pydantic.dev']), local=_fetch)
+        await Agent(self._model(sent), capabilities=[capability]).run('fetch')
+        assert sent == [(['_fetch'], [])]
 
     async def test_restricted_optional_native_tool_is_dropped(self):
         sent: list[tuple[list[str], list[AbstractNativeTool]]] = []
