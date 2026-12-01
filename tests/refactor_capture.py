@@ -153,12 +153,12 @@ which every run goes through, exits: its output, if it has one, with its class, 
 new, its usage, and the error it raises, described as an exception's line describes it. A run that raises has no output
 unless it ended first, and its messages are the ones it got to. A run that raises before it starts, like one handed an
 invalid argument, holds only the error, and one still open once its test ends holds none of it. A run handed a usage to
-count into, like a sub-agent's `ctx.usage`, has none recorded, since other runs can count into it too, so what it holds
-depends on how far they got. The result `run_stream` yields has its own copy of the messages, so what it holds once
-`AbstractAgent.run_stream` exits is a line of its own, without the output, which reading would settle the result on. A
-run a durable engine executes again, like one a recovered workflow makes, is recorded again. Timestamps are normalized,
-so a part made anew with a later one doesn't show. The capture's wrapper is one more frame on the stack, which the
-inference of an agent's name skips as it skips a subclass's override that calls `super()`.
+count into, like a sub-agent's `ctx.usage`, has no usage recorded, since other runs can count into it too, so what it
+holds depends on how far they got. The result `run_stream` yields has its own copy of the messages, so what it holds
+once `AbstractAgent.run_stream` exits is a line of its own, without the output, since reading it would read the rest of
+the stream. A run a durable engine executes again, like one a recovered workflow makes, is recorded again. Timestamps
+are normalized, so a part made anew with a later one doesn't show. The capture's wrapper is one more frame on the stack,
+which the inference of an agent's name skips as it skips a subclass's override that calls `super()`.
 
 Each span the OpenTelemetry SDK ends is one line of kind `span`, with its name, number, parent, kind, the name of its
 instrumentation scope, its attributes, its status, and its events, each with its name and attributes. The stack trace an
@@ -1892,10 +1892,8 @@ class RefactorCapture:
                         result = agent_run.result
                         if result is not None:
                             record['output'] = recorded_value(result.output, tagged)
-                        record.update(held_by_run(agent_run if result is None else result))
-                        # Other runs can count into a usage it's handed while it runs.
-                        if kwargs.get('usage') is not None:
-                            del record['usage']
+                        usage_handed = kwargs.get('usage') is not None
+                        record.update(held_by_run(agent_run if result is None else result, usage_handed=usage_handed))
 
         self._monkeypatch.setattr(Agent, 'iter', recording_iter)
 
@@ -1918,7 +1916,7 @@ class RefactorCapture:
                         yield result
                 finally:
                     if result is not None:
-                        record.update(held_by_run(result))
+                        record.update(held_by_run(result, usage_handed=kwargs.get('usage') is not None))
 
         self._monkeypatch.setattr(AbstractAgent, 'run_stream', recording_run_stream)
 
@@ -2541,14 +2539,19 @@ def recorded_value(value: object, decode: Callable[[object], object] | None = No
 
 
 def held_by_run(
-    run: AgentRun[object, object] | AgentRunResult[object] | StreamedRunResult[object, object],
+    run: AgentRun[object, object] | AgentRunResult[object] | StreamedRunResult[object, object], *, usage_handed: bool
 ) -> dict[str, object]:
-    """All of `run`'s messages, how many are new, and its usage, each the error reading it raised when it can't be."""
-    return {
+    """All of `run`'s messages, how many are new, and its usage, each the error reading it raised when it can't be.
+
+    A run handed a usage holds none, since other runs can count into it while it runs.
+    """
+    held: dict[str, object] = {
         'messages': recorded_value(run, lambda _: run.all_messages()),
         'new_messages': recorded_value(run, lambda _: len(run.new_messages())),
-        'usage': recorded_value(run, lambda _: run.usage),
     }
+    if not usage_handed:
+        held['usage'] = recorded_value(run, lambda _: run.usage)
+    return held
 
 
 def built_response(stream: StreamedResponse) -> object:

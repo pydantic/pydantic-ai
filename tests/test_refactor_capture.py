@@ -373,6 +373,20 @@ def test_shared_usage():
     outer.run_sync('outer')
 
 
+async def stream_text(messages, info):
+    yield {text!r}
+
+
+def test_shared_usage_of_a_stream():
+    agent = Agent(FunctionModel(stream_function=stream_text))
+
+    async def run():
+        async with agent.run_stream('hi', usage=RunUsage()) as result:
+            await result.get_output()
+
+    asyncio.run(run())
+
+
 def test_unwritable_output():
     def cycle(text: str) -> list[object]:
         items: list[object] = []
@@ -3034,9 +3048,10 @@ def test_capture_records_what_each_run_ends_with(run: RunCapture, tmp_path: Path
     The messages a run adds after its last request, like an output tool's return, show, whether the run returns, raises
     or is cancelled. `run_stream`'s result has its own copy of them, which the run's own doesn't hold. A run that raises
     before it starts holds only the error. A run through a subclass's `iter` that calls `super()` is recorded once, with
-    the agent's name inferred as it is without the capture. A run handed a usage to count into holds none. An output `json` can't write is `unrecorded`.
+    the agent's name inferred as it is without the capture. A run handed a usage to count into holds no usage. An output
+    `json` can't write is `unrecorded`.
     """
-    run(tmp_path, run_results=True).assert_outcomes(passed=10)
+    run(tmp_path, run_results=True).assert_outcomes(passed=11)
 
     records = [json.loads(line) for line in (tmp_path / 'main.jsonl').read_text().splitlines()]
     assert [
@@ -3172,6 +3187,24 @@ def test_capture_records_what_each_run_ends_with(run: RunCapture, tmp_path: Path
                 None,
             ),
             (
+                'test_shared_usage_of_a_stream',
+                'run_stream',
+                None,
+                [('user-prompt', 'hi'), ('text', 'hello')],
+                2,
+                None,
+                None,
+            ),
+            (
+                'test_shared_usage_of_a_stream',
+                'iter',
+                {'type': 'str', 'value': 'hello'},
+                [('user-prompt', 'hi'), ('text', 'hello')],
+                2,
+                None,
+                None,
+            ),
+            (
                 'test_unwritable_output',
                 'iter',
                 {
@@ -3186,22 +3219,22 @@ def test_capture_records_what_each_run_ends_with(run: RunCapture, tmp_path: Path
     )
 
     head = tmp_path / 'head'
-    run(head, run_results=True, text='goodbye').assert_outcomes(passed=10)
+    run(head, run_results=True, text='goodbye').assert_outcomes(passed=11)
     (head / SOURCE_FILE).write_text(json.dumps({'pydantic_ai': f'{head}/pydantic_ai/__init__.py'}))
     capsys.readouterr()
     assert compare(tmp_path, head) == 1
     out = capsys.readouterr().out
     assert [line for line in out.splitlines() if 'run result' in line or 'Agent.' in line] == snapshot(
         [
-            'run result records: head 11',
+            'run result records: head 13',
             'nodes per run result target, head:',
-            '  pydantic_ai.agent.Agent.iter: 8',
-            '  pydantic_ai.agent.abstract.AbstractAgent.run_stream: 2',
+            '  pydantic_ai.agent.Agent.iter: 9',
+            '  pydantic_ai.agent.abstract.AbstractAgent.run_stream: 3',
         ]
     )
     assert [line for line in out.splitlines() if 'differing' in line] == snapshot(
         [
-            'only in base: 0, only in head: 0, differing: 7',
+            'only in base: 0, only in head: 0, differing: 8',
             '  differing: test_run_results.py::test_cancelled',
             '  differing: test_run_results.py::test_close[ClosingStream]',
             '  differing: test_run_results.py::test_close[StreamSource]',
@@ -3209,6 +3242,7 @@ def test_capture_records_what_each_run_ends_with(run: RunCapture, tmp_path: Path
             '  differing: test_run_results.py::test_message_after_the_last_request',
             '  differing: test_run_results.py::test_overridden_iter',
             '  differing: test_run_results.py::test_shared_usage',
+            '  differing: test_run_results.py::test_shared_usage_of_a_stream',
         ]
     )
 
@@ -3219,7 +3253,7 @@ def test_capture_leaves_a_run_event_stream_to_close_as_it_would(run: RunCapture,
     `ClosingStream` isn't a generator, and its `aclose` raises; `StreamSource` has no `aclose`, and the iterator
     `__aiter__` returns does. The recorded stream's consumer sees each, and the events are recorded.
     """
-    run(tmp_path, '-k', 'test_close', run_results=True).assert_outcomes(passed=2, deselected=8)
+    run(tmp_path, '-k', 'test_close', run_results=True).assert_outcomes(passed=2, deselected=9)
 
     records = [json.loads(line) for line in (tmp_path / 'main.jsonl').read_text().splitlines()]
     assert [
