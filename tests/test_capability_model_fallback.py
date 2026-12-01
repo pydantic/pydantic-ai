@@ -1490,11 +1490,18 @@ async def test_exhausted_chain_lists_its_attempts_like_fallback_model():
 
 
 async def test_exhausted_chain_raises_the_limit_its_attempts_exceeded():
-    """As under `FallbackModel`, the limit the rejected responses exceeded is raised, caused by the group."""
+    """As under `FallbackModel`, the limit the rejected responses exceeded is raised, caused by the group.
+
+    The rejected responses stay out of history, though billed, so a run resumed from it doesn't act on them.
+    """
     agent = _capability_agent(_billed_rejection, _billed_rejection)
-    with pytest.raises(UsageLimitExceeded, match='input_tokens_limit of 150') as exc_info:
+    with (
+        capture_run_messages() as messages,
+        pytest.raises(UsageLimitExceeded, match='input_tokens_limit of 150') as exc_info,
+    ):
         await agent.run('x', usage_limits=UsageLimits(input_tokens_limit=150))
     assert isinstance(exc_info.value.__cause__, FallbackExceptionGroup)
+    assert [type(message) for message in messages] == [ModelRequest]
 
 
 async def test_a_fallback_model_candidates_own_group_keeps_its_attempts():

@@ -504,29 +504,9 @@ async def test_usage_limit_on_a_continuation_keeps_the_merged_response(
     assert response.state == 'interrupted'
     texts = [part.content for part in response.parts if isinstance(part, TextPart)]
     assert texts == (expected_texts[:-1] + [''] if stream else expected_texts)
-
-
-async def test_usage_limit_from_rejected_fallback_responses_keeps_them_out_of_history() -> None:
-    """A response `ModelFallback` rejected stays out of history when the usage it billed then ends the run on a limit.
-
-    Only a response the request itself stopped on by crossing a limit is kept as `'interrupted'`; one a hook rejected
-    would otherwise be acted on by a run resumed from the history.
-    """
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        return ModelResponse(parts=[TextPart('rejected')], usage=RequestUsage(input_tokens=1, output_tokens=100))
-
-    def reject(response: ModelResponse) -> bool:
-        return True
-
-    agent = Agent(
-        FunctionModel(respond, model_name='primary'),
-        capabilities=[ModelFallback(FunctionModel(respond, model_name='fallback'), fallback_on=[reject])],
-    )
-    with capture_run_messages() as messages, pytest.raises(UsageLimitExceeded, match='output_tokens_limit'):
-        await agent.run('go', usage_limits=UsageLimits(output_tokens_limit=150))
-
-    assert [type(message) for message in messages] == [ModelRequest]
+    # The kept response is the merge through the segment the limit stopped on, with every segment's billed usage.
+    assert response.provider_response_id == f'r{len(expected_texts)}'
+    assert response.usage == RequestUsage(input_tokens=len(expected_texts), output_tokens=100 * len(expected_texts))
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -1899,3 +1879,27 @@ async def test_cancel_through_wrapper_model_delegates() -> None:
 
     assert len(inner.cancelled) == 1
     assert inner.cancelled[0].provider_response_id == 'r1'
+
+
+async def test_usage_limit_on_a_continuation_an_error_hook_replaced_stays_out_of_history() -> None:
+    """The continued response a limit stopped on isn't kept when an error hook replaced it and the step still ends on the limit.
+
+    Here `ModelFallback` rejects the hook's response, and the chain then raises the limit its attempts exceeded.
+    """
+
+    @dataclass
+    class RecoverWithNope(AbstractCapability[Any]):
+        async def on_model_request_error(
+            self, ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception
+        ) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('nope')])
+
+    def reject_nope(response: ModelResponse) -> bool:
+        return any(isinstance(part, TextPart) and part.content == 'nope' for part in response.parts)
+
+    model = _continuation_model(False, [RequestUsage(input_tokens=1, output_tokens=100)] * 3)
+    agent = Agent(model, capabilities=[RecoverWithNope(), ModelFallback(model, fallback_on=reject_nope)])
+    with capture_run_messages() as messages, pytest.raises(UsageLimitExceeded, match='output_tokens_limit'):
+        await agent.run('go', usage_limits=UsageLimits(output_tokens_limit=150))
+
+    assert [type(message) for message in messages] == [ModelRequest]
