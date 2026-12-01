@@ -754,6 +754,15 @@ def test_media_type_inference_from_fixed_table(extension: str, media_type: str):
     assert UploadedFile(file_id=f'gs://bucket/file.{extension}', provider_name='google-gla').media_type == media_type
 
 
+def test_media_type_inference_gives_sendable_audio_and_video_formats():
+    assert AudioUrl('https://example.com/a.opus').format == 'oga'
+    assert VideoUrl('https://example.com/a.m4v').format == 'mp4'
+
+
+def test_media_type_inference_treats_compression_suffix_as_encoding():
+    assert DocumentUrl('https://example.com/a.csv.gz').media_type == 'text/csv'
+
+
 def test_media_type_inference_does_not_read_host_mime_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     host_file = tmp_path / 'mime.types'
     host_file.write_text('application/x-host-only hostonly\nimage/png png\n')
