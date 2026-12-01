@@ -194,37 +194,37 @@ async def test_the_flows_result_is_returned() -> None:
 
 async def test_key_slot_lifecycle_and_notes() -> None:
     slot = KeySlot('demo-slot', default_name='DEMO_TOKEN', service='Demo', setup='Run /demo setup.')
-    assert slot.load() is None
-    assert slot.resolve() is None
-    assert slot.note() == ''
+    assert await to_thread.run_sync(slot.load) is None
+    assert await to_thread.run_sync(slot.resolve) is None
+    assert await to_thread.run_sync(slot.note) == ''
 
     # Cancelled choose saves nothing.
     assert await slot.choose(ScriptedDialogs([Back()])) is None
-    assert slot.load() is None
+    assert await to_thread.run_sync(slot.load) is None
 
     # Choosing saves both the secret in `/keys` and the reference in the slot.
     picked = await slot.choose(ScriptedDialogs([Type(text='secret-value')]))
     assert picked == KeyReference(name='DEMO_TOKEN')
-    assert slot.load() == KeyReference(name='DEMO_TOKEN')
-    assert slot.resolve() == 'secret-value'
-    assert slot.note() == ''
+    assert await to_thread.run_sync(slot.load) == KeyReference(name='DEMO_TOKEN')
+    assert await to_thread.run_sync(slot.resolve) == 'secret-value'
+    assert await to_thread.run_sync(slot.note) == ''
 
     # Deleting the key from `/keys` makes resolve fail closed and note report missing.
-    api_keys.delete_key(name='DEMO_TOKEN')
-    assert slot.note() == 'missing from /keys'
+    await to_thread.run_sync(lambda: api_keys.delete_key(name='DEMO_TOKEN'))
+    assert await to_thread.run_sync(slot.note) == 'missing from /keys'
     with pytest.raises(UserError, match='DEMO_TOKEN is missing'):
-        slot.resolve()
+        await to_thread.run_sync(slot.resolve)
 
     # Corrupt `/keys` bundle is reported by `note()` without raising.
-    save_codex_credentials(account='api-keys', value='not-json')
-    assert slot.note() == '/keys is unreadable'
+    await to_thread.run_sync(lambda: save_codex_credentials(account='api-keys', value='not-json'))
+    assert await to_thread.run_sync(slot.note) == '/keys is unreadable'
 
     # Clearing removes only the slot reference.
-    slot.clear()
-    assert slot.load() is None
+    await to_thread.run_sync(slot.clear)
+    assert await to_thread.run_sync(slot.load) is None
 
     # Corrupt slot payload raises `UserError` on `load()` and reports invalid in `note()`.
-    save_codex_credentials(account='demo-slot', value='{"token": "inline-secret"}')
-    assert slot.note() == 'invalid; choose again'
+    await to_thread.run_sync(lambda: save_codex_credentials(account='demo-slot', value='{"token": "inline-secret"}'))
+    assert await to_thread.run_sync(slot.note) == 'invalid; choose again'
     with pytest.raises(UserError, match=r'The saved Demo key choice is invalid\. Run /demo setup\.'):
-        slot.load()
+        await to_thread.run_sync(slot.load)

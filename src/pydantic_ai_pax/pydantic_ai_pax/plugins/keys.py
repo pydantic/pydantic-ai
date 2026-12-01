@@ -96,7 +96,7 @@ class KeySlot:
         reference = await choose_key(name=self.default_name, label=prompt_label, dialogs=dialogs, check=check)
         if reference is None:
             return None
-        await to_thread.run_sync(self.save, reference, abandon_on_cancel=True)
+        await finish_write(asyncio.to_thread(self.save, reference))
         return reference
 
     def note(self) -> str:

@@ -20,6 +20,7 @@ from anyio import to_thread
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
 
 from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.day_ai import DayAI
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, load_keys
@@ -67,7 +68,7 @@ class DayAIPlugin(Plugin[DayAISettings, DepsT]):
 
     def __init__(self, host: PluginHost[DepsT], settings: DayAISettings) -> None:
         super().__init__(host, settings)
-        self.for_run = SIGN_IN.for_run(
+        self._oauth_for_run = SIGN_IN.for_run(
             lambda client: DayAI[DepsT](
                 defer_loading=True, client=client, include_instructions=self.settings.include_instructions
             )
@@ -87,6 +88,9 @@ class DayAIPlugin(Plugin[DayAISettings, DepsT]):
 
     def get_commands(self) -> Sequence[Command]:
         return (sign_in_command('day_ai', SIGN_IN),)
+
+    async def for_run(self, ctx: RunContext[DepsT]) -> DayAI[DepsT] | None:
+        return await self._oauth_for_run(ctx)
 
     def settings_menu(self) -> SettingsMenu:
         source = DayAISource(self.host)

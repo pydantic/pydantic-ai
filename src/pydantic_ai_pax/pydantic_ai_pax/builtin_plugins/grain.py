@@ -45,6 +45,12 @@ KEY_ACCOUNT = 'grain'
 _KEY_SLOT = KeySlot(KEY_ACCOUNT, default_name=KEY_NAME, service='Grain', setup='Choose a key again with /grain key.')
 
 
+class KeyChoice(BaseModel):
+    """The `/keys` entry Grain uses, by name. `key_users` reads this to stop renaming a key still in use."""
+
+    token: KeyReference
+
+
 def saved_key() -> KeyReference | None:
     """The `/keys` entry chosen with `/grain key`, or `None` when there is none."""
     return _KEY_SLOT.load()
@@ -186,6 +192,14 @@ class GrainPlugin(Plugin[GrainSettings]):
 def _resolve(reference: KeyReference, _ctx: RunContext[None]) -> str:
     # Per run, so a key replaced in /keys applies and a deleted one fails closed.
     return resolve_key(token=reference)
+
+
+async def grain_command(args: list[str], *, plugin: GrainPlugin) -> str:
+    """Open the settings menu, report the token source, choose a `/keys` token, sign in, or sign out."""
+    [command] = plugin.get_commands()
+    result = command.handler(args)
+    assert not isinstance(result, str)
+    return await result
 
 
 async def _grain_key(*, plugin: GrainPlugin) -> str:

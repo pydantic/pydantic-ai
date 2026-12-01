@@ -78,7 +78,7 @@ class LinearPlugin(Plugin[LinearSettings, DepsT]):
 
     def __init__(self, host: PluginHost[DepsT], settings: LinearSettings) -> None:
         super().__init__(host, settings)
-        self.for_run = sign_in(settings.read_only).for_run(
+        self._oauth_for_run = sign_in(settings.read_only).for_run(
             lambda client: Linear[DepsT](
                 defer_loading=True, client=client, include_instructions=self.settings.include_instructions
             )
@@ -105,6 +105,10 @@ class LinearPlugin(Plugin[LinearSettings, DepsT]):
         if self.settings.auth != 'oauth':
             return ()
         return (sign_in_command('linear', sign_in(self.settings.read_only)),)
+
+    async def for_run(self, ctx: RunContext[DepsT]) -> Linear[DepsT] | None:
+        """The browser sign-in's `Linear`, or nothing until one is stored. Checked per run, so no reload is needed."""
+        return await self._oauth_for_run(ctx)
 
     def settings_menu(self) -> SettingsMenu:
         source = _Settings(self.host)

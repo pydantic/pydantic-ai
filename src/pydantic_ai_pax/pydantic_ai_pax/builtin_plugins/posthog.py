@@ -31,6 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, f
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.posthog import PostHog
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, load_keys
@@ -170,7 +171,7 @@ class PostHogPlugin(Plugin[PostHogSettings]):
 
     def __init__(self, host: PluginHost[None], settings: PostHogSettings) -> None:
         super().__init__(host, settings)
-        self.for_run = browser(settings).for_run(
+        self._oauth_for_run = browser(settings).for_run(
             lambda mcp_client: PostHog[None](
                 defer_loading=True, client=mcp_client, include_instructions=self.settings.include_instructions
             )
@@ -203,6 +204,10 @@ class PostHogPlugin(Plugin[PostHogSettings]):
                 usage='Usage: /posthog [login | logout | status]; change settings with /plugins configure posthog',
             ),
         )
+
+    async def for_run(self, ctx: RunContext[None]) -> PostHog[None] | None:
+        """The browser sign-in's capability, checked per run so signing in applies to the next prompt."""
+        return await self._oauth_for_run(ctx)
 
     def settings_menu(self) -> SettingsMenu:
         source = PostHogSource(self.host)

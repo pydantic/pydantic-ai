@@ -83,6 +83,12 @@ class OrdinalSettings(BaseModel):
 _KEY_SLOT = KeySlot(KEY_ACCOUNT, default_name=KEY_NAME, service='Ordinal', setup=SETUP)
 
 
+class KeyChoice(BaseModel):
+    """The `/keys` entry Ordinal uses, by name. `key_users` reads this so `/keys` cannot rename it away."""
+
+    token: KeyReference
+
+
 def saved_key() -> KeyReference | None:
     """The `/keys` entry chosen for Ordinal, or `None` when there is none."""
     return _KEY_SLOT.load()
