@@ -62,6 +62,7 @@ from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.direct import model_request_stream
 from pydantic_ai.durable_exec._utils import mark_streamed_before_failing, streamed_before_failing
 from pydantic_ai.exceptions import (
+    FallbackExceptionGroup,
     ModelAPIError,
     ModelAuthenticationError,
     ModelContextWindowExceededError,
@@ -166,6 +167,7 @@ try:
     )
     from pydantic_ai.durable_exec.temporal._replay_safe_tracer_provider import ReplaySafeSDKTracerProvider
     from pydantic_ai.durable_exec.temporal._run_context import TemporalRunContext
+    from pydantic_ai.durable_exec.temporal._toolset import non_retryable_subclasses_as_application_errors
     from pydantic_ai.durable_exec.temporal._transports import (
         _CompactMessagesParams,  # pyright: ignore[reportPrivateUsage]
         _CompactMessagesTransport,
@@ -4228,6 +4230,51 @@ def test_a_model_error_that_cannot_be_rebuilt_still_carries_its_retry_delay(
     with pytest.raises(ActivityError):
         with rebuilt_model_errors():
             raise _activity_error(raised.value)
+
+
+def _rate_limited(retry_after: float | None) -> ModelHTTPError:
+    return ModelHTTPError.for_category(ModelRateLimitError, status_code=429, model_name='m', retry_after=retry_after)
+
+
+def test_a_fallback_group_waits_the_shortest_retry_after_of_its_retryable_errors():
+    """A chain whose retryable models all asked for a wait is retried once the soonest of them accepts a request.
+
+    The authentication error, which the model activity's `non_retryable_model_errors` lists, doesn't count, as no
+    retry is waiting on it.
+    """
+    group = FallbackExceptionGroup(
+        'All models from FallbackModel failed',
+        [
+            _rate_limited(7.0),
+            ModelHTTPError.for_category(ModelAuthenticationError, status_code=401, model_name='m'),
+            _rate_limited(3.0),
+        ],
+    )
+    with pytest.raises(ApplicationError) as raised:
+        with non_retryable_subclasses_as_application_errors((ModelAuthenticationError,)):
+            raise group
+    assert (raised.value.type, raised.value.non_retryable, raised.value.next_retry_delay) == (
+        'FallbackExceptionGroup',
+        False,
+        timedelta(seconds=3),
+    )
+    assert raised.value.__cause__ is group
+
+
+@pytest.mark.parametrize(
+    'other',
+    [
+        pytest.param(_rate_limited(None), id='model-error-without-retry-after'),
+        pytest.param(ValueError('boom'), id='not-a-model-error'),
+    ],
+)
+def test_a_fallback_group_with_a_retryable_error_without_retry_after_retries_on_the_policy_backoff(other: Exception):
+    """A retryable error that asked for no wait may not recur sooner, so the group is retried on the policy's backoff."""
+    group = FallbackExceptionGroup('All models from FallbackModel failed', [_rate_limited(7.0), other])
+    with pytest.raises(FallbackExceptionGroup) as raised:
+        with non_retryable_subclasses_as_application_errors():
+            raise group
+    assert raised.value is group
 
 
 def test_a_non_retryable_model_error_gets_no_retry_delay():
