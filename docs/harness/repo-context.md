@@ -137,7 +137,7 @@ agent = Agent(
 result = agent.run_sync('List the source directory.')
 ```
 
-`nested_inject='contents'` (default) enqueues the file body; `'pointer'` enqueues a one-line note pointing at the file. Pass `nested_traversal=False` to turn nested traversal off.
+`nested_inject='contents'` (default) enqueues the file body; `'pointer'` enqueues a one-line note pointing at the file. `'contents'` gets nested rules followed most reliably; `'pointer'` spends less context, but the model has to choose to read the file. Pass `nested_traversal=False` to turn nested traversal off.
 
 `nested_max_chars` (32,000 by default) caps the total characters of file bodies `'contents'` inlines per conversation. It counts every inlined note still present in the history the model sees, so earlier runs count and compaction frees room. A file that would exceed the cap is surfaced as a pointer instead; `None` removes the cap.
 
@@ -145,7 +145,8 @@ Notes reach message history before the next model request, as a `ContextFilePart
 
 - **Deduplication and compaction:** a directory counts as surfaced while its note remains in the conversation, so later runs don't repeat it. Once compaction summarizes the note away, the next traversal surfaces it again.
 - **Edits and deletes:** if a file changes after a note inlined it, the next run's first traversal of that directory reads the file again and surfaces the new text (or a pointer under `nested_inject='pointer'` or when `nested_max_chars` leaves no room). A pointer isn't re-sent because following it reads the current file. A deleted file's note stays in history until compaction drops it.
-- **Working directory:** files already loaded by the walk-up are not surfaced again.
+
+The working directory's files are not surfaced again when the walk-up already loaded them.
 
 Same-directory instruction symlinks are labeled with their target's name and load only when the target is itself an instruction file, matching the walk-up. Where the backend resolves symlinks, external instruction symlinks are skipped even when `autoload_symlink_roots` authorizes their targets for autoload.
 
