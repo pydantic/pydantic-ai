@@ -116,6 +116,7 @@ from tests.canonical_system_utils import StampedModel
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 if TYPE_CHECKING:
+    from pydantic_ai.models.openai import OpenAIChatModel
     from pydantic_ai.providers.alibaba import AlibabaProvider
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.azure import AzureProvider
@@ -145,6 +146,7 @@ if TYPE_CHECKING:
     from pydantic_ai.providers.vllm import VLLMProvider
 else:
     try:
+        from pydantic_ai.models.openai import OpenAIChatModel
         from pydantic_ai.providers.alibaba import AlibabaProvider
         from pydantic_ai.providers.azure import AzureProvider
         from pydantic_ai.providers.cerebras import CerebrasProvider
@@ -170,6 +172,7 @@ else:
         AlibabaProvider = AzureProvider = CerebrasProvider = DeepSeekProvider = None
         CrusoeProvider = FireworksProvider = GitHubProvider = HerokuProvider = None
         MetaProvider = MoonshotAIProvider = NebiusProvider = OllamaProvider = OpenAIProvider = None
+        OpenAIChatModel = None
         OpenRouterProvider = OtariProvider = OVHcloudProvider = SambaNovaProvider = StavProvider = None
         TogetherProvider = VercelProvider = VLLMProvider = None
 
@@ -218,6 +221,7 @@ from .conftest import (
     no_leaked_tasks,
 )
 from .continuation_utils import ScriptedContinuationModel, scripted_response
+from .model_lifecycle_utils import CheckpointingLifecycleModel, LifecycleTrackingModel
 
 requires_openai = pytest.mark.skipif(OpenAIProvider is None, reason='openai not installed')  # pyright: ignore[reportUnnecessaryComparison]
 requires_anthropic = pytest.mark.skipif(AnthropicProvider is None, reason='anthropic not installed')  # pyright: ignore[reportUnnecessaryComparison]
@@ -11549,6 +11553,105 @@ async def test_provider_aexit_without_aenter_then_async_with():
         assert provider._own_http_client is not None  # pyright: ignore[reportPrivateUsage]
         assert not provider._own_http_client.is_closed  # pyright: ignore[reportPrivateUsage]
     assert provider._own_http_client.is_closed  # pyright: ignore[reportPrivateUsage]
+
+
+@requires_openai
+@pytest.mark.parametrize('cancelled', [False, True])
+async def test_agent_aexit_without_aenter_then_async_with(cancelled: bool):
+    """A bare `__aexit__` with no matching `__aenter__` is a no-op, in a cancelled scope too, so later pairs set up.
+
+    No request is made, so this isn't a VCR test.
+    """
+    provider = OpenAIProvider(api_key='test-key')
+    agent = Agent(OpenAIChatModel('gpt-4o', provider=provider))
+
+    with anyio.CancelScope() as scope:
+        if cancelled:
+            scope.cancel()
+        await agent.__aexit__(None, None, None)
+
+    async with agent:
+        assert not provider.client.is_closed()
+    assert provider.client.is_closed()
+
+
+@requires_openai
+async def test_agent_exit_in_cancelled_scope_closes_provider():
+    """An agent whose exit runs inside a cancelled scope still closes its provider, and a later entry starts over.
+
+    The exit's lock acquire is a cancellation checkpoint. If the cancellation lands there, the agent counts as
+    entered for good, so no later pair enters or exits its model. No request is made, so this isn't a VCR test.
+    """
+    provider = OpenAIProvider(api_key='test-key')
+    agent = Agent(OpenAIChatModel('gpt-4o', provider=provider))
+
+    with anyio.CancelScope() as scope:
+        async with agent:
+            assert not provider.client.is_closed()
+            scope.cancel()
+    assert provider.client.is_closed()
+
+    async with agent:
+        assert not provider.client.is_closed()
+    assert provider.client.is_closed()
+
+
+async def test_agent_exit_in_cancelled_scope_cuts_unshielded_exit():
+    """A cancelled scope still cuts the exit of a model that doesn't shield it, and a later entry starts over.
+
+    No request is made, so this isn't a VCR test.
+    """
+    events: list[str] = []
+    agent = Agent(CheckpointingLifecycleModel(events, include_exit_exception=False))
+
+    with anyio.CancelScope() as scope:
+        async with agent:
+            scope.cancel()
+    assert events == ['enter']
+
+    async with agent:
+        assert events == ['enter', 'enter']
+    assert events == ['enter', 'enter', 'exit']
+
+
+async def test_agent_exit_in_cancelled_scope_raises_close_error():
+    """A close that fails while a cancelled scope unwinds raises, as it does from every other exit.
+
+    No request is made, so this isn't a VCR test.
+    """
+    events: list[str] = []
+    agent = Agent(LifecycleTrackingModel(events, include_exit_exception=False, fail_exit=True))
+
+    with pytest.raises(ValueError, match='exit failed'):
+        with anyio.CancelScope() as scope:
+            async with agent:
+                scope.cancel()
+                await anyio.sleep_forever()
+    assert events == ['enter', 'exit']
+
+    with pytest.raises(ValueError, match='exit failed'):
+        async with agent:
+            assert events == ['enter', 'exit', 'enter']
+    assert events == ['enter', 'exit', 'enter', 'exit']
+
+
+@requires_openai
+async def test_provider_exit_in_cancelled_scope_closes_client():
+    """A provider whose exit runs inside a cancelled scope still closes its client, and a later entry reopens it.
+
+    No request is made, so this isn't a VCR test.
+    """
+    provider = OpenAIProvider(api_key='test-key')
+
+    with anyio.CancelScope() as scope:
+        async with provider:
+            assert not provider.client.is_closed()
+            scope.cancel()
+    assert provider.client.is_closed()
+
+    async with provider:
+        assert not provider.client.is_closed()
+    assert provider.client.is_closed()
 
 
 @requires_openai
