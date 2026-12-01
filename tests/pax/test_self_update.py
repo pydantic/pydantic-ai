@@ -255,7 +255,7 @@ def test_bleeding_url() -> None:
     assert bleeding_url(environ={}) == BLEEDING_URL
     assert bleeding_url(environ={'PAX_BLEEDING_URL': '', 'CLAI_BLEEDING_URL': ''}) == BLEEDING_URL
     fork = 'https://github.com/me/pydantic-ai/releases/download/clai2-bleeding'
-    pax_fork = 'https://github.com/pax/pydantic-ai/releases/download/clai2-bleeding'
+    pax_fork = 'https://github.com/me/pydantic-ai/releases/download/pax-bleeding'
     assert bleeding_url(environ={'CLAI_BLEEDING_URL': f'{fork}/'}) == fork
     assert bleeding_url(environ={'PAX_BLEEDING_URL': '', 'CLAI_BLEEDING_URL': f'{fork}/'}) == fork
     assert bleeding_url(environ={'PAX_BLEEDING_URL': f'{pax_fork}/', 'CLAI_BLEEDING_URL': f'{fork}/'}) == pax_fork
@@ -994,7 +994,7 @@ def test_cli_hands_the_web_ui_to_the_new_build(tmp_path: Path, monkeypatch: pyte
         's',
     ]
     assert WEB_TOKEN not in ' '.join(argv)
-    assert os.environ['PAX_RELAUNCH_WEB'] == f'4321 {WEB_TOKEN}'
+    assert 'PAX_RELAUNCH_WEB' not in os.environ
     assert os.environ['CLAI_RELAUNCH_WEB'] == f'4321 {WEB_TOKEN}'
 
 

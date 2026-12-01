@@ -1808,7 +1808,7 @@ resumes the session; the page says it is restarting, reconnects by itself, and n
 version, and About names the versions it updated from and to. That holds for
 `pax --web`, with its `--port` and `--token-file`, and for `/web` started from a terminal, which
 restarts as a terminal session with the web UI running, though the browser does not open again.
-The port and token go to the new build in the `PAX_RELAUNCH_WEB` environment variable, which only
+The port and token go to the new build in the `CLAI_RELAUNCH_WEB` environment variable, which only
 you can read and Pax removes before anything else runs, never on its command line, which `ps`
 shows every user. Like any command, `/update now` entered while a turn runs waits for the turn to end.
 In a terminal, `/update now` and `/reload` are refused while other live sessions run turns, which

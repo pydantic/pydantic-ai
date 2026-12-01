@@ -888,7 +888,7 @@ def test_update_keeps_the_launch_snapshot(
     assert run_cli(monkeypatch, '-w', 'task', repo=repo, relaunch=True) == []
     assert Path.cwd() == workspace
     head = git(workspace, 'rev-parse', 'HEAD')
-    assert os.environ['PAX_RELAUNCH_WORKTREE'] == f'{head} new-branch'
+    assert 'PAX_RELAUNCH_WORKTREE' not in os.environ
     assert os.environ['CLAI_RELAUNCH_WORKTREE'] == f'{head} new-branch'
 
     def work() -> None:
@@ -925,7 +925,8 @@ def test_reopened_worktree_is_removed_only_once_pushed(
     monkeypatch.chdir(repo)
     if update:
         assert run_cli(monkeypatch, '-w', 'task', repo=repo, relaunch=True) == []
-        assert os.environ['PAX_RELAUNCH_WORKTREE'] == f'reopened {git(workspace, "rev-parse", "HEAD")}'
+        assert 'PAX_RELAUNCH_WORKTREE' not in os.environ
+        assert os.environ['CLAI_RELAUNCH_WORKTREE'] == f'reopened {git(workspace, "rev-parse", "HEAD")}'
         assert run_cli(monkeypatch, repo=repo, session=session) == []
     else:
         assert run_cli(monkeypatch, '-w', 'task', repo=repo, session=session) == []

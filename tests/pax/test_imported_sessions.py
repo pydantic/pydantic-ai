@@ -1686,9 +1686,9 @@ def test_update_restarts_where_the_terminal_session_moved(
     cli.run()
     [(cwd, argv)] = execs
     assert cwd == other
-    assert ('PAX_RELAUNCH_WORKTREE' in os.environ) is not left
+    assert 'PAX_RELAUNCH_WORKTREE' not in os.environ
     assert ('CLAI_RELAUNCH_WORKTREE' in os.environ) is not left
-    assert os.environ['PAX_RELAUNCH_WORKSPACE'] == str(project)
+    assert 'PAX_RELAUNCH_WORKSPACE' not in os.environ
     assert os.environ['CLAI_RELAUNCH_WORKSPACE'] == str(project)
     assert ('Worktree kept at' in capsys.readouterr().err) is left
     monkeypatch.setattr(worktrees, 'current_worktree', lambda: None)

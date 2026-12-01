@@ -2370,6 +2370,17 @@ class TestKubernetes:
         ref, backend = await provider.create(github=None)
         await provider.close(backend)
         await provider.delete(ref)
+        # Legacy `CLAI_KUBERNETES_*` fallback still reaches the cluster when `PAX_KUBERNETES_*` is unset.
+        monkeypatch.delenv('PAX_KUBERNETES_WARM_POOL', raising=False)
+        monkeypatch.delenv('PAX_KUBERNETES_NAMESPACE', raising=False)
+        ref, backend = await provider.create(github=None)
+        assert fake_cluster.created[-1] == (
+            'pool',
+            'legacy-sandboxes',
+            {'shutdown_after_seconds': None, 'sandbox_ready_timeout': 180},
+        )
+        await provider.close(backend)
+        await provider.delete(ref)
 
     async def test_a_failed_create_leaves_nothing_behind(self, fake_cluster: 'FakeCluster') -> None:
         provider = kubernetes_provider.KubernetesProvider(working_dir=str(fake_cluster.base / 'checkout'))
