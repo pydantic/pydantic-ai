@@ -1,6 +1,7 @@
 from __future__ import annotations as _annotations
 
 import re
+from typing import Literal
 from unittest.mock import MagicMock, Mock, patch
 
 import httpx
@@ -158,13 +159,14 @@ def test_huggingface_provider_base_url_from_provider_name():
     assert provider.base_url == 'https://router.huggingface.co/together'
 
 
-def test_huggingface_provider_base_url_fallback():
-    mock_client = Mock(spec=AsyncInferenceClient)
-    mock_client.model = None
-    mock_client.provider = None
-    provider = HuggingFaceProvider(hf_client=mock_client, api_key='test-api-key')
-    with pytest.raises(UserError, match='Unable to determine base URL'):
-        provider.base_url
+@pytest.mark.parametrize('provider_name', [None, 'auto'])
+def test_huggingface_provider_base_url_is_the_router_when_it_picks_the_provider(provider_name: Literal['auto'] | None):
+    """The default route and `'auto'` go to the router's own endpoint, which a response reports after it arrives."""
+    provider = HuggingFaceProvider(
+        hf_client=AsyncInferenceClient(provider=provider_name, api_key='test-api-key'),
+        api_key='test-api-key',
+    )
+    assert provider.base_url == 'https://router.huggingface.co'
 
 
 def test_huggingface_model_profile_without_base_url():
