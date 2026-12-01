@@ -488,25 +488,29 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' && steps.pyright-rs-check.outcome != 'success' }}
         # Fail a pyright run that stalls. `PYRIGHT_TIME_BUDGET` below judges a run only once pyright
         # exits, and only on pull requests, so a stalled pyright held this step for over 44 minutes
-        # (#15192), with nothing to stop it before GitHub's 6-hour job limit. From 2026-11-28 to 30 the
-        # step passed in 4.1 to 8.8 minutes over 32 merge-group runs and 4.2 to 11.1 over 30 `main`
-        # pushes; 20 is about 1.8x that maximum.
+        # (#15192), with nothing to stop it before GitHub's 6-hour job limit. A merge group or `main`
+        # push makes two runs here, then one for `.github/scripts`; together they took 294 to 373 s
+        # on #15641, and 20 minutes is about 3x the slowest.
         timeout-minutes: 20
         env:
-          # The `Makefile` leaves pyright single-process by default, for laptops where a worker
-          # per core swaps. A runner has the memory, and this step is the longest in the job, so
-          # CI opts back in. Each worker is its own Node process holding most of the project's
-          # types, and empties its whole type cache whenever its heap passes 90% of Node's limit,
-          # then re-evaluates everything it still needs, which a 6 GB heap makes rarer. Three
-          # workers with it no longer fit the runner's 16 GB: on 2026-11-27 they filled its memory
-          # and swap, which matches the runners merge groups lost mid-pyright. Two fit with 3 GB to
-          # spare. They take up to about 370 s, the pull request budget below, so a pull request,
-          # which gets here only when pyright-rs did not pass, keeps three and the risk of running
-          # out of memory. A 4 GB heap also fits three workers, but they empty the cache about 30
-          # times a run, and one `--verbose` run then reported an `Unnecessary "# pyright: ignore"`
-          # error that other runs did not. Whether two workers ever do that is not measured.
-          PYRIGHT_THREADS: ${{ github.event_name == 'pull_request' && '3' || '2' }}
-          NODE_OPTIONS: --max-old-space-size=6144
+          # A pyright process empties its type cache once its heap passes about 86% of Node's limit,
+          # even in the middle of a file, and can then report a used `import a.b` as unused or a
+          # type as unknown (#15632). So merge groups and `main` pushes check the root project as two
+          # single-process runs, one after the other, each over half of pyright's file list, with a
+          # 12 GB heap (`PYRIGHT_PARTS`). Two samples of each layout and three of the halves, on
+          # different runners (#15641); wall is the sum of pyright's own times, `.github/scripts` included:
+          #
+          #   layout                              cache flushes  heap                      runner peak      wall
+          #   two workers in parallel, 6 GB heap  11 and 44      5.4 to 5.7 GB at flush    12.8 to 13.1 GB  317 and 327 s
+          #   one process, 12 GB heap             46 and 51      10.7 to 11.2 GB at flush  13.0 GB          319 and 328 s
+          #   two halves in turn, 12 GB heap      0              8.4 and 6.2 GB at most    9.7 GB           294 to 373 s
+          #
+          # Three workers in parallel fill the runner's 16 GB. A pull request gets here only when
+          # pyright-rs did not pass, and keeps them with a 6 GB heap, and with that the risk of
+          # running out of memory and of flushing: the halves took up to 373 s, over its 370 s budget.
+          PYRIGHT_THREADS: ${{ github.event_name == 'pull_request' && '3' || '' }}
+          PYRIGHT_PARTS: ${{ github.event_name != 'pull_request' && '2' || '' }}
+          NODE_OPTIONS: ${{ github.event_name == 'pull_request' && '--max-old-space-size=6144' || '--max-old-space-size=12288' }}
           # Fail a passing pyright run that outlasts this many seconds, so a change that makes
           # pyright itself slow fails its own PR instead of `main`. #8077 made pyright slow and
           # nothing caught it (see #8177): pyright ran 328 to 490 s over the five `main` runs
