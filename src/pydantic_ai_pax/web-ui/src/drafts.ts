@@ -1,0 +1,117 @@
+const DRAFT_PREFIX = 'clai-draft:'
+/** Keep the most recently edited sessions so closed or deleted ones age out on their own. */
+const DRAFT_LIMIT = 50
+/** Cap total stored characters so text drafts stay well within `localStorage`'s budget. */
+const MAX_TOTAL_CHARS = 200_000
+
+export type Drafts = ReadonlyMap<string, string>
+
+interface StoredDraft {
+  id: string
+  at: number
+  text: string
+}
+
+let lastAt = 0
+
+function nextTimestamp(): number {
+  const now = Date.now()
+  lastAt = now > lastAt ? now : lastAt + 1
+  return lastAt
+}
+
+function draftKey(id: string): string {
+  return `${DRAFT_PREFIX}${id}`
+}
+
+function parseDraft(id: string, raw: string | null): StoredDraft | null {
+  if (!id || raw === null) return null
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
+    const { at, text } = parsed as { at?: unknown; text?: unknown }
+    if (typeof at !== 'number' || !Number.isFinite(at) || typeof text !== 'string' || !text) return null
+    return { id, at, text }
+  } catch {
+    return null
+  }
+}
+
+/** Read every valid `clai-draft:<id>` entry currently in `localStorage`, oldest first. */
+function readStoredDrafts(): StoredDraft[] {
+  const found: StoredDraft[] = []
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i)
+      if (!key?.startsWith(DRAFT_PREFIX)) continue
+      const entry = parseDraft(key.slice(DRAFT_PREFIX.length), localStorage.getItem(key))
+      if (entry) found.push(entry)
+    }
+  } catch {
+    return []
+  }
+  found.sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  return found
+}
+
+/** Split `entries` (oldest first) into the newest entries within the count and character limits and the ones to drop. */
+function partitionDrafts(entries: readonly StoredDraft[]): { kept: StoredDraft[]; dropped: StoredDraft[] } {
+  const kept: StoredDraft[] = []
+  const dropped: StoredDraft[] = []
+  let chars = 0
+  let full = false
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]
+    if (!entry) continue
+    if (entry.text.length > MAX_TOTAL_CHARS) {
+      dropped.push(entry)
+      continue
+    }
+    if (full || kept.length >= DRAFT_LIMIT || chars + entry.text.length > MAX_TOTAL_CHARS) {
+      full = true
+      dropped.push(entry)
+      continue
+    }
+    kept.push(entry)
+    chars += entry.text.length
+  }
+  kept.reverse()
+  return { kept, dropped }
+}
+
+/** Load saved per-session text drafts from `localStorage`, ignoring unreadable or invalid entries. */
+export function loadDrafts(): Drafts {
+  const { kept } = partitionDrafts(readStoredDrafts())
+  return new Map(kept.map((entry) => [entry.id, entry.text]))
+}
+
+/** Return `drafts` with `id` updated to `text`, or removed when empty. */
+export function setSessionDraft(drafts: Drafts, id: string, text: string): Drafts {
+  if (!id) return drafts
+  if (!text) {
+    if (!drafts.has(id)) return drafts
+    const next = new Map(drafts)
+    next.delete(id)
+    return next
+  }
+  if (drafts.get(id) === text) return drafts
+  const next = new Map(drafts)
+  next.set(id, text)
+  return next
+}
+
+/** Persist one session's draft under its own `localStorage` key, removing it when empty or oversized and pruning overflow. */
+export function saveSessionDraft(id: string, text: string): void {
+  if (!id) return
+  try {
+    if (!text || text.length > MAX_TOTAL_CHARS) {
+      localStorage.removeItem(draftKey(id))
+      return
+    }
+    localStorage.setItem(draftKey(id), JSON.stringify({ at: nextTimestamp(), text }))
+    const { dropped } = partitionDrafts(readStoredDrafts())
+    for (const entry of dropped) localStorage.removeItem(draftKey(entry.id))
+  } catch {
+    // Nothing to do: editing keeps working in memory.
+  }
+}
