@@ -17,8 +17,9 @@ from pydantic_ai.exceptions import ToolFailed, UserError
 from pydantic_ai.external_events import (
     ExternalEventError,
     _check_timeout,  # pyright: ignore[reportPrivateUsage]
-    wait_for_external_event,
+    _wait_for_external_event,  # pyright: ignore[reportPrivateUsage]
 )
+from pydantic_ai.messages import DeferredToolCallsWaitEndEvent, DeferredToolCallsWaitStartEvent
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, DeferredToolResults, RunContext, ToolDenied
 
 from .abstract import AbstractCapability, CapabilityOrdering
@@ -71,7 +72,9 @@ class HandleDeferredToolCalls(AbstractCapability[AgentDepsT]):
       currently Temporal with [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability]
       and AWS Lambda durable functions with Pydantic AI Harness's `AWSLambdaDurability`, the engine
       records the handler's answer and suspends the run while it waits. Other durable engines refuse
-      the wait with a [`UserError`][pydantic_ai.exceptions.UserError].
+      the wait with a [`UserError`][pydantic_ai.exceptions.UserError]. While it waits, the run emits a
+      [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent], and a
+      [`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent] when the wait ends.
 
     See [Handle Deferred Tool Calls](../capabilities/handle-deferred-tool-calls.md).
 
@@ -218,16 +221,37 @@ class HandleDeferredToolCalls(AbstractCapability[AgentDepsT]):
         self, handler: _TokenHandler[AgentDepsT], ctx: RunContext[AgentDepsT], requests: DeferredToolRequests
     ) -> DeferredToolResults:
         """Hand the requests and a token to `handler`, and resolve the calls with the answer it or the token's resolver gives."""
+        waiting: list[str] = []  # the token, once the wait was announced
+
+        async def on_wait(token: str) -> None:
+            waiting.append(token)
+            ctx._emit_event(  # pyright: ignore[reportPrivateUsage]
+                DeferredToolCallsWaitStartEvent(requests=requests, token=token, name=self.name)
+            )
+
+        def wait_ended(error: str | None) -> None:
+            if waiting:
+                ctx._emit_event(  # pyright: ignore[reportPrivateUsage]
+                    DeferredToolCallsWaitEndEvent(
+                        token=waiting[0],
+                        name=self.name,
+                        tool_call_ids=[call.tool_call_id for call in (*requests.approvals, *requests.calls)],
+                        error=error,
+                    )
+                )
+
         try:
-            payload = await wait_for_external_event(
-                self.name, ask=partial(_ask, handler, ctx, requests), timeout=self.timeout
+            payload = await _wait_for_external_event(
+                self.name, ask=partial(_ask, handler, ctx, requests), timeout=self.timeout, on_wait=on_wait
             )
         except ExternalEventError as error:
+            wait_ended(str(error))
             message = f'No decision on this tool call arrived: {error}'
             return requests.build_results(
                 approvals={call.tool_call_id: ToolDenied(message) for call in requests.approvals},
                 calls={call.tool_call_id: ToolFailed(message) for call in requests.calls},
             )
+        wait_ended(None)
         try:
             decision = _RESULTS_ADAPTER.validate_python(payload)
             # `build_results` checks `approvals` and `calls` only; without this, a decision could set the

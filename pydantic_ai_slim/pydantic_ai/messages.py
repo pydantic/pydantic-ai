@@ -8752,6 +8752,73 @@ class DeferredToolResultsEvent:
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 
+@dataclass(repr=False, kw_only=True)
+class DeferredToolCallsWaitStartEvent:
+    """Deferred tool calls are waiting inside the run for an answer that will arrive through a resume token.
+
+    Emitted when a [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler that
+    takes a resume token has handed the token on by returning `None`, right before the run starts waiting.
+    It reaches stream consumers while the run waits, so a frontend can show the pending calls and offer to
+    answer them. It isn't emitted when the handler answers in place, or when the token was already resolved
+    by the time the handler returned. A
+    [`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent] with the same
+    `token` follows once the wait ends, unless the run is cancelled while it waits.
+
+    In a durable run, the engine must support it: currently the default in-process wait and Temporal
+    with [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability]. On other engines that
+    support waiting, the run waits without this event.
+
+    See [Showing the wait in a stream](../capabilities/handle-deferred-tool-calls.md#showing-the-wait-in-a-stream).
+    """
+
+    requests: DeferredToolRequests
+    """The calls the answer will resolve: those still pending when the handler was called."""
+
+    token: str = field(repr=False)
+    """The resume token the handler was given. Whoever resolves it decides the calls.
+
+    Keep it on the server: don't forward it to a client, log it, or send it anywhere the handler wouldn't.
+    UI adapters never forward it. See [the threat model](https://github.com/pydantic/pydantic-ai/blob/main/THREAT_MODEL.md).
+    """
+
+    name: str
+    """The wait's name, [`HandleDeferredToolCalls.name`][pydantic_ai.capabilities.HandleDeferredToolCalls.name]."""
+
+    event_kind: Literal['deferred_tool_calls_wait_start'] = 'deferred_tool_calls_wait_start'
+    """Event type identifier, used as a discriminator."""
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+@dataclass(repr=False, kw_only=True)
+class DeferredToolCallsWaitEndEvent:
+    """A wait a [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent] announced has ended.
+
+    The token was resolved, failed, or the wait timed out. It's emitted before the answer is checked, so a
+    frontend can clear the pending calls even when the answer turns out to be invalid and the run fails.
+    The run then goes on as it does after any handler: a
+    [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent] for the whole handler chain,
+    and a [`FunctionToolResultEvent`][pydantic_ai.messages.FunctionToolResultEvent] for each resolved call.
+    """
+
+    token: str = field(repr=False)
+    """The resume token of the wait, as on its start event."""
+
+    name: str
+    """The wait's name, as on its start event."""
+
+    tool_call_ids: list[str]
+    """The IDs of the calls the wait was for, in the order of its start event's `requests` (approvals first)."""
+
+    error: str | None = None
+    """Why no answer arrived, when the wait timed out or the token was failed; `None` when it was resolved."""
+
+    event_kind: Literal['deferred_tool_calls_wait_end'] = 'deferred_tool_calls_wait_end'
+    """Event type identifier, used as a discriminator."""
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
 @dataclass(repr=False)
 class RealtimeTurnCompleteEvent:
     """The model exchange is over: what `RealtimeSession.wait_for_reply()` waits for has come.
@@ -8974,6 +9041,8 @@ HandleResponseEvent = Annotated[
     | OutputToolResultEvent
     | DeferredToolRequestsEvent
     | DeferredToolResultsEvent
+    | DeferredToolCallsWaitStartEvent
+    | DeferredToolCallsWaitEndEvent
     | ModelResponseRejectedEvent,
     pydantic.Discriminator('event_kind'),
 ]
