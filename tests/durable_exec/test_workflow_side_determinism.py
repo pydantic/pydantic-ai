@@ -213,6 +213,7 @@ _ACCEPTED: dict[tuple[str, str, str], tuple[int, str]] = {
         2,
         'yields the `done` set in call order, so tasks that finish in one wakeup replay in the order they were recorded',
     ),
+    (f'{CORE}/_tool_execution.py', '_iter_buffered_once_waiting', 'asyncio.wait'): (2, _WAIT_STATE),
     (f'{CORE}/agent/__init__.py', '_run_lifecycle_hooks', 'asyncio.wait'): (1, _WAIT_STATE),
     (f'{CORE}/durable_exec/temporal/_activity_execution.py', '_await_with_single_cancel', 'asyncio.wait'): (
         2,
