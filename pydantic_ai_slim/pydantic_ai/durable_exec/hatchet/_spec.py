@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from hatchet_sdk.exceptions import NonDeterminismError
 from pydantic_core import PydanticSerializationError
 
 from pydantic_ai.durable_exec._codec import JSON_CODEC
@@ -38,4 +39,5 @@ HATCHET_ENGINE_SPEC = DurabilityEngineSpec(
     journal_discovery=True,
     sequential_tools_in_durable_context=False,
     tool_config_key='hatchet',
+    nondeterminism_error_types=(NonDeterminismError,),
 )

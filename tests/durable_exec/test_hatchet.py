@@ -79,7 +79,7 @@ with try_import() as imports_successful:
     from hatchet_sdk.clients.rest.api.durable_tasks_api import DurableTasksApi
     from hatchet_sdk.clients.rest.models.v1_durable_event_log_entry import V1DurableEventLogEntry
     from hatchet_sdk.config import EmbeddedHatchetConfig
-    from hatchet_sdk.exceptions import TaskRunError
+    from hatchet_sdk.exceptions import NonDeterminismError, TaskRunError
 
     from pydantic_ai.durable_exec._operation import ModelCancelSuspendedResponseParams, ToolsetCallToolParams
     from pydantic_ai.durable_exec.hatchet import (
@@ -96,7 +96,10 @@ with try_import() as imports_successful:
         hatchet_task_name,
     )
     from pydantic_ai.durable_exec.hatchet._run_context import stable_capability_ids
-    from pydantic_ai.durable_exec.hatchet._spec import _serialization_failure  # pyright: ignore[reportPrivateUsage]
+    from pydantic_ai.durable_exec.hatchet._spec import (
+        HATCHET_ENGINE_SPEC,
+        _serialization_failure,  # pyright: ignore[reportPrivateUsage]
+    )
     from pydantic_ai.durable_exec.hatchet._transports import (
         HatchetParameterTransports,
         _RequestWire,  # pyright: ignore[reportPrivateUsage]
@@ -1213,6 +1216,11 @@ def test_request_sets_cross_sorted():
     assert payload == {'model_request_parameters': {'revealed_tool_names': ['alpha', 'bravo', 'charlie']}}
 
 
+def test_diverged_replay_fails_the_run():
+    """Hatchet's error for a replay that diverged from the event log fails the run, even raised in a Code Mode sandbox."""
+    assert HATCHET_ENGINE_SPEC.nondeterminism_error_types == (NonDeterminismError,)
+
+
 def test_model_error_with_unencodable_body_crosses_as_text():
     """A model error whose body isn't UTF-8 crosses as its message instead of failing the task with an encoding error."""
     error = ModelHTTPError(status_code=400, model_name='rejecting', body=b'\xff')
@@ -1226,16 +1234,6 @@ async def test_errors_a_retry_cannot_fix_are_not_retried(app: App, kind: str):
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         await app.unretryable.run.aio_run(Prompt(prompt=kind))
     assert app.unretryable.calls == [kind]
-
-
-async def test_engine_without_durable_event_log_is_refused(app: App, monkeypatch: pytest.MonkeyPatch):
-    """An engine too old to record child tasks in the event log can't replay a run, so the run refuses to start."""
-    app.unserializable.calls.clear()
-    monkeypatch.setattr(DurableContext, '_supports_durable_eviction', property(lambda self: False))
-    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        output = await app.unserializable.run.aio_run(Prompt(prompt='hi'))
-    assert 'records no child tasks in the event log' in output['error']
-    assert app.unserializable.calls == []
 
 
 async def test_unserializable_tool_result_is_not_retried(app: App):

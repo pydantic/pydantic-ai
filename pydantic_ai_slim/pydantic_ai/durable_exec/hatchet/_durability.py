@@ -11,7 +11,6 @@ from weakref import WeakKeyDictionary
 
 import anyio
 from hatchet_sdk import DurableContext, Hatchet, NonRetryableError, Standalone
-from hatchet_sdk.engine_version import MinEngineVersion
 from pydantic import JsonValue, TypeAdapter
 from pydantic_core import to_json
 
@@ -54,7 +53,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolsetTool
 
-from ._clock import durable_clock
+from ._clock import advance_durable_clock, durable_clock
 from ._event_stream import HatchetAgentRunEvents, HatchetEventStream, publish_event, task_event_stream_handler
 from ._operation_backend import (
     HatchetOperationBackend,
@@ -404,14 +403,6 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
                 'rather than through a `DynamicCapability`.'
             )
         durable_ctx = self._durable_context()
-        if not durable_ctx._supports_durable_eviction:  # pyright: ignore[reportPrivateUsage]
-            # Such an engine spawns child tasks as plain runs, outside the event log, so a replay runs them again.
-            raise UserError(
-                f'Hatchet engine {durable_ctx._engine_version or "of unknown version"} records no child tasks in the '  # pyright: ignore[reportPrivateUsage]
-                f'event log of a durable task, so it cannot replay an agent run. Upgrade it to '
-                f'{MinEngineVersion.DURABLE_EVICTION} or later.'
-            )
-
         # Recorded before the run spawns anything, so a replay starts its clock at the same time. A run with a
         # `timeout=` recorded it already, to count the deadline from.
         start = _run_start_times.get(durable_ctx, {}).pop(ctx.run_id, None) or await durable_ctx.aio_now()
@@ -429,7 +420,9 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
         # Hatchet takes seconds to wake a durable task even from a zero-length sleep, which waits for nothing.
         if seconds <= 0:
             return
-        await self._durable_context().aio_sleep_for(timedelta(seconds=seconds))
+        durable_ctx = self._durable_context()
+        await durable_ctx.aio_sleep_for(timedelta(seconds=seconds))
+        advance_durable_clock(await durable_ctx.aio_now())
 
     @contextmanager
     def _tool_run_context_scope(self, ctx: RunContext[AgentDepsT]) -> Generator[RunContext[AgentDepsT]]:

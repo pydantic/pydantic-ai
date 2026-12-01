@@ -38,7 +38,7 @@ Install Pydantic AI with the Hatchet extra:
 pip/uv-add 'pydantic-ai-slim[hatchet]'
 ```
 
-The extra installs `hatchet-sdk` 2.0, which is still a pre-release.
+The extra installs `hatchet-sdk` 2.0, which needs a Hatchet engine of v0.80.0 or later.
 
 Attach `HatchetDurability` to the agent, call the agent from a durable task, and pass the capability's [`workflows`][pydantic_ai.durable_exec.hatchet.HatchetDurability.workflows] to the worker alongside that task:
 
