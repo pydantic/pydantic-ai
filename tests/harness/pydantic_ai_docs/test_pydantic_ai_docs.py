@@ -6,7 +6,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 import httpx2
@@ -360,16 +360,22 @@ class TestPydanticAIDocsCapability:
         assert capability.get_toolset() is registered
         assert (await capability.for_run(_run_context())).get_toolset() is registered
 
-    @pytest.mark.parametrize('in_construction_time_tree', [False, True])
+    @pytest.mark.parametrize('tree', ['none', 'construction_time', 'construction_time_copy'])
     async def test_toolset_outside_a_run_copy_caches_nothing(
-        self, in_construction_time_tree: bool, tmp_path: Path, workspace: Workspace
+        self, tree: Literal['none', 'construction_time', 'construction_time_copy'], tmp_path: Path, workspace: Workspace
     ) -> None:
         """Without a run's copy, as when used directly or in a durable worker's tree, no run owns a cache."""
         (tmp_path / 'hooks.md').write_text('# Before', encoding='utf-8')
         capability = PydanticAIDocs[None](local_docs_path=tmp_path)
         toolset = capability.get_toolset()
         assert isinstance(toolset, PydanticAIDocsToolset)
-        ctx = replace(_run_context(workspace), root_capability=capability if in_construction_time_tree else None)
+        # A copy made outside `for_run`, such as by `with_authority()`, shares the toolset but is no run's copy.
+        root = {
+            'none': None,
+            'construction_time': capability,
+            'construction_time_copy': capability.with_authority('none'),
+        }
+        ctx = replace(_run_context(workspace), root_capability=root[tree])
         tools = await toolset.get_tools(ctx)
 
         first = await toolset.call_tool('read_pyai_docs', {'topic': 'hooks'}, ctx, tools['read_pyai_docs'])

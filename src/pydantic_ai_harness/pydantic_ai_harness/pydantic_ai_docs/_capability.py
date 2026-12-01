@@ -82,10 +82,8 @@ class PydanticAIDocs(AbstractCapability[AgentDepsT]):
     wrap them in `PrefixTools`, since their tool names are the same.
     """
 
-    _cache: dict[PydanticAIDocsTopic, str] = field(
-        default_factory=dict[PydanticAIDocsTopic, str], init=False, repr=False, compare=False
-    )
-    """This run's in-memory doc cache, which the shared toolset reads from the run's copy of the capability."""
+    _cache: dict[PydanticAIDocsTopic, str] | None = field(default=None, init=False, repr=False, compare=False)
+    """This run's in-memory doc cache, which only `for_run` creates, so no other copy holds one that runs share."""
 
     _toolset: PydanticAIDocsToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one `read_pyai_docs` toolset, shared with per-run copies so durable execution sees the leaf it registered."""
@@ -100,7 +98,7 @@ class PydanticAIDocs(AbstractCapability[AgentDepsT]):
         # Build the toolset first so it belongs to this capability rather than to the copy.
         self.get_toolset()
         run = replace_no_init(self)
-        run._cache = {}
+        run._cache = {} if self.cache else None
         return run
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
@@ -138,15 +136,11 @@ class PydanticAIDocs(AbstractCapability[AgentDepsT]):
     def _run_cache(self, ctx: RunContext[AgentDepsT]) -> dict[PydanticAIDocsTopic, str] | None:
         """The cache of the run's copy of this capability, which shares its toolset.
 
-        `None` when caching is off, or when the context holds no copy: a durable worker's tree holds the
-        construction-time capability, whose cache every run would share.
+        `None` when caching is off, or when the context holds no run's copy: a durable worker's tree holds
+        the construction-time capability, or a copy of it made outside `for_run`.
         """
-        if not self.cache:
-            return None
         run_capability = find_run_capability(ctx, self, self._docs_toolset)
-        if run_capability is None or run_capability is self:
-            return None
-        return run_capability._cache
+        return None if run_capability is None else run_capability._cache
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
