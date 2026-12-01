@@ -10,6 +10,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai._capability_loads import keep_capability_loads
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
@@ -39,14 +40,15 @@ from pydantic_ai_harness.compaction import (
     SummarizingCompaction,
     compact_now,
 )
-from pydantic_ai_harness.compaction._capability_loads import keep_capability_loads
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 INSTRUCTIONS = 'Call get_forecast with a city name.'
-STATED_INSTRUCTIONS = f'<system><context id="capability:weather">\n{INSTRUCTIONS}\n</context></system>'
+STATED_INSTRUCTIONS = f'<system><pyai:context id="capability:weather">\n{INSTRUCTIONS}\n</pyai:context></system>'
 """The capability's instructions in the system voice, as `FunctionModel` receives them."""
 STYLE_INSTRUCTIONS = 'Answer in one sentence.'
-STATED_STYLE_INSTRUCTIONS = f'<system><context id="capability:style">\n{STYLE_INSTRUCTIONS}\n</context></system>'
+STATED_STYLE_INSTRUCTIONS = (
+    f'<system><pyai:context id="capability:style">\n{STYLE_INSTRUCTIONS}\n</pyai:context></system>'
+)
 SUMMARY = 'Athens was sunny.'
 """Short enough that the compacted history, the unloaded-capability note included, is smaller than the original."""
 UNLOADED_NOTE = (

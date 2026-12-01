@@ -99,7 +99,7 @@ print(dice_result.all_messages())
                 tool_name='roll_dice', args={}, tool_call_id='pyd_ai_tool_call_id'
             )
         ],
-        usage=RequestUsage(cost=Decimal('0.0000480'), input_tokens=54, output_tokens=2),
+        usage=RequestUsage(cost=Decimal('0.000096'), input_tokens=54, output_tokens=2),
         model_name='{{ google:medium.name }}',
         model_id='{{ google:medium }}',
         timestamp=datetime.datetime(...),
@@ -126,9 +126,7 @@ print(dice_result.all_messages())
                 tool_name='get_player_name', args={}, tool_call_id='pyd_ai_tool_call_id'
             )
         ],
-        usage=RequestUsage(
-            cost=Decimal('0.00005625'), input_tokens=55, output_tokens=4
-        ),
+        usage=RequestUsage(cost=Decimal('0.0001125'), input_tokens=55, output_tokens=4),
         model_name='{{ google:medium.name }}',
         model_id='{{ google:medium }}',
         timestamp=datetime.datetime(...),
@@ -155,7 +153,7 @@ print(dice_result.all_messages())
                 content="Congratulations Anne, you guessed correctly! You're a winner!"
             )
         ],
-        usage=RequestUsage(cost=Decimal('0.000087'), input_tokens=56, output_tokens=12),
+        usage=RequestUsage(cost=Decimal('0.000174'), input_tokens=56, output_tokens=12),
         model_name='{{ google:medium.name }}',
         model_id='{{ google:medium }}',
         timestamp=datetime.datetime(...),
@@ -270,10 +268,15 @@ Even better, Pydantic AI extracts the docstring from functions and (thanks to [g
 
 [Griffe supports](https://mkdocstrings.github.io/griffe/reference/docstrings/#docstrings) extracting parameter descriptions from `google`, `numpy`, and `sphinx` style docstrings. Pydantic AI will infer the format to use based on the docstring, but you can explicitly set it using [`docstring_format`][pydantic_ai.tools.DocstringFormat]. You can also enforce parameter requirements by setting `require_parameter_descriptions=True`. This will raise a [`UserError`][pydantic_ai.exceptions.UserError] if a parameter description is missing.
 
-Three parts of the docstring reach the model: the leading description, the parameter descriptions (including
-those under `Keyword Args` or `Other Parameters`), and the first entry of the returns section. Other sections
-Griffe can parse, such as `Raises`, `Examples`, `Notes`, `Warnings` and `Yields`, are dropped, so anything the
-model needs to act on belongs in the leading description, a parameter description, or the first returns entry.
+Four parts of the docstring reach the model: the description text, the parameter descriptions (including
+those under `Keyword Args` or `Other Parameters`), the first entry of the returns section, and recognized
+admonition sections, such as `Warning:`, `Warnings:`, `Note:` and `Important:`, header included.
+Other sections Griffe can parse, such as `Raises`, `Examples`, `Yields` and `Warns` (which lists the warning
+classes a function emits, unlike a `Warnings:` admonition), are dropped, so anything the model needs to act on
+belongs in the description text, a parameter description, the first returns entry, or an admonition section.
+When a function has a return annotation, the whole text of a Google-style `Returns:` section, including any
+`type:` prefix, is the return description and no separate return type is sent; without one, text before the
+first colon is treated as the return type.
 
 To demonstrate a tool's schema, here we use [`FunctionModel`][pydantic_ai.models.function.FunctionModel] to print the schema a model would receive:
 
@@ -381,6 +384,8 @@ print(test_model.last_model_request_parameters.function_tools)
 _(This example is complete, it can be run "as is")_
 
 A model whose [profile](models/overview.md#models-and-providers) inlines `$defs`, for example with [`InlineDefsJsonSchemaTransformer`][pydantic_ai.profiles.InlineDefsJsonSchemaTransformer], receives a copy of each referenced definition wherever it is referenced. Pydantic AI allows up to 250,000 JSON values in those copies per tool or output schema, counting each object, array, string, number, boolean and null once. Past that, it raises a [`UserError`][pydantic_ai.exceptions.UserError] before sending the request, with a message such as `The JSON schema of tool 'search' is too large` that names the limit. To fix this, refer to large definitions from fewer places, leave the tool out of requests with [`prepare_tools`](tools-advanced.md#prepare-tools) or a [`FilteredToolset`][pydantic_ai.toolsets.FilteredToolset], or use a model that keeps `$ref`s.
+
+A `$ref` under `not`, `if`/`then`/`else` or a similar keyword is copied too. When writing those out would take the schema past the limit, no error is raised and none of them is written out: each such `$ref` is left as written, pointing at a definition the schema sent no longer contains.
 
 ### Docstrings {#docstrings}
 
@@ -491,6 +496,12 @@ generates on its own, so opting an enum in is the only thing that changes what a
 Members without a docstring keep a bare `const`, and a docstring under an alias (`urgent = 'high'` beside
 `high = 'high'`) describes the option it was written for. A `Literal` has nowhere to write a docstring, so it is
 unaffected.
+
+The docstrings are read from the enum's source, including the cell of a Jupyter or IPython notebook it was
+defined in. An opted-in enum with no source to read, such as one built by calling an opted-in enum class
+(`Priority('Urgency', {...})`), is sent as its plain list of values, with an
+[`EnumDocstringsUnavailableWarning`][pydantic_ai.exceptions.EnumDocstringsUnavailableWarning]; describe such
+options with [`Choices()`][pydantic_ai.output.Choices] instead.
 
 Wherever Pydantic AI describes an opted-in enum to a model — a tool parameter, an [output type](output.md), or a
 field of a model of your own — the descriptions come along.

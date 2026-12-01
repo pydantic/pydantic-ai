@@ -135,6 +135,8 @@ The run lifecycle is dispatched once per agent run. `wrap_run` (registered via `
 
 A [realtime session](realtime/capabilities.md) is a run: the same four hooks fire once around the session, with `wrap_run` recovery and `after_run` result transformation applied when the session closes.
 
+So is [`compact_history()`][pydantic_ai.agent.AbstractAgent.compact_history], which ends after its compaction step without a model response: `wrap_run`, `after_run` and the final `AgentRunResultEvent` get a result whose `output` is `None`, whatever the agent's `output_type`. A hook that reads `result.output`, say to log, validate or store the answer, should allow for `None` there. Its one model request step compacts inside the `wrap_model_request` chain and then ends without sending the request, by raising a `BaseException` that isn't an `Exception` out of `handler()`: let it propagate, as `except Exception` does.
+
 ### Node hooks
 
 | `hooks.on.` | Constructor kwarg | `AbstractCapability` method |
@@ -207,7 +209,9 @@ To skip validation, raise [`SkipToolValidation(args)`][pydantic_ai.exceptions.Sk
 
 A tool call can only be [deferred](deferred-tools.md) once its arguments have been validated, so a call with invalid arguments is retried instead of reaching whoever resolves the deferral. So [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired] and [`CallDeferred`][pydantic_ai.exceptions.CallDeferred] can be raised from `after_tool_validate` (and from `tool_validate` after its `handler()` has returned), but raising them from `before_tool_validate`, from `tool_validate` before it calls `handler()`, or from `tool_validate_error` is a [`UserError`][pydantic_ai.exceptions.UserError]. A deferral from a tool's [`args_validator`](tools-advanced.md#args-validator) is held until `after_tool_validate` has checked the validated arguments; a deferral raised by `tool_validate` after its handler returns happens after that gate has already run.
 
-Whoever resolves the deferral is shown the arguments as the model sent them, not as these hooks rewrote them. If they approve the call, the hooks run again and the tool runs with the rewritten arguments. [Human-in-the-Loop Tool Approval](deferred-tools.md#human-in-the-loop-tool-approval) shows where to change arguments instead.
+An [external tool](deferred-tools.md#external-tool-execution) is executed outside the run, which therefore can't approve its calls, so raising `ApprovalRequired` while validating one is a [`UserError`][pydantic_ai.exceptions.UserError]. Raise `CallDeferred` instead, with any `metadata` the code that executes the call needs to approve it.
+
+Whoever resolves the deferral can see the arguments as these hooks rewrote them in [`validated_args`][pydantic_ai.tools.DeferredToolRequests.validated_args], while the deferred `ToolCallPart` keeps the model's. If they approve the call, the hooks run again on the model's arguments. [Human-in-the-Loop Tool Approval](deferred-tools.md#human-in-the-loop-tool-approval) covers a hook whose rewrite can differ the second time.
 
 ### Tool execution hooks
 
@@ -510,6 +514,7 @@ Hooks can raise [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] to ask the mod
 - `wrap_model_request`: the response is preserved only if the handler was called
 - Retries count against the output side of the agent's retry budget
 - [`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] can't retry a response it has already streamed as final output, so a `ModelRetry` rejecting it raises [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior] when the `async with` block exits. [`run_stream_events()`][pydantic_ai.agent.AbstractAgent.run_stream_events] and [`iter()`][pydantic_ai.agent.Agent.iter] retry it
+- On a streamed request, `after_model_request` runs once the model stream ends, before the stream the consumer reads ends, so a [`ModelResponseRejectedEvent`][pydantic_ai.messages.ModelResponseRejectedEvent] reporting its `ModelRetry` comes [right after the rejected response's events](agent.md#rejected-responses). The run counts the response's usage at that point too, rather than when the consumer leaves the stream, as it does without such a hook
 
 **Tool hooks** (`before/after_tool_validate`, `wrap_tool_validate`, `on_tool_validate_error`, `before/after_tool_execute`, `wrap_tool_execute`, `on_tool_execute_error`):
 

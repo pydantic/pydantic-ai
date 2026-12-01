@@ -15,15 +15,22 @@ Classification mirrors the engines' own wrapping: only the leaf types the wrappe
 are rejected. A custom `AbstractToolset` leaf that executes I/O isn't recognized and passes through —
 the same blind spot the constructor-time `dbosify`/`prefectify`/`temporalize` wrapping already has for
 unknown leaf types.
+
+The deprecated durable wrapper agents also check their agent's capabilities here at construction time, in
+`reject_durable_unsupported_capabilities`, since they add no durability capability for one to refuse.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Any, Literal
+from collections.abc import Collection, Sequence
+from typing import TYPE_CHECKING, Any, Literal
 
+from ..capabilities.abstract import leaf_capabilities
 from ..exceptions import UserError
 from ..toolsets import AbstractToolset
+
+if TYPE_CHECKING:
+    from ..agent.abstract import AbstractAgent
 
 RuntimeToolsetKind = Literal['function', 'mcp', 'dynamic']
 """A leaf toolset kind that a durable execution engine may need to reject when passed per-run."""
@@ -52,6 +59,32 @@ def reject_run_timeout(timeout: float | None, *, wrapper: str, capability: str) 
         )
 
 
+def realtime_in_container_error(*, engine: str, container_noun: str, unit_noun: str) -> UserError:
+    """The error raised when a realtime session, or the signaling for one, starts in a durable container's own code."""
+    return UserError(
+        f'Realtime sessions cannot run in {engine} {container_noun} code: a live provider connection cannot be '
+        'recorded or replayed. That includes `answer_webrtc_offer()`, `create_client_secret()` and `hang_up()`, '
+        f'which send provider requests. Use them outside the {container_noun}, or inside a durable {unit_noun}. '
+        'See https://pydantic.dev/docs/ai/realtime/deployment/#durable-execution'
+    )
+
+
+def reject_durable_unsupported_capabilities(agent: AbstractAgent[Any, Any], *, wrapper: str) -> None:
+    """Reject a capability that cannot run durably when a deprecated durable wrapper agent wraps `agent`.
+
+    Such a capability refuses a durability capability in its own `for_agent`, but the wrapper adds none, and the
+    capabilities of the agent it wraps are already bound, so the wrapper refuses them itself.
+    """
+    for capability in leaf_capabilities(agent.root_capability):
+        reason = capability._durable_unsupported_reason  # pyright: ignore[reportPrivateUsage]
+        if reason is not None:
+            raise UserError(
+                f'`{type(capability).__name__}` does not support durable execution, so the deprecated `{wrapper}` '
+                f'cannot wrap an agent that uses it: {reason}. Use it on an agent that runs outside the durable '
+                'workflow or flow.'
+            )
+
+
 def _runtime_toolset_kind(toolset: AbstractToolset[Any]) -> RuntimeToolsetKind | None:
     """Classify a leaf toolset for durable-execution runtime support, or `None` if it needs no wrapping."""
     from ..toolsets._dynamic import DynamicToolset
@@ -73,6 +106,44 @@ def _runtime_toolset_kind(toolset: AbstractToolset[Any]) -> RuntimeToolsetKind |
     return None
 
 
+def _all_tools_opt_out(toolset: AbstractToolset[Any], tool_config_key: str | None) -> bool:
+    """Whether every tool of a `FunctionToolset` opts out of durable wrapping, so it needs no registration.
+
+    A tool opts out with `False` under the engine's own `tool_config_key`, or, when that isn't set, as an async tool
+    with `durable=False`.
+    """
+    from ..toolsets.function import FunctionToolset
+    from ._toolset import opts_out_of_durable_unit
+
+    assert isinstance(toolset, FunctionToolset)
+    return bool(toolset.tools) and all(
+        (tool_config_key is not None and (tool.metadata or {}).get(tool_config_key) is False)
+        or (
+            opts_out_of_durable_unit(tool.durable, tool.metadata, engine_key=tool_config_key)
+            and tool.function_schema.is_async
+        )
+        for tool in toolset.tools.values()
+    )
+
+
+def _opt_out_hint(tool_config_key: str | None, rejected_kinds: Collection[RuntimeToolsetKind]) -> str:
+    """How the tools of a rejected `FunctionToolset` can opt out of durable wrapping to be allowed at runtime.
+
+    Only a `FunctionToolset` can opt out; an MCP or dynamic toolset's tools can't leave their durable unit.
+    """
+    if 'function' not in rejected_kinds:
+        return ''
+    engine_opt_out = (
+        f' (or metadata={{{tool_config_key!r}: False}}, which takes precedence when set)'
+        if tool_config_key is not None
+        else ''
+    )
+    return (
+        " Async tools that don't need durable wrapping can opt out with "
+        f'durable=False{engine_opt_out} to be allowed at runtime.'
+    )
+
+
 def reject_unsupported_runtime_toolsets(
     toolsets: Sequence[AbstractToolset[Any]] | None,
     *,
@@ -87,7 +158,8 @@ def reject_unsupported_runtime_toolsets(
         unsupported_kinds: The leaf kinds this engine cannot handle when added per-run. Engines that run
             function tools inline (DBOS) omit `'function'`.
         engine: Human-readable engine name for the error message (e.g. `'DBOS'`).
-        tool_config_key: Metadata key whose explicit `False` value opts async function tools out of wrapping.
+        tool_config_key: Metadata key whose explicit `False` value opts async function tools out of wrapping. When
+            it isn't set on a tool, the tool's `durable=False` opts it out instead.
     """
     if not toolsets:
         return
@@ -96,38 +168,31 @@ def reject_unsupported_runtime_toolsets(
 
     def collect(leaf: AbstractToolset[Any]) -> None:
         kind = _runtime_toolset_kind(leaf)
-        if kind == 'function' and tool_config_key is not None:
-            from ..toolsets.function import FunctionToolset
-
-            assert isinstance(leaf, FunctionToolset)
-            if leaf.tools and all((tool.metadata or {}).get(tool_config_key) is False for tool in leaf.tools.values()):
-                return
+        if kind == 'function' and _all_tools_opt_out(leaf, tool_config_key):
+            return
         if kind in unsupported_kinds:
             bad_toolsets.setdefault(kind, []).append(leaf)
 
     for toolset in toolsets:
         toolset.apply(collect)
 
-    if bad_toolsets:
-        offenders: list[str] = []
-        for kind in sorted(bad_toolsets):
-            for toolset in bad_toolsets[kind]:
-                label = toolset.label
-                if kind == 'mcp' and not toolset.id and label == repr(toolset):
-                    label = 'MCPToolset'
-                offenders.append(label)
-        offenders_text = ', '.join(offenders)
-        opt_out = (
-            f" Async tools that don't need durable wrapping can opt out with "
-            f'metadata={{{tool_config_key!r}: False}} to be allowed at runtime.'
-            if tool_config_key is not None
-            else ''
-        )
-        raise UserError(
-            f'{offenders_text} cannot be added at runtime with {engine}, because toolsets '
-            'that execute their own tools or resolve dynamically must be registered for durable execution '
-            'when the agent is constructed. Pass them to the agent constructor instead -- not to '
-            '`run(toolsets=...)` or `override(toolsets=...)`, and not via a post-construction `@agent.toolset`. '
-            'Non-executing toolsets like `ExternalToolset` can be passed at runtime.'
-            f'{opt_out}'
-        )
+    if not bad_toolsets:
+        return
+
+    offenders: list[str] = []
+    for kind in sorted(bad_toolsets):
+        for toolset in bad_toolsets[kind]:
+            label = toolset.label
+            if kind == 'mcp' and not toolset.id and label == repr(toolset):
+                label = 'MCPToolset'
+            offenders.append(label)
+    offenders_text = ', '.join(offenders)
+    opt_out = _opt_out_hint(tool_config_key, bad_toolsets.keys())
+    raise UserError(
+        f'{offenders_text} cannot be added at runtime with {engine}, because toolsets '
+        'that execute their own tools or resolve dynamically must be registered for durable execution '
+        'when the agent is constructed. Pass them to the agent constructor instead -- not to '
+        '`run(toolsets=...)` or `override(toolsets=...)`, and not via a post-construction `@agent.toolset`. '
+        'Non-executing toolsets like `ExternalToolset` can be passed at runtime.'
+        f'{opt_out}'
+    )
