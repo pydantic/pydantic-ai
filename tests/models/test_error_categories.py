@@ -3163,13 +3163,13 @@ def _bedrock_error(
         pytest.param(
             lambda: CredentialRetrievalError(provider='container-role', error_msg='response body'),
             {ModelConnectionError},
-            {'phase': None, 'message': 'Failed to retrieve AWS credentials (CredentialRetrievalError)'},
+            {'phase': None, 'message': 'Failed to retrieve AWS credentials (`CredentialRetrievalError`)'},
             id='credential-retrieval',
         ),
         pytest.param(
             lambda: MetadataRetrievalError(error_msg='response body'),
             {ModelConnectionError},
-            {'phase': None, 'message': 'Failed to retrieve AWS credentials (MetadataRetrievalError)'},
+            {'phase': None, 'message': 'Failed to retrieve AWS credentials (`MetadataRetrievalError`)'},
             id='metadata-retrieval',
         ),
     ],

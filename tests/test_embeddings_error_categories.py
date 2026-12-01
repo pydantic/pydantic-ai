@@ -594,7 +594,7 @@ def _bedrock_error(code: str, message: str, status_code: int) -> ClientError:
         pytest.param(
             lambda: CredentialRetrievalError(provider='container-role', error_msg='response body'),
             {ModelConnectionError},
-            {'phase': None, 'message': 'Failed to retrieve AWS credentials (CredentialRetrievalError)'},
+            {'phase': None, 'message': 'Failed to retrieve AWS credentials (`CredentialRetrievalError`)'},
             id='credential-retrieval',
         ),
     ],

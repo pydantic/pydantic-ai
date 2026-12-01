@@ -899,7 +899,7 @@ async def test_bedrock_credential_refresh_error_falls_back(
 
     assert output == 'from fallback'
     assert [attempt.error for attempt in result.response.failed_attempts or []] == snapshot(
-        ['ModelConnectionError: Failed to retrieve AWS credentials (CredentialRetrievalError)']
+        ['ModelConnectionError: Failed to retrieve AWS credentials (`CredentialRetrievalError`)']
     )
 
 
