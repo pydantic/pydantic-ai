@@ -9080,6 +9080,13 @@ def test_build_run_input_reports_every_unknown_tag_once() -> None:
         pytest.param(
             build_run_input_body(
                 {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
+                {'id': 'msg-2', 'role': 'tool', 'toolCallId': 'call-1', 'content': 'caf\udce9'},
+            ),
+            id='lone-surrogate-in-tool-return',
+        ),
+        pytest.param(
+            build_run_input_body(
+                {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
                 {'id': 'msg-2', 'role': 'user', 'content': 'spoken', 'metadata': {'caf\udce9': 'extra'}},
             ),
             id='lone-surrogate-in-a-key',
