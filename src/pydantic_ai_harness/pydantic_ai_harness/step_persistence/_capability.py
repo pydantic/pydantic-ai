@@ -351,7 +351,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
             ContinuableSnapshot(
                 run_id=run_id,
                 step_index=step_index,
-                messages=deepcopy(messages),
+                messages=list(messages),
                 conversation_id=conversation_id,
                 parent_run_id=parent_run_id,
                 agent_name=agent_name,
@@ -367,6 +367,22 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
             )
         )
 
+    def _freeze(self, messages: list[ModelMessage]) -> list[ModelMessage]:
+        """Copy `messages` so later changes to the live history can't reach the saved one.
+
+        Messages that still equal the previous snapshot's copy reuse that copy, so a step copies only
+        what changed or was added, and a store can recognize the unchanged prefix by identity. A message
+        the run changed in place (such as one marked interrupted) no longer equals its copy, so it is
+        copied again from there on.
+        """
+        previous = self._last_snapshot_messages or []
+        shared = 0
+        for old, new in zip(previous, messages):
+            if old != new:
+                break
+            shared += 1
+        return [*previous[:shared], *deepcopy(messages[shared:])]
+
     async def _save_snapshot(
         self,
         *,
@@ -380,10 +396,11 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
     ) -> None:
         snapshot_index = self._snapshot_sequence
         self._snapshot_sequence += 1
+        frozen = self._freeze(messages)
         await self._persist_snapshot(
             run_id=run_id,
             step_index=step_index,
-            messages=messages,
+            messages=frozen,
             conversation_id=conversation_id,
             parent_run_id=parent_run_id,
             agent_name=agent_name,
@@ -392,7 +409,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         )
         # Rebuilt on durable replay even when the operation body is journaled. Reading
         # the external store here would make replay take different save branches.
-        self._last_snapshot_messages = deepcopy(messages)
+        self._last_snapshot_messages = frozen
         self._last_snapshot_step = step_index
 
     @durable_operation('record_tool_effect')
