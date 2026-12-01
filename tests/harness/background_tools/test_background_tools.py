@@ -2271,7 +2271,7 @@ The user wants you to delete X.\
         ids=['long-running', 'metadata-false-wins', 'not-long-running', 'unset'],
     )
     async def test_default_selector_runs_long_running_tools_in_background(
-        self, long_running: bool | None, metadata: dict[str, Any] | None, in_background: bool
+        self, long_running: bool | None, metadata: dict[str, object] | None, in_background: bool
     ) -> None:
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
