@@ -403,6 +403,32 @@ async def test_pending_wakeups_coalesce_per_timer() -> None:
 
 
 @pytest.mark.anyio
+async def test_requeued_stale_wakeup_does_not_overwrite_newer_fire() -> None:
+    clock = FakeClock()
+    timers = ScheduledTimers(clock=clock, sleep=clock.sleep)
+
+    async with timers.opened():
+        t1 = timers.schedule(prompt='Poll', delay_seconds=10, interval_seconds=10, max_fires=2, conversation_id='c1')
+        # Fire 1 is taken by a receiver that fails to acknowledge before fire 2 lands as pending.
+        with timers.receiving(conversation_id='c1', enqueue=lambda _part: 'enq-1'):
+            await clock.advance(10)
+            # Simulate receiver stopping (returning None) so fire 2 goes straight to _pending while enq-1 is still in_flight.
+            timers._receivers['c1'] = lambda _part: None  # pyright: ignore[reportPrivateUsage]
+            await clock.advance(10)
+        # On exit, enq-1 (fire_count=1) returns to _pending but must NOT overwrite fire_count=2.
+        delivered: list[ScheduleFiredPart] = []
+
+        def enqueue(part: ScheduleFiredPart) -> str:
+            delivered.append(part)
+            return f'enq-final-{len(delivered)}'
+
+        with timers.receiving(conversation_id='c1', enqueue=enqueue):
+            timers.acknowledge('enq-final-1')
+
+        assert [(p.timer_id, p.fire_count, p.schedule) for p in delivered] == [(t1.id, 2, 'one_shot')]
+
+
+@pytest.mark.anyio
 async def test_external_cancel_unblocks_waiting_run() -> None:
     clock = FakeClock()
     timers = ScheduledTimers(clock=clock, sleep=clock.sleep)

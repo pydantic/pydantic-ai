@@ -297,11 +297,12 @@ class ScheduledTimers:
         return False
 
     def _append_pending(self, conversation_id: str | None, part: ScheduleFiredPart) -> None:
-        """Append `part` to the pending queue, replacing any earlier undelivered wake-up for the same timer."""
+        """Append `part` to the pending queue, keeping the highest `fire_count` for the same timer."""
         pending = self._pending.setdefault(conversation_id, [])
         for idx, existing in enumerate(pending):
             if existing.timer_id == part.timer_id:
-                pending[idx] = part
+                if part.fire_count > existing.fire_count:
+                    pending[idx] = part
                 return
         pending.append(part)
 
