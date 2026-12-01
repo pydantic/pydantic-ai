@@ -1,15 +1,15 @@
-"""`/update`: find a newer CLAI on the chosen channel and reinstall the `uv tool` environment with it.
+"""`/update`: find a newer Pax on the chosen channel and reinstall the `uv tool` environment with it.
 
 `stable` follows PyPI releases. `main` follows the `clai2-bleeding` GitHub release, which CI refreshes with
-sdists built from each `main` commit that changes CLAI or a package it pins. It installs CLAI with the harness
+sdists built from each `main` commit that changes Pax or a package it pins. It installs Pax with the harness
 and core sdists from the same commit, whose exact dev pins are not on PyPI. Release downloads are not GitHub
 API requests, so neither the check nor the install needs `git` or meets the unauthenticated API rate limit. A
-source checkout is updated the same way: the install becomes a `uv tool` CLAI. CLAI then restarts as the new build and resumes the conversation,
+source checkout is updated the same way: the install becomes a `uv tool` Pax. Pax then restarts as the new build and resumes the conversation,
 serving its web UI again on the same port with the same token when one ran.
 The install replaces the environment's files, so it is refused while another `pax` process runs from it; one
 started while uv installs is not covered.
 On Windows, which locks the files of a running program, the install runs in a new PowerShell window after
-CLAI exits.
+Pax exits.
 """
 
 import os
@@ -32,19 +32,20 @@ from anyio import CancelScope, open_process, run_process, to_thread
 from pydantic import StringConstraints, TypeAdapter
 from typing_extensions import TypedDict
 
-from pydantic_ai_pax.cli.install import DISTRIBUTION, command_name, tool_distribution
+from pydantic_ai_pax.cli.install import DISTRIBUTION, RECEIPT, command_name, tool_distribution, tool_extras, with_extras
 from pydantic_ai_pax.config import UpdateChannel
 from pydantic_ai_pax.plugins import InstallProgress, UpdateStage
 from pydantic_ai_pax.ui.stderr_relay import terminal_stderr
 
 if TYPE_CHECKING:
     import httpx
+    from packaging.requirements import Requirement
 
 PACKAGES = (
     'pydantic-ai-pax',
     'pydantic-clai2',
     'pydantic-ai-harness[coder,skills]',
-    'pydantic-ai-slim[anthropic,mcp,openai]',
+    'pydantic-ai-slim[anthropic,google,mcp,openai]',
     'pydantic-graph',
 )
 """Requirements installed together from one commit's sdists; `scripts/build_bleeding.sh` builds the same list."""
@@ -88,17 +89,19 @@ _MANIFEST = TypeAdapter(_Manifest)
 
 
 def bleeding_url(*, environ: Mapping[str, str] = os.environ) -> str:
-    """The `clai2-bleeding` release's download folder: `CLAI_BLEEDING_URL` when set, otherwise CLAI's own release."""
+    """The `clai2-bleeding` release's download folder: `CLAI_BLEEDING_URL` when set, otherwise Pax's own release."""
     return environ.get(BLEEDING_URL_VARIABLE, '').rstrip('/') or BLEEDING_URL
 
 
 @dataclass(frozen=True, kw_only=True)
 class Installed:
-    """The running CLAI: its version, the commit it was built from, and whether `uv tool` owns it."""
+    """The running Pax: its version, the commit it was built from, whether `uv tool` owns it, and its extras."""
 
     version: str
     commit: str | None = None
     tool: bool = False
+    extras: tuple[str, ...] = ()
+    """The extras `uv tool install` installed Pax with, such as `groq`, which an update installs again."""
 
     @property
     def label(self) -> str:
@@ -119,7 +122,8 @@ def installed() -> Installed:
     return Installed(
         version=distribution.version,
         commit=archive[1] if archive else None if vcs is None else vcs['commit_id'],
-        tool=Path(sys.prefix, 'uv-receipt.toml').is_file(),
+        tool=Path(sys.prefix, RECEIPT).is_file(),
+        extras=tool_extras(),
     )
 
 
@@ -137,10 +141,12 @@ def latest(channel: UpdateChannel, *, transport: 'httpx.BaseTransport | None' = 
 
 @dataclass(frozen=True, kw_only=True)
 class Update:
-    """A newer CLAI: a PyPI version for `stable`, a full commit SHA for `main`."""
+    """A newer Pax: a PyPI version for `stable`, a full commit SHA for `main`."""
 
     channel: UpdateChannel
     target: str
+    extras: tuple[str, ...] = ()
+    """The extras of the running install, kept by the reinstall."""
 
     @property
     def label(self) -> str:
@@ -153,8 +159,15 @@ class Update:
         return f'{name} @ {bleeding_url()}/{stem}-{self.target}.tar.gz'
 
     def overrides(self) -> str:
-        """Install CLAI and its pinned packages from one commit, preserving extras that uv overrides replace."""
-        return ''.join(f'{self.requirement(name)}\n' for name in PACKAGES)
+        """Install Pax and its pinned packages from one commit, preserving extras that uv overrides replace.
+
+        Each package keeps the extras the install's own extras require of it, as `pydantic-ai-pax[groq]` does
+        `pydantic-ai-slim[groq]`, read from the running build's metadata.
+        """
+        extras = required_extras({tool_distribution(): set(self.extras)})
+        return ''.join(
+            f'{self.requirement(with_extras(name, tuple(sorted(found))))}\n' for name, found in extras.items()
+        )
 
     def command(self, *, uv: str, overrides: Path | None) -> list[str]:
         """The `uv tool install` that replaces the current install; `main` reads `overrides`.
@@ -163,18 +176,58 @@ class Update:
         does not compile every module it imports.
         """
         install = [uv, 'tool', 'install', '--force', '--compile-bytecode']
-        distribution = tool_distribution()
+        distribution = with_extras(tool_distribution(), self.extras)
         if self.channel == 'stable':
             return [*install, f'{distribution}=={self.target}']
         assert overrides is not None, 'a main install needs the overrides file'
         return [*install, '--overrides', str(overrides), distribution]
 
 
+def _requires(name: str, extras: set[str]) -> 'list[Requirement]':
+    """What the installed `name` requires with `extras`, or nothing when it is not installed.
+
+    The `pydantic-clai2` shim is installed only in its own environment.
+    """
+    from packaging.requirements import Requirement
+
+    try:
+        requires = metadata.requires(name) or []
+    except metadata.PackageNotFoundError:
+        return []
+    active = {'', *extras}
+    return [
+        requirement
+        for requirement in map(Requirement, requires)
+        if requirement.marker is None or any(requirement.marker.evaluate({'extra': extra}) for extra in active)
+    ]
+
+
+def required_extras(requested: Mapping[str, set[str]]) -> dict[str, set[str]]:
+    """The extras of each of `PACKAGES` that their own extras and `requested` require, per the running build.
+
+    An override replaces its package's requirements, extras included, so the overrides name them all.
+    """
+    from packaging.requirements import Requirement
+
+    extras = {(requirement := Requirement(name)).name: set(requirement.extras) for name in PACKAGES}
+    for name, found in requested.items():
+        extras[name] |= found
+    pending = list(extras)
+    while pending:
+        name = pending.pop()
+        for requirement in _requires(name, extras[name]):
+            if requirement.name in extras and not requirement.extras <= extras[requirement.name]:
+                extras[requirement.name] |= requirement.extras
+                pending.append(requirement.name)
+    return extras
+
+
 def find_update(channel: UpdateChannel, current: Installed, target: str) -> Update | None:
     """Offer `target` unless it is what runs; a Git install on `stable` is offered the release."""
+    update = Update(channel=channel, target=target, extras=current.extras)
     if channel == 'main':
-        return None if current.commit == target else Update(channel=channel, target=target)
-    return None if current.commit is None and current.version == target else Update(channel=channel, target=target)
+        return None if current.commit == target else update
+    return None if current.commit is None and current.version == target else update
 
 
 def find_uv(*, environ: Mapping[str, str] = os.environ, windows: bool = os.name == 'nt') -> str | None:
@@ -204,18 +257,18 @@ def powershell(command: Sequence[str]) -> str:
 
 
 def after_exit_script(command: Sequence[str], *, pid: int, overrides: Path | None) -> str:
-    """A PowerShell script that waits for CLAI to exit, installs, removes `overrides`, and keeps its window open.
+    """A PowerShell script that waits for Pax to exit, installs, removes `overrides`, and keeps its window open.
 
-    Windows refuses to replace files a running program uses, so the install cannot run inside CLAI.
+    Windows refuses to replace files a running program uses, so the install cannot run inside Pax.
     """
     lines = [
         f'Wait-Process -Id {pid} -ErrorAction SilentlyContinue',
-        # The `clai2.exe` launcher exits just after the Python process it started.
+        # The `pax.exe` (or legacy `clai2.exe`) launcher exits just after the Python process it started.
         'Start-Sleep -Seconds 1',
         powershell(command),
         '$code = $LASTEXITCODE',
         *([f'Remove-Item -LiteralPath {_powershell_quote(str(overrides))}'] if overrides is not None else []),
-        f'if ($code -eq 0) {{ \'Updated CLAI. Start {command_name()} again.\' }} else {{ "uv exited with status $code." }}',
+        f'if ($code -eq 0) {{ \'Updated Pax. Start {command_name()} again.\' }} else {{ "uv exited with status $code." }}',
         "Read-Host 'Press Enter to close'",
     ]
     return '\n'.join(lines)
@@ -254,7 +307,7 @@ def install_after_exit(
 
 @dataclass(frozen=True, kw_only=True)
 class WebHandoff:
-    """The web UI a CLAI served when `/update` restarted it: the new build serves it again, so open pages reconnect."""
+    """The web UI a Pax served when `/update` restarted it: the new build serves it again, so open pages reconnect."""
 
     port: int
     token: str
@@ -263,7 +316,7 @@ class WebHandoff:
 class Relaunch(SystemExit):
     """Raised by `chat` and `run_web` once the shell has closed after `/update`: the CLI starts `executable` in its place.
 
-    A `SystemExit`, so a caller other than the CLI exits as it did before CLAI restarted itself.
+    A `SystemExit`, so a caller other than the CLI exits as it did before Pax restarted itself.
     """
 
     def __init__(
@@ -273,13 +326,21 @@ class Relaunch(SystemExit):
         session_id: str | None,
         new_session_id: str | None = None,
         web: WebHandoff | None = None,
+        launch_plugins: Sequence[str] = (),
+        workspace: str | None = None,
     ) -> None:
-        """Resume `session_id` when set, or else start the new conversation under `new_session_id`; serve `web` again."""
+        """Resume `session_id` when set, or else start the new conversation under `new_session_id`; serve `web` again.
+
+        `launch_plugins` are the `-x` plugins still loaded for the launch, which the new build loads too.
+        `workspace` is the directory to start in, when the session may have left the one Pax started in.
+        """
         super().__init__(0)
         self.executable = executable
         self.session_id = session_id
         self.new_session_id = new_session_id
         self.web = web
+        self.launch_plugins = tuple(launch_plugins)
+        self.workspace = workspace
 
 
 async def _tool_dir(uv: str, *options: str) -> Path | None:
@@ -307,10 +368,10 @@ def _process_prefix() -> str:
 def hold_environment(prefix: Path = Path(sys.prefix)) -> IO[bytes] | None:
     """Mark this process as running from the `uv tool` environment at `prefix` while the returned file stays open.
 
-    `None` outside a `uv tool` environment, on Windows (whose install waits for CLAI to exit), or where the lock
+    `None` outside a `uv tool` environment, on Windows (whose install waits for Pax to exit), or where the lock
     cannot be taken. The kernel releases the lock however the process ends; `running_elsewhere` then removes the file.
     """
-    if sys.platform == 'win32' or not (prefix / 'uv-receipt.toml').is_file():
+    if sys.platform == 'win32' or not (prefix / RECEIPT).is_file():
         return None
     import fcntl
 
@@ -334,7 +395,7 @@ def hold_environment(prefix: Path = Path(sys.prefix)) -> IO[bytes] | None:
 
 def running_elsewhere(environment: Path) -> list[str]:
     """The PIDs of the other `pax` processes running from `environment`; removes the files of ones that exited."""
-    if sys.platform == 'win32':  # pragma: no cover -- `fcntl` is POSIX only, and Windows installs after CLAI exits.
+    if sys.platform == 'win32':  # pragma: no cover -- `fcntl` is POSIX only, and Windows installs after Pax exits.
         return []
     import fcntl
 
@@ -361,7 +422,7 @@ async def sibling_processes(uv: str) -> list[str]:
 
 
 def _in_thread(work: Callable[[], None]) -> None:
-    threading.Thread(target=work, name='clai-update-check', daemon=True).start()
+    threading.Thread(target=work, name='pax-update-check', daemon=True).start()
 
 
 Output = Callable[[str], Awaitable[None]]
@@ -397,19 +458,19 @@ async def _print_line(line: bytes, output: Output) -> None:
 
 def _write_overrides(text: str) -> Path:
     # A private file, not a fixed name in a shared temporary folder another user could plant first.
-    descriptor, name = tempfile.mkstemp(prefix='clai2-overrides-', suffix='.txt')
+    descriptor, name = tempfile.mkstemp(prefix='pax-overrides-', suffix='.txt')
     with os.fdopen(descriptor, 'w', encoding='utf-8') as file:
         file.write(text)
     return Path(name)
 
 
 CHECK_MAX_AGE = 3600.0
-"""Seconds before the footer checks for a newer CLAI again."""
+"""Seconds before the footer checks for a newer Pax again."""
 
 
 @dataclass(frozen=True, kw_only=True)
 class UpdateCheck:
-    """What a check of `channel` found: a newer CLAI in `update`, none, or the `error` that kept it from telling."""
+    """What a check of `channel` found: a newer Pax in `update`, none, or the `error` that kept it from telling."""
 
     channel: UpdateChannel
     update: Update | None = None
@@ -436,11 +497,11 @@ class Updates:
     capture: Callable[[], bool] = lambda: False
     """Whether to read uv's lines for `report`, which turns uv's progress bars into plain lines: only for a page."""
     serving: Callable[[], WebHandoff | None] = lambda: None
-    """The web UI served now, for the new `pax` to serve again once `/update` restarts CLAI."""
+    """The web UI served now, for the new `pax` to serve again once `/update` restarts Pax."""
     find_uv: Callable[[], str | None] = find_uv
     windows: bool = os.name == 'nt'
     hand_off: Callable[[str], None] = install_after_exit
-    """Starts the Windows install that runs after CLAI exits."""
+    """Starts the Windows install that runs after Pax exits."""
     locate: Callable[[str], Awaitable[str | None]] = tool_executable
     """Finds the installed `pax` from the uv executable."""
     others: Callable[[str], Awaitable[list[str]]] = sibling_processes
@@ -512,30 +573,33 @@ class Updates:
         done.set()
 
     async def command(self, args: list[str]) -> str:
-        """Install the newest CLAI on the current channel with `uv tool install`, then restart into it.
+        """Install the newest Pax on the current channel with `uv tool install`, then restart into it.
 
         `/update now` in a session, where bare `/update` opens the menu; `pax --update` passes no arguments.
         """
         if args not in ([], ['now']):
             raise ValueError(
-                'Usage: /update opens the update menu; /update now installs the newest CLAI. '
+                'Usage: /update opens the update menu; /update now installs the newest Pax. '
                 'Pick the channel with /set updates.channel stable|main.'
             )
         channel = self.channel()
         update = find_update(channel, self.current, await to_thread.run_sync(self.fetch, channel))
         if update is None:
-            return f'CLAI {self.current.label} is the newest on the {channel} channel.'
+            return f'Pax {self.current.label} is the newest on the {channel} channel.'
         uv = await to_thread.run_sync(self.find_uv)
         if (refusal := await self._in_use(uv, update)) is not None:
             return refusal
-        overrides = await to_thread.run_sync(_write_overrides, update.overrides()) if channel == 'main' else None
+        # `overrides` reads the installed packages' metadata, off the event loop too.
+        overrides = (
+            await to_thread.run_sync(lambda: _write_overrides(update.overrides())) if channel == 'main' else None
+        )
         command = update.command(uv=uv or 'uv', overrides=overrides)
         if uv is None:
             self.failed = True
             # Keep the overrides file: the printed command reads it.
             shown = powershell(command) if self.windows else shlex.join(command)
             return (
-                f'CLAI {update.label} is available on the {channel} channel. CLAI updates itself only when uv is '
+                f'Pax {update.label} is available on the {channel} channel. Pax updates itself only when uv is '
                 f'on PATH. To update by hand, run:\n{shown}'
             )
         if self.windows:
@@ -543,7 +607,7 @@ class Updates:
             self.hand_off(after_exit_script(command, pid=os.getpid(), overrides=overrides))
             self.restart_required = True
             return (
-                f'Installing CLAI {update.label} ({channel}) in a new window once CLAI exits. '
+                f'Installing Pax {update.label} ({channel}) in a new window once Pax exits. '
                 f'Exiting; start {command_name()} again when it finishes.'
             )
         report = self.report()
@@ -578,5 +642,5 @@ class Updates:
         self.web = served if self.relaunch is not None else None
         await tell('installed' if self.relaunch is None else 'restarting')
         if self.relaunch is None:
-            return f'Updated CLAI to {update.label} ({channel}). Exiting; start {command_name()} again to use it.'
-        return f'Updated CLAI to {update.label} ({channel}). Restarting...'
+            return f'Updated Pax to {update.label} ({channel}). Exiting; start {command_name()} again to use it.'
+        return f'Updated Pax to {update.label} ({channel}). Restarting...'

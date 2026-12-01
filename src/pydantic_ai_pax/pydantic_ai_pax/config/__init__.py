@@ -15,6 +15,13 @@ from pydantic import (
     model_validator,
 )
 
+from pydantic_ai_pax.config.input_bindings import (
+    BusyDelivery,
+    InputBindings,
+    KeyboardLabels,
+    QuestionPlacement,
+    QuestionSubmit,
+)
 from pydantic_ai_pax.config.theme_names import names
 
 _WORKTREE_COMMAND_PLACEHOLDER = re.compile(r'{[A-Za-z_]\w*}')
@@ -26,9 +33,11 @@ STORED_MAIN_CHANNEL = 'bleeding'
 """`main`'s former name, still what is saved for it: older builds accept only this name."""
 ToolCallDisplay = Literal['detailed', 'grouped']
 TOOL_CALL_DISPLAYS: tuple[ToolCallDisplay, ...] = get_args(ToolCallDisplay)
+TrustLevel = Literal['trusted', 'untrusted']
 FooterField = Literal[
     'model',
     'workspace',
+    'permissions',
     'context',
     'output',
     'cost',
@@ -80,6 +89,32 @@ class Settings(BaseModel):
         min_length=1,
         description='Provider-qualified model for every turn. Overrides the model baked into the agent.',
     )
+    input_bindings: InputBindings = Field(
+        default=InputBindings(),
+        description='Decoded send, steer and newline keys. /input test checks your terminal.',
+    )
+    keyboard_labels: KeyboardLabels = Field(
+        default='neutral',
+        description='Keyboard labels only: neutral, mac or pc. Does not detect SSH keys.',
+    )
+    busy_delivery: BusyDelivery = Field(
+        default='after-turn',
+        description=(
+            'Busy composer prompts: after-turn queues a separate turn; next-checkpoint uses native steering '
+            'after current tool work, before the next feasible model request. Mixed queues and saved edits ask '
+            'whether to steer or keep queue position. Commands retain their own routing.'
+        ),
+    )
+    question_submit: QuestionSubmit = Field(
+        default='ask', description='When a question waits: ask, answer it, or queue a follow-up. Never approves tools.'
+    )
+    question_placement: QuestionPlacement = Field(
+        default='picker',
+        description=(
+            'Where questions and tool approvals wait: picker takes the keys as each one arrives; composer keeps '
+            'your draft and keys, and F2 reviews the choices.'
+        ),
+    )
     request_limit: int = Field(
         default=10000, gt=0, description='Most model requests one prompt may make before the turn stops.'
     )
@@ -117,7 +152,7 @@ class Settings(BaseModel):
     instructions: str = Field(
         default='',
         description=(
-            "Your own instructions, sent after CLAI's built-in, AGENTS.md, and plugin instructions. "
+            "Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. "
             '/system_prompt edits them.'
         ),
     )
@@ -142,8 +177,18 @@ class Settings(BaseModel):
     session_namer_model: str | None = Field(
         default=None, description='Naming model override; null uses the current model.'
     )
+    decision_model: str | None = Field(
+        default=None,
+        pattern=r'^system-one(@[^:]+)?:.+',
+        description=(
+            'System One decision model, such as system-one:nimble, that judges smart_search and relevance '
+            'compaction and answers the system_one tool; null turns them off. Its /model settings set its '
+            'base_url and api_key. Applies at next start or /reload.'
+        ),
+    )
     theme: str = Field(
-        default='default', description='Keep CLAI colours, or select a bundled Termflow palette with /theme.'
+        default='default',
+        description='Keep Pax colours, readable on light and dark terminals, or select a bundled Termflow palette with /theme.',
     )
     spinner: str = Field(
         default='working',
@@ -176,7 +221,9 @@ class Settings(BaseModel):
     tool_calls: ToolCallDisplay = Field(
         default='detailed',
         description=(
-            'How tool calls print: detailed gives each call its own line with arguments; '
+            'How tool calls print: detailed gives each call its own line with arguments, and in the '
+            'interactive prompt collapses consecutive file reads, searches, and listings into one Explored '
+            'line Ctrl+O expands; '
             'grouped counts consecutive calls by tool on one live line. Grouped ignores display.tool_output '
             'and display.tool_arg_chars; file diffs still print.'
         ),
@@ -202,7 +249,7 @@ class Settings(BaseModel):
     )
     update_channel: UpdateChannel = Field(
         default='stable',
-        description='Where /update looks: stable PyPI releases, or main for the newest CLAI commit on main.',
+        description='Where /update looks: stable PyPI releases, or main for the newest Pax commit on main.',
     )
     worktree_remove_commands: dict[str, list[str]] = Field(
         default={},
@@ -277,10 +324,16 @@ SETTING_FIELDS = {
     'accounts.pool': 'pool_accounts',
     'sessions.naming': 'session_namer',
     'sessions.naming_model': 'session_namer_model',
+    'run.decision_model': 'decision_model',
     'updates.channel': 'update_channel',
     'repo_context.walk_up_roots': 'repo_context_walk_up_roots',
     'repo_context.autoload_symlink_roots': 'repo_context_autoload_symlink_roots',
     'worktrees.remove_commands': 'worktree_remove_commands',
+    'input.bindings': 'input_bindings',
+    'input.keyboard_labels': 'keyboard_labels',
+    'input.question_submit': 'question_submit',
+    'input.questions': 'question_placement',
+    'input.busy_delivery': 'busy_delivery',
 }
 
 SETTING_KEYS = {name: key for key, name in SETTING_FIELDS.items()}
@@ -288,6 +341,11 @@ SETTING_KEYS = {name: key for key, name in SETTING_FIELDS.items()}
 
 USER_ONLY_SETTINGS = frozenset(
     {
+        'input_bindings',
+        'keyboard_labels',
+        'question_submit',
+        'question_placement',
+        'busy_delivery',
         'repo_context_walk_up_roots',
         'repo_context_autoload_symlink_roots',
         'worktree_remove_commands',
@@ -300,6 +358,10 @@ STRING_SETTINGS = frozenset(
     {
         'model',
         'run.instructions',
+        'input.keyboard_labels',
+        'input.question_submit',
+        'input.questions',
+        'input.busy_delivery',
         'run.permissions',
         'display.theme',
         'display.spinner',
@@ -308,6 +370,9 @@ STRING_SETTINGS = frozenset(
     }
 )
 """Keys whose typed value is taken as text rather than parsed as JSON."""
+
+NULLABLE_STRING_SETTINGS = frozenset({'sessions.naming_model', 'run.decision_model'})
+"""Keys whose typed value is taken as text, except `null`, which resets them."""
 
 
 def resolve_settings(overrides: dict[str, JsonValue], *, stored: bool = False) -> Settings:

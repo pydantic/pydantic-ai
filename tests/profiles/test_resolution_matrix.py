@@ -37,6 +37,7 @@ from pydantic_ai.native_tools import (
     SUPPORTED_NATIVE_TOOLS,
     AdvisorTool,
     CodeExecutionTool,
+    ComputerTool,
     FileSearchTool,
     ImageGenerationTool,
     MCPServerTool,
@@ -113,6 +114,7 @@ with try_import() as openai_imports:
         AzureProvider,
         _AzureGrokJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
     )
+    from pydantic_ai.providers.bedrock_mantle import BedrockMantleProvider
     from pydantic_ai.providers.cerebras import CerebrasProvider
     from pydantic_ai.providers.crusoe import CrusoeProvider
     from pydantic_ai.providers.deepseek import DeepSeekProvider
@@ -186,6 +188,8 @@ _CANONICAL_DEFAULTS: dict[str, Any] = {
     'openai_unsupported_model_settings': (),
     'openai_system_prompt_role': None,
     'openai_chat_supports_multiple_system_messages': True,
+    'openai_chat_streaming_repeats_usage_totals': False,
+    'openai_chat_completion_tokens_omit_reasoning': False,
     'openai_chat_supports_web_search': False,
     'openai_chat_audio_input_encoding': 'base64',
     'openai_chat_supports_file_urls': False,
@@ -200,6 +204,7 @@ _CANONICAL_DEFAULTS: dict[str, Any] = {
     'openai_supports_phase': False,
     'openai_supports_prompt_cache_breakpoints': False,
     'openai_responses_supports_prompt_cache_diagnostics': False,
+    'openai_responses_stable_instructions_as_input': False,
     'openai_responses_tool_choice_accepts_additional_tools': False,
     'openai_chat_supports_document_input': True,
     # AnthropicModelProfile subclass defaults
@@ -264,11 +269,23 @@ def test_anthropic_claude_sonnet_4_6():
             'supports_thinking': True,
             'thinking_tags': ('<thinking>', '</thinking>'),
             'forced_tool_choice_disables_thinking': True,
+            'anthropic_computer_tool_version': 'computer_20251124',
             'supported_native_tools': frozenset(
-                {AdvisorTool, CodeExecutionTool, MCPServerTool, MemoryTool, ToolSearchTool, WebFetchTool, WebSearchTool}
+                {
+                    AdvisorTool,
+                    CodeExecutionTool,
+                    ComputerTool,
+                    MCPServerTool,
+                    MemoryTool,
+                    ToolSearchTool,
+                    WebFetchTool,
+                    WebSearchTool,
+                }
             ),
             'anthropic_supports_adaptive_thinking': True,
             'anthropic_supports_max_effort': True,
+            'anthropic_disallows_temperature_with_top_p': True,
+            'anthropic_restricts_sampling_with_thinking': True,
             'anthropic_supports_dynamic_filtering': True,
             'anthropic_disables_thinking_with_between_tools': False,
             'anthropic_distrusts_system_after_tool_result': False,
@@ -285,7 +302,8 @@ def test_anthropic_claude_sonnet_4_6():
             'supports_cache': True,
             'supported_cache_retentions': ('5m', '1h'),
             'anthropic_enforces_strict_schema_limits': True,
-            'anthropic_supports_on_demand_compaction': True,
+            'supports_compaction_on_demand': True,
+            'compaction_instructions': 'replaces_prompt',
             'supports_auto_cache': True,
         }
     )
@@ -305,14 +323,26 @@ def test_anthropic_claude_opus_4_7():
             'anthropic_supports_fast_speed': True,
             'thinking_tags': ('<thinking>', '</thinking>'),
             'forced_tool_choice_disables_thinking': True,
+            'anthropic_computer_tool_version': 'computer_20251124',
             'supported_native_tools': frozenset(
-                {AdvisorTool, CodeExecutionTool, MCPServerTool, MemoryTool, ToolSearchTool, WebFetchTool, WebSearchTool}
+                {
+                    AdvisorTool,
+                    CodeExecutionTool,
+                    ComputerTool,
+                    MCPServerTool,
+                    MemoryTool,
+                    ToolSearchTool,
+                    WebFetchTool,
+                    WebSearchTool,
+                }
             ),
             'anthropic_supports_adaptive_thinking': True,
             'anthropic_supports_dynamic_filtering': True,
             'anthropic_supports_max_effort': True,
             'anthropic_supports_effort': True,
             'anthropic_supports_xhigh_effort': True,
+            'anthropic_disallows_temperature_with_top_p': False,
+            'anthropic_restricts_sampling_with_thinking': True,
             'anthropic_disallows_budget_thinking': True,
             'anthropic_disables_thinking_with_between_tools': False,
             'anthropic_distrusts_system_after_tool_result': False,
@@ -329,7 +359,8 @@ def test_anthropic_claude_opus_4_7():
             'supports_cache': True,
             'supported_cache_retentions': ('5m', '1h'),
             'anthropic_enforces_strict_schema_limits': True,
-            'anthropic_supports_on_demand_compaction': True,
+            'supports_compaction_on_demand': True,
+            'compaction_instructions': 'replaces_prompt',
             'supports_auto_cache': True,
         }
     )
@@ -347,7 +378,10 @@ def test_anthropic_claude_haiku_4_5():
             'default_cache_retention': timedelta(seconds=300),
             'supports_thinking': True,
             'thinking_tags': ('<thinking>', '</thinking>'),
+            'anthropic_computer_tool_version': 'computer_20250124',
             'anthropic_supports_max_effort': True,
+            'anthropic_disallows_temperature_with_top_p': True,
+            'anthropic_restricts_sampling_with_thinking': True,
             'forced_tool_choice_disables_thinking': True,
             'anthropic_disables_thinking_with_between_tools': False,
             'anthropic_distrusts_system_after_tool_result': False,
@@ -357,13 +391,22 @@ def test_anthropic_claude_haiku_4_5():
             'anthropic_max_output_tokens': 64000,
             'anthropic_rejects_max_tokens_beyond_context_window': False,
             'supported_native_tools': frozenset(
-                {AdvisorTool, CodeExecutionTool, MCPServerTool, MemoryTool, ToolSearchTool, WebFetchTool, WebSearchTool}
+                {
+                    AdvisorTool,
+                    CodeExecutionTool,
+                    ComputerTool,
+                    MCPServerTool,
+                    MemoryTool,
+                    ToolSearchTool,
+                    WebFetchTool,
+                    WebSearchTool,
+                }
             ),
             'tool_deferral_mode': 'standalone',
             'supports_cache': True,
             'supported_cache_retentions': ('5m', '1h'),
             'anthropic_enforces_strict_schema_limits': True,
-            'anthropic_supports_on_demand_compaction': False,
+            'supports_compaction_on_demand': False,
             'supports_auto_cache': True,
         }
     )
@@ -382,6 +425,8 @@ def test_anthropic_claude_3_5_sonnet_legacy():
             'default_cache_retention': timedelta(seconds=300),
             'thinking_tags': ('<thinking>', '</thinking>'),
             'anthropic_supports_max_effort': True,
+            'anthropic_disallows_temperature_with_top_p': False,
+            'anthropic_restricts_sampling_with_thinking': True,
             'forced_tool_choice_disables_thinking': True,
             'anthropic_disables_thinking_with_between_tools': False,
             'anthropic_distrusts_system_after_tool_result': False,
@@ -396,7 +441,7 @@ def test_anthropic_claude_3_5_sonnet_legacy():
             'supports_cache': True,
             'supported_cache_retentions': ('5m', '1h'),
             'anthropic_enforces_strict_schema_limits': True,
-            'anthropic_supports_on_demand_compaction': False,
+            'supports_compaction_on_demand': False,
             'supports_auto_cache': True,
             'deprecation': ModelDeprecation(
                 source_url='https://platform.claude.com/docs/en/about-claude/model-deprecations#deprecation-history',
@@ -419,13 +464,26 @@ def test_openai_gpt_5_4():
             'supports_inline_system_prompts': True,
             'supports_thinking': True,
             'supported_native_tools': frozenset(
-                {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, ToolSearchTool, WebSearchTool}
+                {
+                    CodeExecutionTool,
+                    ComputerTool,
+                    FileSearchTool,
+                    ImageGenerationTool,
+                    MCPServerTool,
+                    ToolSearchTool,
+                    WebSearchTool,
+                }
             ),
             'openai_supports_encrypted_reasoning_content': True,
             'openai_supports_reasoning': True,
             'openai_responses_supports_reasoning_context': True,
             'openai_supports_reasoning_effort_none': True,
+            'openai_supports_minimal_reasoning_effort': False,
             'openai_responses_supports_max_reasoning_effort': False,
+            'delegates_unprompted': True,
+            'reinterprets_malformed_inputs': True,
+            'omits_handoff_evidence': True,
+            'ignores_stated_runtime_constraints': True,
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'openai_supports_phase': True,
             'tool_addition_mode': 'with_definitions',
@@ -436,6 +494,9 @@ def test_openai_gpt_5_4():
             'openai_chat_supports_allowed_tools': True,
             'openai_supports_batch_api': True,
             'may_tokenize_special_tokens_in_content': False,
+            'supports_compaction_on_demand': True,
+            'compaction_instructions': 'system_prompt',
+            'openai_chat_function_tools_require_reasoning_off': True,
             'rejects_unpaired_tool_calls': True,
         }
     )
@@ -444,13 +505,14 @@ def test_openai_gpt_5_4():
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 @pytest.mark.parametrize('model_name', ['gpt-5.4-nano', 'gpt-5.4-nano-2026-03-17'])
 def test_openai_gpt_5_4_nano(model_name: str):
-    """gpt-5.4-nano resolves gpt-5.4's profile minus native `tool_search`, which OpenAI rejects on it with a 400.
+    """gpt-5.4-nano resolves gpt-5.4's profile minus native `tool_search`, which OpenAI rejects on it with a 400, and
+    minus the native `computer` tool, which OpenAI doesn't offer on it.
 
     OpenAI has deprecated gpt-5.4-nano, and not gpt-5.4, so only gpt-5.4-nano's profile carries a `deprecation`.
     """
     expected = _normalize(OpenAIProvider.model_profile('gpt-5.4'))
     assert expected is not None
-    expected['supported_native_tools'] -= {ToolSearchTool}
+    expected['supported_native_tools'] -= {ToolSearchTool, ComputerTool}
     expected['deprecation'] = ModelDeprecation(
         source_url='https://developers.openai.com/api/docs/deprecations#2026-10-01-gpt-53-codex-gpt-51-gpt-54-nano',
         retirement_date=date(2027, 4, 1),
@@ -480,7 +542,15 @@ def test_openai_gpt_5_6():
             'supports_inline_system_prompts': True,
             'supports_thinking': True,
             'supported_native_tools': frozenset(
-                {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool, ToolSearchTool}
+                {
+                    CodeExecutionTool,
+                    ComputerTool,
+                    FileSearchTool,
+                    ImageGenerationTool,
+                    MCPServerTool,
+                    ToolSearchTool,
+                    WebSearchTool,
+                }
             ),
             'openai_supports_encrypted_reasoning_content': True,
             'openai_supports_reasoning': True,
@@ -491,6 +561,10 @@ def test_openai_gpt_5_6():
             'tool_addition_mode': 'with_definitions',
             'openai_supports_phase': True,
             'openai_responses_tool_choice_accepts_additional_tools': True,
+            'delegates_unprompted': True,
+            'reinterprets_malformed_inputs': True,
+            'omits_handoff_evidence': True,
+            'ignores_stated_runtime_constraints': True,
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'openai_responses_supports_max_reasoning_effort': True,
             'openai_supports_prompt_cache_breakpoints': True,
@@ -504,6 +578,9 @@ def test_openai_gpt_5_6():
             'openai_chat_supports_allowed_tools': True,
             'openai_supports_batch_api': True,
             'may_tokenize_special_tokens_in_content': False,
+            'supports_compaction_on_demand': True,
+            'compaction_instructions': 'system_prompt',
+            'openai_chat_function_tools_require_reasoning_off': True,
             'rejects_unpaired_tool_calls': True,
         }
     )
@@ -529,7 +606,15 @@ def test_openai_gpt_6_astra():
             'supports_thinking': True,
             'thinking_always_enabled': True,
             'supported_native_tools': frozenset(
-                {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool, ToolSearchTool}
+                {
+                    CodeExecutionTool,
+                    ComputerTool,
+                    FileSearchTool,
+                    ImageGenerationTool,
+                    MCPServerTool,
+                    ToolSearchTool,
+                    WebSearchTool,
+                }
             ),
             'openai_supports_encrypted_reasoning_content': True,
             'openai_supports_reasoning': True,
@@ -540,6 +625,10 @@ def test_openai_gpt_6_astra():
             'openai_supports_phase': True,
             'openai_responses_tool_choice_accepts_additional_tools': True,
             'openai_responses_supports_max_reasoning_effort': True,
+            'delegates_unprompted': True,
+            'reinterprets_malformed_inputs': True,
+            'omits_handoff_evidence': True,
+            'ignores_stated_runtime_constraints': True,
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'openai_supports_prompt_cache_breakpoints': True,
             'openai_reasoning_efforts': frozenset({'high', 'low', 'max', 'medium', 'xhigh'}),
@@ -554,6 +643,8 @@ def test_openai_gpt_6_astra():
             'supports_mid_conversation_effort': True,
             'openai_supports_batch_api': True,
             'may_tokenize_special_tokens_in_content': False,
+            'supports_compaction_on_demand': True,
+            'compaction_instructions': 'system_prompt',
             'openai_chat_function_tools_require_reasoning_off': True,
             'rejects_unpaired_tool_calls': True,
         }
@@ -568,8 +659,7 @@ def test_openai_gpt_6_astra():
 def test_openai_gpt_6_sol_luna(model_name: str):
     """Pin GPT-6 Sol/Luna capabilities for base names and future dated snapshots.
 
-    They match GPT-5.6 Sol, plus the GPT-6 `configuration_update` item that changes effort mid-conversation and the
-    flag for Chat Completions rejecting tools while reasoning is on.
+    They match GPT-5.6 Sol, plus the GPT-6 `configuration_update` item that changes effort mid-conversation.
     """
 
     profile = OpenAIProvider.model_profile(model_name)
@@ -578,7 +668,6 @@ def test_openai_gpt_6_sol_luna(model_name: str):
     assert _normalize(profile) == {
         **gpt_5_6,
         'supports_mid_conversation_effort': True,
-        'openai_chat_function_tools_require_reasoning_off': True,
     }
 
 
@@ -635,10 +724,17 @@ def test_openrouter_gpt_6_1_sol(model_name: str):
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 @pytest.mark.parametrize('model_name', ['gpt-6.2-sol', 'gpt-6.2-astra'])
 def test_openai_gpt_6_2(model_name: str):
-    """GPT-6.2 Sol and Astra resolve GPT-6 Astra's capabilities: neither accepts `effort='none'`."""
+    """GPT-6.2 Sol and Astra resolve GPT-6 Astra's capabilities: neither accepts `effort='none'`.
+
+    They also take the stable instructions as leading input messages, since they put the top-level field after it.
+    """
 
     profile = OpenAIProvider.model_profile(model_name)
-    assert _normalize(profile) == _normalize(OpenAIProvider.model_profile('gpt-6-astra'))
+    assert profile is not None
+    assert profile.get('openai_responses_stable_instructions_as_input') is True
+    assert _normalize(profile) == _normalize(
+        {**(OpenAIProvider.model_profile('gpt-6-astra') or {}), 'openai_responses_stable_instructions_as_input': True}
+    )
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
@@ -657,6 +753,36 @@ def test_openrouter_gpt_6_2(model_name: str):
     assert profile.get('openai_responses_supports_reasoning_mode') is True
     assert profile.get('openai_responses_supports_reasoning_context') is True
     assert profile.get('supports_mid_conversation_effort') is not model_name.endswith('-pro')
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+@pytest.mark.parametrize(
+    ('provider', 'model_name'),
+    [
+        ('azure', 'gpt-6.2-sol'),
+        ('azure', 'gpt-6.2-astra'),
+        ('bedrock-mantle', 'openai.gpt-6.2-sol'),
+        ('openrouter', 'openai/gpt-6.2-sol'),
+        ('vercel', 'openai/gpt-6.2-sol'),
+    ],
+)
+def test_gpt_6_2_stable_instructions_as_input_off_beyond_openai(provider: str, model_name: str):
+    """Providers other than OpenAI's own API don't set GPT-6.2's leading-input instructions flag.
+
+    `test_openai_gpt_6_2` pins the flag on `OpenAIProvider`, where the uncached top-level field was measured.
+    Other providers serving the same model keep the instructions in the top-level field until measured there.
+
+    Not a VCR test: this validates local provider-profile capability resolution.
+    """
+    provider_class = {
+        'azure': AzureProvider,
+        'bedrock-mantle': BedrockMantleProvider,
+        'openrouter': OpenRouterProvider,
+        'vercel': VercelProvider,
+    }[provider]
+    profile = provider_class.model_profile(model_name)
+    assert profile is not None
+    assert profile.get('openai_responses_stable_instructions_as_input', False) is False
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
@@ -729,6 +855,10 @@ def test_openai_gpt_4o():
             'json_schema_transformer': _OpenAIJsonSchemaTransformer,
             'supports_inline_system_prompts': True,
             'openai_responses_supports_max_reasoning_effort': False,
+            'delegates_unprompted': True,
+            'reinterprets_malformed_inputs': True,
+            'omits_handoff_evidence': True,
+            'ignores_stated_runtime_constraints': True,
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
@@ -741,6 +871,8 @@ def test_openai_gpt_4o():
             'openai_chat_supports_allowed_tools': True,
             'openai_supports_batch_api': True,
             'may_tokenize_special_tokens_in_content': False,
+            'supports_compaction_on_demand': True,
+            'compaction_instructions': 'system_prompt',
             'rejects_unpaired_tool_calls': True,
         }
     )
@@ -776,6 +908,8 @@ def test_openai_o3_mini():
             'openai_chat_supports_allowed_tools': True,
             'openai_supports_batch_api': True,
             'may_tokenize_special_tokens_in_content': False,
+            'supports_compaction_on_demand': True,
+            'compaction_instructions': 'system_prompt',
             'rejects_unpaired_tool_calls': True,
             'deprecation': ModelDeprecation(
                 source_url='https://developers.openai.com/api/docs/deprecations#2026-04-22-legacy-gpt-model-snapshots',
@@ -808,6 +942,10 @@ def test_openai_codex_gpt_5_6():
             'openai_supports_phase': True,
             'openai_supports_minimal_reasoning_effort': False,
             'openai_responses_tool_choice_accepts_additional_tools': True,
+            'delegates_unprompted': True,
+            'reinterprets_malformed_inputs': True,
+            'omits_handoff_evidence': True,
+            'ignores_stated_runtime_constraints': True,
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'openai_responses_supports_max_reasoning_effort': False,
             'supported_native_tools': frozenset(
@@ -822,10 +960,13 @@ def test_openai_codex_gpt_5_6():
             'openai_chat_supports_allowed_tools': True,
             'openai_supports_batch_api': False,
             'may_tokenize_special_tokens_in_content': False,
+            'supports_compaction_on_demand': False,
+            'compaction_instructions': 'system_prompt',
             'openai_responses_requires_streaming': True,
             'openai_responses_requires_store_false': True,
             'openai_supports_input_token_counting': False,
             'tool_deferral_mode': 'with_tool_search',
+            'openai_chat_function_tools_require_reasoning_off': True,
             'rejects_unpaired_tool_calls': True,
         }
     )
@@ -843,6 +984,7 @@ def test_google_gemini_3_pro():
             'supports_video_input': True,
             'supports_thinking': True,
             'thinking_always_enabled': True,
+            'thinking_enabled_by_default': True,
             'google_supports_tool_combination': True,
             'google_supports_server_side_tool_invocations': True,
             'google_supported_mime_types_in_tool_returns': (
@@ -854,6 +996,8 @@ def test_google_gemini_3_pro():
             ),
             'google_supports_strict_tool_definition': True,
             'google_web_search_billed_per_prompt': False,
+            'google_supports_penalties': True,
+            'google_supports_computer_use': False,
             'supported_image_media_types': frozenset(
                 {
                     'image/avif',
@@ -881,9 +1025,12 @@ def test_google_gemini_2_5_flash():
             'json_schema_transformer': GoogleJsonSchemaTransformer,
             'supports_video_input': True,
             'supports_thinking': True,
+            'thinking_enabled_by_default': True,
             'google_supports_thinking_level': False,
             'google_supports_strict_tool_definition': True,
             'google_web_search_billed_per_prompt': True,
+            'google_supports_penalties': True,
+            'google_supports_computer_use': False,
             'supported_image_media_types': frozenset(
                 {
                     'image/avif',
@@ -917,6 +1064,8 @@ def test_google_gemini_2_5_flash_image():
             'supports_video_input': False,
             'google_supports_thinking_level': False,
             'google_web_search_billed_per_prompt': True,
+            'google_supports_penalties': True,
+            'google_supports_computer_use': False,
             'supported_image_media_types': frozenset(
                 {
                     'image/avif',
@@ -967,12 +1116,15 @@ def test_google_gemini_3_7_flash_thinking_levels():
             'google_supports_strict_tool_definition': True,
             'supports_video_input': True,
             'google_supports_tool_combination': True,
+            'thinking_enabled_by_default': True,
             'google_thinking_levels': frozenset(('LOW', 'MEDIUM', 'HIGH')),
             'json_schema_transformer': GoogleJsonSchemaTransformer,
             'supports_json_object_output': True,
             'supports_json_schema_output': True,
             'supports_thinking': True,
             'google_web_search_billed_per_prompt': False,
+            'google_supports_penalties': False,
+            'google_supports_computer_use': False,
             'supports_tool_return_schema': True,
             'supported_image_media_types': frozenset(
                 {
@@ -1001,6 +1153,7 @@ def test_xai_grok_4():
             'supports_json_schema_output': True,
             'supports_json_object_output': True,
             'grok_supports_builtin_tools': True,
+            'grok_supports_stop_sequences': False,
         }
     )
 
@@ -1017,6 +1170,7 @@ def test_xai_grok_3_mini():
             'supports_json_object_output': True,
             'supports_thinking': True,
             'grok_reasoning_efforts': frozenset({'high', 'low', 'none'}),
+            'grok_supports_stop_sequences': False,
             'supported_native_tools': frozenset(),
             'thinking_enabled_by_default': True,
         }
@@ -1037,6 +1191,7 @@ def test_xai_grok_4_7():
             'thinking_always_enabled': True,
             'grok_supports_builtin_tools': True,
             'grok_reasoning_efforts': frozenset({'high', 'low', 'medium'}),
+            'grok_supports_stop_sequences': False,
             'grok_default_effort_omitted': True,
             'needs_sealed_system_blocks': True,
         }
@@ -1045,10 +1200,14 @@ def test_xai_grok_4_7():
 
 @pytest.mark.skipif(not mistral_imports(), reason='mistral not installed')
 def test_mistral_mistral_large():
+    """`mistral-large-latest` points at Large 4, which always reasons and takes graded efforts."""
     profile = MistralProvider.model_profile('mistral-large-latest')
     assert _normalize(profile) == snapshot(
         {
             'tool_call_id_length': 9,
+            'supports_thinking': True,
+            'thinking_always_enabled': True,
+            'mistral_reasoning_efforts': frozenset({'low', 'medium', 'high'}),
             'supports_inline_system_prompts': True,
         }
     )
@@ -1351,6 +1510,8 @@ def test_bedrock_anthropic_claude_sonnet_4_5():
             'supports_json_schema_output': True,
             'bedrock_supports_prompt_caching': True,
             'anthropic_supports_max_effort': True,
+            'anthropic_disallows_temperature_with_top_p': True,
+            'anthropic_restricts_sampling_with_thinking': True,
             'forced_tool_choice_disables_thinking': True,
             'anthropic_disables_thinking_with_between_tools': False,
             'anthropic_distrusts_system_after_tool_result': False,
@@ -1435,6 +1596,8 @@ def test_bedrock_anthropic_with_geo_prefix():
             'supports_json_schema_output': True,
             'bedrock_supported_media_kinds_in_tool_returns': frozenset({'document', 'image'}),
             'anthropic_supports_max_effort': True,
+            'anthropic_disallows_temperature_with_top_p': True,
+            'anthropic_restricts_sampling_with_thinking': True,
             'forced_tool_choice_disables_thinking': True,
             'anthropic_disables_thinking_with_between_tools': False,
             'anthropic_distrusts_system_after_tool_result': False,
@@ -1481,6 +1644,8 @@ def test_bedrock_anthropic_legacy_claude_3():
             'default_cache_retention': timedelta(seconds=300),
             'bedrock_supported_media_kinds_in_tool_returns': frozenset({'document', 'image'}),
             'anthropic_supports_max_effort': True,
+            'anthropic_disallows_temperature_with_top_p': False,
+            'anthropic_restricts_sampling_with_thinking': True,
             'forced_tool_choice_disables_thinking': True,
             'anthropic_disables_thinking_with_between_tools': False,
             'anthropic_distrusts_system_after_tool_result': False,
@@ -1509,6 +1674,65 @@ def test_bedrock_mistral_large():
             'json_schema_transformer': BedrockJsonSchemaTransformer,
             'bedrock_supports_strict_tool_definition': False,
             'bedrock_tool_result_colocatable_content': frozenset(),
+            'bedrock_supports_leading_assistant_message': False,
+            'bedrock_supported_media_kinds_in_tool_returns': frozenset({'document'}),
+            'supports_video_input': False,
+        }
+    )
+
+
+@pytest.mark.skipif(not bedrock_imports(), reason='bedrock not installed')
+def test_bedrock_mistral_large_3():
+    profile = BedrockProvider.model_profile('mistral.mistral-large-3-675b-instruct')
+    assert _normalize(profile) == snapshot(
+        {
+            'tool_call_id_length': 9,
+            'supported_native_tools': frozenset(),
+            'bedrock_tool_result_format': 'json',
+            'bedrock_supports_stop_sequences': False,
+            'json_schema_transformer': BedrockJsonSchemaTransformer,
+            'supports_json_schema_output': True,
+            'bedrock_supports_strict_tool_definition': True,
+            'bedrock_tool_result_colocatable_content': frozenset({'image', 'text'}),
+            'bedrock_supports_leading_assistant_message': True,
+            'bedrock_supported_media_kinds_in_tool_returns': frozenset({'document'}),
+            'supports_video_input': False,
+        }
+    )
+
+
+@pytest.mark.skipif(not bedrock_imports(), reason='bedrock not installed')
+def test_bedrock_ministral_3():
+    profile = BedrockProvider.model_profile('mistral.ministral-3-8b-instruct')
+    assert _normalize(profile) == snapshot(
+        {
+            'tool_call_id_length': 9,
+            'supported_native_tools': frozenset(),
+            'bedrock_tool_result_format': 'json',
+            'bedrock_supports_stop_sequences': False,
+            'json_schema_transformer': BedrockJsonSchemaTransformer,
+            'supports_json_schema_output': True,
+            'bedrock_supports_strict_tool_definition': True,
+            'bedrock_tool_result_colocatable_content': frozenset({'image', 'text'}),
+            'bedrock_supports_leading_assistant_message': True,
+            'bedrock_supported_media_kinds_in_tool_returns': frozenset({'document'}),
+            'supports_video_input': False,
+        }
+    )
+
+
+@pytest.mark.skipif(not bedrock_imports(), reason='bedrock not installed')
+def test_bedrock_mistral_pixtral_large():
+    profile = BedrockProvider.model_profile('us.mistral.pixtral-large-2502-v1:0')
+    assert _normalize(profile) == snapshot(
+        {
+            'tool_call_id_length': 9,
+            'supported_native_tools': frozenset(),
+            'bedrock_tool_result_format': 'json',
+            'json_schema_transformer': BedrockJsonSchemaTransformer,
+            'bedrock_supports_strict_tool_definition': False,
+            'bedrock_tool_result_colocatable_content': frozenset(),
+            'bedrock_supports_leading_assistant_message': False,
             'bedrock_supported_media_kinds_in_tool_returns': frozenset({'document'}),
             'supports_video_input': False,
         }
@@ -1800,6 +2024,7 @@ def test_bedrock_xai_grok(region: str):
                 'thinking_always_enabled': True,
                 'grok_supports_builtin_tools': True,
                 'grok_reasoning_efforts': frozenset({'high', 'low', 'medium'}),
+                'grok_supports_stop_sequences': False,
                 'supported_native_tools': frozenset(),
                 'needs_sealed_system_blocks': True,
                 'bedrock_supports_tool_choice': True,
@@ -1816,6 +2041,7 @@ def test_bedrock_xai_grok(region: str):
                 'thinking_always_enabled': True,
                 'grok_supports_builtin_tools': True,
                 'grok_reasoning_efforts': frozenset({'high', 'low', 'medium'}),
+                'grok_supports_stop_sequences': False,
                 'supported_native_tools': frozenset(),
                 'grok_default_effort_omitted': True,
                 'needs_sealed_system_blocks': True,
@@ -1837,7 +2063,8 @@ def test_bedrock_unknown_provider_returns_none():
 
 # =============================================================================
 # OpenRouter — cross-provider routing via the OpenAI-compat surface.
-# Three-layer merge: OpenAI transformer fallback / lab upstream / OpenRouter overrides.
+# Four-layer merge: OpenAI transformer fallback / lab upstream / OpenRouter model list's input modalities /
+# OpenRouter overrides.
 # =============================================================================
 
 
@@ -1860,6 +2087,8 @@ def test_openrouter_anthropic_claude_sonnet_4_6():
             'anthropic_supports_adaptive_thinking': True,
             'anthropic_supports_effort': True,
             'anthropic_supports_max_effort': True,
+            'anthropic_disallows_temperature_with_top_p': True,
+            'anthropic_restricts_sampling_with_thinking': True,
             'anthropic_supports_dynamic_filtering': True,
             'anthropic_disables_thinking_with_between_tools': False,
             'anthropic_distrusts_system_after_tool_result': False,
@@ -1898,6 +2127,8 @@ def test_openrouter_openai_gpt_5_4():
     assert _normalize(profile) == snapshot(
         {
             'supports_json_schema_output': True,
+            'supports_image_input': True,
+            'supports_audio_file_input': False,
             'supports_video_input': False,
             'supports_json_object_output': True,
             'supports_image_output': True,
@@ -1910,6 +2141,10 @@ def test_openrouter_openai_gpt_5_4():
             'openai_responses_supports_reasoning_context': True,
             'openai_chat_supports_file_urls': True,
             'openai_supports_encrypted_reasoning_content': True,
+            'delegates_unprompted': True,
+            'reinterprets_malformed_inputs': True,
+            'omits_handoff_evidence': True,
+            'ignores_stated_runtime_constraints': True,
             'openai_supports_reasoning': True,
             'openai_supports_reasoning_effort_none': True,
             'openai_supports_phase': True,
@@ -1942,6 +2177,7 @@ def test_openrouter_google_gemini_3_pro():
             'supports_video_input': True,
             'supports_thinking': True,
             'thinking_always_enabled': True,
+            'thinking_enabled_by_default': True,
             'google_supports_tool_combination': True,
             'google_supports_server_side_tool_invocations': True,
             'google_supported_mime_types_in_tool_returns': (
@@ -1953,6 +2189,8 @@ def test_openrouter_google_gemini_3_pro():
             ),
             'google_supports_strict_tool_definition': True,
             'google_web_search_billed_per_prompt': False,
+            'google_supports_penalties': True,
+            'google_supports_computer_use': False,
             'supported_image_media_types': frozenset(
                 {
                     'image/avif',
@@ -1987,7 +2225,7 @@ def test_openrouter_google_gemini_3_pro():
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 def test_openrouter_google_gemini_3_8_flash_thinking_levels():
-    """Google via OpenRouter — the restricted level set survives the three-layer merge."""
+    """Google via OpenRouter — the restricted level set survives the layered merge."""
 
     profile = OpenRouterProvider.model_profile('google/gemini-3.8-flash')
     assert profile is not None
@@ -2004,8 +2242,11 @@ def test_openrouter_google_gemini_3_8_flash_thinking_levels():
             'google_supports_minimal_thinking_level': False,
             'google_supports_server_side_tool_invocations': True,
             'google_supports_strict_tool_definition': True,
+            'supports_image_input': True,
+            'supports_audio_file_input': True,
             'supports_video_input': True,
             'google_supports_tool_combination': True,
+            'thinking_enabled_by_default': True,
             'thinking_always_enabled': True,
             'google_thinking_levels': frozenset(('LOW', 'MEDIUM', 'HIGH')),
             'json_schema_transformer': _OpenRouterGoogleJsonSchemaTransformer,
@@ -2013,6 +2254,8 @@ def test_openrouter_google_gemini_3_8_flash_thinking_levels():
             'openai_chat_supports_file_urls': True,
             'openai_chat_supports_max_completion_tokens': False,
             'google_web_search_billed_per_prompt': False,
+            'google_supports_penalties': False,
+            'google_supports_computer_use': True,
             'openai_chat_supports_web_search': True,
             'supported_image_media_types': frozenset(
                 {
@@ -2056,6 +2299,8 @@ def test_openrouter_x_ai_grok_4_7():
             'supported_image_media_types': frozenset(
                 {'image/jpeg', 'image/png', 'image/vnd.microsoft.icon', 'image/webp', 'image/x-icon'}
             ),
+            'supports_image_input': True,
+            'supports_audio_file_input': False,
             'supports_video_input': False,
             'supports_json_schema_output': True,
             'supports_json_object_output': True,
@@ -2063,6 +2308,7 @@ def test_openrouter_x_ai_grok_4_7():
             'thinking_always_enabled': True,
             'grok_supports_builtin_tools': True,
             'grok_reasoning_efforts': frozenset({'high', 'low', 'medium'}),
+            'grok_supports_stop_sequences': False,
             'grok_default_effort_omitted': True,
             'needs_sealed_system_blocks': True,
             'openai_chat_send_back_thinking_parts': 'field',
@@ -2119,6 +2365,8 @@ def test_openrouter_zai_glm_5_3():
     assert _normalize(profile) == snapshot(
         {
             'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+            'supports_image_input': False,
+            'supports_audio_file_input': False,
             'supports_video_input': False,
             'thinking_always_enabled': True,
             'openrouter_lowest_reasoning_effort': 'minimal',
@@ -2156,6 +2404,7 @@ def test_openrouter_xai_grok_4():
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
             'supports_thinking': True,
             'grok_supports_builtin_tools': True,
+            'grok_supports_stop_sequences': False,
             'openai_chat_thinking_field': 'reasoning',
             'openai_chat_send_back_thinking_parts': 'field',
             'openai_chat_supports_web_search': True,
@@ -2195,6 +2444,8 @@ def test_github_copilot_anthropic_claude_haiku_4_5():
             'supports_thinking': True,
             'forced_tool_choice_disables_thinking': True,
             'anthropic_supports_max_effort': True,
+            'anthropic_disallows_temperature_with_top_p': True,
+            'anthropic_restricts_sampling_with_thinking': True,
             'anthropic_disallows_top_effort_when_thinking_disabled': False,
             'anthropic_disables_thinking_with_between_tools': False,
             'anthropic_distrusts_system_after_tool_result': False,
@@ -2231,6 +2482,10 @@ def test_github_copilot_openai_gpt_5_4():
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, ToolSearchTool, WebSearchTool}
             ),
+            'delegates_unprompted': True,
+            'reinterprets_malformed_inputs': True,
+            'omits_handoff_evidence': True,
+            'ignores_stated_runtime_constraints': True,
             'openai_chat_supports_max_completion_tokens': True,
         }
     )
@@ -2249,6 +2504,7 @@ def test_github_copilot_google_gemini_3_pro():
             'supports_video_input': True,
             'supports_thinking': True,
             'thinking_always_enabled': True,
+            'thinking_enabled_by_default': True,
             'google_supports_tool_combination': True,
             'google_supports_server_side_tool_invocations': True,
             'google_supported_mime_types_in_tool_returns': (
@@ -2260,6 +2516,8 @@ def test_github_copilot_google_gemini_3_pro():
             ),
             'google_supports_strict_tool_definition': True,
             'google_web_search_billed_per_prompt': False,
+            'google_supports_penalties': True,
+            'google_supports_computer_use': False,
             'supported_image_media_types': frozenset(
                 {
                     'image/avif',
@@ -2293,6 +2551,7 @@ def test_github_copilot_xai_grok_4_5():
             'thinking_always_enabled': True,
             'grok_supports_builtin_tools': True,
             'grok_reasoning_efforts': frozenset({'high', 'low', 'medium'}),
+            'grok_supports_stop_sequences': False,
             'needs_sealed_system_blocks': True,
             'openai_chat_supports_max_completion_tokens': True,
         }
@@ -2376,6 +2635,8 @@ def test_openrouter_deepseek():
     assert _normalize(profile) == snapshot(
         {
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
+            'supports_image_input': False,
+            'supports_audio_file_input': False,
             'supports_video_input': False,
             'supports_thinking': True,
             'openai_chat_thinking_field': 'reasoning',
@@ -2403,6 +2664,8 @@ def test_openrouter_meta_llama():
     assert _normalize(profile) == snapshot(
         {
             'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+            'supports_image_input': False,
+            'supports_audio_file_input': False,
             'supports_video_input': False,
             'openai_chat_thinking_field': 'reasoning',
             'openai_chat_send_back_thinking_parts': 'field',
@@ -2506,6 +2769,12 @@ def test_azure_openai_gpt_5():
             'openai_responses_supports_reasoning_context': True,
             'openai_supports_reasoning_effort_none': True,
             'openai_supports_phase': True,
+            'supports_compaction_on_demand': True,
+            'compaction_instructions': 'system_prompt',
+            'delegates_unprompted': True,
+            'reinterprets_malformed_inputs': True,
+            'omits_handoff_evidence': True,
+            'ignores_stated_runtime_constraints': True,
             'openai_chat_supports_document_input': False,
             'openai_responses_supports_websocket': False,
             'may_tokenize_special_tokens_in_content': False,
@@ -2603,6 +2872,7 @@ def test_azure_grok_prefix():
             'supports_json_object_output': True,
             'json_schema_transformer': _AzureGrokJsonSchemaTransformer,
             'grok_supports_builtin_tools': True,
+            'grok_supports_stop_sequences': False,
             'openai_chat_supports_document_input': False,
             'openai_responses_supports_websocket': False,
             'may_tokenize_special_tokens_in_content': False,
@@ -2703,7 +2973,6 @@ def test_groq_gpt_oss():
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
-            'supports_inline_system_prompts': True,
             'default_framing_announcement': 'always',
             'supports_json_object_output': True,
             'supports_json_schema_output': True,
@@ -2802,6 +3071,7 @@ def test_xai_provider_grok_4():
             'supports_json_schema_output': True,
             'supports_json_object_output': True,
             'grok_supports_builtin_tools': True,
+            'grok_supports_stop_sequences': False,
         }
     )
 
@@ -2818,6 +3088,7 @@ def test_xai_provider_grok_3_mini():
             'supports_json_object_output': True,
             'supports_thinking': True,
             'grok_reasoning_efforts': frozenset({'high', 'low', 'none'}),
+            'grok_supports_stop_sequences': False,
             'supported_native_tools': frozenset(),
             'thinking_enabled_by_default': True,
         }
@@ -2910,6 +3181,7 @@ def test_vllm_gpt_oss_hf_namespace():
             'openai_chat_supports_document_input': False,
             'openai_chat_supports_multiple_system_messages': False,
             'native_output_requires_schema_in_instructions': True,
+            'openai_chat_thinking_summary_false_body': {'include_reasoning': False},
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -2928,16 +3200,35 @@ def test_vllm_qwen_hf_namespace():
             'supports_json_schema_output': True,
             'supports_json_object_output': True,
             'native_output_requires_schema_in_instructions': True,
+            'openai_chat_thinking_summary_false_body': {'include_reasoning': False},
             'may_tokenize_special_tokens_in_content': True,
         }
     )
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_compaction_on_demand_is_off_where_responses_compact_is_not_served():
+    """`OpenAIProvider` sets `supports_compaction_on_demand`, but neither Chat Completions nor the gateway serves it.
+
+    So `NativeCompaction` declines for them, instead of calling `compact_messages`.
+    """
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+    from pydantic_ai.providers.gateway import gateway_provider
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    provider = OpenAIProvider(api_key='test')
+    assert OpenAIResponsesModel('gpt-5.4', provider=provider).profile.get('supports_compaction_on_demand') is True
+    assert OpenAIChatModel('gpt-5.4', provider=provider).profile.get('supports_compaction_on_demand') is False
+    gateway = gateway_provider('openai', api_key='paig_test', base_url='https://gateway.example')
+    assert OpenAIResponsesModel('gpt-5.4', provider=gateway).profile.get('supports_compaction_on_demand') is False
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 def test_vllm_gemma_video_is_up_to_the_model_class():
     """Gemma reads video, but neither OpenAI API has a video part, so the model class turns the flag off.
 
-    The provider profile keeps the family's answer; OpenRouter, which maps `video_url`, keeps it too.
+    The provider profile keeps the family's answer. OpenRouter maps `video_url`, but its model list has no video for
+    Gemma 3, and the list beats the family's profile on OpenRouter routes.
     """
     family = VLLMProvider.model_profile('google/gemma-3-27b-it')
     assert family is not None and family.get('supports_video_input') is True
@@ -2949,7 +3240,7 @@ def test_vllm_gemma_video_is_up_to_the_model_class():
         'chat': chat.profile.get('supports_video_input'),
         'responses': responses.profile.get('supports_video_input'),
         'openrouter': openrouter.profile.get('supports_video_input'),
-    } == snapshot({'chat': False, 'responses': False, 'openrouter': True})
+    } == snapshot({'chat': False, 'responses': False, 'openrouter': False})
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
@@ -2963,6 +3254,7 @@ def test_vllm_unknown_falls_back_to_overlay_only():
             'supports_json_schema_output': True,
             'supports_json_object_output': True,
             'native_output_requires_schema_in_instructions': True,
+            'openai_chat_thinking_summary_false_body': {'include_reasoning': False},
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -3055,6 +3347,10 @@ def test_litellm_openai_gpt():
             'openai_responses_supports_reasoning_context': True,
             'openai_supports_reasoning_effort_none': True,
             'openai_supports_phase': True,
+            'delegates_unprompted': True,
+            'reinterprets_malformed_inputs': True,
+            'omits_handoff_evidence': True,
+            'ignores_stated_runtime_constraints': True,
             'may_tokenize_special_tokens_in_content': False,
         }
     )
@@ -3158,6 +3454,8 @@ def test_fireworks_gemma():
             'supports_video_input': True,
             'google_supports_thinking_level': False,
             'google_web_search_billed_per_prompt': False,
+            'google_supports_penalties': True,
+            'google_supports_computer_use': False,
         }
     )
 
@@ -3393,6 +3691,10 @@ def test_together_qwen():
                             WebSearchTool,
                         }
                     ),
+                    'delegates_unprompted': True,
+                    'reinterprets_malformed_inputs': True,
+                    'omits_handoff_evidence': True,
+                    'ignores_stated_runtime_constraints': True,
                     'may_tokenize_special_tokens_in_content': False,
                 }
             ),
@@ -3429,6 +3731,7 @@ def test_together_qwen():
                     'thinking_always_enabled': True,
                     'grok_supports_builtin_tools': True,
                     'grok_reasoning_efforts': frozenset({'high', 'low', 'medium'}),
+                    'grok_supports_stop_sequences': False,
                     'grok_default_effort_omitted': True,
                     'needs_sealed_system_blocks': True,
                     'may_tokenize_special_tokens_in_content': False,
@@ -3740,6 +4043,188 @@ def test_ovhcloud_llama():
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_openai_compatible_qwen3_next():
+    """Every OpenAI-compatible route that shares `qwen_model_profile` sends Qwen3 Next tool returns as JSON strings."""
+    profiles = {
+        'openrouter': OpenRouterProvider.model_profile('qwen/qwen3-next-80b-a3b-instruct'),
+        'openrouter-thinking': OpenRouterProvider.model_profile('qwen/qwen3-next-80b-a3b-thinking'),
+        'together': TogetherProvider.model_profile('Qwen/Qwen3-Next-80B-A3B-Instruct'),
+        'fireworks': FireworksProvider.model_profile('accounts/fireworks/models/qwen3-next-80b-a3b-instruct'),
+        'nebius': NebiusProvider.model_profile('Qwen/Qwen3-Next-80B-A3B-Instruct'),
+        'alibaba': AlibabaProvider.model_profile('qwen3-next-80b-a3b-instruct'),
+        'cerebras': CerebrasProvider.model_profile('qwen-3-next-80b'),
+        'ollama': OllamaProvider.model_profile('qwen3-next:80b'),
+        'vllm': VLLMProvider.model_profile('Qwen/Qwen3-Next-80B-A3B-Instruct'),
+        'sambanova': SambaNovaProvider.model_profile('Qwen3-Next-80B-A3B-Instruct'),
+    }
+    assert {route: _normalize(profile) for route, profile in profiles.items()} == snapshot(
+        {
+            'openrouter': {
+                'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                'supports_image_input': False,
+                'supports_audio_file_input': False,
+                'supports_video_input': False,
+                'ignore_streamed_leading_whitespace': True,
+                'needs_json_string_tool_returns': True,
+                'openai_chat_send_back_thinking_parts': 'field',
+                'openai_chat_thinking_field': 'reasoning',
+                'openai_chat_supports_file_urls': True,
+                'openai_chat_supports_web_search': True,
+                'openai_chat_supports_max_completion_tokens': False,
+                'openrouter_system_messages_precede_generation': False,
+                'supports_thinking': True,
+                'supports_cache': False,
+                'supported_cache_retentions': (),
+                'openrouter_supports_cache_control': False,
+                'openrouter_supports_trailing_cache_control': True,
+                'openrouter_supports_cache_ttl': False,
+                'openrouter_supports_tool_cache': False,
+                'openrouter_supports_dynamic_instruction_cache': False,
+                'openrouter_max_cache_points': None,
+                'may_tokenize_special_tokens_in_content': True,
+            },
+            'openrouter-thinking': {
+                'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                'supports_video_input': False,
+                'ignore_streamed_leading_whitespace': True,
+                'needs_json_string_tool_returns': True,
+                'thinking_always_enabled': True,
+                'openrouter_lowest_reasoning_effort': 'minimal',
+                'openai_chat_send_back_thinking_parts': 'field',
+                'openai_chat_thinking_field': 'reasoning',
+                'openai_chat_supports_file_urls': True,
+                'openai_chat_supports_web_search': True,
+                'openai_chat_supports_max_completion_tokens': False,
+                'openrouter_system_messages_precede_generation': False,
+                'supports_thinking': True,
+                'supports_cache': False,
+                'supported_cache_retentions': (),
+                'openrouter_supports_cache_control': False,
+                'openrouter_supports_trailing_cache_control': True,
+                'openrouter_supports_cache_ttl': False,
+                'openrouter_supports_tool_cache': False,
+                'openrouter_supports_dynamic_instruction_cache': False,
+                'openrouter_max_cache_points': None,
+                'may_tokenize_special_tokens_in_content': True,
+            },
+            'together': {
+                'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                'ignore_streamed_leading_whitespace': True,
+                'needs_json_string_tool_returns': True,
+                'may_tokenize_special_tokens_in_content': True,
+            },
+            'fireworks': {
+                'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                'ignore_streamed_leading_whitespace': True,
+                'needs_json_string_tool_returns': True,
+                'supports_json_schema_output': True,
+            },
+            'nebius': {
+                'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                'ignore_streamed_leading_whitespace': True,
+                'needs_json_string_tool_returns': True,
+                'may_tokenize_special_tokens_in_content': True,
+            },
+            'alibaba': {
+                'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                'openai_chat_supports_document_input': False,
+                'ignore_streamed_leading_whitespace': True,
+                'needs_json_string_tool_returns': True,
+            },
+            'cerebras': {
+                'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                'ignore_streamed_leading_whitespace': True,
+                'needs_json_string_tool_returns': True,
+                'openai_unsupported_model_settings': ('logit_bias',),
+                'may_tokenize_special_tokens_in_content': True,
+            },
+            'ollama': {
+                'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                'ignore_streamed_leading_whitespace': True,
+                'needs_json_string_tool_returns': True,
+                'openai_chat_thinking_field': 'reasoning',
+                'openai_supports_strict_tool_definition': False,
+                'supports_json_schema_output': True,
+                'supports_json_object_output': True,
+                'openai_chat_supports_max_completion_tokens': False,
+                'may_tokenize_special_tokens_in_content': True,
+            },
+            'vllm': {
+                'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                'ignore_streamed_leading_whitespace': True,
+                'needs_json_string_tool_returns': True,
+                'openai_chat_supports_document_input': False,
+                'openai_chat_supports_multiple_system_messages': False,
+                'supports_json_schema_output': True,
+                'supports_json_object_output': True,
+                'native_output_requires_schema_in_instructions': True,
+                'openai_chat_thinking_summary_false_body': {'include_reasoning': False},
+                'may_tokenize_special_tokens_in_content': True,
+            },
+            'sambanova': {
+                'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                'ignore_streamed_leading_whitespace': True,
+                'needs_json_string_tool_returns': True,
+                'may_tokenize_special_tokens_in_content': True,
+            },
+        }
+    )
+
+
+@pytest.mark.skipif(not bedrock_imports(), reason='bedrock not installed')
+def test_bedrock_qwen3_next():
+    profile = BedrockProvider.model_profile('qwen.qwen3-next-80b-a3b')
+    assert _normalize(profile) == snapshot(
+        {
+            'json_schema_transformer': _BedrockJsonSchemaTransformerWithoutContains,
+            'ignore_streamed_leading_whitespace': True,
+            'needs_json_string_tool_returns': True,
+            'supported_native_tools': frozenset(),
+            'bedrock_supports_leading_assistant_message': True,
+            'bedrock_thinking_variant': 'qwen',
+            'bedrock_supports_stop_sequences': False,
+            'supports_thinking': True,
+            'supports_json_schema_output': True,
+            'bedrock_supports_strict_tool_definition': True,
+            'bedrock_supported_media_kinds_in_tool_returns': frozenset(),
+            'supports_video_input': False,
+        }
+    )
+
+
+@pytest.mark.skipif(not groq_imports(), reason='groq not installed')
+def test_groq_qwen3_next():
+    profile = GroqProvider.model_profile('qwen/qwen3-next-80b')
+    assert _normalize(profile) == snapshot(
+        {
+            'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+            'ignore_streamed_leading_whitespace': True,
+            'needs_json_string_tool_returns': True,
+            'supports_thinking': True,
+            'groq_supports_reasoning_disable': True,
+            'groq_supports_graded_reasoning_effort': False,
+            'supports_inline_system_prompts': True,
+            'supports_json_object_output': True,
+            'may_tokenize_special_tokens_in_content': True,
+        }
+    )
+
+
+@pytest.mark.skipif(not huggingface_imports(), reason='huggingface not installed')
+def test_huggingface_qwen3_next():
+    profile = HuggingFaceProvider.model_profile('Qwen/Qwen3-Next-80B-A3B-Instruct')
+    assert _normalize(profile) == snapshot(
+        {
+            'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+            'ignore_streamed_leading_whitespace': True,
+            'needs_json_string_tool_returns': True,
+            'supports_inline_system_prompts': True,
+            'may_tokenize_special_tokens_in_content': True,
+        }
+    )
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 def test_alibaba_qwen():
     profile = AlibabaProvider.model_profile('qwen3-235b-a22b-thinking-2507')
     assert _normalize(profile) == snapshot(
@@ -3783,6 +4268,8 @@ def test_anthropic_unknown_model_returns_some_profile():
             'default_cache_retention': timedelta(seconds=300),
             'thinking_tags': ('<thinking>', '</thinking>'),
             'anthropic_supports_max_effort': True,
+            'anthropic_disallows_temperature_with_top_p': False,
+            'anthropic_restricts_sampling_with_thinking': False,
             'forced_tool_choice_disables_thinking': True,
             'anthropic_disables_thinking_with_between_tools': False,
             'anthropic_distrusts_system_after_tool_result': False,
@@ -3797,7 +4284,7 @@ def test_anthropic_unknown_model_returns_some_profile():
             'supports_cache': True,
             'supported_cache_retentions': ('5m', '1h'),
             'anthropic_enforces_strict_schema_limits': True,
-            'anthropic_supports_on_demand_compaction': False,
+            'supports_compaction_on_demand': False,
             'supports_auto_cache': True,
         }
     )
@@ -3874,6 +4361,10 @@ def test_github_openai_bare_name():
             'openai_responses_supports_reasoning_context': True,
             'openai_supports_reasoning_effort_none': True,
             'openai_supports_phase': True,
+            'delegates_unprompted': True,
+            'reinterprets_malformed_inputs': True,
+            'omits_handoff_evidence': True,
+            'ignores_stated_runtime_constraints': True,
         }
     )
 
@@ -3890,6 +4381,7 @@ def test_github_xai_grok():
             'supports_json_object_output': True,
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
             'grok_supports_builtin_tools': True,
+            'grok_supports_stop_sequences': False,
         }
     )
 
@@ -3957,6 +4449,8 @@ def test_vercel_anthropic_claude_sonnet():
             'anthropic_supports_effort': True,
             'anthropic_supports_dynamic_filtering': True,
             'anthropic_supports_max_effort': True,
+            'anthropic_disallows_temperature_with_top_p': True,
+            'anthropic_restricts_sampling_with_thinking': True,
             'anthropic_disallows_top_effort_when_thinking_disabled': False,
             'anthropic_disables_thinking_with_between_tools': False,
             'anthropic_distrusts_system_after_tool_result': False,
@@ -3995,6 +4489,10 @@ def test_vercel_openai_gpt():
             'openai_responses_supports_reasoning_context': True,
             'openai_supports_reasoning_effort_none': True,
             'openai_supports_phase': True,
+            'delegates_unprompted': True,
+            'reinterprets_malformed_inputs': True,
+            'omits_handoff_evidence': True,
+            'ignores_stated_runtime_constraints': True,
             'may_tokenize_special_tokens_in_content': False,
         }
     )
@@ -4014,6 +4512,7 @@ def test_vercel_vertex_gemini():
             'supports_video_input': True,
             'supports_thinking': True,
             'thinking_always_enabled': True,
+            'thinking_enabled_by_default': True,
             'google_supports_tool_combination': True,
             'google_supports_server_side_tool_invocations': True,
             'google_supported_mime_types_in_tool_returns': (
@@ -4025,6 +4524,8 @@ def test_vercel_vertex_gemini():
             ),
             'google_supports_strict_tool_definition': True,
             'google_web_search_billed_per_prompt': False,
+            'google_supports_penalties': True,
+            'google_supports_computer_use': False,
             'supported_image_media_types': frozenset(
                 {
                     'image/avif',
@@ -4055,6 +4556,7 @@ def test_vercel_xai_grok():
             'supports_json_object_output': True,
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
             'grok_supports_builtin_tools': True,
+            'grok_supports_stop_sequences': False,
             'may_tokenize_special_tokens_in_content': False,
         }
     )
@@ -4105,6 +4607,8 @@ def test_heroku_returns_openai_transformer():
             'anthropic_supports_effort': True,
             'anthropic_supports_dynamic_filtering': True,
             'anthropic_supports_max_effort': True,
+            'anthropic_disallows_temperature_with_top_p': True,
+            'anthropic_restricts_sampling_with_thinking': True,
             'anthropic_disallows_top_effort_when_thinking_disabled': False,
             'anthropic_disables_thinking_with_between_tools': False,
             'anthropic_distrusts_system_after_tool_result': False,
@@ -4218,6 +4722,8 @@ def test_otari_anthropic():
             'anthropic_supports_max_effort': True,
             'anthropic_disallows_budget_thinking': True,
             'anthropic_disallows_sampling_settings': True,
+            'anthropic_disallows_temperature_with_top_p': False,
+            'anthropic_restricts_sampling_with_thinking': True,
             'anthropic_disallows_top_effort_when_thinking_disabled': True,
             'anthropic_disables_thinking_with_between_tools': True,
             'anthropic_distrusts_system_after_tool_result': False,
@@ -4250,9 +4756,12 @@ def test_otari_gemini():
             'supports_tool_return_schema': True,
             'supports_video_input': True,
             'supports_thinking': True,
+            'thinking_enabled_by_default': True,
             'google_supports_thinking_level': False,
             'google_supports_strict_tool_definition': True,
             'google_web_search_billed_per_prompt': True,
+            'google_supports_penalties': True,
+            'google_supports_computer_use': False,
             'supported_image_media_types': frozenset(
                 {
                     'image/avif',
@@ -4391,6 +4900,10 @@ def test_stav_openai():
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
             'openai_reasoning_efforts': frozenset({'high', 'low', 'medium', 'minimal'}),
+            'delegates_unprompted': True,
+            'reinterprets_malformed_inputs': True,
+            'omits_handoff_evidence': True,
+            'ignores_stated_runtime_constraints': True,
             'may_tokenize_special_tokens_in_content': False,
         }
     )
@@ -4409,6 +4922,8 @@ def test_stav_anthropic():
             'supports_thinking': True,
             'forced_tool_choice_disables_thinking': True,
             'anthropic_supports_max_effort': True,
+            'anthropic_disallows_temperature_with_top_p': True,
+            'anthropic_restricts_sampling_with_thinking': True,
             'anthropic_disallows_top_effort_when_thinking_disabled': False,
             'anthropic_disables_thinking_with_between_tools': False,
             'anthropic_distrusts_system_after_tool_result': False,

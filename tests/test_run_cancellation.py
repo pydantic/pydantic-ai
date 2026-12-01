@@ -39,7 +39,9 @@ from pydantic_ai import (
     Agent,
     AgentRunEvents,
     AgentRunResultEvent,
+    ApprovalRequired,
     CancellationToken,
+    EndStrategy,
     RunCancelled,
     UserError,
     capture_run_messages,
@@ -53,10 +55,12 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     PartStartEvent,
     TextPart,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -76,7 +80,9 @@ def _fail_first_tool() -> None:
     raise RuntimeError('first tool failed')
 
 
-def _parallel_sibling_tools_agent(first_tool_action: Callable[[], None]) -> Agent[None, str]:
+def _parallel_sibling_tools_agent(
+    first_tool_action: Callable[[], None], *, end_strategy: Literal['early', 'graceful', 'exhaustive'] = 'graceful'
+) -> Agent[None, str]:
     """An agent whose first-emitted tool waits until its sibling task has completed, then runs `first_tool_action`."""
     fast_finished = asyncio.Event()
 
@@ -94,7 +100,7 @@ def _parallel_sibling_tools_agent(first_tool_action: Callable[[], None]) -> Agen
             1: DeltaToolCall(name='fast_tool', json_args='{}', tool_call_id='call_fast'),
         }
 
-    agent = Agent(FunctionModel(call_tools, stream_function=stream_call_tools))
+    agent = Agent(FunctionModel(call_tools, stream_function=stream_call_tools), end_strategy=end_strategy)
 
     @agent.tool_plain
     async def first_tool() -> str:
@@ -169,8 +175,130 @@ async def test_external_cancellation_keeps_completed_tool_result(
     _assert_interrupted_fast_result(messages[-1])
 
 
+async def test_exhaustive_keeps_completed_tool_return_on_cancellation() -> None:
+    """An exhaustive sibling's completed return is recorded when the run is cancelled."""
+
+    def cancel_run() -> None:
+        run_task.cancel()
+
+    agent = _parallel_sibling_tools_agent(cancel_run, end_strategy='exhaustive')
+
+    with capture_run_messages() as messages:
+        run_task = asyncio.create_task(agent.run('go'))
+        with pytest.raises(asyncio.CancelledError):
+            await run_task
+
+    _assert_interrupted_fast_result(messages[-1])
+
+
+def _approval_required() -> str:
+    raise ApprovalRequired
+
+
+@pytest.mark.parametrize(
+    'fast_tool_result,interrupted_parts',
+    [
+        pytest.param(
+            lambda: 'fast result',
+            [ToolReturnPart('fast_tool', 'fast result', tool_call_id='call_fast', timestamp=IsNow(tz=UTC))],
+            id='return',
+        ),
+        pytest.param(
+            lambda: ToolReturn(return_value='fast result', content='extra context'),
+            [
+                ToolReturnPart('fast_tool', 'fast result', tool_call_id='call_fast', timestamp=IsNow(tz=UTC)),
+                UserPromptPart('extra context', timestamp=IsNow(tz=UTC)),
+            ],
+            id='tool-return-with-content',
+        ),
+        # A deferral isn't recorded in the interrupted request, as under the other strategies.
+        pytest.param(_approval_required, [], id='deferred'),
+    ],
+)
+@pytest.mark.parametrize('mode', ['parallel', 'parallel_ordered_events'])
+async def test_exhaustive_sibling_exception_keeps_tool_result_finished_in_same_iteration(
+    mode: Literal['parallel', 'parallel_ordered_events'],
+    fast_tool_result: Callable[[], str | ToolReturn],
+    interrupted_parts: list[ModelRequestPart],
+) -> None:
+    """Under `'exhaustive'`, a return that finished in the same loop iteration as an earlier-emitted sibling that
+    raised survives in the interrupted request."""
+    sibling_may_finish = asyncio.Event()
+
+    def call_tools(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart('first_tool', {}, tool_call_id='call_first'),
+                ToolCallPart('fast_tool', {}, tool_call_id='call_fast'),
+            ]
+        )
+
+    agent = Agent(FunctionModel(call_tools), end_strategy='exhaustive')
+
+    @agent.tool_plain
+    async def first_tool() -> str:
+        sibling_may_finish.set()
+        # `fast_tool` finishes in the next iteration, ahead of this tool, so the run sees both tasks done
+        # at once and takes this one first, in emission order.
+        await asyncio.sleep(0)
+        _fail_first_tool()
+        return 'never reached'  # pragma: no cover
+
+    @agent.tool_plain
+    async def fast_tool() -> str | ToolReturn:
+        await sibling_may_finish.wait()
+        return fast_tool_result()
+
+    with capture_run_messages() as messages, agent.parallel_tool_call_execution_mode(mode):
+        with pytest.raises(RuntimeError, match='first tool failed'):
+            await agent.run('go')
+
+    interrupted = messages[-1]
+    assert isinstance(interrupted, ModelRequest)
+    assert interrupted.state == 'interrupted'
+    assert interrupted.parts == interrupted_parts
+
+
+async def test_exhaustive_sibling_cancellation_keeps_tool_result_finished_in_same_iteration() -> None:
+    """Under `'exhaustive'`, a return that finished in the same loop iteration as an earlier-emitted sibling that
+    raised `CancelledError` survives in the interrupted request."""
+    sibling_may_finish = asyncio.Event()
+
+    def call_tools(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart('first_tool', {}, tool_call_id='call_first'),
+                ToolCallPart('fast_tool', {}, tool_call_id='call_fast'),
+            ]
+        )
+
+    agent = Agent(FunctionModel(call_tools), end_strategy='exhaustive')
+
+    @agent.tool_plain
+    async def first_tool() -> str:
+        sibling_may_finish.set()
+        # `fast_tool` finishes in the next iteration, ahead of this tool, so the run sees both tasks done
+        # at once and takes this one first, in emission order.
+        await asyncio.sleep(0)
+        raise asyncio.CancelledError('stop tools')
+
+    @agent.tool_plain
+    async def fast_tool() -> str:
+        await sibling_may_finish.wait()
+        return 'fast result'
+
+    with capture_run_messages() as messages:
+        with pytest.raises(asyncio.CancelledError):
+            await agent.run('go')
+
+    _assert_interrupted_fast_result(messages[-1])
+
+
+@pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
 @pytest.mark.parametrize('message', [None, '', 'stop tools'])
-async def test_tool_cancellation_preserves_sibling_cancellation_message(message: str | None) -> None:
+async def test_tool_cancellation_preserves_sibling_cancellation_message(
+    message: str | None, end_strategy: EndStrategy
+) -> None:
     tool_started = asyncio.Event()
     cancellation_args: list[tuple[object, ...]] = []
     error = asyncio.CancelledError() if message is None else asyncio.CancelledError(message)
@@ -178,7 +306,7 @@ async def test_tool_cancellation_preserves_sibling_cancellation_message(message:
     def call_tools(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[ToolCallPart('cancel_tool', {}), ToolCallPart('tool', {})])
 
-    agent = Agent(FunctionModel(call_tools))
+    agent = Agent(FunctionModel(call_tools), end_strategy=end_strategy)
 
     @agent.tool_plain
     async def cancel_tool() -> None:

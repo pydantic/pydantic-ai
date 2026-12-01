@@ -21,6 +21,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models import model_catalog
 from pydantic_ai_pax.models.model_catalog import catalog, genai_prices_models, runnable_providers
 from pydantic_ai_pax.models.model_settings import ModelSettingsForm, model_settings_from_json
 from pydantic_ai_pax.runtime.session_runtime import create_shell
@@ -559,17 +560,22 @@ async def test_select_model_whose_provider_extra_is_installed(tmp_path: Path, mo
             'typesafe:jev-latest',
             'typesafe_sdk',
             [
-                'Cannot use typesafe:jev-latest: the `typesafe` extra is not installed in the Python CLAI2 runs on',
+                'Cannot use typesafe:jev-latest: the `typesafe` extra is not installed in the Python Pax runs on',
+                "uv tool install 'pydantic-ai-pax[typesafe]'",
                 'pip install "pydantic-ai-slim[typesafe]"',
                 'uv run --package pydantic-ai-pax --extra typesafe pax',
             ],
             id='clai2-extra',
         ),
         pytest.param(
-            'groq:llama-3.3-70b-versatile',
+            'gateway/groq:llama-3.3-70b-versatile',
             'groq',
-            ['Cannot use groq:llama-3.3-70b-versatile with the Python CLAI2 runs on', 'pydantic-ai-slim[groq]'],
-            id='slim-extra',
+            [
+                'Cannot use gateway/groq:llama-3.3-70b-versatile: the `groq` extra is not installed',
+                "uv tool install 'pydantic-ai-pax[groq]'",
+                'uv run --package pydantic-ai-pax --extra groq pax',
+            ],
+            id='extra-named-by-core',
         ),
     ],
 )
@@ -577,7 +583,8 @@ async def test_select_model_whose_provider_sdk_is_missing_fails_before_saving(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str, sdk: str, expected: list[str]
 ) -> None:
     monkeypatch.setitem(sys.modules, sdk, None)
-    monkeypatch.delitem(sys.modules, f'pydantic_ai.providers.{model.partition(":")[0]}', raising=False)
+    provider_module = model.partition(':')[0].rpartition('/')[2]
+    monkeypatch.delitem(sys.modules, f'pydantic_ai.providers.{provider_module}', raising=False)
     context, applied = make_context(tmp_path)
     original = context.settings.model
     context.store.add_model(name=model)
@@ -591,6 +598,42 @@ async def test_select_model_whose_provider_sdk_is_missing_fails_before_saving(
     assert model_row.key == 'model'
     assert SettingsSource(context).problem(model_row, model) == message
     assert SettingsSource(context).apply(model_row, model) == f'model: {message}'
+
+
+def test_missing_sdk_hint_keeps_installed_extras(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The install command names the extras the `uv tool` install has, so following it does not remove them."""
+    monkeypatch.setitem(sys.modules, 'groq', None)
+    monkeypatch.delitem(sys.modules, 'pydantic_ai.providers.groq', raising=False)
+    environment = tmp_path / 'pydantic-ai-pax'
+    environment.mkdir()
+    (environment / 'uv-receipt.toml').write_text(
+        '[tool]\nrequirements = [{ name = "pydantic-ai-pax", extras = ["e2b", "mistral"] }]\n', encoding='utf-8'
+    )
+    monkeypatch.setattr(sys, 'prefix', str(environment))
+    with pytest.raises(ValueError) as exc_info:
+        model_catalog.check_installed('groq:llama-3.3-70b-versatile')
+    assert "Install Pax with it: `uv tool install 'pydantic-ai-pax[e2b,groq,mistral]'`" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    'error',
+    ['Please install the SDK for groq.', 'Please install `groq` to use it: `pip install "pydantic-ai-slim[cli]"`.'],
+    ids=['no-extra-named', 'extra-pax-does-not-offer'],
+)
+def test_missing_sdk_without_a_pax_extra_reports_core_error(monkeypatch: pytest.MonkeyPatch, error: str) -> None:
+    """Without a Pax extra to name, Pax passes core's error on instead of suggesting a `pydantic-ai-pax[...]` install.
+
+    A unit test, not a VCR test: an installed SDK is what makes a recorded request possible, so the missing-SDK
+    error, and an extra Pax does not offer such as `cli`, can only be produced by raising it here.
+    """
+
+    def missing(provider: str) -> type:
+        raise ImportError(error)
+
+    monkeypatch.setattr(model_catalog, 'infer_provider_class', missing)
+    with pytest.raises(ValueError) as exc_info:
+        model_catalog.check_installed('groq:llama')
+    assert str(exc_info.value) == f'Cannot use groq:llama with the Python Pax runs on ({sys.executable}): {error}'
 
 
 async def test_shell_registers_model_subcommands_and_deprecated_aliases(tmp_path: Path) -> None:
@@ -627,3 +670,36 @@ async def test_shell_registers_model_subcommands_and_deprecated_aliases(tmp_path
     assert store.models() == ['test', 'unsaved:one', 'unsaved:two'] and store.load().model == 'unsaved:two'
     with pytest.raises(ValueError, match='Use /model add unsaved:three first'):
         await commands.execute_async('/model_settings unsaved:three')
+
+
+@pytest.mark.parametrize(
+    'model', ['anthropic:claude-sonnet-4-5', 'vllm:my/model', 'openai:gpt-6-astra', 'custom:model']
+)
+def test_context_window_row_stores_and_clears(tmp_path: Path, model: str) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    source = ModelSettingsSource(store, model)
+    row = next(row for row in source.rows() if row.key == 'context_window')
+    assert source.current(row) == '(not set)'
+    assert source.problem(row, '0') is not None
+    assert source.apply(row, '32768') == f'Saved context_window for {model}. Applies when this model is selected.'
+    assert store.model_settings(model)['context_window'] == 32768
+    assert source.current(row) == '32768'
+    assert model_settings_from_json(store.model_settings(model)).to_model_settings() is None, 'not a request setting'
+    source.reset(row)
+    assert 'context_window' not in store.model_settings(model)
+
+
+def test_a_chain_has_no_context_window_row(tmp_path: Path) -> None:
+    """Each model in a chain keeps its own window, so the chain's settings do not offer one."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_chain(name='pair', models=['anthropic:claude-sonnet-4-5', 'openai:gpt-5'])
+    source = ModelSettingsSource(store, 'chain:pair', settings_as='anthropic:claude-sonnet-4-5')
+    assert 'context_window' not in [row.key for row in source.rows()]
+
+
+def test_model_details_show_the_saved_context_window(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    menu = ModelMenu(context)
+    priced = next(item for item in menu.items() if str(item.value).startswith('anthropic:claude'))
+    context.store.save_model_settings(str(priced.value), {'context_window': 32768})
+    assert 'context   32,768 tokens' in menu.details(priced)

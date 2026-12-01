@@ -4,7 +4,7 @@ description: "Add durable execution to Pydantic AI agents so runs survive crashe
 
 # Durable Execution
 
-Pydantic AI agents run durably, surviving crashes and restarts, on Temporal, DBOS, Prefect, Restate, AWS Lambda, Absurd, pgtask and Apache Airflow.
+Pydantic AI agents run durably, surviving crashes and restarts, on Temporal, DBOS, Prefect, Restate, AWS Lambda, Absurd, pgtask, Azure Durable Task and Apache Airflow.
 
 Use durable execution in production when a run in flight has to survive its process stopping, through a deploy, a crash or a transient API failure, or when a workflow waits hours or days for a person or another system. A durable engine journals the agent's model requests and the tool calls it wraps, and a restarted run replays the completed ones from the journal and retries the one in flight. Which tool calls (function tools, [MCP](../mcp/client.md) servers) an engine wraps for you and how it delivers [streaming](../agent.md#streaming-all-events) differ per engine; each page below says.
 
@@ -41,6 +41,12 @@ to integrate another engine without importing Pydantic AI internals.
 
 Harness workspace capabilities such as `Coder`, `Shell`, and `FileSystem` also run inside a durable agent; the
 [workspace guide](../workspace.md#durable-execution) shows how, and what works on each engine.
+
+!!! note "Realtime sessions"
+    A [realtime session](../realtime/overview.md) can't run in workflow code: its live provider
+    connection can't be recorded or replayed, so the engines in Pydantic AI and Pydantic AI Harness
+    refuse it, and its browser-call signaling, with a [`UserError`][pydantic_ai.exceptions.UserError].
+    Open the session outside the workflow; see [Realtime deployment: durable execution](../realtime/deployment.md#durable-execution).
 
 ## Running a tool outside the durable unit
 

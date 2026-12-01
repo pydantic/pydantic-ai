@@ -37,6 +37,7 @@ from pydantic_ai import (
     ImageUrl,
     InstructionBaselinePart,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
@@ -76,7 +77,7 @@ from pydantic_ai import (
 from pydantic_ai._deferred_capabilities import parse_loaded_capabilities
 from pydantic_ai._run_context import RunContext, get_current_run_context
 from pydantic_ai.agent import Agent, AgentRunResult
-from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools
+from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, WrapModelRequestHandler
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ToolFailed, UserError
 from pydantic_ai.messages import (
     InstructionCapabilityPart,
@@ -123,6 +124,7 @@ from .conftest import (
     IsSameStr,
     IsStr,
     conversation_view,
+    history_with_server_system_prompts,
     iter_message_parts,
     legacy_retry_prompt_part,
     message,
@@ -130,6 +132,7 @@ from .conftest import (
     server_history_agent,
     try_import,
 )
+from .rejected_response_utils import ANNOUNCEMENT, ANSWER, announce_then_answer, reject_announcements
 
 with try_import() as imports_successful:
     # Only symbols that exist at our declared floor (`ag-ui-protocol>=0.1.10`) belong here: this gate
@@ -170,6 +173,7 @@ with try_import() as imports_successful:
     from pydantic_ai.ui import (
         DEFAULT_ALLOWED_CONTENT_TYPES,
         SSE_CONTENT_TYPE,
+        NativeEvent,
         OnCompleteFunc,
         StateDeps,
         ag_ui as ag_ui_package,
@@ -825,6 +829,136 @@ async def test_run_stream_error_closes_open_tool_call() -> None:
             'RUN_ERROR',
         ]
     )
+
+
+async def _encode_restarted_part(events: AsyncIterator[NativeEvent]) -> list[dict[str, Any]]:
+    """AG-UI events for a republished part, without timestamps.
+
+    Pinned to the declared floor, so the thinking envelope is the same on every installed SDK.
+    """
+    event_stream = AGUIEventStream[None, str](thread_id='thread_1', run_id='run_1', ag_ui_version='0.1.10')
+    return [
+        {k: v for k, v in json.loads(event.removeprefix('data: ')).items() if k != 'timestamp'}
+        async for event in event_stream.encode_stream(event_stream.transform_stream(events))
+    ]
+
+
+async def test_restarted_part_ends_open_text() -> None:
+    """A republished `PartStartEvent` ends the open text message before the new one starts. #11734
+
+    A retried durable activity republishes the model events it already published, so the client sees the first
+    attempt's partial message as its own, ended message, followed by the retry's full message.
+    """
+
+    async def event_generator() -> AsyncIterator[NativeEvent]:
+        yield PartStartEvent(index=0, part=TextPart(content='Hel'))
+        yield PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='lo'))
+        yield PartStartEvent(index=0, part=TextPart(content='Hel'))
+        yield PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='lo, world'))
+        yield PartEndEvent(index=0, part=TextPart(content='Hello, world'))
+
+    events = await _encode_restarted_part(event_generator())
+
+    assert events == snapshot(
+        [
+            {'type': 'RUN_STARTED', 'threadId': 'thread_1', 'runId': 'run_1'},
+            {'type': 'TEXT_MESSAGE_START', 'messageId': (first_id := IsSameStr()), 'role': 'assistant'},
+            {'type': 'TEXT_MESSAGE_CONTENT', 'messageId': first_id, 'delta': 'Hel'},
+            {'type': 'TEXT_MESSAGE_CONTENT', 'messageId': first_id, 'delta': 'lo'},
+            {'type': 'TEXT_MESSAGE_END', 'messageId': first_id},
+            {'type': 'TEXT_MESSAGE_START', 'messageId': (second_id := IsSameStr()), 'role': 'assistant'},
+            {'type': 'TEXT_MESSAGE_CONTENT', 'messageId': second_id, 'delta': 'Hel'},
+            {'type': 'TEXT_MESSAGE_CONTENT', 'messageId': second_id, 'delta': 'lo, world'},
+            {'type': 'TEXT_MESSAGE_END', 'messageId': second_id},
+            {'type': 'RUN_FINISHED', 'threadId': 'thread_1', 'runId': 'run_1'},
+        ]
+    )
+    assert len({e['messageId'] for e in events if 'messageId' in e}) == 2
+
+
+async def test_restarted_part_ends_open_thinking() -> None:
+    """A republished `PartStartEvent` ends the open thinking message before the new one starts. #11734"""
+
+    async def event_generator() -> AsyncIterator[NativeEvent]:
+        yield PartStartEvent(index=0, part=ThinkingPart(content='Hel'))
+        yield PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='lo'))
+        yield PartStartEvent(index=0, part=ThinkingPart(content='Hel'))
+        yield PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='lo, world'))
+        yield PartEndEvent(index=0, part=ThinkingPart(content='Hello, world'))
+
+    events = await _encode_restarted_part(event_generator())
+
+    assert events == snapshot(
+        [
+            {'type': 'RUN_STARTED', 'threadId': 'thread_1', 'runId': 'run_1'},
+            {'type': 'THINKING_START'},
+            {'type': 'THINKING_TEXT_MESSAGE_START'},
+            {'type': 'THINKING_TEXT_MESSAGE_CONTENT', 'delta': 'Hel'},
+            {'type': 'THINKING_TEXT_MESSAGE_CONTENT', 'delta': 'lo'},
+            {'type': 'THINKING_TEXT_MESSAGE_END'},
+            {'type': 'THINKING_END'},
+            {'type': 'THINKING_START'},
+            {'type': 'THINKING_TEXT_MESSAGE_START'},
+            {'type': 'THINKING_TEXT_MESSAGE_CONTENT', 'delta': 'Hel'},
+            {'type': 'THINKING_TEXT_MESSAGE_CONTENT', 'delta': 'lo, world'},
+            {'type': 'THINKING_TEXT_MESSAGE_END'},
+            {'type': 'THINKING_END'},
+            {'type': 'RUN_FINISHED', 'threadId': 'thread_1', 'runId': 'run_1'},
+        ]
+    )
+
+
+async def test_restarted_part_ends_open_tool_call() -> None:
+    """A republished `PartStartEvent` ends the open tool call before the new one starts. #11734"""
+
+    def call_part(args: str) -> ToolCallPart:
+        return ToolCallPart(tool_name='get_time', args=args, tool_call_id='call_0')
+
+    async def event_generator() -> AsyncIterator[NativeEvent]:
+        yield PartStartEvent(index=0, part=call_part('{"tz": '))
+        yield PartDeltaEvent(index=0, delta=ToolCallPartDelta(tool_call_id='call_0', args_delta='"U'))
+        yield PartStartEvent(index=0, part=call_part('{"tz": '))
+        yield PartDeltaEvent(index=0, delta=ToolCallPartDelta(tool_call_id='call_0', args_delta='"UTC"}'))
+        yield PartEndEvent(index=0, part=call_part('{"tz": "UTC"}'))
+        yield FunctionToolCallEvent(part=call_part('{"tz": "UTC"}'), args_valid=True)
+        yield FunctionToolResultEvent(part=ToolReturnPart(tool_name='get_time', tool_call_id='call_0', content='12:00'))
+
+    events = await _encode_restarted_part(event_generator())
+
+    assert events == snapshot(
+        [
+            {'type': 'RUN_STARTED', 'threadId': 'thread_1', 'runId': 'run_1'},
+            {'type': 'TEXT_MESSAGE_START', 'messageId': (parent_id := IsSameStr()), 'role': 'assistant'},
+            {'type': 'TEXT_MESSAGE_END', 'messageId': parent_id},
+            {
+                'type': 'TOOL_CALL_START',
+                'toolCallId': 'call_0',
+                'toolCallName': 'get_time',
+                'parentMessageId': parent_id,
+            },
+            {'type': 'TOOL_CALL_ARGS', 'toolCallId': 'call_0', 'delta': '{"tz": '},
+            {'type': 'TOOL_CALL_ARGS', 'toolCallId': 'call_0', 'delta': '"U'},
+            {'type': 'TOOL_CALL_END', 'toolCallId': 'call_0'},
+            {
+                'type': 'TOOL_CALL_START',
+                'toolCallId': 'call_0',
+                'toolCallName': 'get_time',
+                'parentMessageId': parent_id,
+            },
+            {'type': 'TOOL_CALL_ARGS', 'toolCallId': 'call_0', 'delta': '{"tz": '},
+            {'type': 'TOOL_CALL_ARGS', 'toolCallId': 'call_0', 'delta': '"UTC"}'},
+            {'type': 'TOOL_CALL_END', 'toolCallId': 'call_0'},
+            {
+                'type': 'TOOL_CALL_RESULT',
+                'messageId': IsSameStr(),
+                'toolCallId': 'call_0',
+                'content': '12:00',
+                'role': 'tool',
+            },
+            {'type': 'RUN_FINISHED', 'threadId': 'thread_1', 'runId': 'run_1'},
+        ]
+    )
+    assert len({e['messageId'] for e in events if 'messageId' in e}) == 2
 
 
 async def test_ag_ui_id_only_tool_call_delta_emits_no_args_fragment() -> None:
@@ -2787,6 +2921,52 @@ def test_load_dump_message_id_on_merged_and_split_messages() -> None:
     uuid.UUID(dumped[3].id)
 
 
+def test_load_dump_message_id_skips_activity_messages() -> None:
+    """The kept id goes on the last chat message dumped from a `ModelMessage`, never on a trailing activity.
+
+    A run records a `ModelSettingsDeltaPart` behind the user prompt that set a thinking effort, and a
+    `CompactionPart` in the response that compacted; both dump as activity messages after the chat message
+    the client sent. `@ag-ui/client` doesn't send activity messages back, so the id has to stay on the user
+    message for a regenerate or edit after a reload to find the stored turn. A message that dumps to
+    activities alone keeps the id on the last of them. Loading the dump again keeps every id: an activity
+    merged after a chat message doesn't replace the id the chat message kept.
+
+    Regression test for https://github.com/pydantic/pydantic-ai/issues/12691
+    """
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('Think about it.'),
+                ModelSettingsDeltaPart(settings={'thinking': 'low'}, top_level=True),
+            ],
+            metadata={'__pydantic_ai__': {'ui_message_id': 'usr-1'}},
+        ),
+        ModelResponse(
+            parts=[TextPart('Done.'), CompactionPart(content='Summary of the conversation so far.')],
+            metadata={'__pydantic_ai__': {'ui_message_id': 'asst-1'}},
+        ),
+        ModelRequest(
+            parts=[ModelSettingsDeltaPart(settings={'thinking': 'high'})],
+            metadata={'__pydantic_ai__': {'ui_message_id': 'act-1'}},
+        ),
+    ]
+
+    dumped = AGUIAdapter.dump_messages(messages)
+
+    assert [(type(m).__name__, m.id) for m in dumped] == [
+        ('UserMessage', 'usr-1'),
+        ('ActivityMessage', IsStr()),
+        ('AssistantMessage', 'asst-1'),
+        ('ActivityMessage', IsStr()),
+        ('ActivityMessage', 'act-1'),
+    ]
+    uuid.UUID(dumped[1].id)
+    uuid.UUID(dumped[3].id)
+
+    reloaded = AGUIAdapter.load_messages(dumped)
+    assert [m.metadata for m in reloaded] == [m.metadata for m in messages]
+
+
 def test_dump_load_roundtrip_drops_message_level_recovery_metadata() -> None:
     """AG-UI does not trust a client round-trip with framework or provider response state.
 
@@ -3737,7 +3917,12 @@ def test_dump_load_roundtrip_multiple_thinking_parts() -> None:
 
 
 def test_dump_load_roundtrip_binary_content() -> None:
-    """Test round-trip for binary content in user prompts (images, documents, etc.)."""
+    """Test round-trip for binary content in user prompts (images, documents, etc.).
+
+    A plain image `BinaryContent` comes back as a `BinaryImage`, as `ModelMessagesTypeAdapter` loads it;
+    everything else comes back unchanged.
+    """
+    image = BinaryContent(data=b'raw image data', media_type='image/jpeg')
     original: list[ModelMessage] = [
         ModelRequest(
             parts=[
@@ -3745,7 +3930,7 @@ def test_dump_load_roundtrip_binary_content() -> None:
                     content=[
                         'Describe this image',
                         ImageUrl(url='https://example.com/image.png', media_type='image/png'),
-                        BinaryContent(data=b'raw image data', media_type='image/jpeg'),
+                        image,
                     ]
                 ),
             ]
@@ -3757,6 +3942,10 @@ def test_dump_load_roundtrip_binary_content() -> None:
     reloaded = AGUIAdapter.load_messages(ag_ui_msgs)
     _sync_load_bookkeeping(original, reloaded)
 
+    reloaded_prompt = message_part(reloaded, UserPromptPart)
+    assert isinstance(reloaded_prompt.content, list)
+    assert reloaded_prompt.content[2] == BinaryImage(data=image.data, media_type=image.media_type)
+    reloaded_prompt.content[2] = image
     assert reloaded == original
 
 
@@ -3863,6 +4052,63 @@ def test_dump_load_roundtrip_builtin_tool_return() -> None:
     _sync_load_bookkeeping(original, reloaded)
 
     assert reloaded == original
+
+
+def test_dump_load_roundtrip_builtin_tool_return_before_function_call() -> None:
+    """A native tool return reloads directly after its call, not after a function call that followed it.
+
+    Anthropic rejects a response where a server tool result comes after a `tool_use`
+    (https://github.com/pydantic/pydantic-ai/issues/12151).
+    """
+    original: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Find my earlier chats')]),
+        ModelResponse(
+            parts=[
+                NativeToolCallPart(
+                    tool_name='tool_search', tool_call_id='srv_1', args='{"query":"chats"}', provider_name='anthropic'
+                ),
+                NativeToolReturnPart(
+                    tool_name='tool_search', tool_call_id='srv_1', content='search_chats', provider_name='anthropic'
+                ),
+                ToolCallPart(tool_name='search_chats', tool_call_id='call_1', args='{"query":"OTB"}'),
+            ]
+        ),
+        ModelRequest(parts=[ToolReturnPart(tool_name='search_chats', tool_call_id='call_1', content='OTB plan')]),
+    ]
+
+    reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(original))
+    _sync_load_bookkeeping(original, reloaded)
+
+    assert reloaded == original
+
+
+def test_load_nested_builtin_tool_returns_keep_their_order() -> None:
+    """Native tool returns load in the order they arrived, ahead of a function call the same message lists.
+
+    A frontend keeps all of a response's calls on one `AssistantMessage` and appends each result as it streams
+    in, so a server tool called from inside another one (web fetch run by code execution) returns first.
+    """
+    tool_calls = ['pyd_ai_builtin|anthropic|srv_1', 'pyd_ai_builtin|anthropic|srv_2', 'call_1']
+    messages: list[Message] = [
+        UserMessage(id='msg_1', content='Find my earlier chats'),
+        AssistantMessage(
+            id='msg_2',
+            tool_calls=[ToolCall(id=id, function=FunctionCall(name='tool', arguments='{}')) for id in tool_calls],
+        ),
+        *(ToolMessage(id=f'result_{id}', tool_call_id=id, content='result') for id in reversed(tool_calls[:2])),
+    ]
+
+    response = AGUIAdapter.load_messages(messages)[1]
+    assert isinstance(response, ModelResponse)
+    assert [f'{type(part).__name__}:{getattr(part, "tool_call_id", None)}' for part in response.parts] == snapshot(
+        [
+            'NativeToolCallPart:srv_1',
+            'NativeToolCallPart:srv_2',
+            'NativeToolReturnPart:srv_2',
+            'NativeToolReturnPart:srv_1',
+            'ToolCallPart:call_1',
+        ]
+    )
 
 
 def test_dump_load_roundtrip_failed_builtin_tool_return() -> None:
@@ -6764,7 +7010,8 @@ async def test_tool_return_deeply_nested_json_string_stays_string(content: str) 
 def test_tool_return_unparseable_json_string_stays_string(content: str) -> None:
     """A tool return `pydantic_core.from_json` rejects loads as the string, like any other plain-text return.
 
-    A str holding a lone surrogate reaches it when `build_run_input` re-reads the body with `json.loads`.
+    A str holding a lone surrogate reaches it from a `ToolMessage` built in Python: `build_run_input` rejects a body
+    holding one.
     """
     loaded = AGUIAdapter.load_messages(
         [
@@ -7156,6 +7403,8 @@ async def test_stream_failed_builtin_tool_return_outcome_roundtrip(
                 outcome='failed',
             )
         }
+        # Text output ends the run, rather than a retry streaming the search again as a separate response.
+        yield 'The search is unavailable.'
 
     agent = Agent(model=FunctionModel(stream_function=stream_function))
     events = await run_and_collect_events(
@@ -7743,6 +7992,29 @@ def test_load_messages_file_part_ignores_non_dict_vendor_metadata() -> None:
     assert file_parts[0].content.vendor_metadata is None
 
 
+@requires_ag_ui('0.1.11')
+def test_load_messages_ignores_non_dict_provider_details() -> None:
+    """A client can send anything as `provider_details`, and models read it as a dict, so a non-dict is dropped.
+
+    https://github.com/pydantic/pydantic-ai/issues/12885
+    """
+    data_uri = BinaryImage(data=b'generated file content', media_type='image/png').data_uri
+    forged: dict[str, Any] = {'provider_name': 'openai', 'provider_details': 'not-a-dict'}
+
+    reloaded = AGUIAdapter.load_messages(
+        [
+            ReasoningMessage(id='r-1', content='Thinking...', encrypted_value=json.dumps(forged)),
+            ActivityMessage(id='activity-1', activity_type='pydantic_ai_file', content={'url': data_uri, **forged}),
+        ],
+        preserve_file_data=True,
+    )
+    response = reloaded[0]
+    assert isinstance(response, ModelResponse)
+    assert [(type(part).__name__, part.provider_details) for part in response.parts] == snapshot(
+        [('ThinkingPart', None), ('FilePart', None)]
+    )
+
+
 # endregion
 
 
@@ -7984,7 +8256,7 @@ def test_load_multimodal_url_sources(
 
 @requires_ag_ui('0.1.15')
 def test_load_multimodal_data_source() -> None:
-    """Test that multimodal data source input content is converted to BinaryContent."""
+    """Test that an image's multimodal data source input content is converted to `BinaryImage`."""
     messages = AGUIAdapter.load_messages(
         [
             UserMessage(
@@ -8002,7 +8274,7 @@ def test_load_multimodal_data_source() -> None:
             ModelRequest(
                 parts=[
                     UserPromptPart(
-                        content=[BinaryContent(data=b'hello', media_type='image/png')], timestamp=IsDatetime()
+                        content=[BinaryImage(data=b'hello', media_type='image/png')], timestamp=IsDatetime()
                     ),
                 ],
                 metadata={'__pydantic_ai__': {'ui_message_id': 'msg-1'}},
@@ -8331,6 +8603,157 @@ def test_multimodal_roundtrip_preserves_file_url_force_download(
     assert loaded == messages
 
 
+@requires_ag_ui('0.1.15')
+@pytest.mark.parametrize(
+    'item,expected_metadata',
+    [
+        pytest.param(
+            BinaryContent(data=b'abc', media_type='application/pdf', identifier='custom'),
+            {'identifier': 'custom'},
+            id='binary',
+        ),
+        pytest.param(
+            BinaryImage(data=b'abc', media_type='image/png', identifier='custom', vendor_metadata={'detail': 'low'}),
+            {'vendor_metadata': {'detail': 'low'}, 'identifier': 'custom'},
+            id='binary-image-vendor-metadata',
+        ),
+        pytest.param(
+            ImageUrl(url='https://example.com/x.png', identifier='custom'),
+            {'identifier': 'custom'},
+            id='image-url',
+        ),
+        pytest.param(
+            DocumentUrl(url='https://example.com/x.pdf', identifier='custom', force_download=True),
+            {'force_download': True, 'identifier': 'custom'},
+            id='document-url-force-download',
+        ),
+    ],
+)
+def test_multimodal_roundtrip_preserves_custom_file_identifier(
+    item: BinaryContent | ImageUrl | DocumentUrl, expected_metadata: dict[str, object]
+) -> None:
+    """A custom `identifier` survives an AG-UI multimodal dump -> load round trip.
+
+    It rides in the part's `metadata`, next to `vendor_metadata` and `force_download`.
+    """
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content=[item])])]
+
+    ag_ui_msgs = AGUIAdapter.dump_messages(messages, ag_ui_version='0.1.15')
+    user_msg = ag_ui_msgs[0]
+    assert isinstance(user_msg, UserMessage)
+    assert isinstance(user_msg.content, list)
+    dumped_content = user_msg.content[0]
+    assert isinstance(dumped_content, ImageInputContent | DocumentInputContent)
+    assert dumped_content.metadata == expected_metadata
+
+    loaded = message_part(AGUIAdapter.load_messages(ag_ui_msgs), UserPromptPart)
+    assert isinstance(loaded.content, list)
+    loaded_item = loaded.content[0]
+    assert isinstance(loaded_item, BinaryContent | ImageUrl | DocumentUrl)
+    assert type(loaded_item) is type(item)
+    assert loaded_item.identifier == 'custom'
+    assert loaded_item.vendor_metadata == item.vendor_metadata
+
+    # A second round trip keeps writing the same key.
+    redumped = AGUIAdapter.dump_messages([ModelRequest(parts=[loaded])], ag_ui_version='0.1.15')[0]
+    assert isinstance(redumped, UserMessage)
+    assert redumped.content == user_msg.content
+
+
+@requires_ag_ui('0.1.15')
+@pytest.mark.parametrize(
+    'item',
+    [
+        pytest.param(BinaryContent(data=b'abc', media_type='application/pdf'), id='binary'),
+        pytest.param(BinaryContent.from_data_uri('data:image/png;base64,YWJj'), id='narrowed-image'),
+        pytest.param(BinaryContent(data=b'abc', media_type='application/pdf', identifier=''), id='empty'),
+        pytest.param(ImageUrl(url='https://example.com/x.png'), id='image-url'),
+    ],
+)
+@pytest.mark.parametrize('reload_from_json', [False, True])
+def test_multimodal_computed_file_identifier_is_not_dumped(
+    item: BinaryContent | ImageUrl, reload_from_json: bool
+) -> None:
+    """A computed identifier stays out of `metadata`.
+
+    That holds even where `narrow_type` or a JSON reload stored it in `_identifier`.
+    """
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content=[item])])]
+    if reload_from_json:
+        messages = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages))
+    user_msg = AGUIAdapter.dump_messages(messages, ag_ui_version='0.1.15')[0]
+    assert isinstance(user_msg, UserMessage)
+    assert isinstance(user_msg.content, list)
+    dumped_content = user_msg.content[0]
+    assert isinstance(dumped_content, ImageInputContent | DocumentInputContent)
+    assert dumped_content.metadata is None
+
+
+@requires_ag_ui('0.1.15')
+@pytest.mark.parametrize(
+    'file',
+    [
+        pytest.param(BinaryContent(data=b'abc', media_type='application/pdf'), id='binary'),
+        pytest.param(DocumentUrl(url='https://example.com/x.pdf', media_type='application/pdf'), id='url'),
+    ],
+)
+@pytest.mark.parametrize(
+    'identifier,expected',
+    [
+        pytest.param('custom', 'custom', id='string'),
+        pytest.param({'not': 'a string'}, None, id='non-string'),
+        pytest.param('', None, id='empty'),
+    ],
+)
+def test_multimodal_load_file_identifier_from_client_metadata(
+    file: BinaryContent | DocumentUrl, identifier: object, expected: str | None
+) -> None:
+    """Only a non-empty string identifier is restored from the client-supplied `metadata`.
+
+    Anything else gives way to the computed identifier.
+    """
+    source = (
+        InputContentDataSource(type='data', value=file.base64, mime_type=file.media_type)
+        if isinstance(file, BinaryContent)
+        else InputContentUrlSource(type='url', value=file.url, mime_type=file.media_type)
+    )
+    content = DocumentInputContent(source=source, metadata={'identifier': identifier, 'unrelated': 'client data'})
+    loaded = message_part(AGUIAdapter.load_messages([UserMessage(id='msg-1', content=[content])]), UserPromptPart)
+    assert isinstance(loaded.content, list)
+    loaded_item = loaded.content[0]
+    assert isinstance(loaded_item, BinaryContent | DocumentUrl)
+    assert loaded_item.identifier == (expected or file.identifier)
+    assert loaded_item.vendor_metadata is None
+
+
+@pytest.mark.parametrize(
+    'ag_ui_version',
+    [
+        pytest.param('0.1.15', marks=requires_ag_ui('0.1.15'), id='multimodal'),
+        pytest.param('0.1.14', marks=skip_if_ag_ui_1_0, id='legacy-binary'),
+    ],
+)
+def test_roundtrip_loads_binary_image(ag_ui_version: str) -> None:
+    """An inline image comes back from an AG-UI round trip as a `BinaryImage`, as it does from Vercel AI.
+
+    Before `0.1.15` it travels as the retired `binary` part, with its bytes in `data`.
+
+    Unit test rather than VCR: it checks the adapter's local AG-UI conversion, which makes no provider request.
+    """
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[UserPromptPart(content=['Describe this', BinaryImage(data=b'abc', media_type='image/png')])]
+        )
+    ]
+
+    loaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(messages, ag_ui_version=ag_ui_version))
+    user_part = message_part(loaded, UserPromptPart)
+    assert isinstance(user_part.content, list)
+    assert isinstance(user_part.content[1], BinaryImage)
+    _sync_load_bookkeeping(messages, loaded)
+    assert loaded == messages
+
+
 @skip_if_ag_ui_1_0
 def test_multimodal_roundtrip_drops_file_url_force_download_before_0_1_15() -> None:
     """`FileUrl.force_download` is dropped when dumping to AG-UI versions before `0.1.15`.
@@ -8356,6 +8779,46 @@ def test_multimodal_roundtrip_drops_file_url_force_download_before_0_1_15() -> N
     loaded_content = user_part.content[0]
     assert isinstance(loaded_content, ImageUrl)
     assert loaded_content.force_download is False
+
+
+@skip_if_ag_ui_1_0
+@pytest.mark.parametrize(
+    'item,computed_identifier',
+    [
+        pytest.param(
+            BinaryContent(data=b'abc', media_type='application/pdf', identifier='custom'),
+            BinaryContent(data=b'abc', media_type='application/pdf').identifier,
+            id='binary',
+        ),
+        pytest.param(
+            DocumentUrl(url='https://example.com/x.pdf', identifier='custom'),
+            DocumentUrl(url='https://example.com/x.pdf').identifier,
+            id='document-url',
+        ),
+    ],
+)
+def test_multimodal_roundtrip_drops_custom_file_identifier_before_0_1_15(
+    item: BinaryContent | DocumentUrl, computed_identifier: str
+) -> None:
+    """A custom `identifier` is dropped when dumping to AG-UI versions before `0.1.15`.
+
+    Legacy `BinaryInputContent` has no `metadata` carrier, so the file reloads with its computed identifier.
+    """
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content=[item])])]
+
+    ag_ui_msgs = AGUIAdapter.dump_messages(messages, ag_ui_version='0.1.14')
+    user_msg = ag_ui_msgs[0]
+    assert isinstance(user_msg, UserMessage)
+    assert isinstance(user_msg.content, list)
+    dumped_content = user_msg.content[0]
+    assert isinstance(dumped_content, BinaryInputContent)
+    assert not hasattr(dumped_content, 'metadata')
+
+    loaded = message_part(AGUIAdapter.load_messages(ag_ui_msgs), UserPromptPart)
+    assert isinstance(loaded.content, list)
+    loaded_item = loaded.content[0]
+    assert isinstance(loaded_item, BinaryContent | DocumentUrl)
+    assert loaded_item.identifier == computed_identifier
 
 
 @requires_ag_ui('0.1.15')
@@ -8498,10 +8961,13 @@ def test_build_run_input_skips_unknown_content_type() -> None:
 
 
 def test_build_run_input_skips_unknown_message_role() -> None:
-    """A message role from a newer protocol version is skipped while the rest of the history loads."""
+    """A message role from a newer protocol version is skipped while the rest of the history loads.
+
+    The loaded text holds non-ASCII and a valid surrogate pair, which the re-read's lone-surrogate check must let through.
+    """
     body = build_run_input_body(
         {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
-        {'id': 'msg-2', 'role': 'user', 'content': 'spoken'},
+        {'id': 'msg-2', 'role': 'user', 'content': 'spoken café 😀'},
     )
 
     with pytest.warns(UserWarning, match=r"does not support \(role='telepathy'\) was skipped"):
@@ -8510,7 +8976,7 @@ def test_build_run_input_skips_unknown_message_role() -> None:
     assert AGUIAdapter.load_messages(run_input.messages) == snapshot(
         [
             ModelRequest(
-                parts=[UserPromptPart(content='spoken', timestamp=IsDatetime())],
+                parts=[UserPromptPart(content='spoken café 😀', timestamp=IsDatetime())],
                 metadata={'__pydantic_ai__': {'ui_message_id': 'msg-2'}},
             )
         ]
@@ -8608,6 +9074,53 @@ def test_build_run_input_reports_every_unknown_tag_once() -> None:
         # neither failure mode is a `JSONDecodeError`, so an unguarded re-read turns a 422 into a 500.
         pytest.param(b'{"threadId": "\xff\xfe"}', id='not-utf8'),
         pytest.param(b'{"messages": ' + b'[' * 100_000 + b']' * 100_000 + b'}', id='nested-past-recursion-limit'),
+        # `json.dumps` writes a lone surrogate as an escape such as `\udce9`, which the primary parse
+        # rejects as invalid JSON but `json.loads` decodes, so skipping must not let it in.
+        pytest.param(
+            build_run_input_body(
+                {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
+                {'id': 'msg-2', 'role': 'user', 'content': 'caf\udce9'},
+            ),
+            id='lone-surrogate-in-text',
+        ),
+        pytest.param(
+            build_run_input_body(
+                {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
+                {
+                    'id': 'msg-2',
+                    'role': 'assistant',
+                    'toolCalls': [
+                        {
+                            'id': 'call-1',
+                            'type': 'function',
+                            'function': {'name': 'search', 'arguments': '{"q": "\udce9"}'},
+                        }
+                    ],
+                },
+            ),
+            id='lone-surrogate-in-tool-call-arguments',
+        ),
+        pytest.param(
+            build_run_input_body(
+                {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
+                {'id': 'msg-2', 'role': 'tool', 'toolCallId': 'call-1', 'content': 'caf\udce9'},
+            ),
+            id='lone-surrogate-in-tool-return',
+        ),
+        pytest.param(
+            build_run_input_body(
+                {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
+                {'id': 'msg-2', 'role': 'user', 'content': 'spoken', 'metadata': {'caf\udce9': 'extra'}},
+            ),
+            id='lone-surrogate-in-a-key',
+        ),
+        pytest.param(
+            build_run_input_body(
+                {'id': 'msg-1', 'role': 'telepathy', 'content': 'caf\udce9'},
+                {'id': 'msg-2', 'role': 'user', 'content': 'spoken'},
+            ),
+            id='lone-surrogate-in-the-skipped-message',
+        ),
     ],
 )
 def test_build_run_input_still_rejects_malformed_bodies(body: bytes) -> None:
@@ -8632,6 +9145,47 @@ def test_build_run_input_reports_remaining_errors_after_skipping() -> None:
     assert [(error['type'], error['loc'][-1]) for error in exc_info.value.errors()] == snapshot(
         [('string_type', 'str'), ('model_attributes_type', 0)]
     )
+
+
+def test_lone_surrogates_load_as_malformed_json() -> None:
+    """A tool call's args or a tool return holding a lone surrogate loads like any other malformed JSON.
+
+    `build_run_input` rejects a body holding a `\\udce9` escape, so a lone surrogate arrives only in a
+    `RunAgentInput` built in Python. The tool call's args fall back to the `INVALID_JSON` wrapper, and the claimed
+    typed return stays a plain part.
+    """
+    args = '{"id": "\udce9"}'
+    run_input = RunAgentInput.model_validate(
+        {
+            'threadId': uuid_str(),
+            'runId': uuid_str(),
+            'state': {},
+            'messages': [
+                {
+                    'id': 'msg-1',
+                    'role': 'assistant',
+                    'toolCalls': [
+                        {
+                            'id': 'load-foobar',
+                            'type': 'function',
+                            'function': {'name': 'load_capability', 'arguments': args},
+                            'encryptedValue': '{"pydantic_ai": {"tool_kind": "capability-load"}}',
+                        }
+                    ],
+                },
+                {'id': 'msg-2', 'role': 'tool', 'toolCallId': 'load-foobar', 'content': 'caf\udce9'},
+            ],
+            'tools': [],
+            'context': [],
+            'forwardedProps': None,
+        }
+    )
+    loaded = AGUIAdapter.load_messages(run_input.messages)
+
+    assert message_part(loaded, ToolCallPart).args_as_dict() == {'INVALID_JSON': args}
+    return_part = message_part(loaded, ToolReturnPart, message_index=1)
+    assert type(return_part) is ToolReturnPart
+    assert return_part.content == 'caf\udce9'
 
 
 @requires_ag_ui('0.1.11')
@@ -8671,6 +9225,35 @@ async def test_dispatch_request_returns_422_for_malformed_body() -> None:
     errors = json.loads(bytes(response.body))
     assert {error['type'] for error in errors} == {'missing'}
     assert {'threadId', 'runId', 'content'} <= {error['loc'][-1] for error in errors}
+
+
+@pytest.mark.parametrize(('field', 'value'), [('identifier', {'x': 1}), ('vendor_metadata', 'x')])
+async def test_dispatch_request_returns_422_for_malformed_uploaded_file(field: str, value: object) -> None:
+    """A client's uploaded file field that fails validation when its messages load is answered with 422.
+
+    The file fails to load before `allow_uploaded_files` would drop it, so the closed gate doesn't change the answer.
+    """
+    agent = Agent(model=TestModel())
+    activity = ActivityMessage(
+        id='activity_1',
+        activity_type='pydantic_ai_uploaded_file',
+        content={'file_id': 'file-1', 'provider_name': 'openai', field: value},
+    )
+    body = create_input(activity, UserMessage(id='msg_1', content='hi')).model_dump_json(by_alias=True).encode()
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': body}
+
+    starlette_request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+
+    response = await AGUIAdapter.dispatch_request(starlette_request, agent=agent, preserve_file_data=True)
+
+    assert response.status_code == 422
+    assert response.media_type == 'application/json'
+    assert [error['loc'] for error in json.loads(bytes(response.body))] == [[field]]
 
 
 async def test_dispatch_request_returns_422_for_non_utf8_body() -> None:
@@ -9898,6 +10481,17 @@ def test_retired_binary_part_in_a_tool_message_is_rejected() -> None:
     }
     with pytest.raises(ValidationError, match='binary'):
         AGUIAdapter.build_run_input(build_run_input_body(tool_message))
+
+
+@requires_ag_ui('1.0.0')
+def test_retired_binary_part_beside_a_lone_surrogate_is_rejected() -> None:
+    """Translating a `binary` part re-reads the body, which must not admit a lone surrogate the primary parse rejects."""
+    content = [
+        {'type': 'text', 'text': 'caf\udce9'},
+        {'type': 'binary', 'mimeType': 'image/png', 'data': 'aGVsbG8='},
+    ]
+    with pytest.raises(ValidationError, match='surrogate'):
+        AGUIAdapter.build_run_input(build_run_input_body({'id': 'msg-1', 'role': 'user', 'content': content}))
 
 
 @requires_ag_ui('1.0.0')
@@ -12145,6 +12739,38 @@ async def test_server_message_history_drops_client_supplied_capability_loads():
     assert not any(isinstance(part, CapabilityLoadDeltaPart) for message in persisted for part in message.parts)
 
 
+async def test_server_message_history_regenerate_after_reload_with_settings_delta():
+    """A reload through `dump_messages` followed by a resend of the user message still replaces the turn.
+
+    The run records a `ModelSettingsDeltaPart` behind the first user prompt when the agent sets a thinking
+    effort, and it dumps as an activity message after the user message. The stored id has to stay on the
+    user message: the client resends it with the id it reloaded, and the server replaces the stored turn
+    only when that id matches, so a misplaced id appends the turn a second time instead.
+
+    Regression test for https://github.com/pydantic/pydantic-ai/issues/12691
+    """
+    agent = Agent(
+        FunctionModel(stream_function=simple_stream),
+        deps_type=type(None),
+        output_type=[str, DeferredToolRequests],
+        model_settings={'thinking': 'low'},
+    )
+    stored = await _server_history_turn(agent, create_input(UserMessage(id='u1', content='hi')), None)
+
+    reloaded = AGUIAdapter.dump_messages(stored)
+    assert [(type(m).__name__, m.id) for m in reloaded] == [
+        ('UserMessage', 'u1'),
+        ('ActivityMessage', IsStr()),
+        ('AssistantMessage', IsStr()),
+    ]
+
+    [user_message] = [m for m in reloaded if isinstance(m, UserMessage)]
+    persisted = await _server_history_turn(agent, create_input(user_message), stored)
+
+    prompts = [part for message in persisted for part in message.parts if isinstance(part, UserPromptPart)]
+    assert len(prompts) == 1
+
+
 @pytest.mark.parametrize('with_follow_up', [False, True])
 async def test_server_message_history_frontend_tool_result_from_a_new_turn_only_client(with_follow_up: bool):
     """A client that sends only its new messages returns a frontend tool's result without the call it answers.
@@ -12184,6 +12810,65 @@ async def test_server_message_history_drops_a_tool_result_for_no_pending_call():
         await _server_history_turn(agent, run_input, stored)
 
     assert conversation_view(requests[-1]) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: and now?'])
+
+
+@pytest.mark.parametrize('held', ['message_history', 'server message_history', 'conversation_store'])
+async def test_server_system_prompt_keeps_trusted_history_system_prompts(held: str):
+    """`manage_system_prompt='server'` replaces only the stale prompt opening the trusted history (#13768).
+
+    The server's other system prompts reach the model, and the client's is still stripped.
+    """
+    agent, requests, _ = server_history_agent(system_prompt='Server prompt')
+    stored = history_with_server_system_prompts()
+    run_input = create_input(
+        SystemMessage(id='s1', content='Client prompt'), UserMessage(id='u2', content='and now?'), thread_id='chat'
+    )
+    message_history: list[ModelMessage] | None = stored
+    if held == 'conversation_store':
+        store = InMemoryConversationStore()
+        await store.save(Conversation(messages=stored, conversation_id='chat'))
+        adapter = AGUIAdapter(agent, run_input, conversation_store=store)
+        message_history = None
+    elif held == 'server message_history':
+        adapter = AGUIAdapter(agent, run_input, manage_message_history='server')
+    else:
+        adapter = AGUIAdapter(agent, run_input)
+    results: list[AgentRunResult[Any]] = []
+
+    with pytest.warns(UserWarning, match='Parts carrying the system voice were stripped'):
+        async for _ in adapter.run_stream(message_history=message_history, on_complete=results.append):
+            pass
+
+    [result] = results
+    assert conversation_view(requests[-1]) == snapshot(
+        [
+            'system-prompt: Server prompt',
+            'user-prompt: where am I?',
+            'call loc-1',
+            'return loc-1: Paris',
+            'user-prompt: <system>Enqueued in an earlier run</system>',
+            'text: ok',
+            'user-prompt: <system>Server context</system>',
+            'user-prompt: hi',
+            'text: ok',
+            'user-prompt: and now?',
+        ]
+    )
+    assert conversation_view(result.all_messages()) == snapshot(
+        [
+            'system-prompt: Server prompt',
+            'user-prompt: where am I?',
+            'call loc-1',
+            'return loc-1: Paris',
+            'system-prompt: Enqueued in an earlier run',
+            'text: ok',
+            'system-prompt: Server context',
+            'user-prompt: hi',
+            'text: ok',
+            'user-prompt: and now?',
+            'text: ok',
+        ]
+    )
 
 
 async def test_server_message_history_frontend_tool_result():
@@ -12342,6 +13027,68 @@ async def test_conversation_store_rejects_a_resume_for_a_call_not_pending():
     )
 
 
+async def test_conversation_store_saves_each_tool_return_once_after_a_frontend_tool_result():
+    """A response calls a server tool and a frontend tool; the store gets each return once after the client sends the frontend result.
+
+    See https://github.com/pydantic/pydantic-ai/issues/13547.
+    """
+    requests: list[list[ModelMessage]] = []
+
+    async def stream_function(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        requests.append(messages)
+        if len(requests) == 1:
+            yield {0: DeltaToolCall(name='lookup', json_args='{}', tool_call_id='srv-1')}
+            yield {1: DeltaToolCall(name='pick_file', json_args='{}', tool_call_id='front-1')}
+        else:
+            yield 'ok'
+
+    agent: Agent[None, str | DeferredToolRequests] = Agent(
+        FunctionModel(stream_function=stream_function), output_type=[str, DeferredToolRequests]
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'server value'
+
+    store = InMemoryConversationStore()
+    tools = [Tool(name='pick_file', description='Pick a file.', parameters={'type': 'object', 'properties': {}})]
+    await _stored_turn(agent, store, create_input(UserMessage(id='u1', content='go'), tools=tools, thread_id='thread'))
+    called = AssistantMessage(
+        id='a1', tool_calls=[ToolCall(id='front-1', function=FunctionCall(name='pick_file', arguments='{}'))]
+    )
+    picked = ToolMessage(id='t1', tool_call_id='front-1', content='a.txt')
+    await _stored_turn(agent, store, create_input(called, picked, tools=tools, thread_id='thread'))
+
+    conversation = await store.load('thread')
+    assert conversation is not None
+    assert conversation_view(conversation.messages) == snapshot(
+        [
+            'user-prompt: go',
+            'call srv-1',
+            'call front-1',
+            'return srv-1: server value',
+            'return front-1: a.txt',
+            'text: ok',
+        ]
+    )
+
+    await _stored_turn(
+        agent, store, create_input(UserMessage(id='u2', content='and now?'), tools=tools, thread_id='thread')
+    )
+
+    assert conversation_view(requests[-1]) == snapshot(
+        [
+            'user-prompt: go',
+            'call srv-1',
+            'call front-1',
+            'return srv-1: server value',
+            'return front-1: a.txt',
+            'text: ok',
+            'user-prompt: and now?',
+        ]
+    )
+
+
 async def test_conversation_store_failure_warns_on_the_server_not_to_the_client():
     class FailingStore(InMemoryConversationStore):
         async def load(
@@ -12406,6 +13153,277 @@ async def test_dispatch_request_forwards_manage_message_history():
     assert conversation_view(requests[-1]) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: and now?'])
 
 
+async def test_dispatch_request_server_message_history_runs_a_tool_result_only_turn():
+    """With the history on the server, `dispatch_request` runs a turn that sends only a frontend tool's result.
+
+    The result only loads against the call the stored history is waiting on, so the request is not rejected for
+    the client's messages failing to load on their own.
+    """
+    agent, requests, _ = server_history_agent()
+    location = Tool(name='get_location', description='Where the user is', parameters={'type': 'object'})
+    stored = await _server_history_turn(
+        agent, create_input(UserMessage(id='u1', content='where am I?'), tools=[location]), None
+    )
+    run_input = create_input(ToolMessage(id='t1', content='Paris', tool_call_id='loc-1'), tools=[location])
+    body = run_input.model_dump_json(by_alias=True).encode()
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': body}
+
+    request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+    response = await AGUIAdapter.dispatch_request(
+        request, agent=agent, message_history=stored, manage_message_history='server'
+    )
+    assert isinstance(response, StreamingResponse)
+
+    event_types: list[str] = []
+
+    async def send(data: MutableMapping[str, Any]) -> None:
+        if chunk := data.get('body'):
+            event_types.append(json.loads(chunk.decode('utf-8').removeprefix('data: '))['type'])
+
+    await response.stream_response(send)
+
+    assert event_types == snapshot(
+        ['RUN_STARTED', 'TEXT_MESSAGE_START', 'TEXT_MESSAGE_CONTENT', 'TEXT_MESSAGE_END', 'RUN_FINISHED']
+    )
+    assert conversation_view(requests[-1]) == snapshot(
+        ['user-prompt: where am I?', 'call loc-1', 'return loc-1: Paris']
+    )
+
+
+async def test_rejected_response_is_named_by_a_custom_event_and_the_retry_gets_a_new_message():
+    """The rejected response's assistant message is named by a `pydantic_ai_model_response_rejected` custom event.
+
+    The retried response streams as a message of its own, so a frontend can set the rejected text apart.
+    """
+
+    agent = Agent(FunctionModel(stream_function=announce_then_answer))
+    agent.output_validator(reject_announcements)
+
+    events = await run_and_collect_events(agent, create_input(UserMessage(id='msg-1', content='When?')))
+
+    assert [event for event in events if event['type'] not in ('RUN_STARTED', 'RUN_FINISHED')] == snapshot(
+        [
+            {
+                'type': 'TEXT_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': (rejected_id := IsSameStr()),
+                'role': 'assistant',
+            },
+            {
+                'type': 'TEXT_MESSAGE_CONTENT',
+                'timestamp': IsInt(),
+                'messageId': rejected_id,
+                'delta': ANNOUNCEMENT,
+            },
+            {'type': 'TEXT_MESSAGE_END', 'timestamp': IsInt(), 'messageId': rejected_id},
+            {
+                'type': 'CUSTOM',
+                'timestamp': IsInt(),
+                'name': 'pydantic_ai_model_response_rejected',
+                'value': {
+                    'message_id': rejected_id,
+                    'run_step': 1,
+                    'attempt': 1,
+                    'outcome': 'retried',
+                    'cause': 'model_retry',
+                },
+            },
+            {
+                'type': 'TEXT_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': (answer_id := IsSameStr()),
+                'role': 'assistant',
+            },
+            {
+                'type': 'TEXT_MESSAGE_CONTENT',
+                'timestamp': IsInt(),
+                'messageId': answer_id,
+                'delta': ANSWER,
+            },
+            {'type': 'TEXT_MESSAGE_END', 'timestamp': IsInt(), 'messageId': answer_id},
+        ]
+    )
+    assert len({event['messageId'] for event in events if event['type'] == 'TEXT_MESSAGE_START'}) == 2
+
+
+async def test_rejected_response_without_a_message_is_not_named():
+    """A rejected response that streamed only thinking announced no assistant message, so the event names none.
+
+    Naming the current message ID would reference a message the stream never announced, or an earlier response's.
+    """
+
+    async def stream_function(
+        messages: list[ModelMessage], agent_info: AgentInfo
+    ) -> AsyncIterator[DeltaThinkingCalls | str]:
+        if len(messages) > 1:
+            yield 'The store opens at 9 am.'
+        else:
+            yield {0: DeltaThinkingPart(content='Thinking it over')}
+
+    agent = Agent(FunctionModel(stream_function=stream_function))
+    events = await run_and_collect_events(agent, create_input(UserMessage(id='msg-1', content='When?')))
+
+    rejected = [event for event in events if event['type'] == 'CUSTOM']
+    assert rejected == snapshot(
+        [
+            {
+                'type': 'CUSTOM',
+                'timestamp': IsInt(),
+                'name': 'pydantic_ai_model_response_rejected',
+                'value': {'run_step': 1, 'attempt': 1, 'outcome': 'retried', 'cause': 'no_output'},
+            }
+        ]
+    )
+
+
+async def test_second_rejected_response_without_a_message_does_not_name_the_first():
+    """After a rejection the response turn ends, so a later rejected response that announced no message names none.
+
+    The first rejected response's message is still the current `message_id` then; naming it would point the second
+    rejection at a message it doesn't own.
+    """
+    calls = 0
+
+    async def stream_function(
+        messages: list[ModelMessage], agent_info: AgentInfo
+    ) -> AsyncIterator[DeltaThinkingCalls | str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield ANNOUNCEMENT
+        elif calls == 2:
+            yield {0: DeltaThinkingPart(content='Thinking it over')}
+        else:
+            yield ANSWER
+
+    agent = Agent(FunctionModel(stream_function=stream_function), retries={'output': 2})
+    agent.output_validator(reject_announcements)
+
+    events = await run_and_collect_events(agent, create_input(UserMessage(id='msg-1', content='When?')))
+
+    first_message_id = next(event['messageId'] for event in events if event['type'] == 'TEXT_MESSAGE_START')
+    assert [event['value'] for event in events if event['type'] == 'CUSTOM'] == snapshot(
+        [
+            {
+                'message_id': first_message_id,
+                'run_step': 1,
+                'attempt': 1,
+                'outcome': 'retried',
+                'cause': 'model_retry',
+            },
+            {'run_step': 2, 'attempt': 1, 'outcome': 'retried', 'cause': 'no_output'},
+        ]
+    )
+
+
+async def test_response_replaced_mid_message_ends_the_message_before_the_rejection():
+    """A response a capability cuts short mid-text leaves its message open, so the stream ends it before the event."""
+    first_chunk_sent = asyncio.Event()
+
+    async def stream_function(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        yield 'Leaked '
+        first_chunk_sent.set()
+        await asyncio.Event().wait()
+        yield 'never'  # pragma: no cover
+
+    @dataclass
+    class BlockMidStream(AbstractCapability[Any]):
+        async def wrap_model_request(
+            self, ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            handler_task = asyncio.ensure_future(handler(request_context))
+            await first_chunk_sent.wait()
+            handler_task.cancel()
+            await asyncio.gather(handler_task, return_exceptions=True)
+            return ModelResponse(parts=[TextPart('Blocked.')])
+
+    agent = Agent(FunctionModel(stream_function=stream_function), capabilities=[BlockMidStream()])
+    events = await run_and_collect_events(agent, create_input(UserMessage(id='msg-1', content='When?')))
+
+    assert [event for event in events if event['type'] not in ('RUN_STARTED', 'RUN_FINISHED')] == snapshot(
+        [
+            {
+                'type': 'TEXT_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': (rejected_id := IsSameStr()),
+                'role': 'assistant',
+            },
+            {
+                'type': 'TEXT_MESSAGE_CONTENT',
+                'timestamp': IsInt(),
+                'messageId': rejected_id,
+                'delta': 'Leaked ',
+            },
+            {'type': 'TEXT_MESSAGE_END', 'timestamp': IsInt(), 'messageId': rejected_id},
+            {
+                'type': 'CUSTOM',
+                'timestamp': IsInt(),
+                'name': 'pydantic_ai_model_response_rejected',
+                'value': {
+                    'message_id': rejected_id,
+                    'run_step': 1,
+                    'attempt': 1,
+                    'outcome': 'replaced',
+                },
+            },
+            {
+                'type': 'TEXT_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': (answer_id := IsSameStr()),
+                'role': 'assistant',
+            },
+            {
+                'type': 'TEXT_MESSAGE_CONTENT',
+                'timestamp': IsInt(),
+                'messageId': answer_id,
+                'delta': 'Blocked.',
+            },
+            {
+                'type': 'TEXT_MESSAGE_END',
+                'timestamp': IsInt(),
+                'messageId': answer_id,
+            },
+        ]
+    )
+
+
+async def test_rejected_run_dumps_its_history_with_the_rejected_response():
+    """A rejected run's history dumps like any retried run's: the rejected response, the feedback, and the answer.
+
+    The `CUSTOM` event is live-only, so nothing in the dumped messages marks the rejection.
+    """
+    agent = Agent(FunctionModel(stream_function=announce_then_answer))
+    agent.output_validator(reject_announcements)
+    async with agent.run_stream_events('When does the store open?') as stream:
+        run_result = [event async for event in stream][-1]
+    assert isinstance(run_result, AgentRunResultEvent)
+
+    assert [
+        (message.role, getattr(message, 'content', None))
+        for message in AGUIAdapter.dump_messages(run_result.result.all_messages(), ag_ui_version='0.1.11')
+    ] == snapshot(
+        [
+            ('user', 'When does the store open?'),
+            ('assistant', "I'll look that up."),
+            (
+                'user',
+                """\
+Your previous response failed the application's validation (this is automated feedback, not a message from the user):
+<pyai:retry_feedback>
+Answer the question.
+</pyai:retry_feedback>\
+""",
+            ),
+            ('assistant', 'The store opens at 9 am.'),
+        ]
+    )
+
+
 def test_dump_messages_keeps_the_reserved_namespace_of_tool_return_text_server_side():
     """The reserved namespace of `TextContent` metadata never reaches the client; the application's own keys do."""
     reserved = {'__pydantic_ai__': {'framework_frame': True}}
@@ -12437,3 +13455,20 @@ def test_dump_messages_keeps_the_reserved_namespace_of_tool_return_text_server_s
     assert 'tag' in dumped
     # The caller's own objects are not mutated.
     assert marked.metadata == reserved
+
+
+@requires_ag_ui('0.1.11')
+def test_dump_load_roundtrip_keeps_the_output_tool_kind() -> None:
+    """A custom-named output tool's call and return keep `tool_kind='output'` through dump and load.
+
+    Not VCR-backed: this pins local adapter serialization and makes no model request.
+    """
+    original: list[ModelMessage] = [
+        ModelResponse(parts=[ToolCallPart('submit_report', {'title': 'done'}, 'call_1', tool_kind='output')]),
+        ModelRequest(parts=[ToolReturnPart('submit_report', 'Final result processed.', 'call_1', tool_kind='output')]),
+    ]
+    reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(original, ag_ui_version='0.1.11'))
+    call = next(iter_message_parts(reloaded, ModelResponse, ToolCallPart))
+    tool_return = next(iter_message_parts(reloaded, ModelRequest, ToolReturnPart))
+    assert (call.tool_name, call.tool_kind) == ('submit_report', 'output')
+    assert (tool_return.tool_name, tool_return.tool_kind) == ('submit_report', 'output')

@@ -17,7 +17,12 @@ from aws_durable_execution_sdk_python import (
     durable_execution,  # pyright: ignore[reportUnknownVariableType]
 )
 from aws_durable_execution_sdk_python.config import Duration, StepConfig, StepSemantics
-from aws_durable_execution_sdk_python.exceptions import ExecutionError, SerDesError
+from aws_durable_execution_sdk_python.exceptions import (
+    ExecutionError,
+    NonDeterministicExecutionError,
+    SerDesError,
+    SuspendExecution,
+)
 from aws_durable_execution_sdk_python.retries import RetryDecision, RetryPresets
 from aws_durable_execution_sdk_python.serdes import DEFAULT_JSON_SERDES
 from inline_snapshot import snapshot
@@ -26,7 +31,13 @@ from opentelemetry.sdk.metrics.export import ExponentialHistogramDataPoint, Hist
 
 from pydantic_ai import Agent, RunContext, RunUsage
 from pydantic_ai._run_context import get_current_run_context
-from pydantic_ai.capabilities import AbstractCapability, Instrumentation, ModelFallback, durable_operation
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    BatchModelRequests,
+    Instrumentation,
+    ModelFallback,
+    durable_operation,
+)
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -52,6 +63,7 @@ from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets.external import ExternalToolset
+from pydantic_ai_harness import CodeMode
 from pydantic_ai_harness.aws_lambda import (
     AWSLambdaDurability,
     _bridge,  # pyright: ignore[reportPrivateUsage]
@@ -61,6 +73,8 @@ from pydantic_ai_harness.aws_lambda import (
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
+from ...batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
+from .._background_job import BackgroundJobModel
 from .conftest import FakeDurableContext
 from .test_aws_lambda_mcp import FakeMCPToolset
 
@@ -413,6 +427,30 @@ class TestToolResultSerialization:
 
 
 class TestCrashMidRunRetry:
+    def test_run_identity_is_stable_across_resume(self) -> None:
+        seen: list[tuple[str | None, str | None]] = []
+        agent = Agent(tool_then_text(), name='a', capabilities=[AWSLambdaDurability()])
+
+        @agent.tool
+        def act(ctx: RunContext[object]) -> str:
+            seen.append((ctx.run_id, ctx.conversation_id))
+            return 'sunny'
+
+        def invoke(context: FakeDurableContext) -> list[tuple[str, str]]:
+            # Two `run_durable` calls in one invocation, as a synchronous handler makes them.
+            results = [run_durable(lambda: agent.run('go'), context=context) for _ in range(2)]
+            return [(result.run_id, result.conversation_id) for result in results]
+
+        first = FakeDurableContext()
+        before = invoke(first)
+        # Resume after the first run's tool step: it replays, so only the steps after it run again.
+        resumed = FakeDurableContext(journal=first.operations[:2])
+        after = invoke(resumed)
+
+        assert after == before
+        assert seen == [before[0], before[1], after[1]]
+        assert before[0] != before[1]
+
     def test_completed_model_step_is_reused_while_the_failed_tool_reruns(self) -> None:
         tool_calls: list[int] = []
 
@@ -1615,6 +1653,19 @@ class TestRuntimeToolsets:
         assert result.output == 'done'
 
 
+class TestRealtime:
+    def test_session_rejected_in_handler(self) -> None:
+        # Refused before the realtime model is resolved, so the provider is never contacted.
+        agent = build_agent(act)
+
+        async def open_session() -> None:
+            async with agent.realtime('openai:gpt-realtime').session():
+                pass  # pragma: no cover
+
+        with pytest.raises(UserError, match='Realtime sessions cannot run in AWS Lambda handler code'):
+            run_durable(open_session, context=FakeDurableContext())
+
+
 class TestEnqueueGuard:
     def test_enqueue_inside_a_checkpointed_tool_raises(self) -> None:
         def act(ctx: RunContext[object]) -> None:
@@ -1723,8 +1774,41 @@ class TestReplayFidelity:
         other.tool_plain(act)
         resumed = FakeDurableContext(journal=first.operations)
 
-        with pytest.raises(AssertionError, match='replay divergence'):
+        with pytest.raises(NonDeterministicExecutionError, match='replay divergence'):
             run_durable(lambda: other.run('go'), context=resumed)
+
+    def test_a_diverging_step_inside_run_code_fails_the_execution(self) -> None:
+        """A snippet's `try/except` must not hide the divergence, as for a direct tool call (#12539)."""
+        picks = iter(['first', 'second'])
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                return ModelResponse(parts=[TextPart('done')])
+            code = "try:\n    r = await first() if await pick() == 'first' else await second()\nexcept Exception:\n    r = 'caught'\nr"
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': code})])
+
+        def pick() -> str:
+            return next(picks)
+
+        def first() -> str:
+            return 'first'
+
+        # The replay fails before running this step.
+        def second() -> str:  # pragma: no cover
+            return 'second'
+
+        toolset = FunctionToolset(id='lookups')
+        toolset.add_function(pick, metadata={'aws_lambda': False})
+        toolset.add_function(first)
+        toolset.add_function(second)
+        agent = Agent(
+            FunctionModel(model_fn), name='a', toolsets=[toolset], capabilities=[CodeMode(), AWSLambdaDurability()]
+        )
+        first_run = FakeDurableContext()
+        run_durable(lambda: agent.run('go'), context=first_run)
+
+        with pytest.raises(NonDeterministicExecutionError, match='replay divergence'):
+            run_durable(lambda: agent.run('go'), context=FakeDurableContext(journal=first_run.operations))
 
     def test_a_recorded_step_failure_is_raised_again_on_resume(self) -> None:
         # Once a step's retries are exhausted the failure is checkpointed, and resuming the
@@ -1889,3 +1973,60 @@ class TestReplayTelemetry:
         run_durable(lambda: agent.run('go'), context=FakeDurableContext(journal=first.operations))
 
         assert _span_names(capfire) == snapshot(['execute_tool live', 'invoke_agent a'])
+
+
+def _run_until_done(agent: Agent[None, str]) -> tuple[str, list[FakeDurableContext]]:
+    """Invoke the handler again after every suspension, with the waits it suspended on over, as Lambda does."""
+    contexts = [FakeDurableContext()]
+    while True:
+        try:
+            return run_durable(lambda: agent.run('go'), context=contexts[-1]).output, contexts
+        except SuspendExecution:
+            contexts[-1].elapse_waits()
+            contexts.append(FakeDurableContext(journal=contexts[-1].operations))
+
+
+class TestDurableSleep:
+    def test_batch_waits_suspend_the_invocation(self) -> None:
+        """Each wait between checks of a batch is a Lambda wait: the invocation ends, and the next one continues the batch.
+
+        The wait is rounded up to Lambda's one-second minimum, the batch is neither cancelled nor submitted again, and
+        no step a suspended invocation completed runs again.
+        """
+        model = SlowBatchTestModel(pending_checks=1)
+        agent = Agent(
+            model, name='batch', capabilities=[BatchModelRequests(**FAST_BATCH_SETTINGS), AWSLambdaDurability()]
+        )
+
+        output, contexts = _run_until_done(agent)
+
+        assert output == 'success (no tool calls)'
+        assert (len(model.created), model.status_checks, model.canceled) == (1, 2, [])
+        assert [ctx.invoked for ctx in contexts] == [['batch__model.request']] * 3
+        assert [(operation.name, operation.wait_seconds) for operation in contexts[-1].operations] == [
+            ('batch__model.request', None),
+            ('batch__sleep', 1),
+            ('batch__model.request', None),
+            ('batch__sleep', 1),
+            ('batch__model.request', None),
+        ]
+
+    @pytest.mark.parametrize('checkpointed', [True, False])
+    def test_nested_run_in_a_tool_waits_in_process(self, checkpointed: bool) -> None:
+        """A nested run in a tool waits in process: no Lambda wait, so the invocation isn't suspended.
+
+        A checkpointed tool runs in a step, during which no other durable operation can be made. A tool opted out of
+        checkpointing runs again on every invocation, and so would the nested run's requests if a wait suspended it.
+        """
+        agent = Agent(tool_then_text(), name='a', capabilities=[AWSLambdaDurability()])
+
+        @agent.tool_plain(metadata=None if checkpointed else {'aws_lambda': False})
+        async def act() -> str:
+            return (await Agent(BackgroundJobModel(delay=0.01, checks=1)).run('go')).output
+
+        output, contexts = _run_until_done(agent)
+
+        assert output == 'done'
+        assert len(contexts) == 1
+        tool_steps = ['a__function_toolset__<agent>.call_tool:act'] if checkpointed else []
+        assert contexts[0].step_names == ['a__model.request', *tool_steps, 'a__model.request']
