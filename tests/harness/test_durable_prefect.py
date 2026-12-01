@@ -49,7 +49,7 @@ continues the same run. Like the run's model requests, they're left out of what 
 
 @pytest.fixture(scope='module', autouse=True)
 def _record_final_states() -> Iterator[None]:
-    set_state = AsyncTaskRunEngine.set_state
+    set_state = AsyncTaskRunEngine[Any, Any].set_state
 
     async def recording(self: AsyncTaskRunEngine[Any, Any], state: State, force: bool = False) -> State:
         new = await set_state(self, state, force)
