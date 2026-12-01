@@ -589,7 +589,7 @@ def create_shell(
         Command(
             name='config',
             description='show|get|set|reset settings',
-            handler=lambda args: config_command(store, args),
+            handler=lambda args: config_command(store, args, managed=context.managed),
             complete=config_completions,
         )
     )
@@ -600,7 +600,11 @@ def create_shell(
     ) -> AskUserResponse | None:
         return await shell.ask_in_composer(request, approval=approval, preamble=preamble)
 
-    status = Status(fields=lambda: context.settings.footer_fields, permissions=lambda: context.settings.permissions)
+    status = Status(
+        fields=lambda: context.settings.footer_fields,
+        permissions=context.effective_permissions,
+        permissions_managed=lambda: context.effective_permissions() != context.settings.permissions,
+    )
     _attach_trust(session, trust, process=process, status=status, commands=commands)
     status.restore_text_age(session.messages)
     loader = SessionPlugins[DepsT](
@@ -1072,7 +1076,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         )
         self.sessions.quiet = self.forks.quiet
         self.session.on_setup_error = self.capability_failed
-        self.permissions = session_permissions(lambda: self.context.settings.permissions, store=self.context.store)
+        self.permissions = session_permissions(
+            lambda: self.context.settings.permissions, store=self.context.store, managed=self.context.managed
+        )
 
     def run_plugins(self) -> tuple[AgentCapability[DepsT], ...]:
         """Capabilities bound to the next run: supplied, plugin-registered (guarded), strict mode off, then speculation.

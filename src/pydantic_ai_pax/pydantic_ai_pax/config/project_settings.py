@@ -19,6 +19,7 @@ from pydantic_ai_pax.config import (
     resolve_settings,
 )
 from pydantic_ai_pax.config.hooks import HOOKS_FACTORY, PROJECT_HOOKS, HookTable
+from pydantic_ai_pax.config.managed import load_managed_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore, setting_json
 
 PROJECT_DIR = Path('.pax')
@@ -200,12 +201,14 @@ def load_project_settings(workspace: Path, *, store: SettingsStore | None = None
     """Read and validate the project file for `workspace`.
 
     An unreadable file or a bad value fails startup with the path in the message; an unknown key does not.
+    So does a key the managed settings file locks.
     A key outside `SAFE_PROJECT_KEYS` applies only with the value `store` approved for the project's
     root, or as a `run.permissions` no wider than `store` holds; without a `store`, none does.
     """
     path = find_project_file(workspace)
     if path is None:
         return ProjectSettings()
+    managed = load_managed_settings()
     try:
         raw = _FILE.validate_json(path.read_bytes())
         plugins = _PLUGINS.validate_python(raw.pop('plugins', []))
@@ -219,6 +222,11 @@ def load_project_settings(workspace: Path, *, store: SettingsStore | None = None
                 raise ValueError(f'`{name}` is user-only and cannot be set in a project file')
         overrides = {SETTING_KEYS[name]: value for name, value in raw.items() if name in SETTING_KEYS}
         resolve_settings(overrides, stored=True)
+        if managed is not None and (locked := sorted(managed.locked & overrides.keys())):
+            raise ValueError(
+                f"`{SETTING_FIELDS[locked[0]]}` is locked by your organization's managed settings ({managed.path}) "
+                'and cannot be set in a project file'
+            )
     except (OSError, ValueError) as exc:
         raise ValueError(f'{path}: {exc}') from exc
     root = path.parent.parent

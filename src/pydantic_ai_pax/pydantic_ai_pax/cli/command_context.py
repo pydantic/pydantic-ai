@@ -13,12 +13,15 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai_pax.commands import Command, set_completions
 from pydantic_ai_pax.config import (
     NULLABLE_STRING_SETTINGS,
+    PERMISSION_MODES,
+    PERMISSIONS_SETTING,
     SETTING_FIELDS,
     SETTING_KEYS,
     STRING_SETTINGS,
+    PermissionMode,
     Settings,
-    resolve_settings,
 )
+from pydantic_ai_pax.config.managed import LaunchSettings, LoadedManaged, SetBy, layer_settings, load_managed_settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings, repository_directories, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore, setting_json
 from pydantic_ai_pax.ui import telemetry
@@ -57,11 +60,13 @@ class CommandContext:
     edits: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     """Held by each save, so the terminal's `/set` menu, typed commands, and the web UI, each on its own thread, never lose one."""
     settings_for: Callable[[ProjectSettings], Settings] | None = None
-    """The settings Pax starts with beside a project file, launch flags included; without it, saved ones, then the project's."""
+    """The settings Pax starts with beside a project file, launch flags and the managed layers included; without it, saved ones, then the project's."""
     workspace: Callable[[], Path] = Path.cwd
     """The directory this session works in, where `/project` looks for approvals when no file sets them."""
     saved: Callable[[str], None] = lambda key: None
     """Told the key `/set` saved or reset, once applied here, so the process's other live sessions can follow."""
+    managed: LoadedManaged | None = field(default_factory=load_managed_settings)
+    """The managed settings file, read when the session starts; its locked keys cannot be set or reset here."""
 
     def __post_init__(self) -> None:
         """Keep the configured model selectable, including preferences saved before the model list existed."""
@@ -71,6 +76,18 @@ class CommandContext:
     def from_project(self, key: str) -> bool:
         """Whether the project file sets `key`, so a saved value only lasts for this session."""
         return key in self.project.overrides
+
+    def set_by(self, key: str) -> SetBy | None:
+        """The layer that sets `key` here, or `None` when nothing does and Pax's default applies."""
+        if isinstance(self.settings_for, LaunchSettings):
+            return self.settings_for.set_by(self.project).get(key)
+        return layer_settings(
+            store=self.store.overrides(), project=self.project.overrides, managed=self.managed
+        ).set_by.get(key)
+
+    def effective_permissions(self) -> PermissionMode:
+        """The `run.permissions` mode a run follows: the stored one, held to the managed ceiling."""
+        return self.settings.permissions if self.managed is None else self.managed.clamp(self.settings.permissions)
 
     def use_project(self, project: ProjectSettings, settings: Settings) -> None:
         """Adopt another directory's project file and the settings Pax starts with there, applying each one."""
@@ -148,7 +165,7 @@ class CommandContext:
         starting = (
             self.settings_for(project)
             if self.settings_for is not None
-            else resolve_settings(self.store.overrides() | project.overrides, stored=True)
+            else layer_settings(store=self.store.overrides(), project=project.overrides, managed=self.managed).settings
         )
         for key in changed:
             field = SETTING_FIELDS[key]
@@ -174,6 +191,7 @@ class CommandContext:
         if len(args) != 2 or args[0] not in SETTING_FIELDS:
             raise ValueError('Usage: /set SETTING VALUE. Press Tab for suggestions.')
         key, raw = args
+        self._refuse_managed(key, raw)
         with self.edits:
             value, settings = self.validate(key, raw)
             self.store.set(key, value)
@@ -247,6 +265,7 @@ class CommandContext:
 
     def reset_setting(self, key: str) -> str:
         """Forget the saved override and apply the default now."""
+        self._refuse_managed(key)
         with self.edits:
             self.store.reset(key)
             updated = self.settings.model_dump(exclude_unset=True)
@@ -266,6 +285,14 @@ class CommandContext:
             updated.pop(field, None)
         self.settings = Settings.model_validate(updated)
         self.apply_setting(key, self.settings)
+
+    def _refuse_managed(self, key: str, raw: str | None = None) -> None:
+        """Raise for a locked key, and for a permission mode wider than the managed ceiling."""
+        if self.managed is None:
+            return
+        self.managed.refuse(key)
+        if key == PERMISSIONS_SETTING and raw in PERMISSION_MODES:
+            self.managed.refuse_mode(raw)
 
     def _apply(self, key: str, settings: Settings) -> None:
         self.settings = settings
