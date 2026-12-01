@@ -66,9 +66,8 @@ ROLE_SITES: dict[Site, str] = {
         'handled before it, by `is_lowered_statement` and `_project_lowered_statement`'
     ),
     (CORE + 'models/__init__.py', '_announce_tool_availability_delta_messages', SYSTEM_PART): (
-        'UNVERIFIED: the announcement is the fixed `TOOL_AVAILABILITY_ANNOUNCEMENT` naming deferred tools; a name can '
-        'come from an MCP server and only framing tags are neutralized in it (`neutralize_tags`), not other '
-        'text, where the documented rule says a name is an identifier the framework derived'
+        'KNOWN: #15747: the announcement names newly available tools in system voice and only framing tags are '
+        'kept out of a name, so a tool name that reads as an instruction is restated there verbatim'
     ),
     (CORE + 'models/__init__.py', '_translate_retry_parts.translate', SYSTEM_PART): (
         "system voice only when `_retry_feedback_speaks_for_the_harness`: `'no_output'` feedback whose content is one "
