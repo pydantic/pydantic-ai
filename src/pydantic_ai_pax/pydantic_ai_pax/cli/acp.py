@@ -206,7 +206,7 @@ def _acp_commands(registry: Commands) -> tuple[ACPCommand, ...]:
 
 
 def _connect_mcp_servers(
-    servers: Sequence[McpServer], folder: Path, *, approval: PermissionMode = 'auto'
+    servers: Sequence[McpServer], folder: Path, *, approval: PermissionMode
 ) -> list[AbstractToolset[None]]:
     from pydantic_ai.mcp import MCPToolset
     from pydantic_ai_pax.mcp.client import SSETransport, StdioTransport, StreamableHttpTransport, http_client
@@ -295,9 +295,9 @@ async def _session_config(
     session: ACPSession,
     *,
     store: SettingsStore,
-    connect_mcp_servers: bool = False,
-    approval: PermissionMode = 'auto',
-    configured_capabilities: Sequence[AgentCapability[None]] = (),
+    connect_mcp_servers: bool,
+    approval: PermissionMode,
+    configured_capabilities: Sequence[AgentCapability[None]],
 ) -> ACPSessionConfig[None]:
     """Root a session's tools at the folder the client opened, with the trust you gave that folder before.
 

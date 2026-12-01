@@ -690,7 +690,7 @@ def test_connect_mcp_servers_builds_toolsets_and_reports_unsupported(
     ]
     from pydantic_ai.toolsets import ApprovalRequiredToolset
 
-    toolsets = pax_acp._connect_mcp_servers(servers, tmp_path)  # pyright: ignore[reportPrivateUsage]
+    toolsets = pax_acp._connect_mcp_servers(servers, tmp_path, approval='read-only')  # pyright: ignore[reportPrivateUsage]
     assert [t.wrapped.id for t in toolsets if isinstance(t, ApprovalRequiredToolset)] == [
         'local',
         'remote-http',
