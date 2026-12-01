@@ -160,6 +160,32 @@ async def test_a_timeout_denies_the_call(pgtask_db: PGTaskDatabase) -> None:
     assert records.deleted == []
 
 
+@pytest.mark.parametrize('late_resolution', [False, True])
+async def test_a_replay_after_a_timeout_denies_again_without_waiting(
+    pgtask_db: PGTaskDatabase, late_resolution: bool
+) -> None:
+    """pgtask checkpoints the wait's `None` when the timeout elapses, so a later attempt replays the timeout:
+    it doesn't wait again, and a resolution that arrived after the timeout doesn't change the outcome."""
+    records = _Records()
+    agent = _agent(records, timeout=timedelta(seconds=0.3))
+
+    async def body(attempt: int) -> None:
+        records.outputs.append((await agent.run('delete a.txt')).output)
+        # Attempt 1 suspends on the wait and attempt 2 times out; a resolution now arrives after the timeout,
+        # before attempt 3 replays.
+        if attempt == 2 and late_resolution:
+            await resolve_external_event(pgtask_db.client, records.tokens[0], {'approvals': {'call-1': True}})
+
+    task_id = await run_in_task(pgtask_db, body, attempts=3)
+
+    denied = 'denied: No decision on this tool call arrived: No resolution arrived within 0:00:00.300000.'
+    assert records.outputs == [denied, denied]
+    assert records.asked_about == [['call-1']]
+    assert records.deleted == []
+    stored = await checkpoints(pgtask_db, task_id)
+    assert stored[('approvals__external_event.deferred_tool_calls.signal', 0)] is None
+
+
 async def test_an_answer_from_ask_does_not_suspend(pgtask_db: PGTaskDatabase) -> None:
     records = _Records()
 

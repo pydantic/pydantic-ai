@@ -119,8 +119,9 @@ async def resolve_external_event(client: Client, token: str, payload: object) ->
     with a client for the pgtask database, such as the endpoint your approval UI posts to.
 
     `payload` is converted to its JSON form, as it would be in process. The first resolution ends the
-    wait: pgtask keeps the first signal emitted under a name, so resolving the token again, or after
-    the wait timed out, has no effect.
+    wait: pgtask keeps the first signal emitted under a name, so resolving the token again has no
+    effect. Once the wait timed out, pgtask has recorded that, and a resolution emitted after it
+    doesn't change what the task, or a later attempt replaying it, does.
 
     Args:
         client: A pgtask client for the database the task is in.
