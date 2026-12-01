@@ -108,12 +108,19 @@ class _ChatCompletionMessage(chat.ChatCompletionMessage):
         """
         if not isinstance(value, list):
             return value
-        return [
-            {**tool_call, 'type': 'function'}
-            if isinstance(tool_call, dict) and tool_call.get('type') is None and 'function' in tool_call
-            else tool_call
-            for tool_call in cast(list[object], value)
-        ]
+        return [_with_function_type(tool_call) for tool_call in cast(list[object], value)]
+
+
+def _with_function_type(tool_call: object) -> object:
+    """`tool_call` with `type: 'function'` if it carries a `function` but no `type`, otherwise as it was.
+
+    The SDK's unvalidated parse dumps a `custom` call with `function: None`, so the value decides, not the key.
+    """
+    if isinstance(tool_call, dict):
+        fields = cast(dict[str, object], tool_call)
+        if fields.get('type') is None and fields.get('function') is not None:
+            return {**fields, 'type': 'function'}
+    return tool_call
 
 
 class _ChatCompletionChoice(chat_completion.Choice):

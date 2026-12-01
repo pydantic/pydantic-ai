@@ -132,25 +132,3 @@ async def test_invalid_finish_reason_raises(allow_model_requests: None, finish_r
             await Agent(model).run('Hello')
 
     assert 'choices.0.finish_reason' in exc_info.value.message
-
-
-async def test_tool_call_without_type(allow_model_requests: None) -> None:
-    """A tool call that leaves out its required `type` is read as a function call, from https://github.com/pydantic/pydantic-ai/issues/15028."""
-    tool_call = {'id': 't1', 'function': {'name': 'final_result', 'arguments': '{"response": 42}'}}
-    message = {'role': 'assistant', 'content': None, 'tool_calls': [tool_call]}
-    body = {
-        'id': 'c1',
-        'object': 'chat.completion',
-        'created': 1,
-        'model': 'local-model',
-        'choices': [{'index': 0, 'finish_reason': 'tool_calls', 'message': message}],
-    }
-    async with AsyncOpenAI(
-        api_key='test',
-        base_url='https://example.com/v1',
-        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: httpx2.Response(200, json=body))),
-    ) as client:
-        model = OpenAIChatModel('local-model', provider=OpenAIProvider(openai_client=client))
-        result = await Agent(model, output_type=int).run('Hello')
-
-    assert result.output == 42

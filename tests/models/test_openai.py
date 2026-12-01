@@ -5242,6 +5242,51 @@ async def test_compatible_api_with_tool_calls_without_id(allow_model_requests: N
     assert response.output == snapshot('The current time is Noon.')
 
 
+def _model_returning_tool_call(tool_call: dict[str, Any]) -> OpenAIChatModel:
+    """An `OpenAIChatModel` whose API answers with a completion holding `tool_call`.
+
+    No provider leaves out a tool call's `type` on demand, so a mock transport stands in for a cassette. It sends the
+    body through the SDK's unvalidated parse, as a real response is.
+    """
+    message = {'role': 'assistant', 'content': None, 'tool_calls': [tool_call]}
+    body = {
+        'id': 'c1',
+        'object': 'chat.completion',
+        'created': 1,
+        'model': 'local-model',
+        'choices': [{'index': 0, 'finish_reason': 'tool_calls', 'message': message}],
+    }
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: httpx2.Response(200, json=body)))
+    return OpenAIChatModel(
+        'local-model', provider=OpenAIProvider(base_url='http://localhost/v1', api_key='test', http_client=client)
+    )
+
+
+async def test_compatible_api_with_tool_calls_without_type(allow_model_requests: None):
+    """A tool call that carries a `function` but leaves out its required `type` is read as a function call.
+
+    From https://github.com/pydantic/pydantic-ai/issues/15028. See `_model_returning_tool_call` for why it's not
+    recorded.
+    """
+    model = _model_returning_tool_call(
+        {'id': 't1', 'function': {'name': 'final_result', 'arguments': '{"response": 42}'}}
+    )
+    result = await Agent(model, output_type=int).run('Hello')
+    assert result.output == 42
+
+
+async def test_compatible_api_custom_tool_call_without_type_is_not_read_as_a_function_call(allow_model_requests: None):
+    """A tool call without `type` and without a `function` isn't given `type: 'function'`, so it still fails validation.
+
+    The SDK's dump keeps a `function: None` key on such a call, so it's the value, not the key, that decides. The error
+    still reports the missing `type`, which a call given `type: 'function'` wouldn't. See `_model_returning_tool_call`
+    for why it's not recorded.
+    """
+    model = _model_returning_tool_call({'id': 't1', 'custom': {'name': 'grammar_tool', 'input': 'x'}})
+    with pytest.raises(ModelInvalidResponseError, match=r'ChatCompletionMessageFunctionToolCall\.type'):
+        await Agent(model, output_type=int).run('Hello')
+
+
 @pytest.mark.parametrize('stream', [False, True])
 async def test_compatible_api_gemini_3_tool_call_thought_signature(
     allow_model_requests: None, gemini_api_key: str, request_capture: RequestCapture, stream: bool
