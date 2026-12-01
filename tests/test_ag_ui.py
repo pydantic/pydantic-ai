@@ -152,6 +152,7 @@ with try_import() as imports_successful:
         Message,
         RunAgentInput,
         RunErrorEvent,
+        RunStartedEvent,
         StateSnapshotEvent,
         SystemMessage,
         TextInputContent,
@@ -13472,3 +13473,44 @@ def test_dump_load_roundtrip_keeps_the_output_tool_kind() -> None:
     tool_return = next(iter_message_parts(reloaded, ModelRequest, ToolReturnPart))
     assert (call.tool_name, call.tool_kind) == ('submit_report', 'output')
     assert (tool_return.tool_name, tool_return.tool_kind) == ('submit_report', 'output')
+
+
+async def _client_run_id_turn(
+    agent: Agent[None, str], store: InMemoryConversationStore, run_input: RunAgentInput
+) -> list[BaseEvent]:
+    """One stored turn that runs the agent with the request's `runId` as its `run_id`."""
+    adapter = AGUIAdapter(agent, run_input, conversation_store=store)
+    return [event async for event in adapter.run_stream(run_id=adapter.run_input.run_id)]
+
+
+async def test_run_id_from_run_input_lines_up_stored_messages():
+    """Passing `run_id=adapter.run_input.run_id` makes the stored messages carry the `runId` the client saw on `RUN_STARTED`."""
+    agent = Agent(model=FunctionModel(stream_function=simple_stream))
+    store = InMemoryConversationStore()
+    first = create_input(UserMessage(id='u1', content='Hi'), thread_id='thread').model_copy(update={'run_id': 'run-1'})
+    events = await _client_run_id_turn(agent, store, first)
+    second = create_input(
+        UserMessage(id='u1', content='Hi'), UserMessage(id='u2', content='Again'), thread_id='thread'
+    ).model_copy(update={'run_id': 'run-2'})
+    await _client_run_id_turn(agent, store, second)
+
+    assert [event.run_id for event in events if isinstance(event, RunStartedEvent)] == ['run-1']
+    conversation = await store.load('thread')
+    assert conversation is not None
+    assert [message.run_id for message in conversation.messages] == ['run-1', 'run-1', 'run-2', 'run-2']
+
+
+async def test_resent_run_input_run_id_fails_the_run():
+    """A `runId` the stored history already has fails the run, as any repeated `run_id` does."""
+    agent = Agent(model=FunctionModel(stream_function=simple_stream))
+    store = InMemoryConversationStore()
+    first = create_input(UserMessage(id='u1', content='Hi'), thread_id='thread').model_copy(update={'run_id': 'run-1'})
+    await _client_run_id_turn(agent, store, first)
+    resent = create_input(
+        UserMessage(id='u1', content='Hi'), UserMessage(id='u2', content='Again'), thread_id='thread'
+    ).model_copy(update={'run_id': 'run-1'})
+
+    events = await _client_run_id_turn(agent, store, resent)
+
+    errors = [event.message for event in events if isinstance(event, RunErrorEvent)]
+    assert errors == [IsStr(regex=r"^`run_id='run-1'` already appears in `message_history`\..*")]
