@@ -14,7 +14,7 @@ import json
 import re
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import cache
 from pathlib import Path
 from typing import TypeVar, assert_never
@@ -23,15 +23,30 @@ import anyio
 import pytest
 
 from pydantic_ai import Agent, AgentRunResult
+from pydantic_ai._capability_parts import effective_authority  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, LocalWorkspace, Toolset
 from pydantic_ai.capabilities.abstract import (
     _declares_default_id,  # pyright: ignore[reportPrivateUsage]
     leaf_capabilities,
 )
 from pydantic_ai.exceptions import UsageLimitExceeded, UserError
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolReturnPart
+from pydantic_ai.messages import (
+    Authority,
+    CapabilityPart,
+    InstructionCapabilityPart,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    ModelSource,
+    OperatorSource,
+    OperatorText,
+    TextPart,
+    ToolReturnPart,
+)
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.usage import UsageLimits
 
@@ -42,24 +57,33 @@ from ..capability_cases import (
     CORE_CAPABILITY_PACKAGES,
     CUSTOM_ID,
     DECLARES_CALLS,
+    DECLARES_STREAMS,
     DEFAULT_ID_MATCHES_COMBINE,
+    ECHO,
     FORWARDS_USAGE,
     PENDING_CALLS,
+    PENDING_STREAMS,
     RENAMED,
+    SENDS_ONLY_ITS_STREAMS,
     UNSET_ID,
     WORKSPACE_FROM_FUNCTION,
     Anonymous,
     Calls,
     CapabilityCase,
+    Channel,
     Collides,
     Combines,
     Contract,
     Narrows,
     Policy,
     Rejected,
+    SourceKind,
+    Stream,
+    echo,
+    echo_toolset,
     shipped_capability_types,
 )
-from ..function_model_prefix import RequestRecorder, patch_models
+from ..function_model_prefix import RecordedRequest, RequestRecorder, patch_models
 from ._contracts import CASES, PUBLIC, assert_holds as _assert_holds, contract_cases as _cases
 from ._counting_clients import REQUESTS
 from ._durable_cases import PROMPT, UNPROMPTED_REQUEST, journal_breaks, one_call_per_response
@@ -329,6 +353,14 @@ def test_a_hosted_connection_takes_a_client_or_auth(name: str) -> None:
     assert _toolset_ids(capability) == [capability.id]
 
 
+def _supplies_workspace(capabilities: Sequence[AgentCapability[None]]) -> bool:
+    """Whether a capability or a capability function supplies the run's workspace, which one that uses it needs."""
+    return any(
+        callable(capability) or type(capability).get_workspace is not AbstractCapability.get_workspace
+        for capability in capabilities
+    )
+
+
 async def _first_request(capabilities: Sequence[AgentCapability[None]], directory: Path) -> object:
     """What reaches the model in a run's first request, or why the agent refused the capabilities."""
     seen: list[object] = []
@@ -342,12 +374,7 @@ async def _first_request(capabilities: Sequence[AgentCapability[None]], director
         respond(messages, info)
         yield 'done'
 
-    # A capability that uses the run's workspace needs one, unless it or a capability function supplies its own.
-    supplies_workspace = any(
-        callable(capability) or type(capability).get_workspace is not AbstractCapability.get_workspace
-        for capability in capabilities
-    )
-    workspace = [] if supplies_workspace else [LocalWorkspace[None](directory)]
+    workspace = [] if _supplies_workspace(capabilities) else [LocalWorkspace[None](directory)]
     try:
         # Built off the event loop, as an app builds its agent: combining can construct capabilities, which may
         # read files. Streamed when a capability streams the run's requests.
@@ -552,3 +579,160 @@ def test_pending_calls_backfill() -> None:
     """The cases whose `calls` are still to be written: a PR that writes one lowers the count, and none raises it."""
     pending = sorted(name for name, exempt in DECLARES_CALLS.exempt.items() if exempt.reason.startswith(PENDING_CALLS))
     assert len(pending) == 15, pending
+
+
+@pytest.mark.parametrize('name', _cases(DECLARES_STREAMS))
+def test_a_capability_declares_its_streams(name: str) -> None:
+    declared = CASES[name].streams is not None
+    _assert_holds(DECLARES_STREAMS, name, [] if declared else ['it declares no `streams`'])
+
+
+def test_pending_streams_backfill() -> None:
+    """The cases whose `streams` are still to be declared: a PR that declares one lowers the count, and none raises it."""
+    pending = sorted(
+        name for name, exempt in DECLARES_STREAMS.exempt.items() if exempt.reason.startswith(PENDING_STREAMS)
+    )
+    assert len(pending) == 129, pending
+
+
+_RANK: dict[Authority, int] = {'none': 0, 'user': 1, 'operator': 2}
+
+Sent = tuple[Channel, SourceKind, Authority]
+"""A stream as a run sends it: the channel it reached the model in, who wrote it, and the authority it carried."""
+
+
+def _sent(requests: Sequence[RecordedRequest], messages: Sequence[ModelMessage]) -> set[Sent]:
+    """Every stream a run sent, read from what its model received and what it added to the history.
+
+    The `echo` tool `with_echo` adds is the case's stand-in, not a stream of the capability beside it.
+    """
+    sent: set[Sent] = set()
+    for request in requests:
+        parameters = request.model_request_parameters
+        if parameters.instruction_parts:
+            sent.add(('instructions', 'operator', 'operator'))
+        if any(tool.name != echo.__name__ for tool in parameters.function_tools):
+            sent.add(('tool_definitions', 'operator', 'operator'))
+    for message in messages:
+        if not isinstance(message, ModelRequest):
+            continue
+        for part in message.parts:
+            if isinstance(part, CapabilityPart):
+                sent.add(('capability_parts', part.source.source_kind, effective_authority(part)))
+            elif isinstance(part, ToolReturnPart) and part.tool_name != echo.__name__:
+                sent.add(('tool_returns', 'tool-result', effective_authority(part)))
+    return sent
+
+
+def _stream_breaks(
+    capability_type: type[AbstractCapability[None]], declared: tuple[Stream, ...], sent: set[Sent]
+) -> list[str]:
+    """How what a run sent breaks what the case declares: an undeclared stream, one above its declared authority,
+    and a declared override that isn't an `__init__` argument."""
+    breaks: list[str] = []
+    parameters = inspect.signature(capability_type.__init__).parameters
+    for stream in declared:
+        if stream.override is not None and stream.override not in parameters:
+            breaks.append(f'its `{stream.channel}` stream declares `{stream.override}`, which `__init__` does not take')
+    for channel, author, authority in sorted(sent):
+        matching = [stream for stream in declared if (stream.channel, stream.author) == (channel, author)]
+        if not matching:
+            breaks.append(f'it sends `{author}` text in `{channel}`, which it does not declare')
+        elif _RANK[authority] > max(_RANK[stream.authority] for stream in matching):
+            declared_authority = max((stream.authority for stream in matching), key=_RANK.__getitem__)
+            breaks.append(
+                f'it sends `{author}` text in `{channel}` with {authority!r} authority, '
+                f'above the declared {declared_authority!r}'
+            )
+    return breaks
+
+
+async def _run_for_streams(
+    name: str, case: CapabilityCase, directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[list[RecordedRequest], list[ModelMessage]]:
+    """Run the case's calls, or one plain turn when it has none, and return what its model received and the history."""
+    recorder = RequestRecorder()
+    patch_models(monkeypatch, recorder)
+    if case.calls is not None:
+        result = await _run_calls(case, directory)
+    else:
+        directory.mkdir()
+        capabilities = _capabilities(
+            await anyio.to_thread.run_sync(lambda: build_capabilities(name, PUBLIC[name].load, case.fixture, directory))
+        )
+        workspace = [] if _supplies_workspace(capabilities) else [LocalWorkspace[None](directory)]
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield 'done'
+
+        model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]), stream_function=stream)
+        result = await Agent(model, deps_type=type(None), capabilities=[*capabilities, *workspace]).run('go')
+    # A nested run's requests, such as a sub-agent's, go to other models.
+    return [r for r in recorder.requests if r.model is recorder.requests[0].model], result.all_messages()
+
+
+@pytest.mark.parametrize('name', _cases(SENDS_ONLY_ITS_STREAMS))
+async def test_a_capability_sends_only_the_streams_it_declares(
+    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = CASES[name]
+    assert case.streams is not None
+    _prepare(name, case, monkeypatch)
+    requests, messages = await _run_for_streams(name, case, tmp_path / 'run', monkeypatch)
+    _assert_holds(
+        SENDS_ONLY_ITS_STREAMS, name, _stream_breaks(PUBLIC[name].load(), case.streams, _sent(requests, messages))
+    )
+
+
+@dataclass(kw_only=True)
+class _NoticePart(InstructionCapabilityPart, namespace='c7_test', name='notice'):
+    pass
+
+
+@dataclass
+class _Notifier(AbstractCapability[None]):
+    """Tells the model something before each request, in a source of its choice."""
+
+    source: ModelSource | OperatorSource = field(default_factory=OperatorSource)
+    nudge: str | None = None
+    """The `__init__` argument a stream declares as its `override`."""
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        ctx.enqueue(_NoticePart(content=OperatorText('Mind the budget.'), source=self.source, scope='request'))
+        return request_context
+
+
+async def test_a_stream_that_is_undeclared_or_above_its_authority_breaks_c7(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A part from an author the case doesn't declare, or with more authority than its stream declares, breaks it."""
+
+    async def breaks(source: ModelSource | OperatorSource, *streams: Stream) -> list[str]:
+        case = CapabilityCase(
+            Anonymous('built only here'),
+            calls=Calls(ECHO, lambda _: [_Notifier(source), Toolset(echo_toolset())]),
+            streams=streams,
+        )
+        directory = tmp_path / str(len(list(tmp_path.iterdir())))
+        requests, messages = await _run_for_streams('_Notifier', case, directory, monkeypatch)
+        return _stream_breaks(_Notifier, streams, _sent(requests, messages))
+
+    operator = Stream('capability_parts', 'operator', 'operator', None)
+    assert await breaks(OperatorSource(), operator) == []
+    assert await breaks(OperatorSource()) == [
+        'it sends `operator` text in `capability_parts`, which it does not declare'
+    ]
+    assert await breaks(ModelSource('judge'), operator) == [
+        'it sends `model` text in `capability_parts`, which it does not declare'
+    ]
+    assert await breaks(OperatorSource(), Stream('capability_parts', 'operator', 'none', None)) == [
+        "it sends `operator` text in `capability_parts` with 'operator' authority, above the declared 'none'"
+    ]
+    # A model's text can't be sent above `'none'`, whatever its kind asks for, so the lower declaration holds.
+    assert await breaks(ModelSource('judge'), Stream('capability_parts', 'model', 'none', None)) == []
+    assert await breaks(OperatorSource(), Stream('capability_parts', 'operator', 'operator', 'nudge')) == []
+    assert await breaks(OperatorSource(), Stream('capability_parts', 'operator', 'operator', 'missing')) == [
+        'its `capability_parts` stream declares `missing`, which `__init__` does not take'
+    ]

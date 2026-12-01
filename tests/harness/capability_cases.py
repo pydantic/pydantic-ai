@@ -134,6 +134,7 @@ from ..capability_cases import (
     DurableSteps,
     Narrows,
     Rejected,
+    Stream,
     Unbuildable,
     with_echo,
 )
@@ -493,6 +494,13 @@ CASES: dict[str, CapabilityCase] = {
                 requests=('memory.write',),
             ),
         ),
+        streams=(
+            Stream('instructions', 'operator', 'operator', None),
+            Stream('tool_definitions', 'operator', 'operator', None),
+            Stream('tool_returns', 'tool-result', 'none', None),
+            # The snapshot of what an earlier run wrote, enqueued at the start of a run.
+            Stream('capability_parts', 'model', 'none', None),
+        ),
     ),
     'ModelRouter': CapabilityCase(
         Combines(
@@ -543,6 +551,13 @@ CASES: dict[str, CapabilityCase] = {
                 requests=('plan.set_items', 'plan.add_item'),
                 # Its run fails under Temporal (`DURABLE_TEMPORAL` exempts it, #7971), so nothing is recorded there.
             ),
+        ),
+        streams=(
+            Stream('instructions', 'operator', 'operator', None),
+            Stream('tool_definitions', 'operator', 'operator', None),
+            Stream('tool_returns', 'tool-result', 'none', None),
+            # The plan the model wrote, put back in front of it.
+            Stream('capability_parts', 'model', 'none', None),
         ),
     ),
     'SpendLimits': CapabilityCase(
@@ -641,6 +656,11 @@ CASES: dict[str, CapabilityCase] = {
             _check_system_reminders,
         ),
         build=lambda _: SystemReminders(dynamic_reminders=[_time_reminder]),
+        streams=(
+            Stream('capability_parts', 'operator', 'operator', None),
+            # An `LLMReminder`'s text, which a model wrote.
+            Stream('capability_parts', 'model', 'none', None),
+        ),
     ),
     'CompactOnRequest': CapabilityCase(
         Combines(
@@ -938,7 +958,8 @@ CASES: dict[str, CapabilityCase] = {
     'RepoContext': CapabilityCase(Anonymous('one per workspace root'), build=_repo_context),
     'ReportContextUsage': CapabilityCase(Anonymous('a passive observer; several callbacks compose')),
     'ReportRemainingBudget': CapabilityCase(
-        Anonymous('only a hook; each reports the run limits and its own `SpendLimits`')
+        Anonymous('only a hook; each reports the run limits and its own `SpendLimits`'),
+        streams=(Stream('capability_parts', 'operator', 'operator', None),),
     ),
     'ReportStaleFiles': CapabilityCase(Anonymous('only an event listener and a hook; two would send two notices')),
     'ResetCompaction': CapabilityCase(
@@ -996,7 +1017,8 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(ECHO, with_echo(ToolBudgets), durable_steps=ECHO_STEPS),
     ),
     'RefineOutput': CapabilityCase(
-        Anonymous('only a hook; each counts its own rounds and adds its instructions to a round')
+        Anonymous('only a hook; each counts its own rounds and adds its instructions to a round'),
+        streams=(Stream('capability_parts', 'operator', 'operator', None),),
     ),
     'RequireVerification': CapabilityCase(
         Anonymous('only hooks; each keeps its own record of edits, checks, and attempts'),
