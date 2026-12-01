@@ -3376,10 +3376,11 @@ class Chooser(Plugin):
 When no terminal shows the session and stdin is not a terminal either, as for
 `pax --web` started from a script, a slash command's `run_worker` raises
 `ValueError` saying the command needs a terminal, which the page shows as the
-command's error. Call `require_terminal()` from
-`pydantic_ai_pax.ui.menus.menu_worker` before a prompt of your own that reads the
-terminal, such as a prompt_toolkit `PromptSession`; `instead='/NAME'` names a
-command the page can run instead.
+command's error. Built-in plugins call the internal helper `require_terminal()`
+from `pydantic_ai_pax.ui.menus.menu_worker` before a prompt that reads the
+terminal, such as a prompt_toolkit `PromptSession` (`instead='/NAME'` names a
+command the page can run instead); this is an internal UI helper, not a stable
+third-party API.
 
 When no editor or stream is active, taking the screen is a no-op. It only settles
 the screen; drawing, and restoring the terminal afterwards, is the widget's job. One
@@ -3621,9 +3622,10 @@ opened. `check`, if given, raises `ValueError` for a picked or typed value the
 service would reject. It saves a new value under `name` only after confirming a
 replacement, and returns a `KeyReference` to persist in place of the secret, or
 `None` when the user backed out. The built-in `slack` plugin is a complete
-example. A `configure` menu of your own passes `TerminalDialogs()` from
-`pydantic_ai_pax.ui.menus.dialogs` and calls it through `plugin_keys.on_loop` from
-the menu's worker thread.
+example. A custom terminal-only `configure` menu can pass the internal
+`TerminalDialogs()` from `pydantic_ai_pax.ui.menus.dialogs` and call it through
+`plugin_keys.on_loop` from the menu's worker thread (internal UI helpers, not a
+stable third-party API).
 
 ### Sign in only when the user asks: `plugins.sign_in`
 

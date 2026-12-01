@@ -51,15 +51,11 @@ if TYPE_CHECKING:
     from pydantic_ai_pax.pkce import PKCESignIn, PublicClient
     from pydantic_ai_pax.plugins.keys import browser_sign_in, choose_key
     from pydantic_ai_pax.plugins.sign_in import (
-        Signing,
         SignInMethod,
         SignInRequiredError,
-        not_signed_in,
         run_subcommand,
         sign_in_command,
         sign_in_now,
-        sign_out_now,
-        wait_for_sign_in,
         warn_if_signed_out,
     )
     from pydantic_ai_pax.ui.prompt.line_input import read_line
@@ -90,7 +86,6 @@ __all__ = (
     'LiveSessions',
     'LoadedPlugin',
     'ModelProvider',
-    'ModelT',
     'NoSettings',
     'OAuthSignIn',
     'Option',
@@ -109,7 +104,6 @@ __all__ = (
     'PublicClient',
     'QueuedInput',
     'Renderer',
-    'ResultT',
     'SavedKey',
     'SendInput',
     'SessionCatalog',
@@ -122,7 +116,6 @@ __all__ = (
     'SidePanel',
     'SignInMethod',
     'SignInRequiredError',
-    'Signing',
     'Spinner',
     'Status',
     'StatusLink',
@@ -136,20 +129,16 @@ __all__ = (
     'TurnStart',
     'UpdateStage',
     'UsageWindow',
-    'bare_screen',
     'browser_sign_in',
     'build_spinner',
     'choose_key',
     'collect',
     'load_plugin',
-    'not_signed_in',
     'read_line',
     'resolve_key',
     'run_subcommand',
     'sign_in_command',
     'sign_in_now',
-    'sign_out_now',
-    'wait_for_sign_in',
     'warn_if_signed_out',
 )
 
@@ -1549,17 +1538,13 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     'SavedKey': ('pydantic_ai_pax.config.api_keys', 'SavedKey'),
     'SignInMethod': ('pydantic_ai_pax.plugins.sign_in', 'SignInMethod'),
     'SignInRequiredError': ('pydantic_ai_pax.plugins.sign_in', 'SignInRequiredError'),
-    'Signing': ('pydantic_ai_pax.plugins.sign_in', 'Signing'),
     'browser_sign_in': ('pydantic_ai_pax.plugins.keys', 'browser_sign_in'),
     'choose_key': ('pydantic_ai_pax.plugins.keys', 'choose_key'),
-    'not_signed_in': ('pydantic_ai_pax.plugins.sign_in', 'not_signed_in'),
     'read_line': ('pydantic_ai_pax.ui.prompt.line_input', 'read_line'),
     'resolve_key': ('pydantic_ai_pax.config.api_keys', 'resolve_key'),
     'run_subcommand': ('pydantic_ai_pax.plugins.sign_in', 'run_subcommand'),
     'sign_in_command': ('pydantic_ai_pax.plugins.sign_in', 'sign_in_command'),
     'sign_in_now': ('pydantic_ai_pax.plugins.sign_in', 'sign_in_now'),
-    'sign_out_now': ('pydantic_ai_pax.plugins.sign_in', 'sign_out_now'),
-    'wait_for_sign_in': ('pydantic_ai_pax.plugins.sign_in', 'wait_for_sign_in'),
     'warn_if_signed_out': ('pydantic_ai_pax.plugins.sign_in', 'warn_if_signed_out'),
 }
 

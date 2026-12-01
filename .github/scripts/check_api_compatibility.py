@@ -35,6 +35,8 @@ INCLUDED_PATHS: dict[str, tuple[str, ...]] = {
         'pydantic_ai_pax/config/api_keys.py',
         'pydantic_ai_pax/config/builtins.py',
         'pydantic_ai_pax/config/features.py',
+        'pydantic_ai_pax/config/input_bindings.py',
+        'pydantic_ai_pax/config/plugin_requirements.py',
         'pydantic_ai_pax/customization.py',
         'pydantic_ai_pax/mcp/tokens.py',
         'pydantic_ai_pax/pax_docs.py',

@@ -1,15 +1,19 @@
 """Declarative plugins: settings, host events, capabilities, commands, and renderers."""
 
+import importlib.util
+import inspect
 import io
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Generic, TypeVar
 
 import pytest
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, RootModel, ValidationError
 from rich.console import Console, RenderableType
 
+import pydantic_ai_pax
 from pydantic_ai import (
     Agent,
     AgentStreamEvent,
@@ -237,6 +241,30 @@ def test_plugins_all_exports_curated_public_surface() -> None:
         plugins_module.Missing
     for removed in ('TaskEvent', 'UpdateProgress'):
         assert not hasattr(plugins_module, removed)
+
+
+def test_public_all_exports_are_covered_by_api_compatibility_gate() -> None:
+    repo_root = Path(__file__).parents[2]
+    script_path = repo_root / '.github' / 'scripts' / 'check_api_compatibility.py'
+    spec = importlib.util.spec_from_file_location('check_api_compatibility', script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    pax_root = (repo_root / 'src' / 'pydantic_ai_pax').resolve()
+    included = tuple((pax_root / entry).resolve() for entry in module.INCLUDED_PATHS['pydantic_ai_pax'])
+
+    for public_module in (pydantic_ai_pax, plugins_module):
+        for name in public_module.__all__:
+            obj = inspect.unwrap(getattr(public_module, name))
+            if not (inspect.isclass(obj) or inspect.isfunction(obj)):
+                continue
+            source = inspect.getsourcefile(obj)
+            assert source is not None, f'{public_module.__name__}.{name} has no source file'
+            source_path = Path(source).resolve()
+            assert any(source_path.is_relative_to(entry) for entry in included), (
+                f'{public_module.__name__}.{name} is defined in {source_path.relative_to(pax_root)}, '
+                'which is missing from INCLUDED_PATHS in .github/scripts/check_api_compatibility.py'
+            )
 
 
 @dataclass
