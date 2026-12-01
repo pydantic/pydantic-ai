@@ -17,7 +17,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCall
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.cdp_browser import CDPBrowser, _client as client_module
-from pydantic_ai_harness.permissions import PermissionMode
+from pydantic_ai_harness.permissions import PermissionDecision, PermissionMode, PermissionRequest
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.app import STOCK_PLUGINS
 from pydantic_ai_pax.builtin_plugins.cdp_browser import CDPBrowserPlugin, CDPBrowserSettings, CDPBrowserSource
@@ -26,7 +26,16 @@ from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
-from pydantic_ai_pax.runtime.permissions import session_permissions
+from pydantic_ai_pax.runtime.permissions import (
+    APPROVE,
+    APPROVE_SESSION,
+    DENY,
+    UNANSWERED,
+    approval_handler,
+    approval_question,
+    session_permissions,
+    unattended_only,
+)
 from tests.harness.cdp_browser._fake_chrome import PAGE_SESSION, FakeChrome
 
 BUILTIN = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'cdp_browser')
@@ -421,5 +430,78 @@ async def test_permissions_hold_browser_cdp_outside_full(
         assert len(fake_chrome.launches) == 1
     else:
         assert returned.outcome == 'denied'
-        assert 'approve' in str(returned.content).lower()
+        assert UNANSWERED in str(returned.content)
         assert fake_chrome.launches == []
+
+
+@pytest.mark.parametrize('approved', [True, False])
+async def test_attended_approval_handler_prompts_for_browser_cdp_outside_full(
+    fake_chrome: FakeChrome, approved: bool
+) -> None:
+    """In an attended `auto` session, `approval_handler` prompts for `browser_cdp` and honors approve/deny."""
+    loaded = load_plugin(CDPBrowserPlugin, _host())
+    seen: list[PermissionRequest] = []
+
+    async def approver(request: PermissionRequest) -> PermissionDecision:
+        seen.append(request)
+        return PermissionDecision(approved=approved, reason=None if approved else 'not now')
+
+    handler = approval_handler(approver)
+    perms = unattended_only(session_permissions(lambda: 'auto'), (handler,))
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        tools = {tool.name for tool in info.function_tools}
+        if 'browser_cdp' not in tools:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+        cdp_returns = [
+            part
+            for message in messages
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'browser_cdp'
+        ]
+        if not cdp_returns:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        'browser_cdp',
+                        {'method': 'Page.navigate', 'params': {'url': 'https://example.com'}},
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    result = await Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        capabilities=[*loaded.capabilities, *perms, handler],
+    ).run('open example.com')
+    assert result.output == 'done'
+    assert len(seen) == 1
+    assert seen[0].subject == 'browser_cdp Page.navigate https://example.com'
+    question = approval_question(seen[0])
+    labels = [option.label for option in question.questions[0].options]
+    assert labels == [APPROVE, DENY]
+    assert APPROVE_SESSION not in labels
+    [returned] = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'browser_cdp'
+    ]
+    if approved:
+        assert returned.outcome == 'success'
+        assert len(fake_chrome.launches) == 1
+    else:
+        assert returned.outcome == 'denied'
+        assert 'not now' in str(returned.content)
+        assert fake_chrome.launches == []
+
+
+def test_browser_subject_formats_calls_without_url_or_method() -> None:
+    from pydantic_ai_pax.runtime.permissions import _browser_subject  # pyright: ignore[reportPrivateUsage]
+
+    assert (
+        _browser_subject(ToolCallPart('browser_cdp', {'method': 'Runtime.evaluate'})) == 'browser_cdp Runtime.evaluate'
+    )
+    assert _browser_subject(ToolCallPart('browser_cdp', {})) == 'browser_cdp'
+    assert _browser_subject(ToolCallPart('browser_cdp', {'method': 123})) == 'browser_cdp'

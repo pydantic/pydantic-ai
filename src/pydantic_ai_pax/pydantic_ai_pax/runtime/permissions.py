@@ -21,9 +21,11 @@ from pydantic_ai.exceptions import SkipToolExecution
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import (
     AgentDepsT,
+    DeferredToolApprovalResult,
     DeferredToolRequests,
     DeferredToolResults,
     RunContext,
+    ToolApproved,
     ToolDefinition,
     ToolDenied,
 )
@@ -37,6 +39,7 @@ from pydantic_ai_harness.permissions import (
     PermissionRule,
     Permissions,
     approval_ask,
+    denial_message,
     permission_requests,
 )
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
@@ -55,6 +58,7 @@ APPROVE = 'Approve'
 APPROVE_SESSION = 'Approve for this session'
 DENY = 'Deny'
 UNANSWERED = 'No one could be asked to approve it here; /permissions full lets such calls run.'
+_BROWSER_REASON = 'Browser access can reach external hosts.'
 _QUESTION_LENGTH = 500
 """What an `ask_user` question may hold; a longer command is cut, so the terminal prints it in full first."""
 
@@ -84,7 +88,7 @@ def session_permissions(
             PermissionRule[AgentDepsT](
                 'ask',
                 tools=lambda _ctx, td: mode() != 'full' and td.name == 'browser_cdp',
-                reason='Browser access can reach external hosts.',
+                reason=_BROWSER_REASON,
             ),
         ),
     )
@@ -107,7 +111,7 @@ class DenyUnansweredInSession(DenyUnanswered[AgentDepsT]):
     ) -> DeferredToolResults | None:
         results = await super().handle_deferred_tool_calls(ctx, requests=requests)
         if results is not None:
-            for held in permission_requests(requests):
+            for held in (*permission_requests(requests), *_browser_requests(requests)):
                 results.approvals[held.call.tool_call_id] = ToolDenied(UNANSWERED)
         return results
 
@@ -150,9 +154,48 @@ class ApprovalHandler(HandleDeferredToolCalls[AgentDepsT]):
     """Answers the calls `Permissions` holds by asking someone; a session that binds one is attended."""
 
 
+class _BrowserCall(BaseModel):
+    method: str | None = None
+    params: dict[str, object] | None = None
+
+
+def _browser_subject(call: ToolCallPart) -> str:
+    try:
+        parsed = _BrowserCall.model_validate(call.args_as_dict())
+    except ValidationError:
+        return 'browser_cdp'
+    url = parsed.params.get('url') if parsed.params is not None else None
+    if parsed.method is not None and isinstance(url, str):
+        return f'browser_cdp {parsed.method} {url}'
+    return f'browser_cdp {parsed.method}' if parsed.method is not None else 'browser_cdp'
+
+
+def _browser_requests(requests: DeferredToolRequests) -> list[PermissionRequest]:
+    return [
+        PermissionRequest(call=call, action='command', subject=_browser_subject(call), reason=_BROWSER_REASON)
+        for call in requests.approvals
+        if call.tool_name == 'browser_cdp' and requests.metadata.get(call.tool_call_id) == {'reason': _BROWSER_REASON}
+    ]
+
+
 def approval_handler(approve: Approver) -> ApprovalHandler[AgentDepsT]:
     """Answer the calls `Permissions` holds with `approve`, leaving other deferred calls to later handlers."""
-    return ApprovalHandler[AgentDepsT](approval_ask(approve))
+    ask_harness = approval_ask(approve)
+
+    async def ask(ctx: RunContext[AgentDepsT], requests: DeferredToolRequests, token: str) -> DeferredToolResults:
+        results = await ask_harness(ctx, requests, token)
+        browser_held = _browser_requests(requests)
+        if not browser_held:
+            return results
+        approvals: dict[str, bool | DeferredToolApprovalResult] = dict(results.approvals)
+        for request in browser_held:
+            chosen = await approve(request)
+            approvals[request.call.tool_call_id] = (
+                ToolApproved() if chosen.approved else ToolDenied(denial_message(request, reason=chosen.reason))
+            )
+        return DeferredToolResults(approvals=approvals, metadata=results.metadata)
+
+    return ApprovalHandler[AgentDepsT](ask)
 
 
 def unattended_only(
@@ -184,19 +227,21 @@ def approval_question(request: PermissionRequest) -> AskUserRequest:
     if len(text) > _QUESTION_LENGTH:
         text = text[: _QUESTION_LENGTH - 1] + '…'
     noun = 'command' if request.action == 'command' else 'file'
+    options: list[QuestionOption] = [QuestionOption(label=APPROVE, description='Run it this once.')]
+    if request.call.tool_name != 'browser_cdp':
+        options.append(
+            QuestionOption(label=APPROVE_SESSION, description=f'Run it on this {noun} without asking again.')
+        )
+    options.append(
+        QuestionOption(label=DENY, description='Do not run it. Type a reason instead to send it to the model.')
+    )
     return AskUserRequest(
         id=request.call.tool_call_id,
         questions=(
             Question(
                 header=HEADER,
                 question=text,
-                options=(
-                    QuestionOption(label=APPROVE, description='Run it this once.'),
-                    QuestionOption(label=APPROVE_SESSION, description=f'Run it on this {noun} without asking again.'),
-                    QuestionOption(
-                        label=DENY, description='Do not run it. Type a reason instead to send it to the model.'
-                    ),
-                ),
+                options=tuple(options),
             ),
         ),
     )

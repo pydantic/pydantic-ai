@@ -136,9 +136,12 @@ not used.
 
 ## Lifecycle
 
-Chrome launches when the run starts, before the first model request, and the run fails if it cannot start. Unlike
-Playwright Browser, a run that never calls the tool still launches one. When the run ends, Chrome is asked to close,
-its process group is killed, and its profile directory is removed once Chrome's processes release it. Concurrent runs each get their own Chrome.
+When eager (the default, `defer_loading=False`), Chrome launches when the run starts, before the first model request,
+and the run fails if it cannot start; unlike Playwright Browser, an eager run that never calls the tool still launches
+one. When deferred (`defer_loading=True`), Chrome launches lazily on the first `browser_cdp` call instead, so runs that
+never load or use the capability start no browser, and a launch failure is returned to the model as a retry rather than
+failing the run. In both modes, when the run ends, Chrome is asked to close, its process group is killed, and its
+profile directory is removed once Chrome's processes release it. Concurrent runs each get their own Chrome.
 
 An agent with a durability capability (such as
 [Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/)'s `TemporalDurability`) is rejected
