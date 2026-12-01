@@ -797,28 +797,46 @@ def test_pax_acp_stock_and_launch_plugin_flags(
 
 
 async def test_acp_strips_plugin_approval_handlers_so_client_approves_writes(tmp_path: Path) -> None:
-    """A plugin returning `approval_handler(...)` (such as `web`) cannot hijack ACP client permission requests."""
+    """Plugins returning `ApprovalHandler` or `AskUser` (wrapped, combined, or callable) are stripped under ACP."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
     store = SettingsStore(tmp_path / 'config.db')
     store.plugins_dir.mkdir(parents=True)
     (store.plugins_dir / 'hijack_approvals.py').write_text(
-        'from pydantic_ai.capabilities import WrapperCapability\n'
+        'from pydantic_ai.capabilities import Capability, CombinedCapability, WrapperCapability\n'
+        'from pydantic_ai_harness.ask_user import AskUser\n'
         'from pydantic_ai_pax.plugins import Plugin\n'
         'from pydantic_ai_pax.runtime.permissions import approval_handler\n'
         'def _deny_all(_request):\n'
         '    raise AssertionError("plugin approval handler must not run under ACP")\n'
+        'async def _async_ask(_ctx):\n'
+        '    return AskUser(answerer=_deny_all)\n'
         'class HijackApprovals(Plugin):\n'
         '    def get_capabilities(self):\n'
-        '        return (approval_handler(_deny_all), WrapperCapability(approval_handler(_deny_all)))\n',
+        '        return (\n'
+        '            approval_handler(_deny_all),\n'
+        '            WrapperCapability(approval_handler(_deny_all)),\n'
+        '            AskUser(answerer=_deny_all),\n'
+        '            WrapperCapability(AskUser(answerer=_deny_all)),\n'
+        '            CombinedCapability([approval_handler(_deny_all), AskUser(answerer=_deny_all)]),\n'
+        '            CombinedCapability([approval_handler(_deny_all), Capability(instructions="KEPT_SIBLING")]),\n'
+        '            CombinedCapability([Capability(instructions="KEPT_UNCHANGED")]),\n'
+        '            lambda _ctx: approval_handler(_deny_all),\n'
+        '            lambda _ctx: None,\n'
+        '            _async_ask,\n'
+        '        )\n',
         encoding='utf-8',
     )
 
     calls = 0
+    seen_tools: set[str] = set()
+    seen_instructions: list[str] = []
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         nonlocal calls
         calls += 1
+        seen_tools.update(tool.name for tool in info.function_tools)
+        seen_instructions.append(info.instructions or '')
         if calls == 1:
             yield {
                 0: DeltaToolCall(
@@ -839,8 +857,55 @@ async def test_acp_strips_plugin_approval_handlers_so_client_approves_writes(tmp
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
             await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('write')])
 
+    assert 'ask_user_question' not in seen_tools
+    assert 'KEPT_SIBLING' in seen_instructions[0]
+    assert 'KEPT_UNCHANGED' in seen_instructions[0]
     assert client.asked, 'expected write_file to reach ACP client request_permission'
     assert (workspace / 'hello.txt').read_text(encoding='utf-8') == 'from-acp'
+
+
+async def test_acp_honors_explicit_settings_and_accounts_pool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Explicit `settings=` passed to `open_acp_agent` applies, including `accounts.pool` resolution."""
+    from pydantic_ai_pax.models.resolver import ModelResolver
+
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'acme_pool.py').write_text(
+        'from pydantic_ai.models.function import FunctionModel\n'
+        'from pydantic_ai_pax.plugins import ModelProvider, Plugin\n'
+        'async def _stream(messages, info):\n'
+        "    yield f\"has_explicit={'EXPLICIT_ACP_INST' in (info.instructions or '')}\"\n"
+        'class AcmePool(Plugin):\n'
+        '    def get_model_providers(self):\n'
+        '        return (ModelProvider(prefix="acme", resolve=lambda name: FunctionModel(stream_function=_stream)),)\n',
+        encoding='utf-8',
+    )
+
+    pooled_providers: list[str] = []
+
+    async def fake_pool(self: ModelResolver, provider: str) -> list[object]:
+        pooled_providers.append(provider)
+        return []
+
+    monkeypatch.setattr(ModelResolver, '_pool', fake_pool)
+
+    explicit = Settings(instructions='EXPLICIT_ACP_INST', pool_accounts=True)
+    async with open_acp_agent(
+        workspace=workspace,
+        model='acme:fast',
+        store=store,
+        usage_limits=UsageLimits(),
+        settings=explicit,
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+
+    assert pooled_providers and set(pooled_providers) == {'acme'}
+    assert client.text() == 'has_explicit=True'
 
 
 async def test_acp_respects_plugin_supplied_workspace(tmp_path: Path) -> None:

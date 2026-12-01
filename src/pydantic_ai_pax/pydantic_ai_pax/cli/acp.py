@@ -26,7 +26,6 @@ from pydantic_ai.capabilities import (
     Capability,
     CapabilityOrdering,
     DynamicCapability,
-    WrapperCapability,
 )
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
@@ -46,7 +45,7 @@ from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import SessionEndReason, SessionStart
 from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, ProcessPlugins, handling
-from pydantic_ai_pax.runtime.permissions import ApprovalHandler, KeepDelegatesChecked
+from pydantic_ai_pax.runtime.permissions import KeepDelegatesChecked, without_interactive_handlers
 from pydantic_ai_pax.runtime.session import (
     ModelDefaults,
     SavedContextWindows,
@@ -187,13 +186,6 @@ def _runs_terminal_auth(capabilities: schema.ClientCapabilities | None) -> bool:
     return (capabilities.field_meta or {}).get('terminal-auth') is True
 
 
-def _is_approval_handler(capability: AbstractCapability[None]) -> bool:
-    """Whether `capability` handles held approvals in-process instead of letting them reach the ACP client."""
-    if isinstance(capability, ApprovalHandler):
-        return True
-    return isinstance(capability, WrapperCapability) and _is_approval_handler(capability.wrapped)
-
-
 def _as_capability(capability: AgentCapability[None]) -> AbstractCapability[None]:
     return DynamicCapability[None](capability) if callable(capability) else capability
 
@@ -299,10 +291,9 @@ async def _open_session_agent(
     stack = AsyncExitStack()
     try:
         await loader.load_all(exclude=('ask_user',))
-        # Drop any plugin ApprovalHandler (such as `web`'s) so held writes/commands always reach the ACP client.
-        plugin_capabilities = [
-            cap for cap in loader.run_capabilities() if callable(cap) or not _is_approval_handler(cap)
-        ]
+        # Drop plugin ApprovalHandler and AskUser capabilities (such as `web`'s) so held writes/commands
+        # reach the ACP client and `ask_user_question` cannot hang without a terminal or browser.
+        plugin_capabilities = without_interactive_handlers(loader.run_capabilities())
         expanded = await models.expand(model_name) if model_name is not None else []
         selected_model = expanded[0] if expanded else model_name
         bound: list[AgentCapability[None]] = [

@@ -4726,7 +4726,10 @@ What applies under `pax acp`:
 
 What does not apply under `pax acp`:
 
-- `ask_user` (skipped before loading)
+- `ask_user` (skipped before loading), plus any plugin `ApprovalHandler` or `AskUser` capability
+  (such as `web`'s, including wrapped, combined, or per-run callable capabilities), which are stripped
+  so held writes and commands always reach the ACP client and `ask_user_question` cannot hang without
+  a terminal or browser
 - `get_commands()`, `render()`, `get_status_segments()`, `get_spinners()`, `get_side_panels()`,
   and `configure()`
 - Shell-owned moments (`on_turn_start`, `on_turn_end`, `on_conversation_changed`,
