@@ -223,8 +223,9 @@ class Venue(TypedDict):
 
 **Asymmetric serialization aliases**: a field with `serialization_alias`, a differing
 `validation_alias`, a serialization-only `alias_generator`, or `validate_by_alias=False`
-serializes under a key validation ignores. Keep `validate_by_alias` enabled and include the
-serialization alias in `validation_alias` via `AliasChoices`:
+serializes under a key validation ignores. Keep `validate_by_alias` enabled and add the
+serialization alias to `validation_alias` with `AliasChoices`, alongside the names the field
+already validates by:
 
 ```python
 from pydantic import AliasChoices, BaseModel, Field
@@ -335,9 +336,11 @@ When `model_options` allows retries (`max_number_of_attempts > 1`) and a model e
 durable timer for that duration instead of using the policy's backoff. The wait is capped at
 `max_retry_interval` (or, if unset, the greater of the policy's backoff for that attempt and one
 minute). Once the policy allows no more attempts (by count or `retry_timeout`), the orchestration
-raises `TaskFailedError` with the model error's type, message, and cause. Set
-`model_settings={'max_retries': 0}` on the agent so the provider SDK does not also retry inside the
-activity.
+raises `TaskFailedError` with the model error's type, message, and cause. Because the activity
+completes with the wait, orchestration history shows a completed activity (and a timer for waited
+retries) rather than a failed attempt, and the final `TaskFailedError` does not include properties
+from a worker's `exception_properties_provider`. Set `model_settings={'max_retries': 0}` on the
+agent so the provider SDK does not also retry inside the activity.
 
 `resolve_tool_options(operation_id, tool, tool_name)` sets a policy per tool: return a `RetryPolicy`,
 `None` to keep `tool_options`, or `False` to run a function tool inline in the orchestrator. A function
@@ -354,11 +357,11 @@ the same tool wins over it.
 In addition to the retry and inline-tool options in [Retries and inline tools](#retries-and-inline-tools),
 `AzureDurableTaskDurability` accepts:
 
-| Parameter | Default | Description |
-|---|---|---|
-| `name` | `None` | Stable prefix for generated activity names. Defaults to the agent's `name`. |
-| `models` | `None` | Extra models keyed by model ID for `agent.run(model=...)`. |
-| `event_stream_handler` | `None` | Handler for agent stream events, run as activities. |
+| Parameter | Description |
+|---|---|
+| `name` | Stable prefix for generated activity names. Defaults to the agent's `name`. |
+| `models` | Extra models keyed by model ID for `agent.run(model=...)`. |
+| `event_stream_handler` | Handler for agent stream events, run as activities. |
 
 ## API reference
 
