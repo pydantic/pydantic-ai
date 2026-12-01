@@ -7,14 +7,17 @@ module keeps a shim package at its old path, and a renamed class keeps a module-
 working but get different behavior, `warn_argument_ignored` an argument that is still
 accepted but no longer does anything, `warn_argument_renamed` an argument still accepted
 under its old name, `warn_callable_renamed` a method still callable under its old name, and
-`renamed_duration_limit` a `resource_limits` dict still using the `max_duration_secs` key.
+`renamed_duration_limit` a `resource_limits` dict still using the `max_duration_secs` key, and
+`positional_args_deprecated` a constructor that went keyword-only but still takes its old positional calls.
 """
 
 from __future__ import annotations
 
+import functools
 import warnings
+from collections.abc import Callable
 from copy import copy
-from typing import Literal, TypeVar
+from typing import Any, Literal, TypeVar
 
 from typing_extensions import TypedDict
 
@@ -177,3 +180,74 @@ def renamed_duration_limit(
     renamed = copy(limits)
     renamed['max_duration_seconds'] = renamed.pop('max_duration_secs')
     return renamed
+
+
+_ClassT = TypeVar('_ClassT', bound=type)
+
+
+def positional_args_deprecated(*old_order: str) -> Callable[[_ClassT], _ClassT]:
+    """Keep accepting a dataclass's old positional arguments until 1.0, with a `HarnessDeprecationWarning`.
+
+    For a class whose constructor went keyword-only except for its subject. Apply it above `@dataclass`,
+    passing every parameter the constructor took positionally before, in that order. Write the order out
+    rather than deriving it, because the fields behind the `KW_ONLY` marker are free to move. A call that
+    passes more positional arguments than the constructor now takes gets each extra one forwarded by
+    keyword to the parameter that held its slot, with one warning per call. Type checkers still see the
+    keyword-only signature `@dataclass` generates; this only keeps the old runtime calls working.
+
+    The wrapper adds a frame to every construction, so a warning `__post_init__` raises needs one more
+    `stacklevel` to reach the caller.
+
+    A name in `old_order` the constructor no longer takes stays in the list: a positional argument in its
+    slot then raises `TypeError` instead of silently landing in the next field.
+    """
+
+    def decorate(cls: _ClassT) -> _ClassT:
+        init = cls.__init__
+        code = init.__code__
+        # The parameters after `self`: the positional ones come first, then the keyword-only ones.
+        kept: tuple[str, ...] = code.co_varnames[1 : code.co_argcount]
+        accepted = frozenset(code.co_varnames[1 : code.co_argcount + code.co_kwonlyargcount])
+        if old_order[: len(kept)] != kept:  # pragma: no cover
+            raise TypeError(f'`{cls.__name__}` takes {kept} positionally, which `old_order` must start with.')
+
+        @functools.wraps(init)
+        def __init__(self: object, *args: Any, **kwargs: Any) -> None:
+            if len(kept) < len(args) <= len(old_order):
+                names = old_order[len(kept) : len(args)]
+                _check_moved_arguments(cls.__name__, names, kept, accepted, kwargs)
+                _warn_positional_arguments(cls.__name__, names)
+                kwargs.update(zip(names, args[len(kept) :]))
+                args = args[: len(kept)]
+            init(self, *args, **kwargs)
+
+        setattr(cls, '__init__', __init__)
+        return cls
+
+    return decorate
+
+
+def _check_moved_arguments(
+    owner: str, names: tuple[str, ...], kept: tuple[str, ...], accepted: frozenset[str], kwargs: dict[str, Any]
+) -> None:
+    """Raise the `TypeError` a call would get if the positional arguments for `names` were passed by keyword."""
+    for name in names:
+        if name not in accepted:  # pragma: no cover -- reached once #12997 removes a field from a positional slot
+            other_than = f' other than {", ".join(f"`{p}`" for p in kept)}' if kept else ''
+            raise TypeError(
+                f'{owner}() got a positional argument for `{name}`, which it no longer takes. '
+                f'Pass every argument{other_than} by keyword.'
+            )
+        if name in kwargs:
+            raise TypeError(f"{owner}() got multiple values for argument '{name}'")
+
+
+def _warn_positional_arguments(owner: str, names: tuple[str, ...]) -> None:
+    listed = ', '.join(f'`{name}`' for name in names)
+    warnings.warn(
+        f'Passing {listed} positionally to `{owner}` is deprecated; '
+        f'pass {"it" if len(names) == 1 else "them"} by keyword. '
+        'Positional arguments will stop working in 1.0.',
+        category=HarnessDeprecationWarning,
+        stacklevel=3,
+    )

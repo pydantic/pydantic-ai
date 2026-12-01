@@ -13,7 +13,7 @@ from pydantic_ai.native_tools import AbstractNativeTool
 from pydantic_ai.tools import AgentDepsT, Tool
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._durable import RetryRequest, retry_as_result
-from pydantic_ai_harness._warn import warn_argument_renamed
+from pydantic_ai_harness._warn import positional_args_deprecated, warn_argument_renamed
 from pydantic_ai_harness._web_search import native_web_search
 from pydantic_ai_harness.exa._toolset import (
     EXA_DEFAULT_MAX_RESULTS,
@@ -41,6 +41,17 @@ _DEEP_INSTRUCTIONS_SUFFIX = (
 )
 
 
+@positional_args_deprecated(
+    'max_results',
+    'max_text_chars',
+    'text_summary',
+    'include_deep_search',
+    'include_domains',
+    'exclude_domains',
+    'guidance',
+    'client',
+    'native',
+)
 @dataclass
 class ExaSearch(AbstractCapability[AgentDepsT]):
     """Web research for agents, backed by the [Exa](https://exa.ai) search API.
@@ -67,6 +78,7 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
     request again.
     """
 
+    _: KW_ONLY
     max_results: int = EXA_DEFAULT_MAX_RESULTS
     """Number of results `web_search` returns per query (1 to 100, the Exa API range)."""
 
@@ -142,7 +154,6 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
     options and no `get_page`, pass `WebSearch(local=ExaSearch().web_search_tool())`.
     """
 
-    _: KW_ONLY
     id: str | None = 'exa_search'
     """Stable identity for durable execution, which records each Exa request under it."""
 
@@ -154,7 +165,7 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
         if self.num_results is not None:
             if self.max_results != EXA_DEFAULT_MAX_RESULTS:
                 raise TypeError('Pass `max_results` only: `num_results` is its deprecated name.')
-            warn_argument_renamed('ExaSearch', 'num_results', 'max_results', stacklevel=4)
+            warn_argument_renamed('ExaSearch', 'num_results', 'max_results', stacklevel=5)
             self.max_results, self.num_results = self.num_results, None
         if not 1 <= self.max_results <= EXA_MAX_NUM_RESULTS:
             raise ValueError(f'max_results must be between 1 and {EXA_MAX_NUM_RESULTS}, got {self.max_results}')

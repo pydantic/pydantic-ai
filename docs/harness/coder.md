@@ -359,6 +359,8 @@ Provider-specific cache settings, such as `anthropic_cache`, take precedence ove
 
 ## Upgrading
 
+Harness capability constructors take only their subject positionally; pass every other argument by keyword. Until 1.0, a call that passes the others positionally still works and emits a `HarnessDeprecationWarning`.
+
 `json-repair` moved from the base install to the `coder` and `repair-tool-arguments` extras. If you install plain `pydantic-ai-harness`, importing `Coder` or `coder_agent` raises an `ImportError`: install `pydantic-ai-harness[coder]`, or add `coder` to the extras you already use. If you use `RepairToolArguments` on its own, install `pydantic-ai-harness[repair-tool-arguments]`.
 
 Pillow is now in the `coder` extra too, because `Coder` downscales the images `read_file` returns. After an upgrade of `pydantic-ai-harness` alone that does not re-resolve its extras, constructing `Coder` or loading `coder_agent` raises an `ImportError`: reinstall `pydantic-ai-harness[coder]`, install `pillow`, or pass `Coder(max_image_side=None)` to keep full-size images.

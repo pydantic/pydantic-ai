@@ -37,6 +37,7 @@ from pydantic_ai_harness._line_slice import MAX_READ_CHARS, MAX_READ_LINES, Read
 from pydantic_ai_harness._models import is_request_response_model
 from pydantic_ai_harness._typeguards import is_mapping, is_object_list, is_object_list_or_tuple
 from pydantic_ai_harness._usage import reserved_usage_limits
+from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness._work_log_kinds import WORK_LOG_READ_KIND, WORK_LOG_SEARCH_KIND
 from pydantic_ai_harness._workspace import METADATA_DIR, raise_tool_failure
 from pydantic_ai_harness.file_system import READ_FILE_KIND
@@ -136,6 +137,17 @@ class _Unit:
     suffix: str
 
 
+@positional_args_deprecated(
+    'bands',
+    'per_tool',
+    'tool_filter',
+    'over_tokens',
+    'tokenizer',
+    'store',
+    'strip_ansi',
+    'summary_prompt',
+    'serializer',
+)
 @dataclass
 class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     """Reduce oversized tool returns when they are produced, persisting the reduction.
@@ -189,6 +201,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    _: KW_ONLY
     bands: Sequence[Band] = field(default_factory=_default_bands)
     """Ordered size bands. The first band whose `over` threshold is met wins."""
 
@@ -227,7 +240,6 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     serialized text is only model-visible once a band triggers."""
 
     # Override the inherited default ID because durable-operation recovery needs a stable identity.
-    _: KW_ONLY
     id: str | None = 'tool_output_limits'
 
     _store: OverflowStore | WorkspaceOverflowStore = field(init=False, repr=False)
