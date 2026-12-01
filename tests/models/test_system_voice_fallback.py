@@ -54,7 +54,7 @@ from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.profiles import ModelProfile, merge_profile
 from pydantic_ai.settings import FramingAnnouncement
 
 from .._inline_snapshot import snapshot
@@ -891,3 +891,19 @@ Today's on-call engineer is Bob.
     )
     assert sent == [{**message, 'content': message['content'].replace(old, new)} for message in default]
     assert sent != default
+
+
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+def test_user_lookalike_note_wording_survives_the_openrouter_profile_merge():
+    """The key reaches the model's resolved profile next to everything OpenRouter's profile for Claude sets."""
+    provider = OpenRouterProvider(api_key='test')
+    default = OpenRouterModel('anthropic/claude-sonnet-4.6', provider=provider).profile
+    model = OpenRouterModel(
+        'anthropic/claude-sonnet-4.6',
+        provider=provider,
+        profile=ModelProfile(user_lookalike_note_wording='pasted_content'),
+    )
+
+    assert 'user_lookalike_note_wording' not in default
+    assert model.profile.get('user_lookalike_note_wording') == 'pasted_content'
+    assert model.profile == merge_profile(default, ModelProfile(user_lookalike_note_wording='pasted_content'))
