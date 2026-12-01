@@ -466,7 +466,7 @@ class GoogleInteractionsModel(Model[Client]):
         timeout = settings.get('timeout')
         http_client = self.client.aio.interactions.sdk_configuration.async_client
         # google-genai 2.x builds a request that sets no timeout with legacy HTTPX's `USE_CLIENT_DEFAULT`, which an
-        # HTTPX2 client rejects. Send the HTTPX2 client's own timeout instead, as
+        # HTTPX2 client rejects. Send the HTTPX2 client's read timeout, or the default, to every phase instead, as
         # `BaseGoogleProvider._build_http_options` pins it for an `http_client`.
         # TODO: remove once the `google` extra requires `google-genai>=3` (https://github.com/pydantic/pydantic-ai/issues/12732).
         if (

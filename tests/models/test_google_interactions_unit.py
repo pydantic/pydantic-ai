@@ -219,6 +219,7 @@ async def test_no_server_timeout_without_a_client_timeout(allow_model_requests: 
     ('client_timeout', 'http_options_timeout_ms', 'settings_timeout', 'expected'),
     [
         pytest.param(30, None, None, 30, id='client-timeout'),
+        pytest.param(httpx2.Timeout(600, connect=5), None, None, 600, id='per-phase-client-timeout'),
         pytest.param(None, None, None, DEFAULT_HTTP_TIMEOUT, id='no-client-timeout'),
         pytest.param(30, 60_000, None, 60, id='http-options-timeout'),
         pytest.param(30, None, 45, 45, id='settings-timeout'),
@@ -228,15 +229,16 @@ async def test_caller_built_client_sends_numeric_timeouts(
     allow_model_requests: None,
     mock_google: MockGoogle,
     stream: bool,
-    client_timeout: float | None,
+    client_timeout: float | httpx2.Timeout | None,
     http_options_timeout_ms: int | None,
     settings_timeout: float | None,
     expected: float,
 ):
     """A request through a caller's `Client` on an HTTPX2 client carries its timeout as numbers.
 
-    That is the `ModelSettings` or `HttpOptions` timeout when one is set, else the HTTPX2 client's own. With none set,
-    google-genai 2.x would build the request with legacy HTTPX's `USE_CLIENT_DEFAULT`, which an HTTPX2 client rejects.
+    That is the `ModelSettings` or `HttpOptions` timeout when one is set, else the HTTPX2 client's read timeout, or the
+    default, in every phase. With none set, google-genai 2.x would build the request with legacy HTTPX's
+    `USE_CLIENT_DEFAULT`, which an HTTPX2 client rejects.
     Not recorded: the claim is about the request's timeout extension.
     """
     timeouts: list[object] = []
