@@ -3,8 +3,8 @@ name: Pax web
 on:
   workflow_call:
     inputs:
-      npm-cache:
-        description: Whether the web UI build may restore npm downloads. Pass `false` when a caller publishes this build.
+      use-caches:
+        description: Whether the build and the tests may use the npm and uv caches. Pass `false` when a caller publishes this build.
         type: string
         default: "true"
 
@@ -32,7 +32,7 @@ jobs:
       # refreshes only after a web UI change merges (`clai2-web-bundle.yml`).
       - uses: ./.github/actions/build-clai2-web-ui
         with:
-          npm-cache: ${{ inputs.npm-cache }}
+          npm-cache: ${{ inputs.use-caches }}
 
       # Two pull requests that each commit a rebuilt minified bundle conflict on it even when their
       # sources merge cleanly, which kept ejecting them from the merge queue (#11554). So a pull
@@ -76,7 +76,7 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: '3.13'
-          enable-cache: true
+          enable-cache: ${{ inputs.use-caches }}
           cache-suffix: clai2-web
 
       - name: Build and validate wheel and source distribution assets

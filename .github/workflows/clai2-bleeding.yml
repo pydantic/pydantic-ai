@@ -41,7 +41,7 @@ jobs:
     uses: ./.github/workflows/clai2-web.yml
     with:
       # `publish` ships this build.
-      npm-cache: "false"
+      use-caches: "false"
 
   publish:
     name: publish clai2-bleeding

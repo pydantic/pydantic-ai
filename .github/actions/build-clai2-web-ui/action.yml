@@ -20,6 +20,8 @@ runs:
       with:
         node-version-file: src/pydantic_ai_pax/web-ui/.nvmrc
         cache: ${{ inputs.npm-cache == 'true' && 'npm' || '' }}
+        # Without `cache`, setup-node would still cache npm for a `package.json` that names it as its package manager.
+        package-manager-cache: "false"
         cache-dependency-path: src/pydantic_ai_pax/web-ui/package-lock.json
 
     - name: Install web UI dependencies
