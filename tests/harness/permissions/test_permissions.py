@@ -1680,6 +1680,21 @@ class TestProtectedCommandWords:
         commands = ['cat a' + '*' * 65 + 'a > out', 'cat a' + '*' * 64 + 'a > out']
         assert await _held(*map(_command, commands)) == commands[:1]
 
+    async def test_a_command_with_many_wildcard_words_counts_as_protected_quickly(self) -> None:
+        many = ' '.join(f'a{i}*b' for i in range(65))
+        few = ' '.join(f'a{i}*b' for i in range(64))
+        commands = [f'cat {many} > out', f'cat {few} > out']
+        assert await _held(*map(_command, commands)) == commands[:1]
+
+    async def test_a_protected_root_covers_what_is_in_it(self) -> None:
+        calls = [('write_file', {'path': '/repo/settings.json', 'content': 'x'}), _command('touch /repo/x')]
+        assert await _held(*calls, paths=['/']) == ['/repo/settings.json', 'touch /repo/x']
+
+    async def test_a_protected_windows_root_covers_what_is_in_it(self) -> None:
+        command = 'Set-Content C:\\Repo\\x y'
+        for root in ('C:\\', 'C:/'):
+            assert await _held(_command(command), workspace=_WindowsRepo(), paths=[root]) == [command]
+
     async def test_a_powershell_parameter_value_after_a_colon(self) -> None:
         commands = ['Set-Content -Path:.pax\\settings.json -Value:x', 'Set-Content -Path:notes.txt -Value:x']
         assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:1]

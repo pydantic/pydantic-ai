@@ -27,7 +27,7 @@ from pydantic_ai.tools import (
 from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
 from pydantic_ai_harness.file_system._tool_kinds import CREATE_DIRECTORY_KIND, EDIT_FILE_KIND, WRITE_FILE_KIND
-from pydantic_ai_harness.permissions._protected import command_locations, matches, write_locations
+from pydantic_ai_harness.permissions._protected import command_locations, matches_any, write_locations
 from pydantic_ai_harness.permissions._rules import (
     COMMAND_LIMIT,
     PermissionRule,
@@ -453,7 +453,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
                 return True
             locations = found
         pattern = action == 'command'
-        return any(matches(location, self.protected_paths, posix=posix, pattern=pattern) for location in locations)
+        return matches_any(locations, self.protected_paths, posix=posix, pattern=pattern)
 
     def _mode_asks(
         self,

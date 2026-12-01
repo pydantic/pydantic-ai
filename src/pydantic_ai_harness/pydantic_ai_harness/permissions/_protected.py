@@ -83,6 +83,9 @@ _LENGTH_LIMIT = 4096
 _WILDCARD_LIMIT = 64
 """A word with more wildcards isn't globbed, since each one multiplies the states compared: it counts as protected."""
 
+_PATTERN_LIMIT = 64
+"""How many words of a command may hold a wildcard to be globbed, each costing a walk per glob: more count as protected."""
+
 _BRACE_LIMIT = 64
 """How many words a word's brace expansion is followed to; a word expanding to more counts as protected."""
 
@@ -97,6 +100,17 @@ class _Char(NamedTuple):
     star: bool = False
     dot: bool = True
     """Whether this part may stand for a `.` that starts a name, which a shell's pattern matches only explicitly."""
+
+
+def matches_any(locations: Sequence[str], globs: Sequence[str], *, posix: bool, pattern: bool = False) -> bool:
+    """Whether `matches` holds for one of `locations`; with `pattern`, also when more than `_PATTERN_LIMIT` hold a wildcard.
+
+    A command's words are up to its length limit in number, so those with wildcards, which cost a walk per glob, are
+    bounded: past the limit the command isn't checked, and counts as protected.
+    """
+    if pattern and sum(any(char in location for char in '*?[(') for location in locations) > _PATTERN_LIMIT:
+        return True
+    return any(matches(location, globs, posix=posix, pattern=pattern) for location in locations)
 
 
 def matches(location: str, globs: Sequence[str], *, posix: bool, pattern: bool = False) -> bool:
@@ -121,7 +135,7 @@ def matches(location: str, globs: Sequence[str], *, posix: bool, pattern: bool =
     return any(
         _matches_glob(location, wildcards, form)
         for glob in folded
-        for form in (glob, f'{glob}/*', f'*/{glob}', f'*/{glob}/*')
+        for form in (glob, f'{glob.rstrip("/")}/*', f'*/{glob}', f'*/{glob}/*')
     )
 
 
