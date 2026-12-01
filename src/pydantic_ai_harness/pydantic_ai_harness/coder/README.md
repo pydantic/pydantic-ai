@@ -41,8 +41,6 @@ pip install "pydantic-ai-harness[coder]"
 ```
 
 The extra installs `ripgrep==14.1.0` except on Android, where `rg` must be supplied separately on `PATH`.
-
-For remote workspaces, use the file tools (`grep`, `list_files`, `read_file`) instead of sending whole files through shell `cat`. The Coder extra installs `rg` on the agent host, not in a remote image, so install `rg` and `git` in the sandbox image for fast search. For large or generated trees, run `rg -n 'pattern' path` or `rg --files` through Shell and cap its output. In a workspace without `rg`, `grep` and `list_files` fall back, after an initial `rg` probe, to one git/grep/find command in command-capable POSIX workspaces and to bounded file walks on filesystem-only backends. With git available, the POSIX fallback honors nested `.gitignore` in repositories and search-root `.ignore`, but not nested `.ignore`; without git, it cannot apply ignore files. rg-specific regex features require `rg`. Searches report output and result caps rather than presenting partial results as complete.
 Add a provider extra such as `[coder,anthropic]` when needed.
 `Coder` works in the run's [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/). Here that is the current directory on your machine:
 
@@ -82,6 +80,12 @@ uvx pydantic-ai-pax --agent pydantic_ai_harness.coder:coder_agent -m anthropic:c
 
 For a coding agent rather than this export, plain `uvx pydantic-ai-pax` builds its own `Coder` with Pax's plugins.
 
+### Search in a sandbox
+
+The Coder extra installs `rg` on the agent host, not in a sandbox image, so install `rg` and `git` in the image for fast search. Prefer the file tools (`grep`, `list_files`, `read_file`) to sending whole files through shell `cat`.
+
+In a workspace without `rg`, `grep` and `list_files` fall back to `git`, `grep`, and `find` where the workspace can run commands, and to a bounded file walk on filesystem-only workspaces. The fallback applies `.gitignore` only when `git` is available, and doesn't support rg-specific regex features. Searches report when output was capped rather than presenting partial results as complete.
+
 ### The command environment
 
 Commands in a `LocalWorkspace` get your `PATH`, `HOME`, `LANG`, `LC_ALL` and `LC_CTYPE`, so they find your tools and their configuration and use your locale, and nothing else from your environment. `python`, `pytest` and other tools resolve through that `PATH`, so when you start the agent with `uv run` they come from the agent project's virtualenv, not necessarily the workspace's; pass `LocalWorkspace('.', env={'PATH': ...})` to point commands at the workspace's own interpreter. Pass only what they need with `env=`:
@@ -117,6 +121,8 @@ result = agent.run_sync('Document the new flag in the README.', message_history=
 
 Message history can't move a `LocalWorkspace` to another directory.
 
+When you keep `result.workspace` after a run on a sandbox backend that has `aclose()`, call `await result.workspace.backend.aclose()` when you're done with it to release its client session. This closes the client, not necessarily the sandbox; use the provider's deletion API for sandboxes you own.
+
 To hand the work to another agent, or start a fresh conversation in the same files, pass the workspace itself:
 
 ```python {names="defined"}
@@ -149,7 +155,7 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
    for repository instructions: the instruction file of each directory (`AGENTS.md`, else `CLAUDE.md`) from the repository root down to the working directory
    at run start, and those in subdirectories when the agent first reads, lists, writes or edits something under them. A
    subdirectory file that would take the conversation past `RepoContext`'s default budget of 32,000 characters of inlined
-   instructions is surfaced as a pointer instead.
+   instructions is replaced by a pointer to the file.
    Pass your own `RepoContext` as `repo_context=` to use it in this one's place, or `repo_context=False` to leave
    it out when the agent already binds its own `RepoContext`, so the
    instruction files are not loaded twice.
@@ -157,7 +163,7 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
    sub-task to a fresh run of itself (see below). Pass `sub_agents=False` to leave it out.
    Pass `agent_folders=` (same values as `SubAgents`) to also load disk-defined agents; it defaults to `None`.
 
-Then the plumbing, which the agent never calls directly:
+Then capabilities that shape the run without adding tools:
 
 6. [`ClearToolResults`](https://pydantic.dev/docs/ai/harness/compaction/)`(max_fraction=0.7)`.
 7. A private [`ToolOutputLimits`](https://pydantic.dev/docs/ai/harness/tool-output-limits/) specialization that truncates any tool result over 64,000 characters
@@ -204,7 +210,7 @@ these rules. Coder does not include planning or the `run_command` family.
 With `sub_agents=True` (the default), `Coder` adds [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/)`(include_self=True, agent_folders=None)`,
 which gives the agent `delegate_task` and one delegate, `self`: a fresh run of the same agent `Coder` is bound
 to. The delegate starts without this conversation, so the agent passes it everything it needs, and it has
-everything the agent has -- the same model, workspace, instructions, and capabilities, including an approval
+everything the agent has: the same model, workspace, instructions, and capabilities, including an approval
 gate, guardrail, or audit hook bound next to `Coder`, so those see the commands a delegate runs too. A
 delegate can delegate in turn, up to three levels counting the top-level run (`SubAgents.max_depth`).
 
@@ -279,9 +285,7 @@ whose profile sets a flag for the behavior it corrects:
 - `ignores_stated_runtime_constraints`: when a task constrains where or how its code will run, such as a restricted
   interpreter or a specific Python version, the agent finds out what's allowed before writing code.
 
-The evidence for them is weak: on Harness-Bench SWE81 with GPT-6.2 Sol at `'max'`, one run each, `Coder` scored 53.2
-with the three sentences against 51.0 without them (measured with the classify sentence in place of the shared misread
-check; both are sent here), within that benchmark's single-run noise of about 5.6 points. Like the rule against
+Like the rule against
 unrequested delegation (see [Sub-agents](#sub-agents)), each is its own instruction block that follows the model
 handling each request: after a fallback with the
 [`ModelFallback`](https://pydantic.dev/docs/ai/capabilities/model-fallback/) capability, or a later run on another
@@ -361,42 +365,17 @@ Provider-specific cache settings, such as `anthropic_cache`, take precedence ove
 
 ## Upgrading
 
-`json-repair` moved from the base install to the `coder` and `repair-tool-arguments` extras. If you install plain `pydantic-ai-harness`, importing `Coder` or `coder_agent` raises an `ImportError`: install `pydantic-ai-harness[coder]`, or add `coder` to the extras you already use. If you use `RepairToolArguments` on its own, install `pydantic-ai-harness[repair-tool-arguments]`.
+Recent releases changed these `Coder` defaults. Removed arguments still emit a `HarnessDeprecationWarning` naming the fix, and are ignored. Migration notes for other capabilities are in the release notes.
 
-Pillow is now in the `coder` extra too, because `Coder` downscales the images `read_file` returns. After an upgrade of `pydantic-ai-harness` alone that does not re-resolve its extras, constructing `Coder` or loading `coder_agent` raises an `ImportError`: reinstall `pydantic-ai-harness[coder]`, install `pillow`, or pass `Coder(max_image_side=None)` to keep full-size images.
-
-`Coder` now loads the repository's instruction files from the repository root (the nearest directory with a `.git` entry) down to the working directory at run start, one per directory with `AGENTS.md` ahead of `CLAUDE.md`, and inlines a subdirectory's instruction file the first time the agent reads, lists, writes or edits something under it, up to 32,000 characters per conversation. Its bundled `RepoContext` is now `RepoContext(walk_up='repo_root')`. This adds workspace `exists` and `stat` calls at run start, so Temporal and DBOS runs started before the upgrade no longer replay: let them finish or version the deployment first. To get close to the old behavior, pass `Coder(repo_context=RepoContext(filenames=('CLAUDE.md', 'AGENTS.md'), nested_traversal=False))`. It only approximates it: a directory holding both files now loads only `CLAUDE.md`, where it used to load both.
-
-`Coder`'s instructions name the working directory in one line (The working directory is `/repo`.), from [`AnnounceWorkingDirectory`](../announce_working_directory/), in place of the line that also said where commands start and which paths the file tools accept. It is there with `repo_context=False` too, so a lazily created sandbox is now created before the first request (outside durable execution; durable runs already did this).
-
-`Coder`'s default instructions no longer ask for self-contained deliverables checked from a clean directory, or for a solution that uses every field of the provided data. Bind `BenchmarkInstructions()` next to `Coder` to keep them (see [Benchmarking](#benchmarking)).
-
-`Coder` now turns on prompt caching; pass `caching=False` or set `cache` yourself to keep the old behavior (see [Prompt caching](#prompt-caching)).
-
-`Coder` now turns off strict mode for its own tools; pass `strict=None` to keep the provider's default (see [Strict tool schemas](#strict-tool-schemas)).
-
-This release makes the workspace the single place that decides where an agent works. Removed arguments are still accepted, emit a `HarnessDeprecationWarning` naming the fix, and are ignored.
-
-- **Attach a workspace.** `Coder`, `FileSystem`, `Shell`, `RepoContext`, and `Macroscope` fail at run start without one, as do `Skills`, `PydanticAIDocs` (with a local checkout), and `ToolOutputLimits` (when it can spill) unless given their own `workspace=` or store. Add `LocalWorkspace('.')` to the agent's capabilities, as in [Usage](#usage).
-- **Set the directory on the workspace.** `Coder('dir')`, `Shell(cwd=)`, `FileSystem(cwd=)`, `Macroscope(cwd=)`, and `RepoContext(workspace_dir=)` are ignored; use `LocalWorkspace('./dir')`.
-- **Pass the command environment.** Commands used to inherit your whole environment (`Coder` removed LLM API keys from it). Now they get only your `PATH`, `HOME`, `LANG`, `LC_ALL` and `LC_CTYPE`, plus the workspace's `env` and `Shell(env=)`. Pass what they need, such as an SSH agent socket, a `gh` token or proxy settings, with `LocalWorkspace('.', env={...})` (see [The command environment](#the-command-environment)).
-- **`denied_env_patterns` does not filter `LocalWorkspace(env=)`.** It only drops names from `Shell(env=)`, so don't pass all of `os.environ` to the workspace.
-- **`FileSystem(root_dir=)`** defaults to the working directory and resolves relative values from it. It must contain the working directory, symlinks that lead outside it are refused, and `root_dir='/'` turns the checks off.
-- **Harness files moved into the working directory.** Tool-output spills and Shell background-job files are under `.pydantic-ai-harness/` (git-ignored) instead of `$TMPDIR`. Spills in `.pydantic-ai-harness/tool-output/` are never pruned; delete the directory when you no longer need them. `ToolOutputLimits(store=LocalFileOverflowStore())` keeps spills in a temp directory on this machine, without a workspace.
-- **Background commands outlive the run.** `start_command` jobs are no longer killed when the run ends, so a later run in the conversation can check them; stop them with `stop_command` or your own cleanup.
-- **On Windows, attach `WindowsWorkspace('.')`.** `LocalWorkspace` needs a POSIX host. `WindowsWorkspace`, like it, gives the agent unrestricted host access, here through PowerShell. `shell` runs PowerShell there, and stops a job with the `stop.ps1` its result names; `grep` and `list_files` read the files when `rg` is missing. `Shell` does not offer `run_command` there, and `max_file_bytes` needs a POSIX workspace.
-- **Skills** are read from the workspace at run start and loaded as deferred capabilities. [`Skills(workspace=LocalWorkspaceBackend('/app'))`](https://pydantic.dev/docs/ai/harness/skills/) reads them from somewhere else.
-- **[`Researcher`](https://pydantic.dev/docs/ai/harness/researcher/)** spills oversized tool results to the workspace instead of `$TMPDIR`, so it needs one too. A web-only agent can keep the old behaviour with `Researcher(store=LocalFileOverflowStore())`.
-- **Sub-agent definitions** are read from the workspace at run start, and `~/.agents/agents/` is no longer read. [`SubAgents(workspace=LocalWorkspaceBackend('/app'))`](https://pydantic.dev/docs/ai/harness/subagents/) reads them from somewhere else.
-- **[Memory's `FileMemoryStore`](https://pydantic.dev/docs/ai/harness/memory/)** keeps its files in the workspace, and receipts in `.memory-operations.json` replace its SQLite journal. `FileMemoryStore('.', workspace=LocalWorkspaceBackend('/path'))` keeps them on this machine.
-- **Capability Creation** runs only when the workspace is a writable `LocalWorkspace`.
-- **Durable runs in flight.** Adding a workspace changes what a durable run records at its start, so Temporal and DBOS runs started before the change no longer replay. Let them finish or version the deployment first; see the workspace guide's [Durable execution](https://pydantic.dev/docs/ai/core-concepts/workspace/#durable-execution) section.
-
-When retaining `result.workspace` after a run with a provider backend that exposes `aclose()`, finish using it and call `await result.workspace.backend.aclose()` to release its client session. This closes the client, not necessarily the sandbox; follow that provider's deletion API for owned sandboxes.
-
-Sandbox refs identify existing environments; provider-specific cleanup should use an ID-only delete API for refs your application owns (where that provider offers one). Do not create or attach a backend merely to delete a sandbox. Directory upload and preview URLs depend on the provider SDK.
-
-With a remote sandbox such as `ModalSandbox(working_dir='/workspace')`, `Coder` names the working directory and loads repo instructions at run start, which creates the sandbox before the model's first request. A new sandbox creates its `working_dir` for you.
+- **Extras.** `json-repair` and Pillow moved into the `coder` extra. Without `json-repair`, importing `Coder` raises an `ImportError`; without Pillow, constructing `Coder` raises one. Install `pydantic-ai-harness[coder]`, or pass `Coder(max_image_side=None)` to skip Pillow and keep full-size images.
+- **Workspace.** `Coder` fails at run start without a workspace: add `LocalWorkspace('.')`, or `WindowsWorkspace('.')` on Windows, as in [Usage](#usage). `Coder('dir')` is ignored; use `LocalWorkspace('./dir')`.
+- **Command environment.** Commands get only your `PATH`, `HOME`, `LANG`, `LC_ALL` and `LC_CTYPE`, plus the workspace's `env`. Pass what they need with `LocalWorkspace('.', env={...})` (see [The command environment](#the-command-environment)). `denied_env_patterns` doesn't filter `LocalWorkspace(env=)`, so don't pass all of `os.environ` to the workspace.
+- **Repository instructions.** The bundled `RepoContext` is `RepoContext(walk_up='repo_root')`: it loads instruction files from the repository root down to the working directory, and a subdirectory's file the first time the agent works under it. To get close to the old behavior, pass `Coder(repo_context=RepoContext(filenames=('CLAUDE.md', 'AGENTS.md'), nested_traversal=False))`.
+- **Working directory.** The instructions name the working directory through [`AnnounceWorkingDirectory`](../announce_working_directory/), which creates the sandbox before the model's first request.
+- **Benchmark guidance.** Instructions about self-contained deliverables and using every field of the provided data moved to `BenchmarkInstructions()` (see [Benchmarking](#benchmarking)).
+- **Prompt caching** is on; pass `caching=False` or set `cache` yourself to turn it off (see [Prompt caching](#prompt-caching)).
+- **Strict mode** is off for `Coder`'s tools; pass `strict=None` to keep the provider's default (see [Strict tool schemas](#strict-tool-schemas)).
+- **Durable runs in flight.** The workspace and repository-instruction changes alter what a durable run records at its start, so Temporal and DBOS runs started before the upgrade no longer replay. Let them finish or version the deployment first; see the workspace guide's [Durable execution](https://pydantic.dev/docs/ai/core-concepts/workspace/#durable-execution) section.
 
 ## Benchmarking
 

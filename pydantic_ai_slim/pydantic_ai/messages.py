@@ -498,7 +498,9 @@ class VideoUrl(FileUrl):
 
         The choice of supported formats were based on the Bedrock Converse API. Other APIs don't require to use a format.
         """
-        return _video_format_lookup[self.media_type]
+        if format := _video_format_lookup.get(self.media_type):
+            return format
+        raise ValueError(f'Unknown media type: {self.media_type}')
 
 
 @pydantic_dataclass(repr=False, config=pydantic.ConfigDict(validate_by_name=True))
@@ -545,7 +547,9 @@ class AudioUrl(FileUrl):
     @property
     def format(self) -> AudioFormat:
         """The file format of the audio file."""
-        return _audio_format_lookup[self.media_type]
+        if format := _audio_format_lookup.get(self.media_type):
+            return format
+        raise ValueError(f'Unknown media type: {self.media_type}')
 
 
 @pydantic_dataclass(repr=False, config=pydantic.ConfigDict(validate_by_name=True))
@@ -591,7 +595,9 @@ class ImageUrl(FileUrl):
 
         The choice of supported formats were based on the Bedrock Converse API. Other APIs don't require to use a format.
         """
-        return _image_format_lookup[self.media_type]
+        if format := _image_format_lookup.get(self.media_type):
+            return format
+        raise ValueError(f'Unknown media type: {self.media_type}')
 
 
 @pydantic_dataclass(repr=False, config=pydantic.ConfigDict(validate_by_name=True))
@@ -1946,8 +1952,11 @@ ToolPartKind: TypeAlias = str
 Set on [`BaseToolCallPart.tool_kind`][pydantic_ai.messages.BaseToolCallPart.tool_kind],
 [`BaseToolReturnPart.tool_kind`][pydantic_ai.messages.BaseToolReturnPart.tool_kind], and
 [`ToolDefinition.tool_kind`][pydantic_ai.tools.ToolDefinition.tool_kind]. A user-defined kind is
-`'{namespace}.{name}'`, as in `'inventory.lookup'`; core's `'tool-search'` and `'capability-load'` are the
-only kinds without a namespace. See [Typed tool parts](../tools-advanced.md#typed-tool-parts).
+`'{namespace}.{name}'`, as in `'inventory.lookup'`; core's `'tool-search'`, `'capability-load'` and `'output'` are
+the only kinds without a namespace. See [Typed tool parts](../tools-advanced.md#typed-tool-parts).
+
+`'output'` marks an output tool's call and return parts, whatever the tool is named; see
+[`is_output_tool_part`][pydantic_ai.output.is_output_tool_part].
 
 A part may carry a kind that isn't defined in the current process, for example when it was recorded
 by a process that imported the defining module. It then stays a base part that keeps its `tool_kind`,
@@ -2409,15 +2418,23 @@ def _make_typed_part_dataclass(cls: _ToolPartClass, kind: str) -> None:
     dataclass(repr=False)(cls)
 
 
+_OUTPUT_TOOL_PART_KIND: Final = 'output'
+"""The [`tool_kind`][pydantic_ai.messages.ToolPartKind] an output tool's call and return parts carry.
+
+It isn't a defined [`ToolKind`][pydantic_ai.messages.ToolKind]: output tools have no fixed shape, and their
+definitions don't declare a `tool_kind`. See [`is_output_tool_part`][pydantic_ai.output.is_output_tool_part].
+"""
+
+
 def parse_tool_kind(value: str) -> ToolPartKind | None:
-    """Return `value` if it's the id of a defined [`ToolKind`][pydantic_ai.messages.ToolKind], else `None`.
+    """Return `value` if it's the id of a defined [`ToolKind`][pydantic_ai.messages.ToolKind] or `'output'`, else `None`.
 
     UI adapters call this at the wire boundary to validate an untrusted client-supplied `tool_kind`
     string before setting it on a part, so an unknown value degrades to `None` rather than asserting a
-    bogus discriminator. A run uses it to refuse a tool with an undefined kind when it collects its
-    tools; a stored [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] with one still loads.
+    bogus discriminator. It's for kinds claimed on parts only: `'output'` marks output tool parts, but a
+    [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] can't declare it, since it isn't a defined `ToolKind`.
     """
-    return value if value in _TOOL_KINDS else None
+    return value if value in _TOOL_KINDS or value == _OUTPUT_TOOL_PART_KIND else None
 
 
 INTERRUPTED_TOOL_RETURN_CONTENT = 'The tool call was interrupted before a result was produced.'
@@ -2756,7 +2773,7 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
         if isinstance(content, str):
             try:
                 content = pydantic_core.from_json(content)
-            except ValueError:
+            except (ValueError, TypeError):  # `TypeError` on a str holding a lone surrogate
                 return None
         if isinstance(content, dict):
             return cast('dict[str, Any]', content)
@@ -4567,12 +4584,14 @@ class BaseToolCallPart(Generic[ArgsT_co]):
         This is just for convenience with models that require dicts as input.
 
         Args:
-            raise_if_invalid: If `True`, a `ValueError` or `AssertionError`
-                caused by malformed or non-object JSON in `args` will be re-raised.  When
+            raise_if_invalid: If `True`, malformed JSON in `args` raises a `ValueError` (as
+                does a str holding a lone surrogate, which isn't valid UTF-8) and non-object
+                JSON an `AssertionError`.  When
                 `False` (the default), such JSON is handled gracefully by
                 returning `{'INVALID_JSON': '<raw args>'}` so that the value
                 can still be sent to a model API (e.g. during a retry flow)
-                without crashing.
+                without crashing. A lone surrogate stays in `<raw args>`, though, so
+                that value still can't be encoded as UTF-8 to send.
         """
         if not self.args:
             return {}
@@ -4584,10 +4603,13 @@ class BaseToolCallPart(Generic[ArgsT_co]):
             if not isinstance(args, dict):
                 raise AssertionError('args should be a dict')
             return cast(dict[str, Any], args)
-        except (ValueError, AssertionError):
-            if raise_if_invalid:
-                raise
-            return {INVALID_JSON_KEY: self.args}
+        except (ValueError, AssertionError, TypeError) as e:
+            if not raise_if_invalid:
+                return {INVALID_JSON_KEY: self.args}
+            if isinstance(e, TypeError):
+                # `from_json` raises `TypeError` on a str holding a lone surrogate, which isn't valid UTF-8.
+                raise ValueError('`args` holds a lone surrogate, which is not valid UTF-8') from e
+            raise
 
     def args_as_json_str(self) -> str:
         """Return the arguments as a JSON string.
@@ -5890,7 +5912,9 @@ class ModelRequestAttempt:
     usage: RequestUsage | None = None
     """The usage the provider reported for the attempt, including its cost where it can be calculated.
 
-    `None` when the usage is unknown, as it is for an attempt that raised before returning a response.
+    Set for an attempt whose response was rejected, and for a streamed attempt that raised after the provider reported
+    usage, like the input tokens it reports on opening the stream. `None` when the usage is unknown, as it is for an
+    attempt that raised before the provider reported any.
     """
 
     kind: Literal['retry', 'fallback'] = 'fallback'
