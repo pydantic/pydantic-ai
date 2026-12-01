@@ -3876,7 +3876,7 @@ async def test_reasoning_effort_not_sent_for_unsupported_model(allow_model_reque
     """`thinking` is silently ignored on models without adjustable reasoning, so `reasoning_effort` stays UNSET."""
     c = completion_message(MistralAssistantMessage(content='hello', role='assistant'))
     mock_client = MockMistralAI(completions=c)
-    m = MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=cast(Mistral, mock_client)))
+    m = MistralModel('mistral-large-2512', provider=MistralProvider(mistral_client=cast(Mistral, mock_client)))
     agent = Agent(m)
 
     result = await agent.run('hello', model_settings=MistralModelSettings(thinking='high'))

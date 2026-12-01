@@ -547,6 +547,15 @@ CASES = [
         absent=('reasoning_effort',),
         match_body=True,
     ),
+    WireCase(
+        id='mistral-large-latest-disable',
+        provider='mistral',
+        model_name='mistral-large-latest',
+        thinking=False,
+        # `mistral-large-latest` aliases Large 4, so it gets Large 4's lowest effort too.
+        present={'reasoning_effort': 'low'},
+        match_body=True,
+    ),
     # OpenAI's API answers any `reasoning_effort` on `gpt-5-search-api` with a 400, so `thinking` sends none. The
     # model still counts as always reasoning, so `temperature`, which it rejects too, stays dropped.
     WireCase(
