@@ -53,6 +53,7 @@ from pydantic_ai_pax.config import SETTING_FIELDS, Settings, resolve_settings
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore, canonical_plugin_declarations
+from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ACPSurface, SessionEndReason, SessionStart
@@ -118,9 +119,11 @@ def _default_models(
     if settings.acp_models == 'all':
         return 'all'
     if settings.acp_models == 'saved':
+        if isinstance(default_model, Model):
+            return None
         saved = store.models()
-        ordered = [default_model, *saved] if isinstance(default_model, str) else saved
-        return tuple(dict.fromkeys(ordered)) or None
+        ordered = (default_model, *saved) if isinstance(default_model, str) else saved
+        return tuple(dict.fromkeys(name for name in ordered if chain_name(name) is None)) or None
     return None
 
 

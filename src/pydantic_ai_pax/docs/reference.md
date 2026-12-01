@@ -4205,7 +4205,9 @@ What it serves:
   `--database`, and `-x` / `--plugin` work as in `pax` too. Model names resolve as in `pax`, including
   plugin-contributed model providers, `/model settings`, `chain:` fallback chains, and `openai-codex:` /
   `github-copilot:` sign-ins saved with `/login`. With `--stock`, `/model settings` and `chain:` fallback
-  chains do not apply, and `pax acp --stock` stops at launch when the model is a chain.
+  chains do not apply, and `pax acp --stock` stops at launch when the model is a chain. The model you
+  launched with stays the session default; by default (`acp.models = saved`) the session also offers
+  your saved non-chain models through ACP's `model` config option.
 - **Each session works in the folder the client opens**: its file and shell tools, and the
   instruction files `repo_context` reads, are that folder's, not the one `pax acp` started in. Agent
   Skills in that folder are too, but those in the folders above it, up to the repository root, still
@@ -4228,11 +4230,12 @@ What it serves:
 - **Policy settings** (read from your user store, configured through `/set`):
   - `acp.approval` (`read-only`, `auto`, `full`; default `read-only`): tool approval policy for ACP sessions.
   - `acp.sub_agents` (default `false`): enables `coder` sub-agent delegation in `pax acp`.
-  - `acp.prompt.image`, `acp.prompt.audio`, `acp.prompt.embedded_context` (all `false` by default):
-    advertise image, audio, or embedded-context prompt block support to the client.
-  - `acp.models` (`none`, `saved`, `all`; default `none`): which models to advertise for client
-    switching (`none` advertises no picker, `saved` advertises your saved models, `all` advertises
-    every known model).
+  - `acp.prompt.image`, `acp.prompt.audio` (both `false` by default), and
+    `acp.prompt.embedded_context` (`true` by default): advertise image, audio, or embedded-context
+    prompt block support to the client.
+  - `acp.models` (`saved`, `all`, `none`; default `saved`): which models to advertise for client
+    switching (`saved` advertises the launch model and your saved non-chain models, `all` advertises
+    every known model, `none` advertises no picker).
   - `acp.connect_client_mcp_servers` (default `false`): connects MCP servers offered by the ACP
     client, starting stdio server commands in the session folder and connecting HTTP/SSE endpoints.
 - **Signing in**: `/login openai-codex`, `/login github-copilot`, `/login PROVIDER@PROFILE`, `/keys`

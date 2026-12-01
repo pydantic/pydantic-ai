@@ -2059,14 +2059,14 @@ def test_acp_settings_round_trip_and_survive_older_builds(tmp_path: Path, monkey
         defaults.acp_prompt_embedded_context,
         defaults.acp_models,
         defaults.acp_connect_client_mcp_servers,
-    ) == ('read-only', False, False, False, False, 'none', False)
+    ) == ('read-only', False, False, False, True, 'saved', False)
 
     store.set('acp.approval', 'auto')
     store.set('acp.sub_agents', True)
     store.set('acp.prompt.image', True)
     store.set('acp.prompt.audio', True)
-    store.set('acp.prompt.embedded_context', True)
-    store.set('acp.models', 'saved')
+    store.set('acp.prompt.embedded_context', False)
+    store.set('acp.models', 'all')
     store.set('acp.connect_client_mcp_servers', True)
 
     reopened = SettingsStore(store.path)
@@ -2079,7 +2079,7 @@ def test_acp_settings_round_trip_and_survive_older_builds(tmp_path: Path, monkey
         loaded.acp_prompt_embedded_context,
         loaded.acp_models,
         loaded.acp_connect_client_mcp_servers,
-    ) == ('auto', True, True, True, True, 'saved', True)
+    ) == ('auto', True, True, True, False, 'all', True)
     saved = reopened.overrides()
     with pytest.raises(ValidationError):
         reopened.set('acp.models', 'invalid')

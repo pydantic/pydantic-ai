@@ -277,14 +277,14 @@ class Settings(BaseModel):
         description='Advertise audio prompt block support in `pax acp` so clients may attach audio.',
     )
     acp_prompt_embedded_context: bool = Field(
-        default=False,
+        default=True,
         description='Advertise embedded context resource support in `pax acp` so clients may inline resource blocks.',
     )
     acp_models: ACPModels = Field(
-        default='none',
+        default='saved',
         description=(
-            'Models `pax acp` advertises for client switching: none advertises no picker, saved advertises your '
-            'saved models, and all advertises every known model.'
+            'Models `pax acp` advertises for client switching: saved advertises the launch model and your saved '
+            'non-chain models, all advertises every known model, and none advertises no picker.'
         ),
     )
     acp_connect_client_mcp_servers: bool = Field(
