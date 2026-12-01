@@ -101,15 +101,16 @@ class _ChatCompletionMessage(chat.ChatCompletionMessage):
     @field_validator('tool_calls', mode='before')
     @classmethod
     def _default_tool_call_type(cls, value: object) -> object:
-        """OpenAI-compatible providers can leave out a tool call's required `type`, which can only be `'function'`.
+        """Read a tool call that carries a `function` but leaves out its required `type` as a function call.
 
-        The SDK doesn't validate the response, so the `model_dump` that feeds this reads the missing `type` as `None`.
+        Some OpenAI-compatible servers leave `type` out. The SDK doesn't validate the response, so the `model_dump` that
+        feeds this reads the missing `type` as `None`.
         """
         if not isinstance(value, list):
             return value
         return [
             {**tool_call, 'type': 'function'}
-            if isinstance(tool_call, dict) and tool_call.get('type') is None
+            if isinstance(tool_call, dict) and tool_call.get('type') is None and 'function' in tool_call
             else tool_call
             for tool_call in cast(list[object], value)
         ]
