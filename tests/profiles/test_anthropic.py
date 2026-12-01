@@ -1014,3 +1014,29 @@ def test_strict_removed_constraint_does_not_warn_for_native_output():
         )
     assert customized.output_object is not None
     assert 'pattern' not in customized.output_object.json_schema['properties']['order_id']
+
+
+@pytest.mark.parametrize(
+    ('properties', 'warns'),
+    [
+        pytest.param({'default': {'type': 'string', 'pattern': '^ORD-[0-9]{6}$'}}, True, id='argument-named-default'),
+        pytest.param({'limit': {'type': 'integer', 'default': 10}}, False, id='default-value'),
+    ],
+)
+def test_strict_removed_constraint_default_key(properties: dict[str, Any], warns: bool):
+    """A `default` value isn't a constraint, but an argument named `default` keeps its constraints checked."""
+    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test'))
+    parameters = ModelRequestParameters(
+        function_tools=[
+            ToolDefinition(
+                name='lookup',
+                description='Look up an order',
+                parameters_json_schema={'type': 'object', 'properties': properties},
+                strict=True,
+            )
+        ]
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        model.customize_request_parameters(parameters)
+    assert any('removed constraint information' in str(w.message) for w in caught) is warns

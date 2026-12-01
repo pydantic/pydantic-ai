@@ -319,6 +319,10 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
         self._client._client = http_client  # pyright: ignore[reportPrivateUsage]
 
 
+_SCHEMA_NAME_MAP_KEYWORDS = frozenset({'properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas'})
+"""JSON Schema keywords whose value maps names to schemas, rather than holding schema keywords itself."""
+
+
 @dataclass(init=False)
 class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
     """Transforms schemas to the subset supported by Anthropic structured outputs.
@@ -348,16 +352,11 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
     """
 
     @staticmethod
-    def _has_removed_schema_information(before: JsonValue, after: JsonValue) -> bool:
+    def _has_removed_schema_information(before: JsonValue, after: JsonValue, *, name_map: bool = False) -> bool:
+        """Whether `after` lost information from `before`; `name_map` marks a map of names to schemas, like `properties`."""
         if isinstance(before, dict):
-            if not isinstance(after, dict):
-                return True
-            # `default` isn't a constraint: it's on nearly every schema field with a default value, and the
-            # SDK moves it into the description, so a lossy `default` shouldn't trigger the warning.
-            return any(
-                key not in after or AnthropicJsonSchemaTransformer._has_removed_schema_information(value, after[key])
-                for key, value in before.items()
-                if key != 'default'
+            return not isinstance(after, dict) or AnthropicJsonSchemaTransformer._has_removed_dict_information(
+                before, after, name_map=name_map
             )
         if isinstance(before, list):
             if not isinstance(after, list) or len(before) > len(after):
@@ -372,6 +371,22 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
         if isinstance(before, str) and isinstance(after, str):
             return before not in after
         return before != after
+
+    @staticmethod
+    def _has_removed_dict_information(
+        before: dict[str, JsonValue], after: dict[str, JsonValue], *, name_map: bool
+    ) -> bool:
+        # `default` isn't a constraint: it's on nearly every schema field with a default value, and the
+        # SDK moves it into the description, so a lossy `default` shouldn't trigger the warning. In a map
+        # of names to schemas, `default` is a property or definition name, and its schema still counts.
+        return any(
+            key not in after
+            or AnthropicJsonSchemaTransformer._has_removed_schema_information(
+                value, after[key], name_map=not name_map and key in _SCHEMA_NAME_MAP_KEYWORDS
+            )
+            for key, value in before.items()
+            if name_map or key != 'default'
+        )
 
     def walk(self) -> JsonSchema:
         schema = super().walk()
