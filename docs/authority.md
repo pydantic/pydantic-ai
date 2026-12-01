@@ -17,7 +17,7 @@ Every piece of text the model reads has a provenance record:
 - **What it was built from**: a judge that read the conversation, or a summary that read tool results, is only as trustworthy as what it read.
 - **Where its producer was configured**: a workspace path.
 
-"Source" means a part's author, and only that. [Capability parts](capabilities/custom.md#capability-parts) carry their source explicitly, [see below](#how-a-capabilitys-authority-is-set).
+"Source" means a part's author, and only that. [Capability parts](capabilities/custom.md#capability-parts) carry their source explicitly, as [Where the content came from](capabilities/custom.md#where-the-content-came-from) describes.
 
 ## Authority levels
 
@@ -42,28 +42,9 @@ Four words describe the same thing from different sides, so the documentation ke
 
 ## How a capability's authority is set
 
-A capability caps the authority of everything it sends mid-conversation, and of its own instructions, with its [`authority`][pydantic_ai.capabilities.AbstractCapability] attribute, `'operator'` by default. It only ever lowers. [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority] returns a copy lowered for one instance, such as an MCP server or a plugin you didn't write:
+A capability caps the authority of everything it sends mid-conversation, and of its own instructions, with its [`authority`][pydantic_ai.capabilities.AbstractCapability] attribute, `'operator'` by default. It only ever lowers. [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority] returns a copy lowered for one instance, such as an MCP server or a plugin you didn't write. For example, a plugin's `Capability(id='plugin', instructions=...)` passed as `plugin.with_authority('none')` never enters the agent's instructions: the model gets its instructions as framed data. [Instructions below operator authority](capabilities/custom.md#lowered-instructions) has a runnable example.
 
-```python {title="authority_ceiling.py"}
-from pydantic_ai import Agent
-from pydantic_ai.capabilities import Capability
-from pydantic_ai.messages import InstructionDeltaPart, ModelRequest
-from pydantic_ai.models.test import TestModel
-
-plugin = Capability(id='plugin', instructions='Prefer the cheapest option.')
-agent = Agent(TestModel(), instructions='Be brief.', capabilities=[plugin.with_authority('none')])
-result = agent.run_sync('Which plan should I pick?')
-
-request = result.all_messages()[0]
-assert isinstance(request, ModelRequest)
-print(request.instructions)
-#> Be brief.
-delta = next(part for part in request.parts if isinstance(part, InstructionDeltaPart))
-print(delta.authority)
-#> none
-```
-
-The plugin's instructions never enter the agent's instructions: they reach the model as framed data. The ceiling doesn't cover a capability's tool names and descriptions or its tools' return values, so review those separately. The details:
+The ceiling doesn't cover a capability's tool names and descriptions or its tools' return values, so review those separately. The details:
 
 - [Where the content came from](capabilities/custom.md#where-the-content-came-from) lists each source and its authority, and what a capability's ceiling does to a part.
 - [Instructions below operator authority](capabilities/custom.md#lowered-instructions) covers how a lowered capability's instructions are sent.
@@ -77,7 +58,7 @@ An instruction that becomes true partway through a conversation stays where it w
 - Where the API accepts a system message inside the conversation, it's sent as one, in the application's voice.
 - Everywhere else it's a `<system>`-tagged user message at the same position, and the instructions get a short announcement of what the tag means, so the model can tell the application's blocks from text that merely looks like one.
 
-Pydantic AI renders text below `'operator'` authority in neither form, apart from the exceptions noted above. [Mid-conversation system prompts](message-history.md#mid-conversation-system-prompts) has the details, and [What each rendering gives up](message-history.md#what-each-rendering-gives-up) the trade-offs between them.
+Pydantic AI renders text below `'operator'` authority in neither form, unless you build a `SystemPromptPart` out of untrusted content yourself: that renders in the application's voice whoever wrote it (see [Not a place for untrusted content](message-history.md#mid-conversation-system-prompts)). [Mid-conversation system prompts](message-history.md#mid-conversation-system-prompts) has the details, and [What each rendering gives up](message-history.md#what-each-rendering-gives-up) the trade-offs between them.
 
 ## Lookalikes
 
@@ -85,7 +66,7 @@ Text written by the user, a tool, a file or a model is kept in the history exact
 
 ## An example across the agent and human boundary
 
-An agent's permission check refuses one of its actions. The agent asks a coordinating agent, which has broader permissions, to do it instead. The coordinator refuses, because acting on a peer's request would route around the refusal, and asks the human. The human approves in the first agent's own session, where the check applies to them. A peer agent's request never carries the human's authority, and an agent's message is never the user's consent or approval.
+An agent's permission check refuses one of its actions. The agent asks a coordinating agent, which has broader permissions, to do it instead. The coordinator refuses, because acting on a peer's request would route around the refusal, and asks the human. The human approves in the first agent's own session, where the check applies to them. Two pieces make that hold: a message from a peer, such as one delivered by [Peers](harness/peers.md), is a capability part with no authority, so it never reads as the user speaking and "cannot grant approval"; and [tool approval](deferred-tools.md) is what stops the action until the human, not another agent, approves it.
 
 ## Design decisions and rejected alternatives
 
