@@ -7010,7 +7010,8 @@ async def test_tool_return_deeply_nested_json_string_stays_string(content: str) 
 def test_tool_return_unparseable_json_string_stays_string(content: str) -> None:
     """A tool return `pydantic_core.from_json` rejects loads as the string, like any other plain-text return.
 
-    A str holding a lone surrogate reaches it when `build_run_input` re-reads the body with `json.loads`.
+    A str holding a lone surrogate reaches it from a `ToolMessage` built in Python: `build_run_input` rejects a body
+    holding one.
     """
     loaded = AGUIAdapter.load_messages(
         [
