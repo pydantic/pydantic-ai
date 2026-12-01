@@ -1457,7 +1457,7 @@ jobs:
 
       # `download Temporal binaries` below downloads the dev-server and test-server binaries to the
       # directory that `temporal_dev_server_cache_dir` in tests/temporal_utils.py returns; cache them
-      # so most runs need no download (#5399).
+      # so a run that restores them needs no download (#5399).
       # Separate key per resolution: the lowest leg may resolve a different temporalio version
       # wanting a different binary. A stale restored dir is safe because the SDK names the
       # binary by its own version and re-downloads on a miss.
@@ -2028,7 +2028,8 @@ jobs:
 
       - run: mkdir .coverage
 
-      # See the matching step in `test-durable-exec`.
+      # See the matching step in `test-durable-exec`. This job sets `COVERAGE_PROCESS_START` for its
+      # tests; the download runs no tests, so it records no coverage.
       - name: download Temporal binaries
         shell: bash
         run: |
