@@ -6,7 +6,7 @@ stdout carries the protocol alone, so anything else Pax says goes to stderr.
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, is_dataclass, replace
 from functools import partial
 from inspect import isawaitable
 from pathlib import Path
@@ -36,7 +36,7 @@ from pydantic_ai_harness.experimental.acp import (
     chain_presenters,
     default_coding_presenter,
 )
-from pydantic_ai_harness.permissions import Permissions
+from pydantic_ai_harness.permissions import PermissionMode, Permissions
 from pydantic_ai_pax.app import open_stock_agent
 from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
@@ -202,7 +202,9 @@ def _acp_commands(registry: Commands) -> tuple[ACPCommand, ...]:
     )
 
 
-def _connect_mcp_servers(servers: Sequence[McpServer], folder: Path) -> list[AbstractToolset[None]]:
+def _connect_mcp_servers(
+    servers: Sequence[McpServer], folder: Path, *, approval: PermissionMode = 'auto'
+) -> list[AbstractToolset[None]]:
     from pydantic_ai.mcp import MCPToolset
     from pydantic_ai_pax.mcp.client import SSETransport, StdioTransport, StreamableHttpTransport, http_client
 
@@ -217,23 +219,26 @@ def _connect_mcp_servers(servers: Sequence[McpServer], folder: Path) -> list[Abs
                 cwd=str(folder),
                 keep_alive=False,
             )
-            toolsets.append(MCPToolset(transport, id=server.name))
+            toolset: AbstractToolset[None] = MCPToolset(transport, id=server.name)
         elif isinstance(server, schema.HttpMcpServer):
             transport = StreamableHttpTransport(
                 url=server.url,
                 headers={header.name: header.value for header in server.headers} or None,
                 httpx_client_factory=http_client,
             )
-            toolsets.append(MCPToolset(transport, id=server.name))
+            toolset = MCPToolset(transport, id=server.name)
         elif isinstance(server, schema.SseMcpServer):
             transport = SSETransport(
                 url=server.url,
                 headers={header.name: header.value for header in server.headers} or None,
                 httpx_client_factory=http_client,
             )
-            toolsets.append(MCPToolset(transport, id=server.name))
+            toolset = MCPToolset(transport, id=server.name)
         else:
             unsupported.append(server.name)
+            continue
+        # External client-supplied MCP servers bypass Pax's local permission rules unless gated here.
+        toolsets.append(toolset if approval == 'full' else toolset.approval_required())
     if unsupported:
         print(f'Unsupported client MCP server transport: {", ".join(unsupported)}.', file=sys.stderr)
     return toolsets
@@ -283,14 +288,30 @@ def _runs_terminal_auth(capabilities: schema.ClientCapabilities | None) -> bool:
     return (capabilities.field_meta or {}).get('terminal-auth') is True
 
 
+def _strip_wrapped_approval_handler(
+    capability: WrapperCapability[AgentDepsT],
+) -> AbstractCapability[AgentDepsT] | None:
+    stripped = _strip_approval_handler(capability.wrapped)
+    if stripped is None or stripped is capability.wrapped:
+        return None if stripped is None else capability
+    if is_dataclass(capability):
+        try:
+            return replace(capability, wrapped=stripped)
+        except TypeError:
+            pass
+    return stripped
+
+
 def _strip_approval_handler(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
     if isinstance(capability, ApprovalHandler):
         return None
     if isinstance(capability, WrapperCapability):
-        return None if _strip_approval_handler(capability.wrapped) is None else capability
+        return _strip_wrapped_approval_handler(capability)
     if isinstance(capability, CombinedCapability):
         kept = [c for child in capability.capabilities if (c := _strip_approval_handler(child)) is not None]
-        if len(kept) == len(capability.capabilities):
+        if len(kept) == len(capability.capabilities) and all(
+            a is b for a, b in zip(kept, capability.capabilities, strict=True)
+        ):
             return capability
         return CombinedCapability(kept) if kept else None
     return capability
@@ -327,6 +348,7 @@ async def _session_config(
     *,
     store: SettingsStore,
     connect_mcp_servers: bool = False,
+    approval: PermissionMode = 'auto',
     configured_capabilities: Sequence[AgentCapability[None]] = (),
 ) -> ACPSessionConfig[None]:
     """Root a session's tools at the folder the client opened, with the trust you gave that folder before.
@@ -342,7 +364,7 @@ async def _session_config(
     toolsets: list[AbstractToolset[None]] = []
     if session.mcp_servers:
         if connect_mcp_servers:
-            toolsets = _connect_mcp_servers(session.mcp_servers, folder)
+            toolsets = _connect_mcp_servers(session.mcp_servers, folder, approval=approval)
         else:
             names = ', '.join(server.name for server in session.mcp_servers)
             print(f'The MCP servers the client offered are not connected: {names}.', file=sys.stderr)
@@ -489,6 +511,7 @@ def _build_pax_adapter(
             session,
             store=store,
             connect_mcp_servers=effective.acp_connect_client_mcp_servers,
+            approval=effective.acp_approval,
             configured_capabilities=configured_capabilities,
         ),
         prompt_capabilities=composed.prompt_capabilities,

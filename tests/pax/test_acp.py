@@ -591,8 +591,14 @@ def test_connect_mcp_servers_builds_toolsets_and_reports_unsupported(
         ),
         schema.AcpMcpServer(type='acp', name='acp-native', id='acp-1'),
     ]
+    from pydantic_ai.toolsets import ApprovalRequiredToolset
+
     toolsets = pax_acp._connect_mcp_servers(servers, tmp_path)  # pyright: ignore[reportPrivateUsage]
-    assert [t.id for t in toolsets] == ['local', 'remote-http', 'remote-sse']
+    assert [t.wrapped.id for t in toolsets if isinstance(t, ApprovalRequiredToolset)] == [
+        'local',
+        'remote-http',
+        'remote-sse',
+    ]
     assert 'Unsupported client MCP server transport: acp-native.' in capsys.readouterr().err
 
 
@@ -1232,3 +1238,50 @@ async def test_session_config_preserves_plugin_supplied_workspace(tmp_path: Path
             await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('where?')])
 
     assert client.text().splitlines()[0] == str(sandbox_dir.resolve())
+
+
+def test_connect_mcp_servers_requires_approval_unless_full(tmp_path: Path) -> None:
+    """Client MCP toolsets require approval under `auto`/`read-only` and run directly only under `full`."""
+    from pydantic_ai.mcp import MCPToolset
+    from pydantic_ai.toolsets import ApprovalRequiredToolset
+    from pydantic_ai_pax.cli.acp import _connect_mcp_servers  # pyright: ignore[reportPrivateUsage]
+
+    servers = [schema.McpServerStdio(name='demo', command='echo', args=[], env=[])]
+    assert isinstance(_connect_mcp_servers(servers, tmp_path, approval='auto')[0], ApprovalRequiredToolset)
+    assert isinstance(_connect_mcp_servers(servers, tmp_path, approval='read-only')[0], ApprovalRequiredToolset)
+    assert isinstance(_connect_mcp_servers(servers, tmp_path, approval='full')[0], MCPToolset)
+
+
+def test_strip_approval_handler_unwraps_wrapped_combined_capability() -> None:
+    """`_strip_approval_handler` strips an `ApprovalHandler` nested inside a `WrapperCapability(CombinedCapability)`."""
+    from dataclasses import dataclass
+
+    from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, WrapperCapability
+    from pydantic_ai_pax.cli.acp import _strip_approval_handler  # pyright: ignore[reportPrivateUsage]
+    from pydantic_ai_pax.runtime.permissions import ApprovalHandler
+
+    class _Keep(AbstractCapability[None]):
+        pass
+
+    @dataclass
+    class _DataclassWrapper(WrapperCapability[None]):
+        wrapped: AbstractCapability[None]
+
+    class _PlainWrapper(WrapperCapability[None]):
+        def __init__(self, wrapped: AbstractCapability[None]) -> None:
+            self.wrapped = wrapped
+
+    async def _noop(*_args: object) -> None:  # pragma: no cover
+        return None
+
+    keep = _Keep()
+    combined = CombinedCapability([ApprovalHandler[None](_noop), keep])
+
+    stripped_dc = _strip_approval_handler(_DataclassWrapper(combined))
+    assert isinstance(stripped_dc, _DataclassWrapper)
+    assert isinstance(stripped_dc.wrapped, CombinedCapability)
+    assert list(stripped_dc.wrapped.capabilities) == [keep]
+
+    stripped_plain = _strip_approval_handler(_PlainWrapper(combined))
+    assert isinstance(stripped_plain, CombinedCapability)
+    assert list(stripped_plain.capabilities) == [keep]

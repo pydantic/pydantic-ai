@@ -240,9 +240,22 @@ A model id is any string a Pydantic AI model accepts, so models not listed in `K
 
 To advertise ids Pydantic AI's `infer_model` does not understand (for example OAuth or subscription models), pass `model_resolver` to map the selected id to a prebuilt `Model`; returning the id unchanged falls back to `infer_model`.
 
+## Slash commands
+
+Pass `commands` (each an `ACPCommand(name, description, handler)`) to advertise slash commands to the client via `available_commands_update` when a session opens and dispatch matching `/name ...` prompts before invoking the model:
+
+```python
+from pydantic_ai_harness.experimental.acp import ACPCommand, run_acp_stdio_sync
+
+run_acp_stdio_sync(
+    agent,
+    commands=[ACPCommand(name='ping', description='Check connection', handler=lambda _text: 'pong')],
+)
+```
+
 ## Token usage
 
-Each completed turn reports its token counts (input/output/total, plus cached tokens) on the ACP `PromptResponse`, summed across any approval pauses. This is an UNSTABLE ACP field, so clients that don't support it simply ignore it.
+Each completed turn reports its token counts (input/output/total, plus cached tokens) on the ACP `PromptResponse`, summed across any approval pauses. Pass `usage_update=(session_id, usage) -> schema.UsageUpdate | None` to also stream a `usage_update` session update (for example, context-window occupancy) after each completed turn. Both are UNSTABLE ACP fields, so clients that don't support them simply ignore them.
 
 ## Cancellation and limitations
 
@@ -252,7 +265,6 @@ Each completed turn reports its token counts (input/output/total, plus cached to
 - **Overwrite diffs.** `write_file` renders an overwrite as if creating a new file (no prior contents), so the diff understates what it replaced.
 - **Live terminal panes.** `acp_terminal` returns a command's captured output; it does not embed a *live* terminal pane in the tool call, which would need the terminal id at call-start, before the command runs.
 - **Images.** Prompt image blocks are off by default and must be enabled via `prompt_capabilities` with a model that accepts them (see [Prompt content types](#prompt-content-types)). The harness `FileSystem.read_file` is text-only, so the agent cannot open image files from the workspace itself.
-- **Slash commands.** The adapter does not yet advertise any commands (`available_commands`), so no slash commands appear in the client.
 - **MCP servers.** Client-offered MCP servers are surfaced to your `session_config` to turn into toolsets (advertise the transports with `mcp_capabilities`); the adapter does not auto-connect them. Resource metadata is not yet wired end-to-end.
 
 ## API
@@ -273,6 +285,8 @@ run_acp_stdio(            # async; serve until the client disconnects
     models=None,              # models offered as the `model` config option ('all' for every `KnownModelName`)
     model_resolver=None,      # maps an advertised model id to the Model used for the run
     usage_limits=None,        # no request limit by default; pass UsageLimits(...) to set ceilings
+    commands=(),              # slash commands advertised via available_commands_update and dispatched in prompt()
+    usage_update=None,        # optional (session_id, usage) -> UsageUpdate | None builder emitted after each turn
 )
 
 run_acp_stdio_sync(...)   # synchronous wrapper, same arguments

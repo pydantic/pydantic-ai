@@ -2717,37 +2717,6 @@ class TestWorkspaceRooting:
         assert all(event.capability_id is not None for event in seen)
 
 
-class TestSessionLastUsage:
-    async def test_session_last_usage_tracks_normal_usage_limit_and_unknown_sessions(self, tmp_path: Path) -> None:
-        agent = Agent(TestModel(custom_output_text='hello'))
-        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
-        adapter.on_connect(FakeClient())
-        await adapter.initialize(protocol_version=1)
-
-        assert adapter.session_last_usage('unknown') is None
-        session = await adapter.new_session(cwd=str(tmp_path))
-        assert adapter.session_last_usage(session.session_id) is None
-
-        await adapter.prompt(prompt=[acp.text_block('hi')], session_id=session.session_id)
-        last = adapter.session_last_usage(session.session_id)
-        assert last is not None
-        assert last.requests == 1
-        assert last.input_tokens > 0
-
-        limited: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(
-            Agent(TestModel(custom_output_text='hello')),
-            usage_limits=UsageLimits(request_limit=0),
-        )
-        limited.on_connect(FakeClient())
-        await limited.initialize(protocol_version=1)
-        limited_session = await limited.new_session(cwd=str(tmp_path))
-        resp = await limited.prompt(prompt=[acp.text_block('hi')], session_id=limited_session.session_id)
-        assert resp.stop_reason == 'max_turn_requests'
-        limited_last = limited.session_last_usage(limited_session.session_id)
-        assert limited_last is not None
-        assert limited_last.requests == 0
-
-
 class TestCommandsAndUsageUpdate:
     async def test_commands_advertise_dispatch_and_cancel_and_usage_update_emits(self, tmp_path: Path) -> None:
         from pydantic_ai_harness.experimental.acp import ACPCommand
@@ -2770,8 +2739,10 @@ class TestCommandsAndUsageUpdate:
             seen_usage.append(usage)
             return schema.UsageUpdate(session_update='usage_update', used=usage.input_tokens, size=100_000)
 
+        store = InMemorySessionStore()
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(
             Agent(TestModel(custom_output_text='hello')),
+            session_store=store,
             commands=(
                 ACPCommand(name='echo', description='Echo text', handler=lambda text: f'got: {text}'),
                 ACPCommand(name='slow', description='Wait', handler=slow),
@@ -2812,3 +2783,25 @@ class TestCommandsAndUsageUpdate:
         usage_updates = [u for u in client.updates if isinstance(u, schema.UsageUpdate)]
         assert len(usage_updates) == 1
         assert usage_updates[0].size == 100_000
+
+        reloaded_client = FakeClient()
+        reloaded: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(
+            Agent(TestModel(custom_output_text='hello')),
+            session_store=store,
+            commands=(ACPCommand(name='echo', description='Echo text', handler=lambda text: f'got: {text}'),),
+        )
+        reloaded.on_connect(reloaded_client)
+        await reloaded.initialize(protocol_version=1)
+        await reloaded.load_session(cwd=str(tmp_path), session_id=session.session_id)
+        assert any(
+            isinstance(u, schema.UserMessageChunk)
+            and isinstance(u.content, schema.TextContentBlock)
+            and u.content.text == '/echo hi'
+            for u in reloaded_client.updates
+        )
+        assert any(
+            isinstance(u, schema.AgentMessageChunk)
+            and isinstance(u.content, schema.TextContentBlock)
+            and u.content.text == 'got: /echo hi'
+            for u in reloaded_client.updates
+        )

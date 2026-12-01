@@ -14,7 +14,6 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset
-from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 
 # A single MCP server configuration, in any of the transports ACP carries.
@@ -135,4 +134,3 @@ class SessionState(Generic[AgentDepsT]):
     cancel_requested: bool = False
     always_allow: set[Hashable] = field(default_factory=set[Hashable])
     always_reject: set[Hashable] = field(default_factory=set[Hashable])
-    last_usage: RunUsage | None = None

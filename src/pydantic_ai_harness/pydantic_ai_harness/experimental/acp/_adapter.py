@@ -525,11 +525,6 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         state = self._sessions.get(session_id)
         return self._model_option(state.model) if state is not None else None
 
-    def session_last_usage(self, session_id: str) -> RunUsage | None:
-        """The full `RunUsage` from the last completed turn of a resident session, or `None`."""
-        state = self._sessions.get(session_id)
-        return state.last_usage if state is not None else None
-
     async def _build_config(self, session_id: str, cwd: str, mcp_servers: McpServers) -> ACPSessionConfig[AgentDepsT]:
         """Derive a session's run configuration, calling the `session_config` factory if present.
 
@@ -611,11 +606,24 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         cmd = self._commands.get(name)
         return (cmd, text) if cmd is not None else None
 
-    async def _run_command(self, state: SessionState[AgentDepsT], cmd: ACPCommand, text: str) -> schema.PromptResponse:
+    async def _run_command(
+        self,
+        state: SessionState[AgentDepsT],
+        cmd: ACPCommand,
+        prompt: list[PromptContentBlock],
+        text: str,
+    ) -> schema.PromptResponse:
         result = cmd.handler(text)
         output = await result if isawaitable(result) else result
-        if output and self._conn is not None and self._sessions.get(state.session_id) is state:
-            await self._conn.session_update(session_id=state.session_id, update=acp.update_agent_message_text(output))
+        if self._sessions.get(state.session_id) is state:
+            chunk = acp.update_agent_message_text(output) if output else None
+            if chunk is not None and self._conn is not None:
+                await self._conn.session_update(session_id=state.session_id, update=chunk)
+            if self._session_store is not None:
+                state.transcript.extend(acp.update_user_message(block) for block in prompt)
+                if chunk is not None:
+                    state.transcript.append(chunk)
+                await self._persist(state)
         return schema.PromptResponse(stop_reason='end_turn')
 
     async def prompt(
@@ -650,7 +658,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 )
             state.cancel_requested = False
             coro = (
-                self._run_command(state, matched_command[0], matched_command[1])
+                self._run_command(state, matched_command[0], prompt, matched_command[1])
                 if matched_command is not None
                 else self._run_turn(state, prompt, user_content)
             )
@@ -829,7 +837,6 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             raise
 
         state.history = history
-        state.last_usage = usage
         # Commit and persist this turn's updates alongside the history; a cancelled turn never
         # reaches here, so only committed turns are persisted.
         if self._session_store is not None:
