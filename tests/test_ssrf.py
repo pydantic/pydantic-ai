@@ -8,6 +8,7 @@ import ipaddress
 import re
 import zlib
 from collections.abc import AsyncIterator, Callable
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -17,6 +18,7 @@ import httpx2
 import pytest
 from anyio.abc import SocketAttribute, SocketStream
 from anyio.streams.buffered import BufferedByteReceiveStream
+from packaging.version import Version
 
 try:
     import httpx
@@ -900,6 +902,10 @@ class TestSafeDownload:
         assert call_args[1]['headers']['Host'] == 'example.com'
         assert call_args[1]['extensions'] == {'sni_hostname': 'example.com'}
 
+    @pytest.mark.skipif(
+        Version(version('httpx2')) < Version('2.13.1'),
+        reason='`httpcore2` before 2.13.1 ignores `sni_hostname` in a proxy tunnel',
+    )
     async def test_proxy_tunnel_tls_names_original_hostname(
         self, mock_dns: AsyncMock, monkeypatch: pytest.MonkeyPatch
     ) -> None:
