@@ -8,6 +8,7 @@ disambiguation and checkpoint storage are Absurd's own.
 from __future__ import annotations
 
 from collections.abc import AsyncIterable, AsyncIterator
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import anyio
@@ -16,6 +17,7 @@ import pytest
 pytest.importorskip('absurd_sdk')
 pytest.importorskip('fastmcp')
 
+import absurd_sdk
 from absurd_sdk import (
     AsyncAbsurd,
     JsonValue,
@@ -46,16 +48,17 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai_harness.absurd import AbsurdDurability
 from pydantic_ai_harness.absurd._operation_backend import (
-    _CONTROL_FLOW_KINDS,  # pyright: ignore[reportPrivateUsage]
     _RAW_RESULT_KINDS,  # pyright: ignore[reportPrivateUsage]
+    _UNCHECKPOINTED_KINDS,  # pyright: ignore[reportPrivateUsage]
 )
 from tests.harness._rate_limited_model import rate_limited_once
 
-from ._task import checkpoints, reenter_running_task, running_task_context
+from .._background_job import BackgroundJobModel
+from ._task import checkpoints, reenter_running_task, running_task_context, wake_sleeping_task
 
 
 def _make_model(counter: dict[str, int] | None = None, text: str = 'ok') -> FunctionModel:
@@ -355,6 +358,14 @@ class TestDurability:
                 await agent.run('hi', toolsets=[late])
         assert calls == {'calls': 0}
 
+    async def test_realtime_session_rejected_inside_task(self, absurd: AsyncAbsurd) -> None:
+        # Refused before the realtime model is resolved, so the provider is never contacted.
+        agent: Agent[object, str] = Agent(_make_model(), name='a', capabilities=[AbsurdDurability()])
+        async with running_task_context(absurd):
+            with pytest.raises(UserError, match='Realtime sessions cannot run in Absurd task code'):
+                async with agent.realtime('openai:gpt-realtime').session():
+                    pass  # pragma: no cover
+
     async def test_override_toolsets_rejected_inside_task(self, absurd: AsyncAbsurd) -> None:
         calls = {'calls': 0}
         agent: Agent[object, str] = Agent(
@@ -590,7 +601,7 @@ class TestToolResults:
     def test_every_core_result_kind_is_classified(self) -> None:
         # A result kind core adds must be sorted into checkpointed or not before it can reach a task.
         kinds = set(TypeAdapter(CallToolResult).json_schema()['discriminator']['mapping'])
-        assert kinds == _RAW_RESULT_KINDS | _CONTROL_FLOW_KINDS
+        assert kinds == _RAW_RESULT_KINDS | _UNCHECKPOINTED_KINDS
 
     async def test_model_retry_is_not_checkpointed_and_the_tool_reruns_on_replay(self, absurd: AsyncAbsurd) -> None:
         model_calls = {'calls': 0}
@@ -609,6 +620,49 @@ class TestToolResults:
             first = await agent.run('go')
         # The `ModelRetry` propagates out of the step, so nothing is stored.
         assert list(await checkpoints(absurd, ctx.task_id)) == ['retry__model.request', 'retry__model.request#2']
+        async with reenter_running_task(absurd, ctx.task_id):
+            second = await agent.run('go')
+
+        # Both model responses come from their checkpoints; only the tool runs again.
+        assert first.output == second.output == 'done'
+        assert model_calls['calls'] == tool_calls['calls'] == 2
+
+    async def test_tool_return_with_non_user_content_is_not_checkpointed_and_the_tool_reruns_on_replay(
+        self, absurd: AsyncAbsurd
+    ) -> None:
+        model_calls = {'calls': 0}
+        tool_calls = {'calls': 0}
+        toolset = FunctionToolset(id='tools')
+
+        @toolset.tool_plain
+        def lookup() -> ToolReturn:
+            tool_calls['calls'] += 1
+            return ToolReturn(
+                return_value='value',
+                # Deliberately not `UserContent`: this is the content whose call isn't checkpointed.
+                content=[{'kind': 'image-url', 'url': 'https://example.com/a.png'}],  # pyright: ignore[reportArgumentType]
+            )
+
+        class RepairContent(AbstractCapability[object]):
+            async def after_tool_execute(
+                self,
+                ctx: RunContext[object],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: object,
+                result: object,
+            ) -> object:
+                assert isinstance(result, ToolReturn)
+                return ToolReturn(return_value='value', content=['repaired'])
+
+        model = _tool_calling_model(ToolCallPart('lookup'), counter=model_calls)
+        agent = Agent(model, name='raw', toolsets=[toolset], capabilities=[RepairContent(), AbsurdDurability()])
+
+        async with running_task_context(absurd) as ctx:
+            first = await agent.run('go')
+        # Its `ToolReturn.content` holds an item that isn't `UserContent`, so the call's result is not stored.
+        assert list(await checkpoints(absurd, ctx.task_id)) == ['raw__model.request', 'raw__model.request#2']
         async with reenter_running_task(absurd, ctx.task_id):
             second = await agent.run('go')
 
@@ -918,6 +972,53 @@ class TestCodeMode:
         # The `run_code` body re-runs on replay, but its `search` call is served from the checkpoint.
         assert first.output == second.output == 'done: results for x'
         assert calls['calls'] == 1
+
+
+class TestDurableSleep:
+    async def test_wait_suspends_the_task_and_recovery_does_not_wait_again(
+        self, absurd: AsyncAbsurd, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Each wait between polls of a background job is an Absurd sleep, which suspends the task and keeps the job.
+
+        Once Absurd's clock has passed the wake time, the woken run replays the requests from their checkpoints, passes
+        the recorded sleeps straight away, and continues the same job, until it's ready.
+        """
+        model = BackgroundJobModel(delay=60, checks=2)
+        agent = Agent(model, name='a', capabilities=[AbsurdDurability()])
+
+        async with running_task_context(absurd) as ctx:
+            with pytest.raises(SuspendTask):
+                await agent.run('go')
+        assert list(await checkpoints(absurd, ctx.task_id)) == ['a__model.request', 'a__sleep']
+        assert (model.requests, model.cancelled) == (1, [])
+
+        later = datetime.now(UTC) + timedelta(hours=1)
+        monkeypatch.setattr(absurd_sdk, '_get_current_time', lambda: later)
+        async with wake_sleeping_task(absurd, ctx.task_id, later):
+            with pytest.raises(SuspendTask):
+                await agent.run('go')
+        assert list(await checkpoints(absurd, ctx.task_id)) == [
+            'a__model.request',
+            'a__sleep',
+            'a__model.request#2',
+            'a__sleep#2',
+        ]
+        assert (model.requests, model.cancelled) == (2, [])
+
+        latest = later + timedelta(hours=1)
+        monkeypatch.setattr(absurd_sdk, '_get_current_time', lambda: latest)
+        async with wake_sleeping_task(absurd, ctx.task_id, latest):
+            result = await agent.run('go')
+
+        assert result.output == 'ready'
+        assert (model.requests, model.cancelled) == (3, [])
+        assert list(await checkpoints(absurd, ctx.task_id)) == [
+            'a__model.request',
+            'a__sleep',
+            'a__model.request#2',
+            'a__sleep#2',
+            'a__model.request#3',
+        ]
 
 
 class TestRetryAfter:

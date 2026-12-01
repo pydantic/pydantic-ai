@@ -17,9 +17,11 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
+    NativeToolReturnPart,
     OperatorSource,
     OperatorText,
     ToolResultSource,
+    ToolReturnPart,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._work_log_kinds import WORK_LOG_READ_KIND, WORK_LOG_SEARCH_KIND
@@ -71,6 +73,10 @@ class ResetNoticePart(InstructionCapabilityPart, namespace='reset_compaction', n
     kept_responses: int
     """Model responses the reset kept after the notice, so a later reset can tell whether anything is new."""
 
+    work_log_incomplete: bool = False
+    """Whether the work log lacks a tool call the conversation's resets cleared, this one included. A later reset
+    carries it on: a call an earlier reset cleared is gone from the history, and still missing from the log."""
+
 
 @dataclass(kw_only=True)
 class CurrentStatePart(DataCapabilityPart[str], namespace='reset_compaction', name='state', tag='current_state'):
@@ -117,6 +123,12 @@ class ResetNotice:
     kept_tool_calls: int
     """Tool calls kept with their results among those messages."""
 
+    work_log_incomplete: bool = False
+    """Whether the work log lacks a tool call the conversation's resets cleared, such as a call in history passed to
+    the run that the log never recorded, or a result passed in through `DeferredToolResults`. Unlike the other
+    fields, which cover this reset only, it covers every reset of the conversation: a call an earlier reset cleared is
+    still missing from the log. A denied call never ran and doesn't count."""
+
 
 def default_reset_notice(notice: ResetNotice) -> str:
     """The default text of the notice a reset leaves: that the conversation was cleared, and where the earlier work is.
@@ -124,7 +136,8 @@ def default_reset_notice(notice: ResetNotice) -> str:
     It says the task continues and how many times the conversation has been cleared, names the work log and the tools
     that search and read it, with a first move: list the newest entries or search, then read only the entries needed.
     It asks the model to read a file again before editing it, since an entry shows the file as it was, and says what
-    the reset kept. It leaves out the model's replies when the work log doesn't record them.
+    the reset kept. It leaves out the model's replies when the work log doesn't record them. When the log lacks some
+    of the cleared tool calls, it says so, and that a call missing from the log may still have run.
     """
     cleared = 'once' if notice.number == 1 else f'{notice.number} times'
     log = 'the work log' if notice.work_log is None else f'the work log `{notice.work_log}`'
@@ -147,9 +160,14 @@ def default_reset_notice(notice: ResetNotice) -> str:
         kept = f' Your {calls} are still in this conversation.'
     else:
         kept = ''
+    unlogged = (
+        " Some of the cleared tool calls are not in it, so a call you can't find there may still have run."
+        if notice.work_log_incomplete
+        else ''
+    )
     return (
         'The conversation before this point was cleared to free context; you are continuing the same task '
-        f'(cleared {cleared} in this conversation). {work} in {log}. To pick up where you left off, call '
+        f'(cleared {cleared} in this conversation). {work} in {log}.{unlogged} To pick up where you left off, call '
         f'`{notice.search_tool}` with no query to list your most recent entries, or with keywords to find one, then '
         f'read only the entries you need in full with `{notice.read_tool}`; both work as tools and from code. The '
         f'log shows files as they were when read: read a file again before you edit it.{kept}'
@@ -291,7 +309,8 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
     async def compact(self, messages: list[ModelMessage], ctx: RunContext[AgentDepsT]) -> list[ModelMessage]:
         """Clear all but the first request, the notice, pins, loaded state, the user's later turns and the tail.
 
-        The notice is built here, not enqueued, so a use as a strategy gets it too.
+        The notice is built here, not enqueued, so a use as a strategy gets it too. It checks the cleared tool calls
+        against the work log, so it doesn't promise the model results the log lacks.
         """
         cutoff = find_safe_cutoff(messages, self.keep_messages)
         if cutoff <= 0:
@@ -323,6 +342,7 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
             kept_user_prompts=len(kept_prompts),
             kept_messages=len(tail),
             kept_tool_calls=len(iter_tool_pairs(tail)),
+            work_log_incomplete=await self._work_log_incomplete(ctx, messages, cutoff, log_id),
         )
         record_span_attributes({'compaction.reset.number': facts.number})
         kept_responses = sum(isinstance(message, ModelResponse) for message in tail)
@@ -336,6 +356,7 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
                 number=facts.number,
                 work_log=facts.work_log,
                 kept_responses=kept_responses,
+                work_log_incomplete=facts.work_log_incomplete,
             )
         ]
         if self.restate is not None and (state := await self._restate(ctx)):
@@ -355,6 +376,41 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
             deferred_ids=deferred_capability_ids(ctx),
             preserve=self.preserve_loaded_capabilities,
         )
+
+    async def _work_log_incomplete(
+        self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage], cutoff: int, log_id: str | None
+    ) -> bool:
+        """Whether the work log lacks a tool call with its result that the conversation's resets cleared.
+
+        Once an earlier notice says so, the log isn't read again. Otherwise the calls this reset clears, those before
+        *cutoff*, are each matched as `WorkLog` records them: under the run their result arrived in, since a deferred
+        call's result comes in a later run than the call. Without a conversation id the log can't be read, so any
+        cleared call makes it incomplete.
+        """
+        earlier = newest_reset_notice(messages)
+        if earlier is not None and earlier.work_log_incomplete:
+            return True
+        cleared = messages[:cutoff]
+        calls: list[tuple[str | None, str, str]] = []
+        for pair in iter_tool_pairs(cleared):
+            message, part_index = cleared[pair.return_position[0]], pair.return_position[1]
+            returned = message.parts[part_index]
+            # The work log never records its own calls, and a denied call never ran.
+            denied = isinstance(returned, ToolReturnPart) and returned.outcome == 'denied'
+            if not denied and pair.call_part.tool_kind not in (WORK_LOG_SEARCH_KIND.id, WORK_LOG_READ_KIND.id):
+                calls.append((message.run_id, pair.tool_call_id, pair.tool_name))
+        # A native tool's result is in the response that made the call.
+        calls.extend(
+            (message.run_id, part.tool_call_id, part.tool_name)
+            for message in cleared
+            if isinstance(message, ModelResponse)
+            for part in message.parts
+            if isinstance(part, NativeToolReturnPart)
+        )
+        if not calls or log_id is None:
+            return bool(calls)
+        # `WorkLog`'s durable operation for this check, private to the harness: no other caller needs it.
+        return await self.work_log._count_unlogged(ctx, log_id, calls) > 0  # pyright: ignore[reportPrivateUsage]
 
     @durable_operation('restate')
     async def _restate(self, ctx: RunContext[AgentDepsT]) -> str | CurrentStatePart | None:
