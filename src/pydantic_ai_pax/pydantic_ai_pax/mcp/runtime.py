@@ -159,18 +159,11 @@ class MCPServers:
         connection = self._connections.get(entry.name)
         return connection.tools if connection is not None else ()
 
-    def description(self, entry: ServerEntry, *, authority: Authority = 'operator') -> str:
-        """The catalog line: the configured one, else what the server said about itself, else its name.
-
-        Below `'operator'`, only its name: the catalog is in the instructions, where neither the repository's line nor
-        the server's own text belongs.
-        """
-        fallback = f'Tools from the {entry.name} MCP server.'
-        if authority != 'operator':
-            return fallback
+    def description(self, entry: ServerEntry) -> str:
+        """The catalog line: the configured one, else what the server said about itself, else its name."""
         connection = self._connections.get(entry.name)
         about = connection.about if connection is not None else None
-        return entry.server.description or about or fallback
+        return entry.server.description or about or f'Tools from the {entry.name} MCP server.'
 
     async def start(self, name: str) -> str:
         """Enable the server and hold a connection open."""
@@ -292,7 +285,10 @@ class MCPServers:
                 capability = Toolset(
                     _OnDemandToolset(capability_id=capability_id(entry.name), attach=partial(self._attach, entry)),
                     id=capability_id(entry.name),
-                    description=self.description(entry, authority=authority),
+                    # Below `'operator'` the catalog would state the repository's or server's own text as the application's.
+                    description=self.description(entry)
+                    if authority == 'operator'
+                    else f'Tools from the {entry.name} MCP server.',
                     defer_loading=True,
                 )
             elif authority != 'operator' and (toolset := await self._attach(entry)) is not None:
