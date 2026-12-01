@@ -648,8 +648,9 @@ the `PR Review Checks` cases included:
 - `ZAI_BACKUP_API_KEY` holds the key of a second Coding Plan account, whose subscription ends 2026-12-18. Pydanty and
   the gh-aw workflows never use it. Name its link right after a `ZAI_API_KEY` link, so the two accounts take turns.
   When the subscription ends, delete the secret, so the chain leaves the link out, and drop the link's entry from the
-  variable. Only then remove `ZAI_BACKUP` from `CHAIN_LINKS`, its row above and its secret in the review step's `env`:
-  an entry outside `CHAIN_LINKS` makes the whole value invalid.
+  variable. Only then remove `ZAI_BACKUP` and its `CHAIN_LINKS` entry, its row above, its secret in the review step's
+  `env`, and its secret in `test_only_a_repository_variable_picks_the_reviews_secrets`: an entry outside
+  `CHAIN_LINKS` makes the whole value invalid.
 - The config of each configured link's run declares the link's model, so OpenCode 2.2.5 runs a model its bundled
   catalog lacks, such as `hy4-flash-free`. The declaration is the model's `MODEL_DECLARATIONS` entry, or empty for a
   model without one. An empty declaration leaves a model the catalog has unchanged.
