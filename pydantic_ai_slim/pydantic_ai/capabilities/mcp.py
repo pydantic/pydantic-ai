@@ -102,7 +102,12 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         native: MCPServerTool
         | Callable[[RunContext[AgentDepsT]], Awaitable[MCPServerTool | None] | MCPServerTool | None]
         | bool = False,
-        local: MCPToolsetClient | MCPToolset[AgentDepsT] | Callable[..., Any] | bool | None = None,
+        local: MCPToolsetClient
+        | MCPToolset[AgentDepsT]
+        | AbstractToolset[AgentDepsT]
+        | Callable[..., Any]
+        | bool
+        | None = None,
         id: str | None = None,
         authorization_token: str | MCPAuthorizationTokenFunc[AgentDepsT] | None = None,
         headers: dict[str, str] | MCPHeadersFunc[AgentDepsT] | None = None,
