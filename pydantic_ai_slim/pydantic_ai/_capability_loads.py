@@ -115,14 +115,15 @@ def deferred_capability_ids(ctx: RunContext[AgentDepsT]) -> set[str] | None:
 
 def capability_load_tool_name(ctx: RunContext[Any]) -> str:
     """The name of the tool the model loads capabilities with in this run, `load_capability` unless a `CapabilityLoader` renamed it."""
+    from pydantic_ai.capabilities import AbstractCapability
     from pydantic_ai.capabilities._deferred_capability_loader import CapabilityLoader
     from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_TOOL_NAME
 
-    capabilities = getattr(ctx, 'capabilities', None) or {}
-    return next(
-        (cap.tool_name for cap in capabilities.values() if isinstance(cap, CapabilityLoader)),  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
-        LOAD_CAPABILITY_TOOL_NAME,
-    )
+    capabilities: dict[str, AbstractCapability[Any]] = getattr(ctx, 'capabilities', None) or {}
+    for capability in capabilities.values():
+        if isinstance(capability, CapabilityLoader):
+            return capability.tool_name
+    return LOAD_CAPABILITY_TOOL_NAME
 
 
 def _insert_index(compacted: Sequence[ModelMessage], kept_from: int) -> int:

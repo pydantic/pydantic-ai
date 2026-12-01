@@ -4642,7 +4642,7 @@ async def test_loader_tool_name_is_reserved_and_the_default_name_is_freed() -> N
 
 
 async def test_loader_messages_name_the_configured_tool() -> None:
-    """The already-active no-op, the duplicate-call retry and the not-yet-available retry name the configured tool."""
+    """The already-active no-op and the duplicate-call retry name the configured tool."""
     always_on = Capability[object](id='always-on', instructions='On.')
     gated = Capability[object](id='gated', description='Gated.', defer_loading=True)
 
@@ -4686,6 +4686,7 @@ async def test_loader_messages_name_the_configured_tool() -> None:
 
 
 async def test_calling_a_hidden_capability_tool_points_at_the_configured_load_tool() -> None:
+    """The not-yet-available retry names the configured tool."""
     gated = Capability[object](id='gated', description='Gated.', defer_loading=True)
 
     @gated.tool_plain

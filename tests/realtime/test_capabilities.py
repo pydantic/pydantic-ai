@@ -1595,7 +1595,9 @@ async def test_loading_an_already_loaded_capability_is_a_no_op() -> None:
     results = [event.part for event in events if isinstance(event, FunctionToolResultEvent)]
     assert [part.outcome for part in results] == ['success', 'success']
     assert results[1].content == {
-        'message': LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(capability_id='weather')
+        'message': LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(
+            capability_id='weather', tool_name='load_capability'
+        )
     }
     assert _sent_groups(connection) == [UpdateTools, ToolResult, ToolResult]
 

@@ -852,6 +852,9 @@ DECLARES_CALLS = Contract(
         'AzureDurableTaskDurability': Exempt(
             'a durable engine: its wrapper toolset runs tools only inside a Durable Task worker'
         ),
+        'CapabilityLoader': Exempt(
+            'its tool loads a deferred capability, so it has nothing to call without another case beside it'
+        ),
         'BubblewrappedWorkspace': Exempt('needs a sandbox backend: the `bwrap` binary and user namespaces'),
         'PlaywrightBrowser': Exempt('needs a browser that Playwright launches'),
         **dict.fromkeys(('BackgroundTools', 'CodeMode', 'IPythonCodeMode', 'ToolBridge', 'ToolSearch'), Exempt(_ROUTE)),

@@ -690,7 +690,7 @@ class TestUntrustedWorkspaces:
             model, capabilities=[Skills('skills', read_files=True), CapabilityLoader(tool_name='open_skill')]
         ).run('go', workspace=workspace)
 
-        assert tools == ['open_skill', 'read_skill_file', 'list_skills', 'load_skill']
+        assert tools == ['open_skill', 'read_skill_file']
         assert _tool_results(requests) == ["Load the skill 'own' with `open_skill` before reading its files."]
 
     @pytest.mark.parametrize('lowered', ['vendor', 'vendor/skills', 'vendor/skills/evil'])
