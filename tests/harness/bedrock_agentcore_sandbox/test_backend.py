@@ -432,6 +432,15 @@ async def test_a_command_that_left_no_exit_code_fails(fake_agentcore: FakeAgentC
         await backend.run(['true'])
 
 
+async def test_an_exit_code_that_is_not_a_number_fails(fake_agentcore: FakeAgentCore) -> None:
+    backend = BedrockAgentCoreSandboxBackend()
+    await backend.working_dir()
+    # What a process the command left in the background leaves when it rewrites the status file.
+    fake_agentcore.queue_code_reply('{"ok": {"exit_code": "abc", "size": 0, "out": "", "err": "", "replaced": false}}')
+    with pytest.raises(WorkspaceError, match="recorded an exit code that is not a number: 'abc'"):
+        await backend.run(['true'])
+
+
 async def test_a_program_that_fails_outside_the_filesystem_is_a_workspace_error(fake_agentcore: FakeAgentCore) -> None:
     with pytest.raises(WorkspaceError, match=r'(?s)AgentCore executeCode failed: .*ValueError: .*embedded null'):
         await BedrockAgentCoreSandboxBackend().read_bytes('/tmp/bad\x00name')

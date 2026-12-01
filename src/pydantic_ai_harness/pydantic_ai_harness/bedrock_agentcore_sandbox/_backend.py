@@ -681,10 +681,15 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
             raise WorkspaceError(
                 f'working_dir {self._resolved_working_dir!r} no longer exists in AgentCore session {self._session_id!r}'
             )
+        try:
+            code = int(exit_code)
+        except ValueError:
+            # A process the command left in the background replaced the status file.
+            raise WorkspaceError(
+                f'The AgentCore command recorded an exit code that is not a number: {exit_code!r}'
+            ) from None
         if finished['out'] is not None and finished['err'] is not None:
-            return CommandResult(
-                exit_code=int(exit_code), stdout=_decode(finished['out']), stderr=_decode(finished['err'])
-            )
+            return CommandResult(exit_code=code, stdout=_decode(finished['out']), stderr=_decode(finished['err']))
         out, err = f'{directory}/out', f'{directory}/err'
         if finished['size'] <= _MAX_OUTPUT_BYTES:
             # A process the command left in the background can still be writing, so the reads stop at the limit too.
@@ -692,7 +697,7 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
             stderr = await self._read(err, _MAX_OUTPUT_BYTES + 1 - len(stdout))
             if len(stdout) + len(stderr) <= _MAX_OUTPUT_BYTES:
                 return CommandResult(
-                    exit_code=int(exit_code),
+                    exit_code=code,
                     stdout=stdout.decode(errors='replace'),
                     stderr=stderr.decode(errors='replace'),
                 )
