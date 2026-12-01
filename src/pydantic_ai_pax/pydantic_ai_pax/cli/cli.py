@@ -370,7 +370,8 @@ def _serve_acp(args: argparse.Namespace, store: 'SettingsStore') -> None:
 
     model = args.model or os.getenv('CLAI_MODEL')
     project = ProjectSettings() if args.stock else load_project_settings(Path.cwd(), store=store)
-    settings = _settings_for(store, model=model, request_limit=args.request_limit)(project)
+    acp_project = replace(project, overrides={k: v for k, v in project.overrides.items() if not k.startswith('acp.')})
+    settings = _settings_for(store, model=model, request_limit=args.request_limit)(acp_project)
     if settings.model is None:
         raise ValueError('Choose a model with -m PROVIDER:NAME')
     if args.stock and chain_name(settings.model) is not None:

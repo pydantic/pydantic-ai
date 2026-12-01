@@ -383,12 +383,11 @@ async def _open_plugin_agent(
     )
     if resolved_project.pending_notice is not None:
         print(resolved_project.pending_notice, file=sys.stderr)
+    project_overrides = {key: value for key, value in resolved_project.overrides.items() if not key.startswith('acp.')}
     effective = (
         settings
         if settings is not None
-        else await to_thread.run_sync(
-            lambda: resolve_settings(store.overrides() | resolved_project.overrides, stored=True)
-        )
+        else await to_thread.run_sync(lambda: resolve_settings(store.overrides() | project_overrides, stored=True))
     )
     console = Console(file=sys.stderr, force_terminal=False)
     builtins = STOCK_PLUGINS if effective.acp_sub_agents else DEFAULT_PLUGINS

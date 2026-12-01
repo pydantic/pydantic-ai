@@ -4225,7 +4225,7 @@ What it serves:
   ([#4302](https://github.com/pydantic/pydantic-ai/issues/4302)). Pass `--stock` to opt out and serve
   `open_stock_agent` alone (`coder`, `repo_context`, and `compaction`, with no saved, drop-in, or project
   plugins). Loaded plugins can contribute to the ACP surface via `Plugin.get_acp_surface()`.
-- **Policy settings** (user-only, configured through `/set`):
+- **Policy settings** (read from your user store, configured through `/set`):
   - `acp.approval` (`read-only`, `auto`, `full`; default `read-only`): tool approval policy for ACP sessions.
   - `acp.sub_agents` (default `false`): enables `coder` sub-agent delegation in `pax acp`.
   - `acp.prompt.image`, `acp.prompt.audio`, `acp.prompt.embedded_context` (all `false` by default):
