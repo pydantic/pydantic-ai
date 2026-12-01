@@ -336,16 +336,12 @@ def _content_projection(content: JsonValue) -> JsonValue:
     return [{key: block.get(key) for key in ('type', 'text')} if isinstance(block, dict) else block for block in blocks]
 
 
-def _mcp_content(content: JsonValue) -> tuple[list[JsonValue], bool]:
-    """A `tool_result` block's content as MCP tool content, and whether MCP carried all of it.
-
-    MCP has no form for a document or an image by URL, so each is a short note naming it instead.
-    """
+def _mcp_content(content: JsonValue) -> list[JsonValue] | None:
+    """A `tool_result` block's content as MCP tool content, or `None` when MCP can't carry it."""
     items = _tool_result_content_ta.validate_python(content)
     if isinstance(items, str):
-        return [{'type': 'text', 'text': items}], True
+        return [{'type': 'text', 'text': items}]
     result: list[JsonValue] = []
-    carried = True
     for item in items:
         source = item.get('source')
         if item.get('type') == 'text':
@@ -353,10 +349,9 @@ def _mcp_content(content: JsonValue) -> tuple[list[JsonValue], bool]:
         elif item.get('type') == 'image' and isinstance(source, dict) and source.get('type') == 'base64':
             result.append({'type': 'image', 'data': source.get('data'), 'mimeType': source.get('media_type')})
         else:
-            carried = False
-            title = item.get('title')
-            result.append({'type': 'text', 'text': f'[{item.get("type")}{f" {title}" if title else ""}]'})
-    return result, carried
+            # Such as an image by URL, which MCP has no form for.
+            return None
+    return result
 
 
 def _sse(event: Mapping[str, JsonValue]) -> bytes:
@@ -448,8 +443,6 @@ class _Session:
     results: dict[str, asyncio.Future[dict[str, JsonValue]]] = field(
         default_factory=dict[str, 'asyncio.Future[dict[str, JsonValue]]']
     )
-    full_results: dict[str, JsonValue] = field(default_factory=dict[str, JsonValue])
-    """The content of each result MCP can't carry whole, by tool call ID, until the `PostToolUse` hook sends it."""
     claims: dict[str, list[str]] = field(default_factory=dict[str, list[str]])
     """The IDs of the tool calls Claude Code is about to make, by tool name and arguments."""
     busy: bool = False
@@ -482,20 +475,6 @@ class _Session:
         key = _claim_key(input_data['tool_name'], input_data['tool_input'])
         self.claims.setdefault(key, []).append(tool_use_id)
         return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'allow'}}
-
-    async def post_tool_use(
-        self, input_data: HookInput, tool_use_id: str | None, context: HookContext
-    ) -> HookJSONOutput:
-        """Give the model the full result of a call, where MCP carried a note in place of a document or image URL."""
-        assert tool_use_id is not None and input_data['hook_event_name'] == 'PostToolUse'
-        if (content := self.full_results.pop(tool_use_id, None)) is None:
-            return {}
-        return {
-            'hookSpecificOutput': {
-                'hookEventName': 'PostToolUse',
-                'updatedMCPToolOutput': {'content': content},
-            }
-        }
 
     async def pre_external_tool_use(
         self, input_data: HookInput, tool_use_id: str | None, context: HookContext
@@ -568,10 +547,8 @@ class _Session:
                 return False
             mcp_results: dict[str, dict[str, JsonValue]] = {}
             for tool_use_id, block in results.items():
-                content, carried = _mcp_content(block.get('content', ''))
-                if not carried and not block.get('is_error'):
-                    # Claude Code gets the full content from the `PostToolUse` hook, which replaces the note.
-                    self.full_results[tool_use_id] = block['content']
+                if (content := _mcp_content(block.get('content', ''))) is None:
+                    return False
                 mcp_results[tool_use_id] = {'content': content, 'is_error': bool(block.get('is_error'))}
             for tool_use_id, mcp_result in mcp_results.items():
                 self.result(tool_use_id).set_result(mcp_result)
@@ -701,7 +678,6 @@ class ClaudeCodeSessions:
         config = session.config
         server = session.server(request.callable_tools)
         hooks = [HookMatcher(matcher=f'^{_TOOL_PREFIX}', hooks=[session.pre_tool_use])]
-        post_hooks = [HookMatcher(matcher=f'^{_TOOL_PREFIX}', hooks=[session.post_tool_use])]
         if request.inherited_servers:
             hooks.append(HookMatcher(matcher=f'^{MCP_PREFIX}', hooks=[session.pre_external_tool_use]))
         return ClaudeAgentOptions(
@@ -716,7 +692,7 @@ class ClaudeCodeSessions:
             skills=[],
             verbatim_prompts=True,
             include_partial_messages=True,
-            hooks={'PreToolUse': hooks, 'PostToolUse': post_hooks},
+            hooks={'PreToolUse': hooks},
             thinking=request.thinking,
             effort=config.effort,
             cli_path=self.options.cli_path,

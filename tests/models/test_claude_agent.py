@@ -16,7 +16,7 @@ import anyio
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import Agent, BinaryImage, ModelRetry, Tool, ToolReturn
+from pydantic_ai import Agent, BinaryImage, ImageUrl, ModelRetry, Tool, ToolReturn
 from pydantic_ai._genai_prices import lookup_context_window
 from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import (
@@ -916,6 +916,35 @@ async def test_a_retry_prompt_continues_the_session():
     [session] = fake.sessions
     assert [(item['isError'], item['content'][0]['text'][:13]) for item in session.tool_results] == snapshot(
         [(True, 'Unknown city.'), (False, 'Sunny in Lisb')]
+    )
+
+
+async def test_an_image_url_tool_result_is_downloaded_and_continues_the_session(monkeypatch: pytest.MonkeyPatch):
+    """Claude Code takes a tool's files only as data, so an image by URL is downloaded and sent over MCP as an image."""
+    downloaded: list[str] = []
+
+    async def download_item(item: ImageUrl, data_format: str, type_format: str = 'mime') -> dict[str, object]:
+        downloaded.append(item.url)
+        return {'data': b'\x89PNG', 'data_type': 'image/png'}
+
+    monkeypatch.setattr('pydantic_ai.models.anthropic.download_item', download_item)
+    model, fake = claude_agent(
+        FakeResponse([tool_use('toolu_1', 'snapshot', {})], stop_reason='tool_use'),
+        FakeResponse([text('A kiwi.')]),
+    )
+    agent = Agent(model)
+
+    @agent.tool_plain(name='snapshot')
+    def take_snapshot() -> ImageUrl:
+        return ImageUrl(url='https://example.com/kiwi.png')
+
+    result = await agent.run('Take a snapshot.')
+
+    assert result.output == 'A kiwi.'
+    assert downloaded == ['https://example.com/kiwi.png']
+    [session] = fake.sessions
+    assert session.tool_results[0]['content'] == snapshot(
+        [{'type': 'image', 'data': 'iVBORw==', 'mimeType': 'image/png'}]
     )
 
 

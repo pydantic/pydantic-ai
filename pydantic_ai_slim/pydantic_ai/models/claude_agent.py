@@ -12,7 +12,7 @@ from typing_extensions import override
 from .. import usage
 from .._framing import noting_transport_tags
 from ..exceptions import UnsupportedSettingWarning
-from ..messages import DocumentUrl, ImageUrl, ModelMessage, ModelRequest, ModelResponse, ToolReturnPart
+from ..messages import ImageUrl, ModelMessage, ModelRequest, ModelResponse, ToolReturnPart
 from ..profiles import ModelProfileSpec
 from ..settings import ModelSettings
 from . import ModelRequestParameters
@@ -224,9 +224,10 @@ class ClaudeAgentModel(AnthropicModel):
 
 
 def _with_tool_files_downloaded(message: ModelMessage) -> ModelMessage:
-    """The message with the images and documents its tool results give by URL marked to be downloaded.
+    """The message with the images its tool results give by URL marked to be downloaded.
 
-    Claude Code hands the model a tool result's files only as data: a file by URL would reach it as a link.
+    A tool result reaches Claude Code over MCP, which carries an image only as data: by URL, it would reach the model
+    as a link. (A document a tool returns is replaced by a note, as the profile says.)
     """
     if not isinstance(message, ModelRequest):
         return message
@@ -241,6 +242,6 @@ def _tool_return_downloaded(part: ToolReturnPart) -> ToolReturnPart:
 
 
 def _downloaded(item: object) -> object:
-    if isinstance(item, ImageUrl | DocumentUrl) and not item.force_download:
+    if isinstance(item, ImageUrl) and not item.force_download:
         return replace(item, force_download=True)
     return item

@@ -4,8 +4,8 @@ Claude Code's traffic is a subprocess's stdin and stdout, not HTTP, so it can't 
 transport plays the CLI's side of the protocol instead: it answers the SDK's `initialize` control request, acknowledges
 history frames sent with `shouldQuery: false`, and answers each queried user message with the next scripted response,
 as raw Messages API stream events. For a response that ends in tool calls it does what Claude Code does: for each call
-in turn it runs the `PreToolUse` hook the SDK registered, calls the tool on the SDK's in-process MCP server, runs the
-`PostToolUse` hooks on its result, and continues the turn with the next response once the tool returns. The event and message shapes follow the frames
+in turn it runs the `PreToolUse` hook the SDK registered, calls the tool on the SDK's in-process MCP server, and
+continues the turn with the next response once the tool returns. The event and message shapes follow the frames
 Claude Code 2.1.332 produced in live runs.
 """
 
@@ -95,8 +95,6 @@ class FakeClaudeCode:
     """Set once a response waits on its `hold`."""
     missing: bool = False
     """There's no Claude Code executable to start."""
-    ignore_hook_output: bool = False
-    """The model sees an MCP tool's own result, whatever a `PostToolUse` hook returns."""
 
     def __call__(self, options: ClaudeAgentOptions) -> FakeSession:
         session = FakeSession(self, options)
@@ -112,9 +110,6 @@ class FakeSession(Transport):
         self.frames: list[dict[str, Any]] = []
         """The user and assistant frames the SDK sent, history replay included."""
         self.tool_results: list[dict[str, Any]] = []
-        self.tool_outputs: dict[str, Any] = {}
-        """What the model sees of each of our tools' calls, by call ID: the MCP result's content, or what a
-        `PostToolUse` hook replaced it with."""
         self.tool_names: list[str] = []
         """The tools the SDK's MCP server offered when the last turn started."""
         self.closed = False
@@ -126,8 +121,8 @@ class FakeSession(Transport):
         """Writing to the process fails with this error, as when it fails between requests."""
         self._outbox: asyncio.Queue[dict[str, Any] | BaseException | None] = asyncio.Queue()
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
-        self._hooks: dict[str, list[tuple[str, list[str]]]] = {'PreToolUse': [], 'PostToolUse': []}
-        """Each matcher the SDK registered by hook event, with its callback IDs."""
+        self._hooks: list[tuple[str, list[str]]] = []
+        """Each `PreToolUse` matcher the SDK registered, with its callback IDs."""
         self.status_polls = 0
         """How many times the SDK asked for the MCP servers' status."""
         self._counter = 0
@@ -175,8 +170,8 @@ class FakeSession(Transport):
                 else:
                     assert request['subtype'] == 'initialize'
                     hooks: dict[str, list[dict[str, Any]]] = request.get('hooks') or {}
-                    for event, matchers in hooks.items():
-                        self._hooks[event] += [(matcher['matcher'], matcher['hookCallbackIds']) for matcher in matchers]
+                    for matcher in hooks.get('PreToolUse', []):
+                        self._hooks.append((matcher['matcher'], matcher['hookCallbackIds']))
                 self._send({'type': 'control_response', 'response': self._success(message['request_id'], response)})
             case 'control_response':
                 response = message['response']
@@ -380,7 +375,7 @@ class FakeSession(Transport):
             'tool_use_id': block['id'],
         }
         decisions: list[str] = []
-        for matcher, callback_ids in self._hooks['PreToolUse']:
+        for matcher, callback_ids in self._hooks:
             if not re.search(matcher, block['name']):
                 continue
             for callback_id in callback_ids:
@@ -408,18 +403,3 @@ class FakeSession(Transport):
         name = block['name'].removeprefix('mcp__pydantic_ai__')
         result = await self._mcp('tools/call', {'name': name, 'arguments': block['input']})
         self.tool_results.append({'tool_use_id': block['id'], **result['result']})
-        output: Any = result['result']['content']
-        post_input = {**hook_input, 'hook_event_name': 'PostToolUse', 'tool_response': result['result']}
-        for _, callback_ids in self._hooks['PostToolUse']:
-            for callback_id in callback_ids:
-                reply = await self._request(
-                    {
-                        'subtype': 'hook_callback',
-                        'callback_id': callback_id,
-                        'input': post_input,
-                        'tool_use_id': block['id'],
-                    }
-                )
-                if (specific := reply.get('hookSpecificOutput')) and not self.script.ignore_hook_output:
-                    output = specific['updatedMCPToolOutput']['content']
-        self.tool_outputs[block['id']] = output
