@@ -142,6 +142,7 @@ from ._run_context import (
     set_current_request_attempt,
     set_current_run_context,
 )
+from ._state_parts import StateStatement, record_state, statement_content
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from .conversation import Conversation
 from .exceptions import ToolRetryError
@@ -2245,6 +2246,36 @@ async def _get_lowered_instructions(
     return parts, authorities
 
 
+def _get_state(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]], run_context: RunContext[DepsT]
+) -> tuple[list[StateStatement], set[str]]:
+    """The state the capabilities state this request, and the ids of the capabilities that state any.
+
+    A capability states its state with [`get_state`][pydantic_ai.capabilities.AbstractCapability.get_state], at its
+    authority; one that defers loading states it once it's loaded. `record_state` records what changed after the hooks,
+    naming each capability as `lowered_block_id` does, so a later run knows whose a key was.
+    """
+    statements: dict[str, StateStatement] = {}
+    producers: set[str] = set()
+    for source in ctx.deps.root_capability._collect_state(run_context):  # pyright: ignore[reportPrivateUsage]
+        capability = source.capability
+        # A deferred capability has an `id`, which is how its load is recorded.
+        if capability.defer_loading is True and capability.id not in ctx.deps.loaded_capability_ids:
+            continue
+        # Stable across runs, unlike the key a run registers a capability with: the records name their producer.
+        capability_id = lowered_block_id(capability)
+        producers.add(capability_id)
+        for key, value in source.state.items():
+            statements[key] = StateStatement(
+                key=key,
+                content=statement_content(value),
+                authority=source.authority,
+                capability_id=capability_id,
+                on_change=capability._state_on_change,  # pyright: ignore[reportPrivateUsage]
+            )
+    return list(statements.values()), producers
+
+
 def _split_loaded_instruction_parts(
     params: models.ModelRequestParameters,
     resolved: Sequence[_messages.InstructionPart],
@@ -3338,6 +3369,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         repr=False, init=False, default_factory=dict[str, _messages.Authority]
     )
     """The capabilities below operator authority whose instructions this request resolved, by their block's id."""
+    _step_state: tuple[list[StateStatement], set[str]] = field(
+        default_factory=lambda: ([], set()), init=False, repr=False
+    )
+    """The state the capabilities stated this request before the hooks ran, and the ids of the capabilities that state any."""
     _attempt_start: AttemptStart | None = field(default=None, init=False, repr=False)
     """When the attempt whose stream was handed to the consumer started."""
     _rejection_feedback: tuple[exceptions.ModelRetry, _messages.RetryFeedbackPart] | None = field(
@@ -4282,6 +4317,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # A lowered block's key is never a loaded capability's (`lowered_block_id`), so neither replaces the other.
         assert not lowered_parts.keys() & self._resolved_loaded_parts.keys()
         self._resolved_loaded_parts |= lowered_parts
+        self._step_state = _get_state(ctx, run_context)
         self._native_tool_factories = []
         self._step_loaded_parts = [part for parts in self._resolved_loaded_parts.values() for part in parts]
         model_request_parameters = await _prepare_request_parameters(
@@ -4657,6 +4693,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             hook_parameters, resolved_loaded_parts, loaded_capability_ids
         )
         recording_targets = _history_recording_targets(ctx, messages)
+        # Before the instruction changes, which are recorded from where each target's parts end now.
+        record_state(messages, ctx.state.message_history, recording_targets, *self._step_state)
         instructions_before = {id(target): target.instructions for target in [*recording_targets, self.request]}
         starts = [len(target.parts) for target in recording_targets]
         # Compared by value, as a hook may return the parts it was given in a new list.

@@ -8,7 +8,8 @@ instructions, a capability's instructions lowered below `'operator'` authority, 
 - the recorder, [`differs`][pydantic_ai._state.differs] and [`record_on`][pydantic_ai._state.record_on]: whether a key's
   current value needs a new statement, and appending the statements to the requests that record them;
 - the change renderer, [`render_change`][pydantic_ai._state.render_change]: a replacement as a diff when that is
-  shorter, and only when the earlier statement it was computed against is the one the model has.
+  shorter, and only when the earlier statement it was computed against is the one the model has. A JSON value's change
+  is a JSON Patch, [`json_patch`][pydantic_ai._state.json_patch].
 
 This module is a leaf: the message types depend on it, so it must not import them at runtime.
 """
@@ -19,7 +20,9 @@ import hashlib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import TYPE_CHECKING, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, Final, Generic, TypeVar
+
+import pydantic_core
 
 if TYPE_CHECKING:
     from .messages import Authority, ModelRequest, ModelRequestPart
@@ -102,3 +105,82 @@ def render_change(*, full: str, previous: str | None, base_hash: str | None, dif
         if len(rendered) < len(full):
             return rendered
     return full
+
+
+RESTATE_AFTER: Final = 8
+"""How many changes in a row a state key sends before its next statement is the full value again.
+
+A change is only as good as the model's reading of the changes before it. In the probe that settled the JSON Patch
+format, every model read a handful of patches correctly, but after 14 patches that shifted array elements one weaker
+model answered wrongly in most runs, where the same models read the full value every time. A full statement every
+eighth change bounds how many patches a model has to apply in its head.
+"""
+
+
+def json_text(value: Any) -> str:
+    """The compact JSON of `value`, with `<`, `>` and `&` escaped so the text can't close a frame it's in."""
+    text = pydantic_core.to_json(value).decode()
+    return text.replace('<', r'\u003c').replace('>', r'\u003e').replace('&', r'\u0026')
+
+
+def json_patch(old: Any, new: Any) -> str:
+    """A JSON Patch ([RFC 6902](https://datatracker.ietf.org/doc/html/rfc6902)) from `old` to `new`, as compact JSON text.
+
+    Both are JSON-compatible values (`pydantic_core.to_jsonable_python` of the value). Generated deterministically, so the
+    same two values always give the same bytes, with `replace`, `add` and `remove` operations only:
+
+    - an object is walked in the new value's key order: the `remove`s of keys it no longer has, then the `replace`s of
+      the keys it still has, then the `add`s of the new ones;
+    - an array is compared index by index, then the tail is `add`ed, or `remove`d from the highest index down;
+    - a changed container is recursed into, and any other changed value, or one whose type changed, is replaced whole.
+
+    Pointers are escaped as [RFC 6901](https://datatracker.ietf.org/doc/html/rfc6901) says, and the text is escaped like
+    [`json_text`][pydantic_ai._state.json_text].
+    """
+    operations: list[dict[str, Any]] = []
+    _diff(old, new, '', operations)
+    return json_text(operations)
+
+
+def _same(a: Any, b: Any) -> bool:
+    """Whether two JSON values are equal, with `1`, `1.0` and `True` all different."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same(a[key], b[key]) for key in a)  # pyright: ignore[reportUnknownVariableType]
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(map(_same, a, b))  # pyright: ignore[reportUnknownArgumentType]
+    return type(a) is type(b) and a == b
+
+
+def _pointer(parent: str, token: str | int) -> str:
+    return f'{parent}/{str(token).replace("~", "~0").replace("/", "~1")}'
+
+
+def _diff(old: Any, new: Any, path: str, operations: list[dict[str, Any]]) -> None:
+    if _same(old, new):
+        return
+    if isinstance(old, dict) and isinstance(new, dict):
+        _diff_object(old, new, path, operations)  # pyright: ignore[reportUnknownArgumentType]
+    elif isinstance(old, list) and isinstance(new, list):
+        _diff_array(old, new, path, operations)  # pyright: ignore[reportUnknownArgumentType]
+    else:
+        operations.append({'op': 'replace', 'path': path, 'value': new})
+
+
+def _diff_object(old: dict[str, Any], new: dict[str, Any], path: str, operations: list[dict[str, Any]]) -> None:
+    operations.extend({'op': 'remove', 'path': _pointer(path, key)} for key in old if key not in new)
+    for key, value in new.items():
+        if key in old:
+            _diff(old[key], value, _pointer(path, key), operations)
+    operations.extend(
+        {'op': 'add', 'path': _pointer(path, key), 'value': value} for key, value in new.items() if key not in old
+    )
+
+
+def _diff_array(old: list[Any], new: list[Any], path: str, operations: list[dict[str, Any]]) -> None:
+    shared = min(len(old), len(new))
+    for index in range(shared):
+        _diff(old[index], new[index], _pointer(path, index), operations)
+    operations.extend(
+        {'op': 'add', 'path': _pointer(path, index), 'value': new[index]} for index in range(shared, len(new))
+    )
+    operations.extend({'op': 'remove', 'path': _pointer(path, index)} for index in range(len(old) - 1, shared - 1, -1))

@@ -781,8 +781,7 @@ class StructuredContent(TextContent):
 
     def _render_as(self, format: StructuredContentFormat) -> str:
         if format == 'json':
-            text = pydantic_core.to_json(self.value).decode()
-            text = text.replace('<', r'\u003c').replace('>', r'\u003e').replace('&', r'\u0026')
+            text = _state.json_text(self.value)
             if self.tag is not None:
                 text = f'<{self.tag}>{text}</{self.tag}>'
         else:
@@ -5684,6 +5683,148 @@ class _CapabilityInstructionsPart(InstructionCapabilityPart, namespace='pydantic
     [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart] below `'operator'`, so the statement renders
     like any capability part at that authority.
     """
+
+
+_STATE_KEY: Final = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}')
+"""What a [`StatePart.key`][pydantic_ai.messages.StatePart.key] may be: it's written into the frame as an attribute."""
+
+
+@dataclass(repr=False, kw_only=True)
+class _StateContentPart(CapabilityPart, _register=False):
+    """The `content` of a [`StatePart`][pydantic_ai.messages.StatePart], which a registered kind can't declare itself."""
+
+    content: str | StructuredContent | None
+    """The full current value, or `None` to withdraw the key.
+
+    A [`StructuredContent`][pydantic_ai.messages.StructuredContent] is rendered as text once, when it's created: models
+    that take structured input natively are sent its `value`, every other model its `content`.
+    """
+
+    _voice: ClassVar[CapabilityPartVoice | None] = 'data'
+
+    def model_content(self) -> str | StructuredContent | Sequence[UserContent]:
+        return '' if self.content is None else self.content
+
+
+@dataclass(repr=False, kw_only=True)
+class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='state'):
+    """The current value of one piece of state the model sees, such as the state of the UI the user is looking at.
+
+    Each [`key`][pydantic_ai.messages.StatePart.key] is one stream of statements in the conversation, and the latest
+    statement for it is the one in effect: it replaces the earlier ones, and a statement with no `content` withdraws
+    the key. Every statement stores the full value, so [`StatePart.current`][pydantic_ai.messages.StatePart.current]
+    reads it back without applying anything, and a history processor that drops statements can't corrupt it.
+
+    A capability states its state with [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state] (or
+    [`ContextState`][pydantic_ai.capabilities.ContextState]), and the framework records these parts: it leaves out a
+    statement when nothing changed, sends a change as a JSON Patch or a diff when that's shorter than the full value,
+    restates the full value now and then, and again after a compaction. Code that learns a value mid-step can enqueue one
+    with [`ctx.enqueue`][pydantic_ai.tools.RunContext.enqueue], and the same recording applies.
+
+    The part reaches the model by its [authority][pydantic_ai.messages.Authority], which its source gives it: at
+    `'operator'` as a mid-conversation system message, below it as framed data on the user channel behind a note saying
+    where it came from, never in the application's voice.
+
+    Not meant to be subclassed.
+    """
+
+    key: str
+    """Identifies one stream of state within the conversation. It's shown to the model as an attribute of the frame.
+
+    By convention a producer namespaces it, such as `ui_state` or `mcp.server.tool`: letters, digits and `_.:-`.
+    """
+
+    base_hash: str | None = None
+    """The SHA-256 hex digest of the text of the statement this one changes, filled in when it's recorded.
+
+    The model is sent `change` only when the earlier statement it has is that one: if a history processor dropped it, the
+    hashes differ and the model is sent `content` in full.
+    """
+
+    change: str | None = None
+    """The change from the statement `base_hash` names, filled in and stored when it's recorded, or `None`.
+
+    A JSON Patch ([RFC 6902](https://datatracker.ietf.org/doc/html/rfc6902)) for a JSON value, or a unified diff for
+    text. `None` when there's no earlier statement or the change isn't shorter than the full value.
+    """
+
+    on_change: Literal['append', 'rewrite'] = 'append'
+    """How the history keeps a changed value.
+
+    `'append'` keeps every statement, so the history stays append-only and the prompt cache holds. With `'rewrite'`
+    the model is sent only the latest statement of the key, in the place it was recorded, and the earlier ones are left
+    off the request. That moves the cache from the first statement it leaves off, so use it for a value where the history
+    itself would mislead the model or leak something.
+    """
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if not _STATE_KEY.fullmatch(self.key):
+            raise UserError(
+                f'`StatePart.key` must be 1 to 128 letters, digits and `_.:-` characters, starting with a letter, digit '
+                f'or `_`, like `ui_state` or `mcp.server.tool`; got {self.key!r}.'
+            )
+
+    @property
+    def text(self) -> str | None:
+        """The full value as text, which is what the model reads, or `None` for a withdrawal."""
+        return None if self.content is None else _text_of(self.content)
+
+    def _rendered_attributes(self) -> dict[str, str | None]:
+        return {'key': self.key}
+
+    @classmethod
+    def current(cls, messages: Sequence[ModelMessage], key: str) -> StatePart | None:
+        """The latest statement of `key` in `messages`, or `None` if there is none or it was withdrawn.
+
+        Reads the last statement, whatever the model has seen of the earlier ones: every statement stores the full value.
+        """
+        latest: StatePart | None = None
+        for message in messages:
+            if isinstance(message, ModelRequest):
+                for part in message.parts:
+                    if isinstance(part, StatePart) and part.key == key:
+                        latest = part
+        return latest if latest is not None and latest.content is not None else None
+
+
+def _text_of(content: str | StructuredContent) -> str:
+    return content if isinstance(content, str) else content.content
+
+
+@dataclass(repr=False, kw_only=True)
+class _RenderedStatePart(StatePart, _register=False):
+    """A statement of a state key as `prepare_messages` renders it for one request: its change, or its full value.
+
+    Never stored: it's made from a [`StatePart`][pydantic_ai.messages.StatePart] in the window the model sees, with the
+    form that statement takes given the earlier ones the model has.
+    """
+
+    form: Literal['full', 'diff', 'json-patch'] = 'full'
+    """What the model is sent: the full value, a unified diff or a JSON Patch."""
+
+    inline_system: bool = True
+    """Whether the model supports mid-conversation system messages, which words a withdrawal's note."""
+
+    @classmethod
+    def of(cls, part: StatePart, *, form: Literal['full', 'diff', 'json-patch'], inline_system: bool = True) -> Self:
+        """`part` as it's rendered in `form`."""
+        return cls(
+            key=part.key,
+            content=part.content,
+            base_hash=part.base_hash,
+            change=part.change,
+            on_change=part.on_change,
+            source=part.source,
+            scope=part.scope,
+            capability_id=part.capability_id,
+            metadata=part.metadata,
+            timestamp=part.timestamp,
+            record_id=part.record_id,
+            rendering=part.rendering,
+            form=form,
+            inline_system=inline_system,
+        )
 
 
 def _model_request_part_discriminator(v: Any) -> str | None:

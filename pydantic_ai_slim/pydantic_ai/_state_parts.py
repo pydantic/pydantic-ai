@@ -1,0 +1,342 @@
+"""Recording and rendering [`StatePart`][pydantic_ai.messages.StatePart]s, on the engine in `_state`.
+
+A capability states the current value of each of its keys every request (`get_state()`), and code can enqueue a
+`StatePart` mid-step. The agent records what changed in history as `StatePart`s; `prepare_messages` renders them for
+the model:
+
+- [`record_state`][pydantic_ai._state_parts.record_state] runs after the `before_model_request` hooks. A key whose value
+  and authority are what the model last received gets no statement. A changed one is stated in full, with its change
+  against the earlier statement computed once and stored on the record, when that's shorter. A key a capability stopped
+  stating is withdrawn, and every live key the model can't see any more, after a compaction or a truncation, is stated again.
+- [`project_state`][pydantic_ai._state_parts.project_state] renders the statements in the window the model sees: a
+  statement's stored change when the statement it was computed against is the one the model has, its full value
+  otherwise.
+
+Rendering a statement is a pure function of the stored part and the statements before it, so a history renders the same
+bytes on every request, for every model that serves it.
+"""
+
+from __future__ import annotations
+
+import difflib
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Any, Literal
+
+import pydantic_core
+
+from . import _state
+from ._capability_parts import check_operator_text, effective_authority, render_capability_part
+from ._instructions import loaded_window_parts
+from .messages import (
+    Authority,
+    CapabilitySource,
+    ModelMessage,
+    ModelRequest,
+    ModelRequestPart,
+    OperatorSource,
+    StatePart,
+    StructuredContent,
+    SystemPromptPart,
+    TextContent,
+    UserPromptPart,
+    _post_compaction_window_start,  # pyright: ignore[reportPrivateUsage]
+    _RenderedStatePart,  # pyright: ignore[reportPrivateUsage]
+)
+
+ChangeFormat = Literal['diff', 'json-patch']
+
+
+@dataclass(frozen=True)
+class StateStatement:
+    """What a capability says one of its state keys is this request."""
+
+    key: str
+    content: str | StructuredContent | None
+    """The full current value, or `None` when the capability returned the key with no value."""
+    authority: Authority
+    capability_id: str
+    on_change: Literal['append', 'rewrite']
+
+
+def statement_content(value: Any) -> str | StructuredContent | None:
+    """A value a capability returned for a state key, as the content of a statement: text, structured content or none."""
+    if value is None or isinstance(value, str | StructuredContent):
+        return value
+    # The JSON form of the value, copied: the statement is stored, and the capability may change its value in place.
+    value = pydantic_core.to_jsonable_python(value)
+    return StructuredContent(value=value, content=_state.json_text(value))
+
+
+@dataclass
+class StateFold:
+    """The last statement of each state key over a window of history, with how long its run of changes is."""
+
+    values: _state.KeyedValues[str] = field(default_factory=_state.KeyedValues[str])
+    parts: dict[str, StatePart] = field(default_factory=dict[str, StatePart])
+    """The part that made each key's last statement."""
+    runs: dict[str, int] = field(default_factory=dict[str, int])
+    """How many statements in a row, up to each key's last, were sent as a change."""
+
+    @classmethod
+    def of(cls, messages: Sequence[ModelMessage], *, window: bool) -> StateFold:
+        """The statements in `messages`: those in the post-compaction window the model sees, or all of them."""
+        fold = cls()
+        if window:
+            parts = (part for _, part in loaded_window_parts(messages))
+        else:
+            parts = (part for message in messages if isinstance(message, ModelRequest) for part in message.parts)
+        for part in parts:
+            if isinstance(part, StatePart):
+                fold.apply(part)
+        return fold
+
+    def apply(self, part: StatePart) -> _state.Statement | None:
+        """Fold in a statement, returning the one it replaces."""
+        previous = self.values.apply(part.key, part.text, effective_authority(part))
+        self.parts[part.key] = part
+        self.runs[part.key] = self.runs.get(part.key, 0) + 1 if part.change is not None else 0
+        return previous
+
+
+_NOT_JSON = object()
+"""What `_jsonable` returns for content that isn't plain JSON."""
+
+
+def _jsonable(content: str | StructuredContent | None) -> Any:
+    """The value of `content` as JSON, if its text is that value's plain compact JSON: the one a JSON Patch describes."""
+    if isinstance(content, StructuredContent):
+        value = pydantic_core.to_jsonable_python(content.value)
+        if content.content == _state.json_text(value):
+            return value
+    return _NOT_JSON
+
+
+def _change(previous: StatePart, content: str | StructuredContent) -> str | None:
+    """The change from `previous`'s text to `content`'s: a JSON Patch for two JSON values, a unified diff otherwise."""
+    old, new = _jsonable(previous.content), _jsonable(content)
+    if old is not _NOT_JSON and new is not _NOT_JSON:
+        return _state.json_patch(old, new)
+    before, after = previous.text, content if isinstance(content, str) else content.content
+    assert before is not None
+    return '\n'.join(difflib.unified_diff(before.split('\n'), after.split('\n'), 'before', 'after', lineterm='', n=2))
+
+
+def change_format(part: StatePart) -> ChangeFormat | None:
+    """The format of `part`'s stored change: a unified diff starts with its `--- before` header, a JSON Patch with `[`."""
+    if part.change is None:
+        return None
+    return 'diff' if part.change.startswith('--- before') else 'json-patch'
+
+
+def _rendered_length(part: StatePart) -> int:
+    """How many characters of text `part` reaches the model as, its note included."""
+    length = 0
+    for rendered in render_capability_part(part).parts:
+        if isinstance(rendered, SystemPromptPart):
+            length += len(rendered.content)
+        else:
+            assert isinstance(rendered, UserPromptPart) and not isinstance(rendered.content, str)
+            length += sum(len(item.content) for item in rendered.content if isinstance(item, TextContent))
+    return length
+
+
+def _statement(
+    previous: _state.Statement | None,
+    fold: StateFold,
+    wanted: StatePart,
+) -> StatePart:
+    """`wanted`, with the change from the statement it replaces and the digest of that statement, when a change is shorter."""
+    if (
+        wanted.content is None
+        or wanted.on_change == 'rewrite'
+        or previous is None
+        or previous.text is None
+        or previous.authority != effective_authority(wanted)
+        or fold.runs[wanted.key] >= _state.RESTATE_AFTER
+    ):
+        return replace(wanted, base_hash=None, change=None)
+    change = _change(fold.parts[wanted.key], wanted.content)
+    if change is None:
+        return replace(wanted, base_hash=None, change=None)  # pragma: no cover
+    candidate = replace(wanted, base_hash=previous.hash, change=change)
+    shown = _RenderedStatePart.of(candidate, form=change_format(candidate) or 'diff')
+    if _rendered_length(shown) < _rendered_length(wanted):
+        return candidate
+    return replace(wanted, base_hash=None, change=None)
+
+
+def _state_source(authority: Authority, capability_id: str) -> CapabilitySource | OperatorSource:
+    return OperatorSource() if authority == 'operator' else CapabilitySource(capability_id, authority=authority)
+
+
+def record_state(
+    messages: Sequence[ModelMessage],
+    persisted: Sequence[ModelMessage],
+    targets: Sequence[ModelRequest],
+    statements: Sequence[StateStatement],
+    producers: Collection[str],
+) -> None:
+    """Record on `targets` what the model needs to be told about its state keys, for the request being sent.
+
+    `statements` are the keys the capabilities state this request and `producers` every capability that states state,
+    by id. Besides those, a `StatePart` enqueued during the step and already in `targets` is a statement too, unless its
+    capability states the key itself: the capability's value is current.
+
+    Per key, a statement whose text and authority are what the model last received, in `messages`' post-compaction
+    window, records nothing. Otherwise a statement is recorded with the change from the earlier one when that's
+    shorter, unless it follows `_state.RESTATE_AFTER` changes in a row. A key a producer stated before and no longer
+    does is withdrawn. A key that's live in `persisted` but not in the window, because a compaction or a history processor
+    left its statement out, is stated again in full.
+
+    Run before the instruction changes are recorded on `targets`: it takes the enqueued parts out of them, which would
+    move the position those changes are recorded from.
+    """
+    wanted = _wanted(statements, _take_enqueued(targets))
+    visible = StateFold.of(messages, window=True)
+    history = StateFold.of(persisted, window=False)
+    live = history.values.live()
+    for key in [key for key in live if key not in wanted]:
+        last = history.parts[key]
+        if last.capability_id in producers:
+            # A capability stated it before and doesn't now.
+            wanted[key] = _fresh(last, content=None)
+        elif visible.values.text(key) is None:
+            # Stated before, and out of the model's sight now: a compaction or a history processor took it.
+            wanted[key] = _fresh(last, content=last.content)
+    changes: list[ModelRequestPart] = [
+        _statement(visible.values.statements.get(key), visible, part)
+        for key, part in wanted.items()
+        if _needs_statement(part, visible.values.statements.get(key), live=key in live)
+    ]
+    for target in targets:
+        target.parts = [*target.parts, *changes]
+
+
+def _wanted(statements: Sequence[StateStatement], enqueued: Sequence[StatePart]) -> dict[str, StatePart]:
+    """What each key is to say this request: its capability's statement, or the part enqueued for it otherwise."""
+    wanted = {
+        statement.key: StatePart(
+            key=statement.key,
+            content=statement.content,
+            source=_state_source(statement.authority, statement.capability_id),
+            capability_id=statement.capability_id,
+            on_change=statement.on_change,
+        )
+        for statement in statements
+    }
+    for part in enqueued:
+        wanted.setdefault(part.key, part)
+    return wanted
+
+
+def _needs_statement(part: StatePart, previous: _state.Statement | None, *, live: bool) -> bool:
+    """Whether `part` has to be recorded, given the statement `previous` the model last received for its key.
+
+    A withdrawal is when the model has something to forget, or history still has the key live, so it doesn't come back.
+    """
+    if part.content is None:
+        return live or (previous is not None and previous.text is not None)
+    if not _state.differs(previous, part.text, effective_authority(part)):
+        return False
+    if effective_authority(part) == 'operator':
+        check_operator_text(part.text or '', what=f'The state {part.key!r}')
+    return True
+
+
+def _fresh(part: StatePart, *, content: str | StructuredContent | None) -> StatePart:
+    """A new statement of `part`'s key with `content`, from the same source and capability, with no change."""
+    return StatePart(
+        key=part.key,
+        content=content,
+        source=part.source,
+        scope=part.scope,
+        capability_id=part.capability_id,
+        metadata=part.metadata,
+        on_change=part.on_change,
+    )
+
+
+def _take_enqueued(targets: Sequence[ModelRequest]) -> list[StatePart]:
+    """Take the `StatePart`s out of `targets`, which they were enqueued onto, to be recorded again as they're judged."""
+    taken: dict[str, StatePart] = {}
+    for target in targets:
+        kept: list[ModelRequestPart] = []
+        for part in target.parts:
+            if isinstance(part, StatePart):
+                taken[part.key] = part
+            else:
+                kept.append(part)
+        target.parts = kept
+    return list(taken.values())
+
+
+def has_state_parts(messages: Sequence[ModelMessage]) -> bool:
+    """Whether any request in `messages` holds a `StatePart`."""
+    return any(
+        isinstance(part, StatePart)
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+    )
+
+
+def project_state(messages: list[ModelMessage], *, inline_system: bool) -> list[ModelMessage]:
+    """`messages` with each `StatePart` in the post-compaction window as the form the model is sent it in.
+
+    Statements before the latest compaction are left out: the compaction ended them, and every live key was stated
+    again after it. A statement is sent as its stored change when the statement before it in the window is the one the
+    change was computed against, and in full otherwise. A statement of an `on_change='rewrite'` key that a later one
+    replaces is left out, so the model is sent only the latest, in full. A withdrawal of a key the model was never sent
+    is left out.
+    """
+    if not has_state_parts(messages):
+        return messages
+    start = _post_compaction_window_start(messages)
+    last: dict[str, StatePart] = {}
+    for _, part in loaded_window_parts(messages):
+        if isinstance(part, StatePart):
+            last[part.key] = part
+    fold = StateFold()
+    projected: list[ModelMessage] = []
+    for index, message in enumerate(messages):
+        if not isinstance(message, ModelRequest) or not any(isinstance(part, StatePart) for part in message.parts):
+            projected.append(message)
+            continue
+        parts: list[ModelRequestPart] = []
+        for part_index, part in enumerate(message.parts):
+            if not isinstance(part, StatePart):
+                parts.append(part)
+            elif (index, part_index) >= start and (
+                rendered := _projected(part, last, fold, inline_system=inline_system)
+            ) is not None:
+                parts.append(rendered)
+        projected.append(replace(message, parts=parts))
+    return projected
+
+
+def _projected(
+    part: StatePart, last: dict[str, StatePart], fold: StateFold, *, inline_system: bool
+) -> StatePart | None:
+    """What `part` is sent as after the statements `fold` holds, or `None` to leave it out."""
+    if part.on_change == 'rewrite' or last[part.key].on_change == 'rewrite':
+        if part is not last[part.key] or part.content is None:
+            return None
+        fold.apply(part)
+        return _RenderedStatePart.of(part, form='full', inline_system=inline_system)
+    previous = fold.apply(part)
+    if part.content is None:
+        return (
+            _RenderedStatePart.of(part, form='full', inline_system=inline_system)
+            if previous is not None and previous.text is not None
+            else None
+        )
+    form = change_format(part)
+    if (
+        form is not None
+        and previous is not None
+        and previous.hash == part.base_hash
+        and previous.authority == effective_authority(part)
+    ):
+        return _RenderedStatePart.of(part, form=form, inline_system=inline_system)
+    return _RenderedStatePart.of(part, form='full', inline_system=inline_system)

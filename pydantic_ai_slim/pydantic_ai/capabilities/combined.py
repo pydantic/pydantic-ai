@@ -45,6 +45,7 @@ from .abstract import (
     _combination_roots,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
+    _StateSource,  # pyright: ignore[reportPrivateUsage]
 )
 from .wrapper import WrapperCapability
 
@@ -355,6 +356,15 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             sourced.instruction for sourced in self._collect_child_instructions()
         ]
         return instructions or None
+
+    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None:
+        merged: dict[str, Any] = {}
+        for capability in self._dispatch:
+            merged.update(capability.get_state(ctx._attributed_to(capability)) or {})  # pyright: ignore[reportPrivateUsage]
+        return merged or None
+
+    def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
+        return [source for capability in self._dispatch for source in capability._collect_state(ctx)]  # pyright: ignore[reportPrivateUsage]
 
     def _ordered_instruction_sources(self) -> list[AbstractCapability[AgentDepsT]]:
         """The composition view, in the order the ordering pass settled the leaves into.

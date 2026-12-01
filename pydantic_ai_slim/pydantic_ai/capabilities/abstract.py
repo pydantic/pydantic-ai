@@ -3,7 +3,7 @@ from __future__ import annotations
 import warnings
 from abc import ABC
 from collections import Counter
-from collections.abc import AsyncIterable, Awaitable, Callable, Collection, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import datetime
 from itertools import chain
@@ -232,6 +232,15 @@ class _LoweredInstructionSource(Generic[AgentDepsT]):
     own: bool = True
     """Whether the block includes the capability's own `get_instructions()`, which an overriding wrapper or container
     replaces; its toolsets' instructions are always included."""
+
+
+@dataclass(frozen=True)
+class _StateSource(Generic[AgentDepsT]):
+    """The state one capability states this request, with the authority it states it at."""
+
+    capability: AbstractCapability[AgentDepsT]
+    state: Mapping[str, Any]
+    authority: Authority
 
 
 _warned_replaced_instructions: set[str] = set()
@@ -775,6 +784,42 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         [instructions below operator authority](../capabilities/custom.md#lowered-instructions).
         """
         return None
+
+    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None:
+        """Return the current value of each piece of state the model should see, by key, or None.
+
+        Called before each model request, like the instructions are resolved, with the keys this capability states and
+        their values: text, a [`StructuredContent`][pydantic_ai.messages.StructuredContent], or any value Pydantic can
+        serialize to JSON, which is sent as compact JSON. The framework records what changed in history as
+        [`StatePart`][pydantic_ai.messages.StatePart]s, so there's nothing to emit: it leaves out a key whose value didn't
+        change, sends a change to a JSON value as a JSON Patch and one to text as a diff when that's shorter, states the
+        full value again now and then and after a compaction, and withdraws a key this capability stated before and now
+        leaves out of the mapping, or returns with the value `None`.
+
+        State reaches the model with the capability's authority (the `authority` class attribute or
+        [`with_authority`][pydantic_ai.capabilities.AbstractCapability.with_authority]): as a mid-conversation system
+        message at `'operator'`, and below it as framed data on the user channel, with a note saying where it came from.
+        State from the user's client, such as a UI's, belongs in a capability at `'user'`; state a tool or server reports
+        in one at `'none'`. Use [`ContextState`][pydantic_ai.capabilities.ContextState] to state state from a function of the
+        run context without writing a capability.
+
+        Keep it quick and free of side effects: it runs on the agent's event loop before every request and reads the
+        run's `deps`, which is safe under durable execution. A capability that
+        [defers loading][pydantic_ai.capabilities.AbstractCapability.defer_loading] states its state once it's loaded.
+        When two capabilities state the same key, the later one's value is the one recorded.
+        """
+        return None
+
+    def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
+        """The state each capability in this tree states, with the authority it states it at, in dispatch order."""
+        if type(self).get_state is AbstractCapability.get_state:
+            return []
+        return [_StateSource(self, self.get_state(ctx._attributed_to(self)) or {}, self._effective_authority)]  # pyright: ignore[reportPrivateUsage]
+
+    @property
+    def _state_on_change(self) -> Literal['append', 'rewrite']:
+        """How the history keeps a changed value of this capability's state: see `StatePart.on_change`."""
+        return 'append'
 
     def _collect_instructions(self) -> list[SourcedInstruction[AgentDepsT]]:
         """Return this capability's instructions, each paired with the id to address it by.

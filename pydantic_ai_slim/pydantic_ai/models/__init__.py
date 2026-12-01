@@ -120,6 +120,7 @@ from .._special_tokens import (
     restore_special_tokens_in_response,
     restore_special_tokens_in_stream,
 )
+from .._state_parts import project_state
 from .._tool_status import TOOL_STATUS_TEXTS
 from .._unsupported_settings import (
     DEPRECATED_MODEL_WARNING_SUPPRESSED,
@@ -2237,6 +2238,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 inline_system=inline_system,
                 prefix=model_request_parameters.instruction_parts if model_request_parameters is not None else None,
             )
+        messages = project_state(messages, inline_system=inline_system)
         messages = _drop_capability_load_deltas(messages)
 
         messages = _render_system_prompt_contexts(
