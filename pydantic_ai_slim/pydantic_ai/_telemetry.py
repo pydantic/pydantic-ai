@@ -142,9 +142,9 @@ class RunTelemetry:
     These are for capabilities: from a capability hook, a tool a capability contributes, or its `for_run`. Every
     span and decision carries `pydantic_ai.capability.id`, the run's id for the capability using the context, so a
     trace says which capability did what. Application code, which isn't a capability, uses `logfire.span` or its own
-    tracer instead, and gets a `UserError` here. Without a capability to name, the spans are recorded without the id: in a capability's `for_run` when it has no
-    explicit `id`, as its run id comes later, and inside a durable unit that carries no capability, such as a tool
-    running in a Temporal activity.
+    tracer instead, and gets a `UserError` here. Without a capability to name, the spans are recorded without the
+    id: in a capability's `for_run` when it has no explicit `id`, as its run id comes later, and inside a durable
+    unit that carries no capability, such as a tool running in a Temporal activity.
 
     Attribute names are recorded as passed, not prefixed, so put your own in your own namespace, such as
     `acme.no_deletes.*`. Meant for tool and model request hooks and `before_run`: `for_run` runs before the run's
