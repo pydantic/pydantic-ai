@@ -108,16 +108,35 @@ class CloudflareClefModel(DecisionModel[httpx2.AsyncClient]):
 
     async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
         """Send one request to the account's Workers AI run endpoint."""
+        body, questions = self._request_body(request, model_settings)
+        question_names: dict[str, str] = {}
+        if any(_QUESTION_ID.fullmatch(name) is None for name in questions):
+            # Field aliases and route labels can exceed Cloudflare's question ID restrictions.
+            question_names = {f'q{index}': name for index, name in enumerate(questions)}
+            questions = {wire_name: questions[name] for wire_name, name in question_names.items()}
+            body['questions'] = {name: _wire(question) for name, question in questions.items()}
+        http_request = self._build_request(body, model_settings)
+        response = await send_request(self.client, http_request, model_name=self._model_name)
+        try:
+            parsed = _response_adapter.validate_json(response.content)
+        except ValidationError as e:
+            raise UnexpectedModelBehavior(f'Invalid response from Cloudflare Workers AI: {e}', response.text) from e
+        return _decision_response(parsed.result, questions, question_names, response)
+
+    def _request_body(
+        self, request: DecisionRequest, model_settings: DecisionModelSettings
+    ) -> tuple[dict[str, object], dict[str, DecisionQuestion]]:
+        """The JSON body to send, and the questions it asks, which an `extra_body` can override."""
         self._check_request_limits(image_count=len(request.images), question_count=len(request.questions))
         body: dict[str, object] = {
             'model': self._model_name.rsplit('/', 1)[-1],
             'state': request.state,
             'questions': {name: _wire(question) for name, question in request.questions.items()},
         }
+        for image in request.images:
+            if image.media_type not in ('image/png', 'image/jpeg', 'image/webp'):
+                raise UserError(f'Cloudflare Clef supports PNG, JPEG, and WebP images; got {image.media_type!r}.')
         if request.images:
-            for image in request.images:
-                if image.media_type not in ('image/png', 'image/jpeg', 'image/webp'):
-                    raise UserError(f'Cloudflare Clef supports PNG, JPEG, and WebP images; got {image.media_type!r}.')
             body['images'] = [image.data_uri for image in request.images]
 
         questions = request.questions
@@ -133,20 +152,15 @@ class CloudflareClefModel(DecisionModel[httpx2.AsyncClient]):
             except (ValidationError, TypeError) as e:
                 raise UserError(f'Cannot validate the Cloudflare `extra_body` override: {e}') from e
         self._check_request_limits(image_count=image_count, question_count=len(questions))
+        return body, questions
 
-        question_names: dict[str, str] = {}
-        if any(re.fullmatch(r'[A-Za-z0-9_.-]{1,100}', name) is None for name in questions):
-            # Field aliases and route labels can exceed Cloudflare's question ID restrictions.
-            question_names = {f'q{index}': name for index, name in enumerate(questions)}
-            questions = {wire_name: questions[name] for wire_name, name in question_names.items()}
-            body['questions'] = {name: _wire(question) for name, question in questions.items()}
-
+    def _build_request(self, body: dict[str, object], model_settings: DecisionModelSettings) -> httpx2.Request:
         timeout = model_settings.get('timeout')
         try:
             headers = httpx2.Headers(model_settings.get('extra_headers') or {})
             if 'Authorization' not in headers:
                 headers['Authorization'] = f'Bearer {self._api_key}'
-            http_request = self.client.build_request(
+            return self.client.build_request(
                 'POST',
                 f'{self.base_url}/ai/run/{self._model_name}',
                 json=body,
@@ -155,12 +169,6 @@ class CloudflareClefModel(DecisionModel[httpx2.AsyncClient]):
             )
         except (TypeError, ValueError) as e:
             raise UserError(f'Could not send this request to Cloudflare Workers AI: {e}') from e
-        response = await send_request(self.client, http_request, model_name=self._model_name)
-        try:
-            parsed = _response_adapter.validate_json(response.content)
-        except ValidationError as e:
-            raise UnexpectedModelBehavior(f'Invalid response from Cloudflare Workers AI: {e}', response.text) from e
-        return _decision_response(parsed.result, questions, question_names, response)
 
 
 def _decision_response(
@@ -194,6 +202,7 @@ class _CloudflareResponse:
     result: _SystemOneResponse
 
 
+_QUESTION_ID = re.compile(r'[A-Za-z0-9_.-]{1,100}')
 _response_adapter = TypeAdapter(_CloudflareResponse)
 _extra_body_adapter = TypeAdapter(dict[str, object])
 _images_adapter = TypeAdapter(list[str])
