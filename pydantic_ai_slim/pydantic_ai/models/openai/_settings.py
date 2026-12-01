@@ -431,8 +431,8 @@ class OpenAIResponsesModelSettings(OpenAIChatModelSettings, total=False):
     whether the response was stored or not.
 
     This makes later requests larger: one search and one opened page add about 24,000 characters to the input. A request
-    that continues server-side state with `openai_previous_response_id` or `openai_conversation_id` doesn't send the
-    call again, as the API already has its results.
+    that sends only what follows a response OpenAI holds, through `openai_previous_response_id` or
+    `openai_conversation_id`, doesn't send the call again.
     """
 
     openai_include_file_search_results: bool
