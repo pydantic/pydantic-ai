@@ -24,7 +24,6 @@ from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStor
 from pydantic_ai_pax.app import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins import herdr, herdr_client
 from pydantic_ai_pax.builtin_plugins.herdr_client import HerdrClient
-from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import (
@@ -88,7 +87,7 @@ async def test_inactive(missing: str, recorded: RecordingClient, monkeypatch: py
     assert isinstance(loaded.plugin, herdr.HerdrPlugin) and loaded.plugin.reporter is None
     assert loaded.capabilities == ()
     for event in (
-        SessionStart(agent=Agent(TestModel()), settings=Settings()),
+        SessionStart(agent=Agent(TestModel())),
         TurnStart(text='hello'),
         TurnEnd(text='hello', outcome='completed'),
         ConversationChanged(conversation_id='other', title=None),
@@ -122,7 +121,7 @@ async def test_question_state_and_cleanup(recorded: RecordingClient, answer_erro
         capabilities=[AskUser(answerer=answer), *loaded.capabilities],
     )
     with no_leaked_tasks():
-        await loaded.dispatch(SessionStart(agent=agent, settings=Settings()))
+        await loaded.dispatch(SessionStart(agent=agent))
         try:
             if answer_error:
                 with pytest.raises(ValueError, match='answerer failed'):
@@ -152,7 +151,7 @@ async def test_session_titles_metadata(recorded: RecordingClient, tmp_path: Path
     loaded = load_plugin(herdr.HerdrPlugin, host)
     session.on_change = loaded.dispatch
     session.plugins = loaded.capabilities
-    await loaded.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings()))
+    await loaded.dispatch(SessionStart(agent=Agent(TestModel())))
     first = session.conversation_id
     await session.prompt('hello')
     assert ('tab.rename', {'label': 'hello'}) in recorded.reports
@@ -227,7 +226,7 @@ async def test_resume_argv_database(
         settings_database=folder / filename if filename is not None else None,
     )
     loaded = load_plugin(herdr.HerdrPlugin, host)
-    await loaded.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings()))
+    await loaded.dispatch(SessionStart(agent=Agent(TestModel())))
     reference = next(params for method, params in recorded.reports if method == 'pane.report_agent_session')
     if with_database is None:
         assert 'resume_argv' not in reference
@@ -448,7 +447,7 @@ async def test_reported_agent_name(name: str | None, server: Server, monkeypatch
     monkeypatch.delenv('HERDR_TAB_ID', raising=False)
     loaded = load_plugin(herdr.HerdrPlugin, make_host())
     try:
-        await loaded.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings()))
+        await loaded.dispatch(SessionStart(agent=Agent(TestModel())))
         # Unloading discards queued reports, so let the worker deliver them first.
         await anyio.to_thread.run_sync(server.wait, 'pane.report_metadata')
     finally:

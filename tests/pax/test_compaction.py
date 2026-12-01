@@ -751,7 +751,7 @@ async def test_configured_settings_rebuild_the_chain_for_the_next_turn(
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(coder, compaction),
     )
     try:
@@ -787,7 +787,7 @@ async def test_auto_compact_sets_the_trigger_for_the_next_turn(tmp_path: Path) -
         store=store,
         console=Console(file=io.StringIO()),
         commands=commands,
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(compaction,),
     )
 
@@ -884,7 +884,7 @@ async def test_auto_compact_alone_opens_the_compaction_settings(
         store=store,
         console=Console(file=io.StringIO(), force_terminal=True),
         commands=commands,
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(compaction,),
     )
 
@@ -1123,7 +1123,7 @@ async def test_feature_settings_are_tagged_for_older_builds(tmp_path: Path) -> N
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(compaction,),
     )
     try:

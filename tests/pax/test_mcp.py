@@ -214,7 +214,7 @@ async def test_loader_persistence_disable_and_project_plugin_trust(tmp_path: Pat
         store=store,
         console=Console(file=io.StringIO()),
         commands=commands,
-        session_start=lambda: SessionStart(agent=agent, settings=store.load()),
+        session_start=lambda: SessionStart(agent=agent),
         builtin=(builtin,),
         project=(project,),
     )

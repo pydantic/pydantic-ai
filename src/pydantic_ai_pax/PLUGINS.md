@@ -11,8 +11,10 @@ what you want, you're done.
 Pax groups its shell implementation into `cli/`, `config/`, `runtime/`,
 `models/`, `plugins/`, and `ui/`. Built-in plugin implementations live in
 `builtin_plugins/`. These are source directories, not extra plugin APIs:
-continue importing `PluginHost` from `pydantic_ai_pax.plugins` and `Command`
-from `pydantic_ai_pax.commands`.
+import plugin types and helpers (including `Plugin`, `PluginHost`, `Command`,
+`SettingsMenu`, `StatusSegment`, `Spinner`, `KeyReference`, `SavedKey`,
+`OAuthSignIn`, `PKCESignIn`, and sign-in helpers) from `pydantic_ai_pax.plugins`.
+`Command` also remains importable from `pydantic_ai_pax.commands`.
 
 ## Startup
 
@@ -2784,7 +2786,7 @@ Ten `async` methods fire outside the agent run, in the shell:
 
 | Method | When | Event fields | Can change things? |
 |---|---|---|---|
-| `on_session_start` | Pax has started, before the first prompt, or the plugin loaded mid-session; for a session-scoped plugin, also when a live session opens (`host.live.open` or `new`, as the web UI does) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)) | `agent`, `settings`, `conversation_chosen` | no |
+| `on_session_start` | Pax has started, before the first prompt, or the plugin loaded mid-session; for a session-scoped plugin, also when a live session opens (`host.live.open` or `new`, as the web UI does) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)) | `agent`, `conversation_chosen` | no |
 | `on_session_end` | Pax is quitting, or the plugin is unloading; for a session-scoped plugin, also when its session closes (idle for an hour, or `host.live.close`, with `reason='exit'`) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)) | `reason`: `exit`, `eof`, or `error` | no |
 | `on_turn_start` | you pressed Enter on a prompt, or a plugin sent one with `send_input` | `text` | yes: edit `event.text`, or `event.cancel()` |
 | `on_turn_end` | the turn finished, failed, or was interrupted | `text`, `outcome`, `result`, `error` | no |
@@ -2850,12 +2852,6 @@ or `restarting` when Pax is about to exit and start the new build in its place, 
 its progress bars into plain lines, which Pax still prints, so it does that only for a page that
 has no terminal to watch. Nothing fires when there is nothing to install, or on Windows, where the
 install runs after Pax exits.
-
-`on_task_progress` and `on_install_progress` were called `on_task_event` and `on_update_progress`,
-with events `TaskEvent` and `UpdateProgress`. A plugin that still defines an old handler name keeps
-receiving the event, with a `PydanticAIDeprecationWarning` when its class is defined, and the old
-event names still import with the same warning. Pax hides warnings, so you see it in your tests,
-or when you run `pax` with `PYTHONWARNINGS=default`. Rename them; the old names will be removed.
 
 Ctrl+C during an agent run keeps the prompt and captured partial messages in
 conversation history for the next turn. Cancellation still reaches the running
@@ -2961,8 +2957,7 @@ method, calling it stops the action before it happens (for example
 ```python
 from collections.abc import Sequence
 
-from pydantic_ai_pax.commands import Command
-from pydantic_ai_pax.plugins import Plugin
+from pydantic_ai_pax.plugins import Command, Plugin
 
 
 class Greet(Plugin):
@@ -3028,8 +3023,7 @@ commands use it to send a skill's instructions:
 ```python
 from collections.abc import Sequence
 
-from pydantic_ai_pax.commands import Command
-from pydantic_ai_pax.plugins import Plugin
+from pydantic_ai_pax.plugins import Command, Plugin
 
 
 class Standup(Plugin):
@@ -3486,8 +3480,7 @@ from collections.abc import Sequence
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai.capabilities import AgentCapability
 
-from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey
-from pydantic_ai_pax.plugins import Plugin
+from pydantic_ai_pax.plugins import KeyReference, Plugin, SavedKey
 
 
 class MySettings(BaseModel):
@@ -3535,7 +3528,7 @@ rows retain their Enter-only flow. Enter still opens the row's editor or choices
 **Save & close** only leaves with edits already saved. The menu is declared,
 not run, so it is not tied to the terminal.
 
-A `SettingsMenu` (from `pydantic_ai_pax.plugins.menus`) has:
+A `SettingsMenu` (from `pydantic_ai_pax.plugins`) has:
 
 - `source`, your `FieldSource`: its `title`, its `rows()` (a `FieldRow` each), and
   `current`, `problem`, `apply`, and `reset` for a row. Each method is synchronous
@@ -3576,7 +3569,7 @@ A `FieldRow` with an action may set `button`, what the web UI's button for it sa
 `host.command_menu`'s actions, needs `view` and `text`'s `multiline` too.
 
 ```python
-from pydantic_ai_pax.plugins.menus import Dialogs, Option, SettingsMenu
+from pydantic_ai_pax.plugins import Dialogs, Option, Plugin, SettingsMenu
 
 
 class Notify(Plugin[NotifySettings]):
@@ -3621,7 +3614,7 @@ the conventional environment-style label (`GITHUB_TOKEN`, `ORDINAL_ACCESS_TOKEN`
 so plugins that need the same credential share it. The label is only a name; it
 does not export or read an environment variable.
 
-For a token row, `await pydantic_ai_pax.plugins.keys.choose_key(name=..., label=..., dialogs=...)`
+For a token row, `await choose_key(name=..., label=..., dialogs=...)` (from `pydantic_ai_pax.plugins`)
 offers the saved `/keys` by name, or a masked input when no keys are saved. Pass
 the `Dialogs` your settings menu action receives, so it asks wherever the menu was
 opened. `check`, if given, raises `ValueError` for a picked or typed value the
@@ -3638,11 +3631,11 @@ Pax waits for every plugin to load before the first prompt, and a prompt waits
 for its tools. A browser sign-in started there that the user cannot finish holds
 everything up. So a plugin signs in only when the user asks, from its settings
 menu or a command, and runs use only what is already stored.
-`pydantic_ai_pax.plugins.sign_in` provides one way to do that:
+`pydantic_ai_pax.plugins` (and `pydantic_ai_pax.plugins.sign_in`) provides one way to do that:
 
 - A `SignInMethod` is one service's sign-in: `service`, `setup` (the command that
   signs in), `signed_in()`, `async sign_in(show=...)`, and `sign_out()`.
-  `pydantic_ai_pax.mcp.OAuthSignIn(name=..., service=..., setup=..., url=...)` is
+  `OAuthSignIn(name=..., service=..., setup=..., url=...)` (from `pydantic_ai_pax.plugins`) is
   the one for an MCP server with OAuth (FastMCP's flow, with tokens in the keyring
   as `/mcp` keeps them). Its `client()` builds a run's connection, which uses and
   refreshes the stored tokens and raises `SignInRequiredError` instead of opening a
@@ -3664,14 +3657,14 @@ menu or a command, and runs use only what is already stored.
 
 The built-in `day_ai` plugin is a short, complete example.
 
-### Sign in through the browser: `pkce.PKCESignIn`
+### Sign in through the browser: `PKCESignIn`
 
 For a service whose OAuth needs a registered app but accepts PKCE instead of a
 client secret (a public client), describe the app once and let Pax run the
 authorization-code flow, keep the tokens, and renew them:
 
 ```python
-from pydantic_ai_pax.pkce import PKCESignIn, PublicClient
+from pydantic_ai_pax.plugins import PKCESignIn, PublicClient
 
 client = PublicClient(
     authorize_url='https://example.com/oauth/authorize',
@@ -3683,7 +3676,7 @@ client = PublicClient(
 sign_in = PKCESignIn(client=client, account='example-oauth', service='Example', setup='/plugins configure example')
 ```
 
-`await plugin_keys.browser_sign_in(sign_in, dialogs)` signs in from a settings
+`await browser_sign_in(sign_in, dialogs)` (from `pydantic_ai_pax.plugins`) signs in from a settings
 menu behind a waiting screen that shows the URL, through the `Dialogs` the menu's
 action receives, and returns `False` when the user presses Esc. Outside a menu, `await sign_in.sign_in()` opens the browser directly.
 Before each run, `await sign_in.token()` returns an access token, refreshing it
@@ -3805,8 +3798,7 @@ defaults, validation, cross-build compatibility, and direct JSON examples.
 ```python
 from collections.abc import Sequence
 
-from pydantic_ai_pax.plugins import Plugin
-from pydantic_ai_pax.ui.rendering.status import StatusSegment
+from pydantic_ai_pax.plugins import Plugin, StatusSegment
 
 
 class Where(Plugin):
@@ -3824,7 +3816,7 @@ text only; the colours in the row belong to Pax. A fragment that raises shows
 its error name in the row instead, so one broken plugin cannot take the footer
 down.
 
-Return `StatusLink(text=..., url=...)` from `pydantic_ai_pax.ui.rendering.status`
+Return `StatusLink(text=..., url=...)` from `pydantic_ai_pax.plugins`
 to show a link. The row shows the text followed by `↗`, and a click on it opens
 the `http` or `https` URL in your browser. Other places that show the row, such
 as the line prompt, show only the text. The built-in `sandbox` plugin uses one
@@ -3833,8 +3825,7 @@ for `watch live ↗` while computer use is on.
 ```python
 from collections.abc import Sequence
 
-from pydantic_ai_pax.plugins import Plugin
-from pydantic_ai_pax.ui.rendering.status import StatusLink, StatusSegment
+from pydantic_ai_pax.plugins import Plugin, StatusLink, StatusSegment
 
 
 class Docs(Plugin):
@@ -3887,8 +3878,7 @@ Adds a working animation to `/spinner`. The user selects it there or with
 ```python
 from collections.abc import Sequence
 
-from pydantic_ai_pax.plugins import Plugin
-from pydantic_ai_pax.ui.rendering.spinners import Spinner, build_spinner
+from pydantic_ai_pax.plugins import Plugin, Spinner, build_spinner
 
 
 class Wave(Plugin):
@@ -4019,11 +4009,10 @@ offer them without adding them first. A failed sign-in adds nothing.
 
 A sign-in often prints a URL and then asks for something to paste back, such as
 the address the browser ended on. Print with `host.console`, then ask with
-`read_line` from `pydantic_ai_pax.ui.prompt.line_input`:
+`read_line` from `pydantic_ai_pax.plugins`:
 
 ```python
-from pydantic_ai_pax.plugins import PluginHost
-from pydantic_ai_pax.ui.prompt.line_input import read_line
+from pydantic_ai_pax.plugins import PluginHost, read_line
 
 
 async def sign_in(host: PluginHost, authorization_url: str) -> str:
@@ -4200,8 +4189,7 @@ plugins are process-scoped. Any other plugin should keep the default, `'session'
 from collections import Counter
 from collections.abc import Sequence
 
-from pydantic_ai_pax.plugins import NoSettings, Plugin, PluginHost, TurnEnd
-from pydantic_ai_pax.ui.rendering.status import StatusSegment
+from pydantic_ai_pax.plugins import NoSettings, Plugin, PluginHost, StatusSegment, TurnEnd
 
 
 class Turns(Plugin):

@@ -304,11 +304,6 @@ async def test_oauth_over_sse_and_with_headers() -> None:
     assert transport.url == 'https://mcp.example/sse'
 
 
-def test_sign_in_required_error_keeps_its_deprecated_name() -> None:
-    from pydantic_ai.exceptions import PydanticAIDeprecationWarning
-
+def test_sign_in_required_error_is_a_user_error() -> None:
     assert issubclass(SignInRequiredError, UserError)
-    with pytest.warns(PydanticAIDeprecationWarning, match='`SignInRequired` has been renamed to `SignInRequiredError`'):
-        from pydantic_ai_pax.plugins.sign_in import SignInRequired
-    assert SignInRequired is SignInRequiredError
-    assert not hasattr(sign_in, 'SignInMissing')
+    assert not hasattr(sign_in, 'SignInRequired')

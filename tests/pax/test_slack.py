@@ -399,7 +399,7 @@ def declarations(store: SettingsStore) -> dict[str, PluginSettings]:
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=DEFAULT_PLUGINS,
     )
     return {entry.name: entry.declaration for entry in loader.entries()}

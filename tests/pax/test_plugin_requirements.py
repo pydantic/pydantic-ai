@@ -90,7 +90,7 @@ class Harness:
             store=self.store,
             console=Console(file=self.output, width=200),
             commands=Commands(),
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=self.store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=builtin,
         )
 

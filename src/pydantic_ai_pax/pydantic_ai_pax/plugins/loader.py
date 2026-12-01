@@ -400,7 +400,7 @@ class SessionPlugins(Generic[DepsT]):
 
     def renderers(self) -> list[Renderer]:
         """Consulted before the default display, in load order."""
-        return [loaded.plugin.render for loaded in self._loaded.values() if loaded.plugin.has_render]
+        return [loaded.plugin.render for loaded in self._loaded.values() if loaded.has_render]
 
     def status_segments(self) -> list[StatusSegment]:
         """Appended to the status row, in load order."""
@@ -961,7 +961,7 @@ class SessionPlugins(Generic[DepsT]):
         """Open the plugin's settings menu, then load it again if its saved settings changed."""
         _requested('configure', name)
         async with self._settings_open(name) as loaded:
-            if not loaded.plugin.has_configure:
+            if not loaded.has_configure:
                 raise ValueError(f'Plugin {name} has no settings menu; replace its declaration with /plugins add.')
             return await loaded.plugin.configure()
 
@@ -1023,7 +1023,7 @@ class SessionPlugins(Generic[DepsT]):
     def configurable(self, name: str) -> bool:
         """Whether the plugin is loaded and offers a settings menu by overriding `configure`."""
         loaded = self._entry(name).loaded
-        return loaded is not None and loaded.plugin.has_configure
+        return loaded is not None and loaded.has_configure
 
     async def _configure_new(self, name: str, message: str) -> str:
         """After enable or add, open a newly loaded plugin's settings menu, if it has one."""
@@ -1220,7 +1220,7 @@ def _info(entry: PluginEntry[DepsT]) -> PluginInfo:
         error=entry.error,
         notice=entry.ignored,
         provides=loaded.summary() if loaded is not None else '',
-        has_menu=loaded is not None and loaded.plugin.has_configure,
+        has_menu=loaded is not None and loaded.has_configure,
         settings_menu=loaded is not None and loaded.plugin.settings_menu() is not None,
         settings_model=None if settings is None else model,
         settings=settings,

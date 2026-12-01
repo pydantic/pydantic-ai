@@ -146,9 +146,7 @@ async def open_stock_agent(
                 store=store,
                 console=console,
                 commands=Commands(workspace=lambda: root),
-                session_start=lambda: SessionStart(
-                    agent=template, settings=Settings(model=model if isinstance(model, str) else None)
-                ),
+                session_start=lambda: SessionStart(agent=template),
                 builtin=declarations,
                 workspace=lambda: root,
                 resolve_model=models.resolve,

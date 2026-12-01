@@ -212,7 +212,7 @@ async def test_old_coder_declarations_load_without_rewriting_preferences(
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
     await loader.load_all()
     coder, *_skills = loader.capabilities()

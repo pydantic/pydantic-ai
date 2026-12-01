@@ -1,26 +1,25 @@
 """The declarative plugin API: subclass `Plugin` and override what it contributes, as with `AbstractCapability`."""
 
+import importlib
 import re
-import warnings
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import islice
 from pathlib import Path
-from typing import ClassVar, Generic, Literal, Never, Protocol, Self, TypeVar, cast, get_args, get_origin
+from typing import TYPE_CHECKING, ClassVar, Generic, Literal, Never, Protocol, Self, TypeVar, cast, get_args, get_origin
 from uuid import uuid4
 
 from anyio import to_thread
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 from rich.console import Console, RenderableType
 from termflow.tui.completion import CompleteEvent, Completion, Document
-from typing_extensions import TypeVar as DefaultTypeVar, deprecated, get_original_bases
+from typing_extensions import TypeVar as DefaultTypeVar, get_original_bases
 
 from pydantic_ai import AgentRunResult, AgentStreamEvent
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability
-from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import BinaryContent, ModelMessage
 from pydantic_ai.models import Model
 from pydantic_ai.providers import infer_provider_class
@@ -31,12 +30,128 @@ from pydantic_ai_harness.step_persistence import StepStore
 from pydantic_ai_harness.step_persistence.conversations import ConversationOrder, ConversationSummary, SavedConversation
 from pydantic_ai_harness.sub_agents import DelegationOutcome
 from pydantic_ai_pax.commands import Command, Commands
-from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.plugin_requirements import Requirements, declared_requirements
 from pydantic_ai_pax.models import CLAI_PROVIDERS, LOGIN_ALIASES, LOGINS
-from pydantic_ai_pax.plugins.menus import SettingsMenu
-from pydantic_ai_pax.ui.rendering.spinners import Spinner
-from pydantic_ai_pax.ui.rendering.status import Status, StatusSegment
+from pydantic_ai_pax.plugins.menus import (
+    Action,
+    ChoicePreview,
+    CloseMenu,
+    Dialogs,
+    FieldRow,
+    FieldSource,
+    Option,
+    SettingsMenu,
+)
+from pydantic_ai_pax.ui.rendering.spinners import Spinner, build_spinner
+from pydantic_ai_pax.ui.rendering.status import Status, StatusLink, StatusSegment
+
+if TYPE_CHECKING:
+    from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, resolve_key
+    from pydantic_ai_pax.mcp.tokens import OAuthSignIn
+    from pydantic_ai_pax.pkce import PKCESignIn, PublicClient
+    from pydantic_ai_pax.plugins.keys import browser_sign_in, choose_key
+    from pydantic_ai_pax.plugins.sign_in import (
+        Signing,
+        SignInMethod,
+        SignInRequiredError,
+        not_signed_in,
+        run_subcommand,
+        sign_in_command,
+        sign_in_now,
+        sign_out_now,
+        wait_for_sign_in,
+        warn_if_signed_out,
+    )
+    from pydantic_ai_pax.ui.prompt.line_input import read_line
+
+__all__ = (
+    'COMPLETION_LIMIT',
+    'AccountUsage',
+    'Action',
+    'ChoicePreview',
+    'CloseMenu',
+    'Command',
+    'CommandEnd',
+    'ComposerAnswerer',
+    'Conversation',
+    'ConversationChanged',
+    'DepsT',
+    'Dialogs',
+    'FieldRow',
+    'FieldSource',
+    'ForkEnd',
+    'ForkInfo',
+    'ForkStatus',
+    'FullScreen',
+    'HostEvent',
+    'InstallProgress',
+    'KeyReference',
+    'LiveSession',
+    'LiveSessions',
+    'LoadedPlugin',
+    'ModelProvider',
+    'ModelT',
+    'NoSettings',
+    'OAuthSignIn',
+    'Option',
+    'PKCESignIn',
+    'PanelIcon',
+    'PanelView',
+    'Plugin',
+    'PluginCatalog',
+    'PluginHost',
+    'PluginInfo',
+    'PluginLoadFailed',
+    'PluginLogin',
+    'PluginOrigin',
+    'PluginScope',
+    'PluginStatus',
+    'PublicClient',
+    'QueuedInput',
+    'Renderer',
+    'ResultT',
+    'SavedKey',
+    'SendInput',
+    'SessionCatalog',
+    'SessionEnd',
+    'SessionEndReason',
+    'SessionStart',
+    'SettingsMenu',
+    'SettingsProvider',
+    'SettingsT',
+    'SidePanel',
+    'SignInMethod',
+    'SignInRequiredError',
+    'Signing',
+    'Spinner',
+    'Status',
+    'StatusLink',
+    'StatusSegment',
+    'TaskCatalog',
+    'TaskInfo',
+    'TaskProgress',
+    'Transcript',
+    'TurnEnd',
+    'TurnOutcome',
+    'TurnStart',
+    'UpdateStage',
+    'UsageWindow',
+    'bare_screen',
+    'browser_sign_in',
+    'build_spinner',
+    'choose_key',
+    'collect',
+    'load_plugin',
+    'not_signed_in',
+    'read_line',
+    'resolve_key',
+    'run_subcommand',
+    'sign_in_command',
+    'sign_in_now',
+    'sign_out_now',
+    'wait_for_sign_in',
+    'warn_if_signed_out',
+)
 
 DepsT = DefaultTypeVar('DepsT', default=None)
 ModelT = TypeVar('ModelT', bound=BaseModel)
@@ -611,7 +726,6 @@ class SessionStart:
     """Pax is ready for prompts. Each plugin receives this once, when it loads."""
 
     agent: AbstractAgent[Never, object]
-    settings: Settings
     conversation_chosen: bool = False
     """Whether launch options (`--resume`, `--continue`, `--session-id`, `--fork-session`) picked `host.conversation`.
 
@@ -1256,10 +1370,6 @@ def _as_model(argument: object) -> type[BaseModel] | None:
     return argument if isinstance(argument, type) and issubclass(argument, BaseModel) else None
 
 
-_RENAMED_HANDLERS = {'on_task_event': 'on_task_progress', 'on_update_progress': 'on_install_progress'}
-"""Deprecated `on_*` names a plugin may still define, each routed to the hook that replaced it."""
-
-
 class Plugin(Generic[SettingsT, DepsT]):
     """A Pax plugin, declared by overriding what it contributes, as an `AbstractCapability` is.
 
@@ -1289,20 +1399,6 @@ class Plugin(Generic[SettingsT, DepsT]):
         settings = _as_model(_settings_argument(cls))
         if settings is not None:
             cls.settings_type = settings
-        for old, new in _RENAMED_HANDLERS.items():
-            # The nearest class defining either name decides, so a legacy handler a mixin brings is routed too.
-            owner = next(base for base in cls.__mro__ if old in base.__dict__ or new in base.__dict__)
-            renamed = new in owner.__dict__
-            if owner is Plugin or old not in owner.__dict__ or (renamed and owner is not cls):
-                continue
-            warnings.warn(
-                f'`{cls.__name__}.{old}` is deprecated; rename it to `{new}`. '
-                'The old name will be removed in a future release.',
-                PydanticAIDeprecationWarning,
-                stacklevel=2,
-            )
-            if not renamed:
-                setattr(cls, new, owner.__dict__[old])
 
     def __init__(self, host: PluginHost[DepsT], settings: SettingsT) -> None:
         """Keep the host and validated settings; override to set up state the `get_*` methods share."""
@@ -1429,32 +1525,6 @@ class Plugin(Generic[SettingsT, DepsT]):
     async def on_install_progress(self, event: InstallProgress) -> None:
         """`/update` started installing a newer Pax, uv printed a line, or the install ended."""
 
-    @deprecated('`on_task_event` has been renamed to `on_task_progress`.', category=PydanticAIDeprecationWarning)
-    async def on_task_event(self, event: TaskProgress) -> None:
-        """The former name of `on_task_progress`; a plugin that defines it still receives `TaskProgress`."""
-
-    @deprecated(
-        '`on_update_progress` has been renamed to `on_install_progress`.', category=PydanticAIDeprecationWarning
-    )
-    async def on_update_progress(self, event: InstallProgress) -> None:
-        """The former name of `on_install_progress`; a plugin that defines it still receives `InstallProgress`."""
-
-    @property
-    def has_configure(self) -> bool:
-        """Whether this plugin offers a settings menu, by overriding `settings_menu` or `configure`."""
-        cls = type(self)
-        return cls.settings_menu is not Plugin.settings_menu or cls.configure is not Plugin.configure
-
-    @property
-    def has_render(self) -> bool:
-        """Whether this plugin overrides `render`."""
-        return type(self).render is not Plugin.render
-
-    @property
-    def hook_count(self) -> int:
-        """How many host events this plugin overrides a handler for."""
-        return sum(getattr(type(self), name) is not getattr(Plugin, name) for name in _HANDLERS.values())
-
 
 _HANDLERS: dict[type[HostEvent], str] = {
     SessionStart: 'on_session_start',
@@ -1470,19 +1540,33 @@ _HANDLERS: dict[type[HostEvent], str] = {
 }
 
 
-_RENAMED_EVENTS: dict[str, type[HostEvent]] = {'TaskEvent': TaskProgress, 'UpdateProgress': InstallProgress}
-"""Deprecated names of host events, kept importable."""
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    'KeyReference': ('pydantic_ai_pax.config.api_keys', 'KeyReference'),
+    'OAuthSignIn': ('pydantic_ai_pax.mcp.tokens', 'OAuthSignIn'),
+    'PKCESignIn': ('pydantic_ai_pax.pkce', 'PKCESignIn'),
+    'PublicClient': ('pydantic_ai_pax.pkce', 'PublicClient'),
+    'SavedKey': ('pydantic_ai_pax.config.api_keys', 'SavedKey'),
+    'SignInMethod': ('pydantic_ai_pax.plugins.sign_in', 'SignInMethod'),
+    'SignInRequiredError': ('pydantic_ai_pax.plugins.sign_in', 'SignInRequiredError'),
+    'Signing': ('pydantic_ai_pax.plugins.sign_in', 'Signing'),
+    'browser_sign_in': ('pydantic_ai_pax.plugins.keys', 'browser_sign_in'),
+    'choose_key': ('pydantic_ai_pax.plugins.keys', 'choose_key'),
+    'not_signed_in': ('pydantic_ai_pax.plugins.sign_in', 'not_signed_in'),
+    'read_line': ('pydantic_ai_pax.ui.prompt.line_input', 'read_line'),
+    'resolve_key': ('pydantic_ai_pax.config.api_keys', 'resolve_key'),
+    'run_subcommand': ('pydantic_ai_pax.plugins.sign_in', 'run_subcommand'),
+    'sign_in_command': ('pydantic_ai_pax.plugins.sign_in', 'sign_in_command'),
+    'sign_in_now': ('pydantic_ai_pax.plugins.sign_in', 'sign_in_now'),
+    'sign_out_now': ('pydantic_ai_pax.plugins.sign_in', 'sign_out_now'),
+    'wait_for_sign_in': ('pydantic_ai_pax.plugins.sign_in', 'wait_for_sign_in'),
+    'warn_if_signed_out': ('pydantic_ai_pax.plugins.sign_in', 'warn_if_signed_out'),
+}
 
 
 def __getattr__(name: str) -> object:
-    if event := _RENAMED_EVENTS.get(name):
-        warnings.warn(
-            f'`pydantic_ai_pax.plugins.{name}` has been renamed to `{event.__name__}`. '
-            'Update your imports; this deprecated alias will be removed in a future release.',
-            PydanticAIDeprecationWarning,
-            stacklevel=2,
-        )
-        return event
+    if target := _LAZY_EXPORTS.get(name):
+        module_name, attr_name = target
+        return getattr(importlib.import_module(module_name), attr_name)
     raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
@@ -1513,13 +1597,25 @@ class LoadedPlugin(Generic[DepsT]):
         name = _HANDLERS[event]
         return getattr(type(self.plugin), name) is not getattr(Plugin, name)
 
+    @property
+    def has_configure(self) -> bool:
+        """Whether this plugin offers a settings menu, by overriding `settings_menu` or `configure`."""
+        cls = type(self.plugin)
+        return cls.settings_menu is not Plugin.settings_menu or cls.configure is not Plugin.configure
+
+    @property
+    def has_render(self) -> bool:
+        """Whether this plugin overrides `render`."""
+        return type(self.plugin).render is not Plugin.render
+
     def summary(self) -> str:
         """One line for the `/plugins` menu, naming only what the plugin contributes."""
+        hook_count = sum(self.handles(event) for event in _HANDLERS)
         counts = (
             (len(list(self.commands)), 'command', 'commands'),
-            (self.plugin.hook_count, 'hook', 'hooks'),
+            (hook_count, 'hook', 'hooks'),
             (len(self.capabilities), 'capability', 'capabilities'),
-            (int(self.plugin.has_render), 'renderer', 'renderers'),
+            (int(self.has_render), 'renderer', 'renderers'),
             (len(self.status_segments), 'status segment', 'status segments'),
         )
         parts = [f'{count} {one if count == 1 else many}' for count, one, many in counts if count]
