@@ -519,10 +519,11 @@ def _render_transcript(messages: Sequence[ModelMessage], run_id: str | None) -> 
     runs passed as history; when no message carries `run_id` (history without run ids), the whole
     history is treated as this run. The request is the user prompts and user speech, and a
     sub-agent's task in the delegating agent's words, sent before the agent's first response or
-    tool activity in this run, including responses that render nothing (thinking only). System prompts and thinking parts are omitted: the judge evaluates
-    observable behavior (what was asked, said, called, and returned), not the agent's
-    configuration or private reasoning. A judge's steering is found by its metadata and rendered as
-    steering rather than as a user message, so the judge can tell whether the agent followed it.
+    tool activity in this run, including responses that render nothing (thinking only). System
+    prompts and thinking parts are omitted: the judge evaluates observable behavior (what was
+    asked, said, called, and returned), not the agent's configuration or private reasoning. A
+    judge's steering is found by its metadata and rendered as steering rather than as a user
+    message, so the judge can tell whether the agent followed it.
     """
     start = _run_start(messages, run_id)
     earlier_request, earlier_rest = _render_lines(messages[:start])
