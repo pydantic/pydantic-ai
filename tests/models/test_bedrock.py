@@ -866,7 +866,7 @@ async def test_bedrock_request_client_side_error_not_wrapped(
 
 @pytest.mark.parametrize('stream', [False, True])
 async def test_bedrock_credential_refresh_error_falls_back(allow_model_requests: None, env: TestEnv, stream: bool):
-    """botocore refreshes expired credentials while it signs the request, so a failed refresh escapes the API call.
+    """botocore refreshes expired credentials while it signs the request, so a failed refresh surfaces from the API call.
 
     Not a VCR test: the refresh fails before a request is sent.
     """
