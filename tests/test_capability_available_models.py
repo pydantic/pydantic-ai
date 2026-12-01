@@ -206,6 +206,43 @@ async def test_gateway_model_ids_use_the_gateway_credentials(monkeypatch: pytest
     assert answered_by(await agent.run('x')) == ['gateway']
 
 
+async def test_first_set_variable_decides(monkeypatch: pytest.MonkeyPatch):
+    # The Gateway provider uses `PYDANTIC_AI_GATEWAY_API_KEY` whenever it's set, even when empty, and only then
+    # falls back to `PAIG_API_KEY`, so an empty primary variable makes its candidates unusable.
+    anthropic = FunctionModel(_answer, model_name='anthropic')
+    agent = Agent(
+        capabilities=[
+            AvailableModels('gateway/anthropic:claude-sonnet-5-5', 'anthropic:claude-sonnet-5-5'),
+            ResolveModelId(lambda ctx, model_id: anthropic),
+        ]
+    )
+    monkeypatch.setenv('PYDANTIC_AI_GATEWAY_API_KEY', '')
+    monkeypatch.setenv('PAIG_API_KEY', 'secret')
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'secret')
+    assert answered_by(await agent.run('x')) == ['anthropic']
+
+
+@pytest.mark.parametrize('provider', sorted(AvailableModels.provider_credentials))
+def test_provider_credentials_match_what_each_provider_reads(provider: str, monkeypatch: pytest.MonkeyPatch):
+    """Without its variables a provider can't be built, and with only the first one set, it can."""
+    from pydantic_ai.providers import infer_provider
+
+    provider_id = 'gateway/anthropic' if provider == 'gateway' else provider
+    for env_vars in AvailableModels.provider_credentials.values():
+        for env_var in env_vars:
+            monkeypatch.delenv(env_var, raising=False)
+    try:
+        with pytest.raises(UserError):
+            infer_provider(provider_id)
+    except ImportError:  # pragma: no cover
+        pytest.skip(f'the `{provider}` provider needs an optional dependency')
+    if provider == 'gateway':
+        # A key that doesn't encode a region also needs a base URL.
+        monkeypatch.setenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.example.com')
+    monkeypatch.setenv(AvailableModels.provider_credentials[provider][0], 'dummy')
+    infer_provider(provider_id)
+
+
 async def test_credentials_replace_a_listed_provider(monkeypatch: pytest.MonkeyPatch):
     anthropic = FunctionModel(_answer, model_name='anthropic')
     agent = Agent(

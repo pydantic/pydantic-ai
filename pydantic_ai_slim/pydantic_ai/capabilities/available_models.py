@@ -91,11 +91,17 @@ class AvailableModels(ModelFallback[AgentDepsT]):
         'together': ('TOGETHER_API_KEY',),
         'moonshotai': ('MOONSHOTAI_API_KEY',),
         'huggingface': ('HF_TOKEN',),
-        'github': ('GITHUB_API_KEY',),
+        'zai': ('ZAI_API_KEY',),
+        'meta': ('META_API_KEY',),
+        'crusoe': ('CRUSOE_API_KEY',),
+        'heroku': ('HEROKU_INFERENCE_KEY',),
+        'typesafe': ('TYPESAFE_API_KEY',),
     }
     """The environment variables each provider reads its API key from, keyed by the provider prefix of a model ID.
 
-    Any of a provider's variables being set makes its candidates usable. A `gateway/...` model ID uses the
+    The first of a provider's variables that's set decides whether its candidates are usable: set to an empty
+    value, it makes them unusable even when a later one is set, as the Gateway provider reads them. A `gateway/...`
+    model ID uses the
     `gateway` entry. Providers that authenticate in other ways, like Bedrock's and Google Cloud's credential
     chains, aren't listed: pass the variables that hold their credentials as `credentials`.
     """
@@ -174,7 +180,13 @@ class AvailableModels(ModelFallback[AgentDepsT]):
         return self.credentials.get(provider) or self.provider_credentials.get(provider, ())
 
     def _is_usable(self, model: Model | str) -> bool:
-        return isinstance(model, Model) or any(os.environ.get(env_var) for env_var in self._env_vars(model))
+        if isinstance(model, Model):
+            return True
+        for env_var in self._env_vars(model):
+            value = os.environ.get(env_var)
+            if value is not None:
+                return bool(value)
+        return False
 
     def _usable(self) -> list[Model | KnownModelName | str]:
         return [model for model in self.models if self._is_usable(model)]
