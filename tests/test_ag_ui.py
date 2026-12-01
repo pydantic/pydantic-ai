@@ -3917,7 +3917,12 @@ def test_dump_load_roundtrip_multiple_thinking_parts() -> None:
 
 
 def test_dump_load_roundtrip_binary_content() -> None:
-    """Test round-trip for binary content in user prompts (images, documents, etc.)."""
+    """Test round-trip for binary content in user prompts (images, documents, etc.).
+
+    A plain image `BinaryContent` comes back as a `BinaryImage`, as `ModelMessagesTypeAdapter` loads it;
+    everything else comes back unchanged.
+    """
+    image = BinaryContent(data=b'raw image data', media_type='image/jpeg')
     original: list[ModelMessage] = [
         ModelRequest(
             parts=[
@@ -3925,7 +3930,7 @@ def test_dump_load_roundtrip_binary_content() -> None:
                     content=[
                         'Describe this image',
                         ImageUrl(url='https://example.com/image.png', media_type='image/png'),
-                        BinaryContent(data=b'raw image data', media_type='image/jpeg'),
+                        image,
                     ]
                 ),
             ]
@@ -3937,6 +3942,10 @@ def test_dump_load_roundtrip_binary_content() -> None:
     reloaded = AGUIAdapter.load_messages(ag_ui_msgs)
     _sync_load_bookkeeping(original, reloaded)
 
+    reloaded_prompt = message_part(reloaded, UserPromptPart)
+    assert isinstance(reloaded_prompt.content, list)
+    assert reloaded_prompt.content[2] == BinaryImage(data=image.data, media_type=image.media_type)
+    reloaded_prompt.content[2] = image
     assert reloaded == original
 
 
@@ -4043,6 +4052,63 @@ def test_dump_load_roundtrip_builtin_tool_return() -> None:
     _sync_load_bookkeeping(original, reloaded)
 
     assert reloaded == original
+
+
+def test_dump_load_roundtrip_builtin_tool_return_before_function_call() -> None:
+    """A native tool return reloads directly after its call, not after a function call that followed it.
+
+    Anthropic rejects a response where a server tool result comes after a `tool_use`
+    (https://github.com/pydantic/pydantic-ai/issues/12151).
+    """
+    original: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Find my earlier chats')]),
+        ModelResponse(
+            parts=[
+                NativeToolCallPart(
+                    tool_name='tool_search', tool_call_id='srv_1', args='{"query":"chats"}', provider_name='anthropic'
+                ),
+                NativeToolReturnPart(
+                    tool_name='tool_search', tool_call_id='srv_1', content='search_chats', provider_name='anthropic'
+                ),
+                ToolCallPart(tool_name='search_chats', tool_call_id='call_1', args='{"query":"OTB"}'),
+            ]
+        ),
+        ModelRequest(parts=[ToolReturnPart(tool_name='search_chats', tool_call_id='call_1', content='OTB plan')]),
+    ]
+
+    reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(original))
+    _sync_load_bookkeeping(original, reloaded)
+
+    assert reloaded == original
+
+
+def test_load_nested_builtin_tool_returns_keep_their_order() -> None:
+    """Native tool returns load in the order they arrived, ahead of a function call the same message lists.
+
+    A frontend keeps all of a response's calls on one `AssistantMessage` and appends each result as it streams
+    in, so a server tool called from inside another one (web fetch run by code execution) returns first.
+    """
+    tool_calls = ['pyd_ai_builtin|anthropic|srv_1', 'pyd_ai_builtin|anthropic|srv_2', 'call_1']
+    messages: list[Message] = [
+        UserMessage(id='msg_1', content='Find my earlier chats'),
+        AssistantMessage(
+            id='msg_2',
+            tool_calls=[ToolCall(id=id, function=FunctionCall(name='tool', arguments='{}')) for id in tool_calls],
+        ),
+        *(ToolMessage(id=f'result_{id}', tool_call_id=id, content='result') for id in reversed(tool_calls[:2])),
+    ]
+
+    response = AGUIAdapter.load_messages(messages)[1]
+    assert isinstance(response, ModelResponse)
+    assert [f'{type(part).__name__}:{getattr(part, "tool_call_id", None)}' for part in response.parts] == snapshot(
+        [
+            'NativeToolCallPart:srv_1',
+            'NativeToolCallPart:srv_2',
+            'NativeToolReturnPart:srv_2',
+            'NativeToolReturnPart:srv_1',
+            'ToolCallPart:call_1',
+        ]
+    )
 
 
 def test_dump_load_roundtrip_failed_builtin_tool_return() -> None:
@@ -8166,7 +8232,7 @@ def test_load_multimodal_url_sources(
 
 @requires_ag_ui('0.1.15')
 def test_load_multimodal_data_source() -> None:
-    """Test that multimodal data source input content is converted to BinaryContent."""
+    """Test that an image's multimodal data source input content is converted to `BinaryImage`."""
     messages = AGUIAdapter.load_messages(
         [
             UserMessage(
@@ -8184,7 +8250,7 @@ def test_load_multimodal_data_source() -> None:
             ModelRequest(
                 parts=[
                     UserPromptPart(
-                        content=[BinaryContent(data=b'hello', media_type='image/png')], timestamp=IsDatetime()
+                        content=[BinaryImage(data=b'hello', media_type='image/png')], timestamp=IsDatetime()
                     ),
                 ],
                 metadata={'__pydantic_ai__': {'ui_message_id': 'msg-1'}},
@@ -8560,6 +8626,7 @@ def test_multimodal_roundtrip_preserves_custom_file_identifier(
     assert isinstance(loaded.content, list)
     loaded_item = loaded.content[0]
     assert isinstance(loaded_item, BinaryContent | ImageUrl | DocumentUrl)
+    assert type(loaded_item) is type(item)
     assert loaded_item.identifier == 'custom'
     assert loaded_item.vendor_metadata == item.vendor_metadata
 
@@ -8633,6 +8700,34 @@ def test_multimodal_load_file_identifier_from_client_metadata(
     assert isinstance(loaded_item, BinaryContent | DocumentUrl)
     assert loaded_item.identifier == (expected or file.identifier)
     assert loaded_item.vendor_metadata is None
+
+
+@pytest.mark.parametrize(
+    'ag_ui_version',
+    [
+        pytest.param('0.1.15', marks=requires_ag_ui('0.1.15'), id='multimodal'),
+        pytest.param('0.1.14', marks=skip_if_ag_ui_1_0, id='legacy-binary'),
+    ],
+)
+def test_roundtrip_loads_binary_image(ag_ui_version: str) -> None:
+    """An inline image comes back from an AG-UI round trip as a `BinaryImage`, as it does from Vercel AI.
+
+    Before `0.1.15` it travels as the retired `binary` part, with its bytes in `data`.
+
+    Unit test rather than VCR: it checks the adapter's local AG-UI conversion, which makes no provider request.
+    """
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[UserPromptPart(content=['Describe this', BinaryImage(data=b'abc', media_type='image/png')])]
+        )
+    ]
+
+    loaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(messages, ag_ui_version=ag_ui_version))
+    user_part = message_part(loaded, UserPromptPart)
+    assert isinstance(user_part.content, list)
+    assert isinstance(user_part.content[1], BinaryImage)
+    _sync_load_bookkeeping(messages, loaded)
+    assert loaded == messages
 
 
 @skip_if_ag_ui_1_0
@@ -8978,6 +9073,41 @@ def test_build_run_input_reports_remaining_errors_after_skipping() -> None:
     )
 
 
+def test_build_run_input_lone_surrogates_load_as_malformed_json() -> None:
+    """A `\\udce9` escape that skipping decodes into a lone surrogate loads like any other malformed JSON.
+
+    Skipping re-reads the body with `json.loads`, which decodes the escape where the body parse would reject it.
+    The tool call's args fall back to the `INVALID_JSON` wrapper, and the claimed typed return stays a plain part.
+    """
+    args = '{"id": "\udce9"}'
+    body = build_run_input_body(
+        {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
+        {
+            'id': 'msg-2',
+            'role': 'assistant',
+            'toolCalls': [
+                {
+                    'id': 'load-foobar',
+                    'type': 'function',
+                    'function': {'name': 'load_capability', 'arguments': args},
+                    'encryptedValue': '{"pydantic_ai": {"tool_kind": "capability-load"}}',
+                }
+            ],
+        },
+        {'id': 'msg-3', 'role': 'tool', 'toolCallId': 'load-foobar', 'content': 'caf\udce9'},
+    )
+    assert b'caf\\udce9' in body
+
+    with pytest.warns(UserWarning, match=r"does not support \(role='telepathy'\) was skipped"):
+        run_input = AGUIAdapter.build_run_input(body)
+    loaded = AGUIAdapter.load_messages(run_input.messages)
+
+    assert message_part(loaded, ToolCallPart).args_as_dict() == {'INVALID_JSON': args}
+    return_part = message_part(loaded, ToolReturnPart, message_index=1)
+    assert type(return_part) is ToolReturnPart
+    assert return_part.content == 'caf\udce9'
+
+
 @requires_ag_ui('0.1.11')
 def test_reasoning_message_start_role_matches_installed_model() -> None:
     """The `role` we put on `ReasoningMessageStartEvent` must be the literal the install accepts.
@@ -9015,6 +9145,35 @@ async def test_dispatch_request_returns_422_for_malformed_body() -> None:
     errors = json.loads(bytes(response.body))
     assert {error['type'] for error in errors} == {'missing'}
     assert {'threadId', 'runId', 'content'} <= {error['loc'][-1] for error in errors}
+
+
+@pytest.mark.parametrize(('field', 'value'), [('identifier', {'x': 1}), ('vendor_metadata', 'x')])
+async def test_dispatch_request_returns_422_for_malformed_uploaded_file(field: str, value: object) -> None:
+    """A client's uploaded file field that fails validation when its messages load is answered with 422.
+
+    The file fails to load before `allow_uploaded_files` would drop it, so the closed gate doesn't change the answer.
+    """
+    agent = Agent(model=TestModel())
+    activity = ActivityMessage(
+        id='activity_1',
+        activity_type='pydantic_ai_uploaded_file',
+        content={'file_id': 'file-1', 'provider_name': 'openai', field: value},
+    )
+    body = create_input(activity, UserMessage(id='msg_1', content='hi')).model_dump_json(by_alias=True).encode()
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': body}
+
+    starlette_request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+
+    response = await AGUIAdapter.dispatch_request(starlette_request, agent=agent, preserve_file_data=True)
+
+    assert response.status_code == 422
+    assert response.media_type == 'application/json'
+    assert [error['loc'] for error in json.loads(bytes(response.body))] == [[field]]
 
 
 async def test_dispatch_request_returns_422_for_non_utf8_body() -> None:
@@ -12903,6 +13062,48 @@ async def test_dispatch_request_forwards_manage_message_history():
     assert conversation_view(requests[-1]) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: and now?'])
 
 
+async def test_dispatch_request_server_message_history_runs_a_tool_result_only_turn():
+    """With the history on the server, `dispatch_request` runs a turn that sends only a frontend tool's result.
+
+    The result only loads against the call the stored history is waiting on, so the request is not rejected for
+    the client's messages failing to load on their own.
+    """
+    agent, requests, _ = server_history_agent()
+    location = Tool(name='get_location', description='Where the user is', parameters={'type': 'object'})
+    stored = await _server_history_turn(
+        agent, create_input(UserMessage(id='u1', content='where am I?'), tools=[location]), None
+    )
+    run_input = create_input(ToolMessage(id='t1', content='Paris', tool_call_id='loc-1'), tools=[location])
+    body = run_input.model_dump_json(by_alias=True).encode()
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': body}
+
+    request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+    response = await AGUIAdapter.dispatch_request(
+        request, agent=agent, message_history=stored, manage_message_history='server'
+    )
+    assert isinstance(response, StreamingResponse)
+
+    event_types: list[str] = []
+
+    async def send(data: MutableMapping[str, Any]) -> None:
+        if chunk := data.get('body'):
+            event_types.append(json.loads(chunk.decode('utf-8').removeprefix('data: '))['type'])
+
+    await response.stream_response(send)
+
+    assert event_types == snapshot(
+        ['RUN_STARTED', 'TEXT_MESSAGE_START', 'TEXT_MESSAGE_CONTENT', 'TEXT_MESSAGE_END', 'RUN_FINISHED']
+    )
+    assert conversation_view(requests[-1]) == snapshot(
+        ['user-prompt: where am I?', 'call loc-1', 'return loc-1: Paris']
+    )
+
+
 async def test_rejected_response_is_named_by_a_custom_event_and_the_retry_gets_a_new_message():
     """The rejected response's assistant message is named by a `pydantic_ai_model_response_rejected` custom event.
 
@@ -13163,3 +13364,20 @@ def test_dump_messages_keeps_the_reserved_namespace_of_tool_return_text_server_s
     assert 'tag' in dumped
     # The caller's own objects are not mutated.
     assert marked.metadata == reserved
+
+
+@requires_ag_ui('0.1.11')
+def test_dump_load_roundtrip_keeps_the_output_tool_kind() -> None:
+    """A custom-named output tool's call and return keep `tool_kind='output'` through dump and load.
+
+    Not VCR-backed: this pins local adapter serialization and makes no model request.
+    """
+    original: list[ModelMessage] = [
+        ModelResponse(parts=[ToolCallPart('submit_report', {'title': 'done'}, 'call_1', tool_kind='output')]),
+        ModelRequest(parts=[ToolReturnPart('submit_report', 'Final result processed.', 'call_1', tool_kind='output')]),
+    ]
+    reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(original, ag_ui_version='0.1.11'))
+    call = next(iter_message_parts(reloaded, ModelResponse, ToolCallPart))
+    tool_return = next(iter_message_parts(reloaded, ModelRequest, ToolReturnPart))
+    assert (call.tool_name, call.tool_kind) == ('submit_report', 'output')
+    assert (tool_return.tool_name, tool_return.tool_kind) == ('submit_report', 'output')
