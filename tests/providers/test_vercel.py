@@ -1,20 +1,27 @@
 import re
+from typing import Any
 
 import httpx2
 import pytest
-from pytest_mock import MockerFixture
 
 from pydantic_ai._json_schema import InlineDefsJsonSchemaTransformer
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.profiles.amazon import amazon_model_profile
 from pydantic_ai.profiles.anthropic import anthropic_model_profile
 from pydantic_ai.profiles.cohere import cohere_model_profile
 from pydantic_ai.profiles.deepseek import deepseek_model_profile
-from pydantic_ai.profiles.google import GoogleJsonSchemaTransformer, google_cloud_model_profile
+from pydantic_ai.profiles.google import GoogleJsonSchemaTransformer, google_cloud_model_profile, google_model_profile
 from pydantic_ai.profiles.grok import grok_model_profile
 from pydantic_ai.profiles.groq import groq_model_profile
+from pydantic_ai.profiles.harmony import harmony_model_profile
+from pydantic_ai.profiles.meta import meta_model_profile
+from pydantic_ai.profiles.minimax import minimax_model_profile
 from pydantic_ai.profiles.mistral import mistral_model_profile
+from pydantic_ai.profiles.moonshotai import moonshotai_model_profile
 from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer, openai_model_profile
+from pydantic_ai.profiles.qwen import qwen_model_profile
+from pydantic_ai.profiles.zai import _glm_5_3_schema_profile  # pyright: ignore[reportPrivateUsage]
 
 from ..conftest import TestEnv, try_import
 
@@ -57,76 +64,63 @@ def test_vercel_pass_openai_client() -> None:
     assert provider.client == openai_client
 
 
-def test_vercel_provider_model_profile(mocker: MockerFixture):
-    provider = VercelProvider(api_key='api-key')
+_ON_OPENAI_SCHEMA: dict[str, Any] = {'json_schema_transformer': OpenAIJsonSchemaTransformer}
 
-    ns = 'pydantic_ai.providers.vercel'
 
-    # Mock all profile functions
-    anthropic_mock = mocker.patch(f'{ns}.anthropic_model_profile', wraps=anthropic_model_profile)
-    amazon_mock = mocker.patch(f'{ns}.amazon_model_profile', wraps=amazon_model_profile)
-    cohere_mock = mocker.patch(f'{ns}.cohere_model_profile', wraps=cohere_model_profile)
-    deepseek_mock = mocker.patch(f'{ns}.deepseek_model_profile', wraps=deepseek_model_profile)
-    google_mock = mocker.patch(f'{ns}.google_cloud_model_profile', wraps=google_cloud_model_profile)
-    grok_mock = mocker.patch(f'{ns}.grok_model_profile', wraps=grok_model_profile)
-    groq_mock = mocker.patch(f'{ns}.groq_model_profile', wraps=groq_model_profile)
-    mistral_mock = mocker.patch(f'{ns}.mistral_model_profile', wraps=mistral_model_profile)
-    openai_mock = mocker.patch(f'{ns}.openai_model_profile', wraps=openai_model_profile)
-
-    # Test openai provider
-    profile = provider.model_profile('openai/gpt-4o')
-    openai_mock.assert_called_with('gpt-4o')
+def _vercel_profile(model_name: str) -> dict[str, Any]:
+    """Vercel's profile for the name, with the fields it sets on top of the OpenAI transformer baseline."""
+    profile = VercelProvider.model_profile(model_name)
     assert profile is not None
-    assert profile.get('json_schema_transformer', None) == OpenAIJsonSchemaTransformer
+    return {**profile}
 
-    # Test anthropic provider
-    profile = provider.model_profile('anthropic/claude-sonnet-4-5')
-    anthropic_mock.assert_called_with('claude-sonnet-4-5')
-    assert profile is not None
-    assert profile.get('json_schema_transformer', None) == OpenAIJsonSchemaTransformer
 
-    # Test bedrock provider
-    profile = provider.model_profile('bedrock/anthropic.claude-sonnet-4-5')
-    amazon_mock.assert_called_with('anthropic.claude-sonnet-4-5')
-    assert profile is not None
-    assert profile.get('json_schema_transformer', None) == InlineDefsJsonSchemaTransformer
+def _family_fields(family_profile: ModelProfile | None) -> dict[str, Any]:
+    """The fields the family profile sets, on top of the OpenAI transformer baseline Vercel starts from."""
+    return {**_ON_OPENAI_SCHEMA, **(family_profile or {})}
 
-    # Test cohere provider
-    profile = provider.model_profile('cohere/command-r-plus')
-    cohere_mock.assert_called_with('command-r-plus')
-    assert profile is not None
-    assert profile.get('json_schema_transformer', None) == OpenAIJsonSchemaTransformer
 
-    # Test deepseek provider
-    profile = provider.model_profile('deepseek/deepseek-chat')
-    deepseek_mock.assert_called_with('deepseek-chat')
-    assert profile is not None
-    assert profile.get('json_schema_transformer', None) == OpenAIJsonSchemaTransformer
+@pytest.mark.parametrize(
+    ('model_name', 'family_profile'),
+    [
+        ('openai/gpt-4o', openai_model_profile('gpt-4o')),
+        ('openai/gpt-oss-120b', harmony_model_profile('gpt-oss-120b')),
+        ('anthropic/claude-sonnet-4-5', anthropic_model_profile('claude-sonnet-4-5')),
+        ('Anthropic/claude-sonnet-4-5', anthropic_model_profile('claude-sonnet-4-5')),
+        ('bedrock/anthropic.claude-sonnet-4-5', amazon_model_profile('anthropic.claude-sonnet-4-5')),
+        ('cohere/command-r-plus', cohere_model_profile('command-r-plus')),
+        ('deepseek/deepseek-chat', deepseek_model_profile('deepseek-chat')),
+        # The suffix after the first `/` keeps its own `openai/gpt-oss` prefix, which is what `groq_model_profile` gates on
+        ('groq/openai/gpt-oss-120b', groq_model_profile('openai/gpt-oss-120b')),
+        ('mistral/mistral-large', mistral_model_profile('mistral-large')),
+        ('moonshotai/kimi-k3', moonshotai_model_profile('kimi-k3')),
+        ('vertex/gemini-1.5-pro', google_cloud_model_profile('gemini-1.5-pro')),
+        ('xai/grok-beta', grok_model_profile('grok-beta')),
+        ('zai/glm-5.3', _glm_5_3_schema_profile('glm-5.3')),
+        ('google/gemma-4-31b-it', google_model_profile('gemma-4-31b-it')),
+        ('google/gemini-3-pro', google_model_profile('gemini-3-pro')),
+        ('amazon/nova-pro', amazon_model_profile('nova-pro')),
+        ('alibaba/qwen3-max', qwen_model_profile('qwen3-max')),
+        ('minimax/minimax-m2', minimax_model_profile('minimax-m2')),
+        ('meta/llama-4-scout', meta_model_profile('llama-4-scout')),
+    ],
+)
+def test_vercel_provider_model_profile(model_name: str, family_profile: ModelProfile | None):
+    """A `vendor/model` name gets the family profile for that vendor, on top of Vercel's OpenAI transformer baseline."""
+    profile = _vercel_profile(model_name)
+    expected = _family_fields(family_profile)
+    assert {key: profile[key] for key in expected} == expected  # pyright: ignore[reportTypedDictNotRequiredAccess]
 
-    # Test groq provider — the suffix after the first `/` keeps its own `openai/gpt-oss` prefix,
-    # which is what `groq_model_profile` gates on
-    profile = provider.model_profile('groq/openai/gpt-oss-120b')
-    groq_mock.assert_called_with('openai/gpt-oss-120b')
-    assert profile is not None
-    assert profile.get('json_schema_transformer', None) == OpenAIJsonSchemaTransformer
 
-    # Test mistral provider
-    profile = provider.model_profile('mistral/mistral-large')
-    mistral_mock.assert_called_with('mistral-large')
-    assert profile is not None
-    assert profile.get('json_schema_transformer', None) == OpenAIJsonSchemaTransformer
-
-    # Test vertex provider
-    profile = provider.model_profile('vertex/gemini-1.5-pro')
-    google_mock.assert_called_with('gemini-1.5-pro')
-    assert profile is not None
-    assert profile.get('json_schema_transformer', None) == GoogleJsonSchemaTransformer
-
-    # Test xai provider
-    profile = provider.model_profile('xai/grok-beta')
-    grok_mock.assert_called_with('grok-beta')
-    assert profile is not None
-    assert profile.get('json_schema_transformer', None) == OpenAIJsonSchemaTransformer
+def test_vercel_provider_family_transformers():
+    assert _vercel_profile('vertex/gemini-1.5-pro')['json_schema_transformer'] == GoogleJsonSchemaTransformer
+    assert _vercel_profile('google/gemini-3-pro')['json_schema_transformer'] == GoogleJsonSchemaTransformer
+    assert _vercel_profile('bedrock/anthropic.claude-sonnet-4-5')['json_schema_transformer'] == (
+        InlineDefsJsonSchemaTransformer
+    )
+    assert _vercel_profile('amazon/nova-pro')['json_schema_transformer'] == InlineDefsJsonSchemaTransformer
+    assert _vercel_profile('alibaba/qwen3-max')['json_schema_transformer'] == InlineDefsJsonSchemaTransformer
+    assert _vercel_profile('minimax/minimax-m2')['json_schema_transformer'] == InlineDefsJsonSchemaTransformer
+    assert _vercel_profile('meta/llama-4-scout')['json_schema_transformer'] == InlineDefsJsonSchemaTransformer
 
 
 def test_vercel_with_http_client():
