@@ -1081,8 +1081,9 @@ replaying the recorded checkpoints, as a re-invocation does, serves their result
 (`tests/harness/test_durable_aws_lambda.py`) checks it. Its exemptions are the cases AWS Lambda's support table marks
 `refused` or `broken`.
 
-AWS Lambda, like DBOS, runs a function tool in orchestrator code that a re-invocation runs again, so a request the
-tool makes outside a `durable_operation` or a workspace call is made again on every replay.
+AWS Lambda runs a function tool in a step named after its toolset's `id`, so the tool's own I/O is recorded, and what
+a re-invocation runs again is the orchestrator code around the steps: hooks, instructions and event handlers. A
+replayed step doesn't emit its events again (#7971), so a capability that reacts to them diverges from the record.
 """
 
 DEFAULT_ID_MATCHES_COMBINE = Contract('default_id_matches_combine', applies=lambda _name, _case: True)
