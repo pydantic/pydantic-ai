@@ -43,6 +43,7 @@ from pydantic_ai._utils import BaseExceptionGroup
 from pydantic_ai.capabilities import MCP, Capability
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import (
+    CachePoint,
     InstructionDeltaPart,
     InstructionId,
     InstructionPart,
@@ -2741,6 +2742,13 @@ class TestSamplingMessageMapping:
         assert _mcp.map_from_pai_messages(
             [ModelRequest(parts=[SpeechPart(speaker='user'), ToolAvailabilityDeltaPart(tools_added=['weather'])])]
         ) == ('', [])
+
+    async def test_cache_point_in_user_prompt_is_dropped(self):
+        """`CachePoint` is documented as filtered out by models without caching; unsupported content still raises."""
+        _, sampling_messages = _mcp.map_from_pai_messages(
+            [ModelRequest(parts=[UserPromptPart(content=['before', CachePoint(), 'after'])])]
+        )
+        assert [m.content.text for m in sampling_messages] == ['before', 'after']  # pyright: ignore[reportAttributeAccessIssue]
 
     async def test_map_handles_image_audio_and_role_transitions(self):
         from pydantic_ai import _mcp as _mcp_helpers
