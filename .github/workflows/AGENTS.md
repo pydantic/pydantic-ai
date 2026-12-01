@@ -420,14 +420,16 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   review job also leaves out a finding on a file outside its check or on a line the pull request did
   not add or remove, and its result keeps only how many it dropped of each severity.
 - `publish` validates every finding against its check's files, and drops a finding on a line outside
-  GitHub's patch for its file. The job log counts every dropped finding. A dropped `critical` or
-  `high` finding marks its check `INCOMPLETE`, including one on a file whose patch GitHub omitted. A
-  dropped `medium` finding leaves the verdict unchanged.
+  GitHub's patch for its file, unless GitHub returned no patch for that file, such as a diff too
+  large to show. The review body carries every finding on such a file. The job log counts every
+  dropped finding. A dropped `critical` or `high` finding marks its check `INCOMPLETE`. A dropped
+  `medium` finding leaves the verdict unchanged.
   When there are findings, it posts one `COMMENT` review with each check's usage and the receipt
   `<!-- pr-review-checks run=… head=… -->`, which douwebot's clean approval gate does not count as a
-  douwebot finding. Each inline finding carries a hidden key built from its check, path, side,
-  line text, severity and body. The review leaves out a finding whose key an earlier run already
-  posted, and says how many it left out; the status still counts it. The job summary always carries
+  douwebot finding. Each finding carries a hidden key built from its check, path, side, line text,
+  severity and body. A file without a patch has no line text, so its key uses the line number. The
+  review leaves out a finding whose key an earlier run already posted, inline or in a review body,
+  and says how many it left out; the status still counts it. The job summary always carries
   the usage table. A `critical` or `high` finding,
   an `INCOMPLETE` check, or a check without a result fails the status. `medium` findings do not.
   The artifact service can list a finalized upload seconds late, so when every review job

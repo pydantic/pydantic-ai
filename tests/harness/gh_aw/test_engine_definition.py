@@ -405,8 +405,8 @@ def test_an_engine_version_override_installs_by_name_without_the_token(tmp_path:
     """A workflow's own `engine: version:` that the lock does not pin installs the runtime by name.
 
     Telemetry packages cost an install there only when gh-aw supplies an OTLP endpoint.
-    `PAI_OTEL_EXPORT_PATH` is agent-only `engine.env`, so this host step never sees it, and the file
-    exporter behind it is the importing repository's own dependency.
+    `PAI_OTEL_EXPORT_PATH` is agent-only `engine.env`, so this host step never sees it. On this path,
+    the file exporter behind it is the importing repository's own dependency; the lock includes it.
     """
     endpoint_env = {'OTEL_EXPORTER_OTLP_ENDPOINT': endpoint} if endpoint is not None else {}
     completed, calls = _run_preinstall(tmp_path, {'GH_AW_ENGINE_VERSION': '0.64.0', **endpoint_env})

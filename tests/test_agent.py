@@ -32,6 +32,7 @@ from pydantic_ai import (
     CallDeferred,
     CombinedToolset,
     DocumentUrl,
+    EndStrategy,
     ExternalToolset,
     FilePart,
     FunctionToolset,
@@ -586,7 +587,8 @@ def test_output_validator():
     )
 
 
-def test_output_validator_retries():
+@pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
+def test_output_validator_retries(end_strategy: EndStrategy):
     """Test that ctx.retry and ctx.max_retries are correctly tracked in RunContext for output validators."""
     retries_log: list[int] = []
     max_retries_log: list[int] = []
@@ -598,7 +600,9 @@ def test_output_validator_retries():
         args_json = '{"a": 1, "b": "foo"}'
         return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args_json)])
 
-    agent = Agent(FunctionModel(return_model), output_type=Foo, retries={'output': target_retries})
+    agent = Agent(
+        FunctionModel(return_model), output_type=Foo, retries={'output': target_retries}, end_strategy=end_strategy
+    )
 
     @agent.output_validator
     def validate_output(ctx: RunContext, o: Foo) -> Foo:
@@ -5180,6 +5184,51 @@ def test_run_with_history_ending_on_model_response_with_tool_calls_and_no_user_p
     assert result.new_messages() == result.all_messages()[-2:]
 
 
+def test_run_with_history_ending_on_model_response_with_tool_calls_no_user_prompt_and_instructions():
+    """Instructions don't make a promptless run skip the history's pending tool calls: they run first."""
+
+    def simple_response(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content='Final response')])
+
+    agent = Agent(FunctionModel(simple_response), instructions='Be helpful.')
+
+    @agent.tool_plain
+    def test_tool() -> str:
+        return 'Test response'
+
+    message_history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Hello')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='test_tool', args='{}', tool_call_id='call_123')]),
+    ]
+
+    result = agent.run_sync(message_history=message_history)
+
+    assert result.new_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='test_tool', content='Test response', tool_call_id='call_123', timestamp=IsDatetime()
+                    )
+                ],
+                timestamp=IsNow(tz=UTC),
+                instructions='Be helpful.',
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='Final response')],
+                usage=RequestUsage(input_tokens=53, output_tokens=4),
+                model_name='function:simple_response:',
+                model_id='function:function:simple_response:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
+
+
 def test_run_with_history_ending_on_model_response_with_tool_calls_and_user_prompt():
     """Test that an agent run raises error when message_history ends on ModelResponse with tool calls and there's a new prompt."""
 
@@ -6569,6 +6618,30 @@ async def test_truncated_output_tool_call_raises_without_retry(mode: str, args: 
             async with agent.iter('Hello', model_settings=settings) as agent_run:
                 async for _ in agent_run:
                     pass
+    assert calls == 1
+
+
+@pytest.mark.parametrize('end_strategy', ['early', 'graceful', 'exhaustive'])
+async def test_truncated_output_tool_call_raises_without_output_retries_left(end_strategy: EndStrategy):
+    """With no output retries configured, cut-off output tool arguments still raise `IncompleteToolCall`."""
+    calls = 0
+
+    def truncated(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        return ModelResponse(
+            parts=[ToolCallPart(info.output_tools[0].name, '{"name": "Paris", "popu')], finish_reason='length'
+        )
+
+    agent = Agent(
+        FunctionModel(truncated), output_type=ToolOutput(_City), retries={'output': 0}, end_strategy=end_strategy
+    )
+
+    with pytest.raises(
+        IncompleteToolCall,
+        match=r'Model token limit \(10\) exceeded while generating a tool call, resulting in incomplete arguments\.',
+    ):
+        await agent.run('Hello', model_settings=ModelSettings(max_tokens=10))
     assert calls == 1
 
 
@@ -9588,6 +9661,17 @@ class TestMultipleToolCalls:
             for message in result.all_messages()
             if isinstance(message, ModelRequest)
             for part in message.parts
+        )
+        assert result.all_messages()[2].parts == snapshot(
+            [
+                ToolReturnPart(
+                    tool_name='ctx_tool',
+                    content='ok',
+                    tool_call_id=IsStr(),
+                    timestamp=IsDatetime(),
+                ),
+                UserPromptPart(content='extra context for the model', timestamp=IsDatetime()),
+            ]
         )
 
     def test_exhaustive_approval_required_then_resume(self):
@@ -13031,6 +13115,35 @@ def test_sequential_calls(mode: Literal['argument', 'contextmanager']):
     assert integer_holder == 2
 
 
+@pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
+async def test_sequential_mode_runs_async_tool_calls_one_at_a_time(end_strategy: EndStrategy):
+    """Run-scoped `'sequential'` mode runs an async tool that yields to completion before the next call starts."""
+    log: list[str] = []
+
+    def call_two_tools(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='first'), ToolCallPart(tool_name='second')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(call_two_tools), end_strategy=end_strategy)
+
+    @agent.tool_plain
+    async def first() -> None:
+        log.append('first started')
+        await asyncio.sleep(0)
+        log.append('first finished')
+
+    @agent.tool_plain
+    async def second() -> None:
+        log.append('second started')
+
+    with agent.parallel_tool_call_execution_mode('sequential'):
+        result = await agent.run('call tools')
+
+    assert result.output == 'done'
+    assert log == ['first started', 'first finished', 'second started']
+
+
 def test_toolsets():
     toolset = FunctionToolset()
 
@@ -15915,6 +16028,25 @@ async def test_agent_allows_none_output_validator_retry():
             ),
         ]
     )
+
+
+async def test_agent_allows_none_output_validator_retries_are_limited():
+    """An output validator that keeps rejecting `None` uses up the output retries like any other output retry."""
+    retries_log: list[int] = []
+
+    async def empty_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[])
+
+    agent = Agent(FunctionModel(empty_model), output_type=str | None)
+
+    @agent.output_validator
+    async def reject_none(ctx: RunContext, output: str | None) -> str | None:
+        retries_log.append(ctx.retry)
+        raise ModelRetry('None not acceptable, please respond')
+
+    with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(1\)'):
+        await agent.run('hello')
+    assert retries_log == [0, 1]
 
 
 async def test_agent_still_fails_if_none_not_allowed():
