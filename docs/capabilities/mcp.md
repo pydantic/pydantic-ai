@@ -93,9 +93,13 @@ agent = Agent(
 
 Give the capability an `id`, which names it in the note.
 
-At `'none'`, the server's tool names, descriptions and input schemas stay out of the tool definitions too. The model gets one tool, `call_mcp_tool`, whose description is the framework's, and calls the server's tools through it by name, with their arguments as a JSON string. The server's tool catalog goes out with its instructions, as the same framed data. When the server's tool list changes, the new catalog is stated again after the latest message, and the tool definitions stay as they were, so the cached prompt prefix holds. Each call's result comes back as `call_mcp_tool`'s tool result.
+At `'none'`, the server's tool descriptions and input schemas stay out of the tool definitions too. The model gets one tool, named for the server as `<id>_call_tool` (`docs_call_tool` here, with characters providers don't accept in tool names replaced by `_`), whose description is the framework's, and calls the server's tools through it by name, with their arguments as a JSON string that isn't coerced: the tool validates it as it does for a native call. The server's tool catalog goes out with its instructions, as the same framed data. When the server's tool list changes, the new catalog is stated again after the latest message, and the tool definitions stay as they were, so the cached prompt prefix holds.
 
-This is best-effort: models usually treat framed data as information, but some still follow instructions in it. At `'user'`, the server's tools keep their native definitions. To give two servers at `'none'` their own bridge tool, set a [`tool_prefix`](#tool-names), which is prepended to `call_mcp_tool`.
+The server's tools stay first-class: each call runs through the same pipeline as a native tool call, under the server's tool name and its arguments. [Hooks](../hooks.md) and their tool-name policies, [`prepare_tools`][pydantic_ai.capabilities.AbstractCapability.prepare_tools] filters, `allowed_tools` and the tool-call span see the server's tool. A tool that needs approval is resolved by a [`HandleDeferredToolCalls`](handle-deferred-tool-calls.md) handler, which is asked about the server's tool, not about the bridge; without a handler, the run fails with a `UserError` rather than running the tool. Each call's result comes back as the bridge tool's result.
+
+With a [`tool_prefix`](#tool-names), the server's tools are named `<prefix>_<tool>` as natively, and the bridge tool is `<prefix>_call_tool`. Native MCP isn't offered at `'none'`, since the provider fetches the server's tool definitions itself and gives them to the model: a capability with a `local` fallback calls the server through the bridge, and one with `local=False` raises a `UserError`.
+
+This is best-effort: models usually treat framed data as information, but some still follow instructions in it. At `'user'`, the server's tools keep their native definitions.
 
 ## Per-user credentials
 

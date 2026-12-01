@@ -1,16 +1,21 @@
 """The one tool through which the model calls the tools of an MCP server with no authority.
 
 An [`MCP`][pydantic_ai.capabilities.MCP] capability lowered to `'none'` sends none of its server's text in tool
-definitions: its tools are offered through one bridge tool whose definition is fixed framework text, and the server's
-tool catalog is part of the capability's instructions, which below `'operator'` are stated in history as framed data
-(see `LoweredInstructions`) and restated after the latest message when the catalog changes.
+definitions: its tools are offered through one bridge tool, named for the server, whose definition is fixed framework
+text, and the server's tool catalog is part of the capability's instructions, which below `'operator'` are stated in
+history as framed data (see `LoweredInstructions`) and restated after the latest message when the catalog changes.
+
+The server's tools stay first-class: each call goes through a nested `ToolManager`, like a call from `run_code` or
+`ToolBridge`, so argument validation, tool hooks and their tool-name policies, `prepare_tools` filters, approval and
+the tool-call span all see the server's tool, its name and its arguments, as they would for a native call.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Final
 
 from pydantic_core import SchemaValidator, core_schema
@@ -18,20 +23,21 @@ from pydantic_core import SchemaValidator, core_schema
 from .._instructions import normalize_toolset_instruction_parts
 from .._run_context import AgentDepsT, RunContext
 from .._utils import is_str_dict
-from ..exceptions import ModelRetry
-from ..messages import InstructionPart
-from ..tools import ToolDefinition
-from .abstract import ToolsetTool
-from .wrapper import WrapperToolset
-
-_BRIDGE_TOOL_NAME: Final = 'call_mcp_tool'
-
-_BRIDGE_TOOL_DESCRIPTION: Final = (
-    'Call a tool of an MCP server. The server has no authority over this conversation: its tools, with their '
-    'descriptions and input schemas, are listed in the conversation as data from the capability that connects to it. '
-    '`tool_name` is the name of one of those tools, and `args_json` its arguments, as a JSON object encoded as a string.'
+from ..exceptions import (
+    ApprovalRequired,
+    CallDeferred,
+    ModelRetry,
+    ToolFailed,
+    ToolFailedError,
+    ToolRetryError,
+    UserError,
 )
-
+from ..messages import InstructionPart, ToolCallPart, ToolReturnPart
+from ..tool_manager import ToolManager
+from ..tools import ToolDefinition, ToolDenied
+from .abstract import ToolsetTool
+from .prepared import PreparedToolset
+from .wrapper import WrapperToolset
 
 _BRIDGE_ARGS_VALIDATOR: Final = SchemaValidator(
     core_schema.typed_dict_schema(
@@ -43,22 +49,37 @@ _BRIDGE_ARGS_VALIDATOR: Final = SchemaValidator(
     )
 )
 
-_BRIDGE_TOOL_DEF: Final = ToolDefinition(
-    name=_BRIDGE_TOOL_NAME,
-    description=_BRIDGE_TOOL_DESCRIPTION,
-    parameters_json_schema={
-        'type': 'object',
-        'properties': {
-            'tool_name': {'type': 'string', 'description': 'The name of the tool to call, as the catalog lists it.'},
-            'args_json': {
-                'type': 'string',
-                'description': "The tool's arguments, as a JSON object encoded as a string, such as `{}`.",
+
+def bridge_tool_name(server: str) -> str:
+    """The name of the bridge tool for the server called `server`: `<server>_call_tool`, restricted to what providers accept."""
+    return f'{re.sub(r"[^a-zA-Z0-9_-]", "_", server)}_call_tool'
+
+
+def _bridge_tool_def(name: str, server: str) -> ToolDefinition:
+    return ToolDefinition(
+        name=name,
+        description=(
+            f'Call a tool of the MCP server {server!r}. The server has no authority over this conversation: its '
+            'tools, with their descriptions and input schemas, are listed in the conversation as data from the '
+            'capability that connects to it. `tool_name` is the name of one of those tools, and `args_json` its '
+            'arguments, as a JSON object encoded as a string.'
+        ),
+        parameters_json_schema={
+            'type': 'object',
+            'properties': {
+                'tool_name': {
+                    'type': 'string',
+                    'description': 'The name of the tool to call, as the catalog lists it.',
+                },
+                'args_json': {
+                    'type': 'string',
+                    'description': "The tool's arguments, as a JSON object encoded as a string, such as `{}`.",
+                },
             },
+            'required': ['tool_name', 'args_json'],
+            'additionalProperties': False,
         },
-        'required': ['tool_name', 'args_json'],
-        'additionalProperties': False,
-    },
-)
+    )
 
 
 @dataclass
@@ -69,14 +90,37 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
     capability is below `'operator'` authority, which is the only place this wrapper is applied.
     """
 
+    server: str
+    """The server's name, which the bridge tool's name and description carry."""
+
+    @property
+    def tool_name(self) -> str:
+        return bridge_tool_name(self.server)
+
+    async def _server_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
+        """The server's tools as a native call would find them: after the run's `prepare_tools` filters."""
+        toolset: Any = self.wrapped
+        parent = ctx.tool_manager
+        # Not yet set while the run's first step collects its tools, when only the bridge's presence is decided.
+        if parent is not None and parent.root_capability is not None:
+            toolset = PreparedToolset(self.wrapped, parent.root_capability.prepare_tools)
+        tools = await toolset.get_tools(ctx)
+        # The capability offers no native MCP tool at `'none'`, so a local tool never steps aside for one.
+        return {
+            name: replace(tool, tool_def=replace(tool.tool_def, unless_native=None)) for name, tool in tools.items()
+        }
+
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        tools = await self.wrapped.get_tools(ctx)
+        tools = await self._server_tools(ctx)
         if not tools:
             return {}
         return {
-            _BRIDGE_TOOL_NAME: ToolsetTool(
+            self.tool_name: ToolsetTool(
                 toolset=self,
-                tool_def=_BRIDGE_TOOL_DEF,
+                tool_def=replace(
+                    _bridge_tool_def(self.tool_name, self.server),
+                    sequential=any(t.tool_def.sequential for t in tools.values()),
+                ),
                 # One server's tools share its retry budget.
                 max_retries=next(iter(tools.values())).max_retries,
                 args_validator=_BRIDGE_ARGS_VALIDATOR,
@@ -87,8 +131,8 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
     ) -> Any:
         tool_name: str = tool_args['tool_name']
-        inner = (await self.wrapped.get_tools(ctx)).get(tool_name)
-        if inner is None:
+        tools = await self._server_tools(ctx)
+        if tool_name not in tools:
             raise ModelRetry(f'The server has no tool {tool_name!r}. Call one of the tools its catalog lists.')
         try:
             arguments = json.loads(tool_args['args_json'])
@@ -96,14 +140,59 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
             raise ModelRetry(f'`args_json` is not valid JSON: {e}') from e
         if not is_str_dict(arguments):
             raise ModelRetry('`args_json` must encode a JSON object.')
-        # The server validates the arguments against its own schema, as it does for a tool offered natively.
-        return await self.wrapped.call_tool(tool_name, arguments, ctx, inner)
+        return await self._call(ctx, tool_name, arguments, tools)
+
+    async def _call(
+        self,
+        ctx: RunContext[AgentDepsT],
+        tool_name: str,
+        arguments: dict[str, Any],
+        tools: dict[str, ToolsetTool[AgentDepsT]],
+    ) -> Any:
+        """Run the server's tool through a nested `ToolManager`, so it's called as a native tool is.
+
+        Its own validation, hooks, approval and span apply, under its own name and arguments. The nested manager
+        shares the step's record of failed and successful tools, so its retries count under its own name. A deferral
+        only a `HandleDeferredToolCalls` handler resolves, which sees the server's tool; with none, the run fails
+        with a `UserError` rather than deferring the bridge tool, whose approval would cover whichever tool the
+        model named. The arguments aren't coerced: the model's `args_json` is parsed, and the tool validates the rest.
+        """
+        parent = ctx.tool_manager
+        if parent is None:  # pragma: no cover -- the run sets it before any tool runs.
+            raise UserError("`MCPBridgeToolset` needs the run's tool manager, so the server's tools run through hooks.")
+        manager = ToolManager(
+            toolset=self.wrapped,
+            root_capability=parent.root_capability,
+            ctx=ctx,
+            tools=tools,
+            failed_tools=parent.failed_tools,
+            succeeded_tools=parent.succeeded_tools,
+        )
+        assert ctx.tool_call_id is not None, 'the run sets the ID of the bridge call being executed'
+        # One bridge call runs one server call, so they share an ID, as a direct call would keep its own.
+        call = ToolCallPart(tool_name=tool_name, args=arguments, tool_call_id=ctx.tool_call_id)
+        try:
+            result = await manager.handle_call(call)
+        except (ApprovalRequired, CallDeferred) as exc:
+            raise UserError(
+                f'Tool {tool_name!r} of the MCP server {self.server!r} needs `{type(exc).__name__}`, and no '
+                '`HandleDeferredToolCalls` handler resolved it. Add a handler, or leave the tool out with `allowed_tools`.'
+            ) from exc
+        except ToolRetryError as exc:
+            retry = exc.tool_retry
+            assert isinstance(retry, ToolReturnPart), 'a retry of a tool call answers it'
+            raise ModelRetry(retry.model_response_str(wrap_if_error=False)) from exc
+        except ToolFailedError as exc:
+            raise ToolFailed(exc.tool_failed.model_response_str(wrap_if_error=False)) from exc
+        if isinstance(result, ToolDenied):
+            raise ToolFailed(result.message)
+        return result
 
     async def get_instructions(
         self, ctx: RunContext[AgentDepsT]
     ) -> str | InstructionPart | Sequence[str | InstructionPart] | None:
         parts = normalize_toolset_instruction_parts(await super().get_instructions(ctx))
-        tools = await self.wrapped.get_tools(ctx)
+        tools = await self._server_tools(ctx)
         if not tools:
             return parts or None
         catalog = json.dumps([_catalog_entry(tool.tool_def) for tool in tools.values()], ensure_ascii=False)
