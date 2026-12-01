@@ -4514,7 +4514,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
 
         # Loads a `before_model_request` hook made from code go on this request, ahead of the instructions
         # resolved below, so the request states the capabilities' instructions as after any other load.
-        if loads := _enqueue.run_queue(run_context).pop_capability_loads():
+        loads = _enqueue.run_queue(run_context).pop_capability_loads()
+        # Capabilities the before-chain made active, from code or by a history processor: their toolsets waited.
+        await self._admit_loaded_capabilities(ctx, loads, request_context)
+        if loads:
+            loads = _with_reveals(loads, _load_reveals(ctx, loads))
             for target in _history_recording_targets(ctx, messages):
                 target.parts = [*target.parts, *loads]
             self._capability_load_records.extend(loads)
@@ -4561,6 +4565,48 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             resumed_request_index=ctx.deps.resumed_request_index,
         )
         self._track_resumed_request(ctx)
+
+    async def _admit_loaded_capabilities(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        loads: list[_enqueue.CapabilityLoadRecord],
+        request_context: ModelRequestContext,
+    ) -> None:
+        """Make the capabilities the `before_model_request` chain loaded part of the request being prepared.
+
+        The step resolved its tools before the chain ran, when those capabilities were inactive and their toolsets
+        waited. Resolving them again enters the toolsets, and the tools they list join the request's parameters. A
+        toolset that can't be entered raises here, where the load is applied.
+
+        `loads` are the loads from code the chain queued, not in history yet; a history processor's are in
+        `request_context.messages`.
+        """
+        loaded = {
+            capability_id
+            for record in loads
+            if isinstance(record, _messages.CapabilityLoadDeltaPart)
+            for capability_id in record.loaded
+        } | registered_loaded_capability_ids(request_context.messages, ctx.deps.capabilities.keys())
+        newly_active = (loaded & ctx.deps.capabilities.keys()) - ctx.deps.tool_manager.resolved_capability_ids
+        if not newly_active:
+            return
+        ctx.deps.loaded_capability_ids.update(newly_active)
+        run_context = replace(
+            build_run_context(ctx),
+            retry=ctx.state.output_retries_used,
+            max_retries=ctx.deps.tool_manager.default_max_retries,
+        )
+        ctx.deps.tool_manager = await ctx.deps.tool_manager.for_run_step(run_context)
+        parameters = request_context.model_request_parameters
+        known = {tool_def.name for tool_def in parameters.function_tools}
+        admitted = [
+            tool_def
+            for tool_def in ctx.deps.tool_manager.tool_defs
+            if tool_def.kind != 'output' and tool_def.name not in known
+        ]
+        request_context.model_request_parameters = replace(
+            parameters, function_tools=[*parameters.function_tools, *admitted]
+        )
 
     def _finish_resumed_step(
         self,
@@ -6557,6 +6603,18 @@ def _reveal_tools_of_loads_before_run(
     step has, each one's `ToolAvailabilityDeltaPart` goes right after its `CapabilityLoadDeltaPart`, as for any other
     load from code.
     """
+    reveals = _load_reveals(ctx, records)
+    if not reveals:
+        return records
+
+    request.parts = _with_reveals(request.parts, reveals)
+    return _with_reveals(records, reveals)
+
+
+def _load_reveals(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]], records: list[_enqueue.CapabilityLoadRecord]
+) -> dict[int, _messages.ToolAvailabilityDeltaPart]:
+    """The `ToolAvailabilityDeltaPart` for each load in `records` that has none after it, keyed by the load's `id()`."""
     tool_defs = {name: tool.tool_def for name, tool in (ctx.deps.tool_manager.tools or {}).items()}
     reveals: dict[int, _messages.ToolAvailabilityDeltaPart] = {}
     for index, record in enumerate(records):
@@ -6572,11 +6630,7 @@ def _reveal_tools_of_loads_before_run(
                 tools_added=names, tool_call_id=record.tool_call_id
             )
             ctx.deps.discovered_tool_names.update(names)
-    if not reveals:
-        return records
-
-    request.parts = _with_reveals(request.parts, reveals)
-    return _with_reveals(records, reveals)
+    return reveals
 
 
 _PartT = TypeVar('_PartT', bound=_messages.ModelRequestPart)

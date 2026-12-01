@@ -1668,7 +1668,7 @@ async def test_processor_injected_load_lets_capability_prepare_tools_govern_its_
         assert prepare_tools_calls == snapshot([])
         assert refusals == snapshot(
             [
-                "Tool 'secret_op' is not available yet: it belongs to capability 'secrets'. Call `load_capability` for it first, then call the tool again once you've read the capability's instructions."
+                "Unknown tool name: 'secret_op'. Available tools: 'load_capability'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'secrets'."
             ]
         )
 
@@ -1758,7 +1758,7 @@ async def test_processor_removed_load_leaves_advertisement_and_gate_in_agreement
     assert _secret_op_returns(result.all_messages()) == []
     assert _refusals(result.all_messages()) == snapshot(
         [
-            "Tool 'secret_op' is not available yet: it belongs to capability 'secrets'. Call `load_capability` for it first, then call the tool again once you've read the capability's instructions."
+            "Unknown tool name: 'secret_op'. Available tools: 'load_capability'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'secrets'."
         ]
     )
 
@@ -2225,8 +2225,9 @@ async def test_deferred_capability_tool_stays_available_across_turns() -> None:
 
 
 async def test_run_context_tools_exposes_deferred_definitions_as_name_keyed_dict() -> None:
-    """`ctx.tools` is the full name-keyed dict of `ToolDefinition`s, including entries
-    that are still deferred (and therefore absent from `ctx.available_tool_names`)."""
+    """`ctx.tools` is the full name-keyed dict of `ToolDefinition`s once the capability loads, including entries
+    that are still deferred (and therefore absent from `ctx.available_tool_names` until revealed). Before the load
+    the capability's toolset isn't listed."""
     toolset = FunctionToolset()
 
     @toolset.tool_plain
@@ -2245,17 +2246,18 @@ async def test_run_context_tools_exposes_deferred_definitions_as_name_keyed_dict
             seen_tools.append(ctx.tools)
             return request_context
 
-    def model_fn(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'})])
         return make_text_response('done')
 
     agent = Agent(FunctionModel(model_fn), capabilities=[refunds, CaptureCtxToolsCap()])
     await agent.run('hi')
 
-    [tools] = seen_tools
-    # The deferred tool is keyed by its own name and carries `defer_loading=True`,
-    # even though it's absent from `available_tool_names` until the capability loads.
-    assert tools['lookup_refund_policy'].name == 'lookup_refund_policy'
-    assert tools['lookup_refund_policy'].defer_loading is True
+    before, after = seen_tools
+    assert 'lookup_refund_policy' not in before
+    assert after['lookup_refund_policy'].name == 'lookup_refund_policy'
+    assert after['lookup_refund_policy'].defer_loading is True
 
 
 async def test_deferred_capability_tool_delta_persists_in_history() -> None:
@@ -4390,11 +4392,15 @@ async def test_load_capability_after_the_run_ended_raises() -> None:
         stored[0].load_capability('refunds')
 
 
+def _visible_tools(body: dict[str, Any]) -> list[dict[str, Any]]:
+    return [tool for tool in body['tools'] if not tool.get('defer_loading')]
+
+
 async def test_the_catalog_reaches_models_in_the_request_parameters_and_the_wire_is_unchanged():
     """The step's catalog is on `ModelRequestParameters.deferred_capabilities`, with whether each one is active.
 
-    The `load_capability` definition carries none of it, so the tools block and the prefix a language model is
-    sent are byte-identical before and after a capability loads.
+    The `load_capability` definition carries none of it, so the visible tools and the prefix a language model is
+    sent are byte-identical before and after a capability loads. The capability's own tools join as deferred entries.
 
     Not a VCR test: the promise is about every request body being identical, which is checked by rendering each
     request as `AnthropicModel` would send it, without a provider round trip.
@@ -4438,7 +4444,7 @@ async def test_the_catalog_reaches_models_in_the_request_parameters_and_the_wire
     assert all(tool.metadata is None for tool in load_tools)
     first, second = render_anthropic_bodies(recorded)
     assert first is not None and second is not None
-    assert json.dumps(first['tools'], sort_keys=True) == json.dumps(second['tools'], sort_keys=True)
+    assert json.dumps(_visible_tools(first), sort_keys=True) == json.dumps(_visible_tools(second), sort_keys=True)
     assert json.dumps(first['system'], sort_keys=True) == json.dumps(second['system'], sort_keys=True)
     assert second['messages'][: len(first['messages'])] == first['messages']
 
@@ -4472,9 +4478,10 @@ async def test_a_callable_description_is_resolved_once_per_step():
     result = await Agent(FunctionModel(respond), capabilities=[refunds]).run('Refund me.')
 
     assert result.output == 'Done.'
-    # Resolved after the step's tools are prepared, so a description can read them, from the first step on.
+    # Resolved after the step's tools are prepared, so a description can read them. The capability's own tool
+    # joins once it's loaded.
     assert resolved_on_steps == [
-        (1, ['load_capability', 'refund_status']),
+        (1, ['load_capability']),
         (2, ['load_capability', 'refund_status']),
         (3, ['load_capability', 'refund_status']),
     ]

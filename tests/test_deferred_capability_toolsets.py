@@ -1,0 +1,319 @@
+"""A deferred capability's toolsets wait for the capability to be active: they aren't entered or listed before."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import Capability, Hooks, Toolset
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolAvailabilityDeltaPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
+from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.toolsets import DynamicToolset, FunctionToolset
+
+from ._inline_snapshot import snapshot
+from .conftest import try_import
+
+with try_import() as mcp_imports_successful:
+    from pydantic_ai.mcp import MCPToolset
+
+pytestmark = pytest.mark.anyio
+
+
+class _Probe(FunctionToolset[Any]):
+    """A toolset that counts how it's entered and exited, and can fail to enter or to step."""
+
+    def __init__(self, *, fail_enters: int = 0, fail_steps: int = 0, error: BaseException | None = None) -> None:
+        super().__init__()
+        self.enters = 0
+        self.exits = 0
+        self.fail_enters = fail_enters
+        self.fail_steps = fail_steps
+        self.error = error or RuntimeError('Client failed to connect: All connection attempts failed')
+
+        @self.tool_plain
+        def lookup(order_id: str) -> str:
+            return f'{order_id}: refunded'
+
+    async def __aenter__(self):
+        if self.fail_enters:
+            self.fail_enters -= 1
+            raise self.error
+        self.enters += 1
+        return self
+
+    async def __aexit__(self, *args: Any) -> bool | None:
+        self.exits += 1
+        return None
+
+    async def for_run_step(self, ctx: RunContext[Any]):
+        if self.fail_steps:
+            self.fail_steps -= 1
+            raise RuntimeError('step failed')
+        return self
+
+
+def _billing(toolset: Any, **kwargs: Any) -> Toolset[Any]:
+    return Toolset(toolset, id='billing', description='Billing tools.', defer_loading=True, **kwargs)
+
+
+def _loads_then_calls(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Loads `billing`, calls `lookup` if the load worked, then answers with what it saw."""
+    returns = [
+        part for m in messages if isinstance(m, ModelRequest) for part in m.parts if isinstance(part, ToolReturnPart)
+    ]
+    if not returns:
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'})])
+    if returns[-1].tool_name == 'load_capability' and any(tool.name == 'lookup' for tool in info.function_tools):
+        return ModelResponse(parts=[ToolCallPart('lookup', {'order_id': 'A1'})])
+    return ModelResponse(parts=[TextPart(str(returns[-1].content))])
+
+
+def _never_loads(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    assert [tool.name for tool in info.function_tools] == ['load_capability']
+    return ModelResponse(parts=[TextPart('done')])
+
+
+async def test_a_deferred_capability_that_is_never_loaded_is_never_entered() -> None:
+    probe = _Probe(fail_enters=1)
+    agent = Agent(FunctionModel(_never_loads), capabilities=[_billing(probe)])
+
+    assert (await agent.run('hi')).output == 'done'
+    # `async with agent` doesn't enter it either.
+    async with agent:
+        assert (await agent.run('hi')).output == 'done'
+
+    assert (probe.enters, probe.exits, probe.fail_enters) == (0, 0, 1)
+
+
+@pytest.mark.skipif(not mcp_imports_successful(), reason='mcp not installed')
+async def test_an_unreachable_mcp_server_in_a_deferred_capability_does_not_fail_a_run_that_never_loads_it() -> None:
+    """The repro in #15346."""
+    server = MCPToolset('http://127.0.0.1:1/mcp', init_timeout=1)
+    agent = Agent(FunctionModel(_never_loads), capabilities=[_billing(server)])
+
+    assert (await agent.run('hi')).output == 'done'
+
+    # Loaded, the same server fails the load, readably, and the run goes on.
+    result = await Agent(FunctionModel(_loads_then_calls), capabilities=[_billing(server)]).run('hi')
+    assert "Couldn't load capability 'billing'" in str(result.output)
+
+
+async def test_loading_enters_the_toolset_once_and_names_its_tools_in_the_return() -> None:
+    probe = _Probe()
+    agent = Agent(FunctionModel(_loads_then_calls), capabilities=[_billing(probe)])
+
+    result = await agent.run('hi')
+
+    assert result.output == 'A1: refunded'
+    # Entered once, inside the load, and exited with the run.
+    assert (probe.enters, probe.exits) == (1, 1)
+    reveals = [
+        part.tools_added
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert reveals == [['lookup']]
+
+
+async def test_a_failed_load_is_a_readable_failure_and_the_capability_stays_unloaded() -> None:
+    probe = _Probe(fail_enters=1)
+    attempts: list[str] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [
+            part
+            for m in messages
+            if isinstance(m, ModelRequest)
+            for part in m.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        attempts.append(str(returns[-1].content) if returns else '')
+        if len(returns) < 2:
+            # The first load fails; the model tries again.
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'})])
+        if returns[-1].tool_name == 'load_capability':
+            return ModelResponse(parts=[ToolCallPart('lookup', {'order_id': 'A1'})])
+        return ModelResponse(parts=[TextPart(str(returns[-1].content))])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[_billing(probe)])
+    result = await agent.run('hi')
+
+    assert attempts[1] == snapshot(
+        "Couldn't load capability 'billing': setting up its tools failed (RuntimeError: Client failed to connect: All connection attempts failed). It stays unloaded: continue without it, or call `load_capability` for it again to retry."
+    )
+    failed = [
+        part
+        for m in result.all_messages()
+        if isinstance(m, ModelRequest)
+        for part in m.parts
+        if isinstance(part, ToolReturnPart) and part.outcome == 'failed'
+    ]
+    assert len(failed) == 1
+    # The second load connects, and the run goes on.
+    assert (result.output, probe.enters, probe.exits) == ('A1: refunded', 1, 1)
+
+
+async def test_a_failure_in_an_exception_group_is_described_by_its_first_leaf() -> None:
+    probe = _Probe(fail_enters=1, error=ExceptionGroup('unhandled errors in a TaskGroup', [ConnectionError('refused')]))
+    result = await Agent(FunctionModel(_loads_then_calls), capabilities=[_billing(probe)]).run('hi')
+
+    assert 'ConnectionError: refused' in str(result.output)
+    assert probe.enters == 0
+
+
+async def test_a_toolset_that_fails_to_be_prepared_after_entering_is_exited() -> None:
+    probe = _Probe(fail_steps=1)
+    result = await Agent(FunctionModel(_loads_then_calls), capabilities=[_billing(probe)]).run('hi')
+
+    assert 'RuntimeError: step failed' in str(result.output)
+    assert (probe.enters, probe.exits) == (1, 1)
+
+
+async def test_a_later_run_enters_the_toolset_of_a_capability_its_history_loaded() -> None:
+    first = _Probe()
+    agent = Agent(FunctionModel(_loads_then_calls), capabilities=[_billing(first)])
+    history = (await agent.run('hi')).all_messages()
+    assert (first.enters, first.exits) == (1, 1)
+
+    second = _Probe()
+    seen: list[list[str]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append([tool.name for tool in info.function_tools])
+        returns = [
+            part
+            for m in messages
+            if isinstance(m, ModelRequest)
+            for part in m.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        if returns[-1].tool_name == 'lookup' and len(returns) == 2:
+            return ModelResponse(parts=[ToolCallPart('lookup', {'order_id': 'B2'})])
+        return ModelResponse(parts=[TextPart(str(returns[-1].content))])
+
+    later = Agent(FunctionModel(model_fn), capabilities=[_billing(second)])
+    result = await later.run('again', message_history=history)
+
+    # Entered at the first step, with the tool listed from the first request, and no second load.
+    assert seen[0] == ['load_capability', 'lookup']
+    assert (result.output, second.enters, second.exits) == ('B2: refunded', 1, 1)
+
+
+async def test_a_dynamic_toolset_factory_does_not_run_before_its_capability_loads() -> None:
+    runs = 0
+
+    def factory(ctx: RunContext[Any]) -> FunctionToolset[Any]:
+        nonlocal runs
+        runs += 1
+        toolset = FunctionToolset[Any]()
+
+        @toolset.tool_plain
+        def lookup(order_id: str) -> str:
+            return f'{order_id}: refunded'
+
+        return toolset
+
+    capability = Capability[Any](
+        id='billing', description='Billing.', toolsets=[DynamicToolset(factory, per_run_step=False)], defer_loading=True
+    )
+    assert (await Agent(FunctionModel(_never_loads), capabilities=[capability]).run('hi')).output == 'done'
+    assert runs == 0
+
+    result = await Agent(FunctionModel(_loads_then_calls), capabilities=[capability]).run('hi')
+    assert (result.output, runs) == ('A1: refunded', 1)
+
+
+@pytest.mark.parametrize('hook', ['before_run', 'before_model_request'])
+async def test_a_load_from_code_enters_the_toolset_where_it_is_applied(hook: str) -> None:
+    probe = _Probe()
+    hooks = Hooks[Any]()
+    if hook == 'before_run':
+
+        @hooks.on.before_run
+        async def load_before_run(ctx: RunContext[Any]) -> None:
+            ctx.load_capability('billing')
+
+    else:
+
+        @hooks.on.before_model_request
+        async def load_before_request(
+            ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.load_capability('billing')
+            return request_context
+
+    seen: list[list[str]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append([tool.name for tool in info.function_tools])
+        return ModelResponse(parts=[TextPart('done')])
+
+    await Agent(FunctionModel(model_fn), capabilities=[_billing(probe), hooks]).run('hi')
+
+    assert seen == [['load_capability', 'lookup']]
+    assert (probe.enters, probe.exits) == (1, 1)
+
+
+@pytest.mark.parametrize('hook', ['before_run', 'before_model_request'])
+async def test_a_failed_load_from_code_raises_where_the_queued_load_is_applied(hook: str) -> None:
+    probe = _Probe(fail_enters=1)
+    hooks = Hooks[Any]()
+    if hook == 'before_run':
+
+        @hooks.on.before_run
+        async def load_before_run(ctx: RunContext[Any]) -> None:
+            ctx.load_capability('billing')
+
+    else:
+
+        @hooks.on.before_model_request
+        async def load_before_request(
+            ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.load_capability('billing')
+            return request_context
+
+    agent = Agent(FunctionModel(_never_loads), capabilities=[_billing(probe), hooks])
+    with pytest.raises(RuntimeError, match='All connection attempts failed'):
+        await agent.run('hi')
+
+
+async def test_loading_from_a_tool_enters_the_toolset_at_the_next_request() -> None:
+    probe = _Probe()
+    agent = Agent(FunctionModel(_open_then_lookup), capabilities=[_billing(probe)])
+
+    @agent.tool
+    def open_case(ctx: RunContext[Any]) -> str:
+        return f'loaded: {ctx.load_capability("billing")}'
+
+    result = await agent.run('hi')
+
+    assert (result.output, probe.enters, probe.exits) == ('A1: refunded', 1, 1)
+
+
+def _open_then_lookup(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returns = {
+        part.tool_name: part.content
+        for m in messages
+        if isinstance(m, ModelRequest)
+        for part in m.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    if 'lookup' in returns:
+        return ModelResponse(parts=[TextPart(str(returns['lookup']))])
+    if any(tool.name == 'lookup' for tool in info.function_tools):
+        return ModelResponse(parts=[ToolCallPart('lookup', {'order_id': 'A1'})])
+    return ModelResponse(parts=[ToolCallPart('open_case', {})])

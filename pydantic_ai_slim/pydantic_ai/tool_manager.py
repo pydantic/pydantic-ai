@@ -350,12 +350,25 @@ def _record_attempt(error: ToolRetryError, *, attempt: int | None, max_retries: 
     return error
 
 
+_UNLOADED_HINT = (
+    '. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. '
+    'Not loaded: {ids}.'
+)
+
+
 class _UnknownTool(ModelRetry):
     """A `ModelRetry` refusing a call to a tool name that doesn't exist.
 
     A distinct type only so the retried result can record `cause='unknown_tool'`; it reaches the
     model as an ordinary retry, exactly like the `ModelRetry` it replaced.
+
+    `may_be_unloaded` marks a name that could belong to a capability that isn't loaded yet, whose tools aren't
+    listed until it is: the first refusal of such a name is charged like an availability refusal, to nothing.
     """
+
+    def __init__(self, message: str, *, may_be_unloaded: bool = False):
+        super().__init__(message)
+        self.may_be_unloaded = may_be_unloaded
 
 
 class _ToolUnavailable(ModelRetry):
@@ -914,10 +927,22 @@ class ToolManager(Generic[AgentDepsT]):
                 msg = 'No tools are available yet: search for the tools you need.'
             else:
                 msg = 'No tools available.'
-            raise _UnknownTool(f'Unknown tool name: {name!r}. {msg}')
+            unloaded = self._unloaded_capability_ids()
+            if unloaded:
+                msg += _UNLOADED_HINT.format(ids=', '.join(f'{capability_id!r}' for capability_id in unloaded))
+            raise _UnknownTool(f'Unknown tool name: {name!r}. {msg}', may_be_unloaded=bool(unloaded))
         if (unavailable := self._unavailable_reason(tool.tool_def)) is not None:
             raise _ToolUnavailable(unavailable, tool)
         return name, tool
+
+    def _unloaded_capability_ids(self) -> list[str]:
+        """The deferred capabilities that aren't loaded yet. Their tools aren't listed, so an unknown name may be theirs."""
+        assert self.ctx is not None
+        return sorted(
+            capability_id
+            for capability_id, capability in self.ctx.capabilities.items()
+            if capability.defer_loading is True and capability_id not in self.ctx.active_capability_ids
+        )
 
     def _unavailable_reason(self, tool_def: ToolDefinition) -> str | None:
         """Why this tool cannot be called yet, or `None` when it is available.
@@ -995,7 +1020,9 @@ class ToolManager(Generic[AgentDepsT]):
         # Later refusals of the same tool charge normally, so a model that never takes the
         # correction still ends the run.
         attempt: int | None = None
-        if isinstance(error, _ToolUnavailable) and name not in self.availability_refused:
+        if (
+            isinstance(error, _ToolUnavailable) or (isinstance(error, _UnknownTool) and error.may_be_unloaded)
+        ) and name not in self.availability_refused:
             self.availability_refused.add(name)
         else:
             attempt = self._check_max_retries(name, max_retries, cause)

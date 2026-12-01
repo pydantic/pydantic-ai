@@ -17,7 +17,7 @@ from pydantic_ai._deferred_capabilities import (
 from pydantic_ai._enqueue import CapabilityLoadRecord, PendingMessage, PendingMessageQueue
 from pydantic_ai._instructions import resolve_sourced_instructions
 from pydantic_ai._run_context import AgentDepsT, RunContext
-from pydantic_ai.exceptions import ModelRetry, UserError
+from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
@@ -55,6 +55,10 @@ LOAD_CAPABILITY_UNKNOWN_ID_MESSAGE_TEMPLATE = (
 # Resolving the instructions here as well would run dynamic instructions twice for one request, so the
 # message doesn't depend on whether there are any.
 LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE = 'Capability {capability_id!r} loaded. Its instructions, if any, follow.'
+LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE = (
+    "Couldn't load capability {capability_id!r}: setting up its tools failed ({error}). It stays unloaded: "
+    f'continue without it, or call `{LOAD_CAPABILITY_TOOL_NAME}` for it again to retry.'
+)
 LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE = (
     f'Capability {{capability_id!r}} is already being loaded by an earlier `{LOAD_CAPABILITY_TOOL_NAME}` call in this '
     f'response; do not call `{LOAD_CAPABILITY_TOOL_NAME}` for it again.'
@@ -152,14 +156,61 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
         # they treat as authoritative over user and tool-output pressure. They're never in both places, which
         # made models treat them as tool output again. A realtime session has no channel for those parts, so
         # the instructions still ride the return there.
+        tool_defs = await self._enter_and_list_tools(capability, capability_id, ctx)
         message = LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE.format(capability_id=capability_id)
         result: LoadCapabilityReturn = {'message': message}
         if ctx.realtime:
             parts = await resolve_loaded_capability_instructions(capability_id, self, ctx)
             if (text := InstructionPart.join([part for part in parts if part.content])) is not None:
                 result['instructions'] = text
-        tools = capability_tool_names(ctx.tools, capability_id)
+        tools = capability_tool_names(tool_defs, capability_id)
         return ToolReturn(return_value=result, tools=tools or None)
+
+    async def _enter_and_list_tools(
+        self, capability: AbstractCapability[AgentDepsT], capability_id: str, ctx: RunContext[AgentDepsT]
+    ) -> dict[str, ToolDefinition]:
+        """Enter the toolsets `capability` owns, which waited for the load, and list the tools the load reveals.
+
+        If that fails, whatever was entered exits and the capability stays unloaded: the model reads why, and a later
+        load tries again.
+        """
+        owned = owned_toolsets(self, capability)
+        tool_defs: dict[str, ToolDefinition] = {}
+        try:
+            for toolset in owned:
+                tool_defs.update(
+                    {name: tool.tool_def for name, tool in (await toolset.activate_and_list_tools(ctx)).items()}
+                )
+        except Exception as error:
+            for toolset in owned:
+                await toolset.deactivate()
+            raise ToolFailed(
+                LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE.format(
+                    capability_id=capability_id, error=_describe_error(error)
+                )
+            ) from error
+        return tool_defs
+
+
+def owned_toolsets(
+    toolset: AbstractToolset[AgentDepsT], capability: AbstractCapability[AgentDepsT]
+) -> list[CapabilityOwnedToolset[AgentDepsT]]:
+    """The `CapabilityOwnedToolset`s in `toolset` that `capability` owns."""
+    owned: list[CapabilityOwnedToolset[AgentDepsT]] = []
+
+    def collect(ts: AbstractToolset[AgentDepsT]) -> None:
+        if isinstance(ts, CapabilityOwnedToolset) and ts.capability is capability:
+            owned.append(ts)
+
+    toolset.apply(collect)
+    return owned
+
+
+def _describe_error(error: BaseException) -> str:
+    """`error` as `Type: message`, looking through the exception groups that task groups raise."""
+    while isinstance(error, BaseExceptionGroup) and error.exceptions:
+        error = error.exceptions[0]
+    return f'{type(error).__name__}: {error}'
 
 
 async def resolve_loaded_capability_instructions(
@@ -194,17 +245,10 @@ async def resolve_capability_block_instructions(
     sourced = capability._collect_instructions() if own else []  # pyright: ignore[reportPrivateUsage]
     parts = await resolve_sourced_instructions(sourced, ctx)
 
-    owned: list[CapabilityOwnedToolset[AgentDepsT]] = []
-
-    def collect(ts: AbstractToolset[AgentDepsT]) -> None:
-        if isinstance(ts, CapabilityOwnedToolset) and ts.capability is capability:
-            owned.append(ts)
-
-    toolset.apply(collect)
-    for ts in owned:
+    for ts in owned_toolsets(toolset, capability):
         # Attributed to the capability, as `CapabilityOwnedToolset.get_instructions` would: what the toolset enqueues
         # while resolving them is held to the capability's authority.
-        parts.extend(await collect_toolset_instructions(ts.wrapped, ctx._attributed_to(capability)))  # pyright: ignore[reportPrivateUsage]
+        parts.extend(await collect_toolset_instructions(ts.live, ctx._attributed_to(capability)))  # pyright: ignore[reportPrivateUsage]
 
     source = CapabilityInstructionSource(block_id)
     return [replace(part, id=InstructionId(source, name=part.name)) for part in parts]
