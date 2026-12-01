@@ -134,6 +134,8 @@ SECRETS = {
     'validated_args': 'SENTINEL-validated-args',
     'tool_return': 'SENTINEL-tool-return',
     'tool_attachment': 'SENTINEL-tool-attachment',
+    'tool_attachment_nested': 'SENTINEL-relayed-result',
+    'tool_attachment_history': 'SENTINEL-carried-result',
     'tool_retry': 'SENTINEL-tool-retry',
     'tool_failed': 'SENTINEL-tool-failed',
     'tool_exception': 'SENTINEL-tool-exception',
@@ -990,6 +992,56 @@ async def test_no_content_reaches_telemetry_from_a_tool_result_attachment(includ
     assert [attachment.content for attachment in tool_return.attachments] == [SECRETS['tool_attachment']]
 
     check(exporter, include_content, {'user_prompt', 'tool_attachment', 'model_text'})
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_attachments_a_tool_relays_or_history_carries(
+    include_content: bool,
+) -> None:
+    """Attachments on a tool result that a tool built from nested calls, and on one carried in from an earlier run."""
+    settings, exporter = redacted_setup(include_content)
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 3:
+            return ModelResponse(parts=[ToolCallPart('relay', {}, tool_call_id='c2')])
+        return ModelResponse(parts=[TextPart(SECRETS['model_text'])])
+
+    agent = Agent(FunctionModel(respond), capabilities=[Instrumentation(settings=settings)])
+
+    @agent.tool_plain
+    def relay() -> ToolReturn:
+        return ToolReturn(
+            return_value='ok',
+            attachments=[
+                ToolResultAttachment(content=SECRETS['tool_attachment_nested'], tool_call_id='c2__1', tool_name='inner')
+            ],
+        )
+
+    history = [
+        ModelRequest(parts=[UserPromptPart('earlier')]),
+        ModelResponse(parts=[ToolCallPart('relay', {}, tool_call_id='c1')]),
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    'relay',
+                    'ok',
+                    tool_call_id='c1',
+                    attachments=[
+                        ToolResultAttachment(
+                            content=SECRETS['tool_attachment_history'], tool_call_id='c1__1', tool_name='inner'
+                        )
+                    ],
+                )
+            ]
+        ),
+    ]
+    await agent.run(SECRETS['user_prompt'], message_history=history)
+
+    check(
+        exporter,
+        include_content,
+        {'user_prompt', 'tool_attachment_nested', 'tool_attachment_history', 'model_text'},
+    )
 
 
 @pytest.mark.parametrize('include_content', [True, False])

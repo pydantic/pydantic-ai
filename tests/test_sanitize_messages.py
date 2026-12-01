@@ -1611,7 +1611,9 @@ def test_sanitize_messages_checks_attachment_files_and_text_metadata() -> None:
     attachments = [
         ToolResultAttachment(content=ImageUrl('s3://bucket/secret.png'), tool_call_id='c1', tool_name='fetch'),
         ToolResultAttachment(
-            content=TextContent('kept', metadata={'origin': 'my_app'}), tool_call_id='c1', tool_name='fetch'
+            content=TextContent('kept', metadata={'origin': 'my_app', '__pydantic_ai__': {'deferred_pause': True}}),
+            tool_call_id='c1',
+            tool_name='fetch',
         ),
     ]
     client: list[ModelMessage] = [
