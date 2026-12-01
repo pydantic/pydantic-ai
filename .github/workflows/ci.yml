@@ -509,6 +509,8 @@ jobs:
           # out of memory. A 4 GB heap also fits three workers, but they empty the cache about 30
           # times a run, and one `--verbose` run then reported an `Unnecessary "# pyright: ignore"`
           # error that other runs did not. Whether two workers ever do that is not measured.
+          # MEASUREMENT: this head runs one process with a 12 GB heap; the paragraph above describes
+          # the worker setting the fix starts from.
           PYRIGHT_THREADS: ''
           NODE_OPTIONS: --max-old-space-size=12288
           PYRIGHT: uv run pyright --verbose
@@ -570,7 +572,9 @@ jobs:
           ) > "$RUNNER_TEMP/pyright-memory.log" &
           sampler=$!
           status=0
+          start=$SECONDS
           make typecheck-changed 2> "$RUNNER_TEMP/pyright-stderr.log" | tee "$RUNNER_TEMP/pyright-stdout.log" || status=$?
+          echo "make typecheck-changed took $((SECONDS - start)) s"
           kill "$sampler"
           exit "$status"
 
@@ -585,18 +589,18 @@ jobs:
           # Heap stats are logged at most once a second, and memory sampled once a second, so
           # every peak below is a sampled peak.
           cat "$RUNNER_TEMP/pyright-stdout.log" "$RUNNER_TEMP/pyright-stderr.log" > "$RUNNER_TEMP/pyright-all.log"
-          echo "per Node process: cache flushes, sampled peak used heap (MB), sampled peak RSS (MB)"
+          echo "per Node process: cache flushes, sampled peak used heap (MB), sampled peak RSS (MB), used heap at each flush (MB)"
           awk 'FILENAME == ARGV[1] {
                  for (i = 3; i <= NF; i++) { split($i, a, ":"); seen[a[1]] = 1; if (a[2] + 0 > rss[a[1]]) rss[a[1]] = a[2] + 0 }
                  if ($1 > used) used = $1; if ($2 > swap) swap = $2; next
                }
                /^\[pid [0-9]+\] / {
                  p = $2; sub(/]/, "", p); seen[p] = 1
-                 if (/Emptying type cache/) flushes[p]++
+                 if (/Emptying type cache/) { flushes[p]++; match($0, /Used [0-9]+MB/); at[p] = at[p] " " substr($0, RSTART + 5, RLENGTH - 7) }
                  if (/Heap stats/) { match($0, /used_heap_size=[0-9]+/); v = substr($0, RSTART + 15, RLENGTH - 15) + 0; if (v > heap[p]) heap[p] = v }
                }
                END {
-                 for (p in seen) printf "pid %s: %d flushes, heap %d MB, RSS %d MB\n", p, flushes[p], heap[p], rss[p]
+                 for (p in seen) printf "pid %s: %d flushes, heap %d MB, RSS %d MB, flushed at:%s\n", p, flushes[p], heap[p], rss[p], at[p]
                  printf "runner: sampled peak used %d MB, sampled peak swap %d MB\n", used, swap
                }' "$RUNNER_TEMP/pyright-memory.log" "$RUNNER_TEMP/pyright-all.log"
 
