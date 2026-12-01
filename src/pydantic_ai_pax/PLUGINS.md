@@ -3850,8 +3850,8 @@ usage updates appear in `pax acp`. `open_acp_agent` composes loaded plugins' sur
 with Pax's `acp.*` settings and validates the result before `initialize`:
 
 - `tool_presenter`s chain in load order ahead of `default_coding_presenter`.
-- `prompt_capabilities` are OR-merged field-by-field with `acp.prompt.*` settings, so a plugin can
-  enable a capability without disabling one the user turned on.
+- `prompt_capabilities` are OR-merged field-by-field across `acp.prompt.*` settings and every
+  loaded plugin's surface, so neither a setting nor another plugin's enabled capability is dropped.
 - `models`: an explicit `acp.models` user setting wins; otherwise the first non-`None` plugin
   `models` list wins.
 - `commands` and `usage`: the first non-`None` value wins. Only commands listed in

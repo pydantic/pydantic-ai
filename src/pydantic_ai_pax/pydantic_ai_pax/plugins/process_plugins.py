@@ -432,12 +432,15 @@ class ProcessPlugins(Generic[DepsT]):
         for shipped in (project, self.builtin):
             for name in shipped.keys() - declared.keys():
                 declared[name] = shipped[name]
-        self._apply_setting_overrides(declared)
+        self._apply_setting_overrides(declared, project)
         return declared
 
-    def _apply_setting_overrides(self, declared: dict[str, PluginSettings]) -> None:
+    def _apply_setting_overrides(
+        self, declared: dict[str, PluginSettings], project: Mapping[str, PluginSettings]
+    ) -> None:
         for name, override in self._setting_overrides.items():
-            if (existing := declared.get(name)) is not None:
+            existing = declared.get(name)
+            if existing is not None and existing is not project.get(name):
                 declared[name] = existing.model_copy(update={'settings': {**existing.settings, **override}})
 
     def check_launch(self, project: Mapping[str, PluginSettings], *, console: Console) -> None:

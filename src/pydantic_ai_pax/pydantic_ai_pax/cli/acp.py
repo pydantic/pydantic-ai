@@ -6,10 +6,11 @@ stdout carries the protocol alone, so anything else Pax says goes to stderr.
 import asyncio
 import contextlib
 import sys
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
+from inspect import isawaitable
 from pathlib import Path
 from typing import Literal
 
@@ -19,11 +20,12 @@ from anyio import CancelScope, to_thread
 from rich.console import Console
 
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapperCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CombinedCapability, WrapperCapability
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models import Model, infer_model_profile
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import AgentDepsT
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.experimental.acp import (
@@ -117,16 +119,13 @@ def _default_models(
     return None
 
 
-def _merge_prompt_capabilities(
-    settings: Settings, plugin_caps: schema.PromptCapabilities | None
-) -> schema.PromptCapabilities:
-    """OR-merge plugin prompt capabilities with `acp.prompt.*` settings so plugins cannot disable user settings."""
+def _merge_prompt_capabilities(settings: Settings, surfaces: Sequence[ACPSurface]) -> schema.PromptCapabilities:
+    """OR-merge `acp.prompt.*` settings and every plugin's `prompt_capabilities` field by field."""
+    plugin_caps = [s.prompt_capabilities for s in surfaces if s.prompt_capabilities is not None]
     return schema.PromptCapabilities(
-        image=bool(settings.acp_prompt_image or (plugin_caps.image if plugin_caps is not None else False)),
-        audio=bool(settings.acp_prompt_audio or (plugin_caps.audio if plugin_caps is not None else False)),
-        embedded_context=bool(
-            settings.acp_prompt_embedded_context or (plugin_caps.embedded_context if plugin_caps is not None else False)
-        ),
+        image=settings.acp_prompt_image or any(bool(c.image) for c in plugin_caps),
+        audio=settings.acp_prompt_audio or any(bool(c.audio) for c in plugin_caps),
+        embedded_context=settings.acp_prompt_embedded_context or any(bool(c.embedded_context) for c in plugin_caps),
     )
 
 
@@ -159,8 +158,7 @@ def _compose_surface(
     An explicit `acp.models` user override wins over `ACPSurface.models`; otherwise the first non-`None`
     plugin value wins for `models`, `commands`, and `usage`.
     """
-    plugin_prompt = next((s.prompt_capabilities for s in surfaces if s.prompt_capabilities is not None), None)
-    prompt_caps = _merge_prompt_capabilities(settings, plugin_prompt)
+    prompt_caps = _merge_prompt_capabilities(settings, surfaces)
     mcp_caps = schema.McpCapabilities(http=True, sse=True) if settings.acp_connect_client_mcp_servers else None
     models = _resolve_models(
         surfaces,
@@ -309,7 +307,7 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
         loop.call_soon(_start)
 
     async def _cancel_session_tasks(self, session_id: str) -> None:
-        tasks = self._session_tasks.pop(session_id, ())
+        tasks = list(self._session_tasks.pop(session_id, ()))
         for task in tasks:
             task.cancel()
         for task in tasks:
@@ -383,7 +381,10 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
         return await super().close_session(session_id=session_id, **kwargs)
 
     async def _run_command_turn(self, session_id: str, text: str) -> schema.PromptResponse:
-        output = await self._commands.execute_async(text)
+        try:
+            output = await self._commands.execute_async(text)
+        except (ValueError, UserError) as exc:
+            output = str(exc)
         if output and self._conn is not None and session_id in self._sessions:
             await self._conn.session_update(session_id=session_id, update=acp.update_agent_message_text(output))
         return schema.PromptResponse(stop_reason='end_turn')
@@ -413,10 +414,12 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
             try:
                 return await asyncio.shield(turn)
             except asyncio.CancelledError:
+                if turn.done() and state.cancel_requested:
+                    return schema.PromptResponse(stop_reason='cancelled')
                 if state.cancel_requested:
                     with contextlib.suppress(asyncio.CancelledError):
                         await asyncio.shield(turn)
-                    return schema.PromptResponse(stop_reason='cancelled')
+                    raise
                 turn.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await turn
@@ -427,13 +430,8 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
 
     def _build_usage_update(self, session_id: str, usage: schema.Usage) -> schema.UsageUpdate | None:
         if self._usage_builder is not None:
-            run_usage = self.session_last_usage(session_id) or RunUsage(
-                input_tokens=usage.input_tokens,
-                output_tokens=usage.output_tokens,
-                cache_read_tokens=usage.cached_read_tokens or 0,
-                cache_write_tokens=usage.cached_write_tokens or 0,
-            )
-            return self._usage_builder(run_usage)
+            run_usage = self.session_last_usage(session_id)
+            return None if run_usage is None else self._usage_builder(run_usage)
         if self._context_window is None:
             return None
         option = self.session_model_option(session_id)
@@ -477,16 +475,43 @@ def _runs_terminal_auth(capabilities: schema.ClientCapabilities | None) -> bool:
     return (capabilities.field_meta or {}).get('terminal-auth') is True
 
 
-def _has_approval_handler(capability: AbstractCapability[AgentDepsT]) -> bool:
+def _strip_approval_handler(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
     if isinstance(capability, ApprovalHandler):
-        return True
-    return isinstance(capability, WrapperCapability) and _has_approval_handler(capability.wrapped)
+        return None
+    if isinstance(capability, WrapperCapability):
+        return None if _strip_approval_handler(capability.wrapped) is None else capability
+    if isinstance(capability, CombinedCapability):
+        kept = [c for child in capability.capabilities if (c := _strip_approval_handler(child)) is not None]
+        if len(kept) == len(capability.capabilities):
+            return capability
+        return CombinedCapability(kept) if kept else None
+    return capability
+
+
+def _wrap_capability_factory(
+    factory: Callable[
+        [RunContext[AgentDepsT]],
+        AbstractCapability[AgentDepsT] | Awaitable[AbstractCapability[AgentDepsT] | None] | None,
+    ],
+) -> AgentCapability[AgentDepsT]:
+    async def _filtered(ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
+        produced = factory(ctx)
+        resolved = await produced if isawaitable(produced) else produced
+        return None if resolved is None else _strip_approval_handler(resolved)
+
+    return _filtered
 
 
 def _without_approval_handlers(
     capabilities: Sequence[AgentCapability[AgentDepsT]],
 ) -> tuple[AgentCapability[AgentDepsT], ...]:
-    return tuple(cap for cap in capabilities if callable(cap) or not _has_approval_handler(cap))
+    result: list[AgentCapability[AgentDepsT]] = []
+    for cap in capabilities:
+        if callable(cap):
+            result.append(_wrap_capability_factory(cap))
+        elif (kept := _strip_approval_handler(cap)) is not None:
+            result.append(kept)
+    return tuple(result)
 
 
 async def _session_config(

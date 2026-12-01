@@ -652,8 +652,10 @@ async def test_acp_surface_composition_precedence_and_presenter_chaining(tmp_pat
             turn_resp = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('run shell')])
 
     assert init.agent_capabilities is not None
-    # User `acp.prompt.audio=True` is preserved when OR-merged with first plugin's `image=True`.
-    assert init.agent_capabilities.prompt_capabilities == schema.PromptCapabilities(image=True, audio=True)
+    # `acp.prompt.audio=True` and every plugin's `prompt_capabilities` are OR-merged field by field.
+    assert init.agent_capabilities.prompt_capabilities == schema.PromptCapabilities(
+        image=True, audio=True, embedded_context=True
+    )
     # First non-None commands wins, advertised via AvailableCommandsUpdate, and dispatched on /ping.
     cmd_updates = [u for u in client.updates if isinstance(u, schema.AvailableCommandsUpdate)]
     assert len(cmd_updates) == 1
@@ -1061,6 +1063,32 @@ async def test_loaded_user_plugin_contributes_acp_surface_end_to_end(tmp_path: P
     assert 'hi from plugin' in client.text()
 
 
+async def test_slash_command_usage_error_returns_message_chunk(tmp_path: Path) -> None:
+    """Usage errors (`ValueError`/`UserError`) from an ACP slash command stream as text instead of an internal error."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'strict_cmd.py').write_text(
+        'from pydantic_ai_pax.commands import Command\n'
+        'from pydantic_ai_pax.plugins import ACPSurface, Plugin\n'
+        'def _strict(args: list[str]) -> str:\n'
+        '    if not args:\n'
+        '        raise ValueError("Usage: /strict ARG")\n'
+        '    return args[0]\n'
+        'class StrictCmd(Plugin):\n'
+        '    def get_acp_surface(self) -> ACPSurface:\n'
+        '        return ACPSurface(commands=(Command(name="strict", description="Needs arg", handler=_strict),))\n',
+        encoding='utf-8',
+    )
+    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+            resp = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('/strict')])
+
+    assert resp.stop_reason == 'end_turn'
+    assert 'Usage: /strict ARG' in client.text()
+
+
 async def test_slash_command_supports_session_cancel(tmp_path: Path) -> None:
     """`session/cancel` cancels an in-flight slash command and returns `cancelled` without sending output."""
     store = SettingsStore(tmp_path / 'config.db')
@@ -1124,7 +1152,7 @@ async def test_coder_saved_without_sub_agents_key_still_disables_delegation(tmp_
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
             await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('check')])
 
-    assert 'delegate' not in seen_tools
+    assert 'delegate_task' not in seen_tools
 
 
 async def test_keep_delegates_checked_blocks_unchecked_plugin_sub_agents(tmp_path: Path) -> None:

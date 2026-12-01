@@ -2715,3 +2715,34 @@ class TestWorkspaceRooting:
         # The event reached a listener at all, which it only can when its emitter has an owner.
         assert [event.path for event in seen] == ['note.txt']
         assert all(event.capability_id is not None for event in seen)
+
+
+class TestSessionLastUsage:
+    async def test_session_last_usage_tracks_normal_usage_limit_and_unknown_sessions(self, tmp_path: Path) -> None:
+        agent = Agent(TestModel(custom_output_text='hello'))
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        adapter.on_connect(FakeClient())
+        await adapter.initialize(protocol_version=1)
+
+        assert adapter.session_last_usage('unknown') is None
+        session = await adapter.new_session(cwd=str(tmp_path))
+        assert adapter.session_last_usage(session.session_id) is None
+
+        await adapter.prompt(prompt=[acp.text_block('hi')], session_id=session.session_id)
+        last = adapter.session_last_usage(session.session_id)
+        assert last is not None
+        assert last.requests == 1
+        assert last.input_tokens > 0
+
+        limited: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(
+            Agent(TestModel(custom_output_text='hello')),
+            usage_limits=UsageLimits(request_limit=0),
+        )
+        limited.on_connect(FakeClient())
+        await limited.initialize(protocol_version=1)
+        limited_session = await limited.new_session(cwd=str(tmp_path))
+        resp = await limited.prompt(prompt=[acp.text_block('hi')], session_id=limited_session.session_id)
+        assert resp.stop_reason == 'max_turn_requests'
+        limited_last = limited.session_last_usage(limited_session.session_id)
+        assert limited_last is not None
+        assert limited_last.requests == 0

@@ -41,7 +41,7 @@ from pydantic_ai_pax.ui.rendering.status import Status, StatusSegment
 if TYPE_CHECKING:
     from acp import schema as acp_schema
 
-    from pydantic_ai_harness.experimental.acp._presentation import ToolCallPresenter
+    from pydantic_ai_harness.experimental.acp import ToolCallPresenter
 
 DepsT = DefaultTypeVar('DepsT', default=None)
 ModelT = TypeVar('ModelT', bound=BaseModel)
@@ -200,8 +200,12 @@ class SidePanel:
 class ACPSurface:
     """What a plugin contributes to `pax acp`; return it from `Plugin.get_acp_surface`.
 
-    `open_acp_agent` composes loaded plugins' surfaces in load order: `tool_presenter`s chain ahead of the
-    default coding presenter, and the first non-`None` value wins for every other field.
+    `open_acp_agent` composes loaded plugins' surfaces in load order with `acp.*` settings:
+
+    - `tool_presenter`s chain ahead of `default_coding_presenter`.
+    - `prompt_capabilities` are OR-merged field-by-field across `acp.prompt.*` settings and every plugin surface.
+    - `models`: an explicit `acp.models` user override wins; otherwise the first non-`None` plugin list wins.
+    - `commands` and `usage`: the first non-`None` value wins.
     """
 
     prompt_capabilities: 'acp_schema.PromptCapabilities | None' = None
