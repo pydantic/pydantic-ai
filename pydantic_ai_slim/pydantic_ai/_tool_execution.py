@@ -60,7 +60,7 @@ TaskResultT = TypeVar('TaskResultT')
 async def _iter_completed_or_buffered(
     tasks: Sequence[asyncio.Task[TaskResultT]],
     event_stream_buffer: list[_messages.AgentStreamEvent],
-) -> AsyncIterator[_messages.AgentStreamEvent | asyncio.Task[TaskResultT]]:
+) -> AsyncGenerator[_messages.AgentStreamEvent | asyncio.Task[TaskResultT], None]:
     """Yield tasks as they complete, interleaving run events buffered while waiting.
 
     Tasks that complete in the same wakeup are yielded in their order in `tasks`, not in the
@@ -115,7 +115,7 @@ async def _iter_completed_or_buffered(
 async def _iter_buffered_once_waiting(
     task: asyncio.Task[TaskResultT],
     event_stream_buffer: list[_messages.AgentStreamEvent],
-) -> AsyncIterator[_messages.AgentStreamEvent]:
+) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
     """Yield nothing until `task` announces a wait, then yield the run's buffered events as they land.
 
     Used for the deferred tool call handler chain. A chain that finishes without a wait leaves the buffer

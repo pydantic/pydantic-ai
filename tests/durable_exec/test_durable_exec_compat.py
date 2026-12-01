@@ -1138,12 +1138,9 @@ def test_every_stream_event_and_message_part_round_trips_through_the_json_codec(
         DeferredToolResultsEvent(results=DeferredToolResults(calls={'call': 'result'})),
         DeferredToolCallsWaitStartEvent(
             requests=DeferredToolRequests(calls=[ToolCallPart('tool', tool_call_id='call')]),
-            token='resume-token',
             name='deferred_tool_calls',
         ),
-        DeferredToolCallsWaitEndEvent(
-            token='resume-token', name='deferred_tool_calls', tool_call_ids=['call'], error='timed out'
-        ),
+        DeferredToolCallsWaitEndEvent(name='deferred_tool_calls', tool_call_ids=['call'], error='timed out'),
         ModelResponseRejectedEvent(
             response=ModelResponse(parts=[TextPart('rejected')]),
             reason=RetryFeedbackPart(content='try again', retry=RetryInfo(cause='model_retry')),

@@ -221,19 +221,19 @@ class HandleDeferredToolCalls(AbstractCapability[AgentDepsT]):
         self, handler: _TokenHandler[AgentDepsT], ctx: RunContext[AgentDepsT], requests: DeferredToolRequests
     ) -> DeferredToolResults:
         """Hand the requests and a token to `handler`, and resolve the calls with the answer it or the token's resolver gives."""
-        waiting: list[str] = []  # the token, once the wait was announced
+        announced: list[None] = []  # non-empty once the wait was announced
 
         async def on_wait(token: str) -> None:
-            waiting.append(token)
+            # The token stays out of the event: the handler has it, and whoever holds it decides the calls.
+            announced.append(None)
             ctx._emit_event(  # pyright: ignore[reportPrivateUsage]
-                DeferredToolCallsWaitStartEvent(requests=requests, token=token, name=self.name)
+                DeferredToolCallsWaitStartEvent(requests=requests, name=self.name)
             )
 
         def wait_ended(error: str | None) -> None:
-            if waiting:
+            if announced:
                 ctx._emit_event(  # pyright: ignore[reportPrivateUsage]
                     DeferredToolCallsWaitEndEvent(
-                        token=waiting[0],
                         name=self.name,
                         tool_call_ids=[call.tool_call_id for call in (*requests.approvals, *requests.calls)],
                         error=error,

@@ -459,9 +459,8 @@ async def test_the_wait_is_published_while_the_workflow_waits(
                     if isinstance(event, DeferredToolCallsWaitStartEvent):
                         # The workflow is still waiting: nothing has resolved the token.
                         assert (await handle.describe()).status == WorkflowExecutionStatus.RUNNING
-                        assert event.token == records.tokens[0]
                         assert [call.tool_call_id for call in event.requests.approvals] == ['call-1']
-                        await resolve_external_event(client, event.token, {'approvals': {'call-1': True}})
+                        await resolve_external_event(client, records.tokens[0], {'approvals': {'call-1': True}})
         else:
             token = await _until_asked(handle, records)
             await resolve_external_event(client, token, {'approvals': {'call-1': True}})
@@ -475,9 +474,20 @@ async def test_the_wait_is_published_while_the_workflow_waits(
     expected = ['deferred_tool_calls_wait_start', 'deferred_tool_calls_wait_end'] if patched else []
     assert wait_kinds == expected
     assert handled == expected
+    handler_kinds = [
+        event.event_kind
+        for event in _wait_handler_events
+        if event.event_kind in ('deferred_tool_requests', 'deferred_tool_results') or 'wait' in event.event_kind
+    ]
+    # The handler saw the batch first, then the wait (when the history has it), then the answer.
+    assert handler_kinds == [
+        'deferred_tool_requests',
+        *expected,
+        'deferred_tool_results',
+    ]
     if patched:
         end = next(event for event in received if isinstance(event, DeferredToolCallsWaitEndEvent))
-        assert (end.token, end.tool_call_ids, end.error) == (records.tokens[0], ['call-1'], None)
+        assert (end.name, end.tool_call_ids, end.error) == ('deferred_tool_calls', ['call-1'], None)
     history = await handle.fetch_history()
     replay = await Replayer(
         workflows=[StreamingApprovalsWorkflow],

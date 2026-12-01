@@ -1259,7 +1259,7 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         """Handle a `DeferredToolCallsWaitStartEvent` (deferred tool calls are waiting inside the run for an answer).
 
         By default no protocol events are emitted. Override this to show the waiting calls to the frontend.
-        Never forward `event.token`: whoever holds it decides the calls.
+        The event carries no resume token; keep it server-side, keyed by the tool call IDs in `event.requests`.
 
         Args:
             event: The wait start event.
@@ -1272,7 +1272,7 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
 
         By default no protocol events are emitted. Override this to clear the calls
         [`handle_deferred_tool_calls_wait_start`][pydantic_ai.ui.UIEventStream.handle_deferred_tool_calls_wait_start]
-        showed. Never forward `event.token`.
+        showed, by `event.name` and `event.tool_call_ids`.
 
         Args:
             event: The wait end event.

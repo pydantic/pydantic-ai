@@ -8762,7 +8762,13 @@ class DeferredToolCallsWaitStartEvent:
     answer them. It isn't emitted when the handler answers in place, or when the token was already resolved
     by the time the handler returned. A
     [`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent] with the same
-    `token` follows once the wait ends, unless the run is cancelled while it waits.
+    `name` and the same tool call IDs follows once the wait ends, unless the run is cancelled while it waits.
+
+    The event deliberately carries no resume token. Events reach every `event_stream_handler`, `iter()` and
+    `run_stream_events()` consumer, and, on Temporal, the Workflow Stream topic, and an app that forwards raw
+    events to a client would hand over the token, which lets whoever holds it decide the calls. The handler
+    receives the token, so your server maps each tool call ID in `requests` to it, and the client answers by
+    tool call ID once your server has authorized it.
 
     In a durable run, the engine must support it: currently the default in-process wait and Temporal
     with [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability]. On other engines that
@@ -8773,13 +8779,6 @@ class DeferredToolCallsWaitStartEvent:
 
     requests: DeferredToolRequests
     """The calls the answer will resolve: those still pending when the handler was called."""
-
-    token: str = field(repr=False)
-    """The resume token the handler was given. Whoever resolves it decides the calls.
-
-    Keep it on the server: don't forward it to a client, log it, or send it anywhere the handler wouldn't.
-    UI adapters never forward it. See [the threat model](https://github.com/pydantic/pydantic-ai/blob/main/THREAT_MODEL.md).
-    """
 
     name: str
     """The wait's name, [`HandleDeferredToolCalls.name`][pydantic_ai.capabilities.HandleDeferredToolCalls.name]."""
@@ -8799,10 +8798,9 @@ class DeferredToolCallsWaitEndEvent:
     The run then goes on as it does after any handler: a
     [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent] for the whole handler chain,
     and a [`FunctionToolResultEvent`][pydantic_ai.messages.FunctionToolResultEvent] for each resolved call.
-    """
 
-    token: str = field(repr=False)
-    """The resume token of the wait, as on its start event."""
+    Like the start event, it carries no resume token: correlate the two by `name` and the tool call IDs.
+    """
 
     name: str
     """The wait's name, as on its start event."""

@@ -274,10 +274,10 @@ A token handler that answers in place works the same on Temporal: its answer is 
 
 A run that waits for a token holds its stream open. Two [events](../deferred-tools.md#observing-deferred-tool-calls-in-a-stream) tell a stream consumer, such as a [UI adapter](../ui/overview.md) or an [`event_stream_handler`](../agent.md#streaming-events-and-final-output), that calls are waiting and when the wait ends, while the run is still waiting:
 
-- [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent] is emitted when the handler has handed the token on by returning `None`, right before the run waits. It carries the `requests` that are still pending, which you can tell apart with [`requests.kind(tool_call_id)`][pydantic_ai.tools.DeferredToolRequests.kind], the wait's `name` and the `token`.
-- [`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent] is emitted when the wait ends, with the same `token`, the `tool_call_ids` the wait was for, and an `error` when it timed out or the token was failed. It comes before the answer is checked, so a frontend can clear the waiting calls even if the answer turns out to be invalid.
+- [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent] is emitted when the handler has handed the token on by returning `None`, right before the run waits. It carries the `requests` that are still pending, which you can tell apart with [`requests.kind(tool_call_id)`][pydantic_ai.tools.DeferredToolRequests.kind], and the wait's `name`. It carries no token.
+- [`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent] is emitted when the wait ends, with the same `name`, the `tool_call_ids` the wait was for, and an `error` when it timed out or the token was failed. It comes before the answer is checked, so a frontend can clear the waiting calls even if the answer turns out to be invalid.
 
-Neither event is emitted when the handler answers in place, when the token was already resolved by the time the handler returned, or when the run is cancelled while it waits. Events the run emitted before the wait started reach the stream first, and from then on events reach it as they're emitted, instead of after the wait.
+Neither event carries the token, on purpose: events reach every `event_stream_handler` and stream consumer, and a server that forwards raw events to a client would hand over the power to decide the calls. Match an end event to its start event by `name` and the tool call IDs. Neither event is emitted when the handler answers in place, when the token was already resolved by the time the handler returned, or when the run is cancelled while it waits. Events the run emitted before the wait started reach the stream first, and from then on events reach it as they're emitted, instead of after the wait.
 
 This example resolves the token when the start event arrives, as an approval endpoint would on a decision from the frontend:
 
@@ -289,9 +289,12 @@ from pydantic_ai import Agent, DeferredToolCallsWaitStartEvent, DeferredToolRequ
 from pydantic_ai.capabilities import HandleDeferredToolCalls
 from pydantic_ai.external_events import resolve_external_event
 
+tokens: dict[str, str] = {}  # tool call ID -> resume token, kept on the server
+
 
 def ask(ctx: RunContext, requests: DeferredToolRequests, token: str) -> None:
-    pass  # (1)!
+    for call in (*requests.approvals, *requests.calls):
+        tokens[call.tool_call_id] = token  # (1)!
 
 
 agent = Agent(
@@ -312,8 +315,9 @@ async def main():
             if event.event_kind.startswith(('deferred_', 'function_tool_result')):
                 kinds.append(event.event_kind)
             if isinstance(event, DeferredToolCallsWaitStartEvent):  # (2)!
-                decision = {'approvals': {call.tool_call_id: True for call in event.requests.approvals}}
-                resolve_external_event(event.token, decision)
+                approvals = event.requests.approvals
+                decision = {'approvals': {call.tool_call_id: True for call in approvals}}
+                resolve_external_event(tokens[approvals[0].tool_call_id], decision)
     for kind in kinds:
         print(kind)
     #> deferred_tool_requests
@@ -323,15 +327,15 @@ async def main():
     #> function_tool_result
 ```
 
-1. Hands the token on without answering. A real handler would also record where the question went, as [A round trip in one process](#a-round-trip-in-one-process) does; the token is also on the start event.
-2. The run is waiting now. A frontend would show the pending calls here, and your server would resolve the token once the approver answers.
+1. Hands the token on without answering, and keeps it on the server, keyed by tool call ID. A real handler would also record where the question went, as [A round trip in one process](#a-round-trip-in-one-process) does.
+2. The run is waiting now. A frontend would show the pending calls here, and your server would look up the token by tool call ID and resolve it once an approver it has authorized answers.
 
 _(To run this example, add `asyncio.run(main())`; no other changes are needed.)_
 
 Currently the events are emitted by the default in-process wait and by Temporal with [`TemporalDurability`](../durable_execution/temporal.md#waiting-for-approvals-and-answers), where they're also published to the run's [Workflow Stream topic](../durable_execution/temporal.md#streaming-events-to-a-frontend-with-workflow-streams). On other engines that support waiting, the run waits without them.
 
 !!! warning "Keep the token on the server"
-    Whoever holds the token decides the calls. Don't forward `token` to a client, log it, or send it anywhere the handler wouldn't. The [UI adapters](../ui/overview.md) never forward it, but a raw event stream you hand to a client would. Let the client answer by tool call ID, and look the token up on your server after authorizing the user. A logged event doesn't show the token in its `repr`.
+    Whoever holds the token decides the calls, so it is never on a stream event. Don't forward it to a client, log it, or send it anywhere the handler wouldn't. Let the client answer by tool call ID, and look the token up on your server after checking that this user may decide that call.
 
 ## Engines
 

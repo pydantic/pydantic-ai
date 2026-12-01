@@ -971,11 +971,10 @@ async def test_event_stream_deferred_tool_calls_wait_hook_overrides():
             requests=DeferredToolRequests(
                 approvals=[ToolCallPart(tool_name='my_tool', args={'x': 0}, tool_call_id='approval_1')]
             ),
-            token='secret-token',
             name='deferred_tool_calls',
         )
         yield DeferredToolCallsWaitEndEvent(
-            token='secret-token', name='deferred_tool_calls', tool_call_ids=['approval_1'], error='Timed out.'
+            name='deferred_tool_calls', tool_call_ids=['approval_1'], error='Timed out.'
         )
 
     request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Call a tool')])
