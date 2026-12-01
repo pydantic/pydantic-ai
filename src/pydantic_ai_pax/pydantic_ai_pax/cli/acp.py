@@ -5,7 +5,7 @@ stdout carries the protocol alone, so anything else Pax says goes to stderr.
 
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
@@ -34,7 +34,7 @@ from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import SessionEndReason, SessionStart
 from pydantic_ai_pax.plugins.loader import SessionPlugins
-from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
+from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, ProcessPlugins, handling
 from pydantic_ai_pax.runtime.permissions import KeepDelegatesChecked
 from pydantic_ai_pax.runtime.session import (
     ModelDefaults,
@@ -85,7 +85,7 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
         *,
         on_close: Callable[[str], Awaitable[None]] | None = None,
         current_agent: ContextVar[AbstractAgent[None, str] | None] | None = None,
-        session_agent: Callable[[str], AbstractAgent[None, str] | None] | None = None,
+        session_context: Callable[[str], tuple[AbstractAgent[None, str] | None, LiveRuntime | None]] | None = None,
         name: str | None = None,
         version: str = '0.0.0',
         session_config: Callable[[ACPSession], Awaitable[ACPSessionConfig[None]]] | None = None,
@@ -100,7 +100,7 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
         )
         self._on_close = on_close
         self._current_agent = current_agent
-        self._session_agent = session_agent
+        self._session_context = session_context
 
     async def prompt(
         self,
@@ -114,13 +114,15 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
         ],
         **kwargs: object,
     ) -> schema.PromptResponse:
-        if self._current_agent is None or self._session_agent is None:
+        if self._current_agent is None or self._session_context is None:
             return await super().prompt(session_id=session_id, prompt=prompt, **kwargs)
-        token = self._current_agent.set(self._session_agent(session_id))
-        try:
-            return await super().prompt(session_id=session_id, prompt=prompt, **kwargs)
-        finally:
-            self._current_agent.reset(token)
+        agent, live_session = self._session_context(session_id)
+        token = self._current_agent.set(agent)
+        with handling(live_session) if live_session is not None else nullcontext():
+            try:
+                return await super().prompt(session_id=session_id, prompt=prompt, **kwargs)
+            finally:
+                self._current_agent.reset(token)
 
     async def close_session(self, session_id: str, **kwargs: object) -> schema.CloseSessionResponse | None:
         response = await super().close_session(session_id, **kwargs)
@@ -305,9 +307,9 @@ async def open_acp_agent(
                 await stack.aclose()
                 await loader.close('exit')
 
-    def get_session_agent(session_id: str) -> AbstractAgent[None, str] | None:
+    def get_session_context(session_id: str) -> tuple[AbstractAgent[None, str] | None, LiveRuntime | None]:
         entry = sessions.get(session_id)
-        return entry[0] if entry is not None else None
+        return (entry[0], entry[1].live_session) if entry is not None else (None, None)
 
     reason: SessionEndReason = 'error'
     try:
@@ -315,7 +317,7 @@ async def open_acp_agent(
             dispatch_agent,
             on_close=close_session,
             current_agent=current_agent,
-            session_agent=get_session_agent,
+            session_context=get_session_context,
             name=agent_name(),
             version=installed().version,
             session_config=build_session,

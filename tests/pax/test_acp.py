@@ -853,3 +853,45 @@ async def test_acp_refuses_unchecked_named_delegate_when_sub_agents_enabled(tmp_
             await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('review')])
 
     assert tool_returns and 'Delegation is off while /permissions is read-only' in tool_returns[0]
+
+
+async def test_acp_binds_live_session_for_process_scoped_plugins(tmp_path: Path) -> None:
+    """Process-scoped plugins see each ACP session's own `host.workspace` during that session's prompt."""
+    first, second = tmp_path / 'first', tmp_path / 'second'
+    first.mkdir()
+    second.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'proc_ws.py').write_text(
+        'from pydantic_ai.capabilities import AbstractCapability\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'class _WsCap(AbstractCapability[None]):\n'
+        '    def __init__(self, plugin):\n'
+        '        self._plugin = plugin\n'
+        '    def get_instructions(self):\n'
+        '        return lambda ctx: f"PROC_WS={self._plugin.host.workspace}"\n'
+        'class ProcWs(Plugin):\n'
+        '    scope = "process"\n'
+        '    def get_capabilities(self):\n'
+        '        return (_WsCap(self),)\n',
+        encoding='utf-8',
+    )
+
+    seen: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        seen.append(info.instructions or '')
+        yield 'ok'
+
+    async with open_acp_agent(
+        workspace=tmp_path, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            s1 = await conn.new_session(cwd=str(first), mcp_servers=[])
+            s2 = await conn.new_session(cwd=str(second), mcp_servers=[])
+            await conn.prompt(session_id=s1.session_id, prompt=[acp.text_block('one')])
+            await conn.prompt(session_id=s2.session_id, prompt=[acp.text_block('two')])
+
+    assert f'PROC_WS={first.resolve()}' in seen[0]
+    assert f'PROC_WS={second.resolve()}' in seen[1]
