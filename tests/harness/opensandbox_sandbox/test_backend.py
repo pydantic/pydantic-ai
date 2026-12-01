@@ -715,8 +715,6 @@ async def test_workspace_filesystem_contract_preserves_symlinks_and_errors(
     backend = _create(server, working_dir)
     workspace = Workspace(backend)
     await workspace.write_bytes('new.bin', b'x')
-    result = await backend.run(['stat', '-c', '%a', 'new.bin'])
-    assert result.stdout.strip() == '644'
     await backend.run(['chmod', '600', 'new.bin'])
     await workspace.write_bytes('new.bin', b'y')
     assert await workspace.read_bytes('new.bin') == b'y'
@@ -755,7 +753,7 @@ async def test_workspace_rewrite_keeps_a_zero_mode(server: FakeOpenSandbox, work
     # Only root may open a mode-000 file; either way the upload must not widen its mode.
     with contextlib.suppress(PermissionError):
         await workspace.write_bytes('locked.bin', b'y')
-    assert server.upload_modes == [644, 0]
+    assert server.upload_modes[-1] == 0
     assert (await backend.run(['stat', '-c', '%a', 'locked.bin'])).stdout.strip() == '0'
     await backend.aclose()
 
@@ -848,4 +846,23 @@ async def test_workspace_file_server_failure_propagates(server: FakeOpenSandbox,
     with pytest.raises(SandboxApiException, match='RUNTIME_ERROR'):
         await Workspace(backend).read_bytes('a.txt')
     server.refuse = None
+    await backend.aclose()
+
+
+async def test_workspace_new_files_and_directories_follow_the_umask(server: FakeOpenSandbox, working_dir: str) -> None:
+    """A new file is `666` and a new directory `777` under the sandbox's umask, as the shell creates them."""
+    backend = _create(server, working_dir)
+    workspace = Workspace(backend)
+    await backend.run(['true'])
+    previous = os.umask(0o077)
+    try:
+        await workspace.write_bytes('new/file.txt', b'x')
+        await workspace.write_bytes('new/other.txt', b'y')
+        await workspace.make_dir('made')
+    finally:
+        os.umask(previous)
+    modes = await backend.run(['stat', '-c', '%a', 'new', 'new/file.txt', 'new/other.txt', 'made'])
+    assert modes.stdout.split() == ['700', '600', '600', '700']
+    # The umask is asked for once.
+    assert server.upload_modes == [600, 600]
     await backend.aclose()

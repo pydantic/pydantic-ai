@@ -191,6 +191,9 @@ def _api_errors(context: str) -> Generator[None]:
         raise
 
 
+_UMASK_MODE = 0
+"""The mode that has execd leave a directory it creates as `mkdir` would, `777` under the sandbox's umask."""
+
 _PATH_ERRORS: tuple[tuple[str, type[OSError]], ...] = (
     ('permission denied', PermissionError),
     ('not a directory', NotADirectoryError),
@@ -338,6 +341,7 @@ class OpenSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
         self._sandbox_timeout = sandbox_timeout
         self._sandbox: Sandbox | None = None
         self._resolved_working_dir: str | None = None
+        self._new_file_mode: int | None = None
         self._lock = anyio.Lock()
         self._operations = 0
         self._close_after_operation = False
@@ -358,9 +362,6 @@ class OpenSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
     def ref(self) -> WorkspaceRef | None:
         """`WorkspaceRef(provider='opensandbox', id=<sandbox id>)`, or `None` before a sandbox has been created."""
         return self._ref
-
-    _NEW_FILE_MODE = 644
-    """execd file modes are the usual octal digits as an integer; a new file is not made executable."""
 
     async def read_bytes(self, path: str) -> bytes:
         """Read a file as bytes through execd's download endpoint, following symlinks."""
@@ -391,14 +392,15 @@ class OpenSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
             parent_info = await self._info(sandbox, parent)
             if parent_info is None:
                 with _file_errors(f'create parent directories for {path}', parent):
-                    await sandbox.files.create_directories([WriteEntry(path=parent)])
+                    await sandbox.files.create_directories([WriteEntry(path=parent, mode=_UMASK_MODE)])
             elif parent_info.entry_type != 'directory':
                 raise NotADirectoryError(parent)
             info = await self._info(sandbox, target)
-            mode = self._NEW_FILE_MODE
-            if info is not None:
-                if info.entry_type == 'directory':
-                    raise IsADirectoryError(path)
+            if info is None:
+                mode = await self._file_mode()
+            elif info.entry_type == 'directory':
+                raise IsADirectoryError(path)
+            else:
                 # execd sets the mode it is given, so an existing file's is passed back, `0` included: execd
                 # leaves the mode alone for `0`.
                 mode = info.mode
@@ -470,7 +472,7 @@ class OpenSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
                     return
                 raise FileExistsError(path)
             with _file_errors(f'create directory {path}', path):
-                await sandbox.files.create_directories([WriteEntry(path=path)])
+                await sandbox.files.create_directories([WriteEntry(path=path, mode=_UMASK_MODE)])
 
         await self._files(path, native, lambda shell: shell.make_dir(path))
 
@@ -532,6 +534,18 @@ class OpenSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
                 return await shell(_ShellFilesystem(self))
             except SandboxException as error:
                 raise await self._translate(sandbox, error) from error
+
+    async def _file_mode(self) -> int:
+        """The mode for a new file: `666` under the sandbox's umask, as the shell creates one; probed once.
+
+        execd creates a file executable and then sets the mode it is given, so the umask has to be asked for.
+        """
+        if self._new_file_mode is None:
+            result = await self._run_argv(['sh', '-c', 'umask'], env={}, timeout=None)
+            umask = int(result.stdout.strip(), 8)
+            # execd takes the octal digits written as a decimal integer.
+            self._new_file_mode = int(f'{0o666 & ~umask:o}')
+        return self._new_file_mode
 
     async def _entry(self, sandbox: Sandbox, path: str) -> EntryInfo | None:
         """`get_file_info` on exactly `path`, which does not follow symlinks; `None` when missing."""
