@@ -223,6 +223,54 @@ async def test_a_retried_flow_replays_the_wait_without_asking_again() -> None:
     assert records.model_calls == 2
 
 
+async def test_a_retried_flow_keeps_the_denial_after_a_late_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    start = datetime(2026, 12, 1, tzinfo=UTC)
+    readings: list[datetime] = []
+
+    def clock() -> datetime:
+        # The first reading draws the deadline; every later one is an hour on, past it.
+        readings.append(start if not readings else start + timedelta(hours=1))
+        return readings[-1]
+
+    monkeypatch.setattr(external_events, 'now_utc', clock)
+    records = _Records()
+    agent = _agent(records, timeout=timedelta(minutes=5))
+    outputs: list[str] = []
+
+    @flow(retries=1, name=f'approval_late_flow_{uuid.uuid4().hex[:8]}')
+    async def approval_flow() -> str:
+        outputs.append((await agent.run('delete a.txt')).output)
+        if len(outputs) == 1:
+            # The answer arrives after the wait timed out and the first attempt denied the call.
+            await _approve(records.tokens[0])
+            raise RuntimeError('the process died after the late answer arrived')
+        return outputs[-1]
+
+    denied = 'denied: No decision on this tool call arrived: No resolution arrived within 0:05:00.'
+    assert await approval_flow() == denied
+    assert outputs == [denied] * 2
+    assert records.deleted == []
+
+
+async def test_a_retried_flow_keeps_the_approval_that_arrived_in_time() -> None:
+    records = _Records(respond=_approve)
+    agent = _agent(records, timeout=timedelta(minutes=5))
+    outputs: list[str] = []
+
+    @flow(retries=1, name=f'approval_in_time_flow_{uuid.uuid4().hex[:8]}')
+    async def approval_flow() -> str:
+        outputs.append((await agent.run('delete a.txt')).output)
+        if len(outputs) == 1:
+            # A later failure must not turn the recorded approval into a denial either.
+            await fail_external_event(records.tokens[0], 'changed my mind')
+            raise RuntimeError('the process died')
+        return outputs[-1]
+
+    assert await approval_flow() == 'success: deleted a.txt'
+    assert outputs == ['success: deleted a.txt'] * 2
+    assert records.deleted == ['a.txt']
+
+
 @pytest.mark.parametrize('token', ['', 'nothing', 'not-a-uuid:' + 'a' * 32, f'{uuid.uuid4()}:not-a-key'])
 async def test_a_token_from_elsewhere_is_rejected(token: str) -> None:
     with pytest.raises(UserError, match='not handed out by a wait for an external event in a Prefect flow'):

@@ -79,9 +79,9 @@ def _next_wait_ordinal(sequence_key: str) -> int:
 class PrefectExternalEventWaiter(ExternalEventWaiter):
     """Waits for an external event in a Prefect flow.
 
-    A task draws the wait's event key and its deadline, and another calls `ask` with the token, so a retried
-    flow run gets both from its cached tasks. Unless `ask` answers, the flow polls for the flow run input
-    `resolve_external_event` or `fail_external_event` creates, until the deadline.
+    A task draws the wait's event key and its deadline, and another calls `ask` with the token. Unless `ask`
+    answers, a third polls for the flow run input `resolve_external_event` or `fail_external_event` creates,
+    until the deadline, and caches what it found. A retried flow run gets all three from its cached tasks.
     """
 
     agent_name: str
@@ -121,7 +121,13 @@ class PrefectExternalEventWaiter(ExternalEventWaiter):
         if answer is not None:
             return answer
 
-        outcome = await _poll(flow_run_id, event_key, deadline)
+        @task
+        async def receive(sequence_key: str, ordinal: int) -> _Resolution | _Failure | None:
+            return await _poll(flow_run_id, event_key, deadline)
+
+        # Cached like the others: a retried flow reuses the outcome the first attempt acted on, so an answer that
+        # arrives after the wait timed out can't turn that attempt's denial into an approval.
+        outcome = await receive.with_options(name=f'{task_name}.receive', **default_task_config)(sequence_key, ordinal)
         if outcome is None:
             raise ExternalEventError(f'No resolution arrived within {timeout}.')
         if 'error' in outcome:
@@ -138,10 +144,10 @@ async def _poll(flow_run_id: UUID, event_key: str, deadline: datetime | None) ->
             try:
                 return _input_adapter.validate_python(loads(stored[0].value))
             except ValueError:
-                raise ExternalEventError(
-                    'The flow run input stored to resolve the wait was not stored by `resolve_external_event` or '
-                    '`fail_external_event`.'
-                ) from None
+                return {
+                    'error': 'The flow run input stored to resolve the wait was not stored by '
+                    '`resolve_external_event` or `fail_external_event`.'
+                }
         if deadline is None:
             await sleep(_POLL_INTERVAL_SECONDS)
             continue
