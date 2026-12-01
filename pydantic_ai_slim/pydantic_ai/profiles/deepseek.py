@@ -23,4 +23,8 @@ def deepseek_model_profile(model_name: str) -> ModelProfile | None:
         ignore_streamed_leading_whitespace=is_r1,
         supports_thinking=is_r1 or is_v4,
         thinking_always_enabled=is_r1,
+        supports_image_input=False,
+        supports_document_input=False,
+        supports_audio_file_input=False,
+        supports_video_input=False,
     )
