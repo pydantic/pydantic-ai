@@ -37,7 +37,7 @@ The judge delivers exactly one verdict per evaluation, as its output type:
 - `AllGood` -- the run is on track; nothing happens.
 - `Steer(message=...)` -- the run needs correction; the steering is enqueued into the running conversation ([`RunContext.enqueue`](https://pydantic.dev/docs/ai/core-concepts/message-history/#injecting-messages-mid-run), `'asap'` priority) and delivered on the next model request, attributed to the judge. It arrives as a `JudgeSteeringPart`, a note in the application's voice, plus a `JudgeFeedbackPart` with the judge's message as user-channel data in a `<judge_feedback>` element, tied together by a random `ref` (see [How steering is framed](#how-steering-is-framed)).
 
-    The steering stays in the conversation (the default `scope='conversation'`), so the correction keeps applying on later requests. To observe steering, use `on_verdict` (see [Observability](#observability)): it receives each `Steer(message=...)` as it is enqueued. Later evaluations recognize earlier steering in the run's stored history by its type, `JudgeFeedbackPart`, which survives merged requests and continued conversations, and show it to the judge as steering, so it can tell whether the agent followed it. The UI adapters leave capability parts out, so history that comes back from a frontend has no steering for the judge to see.
+    The steering stays in the conversation (the default `scope='conversation'`), so the correction keeps applying on later requests. To observe steering, use `on_verdict` (see [Observability](#telemetry)): it receives each `Steer(message=...)` as it is enqueued. Later evaluations recognize earlier steering in the run's stored history by its type, `JudgeFeedbackPart`, which survives merged requests and continued conversations, and show it to the judge as steering, so it can tell whether the agent followed it. The UI adapters leave capability parts out, so history that comes back from a frontend has no steering for the judge to see.
 
 Steering is the judge's output, not a tool it calls, so each evaluation ends in exactly one verdict.
 
@@ -166,7 +166,9 @@ A judge without an `id` is rejected with `UserError` before the first model requ
 
 `on_verdict` is not part of the durable operation, so a replay calls it again with the recorded verdict. Make the callback idempotent if it writes to an external system.
 
-## Observability
+## Telemetry
+
+Each evaluation is an agent run traced under the judged run's instrumentation and `include_content` setting, and not traced when the judged run isn't. Inside a durable engine worker, such as a Temporal activity, the run's capabilities are not available, so the evaluation follows the worker's own instrumentation.
 
 `on_verdict` is called with each verdict after it is processed (after any steering has been enqueued):
 

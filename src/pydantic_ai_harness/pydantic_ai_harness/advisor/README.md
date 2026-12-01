@@ -142,13 +142,15 @@ The local advisor has its own instructions and no access to the executor's depen
 
 Local consultations go to the advisor model's provider. With `forward_history=True`, that request also carries the executor's earlier messages as structured message history, including any `system_prompt` parts, its tool calls, and their results. Native consultations stay with the executor's provider.
 
-## Usage, failures, and observability
+## Usage and failures
 
 Local advisor requests share the parent run's `RunUsage` and `UsageLimits`, so their requests and tokens count toward the agent tree's normal limits. With `count_tokens_before_request=True`, an advisor model that implements `count_tokens` has the consultation checked before it is sent. When the consultation raises `NotImplementedError` before a request is counted (such as an advisor model that does not implement `count_tokens`, or an `openai-codex:` or `openai-chatgpt:` model, whose provider serves no token counting), the consultation is retried once without the up-front count and the token and cost limits are checked against the advisor's response instead, rather than the run failing with `NotImplementedError` (unless the shared `usage` has counted a request since the consultation started, such as from a concurrent sibling call). A local advisor run is also filed under the parent run's `conversation_id`, so its requests and spans group with the conversation it advises. Native providers report advisor usage according to their own protocol. Anthropic records advisor-specific values in `RequestUsage.details`, while OpenRouter exposes aggregate server-tool counts in response provider details.
 
 Invalid option combinations fail when `Advisor` is constructed, or when merging two advisors produces one. Executor and provider compatibility is validated when a run prepares its model request. Anthropic reports native advisor errors as tool results so the executor can continue. If a local advisor produces invalid model behavior, the executor receives a normal tool retry, matching Pydantic AI's other subagent-backed tools. Local model resolution, authentication, provider, request, and usage-limit errors otherwise propagate and can stop the run. When a local call exceeds `max_uses`, the tool returns a bounded message telling the executor to continue without more advice.
 
-`Advisor` emits no spans of its own. With Pydantic AI instrumentation enabled globally, for example through `logfire.instrument_pydantic_ai()`, a local consultation appears as an agent run named `advisor`; per-agent `instrument=` on the executor does not reach that run. A native consultation is part of the executor's model request.
+## Telemetry
+
+`Advisor` emits no spans of its own. A local consultation appears as an agent run named `advisor`, traced under the executor run's instrumentation and `include_content` setting, whether that comes from `Agent.instrument_all()`, `agent.instrument` or an `Instrumentation` capability, and not traced when the executor run isn't. Inside a durable engine worker, such as a Temporal activity, the run's capabilities are not available, so the consultation follows the worker's own instrumentation. A native consultation is part of the executor's model request.
 
 ## Composition
 

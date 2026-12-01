@@ -94,7 +94,7 @@ Configuration mistakes do not fall back. An empty menu, an unknown `default`, a 
 
 Both the router and choice models may be model names or configured `Model` instances. Model instances preserve their clients, credentials, base URLs, and instrumentation.
 
-## Observability
+## Telemetry
 
 Each routing decision emits a `model_router.select` span on the parent run's tracer. It has these attributes:
 

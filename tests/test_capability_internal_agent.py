@@ -6,12 +6,15 @@ from typing import Any
 
 import pytest
 
-from pydantic_ai import Agent, RunContext, _display
-from pydantic_ai.capabilities import AbstractCapability, Instrumentation
+from pydantic_ai import Agent, BinaryContent, RunContext, _display
+from pydantic_ai.capabilities import AbstractCapability, FileUnderstanding, Instrumentation
 from pydantic_ai.capabilities._internal_agent import parent_instrumentation
 from pydantic_ai.durable_exec import DurableRunContext
+from pydantic_ai.messages import ModelResponse, TextPart
+from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile
 
 from .conftest import try_import
 
@@ -102,3 +105,20 @@ async def test_internal_run_does_not_show_the_first_run_banner(
 
 def test_a_durable_worker_context_leaves_the_internal_run_to_the_worker() -> None:
     assert parent_instrumentation(DurableRunContext(deps=None)) == []
+
+
+async def test_file_understanding_describing_run_is_traced_under_the_agent_run(capfire: CaptureLogfire) -> None:
+    text_only = TestModel(profile=ModelProfile(supports_image_input=False))
+    describer = FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('a chart')]))
+    agent = Agent(
+        text_only, name='parent', capabilities=[FileUnderstanding(fallback_subagent_model=describer), Instrumentation()]
+    )
+
+    await agent.run(['Look:', BinaryContent(b'\x89PNG', media_type='image/png')])
+
+    spans = _spans(capfire)
+    describing = next(
+        span for span in spans if span['name'].startswith('invoke_agent') and span['name'] != 'invoke_agent parent'
+    )
+    parent = next(span for span in spans if span['name'] == 'invoke_agent parent')
+    assert describing['context']['trace_id'] == parent['context']['trace_id']

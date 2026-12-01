@@ -497,10 +497,10 @@ judged snippet counts as one request against the run's request limit.\
 
     @pytest.mark.usefixtures('instrument_all_agents')
     @pytest.mark.parametrize('include_content', [True, False])
-    async def test_judge_runs_are_not_traced_and_the_search_span_is(
+    async def test_judge_runs_follow_the_hosts_instrumentation_and_the_search_span_is_traced(
         self, capfire: CaptureLogfire, tmp_path: Path, include_content: bool
     ) -> None:
-        """The judge's prompt carries source, so global instrumentation must not export it past the host's settings."""
+        """The judge's prompt carries source, so it is exported only as far as the host's own content setting allows."""
         (tmp_path / 'a.py').write_text('expired = True\n')
         judge_model = FakeJev('expired')
         agent = Agent(
@@ -511,8 +511,12 @@ judged snippet counts as one request against the run's request limit.\
         agent.instrument = InstrumentationSettings(include_content=include_content)
         await agent.run('find it')
         assert judge_model.requests  # the judge ran
-        assert agent_run_names(capfire) == ['outer']
-        [span] = [s for s in capfire.exporter.exported_spans_as_dict() if s['name'] == 'smart search']
+        assert agent_run_names(capfire) == ['smart_search', 'outer']
+        spans = capfire.exporter.exported_spans_as_dict()
+        judge_spans = [s for s in spans if s['attributes'].get('gen_ai.agent.name') == 'smart_search']
+        assert judge_spans
+        assert ('expired = True' in str(judge_spans)) == include_content
+        [span] = [s for s in spans if s['name'] == 'smart search']
         searched = {k: v for k, v in span['attributes'].items() if k.startswith('smart_search.')}
         expected: dict[str, object] = {
             'smart_search.judge_model': 'fake:jev-fake',
