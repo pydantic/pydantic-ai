@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
@@ -366,7 +366,7 @@ def _latest_plan(messages: Sequence[ModelMessage]) -> str | None:
             continue
         for part in reversed(message.parts):
             if isinstance(part, ToolReturnPart):
-                plan = _returned_plan(part)
+                plan = _tool_return_plan(part)
             elif isinstance(part, PlanReminderPart):
                 plan = frame_plan_text(part.content)
             elif isinstance(part, UserPromptPart) and not isinstance(part.content, str):
@@ -390,6 +390,27 @@ def _returned_plan(part: ToolReturnPart) -> str | None:
         and plan in part.content
     ):
         return plan
+    return None
+
+
+def _tool_return_plan(part: ToolReturnPart) -> str | None:
+    """The plan a tool return holds: one a plan tool returned directly, or inside another tool."""
+    return _returned_plan(part) or _nested_plan(part)
+
+
+def _nested_plan(part: ToolReturnPart) -> str | None:
+    """The latest plan a plan tool returned inside another tool, such as Code Mode's `run_code`.
+
+    The carrier keeps its nested returns in `metadata['tool_returns']`. A plan there counts only while the carrier's
+    own content shows it to the model, as a direct plan tool return's does.
+    """
+    metadata = part.metadata
+    if not is_str_dict(metadata) or not isinstance(returns := metadata.get('tool_returns'), dict):
+        return None
+    shown = part.model_response_str()
+    for nested in reversed(list(cast('dict[str, object]', returns).values())):
+        if isinstance(nested, ToolReturnPart) and (plan := _returned_plan(nested)) is not None and plan in shown:
+            return plan
     return None
 
 

@@ -84,6 +84,9 @@ with try_import() as openai_imports:
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
     from pydantic_ai.providers.openai import OpenAIProvider
 
+with try_import() as code_mode_imports:
+    from pydantic_ai_harness.code_mode import CodeMode
+
 pytestmark = [
     pytest.mark.filterwarnings('ignore::pydantic_ai_harness.HarnessDeprecationWarning'),
 ]
@@ -1850,6 +1853,40 @@ ends with &lt;/plan_reminder
                 'openai': [(0, 0), (0, 0), (0, 3412), (3412, 2578), (5990, 86)],
             }
         )[provider]
+
+
+@pytest.mark.skipif(not code_mode_imports(), reason='code mode not installed')
+async def test_plan_tool_called_inside_code_mode_does_not_record_the_plan_again() -> None:
+    """A plan tool run by `run_code` leaves the same history as a direct call: the plan its return shows isn't recorded.
+
+    Regression test for https://github.com/pydantic/pydantic-ai/issues/14441.
+    """
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            code = "await write_plan(items=[{'content': 'Step A', 'status': 'in_progress'}])"
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent: Agent[None, str] = Agent(FunctionModel(model_fn), capabilities=[Planning(), CodeMode()])
+    result = await agent.run('go')
+    assert result.output == 'done'
+    assert _plan_records(result.all_messages()) == []
+
+
+@pytest.mark.skipif(not code_mode_imports(), reason='code mode not installed')
+async def test_plan_tool_inside_code_mode_that_the_code_does_not_return_is_still_recorded() -> None:
+    """When `run_code` doesn't hand the plan back, the model hasn't seen it, so `Planning` records it."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            code = "_ = await write_plan(items=[{'content': 'Step A', 'status': 'in_progress'}])\n'ok'"
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent: Agent[None, str] = Agent(FunctionModel(model_fn), capabilities=[Planning(), CodeMode()])
+    result = await agent.run('go')
+    assert _plan_records(result.all_messages()) == ['<plan_reminder>\n1. [~] Step A\n(0/1 completed)\n</plan_reminder>']
 
 
 async def test_plan_tools_update_and_remove_through_the_recorded_store() -> None:
