@@ -53,7 +53,6 @@ from typing import Any, Literal, cast
 
 import anyio
 import pytest
-from pydantic import TypeAdapter
 from pydantic_core import to_jsonable_python
 
 from pydantic_ai import Agent, ModelRetry, RunContext, ToolOutput
@@ -116,7 +115,6 @@ from ..conftest import IsDatetime, sse_data, try_import
 from .conftest import HERE, JSDriver
 
 with try_import() as imports_successful:
-    from ag_ui.core import Message as AGUIMessage
     from anthropic.types.beta import BetaTextBlock, BetaUsage
     from openai.types.chat import ChatCompletionMessage
 
@@ -503,6 +501,30 @@ def _interleaved_thinking_script(messages: list[ModelMessage], info: AgentInfo) 
     )
 
 
+def _signature_only_thinking_script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Consecutive reasoning parts with a signature and no text, as redacted thinking produces."""
+    return ModelResponse(
+        parts=[
+            ThinkingPart('', signature=f'sig-{len(messages)}-a', provider_name='function'),
+            ThinkingPart('', signature=f'sig-{len(messages)}-b', provider_name='function'),
+            TextPart('Here is an answer.'),
+        ]
+    )
+
+
+def _interleaved_signature_only_thinking_script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Reasoning with a signature and no text, between a response's text and its tool call."""
+    if _results_since_question(messages):
+        return ModelResponse(parts=[TextPart('It is sunny in Paris.')])
+    return ModelResponse(
+        parts=[
+            TextPart('Let me check.'),
+            ThinkingPart('', signature=f'sig-{len(messages)}', provider_name='function'),
+            ToolCallPart('get_weather', {'city': 'Paris'}, tool_call_id=f'call-{len(messages)}'),
+        ]
+    )
+
+
 def _reveal_script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     results = _results_since_question(messages)
     if results == 0:
@@ -828,6 +850,12 @@ SCENARIOS = [
     Scenario(id='parallel_tool_calls', script=_parallel_tool_calls_script, setup=_get_weather_london_first),
     Scenario(id='thinking', script=_thinking_script),
     Scenario(id='interleaved_thinking', script=_interleaved_thinking_script, setup=_get_weather),
+    Scenario(id='signature_only_thinking', script=_signature_only_thinking_script),
+    Scenario(
+        id='interleaved_signature_only_thinking',
+        script=_interleaved_signature_only_thinking_script,
+        setup=_get_weather,
+    ),
     Scenario(
         id='canonical_system',
         script=_interleaved_thinking_script,
@@ -1620,40 +1648,6 @@ async def test_redacted_tool_result_completes_the_client_tool_call(protocol: Pro
 
     # The model got the real result.
     assert any('Sunny in Paris' in str(part) for message in seen[-1] for part in message.parts)
-
-
-async def test_thinking_signature_only_roundtrip(js_driver: JSDriver) -> None:
-    """A signature-only thinking part survives an AG-UI client round trip."""
-
-    def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        return ModelResponse(
-            parts=[
-                ThinkingPart(content='', signature='encrypted-signature'),
-                TextPart(content='The answer.'),
-            ]
-        )
-
-    agent, _ = Scenario(id='thinking_signature_only', script=script).agent()
-    client = CLIENTS['agui'](js_driver, 'thinking-signature-only', {})
-    adapter = client.adapter(agent, client.submit('Question 1', None))
-    results: list[AgentRunResult[Any]] = []
-    encoded = [chunk async for chunk in adapter.encode_stream(adapter.run_stream(on_complete=results.append))]
-    client_messages = client.receive(encoded)['messages']
-
-    assert results and results[-1].output == 'The answer.'
-    reasoning_message = next(message for message in client_messages if message.get('role') == 'reasoning')
-    assert reasoning_message['content'] == ''
-    payload = json.loads(reasoning_message['encryptedValue'])
-    # The streaming runtime assigns its own part id; the signature is what must survive.
-    assert payload['signature'] == 'encrypted-signature'
-    assert payload.get('provider_name') == 'function'
-
-    wire_messages = TypeAdapter(list[AGUIMessage]).validate_python(client_messages)
-    reconstructed = AGUIAdapter.load_messages(wire_messages)
-    thinking_part = next(part for message in reconstructed for part in message.parts if isinstance(part, ThinkingPart))
-    assert thinking_part.content == ''
-    assert thinking_part.signature == 'encrypted-signature'
-    assert thinking_part.id == payload.get('id')
 
 
 def test_server_held_history_has_none_of_the_client_round_trip_gaps() -> None:

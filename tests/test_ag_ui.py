@@ -2604,6 +2604,62 @@ async def test_thinking_consecutive_signatures() -> None:
 
 
 @requires_ag_ui('0.1.11')
+@pytest.mark.parametrize(
+    'deltas,content',
+    [
+        pytest.param([DeltaThinkingPart(signature='sig')], None, id='signature-only'),
+        pytest.param(
+            [DeltaThinkingPart(content=''), DeltaThinkingPart(signature='sig')], None, id='empty-text-then-signature'
+        ),
+        pytest.param(
+            [DeltaThinkingPart(signature='sig'), DeltaThinkingPart(content='Hmm')], 'Hmm', id='signature-then-text'
+        ),
+        pytest.param(
+            [DeltaThinkingPart(content='Hmm'), DeltaThinkingPart(signature='sig')], 'Hmm', id='text-then-signature'
+        ),
+    ],
+)
+async def test_thinking_signature_delta_order(deltas: list[DeltaThinkingPart], content: str | None) -> None:
+    """The encrypted value follows a complete reasoning message, whichever of signature and text comes first, if any."""
+
+    async def stream_function(
+        messages: list[ModelMessage], agent_info: AgentInfo
+    ) -> AsyncIterator[DeltaThinkingCalls | str]:
+        for delta in deltas:
+            yield {0: delta}
+        yield 'Here is my response'
+
+    agent = Agent(model=FunctionModel(stream_function=stream_function))
+    run_input = create_input(UserMessage(id='msg_1', content='Think about something'))
+
+    events = await run_and_collect_events(agent, run_input, ag_ui_version='0.1.11')
+
+    reasoning_id = IsSameStr()
+    content_events = [
+        {'type': 'REASONING_MESSAGE_CONTENT', 'timestamp': IsInt(), 'messageId': reasoning_id, 'delta': content}
+    ]
+    assert [e for e in events if e['type'].startswith('REASONING_')] == [
+        {'type': 'REASONING_START', 'timestamp': IsInt(), 'messageId': reasoning_id},
+        {
+            'type': 'REASONING_MESSAGE_START',
+            'timestamp': IsInt(),
+            'messageId': reasoning_id,
+            'role': REASONING_MESSAGE_ROLE,
+        },
+        *(content_events if content else []),
+        {'type': 'REASONING_MESSAGE_END', 'timestamp': IsInt(), 'messageId': reasoning_id},
+        {
+            'type': 'REASONING_ENCRYPTED_VALUE',
+            'timestamp': IsInt(),
+            'subtype': 'message',
+            'entityId': reasoning_id,
+            'encryptedValue': '{"signature": "sig", "provider_name": "function"}',
+        },
+        {'type': 'REASONING_END', 'timestamp': IsInt(), 'messageId': reasoning_id},
+    ]
+
+
+@requires_ag_ui('0.1.11')
 def test_reasoning_message_thinking_roundtrip() -> None:
     """Test that ReasoningMessage converts to ThinkingPart with metadata from encrypted_value."""
     messages = AGUIAdapter.load_messages(
@@ -4545,16 +4601,16 @@ async def test_reasoning_events_empty_content_with_metadata() -> None:
 
     assert [e.model_dump(exclude_none=True) for e in events] == snapshot(
         [
-            {'type': 'REASONING_START', 'message_id': IsStr()},
-            {'type': 'REASONING_MESSAGE_START', 'message_id': (message_id := IsStr()), 'role': 'reasoning'},
-            {'type': 'REASONING_MESSAGE_END', 'message_id': message_id},
+            {'type': 'REASONING_START', 'message_id': (reasoning_id := IsSameStr())},
+            {'type': 'REASONING_MESSAGE_START', 'message_id': reasoning_id, 'role': REASONING_MESSAGE_ROLE},
+            {'type': 'REASONING_MESSAGE_END', 'message_id': reasoning_id},
             {
                 'type': 'REASONING_ENCRYPTED_VALUE',
                 'subtype': 'message',
-                'entity_id': IsStr(),
+                'entity_id': reasoning_id,
                 'encrypted_value': '{"id": "think_redacted", "signature": "sig_redacted"}',
             },
-            {'type': 'REASONING_END', 'message_id': IsStr()},
+            {'type': 'REASONING_END', 'message_id': reasoning_id},
         ]
     )
 
