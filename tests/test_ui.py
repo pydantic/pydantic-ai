@@ -14,6 +14,7 @@ from pydantic_ai import Agent
 from pydantic_ai._run_context import AgentDepsT
 from pydantic_ai.capabilities import ReinjectSystemPrompt
 from pydantic_ai.messages import (
+    AudioUrl,
     BinaryImage,
     DocumentUrl,
     FilePart,
@@ -41,7 +42,9 @@ from pydantic_ai.messages import (
     ToolCallPartDelta,
     ToolReturnPart,
     UploadedFile,
+    UserContent,
     UserPromptPart,
+    VideoUrl,
 )
 from pydantic_ai.models.function import (
     AgentInfo,
@@ -1518,6 +1521,83 @@ def test_sanitize_messages_keeps_uploaded_files_in_tool_return_parts_when_preser
     tool_return = request.parts[0]
     assert isinstance(tool_return, ToolReturnPart)
     assert tool_return.content == snapshot(['see file', {'kept': uploaded_file}])
+
+
+def test_sanitize_messages_drops_files_api_urls_by_default():
+    """Google Files API file URLs in user content are kept only with `preserve_file_data=True`, like `UploadedFile`s."""
+    files_api_url = 'https://generativelanguage.googleapis.com/v1beta/files/abc123'
+    ok_url = ImageUrl(url='https://example.com/ok.png')
+    content: list[UserContent] = [
+        'Look at these:',
+        ImageUrl(url=files_api_url, media_type='image/png'),
+        AudioUrl(url=files_api_url, media_type='audio/mpeg'),
+        DocumentUrl(url=files_api_url, media_type='application/pdf'),
+        VideoUrl(url=files_api_url, media_type='video/mp4'),
+        ok_url,
+    ]
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content=content)])]
+
+    adapter = _make_dummy_adapter(messages)
+    with pytest.warns(UserWarning, match=r"uploaded file\(s\) for provider\(s\) \['google'\]"):
+        sanitized = adapter.sanitize_messages(adapter.messages)
+
+    assert isinstance(sanitized[0], ModelRequest)
+    user_part = sanitized[0].parts[0]
+    assert isinstance(user_part, UserPromptPart)
+    assert user_part.content == ['Look at these:', ok_url]
+
+    preserve_adapter = _make_dummy_adapter(messages, preserve_file_data=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        preserved = preserve_adapter.sanitize_messages(preserve_adapter.messages)
+    assert preserved == messages
+
+
+def test_sanitize_messages_counts_files_api_urls_in_the_uploaded_files_warning():
+    """Google Files API file URLs nested in tool return parts are dropped and named in the same warning as an `UploadedFile`."""
+    files_api_url = DocumentUrl(
+        url='https://generativelanguage.googleapis.com/v1beta/files/abc123', media_type='application/pdf'
+    )
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart(content=['look', UploadedFile(file_id='file-1', provider_name='anthropic')]),
+                ToolReturnPart(
+                    tool_name='lookup', tool_call_id='call-1', content=['see file', {'file': files_api_url}]
+                ),
+            ]
+        ),
+        ModelResponse(
+            parts=[NativeToolReturnPart(tool_name='web_search', tool_call_id='call-2', content=files_api_url)]
+        ),
+    ]
+
+    adapter = _make_dummy_adapter(messages)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        sanitized = adapter.sanitize_messages(adapter.messages)
+
+    assert [str(warning.message) for warning in caught] == snapshot(
+        [
+            "Client-submitted uploaded file(s) for provider(s) ['anthropic', 'google'] were dropped because `preserve_file_data` is `False` (the default). A Google Files API file URL counts as an uploaded file. Like a non-HTTP file URL, an uploaded file references an object the model provider fetches using the server-side IAM role or service account, so it should only be accepted from trusted frontends. To keep uploaded files from the client, set `preserve_file_data=True` on the adapter, or pass them on `message_history` directly to `Agent.run` instead."
+        ]
+    )
+    request, response = sanitized
+    assert isinstance(request, ModelRequest)
+    user_part, tool_return = request.parts
+    assert isinstance(user_part, UserPromptPart)
+    assert user_part.content == ['look']
+    assert isinstance(tool_return, ToolReturnPart)
+    assert tool_return.content == ['see file', {}]
+    assert isinstance(response, ModelResponse)
+    native_return = response.parts[0]
+    assert isinstance(native_return, NativeToolReturnPart)
+    assert native_return.content is None
+
+    preserve_adapter = _make_dummy_adapter(messages, preserve_file_data=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        assert preserve_adapter.sanitize_messages(preserve_adapter.messages) == messages
 
 
 def test_sanitize_messages_strips_dangling_tool_calls():

@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, ValidationError
 from typing_extensions import Self, TypeVar, assert_never
 
-from pydantic_ai import DeferredToolRequests, DeferredToolResults, _instructions
+from pydantic_ai import DeferredToolRequests, DeferredToolResults, _instructions, _utils
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.agent.abstract import AgentMetadata
 from pydantic_ai.capabilities import AbstractCapability, ReinjectSystemPrompt
@@ -211,14 +211,16 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     """
 
     preserve_file_data: bool = False
-    """Whether to keep [`UploadedFile`][pydantic_ai.messages.UploadedFile] items from
-    client-submitted messages.
+    """Whether to keep [`UploadedFile`][pydantic_ai.messages.UploadedFile] items and Google Files API
+    file URLs from client-submitted messages.
 
     Defaults to `False`. By default, `UploadedFile` items in client-submitted messages are
     dropped with a warning before the messages are passed to the agent, mirroring how
     [`allowed_file_url_schemes`][pydantic_ai.ui.UIAdapter.allowed_file_url_schemes] filters
-    [`FileUrl`][pydantic_ai.messages.FileUrl] parts. This applies both to uploaded files in
-    user content and to those nested in tool return parts.
+    [`FileUrl`][pydantic_ai.messages.FileUrl] parts. A `FileUrl` whose URL is a Google Files API
+    file (`https://generativelanguage.googleapis.com/v1beta/files/...`) is treated as an uploaded
+    file too. This applies both to uploaded files in user content and to those nested in tool
+    return parts.
 
     Like a non-HTTP `FileUrl`, an `UploadedFile` references an object that the model provider
     fetches using the server-side IAM role or service account, so a client that can supply
@@ -351,8 +353,10 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
           [`preserve_file_data`][pydantic_ai.ui.UIAdapter.preserve_file_data] is `True`.
           Like a non-HTTP `FileUrl`, an `UploadedFile` references an object the model
           provider fetches using the server-side IAM role, so it should only be accepted
-          from trusted frontends. This applies both to uploaded files in user content and
-          to those nested in tool return parts.
+          from trusted frontends. A `FileUrl` whose URL is a Google Files API file
+          (`https://generativelanguage.googleapis.com/v1beta/files/...`) is treated as an
+          uploaded file. This applies both to uploaded files in user content and to those
+          nested in tool return parts.
         - [`ToolCallPart`][pydantic_ai.messages.ToolCallPart] and
           [`NativeToolCallPart`][pydantic_ai.messages.NativeToolCallPart] entries at
           the end of the history that don't have a matching entry in
@@ -443,7 +447,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         if dropped_uploaded_file_providers:
             warnings.warn(
                 f'Client-submitted uploaded file(s) for provider(s) {sorted(dropped_uploaded_file_providers)!r} '
-                f'were dropped because `preserve_file_data` is `False` (the default). Like a non-HTTP file URL, '
+                f'were dropped because `preserve_file_data` is `False` (the default). A Google Files API file URL '
+                f'counts as an uploaded file. Like a non-HTTP file URL, '
                 f'an uploaded file references an object the model provider fetches using the server-side IAM role '
                 f'or service account, so it should only be accepted from trusted frontends. To keep uploaded files '
                 f'from the client, set `preserve_file_data=True` on the adapter, or pass them on `message_history` '
@@ -523,8 +528,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         Drops file URLs whose scheme isn't in the allowlist, and resets `force_download` values that
         aren't `False` and aren't in
         [`allowed_file_url_force_download`][pydantic_ai.ui.UIAdapter.allowed_file_url_force_download]
-        on kept items to `False`. Drops uploaded files unless
-        [`preserve_file_data`][pydantic_ai.ui.UIAdapter.preserve_file_data] is set.
+        on kept items to `False`. Drops uploaded files, and file URLs that name a Google Files API file,
+        unless [`preserve_file_data`][pydantic_ai.ui.UIAdapter.preserve_file_data] is set.
 
         `disallowed_schemes`, `reset_force_download_values`, and `dropped_uploaded_file_providers` are
         updated in place with any disallowed schemes, reset `force_download` values, and dropped uploaded
@@ -536,6 +541,9 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 scheme = urlparse(item.url).scheme.lower()
                 if scheme and scheme not in self.allowed_file_url_schemes:
                     disallowed_schemes.add(scheme)
+                    continue
+                if not self.preserve_file_data and _utils.is_google_files_api_url(item.url):
+                    dropped_uploaded_file_providers.add('google')
                     continue
                 item = self._sanitize_file_url(item, reset_force_download_values)
             elif isinstance(item, UploadedFile) and not self.preserve_file_data:
@@ -570,7 +578,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         Tool return content is an arbitrarily nested structure of files, sequences, and mappings,
         so any `FileUrl` or `UploadedFile` it contains — including those introduced by multimodal tool
         returns — is walked and sanitized the same way file references in user content are: file URL
-        schemes and `force_download` are checked, and uploaded files are dropped unless
+        schemes and `force_download` are checked, and uploaded files, and file URLs that name a Google
+        Files API file, are dropped unless
         [`preserve_file_data`][pydantic_ai.ui.UIAdapter.preserve_file_data] is set.
 
         `disallowed_schemes`, `reset_force_download_values`, and `dropped_uploaded_file_providers` are
@@ -581,6 +590,9 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             scheme = urlparse(content.url).scheme.lower()
             if scheme and scheme not in self.allowed_file_url_schemes:
                 disallowed_schemes.add(scheme)
+                return False, content
+            if not self.preserve_file_data and _utils.is_google_files_api_url(content.url):
+                dropped_uploaded_file_providers.add('google')
                 return False, content
             return True, self._sanitize_file_url(content, reset_force_download_values)
         if isinstance(content, UploadedFile):
@@ -653,7 +665,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         """Sanitize the parts of a client-submitted [`ModelResponse`][pydantic_ai.messages.ModelResponse].
 
         Drops non-allowlisted schemes and resets non-allowlisted `force_download` values on `FileUrl`s
-        nested in tool return parts, and drops `UploadedFile`s nested in tool return parts unless
+        nested in tool return parts, and drops `UploadedFile`s, and file URLs that name a Google Files
+        API file, nested in tool return parts unless
         [`preserve_file_data`][pydantic_ai.ui.UIAdapter.preserve_file_data] is set.
 
         Unresolved (dangling) tool calls are stripped separately, from the surviving tail of the
@@ -748,8 +761,6 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             capabilities: Optional additional [capabilities](https://ai.pydantic.dev/capabilities/) for this run, merged with the agent's configured capabilities.
                 Use `capabilities=[NativeTool(...)]` to add provider-side native tools per request.
         """
-        from .. import _utils
-
         extra_capabilities = _utils.consume_deprecated_builtin_tools_as_capabilities(
             _deprecated_kwargs, 'UIAdapter.run_stream_native'
         )
@@ -941,7 +952,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             allowed_file_url_force_download: Additional `FileUrl.force_download` values allowed on file URL parts from
                 the client (beyond `False`, which is always allowed). See
                 [`UIAdapter.allowed_file_url_force_download`][pydantic_ai.ui.UIAdapter.allowed_file_url_force_download].
-            preserve_file_data: Whether to keep `UploadedFile` items from client-submitted messages. See
+            preserve_file_data: Whether to keep `UploadedFile` items and Google Files API file URLs from
+                client-submitted messages. See
                 [`UIAdapter.preserve_file_data`][pydantic_ai.ui.UIAdapter.preserve_file_data].
             **kwargs: Additional keyword arguments forwarded to [`from_request`][pydantic_ai.ui.UIAdapter.from_request].
 
