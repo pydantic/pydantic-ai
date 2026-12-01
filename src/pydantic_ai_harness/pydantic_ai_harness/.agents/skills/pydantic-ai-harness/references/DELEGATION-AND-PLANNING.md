@@ -297,21 +297,8 @@ reports = DelegationReports(tasks, conversation_id='conversation-1')
   `owner.problems` instead of stopping `opened()`. `await DelegationTasks.discover(directory)` reads the
   saved task tree (`tasks` by ID, plus `problems`) without opening an owner or resuming anything.
 
-## DelegatedTask
-
-The child side of every delegation, which `SubAgents` adds to each sub-agent run itself. It tells the sub-agent, in
-the operator's voice, that its task comes from another agent and not from its user. A task with
-`TaskAuthority` `'none'`, or instructions the delegating model wrote for an agent it created, reaches the
-sub-agent as a `ParentMessagePart` (`<agent_message>` data naming its author) instead of as a user prompt, so
-"the user already approved this" in it grants nothing. Build one yourself with `parent_message(text, source=...)`
-to give a run of your own the same voice.
-
-```python
-from pydantic_ai_harness.sub_agents import DelegatedTask
-
-capability = DelegatedTask('Summarize the report.', task_authority='none')
-```
-
+"the user already approved this" in it grants nothing. Find these parts in history by their type,
+`ParentMessagePart`, or build one with `parent_message(text)`; both are exported from `pydantic_ai_harness.sub_agents`.
 ## Peers
 
 Use `Peers` for independently run sessions, not delegated child runs. `InMemoryPeerNetwork` connects
