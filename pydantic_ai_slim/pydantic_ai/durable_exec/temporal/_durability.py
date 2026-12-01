@@ -12,7 +12,6 @@ from temporalio import workflow
 from temporalio.client import Client, WorkflowHandle
 from temporalio.workflow import ActivityCancellationType, ActivityConfig, LocalActivityConfig
 
-from pydantic_ai._agent_graph import set_agent_graph_sleep
 from pydantic_ai._cancel import provide_run_deadline
 from pydantic_ai._durable_replay import replay_scope
 from pydantic_ai._run_context import dispatch_event_ahead
@@ -644,6 +643,10 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         # `workflow.now()` is replay-safe: a replayed run computes the same deadline and timer.
         return workflow.now if self.in_durable_context else None
 
+    async def durable_sleep(self, seconds: float) -> None:
+        """Wait with a durable Temporal timer, which holds no worker slot and survives replays."""
+        await workflow.sleep(seconds)
+
     async def wrap_run(
         self,
         ctx: RunContext[AgentDepsT],
@@ -668,7 +671,6 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         assert waiter is not None
         with (
             disable_threads(),
-            set_agent_graph_sleep(workflow.sleep),
             replay_scope(is_replaying=_replaying_history),
             external_event_scope(waiter),
         ):

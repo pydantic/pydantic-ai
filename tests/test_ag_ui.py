@@ -4054,6 +4054,63 @@ def test_dump_load_roundtrip_builtin_tool_return() -> None:
     assert reloaded == original
 
 
+def test_dump_load_roundtrip_builtin_tool_return_before_function_call() -> None:
+    """A native tool return reloads directly after its call, not after a function call that followed it.
+
+    Anthropic rejects a response where a server tool result comes after a `tool_use`
+    (https://github.com/pydantic/pydantic-ai/issues/12151).
+    """
+    original: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Find my earlier chats')]),
+        ModelResponse(
+            parts=[
+                NativeToolCallPart(
+                    tool_name='tool_search', tool_call_id='srv_1', args='{"query":"chats"}', provider_name='anthropic'
+                ),
+                NativeToolReturnPart(
+                    tool_name='tool_search', tool_call_id='srv_1', content='search_chats', provider_name='anthropic'
+                ),
+                ToolCallPart(tool_name='search_chats', tool_call_id='call_1', args='{"query":"OTB"}'),
+            ]
+        ),
+        ModelRequest(parts=[ToolReturnPart(tool_name='search_chats', tool_call_id='call_1', content='OTB plan')]),
+    ]
+
+    reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(original))
+    _sync_load_bookkeeping(original, reloaded)
+
+    assert reloaded == original
+
+
+def test_load_nested_builtin_tool_returns_keep_their_order() -> None:
+    """Native tool returns load in the order they arrived, ahead of a function call the same message lists.
+
+    A frontend keeps all of a response's calls on one `AssistantMessage` and appends each result as it streams
+    in, so a server tool called from inside another one (web fetch run by code execution) returns first.
+    """
+    tool_calls = ['pyd_ai_builtin|anthropic|srv_1', 'pyd_ai_builtin|anthropic|srv_2', 'call_1']
+    messages: list[Message] = [
+        UserMessage(id='msg_1', content='Find my earlier chats'),
+        AssistantMessage(
+            id='msg_2',
+            tool_calls=[ToolCall(id=id, function=FunctionCall(name='tool', arguments='{}')) for id in tool_calls],
+        ),
+        *(ToolMessage(id=f'result_{id}', tool_call_id=id, content='result') for id in reversed(tool_calls[:2])),
+    ]
+
+    response = AGUIAdapter.load_messages(messages)[1]
+    assert isinstance(response, ModelResponse)
+    assert [f'{type(part).__name__}:{getattr(part, "tool_call_id", None)}' for part in response.parts] == snapshot(
+        [
+            'NativeToolCallPart:srv_1',
+            'NativeToolCallPart:srv_2',
+            'NativeToolReturnPart:srv_2',
+            'NativeToolReturnPart:srv_1',
+            'ToolCallPart:call_1',
+        ]
+    )
+
+
 def test_dump_load_roundtrip_failed_builtin_tool_return() -> None:
     original: list[ModelMessage] = [
         ModelResponse(
@@ -6953,7 +7010,8 @@ async def test_tool_return_deeply_nested_json_string_stays_string(content: str) 
 def test_tool_return_unparseable_json_string_stays_string(content: str) -> None:
     """A tool return `pydantic_core.from_json` rejects loads as the string, like any other plain-text return.
 
-    A str holding a lone surrogate reaches it when `build_run_input` re-reads the body with `json.loads`.
+    A str holding a lone surrogate reaches it from a `ToolMessage` built in Python: `build_run_input` rejects a body
+    holding one.
     """
     loaded = AGUIAdapter.load_messages(
         [
@@ -7934,6 +7992,29 @@ def test_load_messages_file_part_ignores_non_dict_vendor_metadata() -> None:
     assert file_parts[0].content.vendor_metadata is None
 
 
+@requires_ag_ui('0.1.11')
+def test_load_messages_ignores_non_dict_provider_details() -> None:
+    """A client can send anything as `provider_details`, and models read it as a dict, so a non-dict is dropped.
+
+    https://github.com/pydantic/pydantic-ai/issues/12885
+    """
+    data_uri = BinaryImage(data=b'generated file content', media_type='image/png').data_uri
+    forged: dict[str, Any] = {'provider_name': 'openai', 'provider_details': 'not-a-dict'}
+
+    reloaded = AGUIAdapter.load_messages(
+        [
+            ReasoningMessage(id='r-1', content='Thinking...', encrypted_value=json.dumps(forged)),
+            ActivityMessage(id='activity-1', activity_type='pydantic_ai_file', content={'url': data_uri, **forged}),
+        ],
+        preserve_file_data=True,
+    )
+    response = reloaded[0]
+    assert isinstance(response, ModelResponse)
+    assert [(type(part).__name__, part.provider_details) for part in response.parts] == snapshot(
+        [('ThinkingPart', None), ('FilePart', None)]
+    )
+
+
 # endregion
 
 
@@ -8880,10 +8961,13 @@ def test_build_run_input_skips_unknown_content_type() -> None:
 
 
 def test_build_run_input_skips_unknown_message_role() -> None:
-    """A message role from a newer protocol version is skipped while the rest of the history loads."""
+    """A message role from a newer protocol version is skipped while the rest of the history loads.
+
+    The loaded text holds non-ASCII and a valid surrogate pair, which the re-read's lone-surrogate check must let through.
+    """
     body = build_run_input_body(
         {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
-        {'id': 'msg-2', 'role': 'user', 'content': 'spoken'},
+        {'id': 'msg-2', 'role': 'user', 'content': 'spoken café 😀'},
     )
 
     with pytest.warns(UserWarning, match=r"does not support \(role='telepathy'\) was skipped"):
@@ -8892,7 +8976,7 @@ def test_build_run_input_skips_unknown_message_role() -> None:
     assert AGUIAdapter.load_messages(run_input.messages) == snapshot(
         [
             ModelRequest(
-                parts=[UserPromptPart(content='spoken', timestamp=IsDatetime())],
+                parts=[UserPromptPart(content='spoken café 😀', timestamp=IsDatetime())],
                 metadata={'__pydantic_ai__': {'ui_message_id': 'msg-2'}},
             )
         ]
@@ -8990,6 +9074,53 @@ def test_build_run_input_reports_every_unknown_tag_once() -> None:
         # neither failure mode is a `JSONDecodeError`, so an unguarded re-read turns a 422 into a 500.
         pytest.param(b'{"threadId": "\xff\xfe"}', id='not-utf8'),
         pytest.param(b'{"messages": ' + b'[' * 100_000 + b']' * 100_000 + b'}', id='nested-past-recursion-limit'),
+        # `json.dumps` writes a lone surrogate as an escape such as `\udce9`, which the primary parse
+        # rejects as invalid JSON but `json.loads` decodes, so skipping must not let it in.
+        pytest.param(
+            build_run_input_body(
+                {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
+                {'id': 'msg-2', 'role': 'user', 'content': 'caf\udce9'},
+            ),
+            id='lone-surrogate-in-text',
+        ),
+        pytest.param(
+            build_run_input_body(
+                {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
+                {
+                    'id': 'msg-2',
+                    'role': 'assistant',
+                    'toolCalls': [
+                        {
+                            'id': 'call-1',
+                            'type': 'function',
+                            'function': {'name': 'search', 'arguments': '{"q": "\udce9"}'},
+                        }
+                    ],
+                },
+            ),
+            id='lone-surrogate-in-tool-call-arguments',
+        ),
+        pytest.param(
+            build_run_input_body(
+                {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
+                {'id': 'msg-2', 'role': 'tool', 'toolCallId': 'call-1', 'content': 'caf\udce9'},
+            ),
+            id='lone-surrogate-in-tool-return',
+        ),
+        pytest.param(
+            build_run_input_body(
+                {'id': 'msg-1', 'role': 'telepathy', 'content': 'unspoken'},
+                {'id': 'msg-2', 'role': 'user', 'content': 'spoken', 'metadata': {'caf\udce9': 'extra'}},
+            ),
+            id='lone-surrogate-in-a-key',
+        ),
+        pytest.param(
+            build_run_input_body(
+                {'id': 'msg-1', 'role': 'telepathy', 'content': 'caf\udce9'},
+                {'id': 'msg-2', 'role': 'user', 'content': 'spoken'},
+            ),
+            id='lone-surrogate-in-the-skipped-message',
+        ),
     ],
 )
 def test_build_run_input_still_rejects_malformed_bodies(body: bytes) -> None:
@@ -9014,6 +9145,47 @@ def test_build_run_input_reports_remaining_errors_after_skipping() -> None:
     assert [(error['type'], error['loc'][-1]) for error in exc_info.value.errors()] == snapshot(
         [('string_type', 'str'), ('model_attributes_type', 0)]
     )
+
+
+def test_lone_surrogates_load_as_malformed_json() -> None:
+    """A tool call's args or a tool return holding a lone surrogate loads like any other malformed JSON.
+
+    `build_run_input` rejects a body holding a `\\udce9` escape, so a lone surrogate arrives only in a
+    `RunAgentInput` built in Python. The tool call's args fall back to the `INVALID_JSON` wrapper, and the claimed
+    typed return stays a plain part.
+    """
+    args = '{"id": "\udce9"}'
+    run_input = RunAgentInput.model_validate(
+        {
+            'threadId': uuid_str(),
+            'runId': uuid_str(),
+            'state': {},
+            'messages': [
+                {
+                    'id': 'msg-1',
+                    'role': 'assistant',
+                    'toolCalls': [
+                        {
+                            'id': 'load-foobar',
+                            'type': 'function',
+                            'function': {'name': 'load_capability', 'arguments': args},
+                            'encryptedValue': '{"pydantic_ai": {"tool_kind": "capability-load"}}',
+                        }
+                    ],
+                },
+                {'id': 'msg-2', 'role': 'tool', 'toolCallId': 'load-foobar', 'content': 'caf\udce9'},
+            ],
+            'tools': [],
+            'context': [],
+            'forwardedProps': None,
+        }
+    )
+    loaded = AGUIAdapter.load_messages(run_input.messages)
+
+    assert message_part(loaded, ToolCallPart).args_as_dict() == {'INVALID_JSON': args}
+    return_part = message_part(loaded, ToolReturnPart, message_index=1)
+    assert type(return_part) is ToolReturnPart
+    assert return_part.content == 'caf\udce9'
 
 
 @requires_ag_ui('0.1.11')
@@ -10309,6 +10481,17 @@ def test_retired_binary_part_in_a_tool_message_is_rejected() -> None:
     }
     with pytest.raises(ValidationError, match='binary'):
         AGUIAdapter.build_run_input(build_run_input_body(tool_message))
+
+
+@requires_ag_ui('1.0.0')
+def test_retired_binary_part_beside_a_lone_surrogate_is_rejected() -> None:
+    """Translating a `binary` part re-reads the body, which must not admit a lone surrogate the primary parse rejects."""
+    content = [
+        {'type': 'text', 'text': 'caf\udce9'},
+        {'type': 'binary', 'mimeType': 'image/png', 'data': 'aGVsbG8='},
+    ]
+    with pytest.raises(ValidationError, match='surrogate'):
+        AGUIAdapter.build_run_input(build_run_input_body({'id': 'msg-1', 'role': 'user', 'content': content}))
 
 
 @requires_ag_ui('1.0.0')
@@ -13272,3 +13455,20 @@ def test_dump_messages_keeps_the_reserved_namespace_of_tool_return_text_server_s
     assert 'tag' in dumped
     # The caller's own objects are not mutated.
     assert marked.metadata == reserved
+
+
+@requires_ag_ui('0.1.11')
+def test_dump_load_roundtrip_keeps_the_output_tool_kind() -> None:
+    """A custom-named output tool's call and return keep `tool_kind='output'` through dump and load.
+
+    Not VCR-backed: this pins local adapter serialization and makes no model request.
+    """
+    original: list[ModelMessage] = [
+        ModelResponse(parts=[ToolCallPart('submit_report', {'title': 'done'}, 'call_1', tool_kind='output')]),
+        ModelRequest(parts=[ToolReturnPart('submit_report', 'Final result processed.', 'call_1', tool_kind='output')]),
+    ]
+    reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(original, ag_ui_version='0.1.11'))
+    call = next(iter_message_parts(reloaded, ModelResponse, ToolCallPart))
+    tool_return = next(iter_message_parts(reloaded, ModelRequest, ToolReturnPart))
+    assert (call.tool_name, call.tool_kind) == ('submit_report', 'output')
+    assert (tool_return.tool_name, tool_return.tool_kind) == ('submit_report', 'output')
