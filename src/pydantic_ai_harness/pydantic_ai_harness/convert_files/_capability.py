@@ -103,19 +103,20 @@ class ConvertFiles(AbstractCapability[AgentDepsT]):
         if not pending:
             return request_context
         # Every conversion of the request is scheduled at once, so a durable engine runs them together.
-        converted = dict(
-            zip(
-                pending,
-                await gather(*(self._convert(ctx, digest, item, target) for digest, (item, target) in pending.items())),
-            )
+        results = await gather(
+            *(self._convert(ctx, digest, item, target) for digest, (item, target) in pending.items())
         )
+        converted: dict[str, tuple[bytes, str] | None] = {
+            digest: None if data is None else (data, target)
+            for (digest, (_, target)), data in zip(pending.items(), results)
+        }
         messages = [self._convert_message(message, supported, converted) for message in request_context.messages]
         if all(new is old for new, old in zip(messages, request_context.messages)):
             return request_context
         return replace(request_context, messages=messages)
 
     def _convert_message(
-        self, message: ModelMessage, supported: frozenset[str], converted: dict[str, BinaryContent | None]
+        self, message: ModelMessage, supported: frozenset[str], converted: dict[str, tuple[bytes, str] | None]
     ) -> ModelMessage:
         if not isinstance(message, ModelRequest):
             return message
@@ -125,7 +126,7 @@ class ConvertFiles(AbstractCapability[AgentDepsT]):
         return replace(message, parts=parts)
 
     def _convert_part(
-        self, part: ModelRequestPart, supported: frozenset[str], converted: dict[str, BinaryContent | None]
+        self, part: ModelRequestPart, supported: frozenset[str], converted: dict[str, tuple[bytes, str] | None]
     ) -> ModelRequestPart:
         if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
             content = _substitute(part.content, supported, converted)
@@ -139,8 +140,8 @@ class ConvertFiles(AbstractCapability[AgentDepsT]):
 
     async def _convert(
         self, ctx: RunContext[AgentDepsT], digest: str, item: BinaryContent, target: str
-    ) -> BinaryContent | None:
-        """`item` converted to `target`, or `None` if it could not be converted."""
+    ) -> bytes | None:
+        """`item`'s bytes converted to `target`, or `None` if they could not be converted."""
         key = (digest, target)
         # The instance cache is a shortcut of this worker only. Under a durable engine whether the operation is
         # scheduled must not depend on it, or a replay on another worker would make different calls.
@@ -168,9 +169,7 @@ class ConvertFiles(AbstractCapability[AgentDepsT]):
                 self._cache.move_to_end(key)
             if span.is_recording():
                 span.set_attribute('convert_files.target_bytes', len(data))
-        # The identifier is passed on: `replace` would otherwise derive a new one from the converted bytes, and a tool
-        # result names the file by it.
-        return replace(item, data=data, media_type=target, identifier=item.identifier)
+        return data
 
     @durable_operation(name='convert')
     async def _convert_image(self, item: BinaryContent, target: str) -> BinaryContent | str:
@@ -221,15 +220,22 @@ def _content(part: ModelRequestPart) -> Sequence[object]:
 
 
 def _substitute(
-    items: Sequence[_T], supported: frozenset[str], converted: dict[str, BinaryContent | None]
+    items: Sequence[_T], supported: frozenset[str], converted: dict[str, tuple[bytes, str] | None]
 ) -> list[_T | BinaryContent] | None:
     """`items` with their converted images in place, or `None` if none changed."""
     result: list[_T | BinaryContent] = []
     changed = False
     for item in items:
         replacement = None
-        if isinstance(item, BinaryContent) and item.is_image and item.media_type not in supported:
-            replacement = converted.get(_digest(item))
+        if (
+            isinstance(item, BinaryContent)
+            and item.is_image
+            and item.media_type not in supported
+            and (done := converted.get(_digest(item))) is not None
+        ):
+            # Each occurrence keeps its own identifier and metadata: only the bytes are shared, and `replace` would
+            # otherwise derive a new identifier from them, while a tool result names the file by it.
+            replacement = replace(item, data=done[0], media_type=done[1], identifier=item.identifier)
         changed = changed or replacement is not None
         result.append(item if replacement is None else replacement)
     return result if changed else None

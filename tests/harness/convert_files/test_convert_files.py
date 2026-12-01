@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -304,7 +305,7 @@ class TestConvertFiles:
                 return 'ok'
 
             await agent.run(['look', _heic((200, 30, 30)), _heic((30, 200, 30))])
-            return [a['convert_files.cache_hit'] for a in _convert_spans(capfire)]
+            return [a['convert_files.cache_hit'] is True for a in _convert_spans(capfire)]
 
         assert await hits(2) == [False, False, True, True]
         # The two images of a request are converted together, so which one the single slot keeps is not fixed.
@@ -370,10 +371,17 @@ class TestConvertFiles:
     async def test_same_image_twice_in_a_request_is_converted_once(self, capfire: CaptureLogfire) -> None:
         recorder = _Recorder(_profile('image/jpeg', 'image/png'))
         first, second = _heic(), _heic()
+        second = replace(second, identifier='other', vendor_metadata={'detail': 'low'})
 
         await Agent(
             recorder.model, capabilities=[ConvertFiles(), Instrumentation(settings=InstrumentationSettings())]
         ).run(['look', first, second])
 
         assert len(_convert_spans(capfire)) == 1
-        assert [item.media_type for item in _images(recorder.requests[0])] == ['image/jpeg', 'image/jpeg']
+        sent = _images(recorder.requests[0])
+        assert [item.media_type for item in sent] == ['image/jpeg', 'image/jpeg']
+        # Each occurrence keeps its own identifier and metadata.
+        assert [(item.identifier, item.vendor_metadata) for item in sent] == [
+            (first.identifier, None),
+            ('other', {'detail': 'low'}),
+        ]
