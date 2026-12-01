@@ -83,7 +83,7 @@ class _IssueEvent(BaseModel):
 
 
 class PullFile(BaseModel):
-    """One file of the pull request's diff. GitHub omits `patch` when the diff is too large to show."""
+    """One file of the pull request's diff. GitHub omits `patch` for some files, such as a diff too large to show."""
 
     filename: str
     patch: str = ''

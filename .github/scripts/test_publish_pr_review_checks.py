@@ -447,7 +447,7 @@ def test_a_dropped_finding_fails_the_status_only_when_blocking(
 def test_a_finding_on_a_file_whose_patch_github_omitted_goes_in_the_review_body(
     tmp_path: Path, severity: str, expected: tuple[str, str]
 ) -> None:
-    """GitHub omits the patch of a diff too large to show, so no comment can go inline; the author still reads it."""
+    """GitHub omits the patch of some files, such as a diff too large to show; the author still reads the finding."""
     github = FakeGitHub(files=[PullFile(filename='a.py')])
     publish(github, _publish_env(tmp_path, _result('general', severity)))
     assert [status[1:3] for status in github.statuses] == [expected]
