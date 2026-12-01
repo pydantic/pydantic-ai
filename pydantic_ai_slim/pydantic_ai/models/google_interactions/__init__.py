@@ -459,19 +459,19 @@ class GoogleInteractionsModel(Model[Client]):
             if caller_user_agents
             else f'{sdk_user_agent} {get_user_agent()}'
         )
-        client_timeout_ms = self.client._api_client._http_options.timeout  # pyright: ignore[reportPrivateUsage]
+        http_options_timeout_ms = self.client._api_client._http_options.timeout  # pyright: ignore[reportPrivateUsage]
         # The Interactions SDK never sends `X-Server-Timeout`, so without this a long decode is cut off mid-stream.
-        _google_common.set_server_timeout(headers, client_timeout_ms)
+        _google_common.set_server_timeout(headers, http_options_timeout_ms)
         options: _HttpOptions = {'extra_headers': headers}
         timeout = settings.get('timeout')
         http_client = self.client.aio.interactions.sdk_configuration.async_client
         # google-genai 2.x builds a request that sets no timeout with legacy HTTPX's `USE_CLIENT_DEFAULT`, which an
-        # HTTPX2 client rejects. Send the client's own timeout instead, as `BaseGoogleProvider._build_http_options`
-        # pins it for an `http_client`.
+        # HTTPX2 client rejects. Send the HTTPX2 client's own timeout instead, as
+        # `BaseGoogleProvider._build_http_options` pins it for an `http_client`.
         # TODO: remove once the `google` extra requires `google-genai>=3` (https://github.com/pydantic/pydantic-ai/issues/12732).
         if (
             timeout is None
-            and client_timeout_ms is None
+            and http_options_timeout_ms is None
             and isinstance(http_client, httpx2.AsyncClient)
             and int(_genai_version.split('.', 1)[0]) < 3
         ):
