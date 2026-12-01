@@ -58,7 +58,28 @@ if TYPE_CHECKING:
 ZERO_WIDTH_JOINER: Final = '\u200d'
 
 _LITERAL_TOKEN_TAILS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
-    ('<', ('start_of_turn>', 'end_of_turn>')),
+    (
+        '<',
+        (
+            'start_of_turn>',
+            'end_of_turn>',
+            # Seed-OSS
+            'seed:bos>',
+            'seed:eos>',
+            # Seed-Coder
+            '[begin▁of▁sentence]>',
+            '[end▁of▁sentence]>',
+            # Baichuan 2
+            'reserved_106>',
+            'reserved_107>',
+            # Nemotron: the first two in Mini and 4, the others in Nano v2 and H
+            'extra_id_0>',
+            'extra_id_1>',
+            'SPECIAL_10>',
+            'SPECIAL_11>',
+            'SPECIAL_12>',
+        ),
+    ),
     (
         '[',
         (
