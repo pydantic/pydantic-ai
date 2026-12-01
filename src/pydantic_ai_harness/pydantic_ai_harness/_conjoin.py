@@ -15,7 +15,7 @@ it, whatever its value, as `RecordsStated` records. The few defaults that restri
 from __future__ import annotations
 
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
-from dataclasses import Field
+from dataclasses import MISSING, Field
 from typing import Any, ClassVar, Self, TypeVar, overload
 
 from pydantic_ai.exceptions import UserError
@@ -80,7 +80,8 @@ class RecordsStated:
         bounded = [value for value in given if value is not None]
         if bounded:
             return min(bounded)
-        default: N | None = cls.__dataclass_fields__[name].default
+        default = cls.__dataclass_fields__[name].default
+        assert default is not MISSING, f'`{cls.__name__}.{name}` needs a default to fall back on'
         return None if given else default
 
 
