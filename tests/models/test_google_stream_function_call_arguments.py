@@ -1,5 +1,6 @@
 """Tests for Vertex streamed function-call arguments (`google_stream_function_call_arguments`)."""
 
+import json
 from collections.abc import AsyncIterator
 from typing import Any, cast
 
@@ -233,3 +234,37 @@ async def test_google_model_iter_stream(allow_model_requests: None, vertex_model
         if isinstance(event, PartStartEvent) and isinstance(event.part, ToolCallPart) and event.part.args
     ]
     assert [part.args for part in finals] == [{'body': 'One'}, {'body': 'Two'}]
+
+
+async def test_google_model_iter_stream_function_call_arguments_nested_paths(
+    allow_model_requests: None, vertex_model: GoogleModel
+):
+    """Object elements in arrays, nested arrays and empty arrays stream valid JSON and reconcile correctly."""
+    chunks = [
+        _OPENING_CHUNK,
+        _fragment_chunk([{'json_path': '$.items[0].name', 'string_value': 'a', 'will_continue': False}]),
+        _fragment_chunk([{'json_path': '$.items[1].name', 'string_value': 'b', 'will_continue': False}]),
+        _fragment_chunk([{'json_path': '$.items[]', 'will_continue': False}]),
+        _fragment_chunk([{'json_path': '$.matrix[0][0]', 'number_value': 1.0, 'will_continue': False}]),
+        _fragment_chunk([{'json_path': '$.matrix[0][1]', 'number_value': 2.0, 'will_continue': False}]),
+        _fragment_chunk([{'json_path': '$.matrix[1][0]', 'number_value': 3.0, 'will_continue': False}]),
+        _fragment_chunk([{'json_path': '$.matrix[]', 'will_continue': False}]),
+        _fragment_chunk([{'json_path': '$.tags[]', 'will_continue': False}]),
+        _CLOSING_CHUNK,
+    ]
+    events = [event async for event in _stream_chunks(vertex_model, chunks, [])]
+
+    streamed = ''.join(
+        event.delta.args_delta
+        for event in events
+        if isinstance(event, PartDeltaEvent)
+        and isinstance(event.delta, ToolCallPartDelta)
+        and isinstance(event.delta.args_delta, str)
+    )
+    expected = {'items': [{'name': 'a'}, {'name': 'b'}], 'matrix': [[1.0, 2.0], [3.0]], 'tags': []}
+    assert json.loads(streamed + '}') == expected
+
+    final_parts = [
+        event.part for event in events if isinstance(event, PartStartEvent) and isinstance(event.part, ToolCallPart)
+    ]
+    assert final_parts[-1].args == expected

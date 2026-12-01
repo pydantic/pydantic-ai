@@ -6,21 +6,36 @@ import copy
 import html
 import re
 import warnings
+from bisect import bisect_left, bisect_right
 from collections.abc import AsyncIterable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import UTC, datetime
 from string import Formatter
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeAlias, TypeGuard, cast
 
 # `EventStreamHandler` holds the forward reference `'AsyncIterable[_messages.AgentStreamEvent]'`, which the
 # `AgentSpec` schema resolves against this module's globals.
 from pydantic_ai import messages as _messages  # noqa: F401  # pyright: ignore[reportUnusedImport]
-from pydantic_ai._framing import neutralize_tags
+from pydantic_ai._capability_loads import (
+    deferred_capability_ids,
+    is_load_part,
+    keep_loaded_state,
+)
+from pydantic_ai._capability_parts import effective_authority
+from pydantic_ai._framing import neutralize_tags, second_model_prompt
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
-from pydantic_ai.exceptions import ModelRetry, UserError
+from pydantic_ai.exceptions import (
+    FallbackExceptionGroup,
+    ModelAPIError,
+    ModelContextWindowExceededError,
+    ModelRetry,
+    UnexpectedModelBehavior,
+    UserError,
+)
 from pydantic_ai.messages import (
+    CapabilityPart,
     CompactionPart,
     ModelMessage,
     ModelRequest,
@@ -37,18 +52,13 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import TextOutput
-from pydantic_ai.settings import ModelSettings
+from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._message_text import tool_return_text, user_prompt_text, with_text
+from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_text, with_text
 from pydantic_ai_harness._provenance import harness_origin
 from pydantic_ai_harness._usage import reserved_usage_limits
 from pydantic_ai_harness._warn import HarnessDeprecationWarning
-from pydantic_ai_harness.compaction._capability_loads import (
-    deferred_capability_ids,
-    is_load_part,
-    keep_loaded_state,
-)
-from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
+from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, resolve_context_window
 from pydantic_ai_harness.compaction._pinning import is_pinned, reinject_pinned
 from pydantic_ai_harness.compaction._receipts import (
     ReceiptInfo,
@@ -57,12 +67,14 @@ from pydantic_ai_harness.compaction._receipts import (
     is_receipt_message,
     is_receipt_part,
     make_receipt_part,
+    receipt_capability_id,
     record_receipt,
 )
 from pydantic_ai_harness.compaction._shared import (
     compact_if_smaller,
     compact_with_span,
     context_for_request,
+    estimate_text_tokens,
     estimate_token_count,
     exceeds,
     find_safe_cutoff,
@@ -71,8 +83,11 @@ from pydantic_ai_harness.compaction._shared import (
     is_harness_data,
     is_realtime_model,
     record_compaction_reclaim,
+    record_span_attributes,
+    require_trigger,
     resolve_token_trigger,
     split_legacy_memory,
+    tool_pair_boundaries,
     validate_token_trigger,
 )
 from pydantic_ai_harness.compaction._summary import (
@@ -175,9 +190,9 @@ def _model_name(model: str | AbstractModel | None) -> str | None:
 
 def _history_model_name(messages: Sequence[ModelMessage]) -> str | None:
     """Return the most recent response's `model_name` -- the family that produced the history."""
-    for msg in reversed(messages):
-        if isinstance(msg, ModelResponse) and msg.model_name:
-            return msg.model_name
+    for message in reversed(messages):
+        if isinstance(message, ModelResponse) and message.model_name:
+            return message.model_name
     return None
 
 
@@ -254,60 +269,74 @@ def format_transcript(
     returns, and the deltas a load leaves) are left out: which capabilities are loaded is carried by those
     records, which a compaction records again after the summary, never by the summary.
     """
-    elements: list[str] = []
-    for msg in messages:
-        if isinstance(msg, ModelRequest):
-            for part in msg.parts:
-                if is_load_part(part):
-                    continue
-                elif isinstance(part, UserPromptPart) and (origin := harness_data_origin(part)) is not None:
-                    elements.append(_harness_data_element(origin, user_prompt_text(part), tool_return_max_chars))
-                elif _is_kept_user_part(part):
-                    # A kept turn is carried forward as-is, so it isn't summarized too, wherever its request went.
-                    continue
-                elif isinstance(part, UserPromptPart):
-                    elements.append(_message_element('user', user_prompt_text(part)))
-                elif (
-                    isinstance(part, SystemPromptPart)
-                    # A request-scoped prompt applied to its own request only, so it's no lasting context.
-                    and part.scope != 'request'
-                    and not (skip_previous_summary and is_legacy_summary(part))
-                ):
-                    elements.append(_message_element('system', part.content))
-                elif isinstance(part, ToolReturnPart):
-                    retried = part.outcome == 'retried'
-                    elements.append(
-                        _message_element(
-                            'retry_feedback' if retried else 'tool_return',
-                            tool_return_text(part),
-                            name=part.tool_name,
-                            cause=part.retry.cause if retried and part.retry is not None else None,
-                            max_chars=tool_return_max_chars,
-                        )
-                    )
-                elif isinstance(part, RetryFeedbackPart):
-                    elements.append(
-                        _message_element(
-                            'retry_feedback',
-                            part.model_response(),
-                            cause=part.retry.cause,
-                            max_chars=tool_return_max_chars,
-                            core_framed=True,
-                        )
-                    )
-                elif (
-                    isinstance(part, CompactionPart)
-                    and part.content
-                    and not (skip_previous_summary and is_summary_part(part))
-                ):
-                    elements.append(_message_element('summary', part.content))
-        else:
-            for part in msg.parts:
-                if isinstance(part, TextPart):
-                    elements.append(_message_element('assistant', part.content))
-                elif isinstance(part, ToolCallPart) and not is_load_part(part):
-                    elements.append(_message_element('tool_call', f'{part.args}', name=part.tool_name))
-    return '\n'.join(elements)
+    return '\n'.join(
+        element
+        for message in messages
+        for element in _message_elements(message, skip_previous_summary, tool_return_max_chars)
+    )
+
+
+def _message_elements(
+    message: ModelMessage, skip_previous_summary: bool, tool_return_max_chars: int | None
+) -> list[str]:
+    """The transcript elements of *message*, one per part the transcript shows."""
+    if isinstance(message, ModelRequest):
+        rendered = [_request_part_element(part, skip_previous_summary, tool_return_max_chars) for part in message.parts]
+    else:
+        rendered = [_response_part_element(part) for part in message.parts]
+    return [element for element in rendered if element is not None]
+
+
+def _request_part_element(
+    part: ModelRequestPart, skip_previous_summary: bool, tool_return_max_chars: int | None
+) -> str | None:
+    """The transcript element for a request part, or `None` for a part the transcript leaves out."""
+    # A receipt is replaced by the new compaction's own, so the summary never absorbs one.
+    if is_load_part(part) or is_receipt_part(part):
+        return None
+    match part:
+        case UserPromptPart() if (origin := harness_data_origin(part)) is not None:
+            return _harness_data_element(origin, user_prompt_text(part), tool_return_max_chars)
+        case UserPromptPart() if _is_kept_user_part(part):
+            # A kept turn is carried forward as-is, so it isn't summarized too, wherever its request went.
+            return None
+        case UserPromptPart():
+            return _message_element('user', user_prompt_text(part))
+        case CapabilityPart():
+            return _capability_part_element(part, tool_return_max_chars)
+        # A request-scoped prompt applied to its own request only, so it's no lasting context.
+        case SystemPromptPart() if part.scope != 'request' and not (skip_previous_summary and is_legacy_summary(part)):
+            return _message_element('system', part.content)
+        case ToolReturnPart():
+            retried = part.outcome == 'retried'
+            return _message_element(
+                'retry_feedback' if retried else 'tool_return',
+                tool_return_text(part),
+                name=part.tool_name,
+                cause=part.retry.cause if retried and part.retry is not None else None,
+                max_chars=tool_return_max_chars,
+            )
+        case RetryFeedbackPart():
+            return _message_element(
+                'retry_feedback',
+                part.model_response(),
+                cause=part.retry.cause,
+                max_chars=tool_return_max_chars,
+                core_framed=True,
+            )
+        case CompactionPart() if part.content and not (skip_previous_summary and is_summary_part(part)):
+            return _message_element('summary', part.content)
+        case _:
+            return None
+
+
+def _response_part_element(part: ModelResponsePart) -> str | None:
+    """The transcript element for a response part, or `None` for a part the transcript leaves out."""
+    if isinstance(part, TextPart):
+        return _message_element('assistant', part.content)
+    if isinstance(part, ToolCallPart) and not is_load_part(part):
+        return _message_element('tool_call', f'{part.args}', name=part.tool_name)
+    return None
 
 
 _TranscriptRole: TypeAlias = Literal[
@@ -331,7 +360,7 @@ def _neutralize_transcript_tags(content: str) -> str:
     """Escape the transcript's own tags and every framing tag core writes in *content*.
 
     Content then can't open or close a message, the transcript, or the previous summary, and a
-    `<system>`, `<context>` or `<tool_result>` tag in it stays inside its element.
+    `<system>`, `<pyai:context>` or `<pyai:tool_result>` tag in it stays inside its element.
     """
     # TODO: switch to `wrap()` from the public `pydantic_ai.framing` module once it lands (#10957), registering
     # the transcript's tags as framing tags there.
@@ -353,13 +382,35 @@ def _message_element(
     *core_framed* content was framed by core, which escaped the framing tags in its body, so its own frame
     stays as written and only the transcript's tags are escaped.
     """
-    attrs = ''.join(
+    attributes = ''.join(
         f' {key}="{html.escape(value)}"' for key, value in (('name', name), ('cause', cause)) if value is not None
     )
     body = _TRANSCRIPT_TAG_OPENER.sub('&lt;', content) if core_framed else _neutralize_transcript_tags(content)
     if max_chars is not None:
         body = _truncate_with_marker(body, max_chars)
-    return f'<message role="{role}"{attrs}>\n{body}\n</message>'
+    return f'<message role="{role}"{attributes}>\n{body}\n</message>'
+
+
+def _capability_part_element(part: CapabilityPart, max_chars: int | None) -> str | None:
+    """A capability part, recognized by its type, as the transcript shows it.
+
+    A request-scoped part applied to its own request only, whatever its voice, so it's left out. An instruction in the
+    application's voice reads as a system message. Anything else, data a capability added or an instruction its source
+    downgraded, the model saw framed rather than in the application's voice, so it's labeled with its kind, never taken
+    for the user's.
+    """
+    if part.scope == 'request':
+        return None
+    if effective_authority(part) != 'operator':
+        return _harness_data_element(part.kind, capability_part_text(part), max_chars)
+    return _message_element('system', capability_part_text(part))
+
+
+def _is_transcript_data(part: ModelRequestPart) -> bool:
+    """Whether *part* is a `<harness_data>` element in the transcript: harness data, or a downgraded instruction."""
+    return is_harness_data(part) or (
+        isinstance(part, CapabilityPart) and part.scope != 'request' and effective_authority(part) != 'operator'
+    )
 
 
 def _harness_data_element(origin: str, content: str, max_chars: int | None) -> str:
@@ -373,10 +424,10 @@ def _harness_data_element(origin: str, content: str, max_chars: int | None) -> s
 def _extract_system_prompts(messages: list[ModelMessage]) -> list[SystemPromptPart]:
     """Extract leading system-prompt parts from the conversation."""
     parts: list[SystemPromptPart] = []
-    for msg in messages:
-        if not isinstance(msg, ModelRequest):
+    for message in messages:
+        if not isinstance(message, ModelRequest):
             break
-        for part in msg.parts:
+        for part in message.parts:
             if isinstance(part, SystemPromptPart) and not is_legacy_summary(part):
                 parts.append(part)
             elif is_pinned(part) or is_receipt_part(part):
@@ -453,12 +504,12 @@ def extract_previous_summary(messages: list[ModelMessage]) -> str | None:
     opening with `SUMMARY_PREFIX`, and each pass put its own ahead of the older ones, so there the
     first one is the newest.
     """
-    for msg in reversed(messages):
-        for part in reversed(msg.parts):
+    for message in reversed(messages):
+        for part in reversed(message.parts):
             if is_summary_part(part) and part.content:
                 return _without_bridge_prefix(part.content)
-    for msg in messages:
-        for part in msg.parts:
+    for message in messages:
+        for part in message.parts:
             # A request-scoped prompt (such as a `SystemReminders` reminder) is never a summary, whatever its text.
             if is_legacy_summary(part) and part.scope != 'request':
                 return _without_bridge_prefix(part.content[len(SUMMARY_PREFIX) :])
@@ -656,9 +707,11 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
 
     Core's default of 1 absorbs one failure: a whitespace-only summary, or one imitation of a tool
     call read from the transcript it summarizes. A second consecutive failure raises
-    `UnexpectedModelBehavior` that escapes the compaction and kills the run being compacted. The
-    agent is toolless, so raising this burns nothing but requests -- every retry is a real request
-    charged to the run's usage, so a finite `request_limit` still binds first.
+    `UnexpectedModelBehavior`: on this capability's own trigger the attempt is discarded and the
+    history left unchanged, `FallbackCompaction` moves on to its next strategy, and an explicit
+    `compact()` or `compact_now()` call raises it. The agent is toolless, so raising this burns nothing but
+    requests -- every retry is a real request charged to the run's usage, so a finite `request_limit`
+    still binds first.
     """
 
     max_messages: int | None = None
@@ -722,7 +775,8 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     """Optional tokenizer for accurate token counting.
 
     A callable that returns the token count for a given string.
-    When `None`, uses a ~4 characters-per-token heuristic.
+    When `None`, uses the built-in text estimate, which counts dense text such as non-ASCII
+    scripts, base64 and compact JSON higher than prose.
     """
 
     preserve_first_user_message: bool = True
@@ -782,8 +836,6 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     id: str | None = 'summarizing_compaction'
 
     def __post_init__(self) -> None:
-        if self.max_messages is None and self.max_tokens is None and self.max_fraction is None:
-            raise ValueError('At least one of max_messages, max_tokens, or max_fraction must be set.')
         if self.max_messages is not None and self.max_messages < 1:
             raise ValueError('max_messages must be positive.')
         validate_token_trigger(self.max_tokens, self.max_fraction, self.fallback_context_window, self.context_window)
@@ -841,13 +893,14 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
 
         extra: list[ModelMessage] = []
         if self.keep_user_messages:
-            extra, preserved = self._retain_user_turns(to_summarize, preserved)
-        elif self.preserve_first_user_message:
-            first_user_msg = _first_user_message(split)
-            if first_user_msg is not None:
-                idx = split.index(first_user_msg)
-                if idx < cutoff and first_user_msg not in preserved:
-                    extra = [_kept_first_user_message(first_user_msg, system_parts)]
+            to_summarize, extra, preserved = self._retain_user_turns(split, to_summarize, preserved)
+        elif (
+            self.preserve_first_user_message
+            and (first_user_message := _first_user_message(split)) is not None
+            and split.index(first_user_message) < cutoff
+            and first_user_message not in preserved
+        ):
+            extra = [_kept_first_user_message(first_user_message, system_parts)]
 
         if self.keep_tokens and all(_adds_nothing_to_summarize(message, extra) for message in to_summarize):
             # A large message can keep the retained token floor and the summary above the trigger;
@@ -856,6 +909,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
 
         previous_summary = extract_previous_summary(messages) if self.incremental else None
         written = await self._summarize(to_summarize, ctx, previous_summary=previous_summary)
+        record_summary_calls(written)
         # A durable engine replays the time with the text, so the summary's metadata, which later requests
         # and tools are keyed on, is the same on a retry. A result recorded before the time was kept is a `str`.
         summary, created_at = (written, None) if isinstance(written, str) else (written.text, written.created_at)
@@ -890,9 +944,9 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         return result
 
     def _retain_user_turns(
-        self, to_summarize: list[ModelMessage], preserved: list[ModelMessage]
-    ) -> tuple[list[ModelMessage], list[ModelMessage]]:
-        """The user-turn copies `keep_user_messages` keeps, and the tail they leave room for."""
+        self, split: list[ModelMessage], to_summarize: list[ModelMessage], preserved: list[ModelMessage]
+    ) -> tuple[list[ModelMessage], list[ModelMessage], list[ModelMessage]]:
+        """The prefix to summarize, the user-turn copies `keep_user_messages` keeps, and the tail they leave room for."""
         extra = self._kept_user_messages(to_summarize)
         extra = extra[-self.keep_messages :] if self.keep_messages else []
         if self.keep_tokens == 0:
@@ -909,19 +963,25 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
             preserved = preserved[find_safe_cutoff(preserved, 1) :]
         elif self.keep_tokens is None:
             retained_tail_slots = max(1, self.keep_messages - len(extra))
-            if len(preserved) > retained_tail_slots:
-                preserved = preserved[find_safe_cutoff(preserved, retained_tail_slots) :]
-        return extra, preserved
+            displaced = find_safe_cutoff(preserved, retained_tail_slots)
+            if displaced:
+                # The copies took tail slots, so the messages they displaced go to the summary too, and the
+                # copies are re-picked as the newest user turns of that larger prefix, as many as before.
+                preserved = preserved[displaced:]
+                to_summarize = split[: len(split) - len(preserved)]
+                newest = self._kept_user_messages(to_summarize)
+                extra = newest[len(newest) - len(extra) :]
+        return to_summarize, extra, preserved
 
     def _kept_user_messages(self, to_summarize: list[ModelMessage]) -> list[ModelMessage]:
         """Rebuild each summarized user turn as a preserved, size-bounded user message."""
         out: list[ModelMessage] = []
-        for msg in to_summarize:
-            if not isinstance(msg, ModelRequest):
+        for message in to_summarize:
+            if not isinstance(message, ModelRequest):
                 continue
             user_parts = [
                 part
-                for part in msg.parts
+                for part in message.parts
                 if isinstance(part, UserPromptPart)
                 and not is_pinned(part)
                 and not is_receipt_part(part)
@@ -929,12 +989,12 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
             ]
             if not user_parts:
                 continue
-            if len(user_parts) == len(msg.parts) and all(_is_kept_user_part(part) for part in user_parts):
+            if len(user_parts) == len(message.parts) and all(_is_kept_user_part(part) for part in user_parts):
                 # An earlier retained copy, as it was stored: kept as the same message, which tells the `keep_tokens`
                 # early exit there's nothing new to summarize.
-                out.append(msg)
+                out.append(message)
             else:
-                out.append(replace(msg, parts=[self._kept_user_part(part) for part in user_parts]))
+                out.append(replace(message, parts=[self._kept_user_part(part) for part in user_parts]))
         return out
 
     def _kept_user_part(self, part: UserPromptPart) -> ModelRequestPart:
@@ -989,7 +1049,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     ) -> list[ModelMessage]:
         """Insert a receipt after the summary, de-accumulating only outside the protected tail."""
         prefix_end = len(result) - protected_tail
-        deduped = [msg for msg in result[:prefix_end] if not is_receipt_message(msg)]
+        deduped = [message for message in result[:prefix_end] if not is_receipt_message(message)]
         deduped.extend(result[prefix_end:])
         dropped_tokens = estimate_token_count(to_summarize, self.tokenizer)
         handle = discover_transcript_handle(ctx)
@@ -1011,9 +1071,13 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
             handle=handle,
             has_summary=True,
         )
-        receipt_message = ModelRequest(parts=[make_receipt_part(text)])
+        receipt_message = ModelRequest(parts=[make_receipt_part(text, capability_id=receipt_capability_id(ctx, self))])
         anchor = deduped.index(summary_message)
         return [*deduped[: anchor + 1], receipt_message, *deduped[anchor + 1 :]]
+
+    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Reject a registration without a trigger."""
+        require_trigger('SummarizingCompaction', self.max_messages, self.max_tokens, self.max_fraction)
 
     async def before_model_request(
         self,
@@ -1052,13 +1116,19 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     async def _compact_if_smaller(
         self, messages: list[ModelMessage], ctx: RunContext[AgentDepsT]
     ) -> list[ModelMessage]:
-        """`compact`, or *messages* unchanged when the compacted history would not be smaller."""
+        """`compact`, or *messages* unchanged when the compacted history would not be smaller or the summary failed.
+
+        A failed summary ends this compaction attempt, not the run: the model misbehaving (retries exhausted, an
+        empty or truncated summary) or its API failing. The parent run's own `UsageLimitExceeded` and programming
+        errors still propagate.
+        """
         compacted = await compact_if_smaller(
             ctx,
             strategy='SummarizingCompaction',
             messages=messages,
             compact=lambda: self.compact(messages, ctx),
             tokenizer=self.tokenizer,
+            skip_on=(UnexpectedModelBehavior, ModelAPIError, FallbackExceptionGroup),
         )
         return messages if compacted is None else compacted
 
@@ -1074,9 +1144,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
 
         The return type keeps the `str` an earlier version recorded, so a durable run started before it replays.
         """
-        return WrittenSummary(
-            await write_summary(self, messages, ctx, previous_summary=previous_summary), datetime.now(UTC)
-        )
+        return await write_summary(self, messages, ctx, previous_summary=previous_summary)
 
 
 async def write_summary(
@@ -1085,28 +1153,17 @@ async def write_summary(
     ctx: RunContext[AgentDepsT],
     *,
     previous_summary: str | None = None,
-) -> str:
+) -> WrittenSummary:
     """Write *summarizer*'s summary of *messages* with its model, prompts and settings, inline.
 
     `SummarizingCompaction._summarize` wraps this in its durable operation; another strategy that
     reuses a summarizer's settings calls it inside an operation of its own.
+
+    When the request doesn't fit the summarizer model's context window, *messages* are summarized in chunks,
+    oldest first, each next request updating the summary so far (see `_SummaryRequests`). The number of
+    requests comes back with the summary, for the caller to record with `record_summary_calls`.
     """
     from pydantic_ai import Agent
-
-    formatted = format_transcript(
-        messages,
-        skip_previous_summary=previous_summary is not None,
-        tool_return_max_chars=summarizer.tool_return_max_chars,
-    )
-    prompt = summarizer.summary_prompt.format(messages=formatted)
-    if any(is_harness_data(part) for msg in messages if isinstance(msg, ModelRequest) for part in msg.parts):
-        prompt = f'{prompt}\n\n{_HARNESS_DATA_INSTRUCTION}'
-
-    if previous_summary is not None:
-        prompt = (
-            f'{prompt}\n\n{_INCREMENTAL_UPDATE_INSTRUCTION}\n\n'
-            f'<previous-summary>\n{_neutralize_transcript_tags(previous_summary)}\n</previous-summary>'
-        )
 
     model = summarizer.model if summarizer.model is not None else ctx.model
     # `ctx.model` is an `AbstractModel`; summarization needs a request-response model. A
@@ -1139,11 +1196,215 @@ async def write_summary(
         capabilities=list(summarizer.summarization_capabilities),
         retries=summarizer.retries,
     )
-    result = await agent.run(
-        prompt,
-        conversation_id=ctx.conversation_id,
-        usage=ctx.usage,
-        usage_limits=reserved_usage_limits(ctx.usage_limits),
-        event_stream_handler=summarizer.event_stream_handler,
+    requests = _SummaryRequests(
+        summarizer,
+        _summary_input_budget(summarizer, model),
+        messages,
+        skip_previous_summary=previous_summary is not None,
     )
-    return result.output
+    # The most requests a summary is written in. A history that needs more raises, as a request over the window
+    # would: before any request when the estimate alone needs more, otherwise once the rest can't fit those left.
+    max_requests = 32
+    summary = previous_summary
+    start = 0
+    calls = 0
+    while True:
+        if requests.needs_more_requests_than(start, summary, max_requests - calls):
+            raise ModelContextWindowExceededError(
+                model_name=_model_name(model) or 'summarizer',
+                message=(
+                    f'The history to summarize needs more than {max_requests} summary requests to fit '
+                    "the summarizer model's context window. Summarize with a model with a larger window."
+                ),
+            )
+        prompt, start = requests.next(start, summary)
+        with second_model_prompt():
+            result = await agent.run(
+                prompt,
+                conversation_id=ctx.conversation_id,
+                usage=ctx.usage,
+                usage_limits=reserved_usage_limits(ctx.usage_limits),
+                event_stream_handler=summarizer.event_stream_handler,
+            )
+        summary = result.output
+        calls += 1
+        if start == len(messages):
+            break
+    return WrittenSummary(summary, datetime.now(UTC), calls)
+
+
+def record_summary_calls(written: WrittenSummary | str) -> None:
+    """Record on the enclosing `compact_messages` span how many requests *written* took, when it took more than one.
+
+    Called outside the durable operation that wrote it, so a replay that returns the recorded summary records it too.
+    """
+    if isinstance(written, WrittenSummary) and written.summary_calls > 1:
+        record_span_attributes({'compaction.summary_calls': written.summary_calls})
+
+
+def _summary_input_budget(
+    summarizer: SummarizingCompaction[AgentDepsT], model: Model | AbstractModel | str
+) -> int | None:
+    """The tokens a summary request's prompt can take in the summarizer's context window, or `None` when it isn't known.
+
+    The window is the summarizer model's own (its profile's, else the pricing registry's). What's left for the
+    summary is the summarizer's `max_tokens` setting, else 8,192 tokens or a quarter of the window, whichever is
+    smaller. The instructions are sent with every request, so they're taken off too.
+    """
+    default_reserve = 8_192
+    window = resolve_context_window(model)
+    if window is None:
+        return None
+    settings = merge_model_settings(model.settings if isinstance(model, Model) else None, summarizer.model_settings)
+    reserve = (settings or {}).get('max_tokens') or min(default_reserve, window // 4)
+    return window - reserve - estimate_text_tokens(summarizer.instructions, summarizer.tokenizer)
+
+
+@dataclass
+class _SummaryRequests(Generic[AgentDepsT]):
+    """Splits a summary of *messages* into requests that each fit the summarizer's context window.
+
+    The oldest messages that fit go first, and each next request updates the summary so far through the
+    incremental `<previous-summary>` path, until the rest fits in one request. Chunks end on message
+    boundaries that keep each tool call with its replies, so no message goes unsummarized.
+
+    Each message is rendered and estimated once, so a chunk is sized from running token totals and only its own
+    candidates are rendered, never the rest of the history.
+    """
+
+    _PROBE_SLACK: ClassVar[int] = 2
+    """How many times the budget a chunk can take by the per-message estimate and still be measured exactly.
+
+    The estimate adds up each message's tokens, which is close to the rendered prompt's count but not equal to it, so
+    a chunk is measured on its rendered prompt within this margin and taken not to fit beyond it. That bounds the text
+    each request renders to about twice the budget, however long the history.
+    """
+
+    summarizer: SummarizingCompaction[AgentDepsT]
+    budget: int | None
+    """The tokens a request's prompt can take; `None` sends everything in one request."""
+    messages: list[ModelMessage]
+    skip_previous_summary: bool
+    """Whether the transcript leaves out earlier summaries, as the caller's anchor already carries the newest one."""
+    _elements: list[str] = field(init=False, default_factory=list[str])
+    """The transcript elements of every message, in order."""
+    _offsets: list[int] = field(init=False, default_factory=lambda: [0])
+    """The index in `_elements` where each message's elements start, then their total."""
+    _tokens: list[int] = field(init=False, default_factory=lambda: [0])
+    """The estimated transcript tokens before each message, then their total."""
+    _data: list[int] = field(init=False, default_factory=lambda: [0])
+    """The number of messages holding `<harness_data>` before each message, then their total."""
+    _boundaries: list[int] = field(init=False, default_factory=list[int])
+    """The ends a chunk can have: `tool_pair_boundaries` of `messages`."""
+    _sent: list[int] = field(init=False, default_factory=lambda: [0])
+    """The tokens sent for the messages before each boundary, then their total: what `next` sends of each.
+
+    Between two boundaries is the smallest span a chunk can hold. A span over the budget is sent in a request of
+    its own with its tool output cut until it fits (see `_truncated`), so it counts as the budget, not its size.
+    """
+
+    def __post_init__(self) -> None:
+        for message in self.messages:
+            elements = _message_elements(message, self.skip_previous_summary, self.summarizer.tool_return_max_chars)
+            self._elements.extend(elements)
+            self._offsets.append(len(self._elements))
+            # Each element is followed by the newline joining it to the next.
+            text = ''.join(f'{element}\n' for element in elements)
+            self._tokens.append(self._tokens[-1] + estimate_text_tokens(text, self.summarizer.tokenizer))
+            has_data = isinstance(message, ModelRequest) and any(_is_transcript_data(part) for part in message.parts)
+            self._data.append(self._data[-1] + has_data)
+        self._boundaries = tool_pair_boundaries(self.messages)
+        if self.budget is not None:
+            for begin, end in zip([0, *self._boundaries], self._boundaries):
+                self._sent.append(self._sent[-1] + min(self._estimate(begin, end), self.budget))
+
+    def needs_more_requests_than(self, start: int, summary: str | None, available: int) -> bool:
+        """Whether summarizing the messages from *start*, updating *summary*, takes more than *available* requests.
+
+        A request holds at most `budget` tokens of transcript, so a rest whose sent tokens (`_sent`) are above
+        `available` times that needs more. A summary that goes out in one request whatever its size, without a known
+        window or when the fixed part alone doesn't fit, never does.
+        """
+        if self.budget is None or not self._fits(self._render(start, start, summary)):
+            return False
+        sent = self._sent[-1] - self._sent[bisect_right(self._boundaries, start)]
+        return available <= 0 or sent > available * self.budget
+
+    def next(self, start: int, summary: str | None) -> tuple[str, int]:
+        """The prompt of the next request, summarizing the messages from *start* and updating *summary*, and its end.
+
+        Everything goes in one request when it fits, when the window isn't known, or when the request's fixed
+        part (prompt template, instructions and *summary*) alone doesn't fit, for the provider to decide.
+        """
+        count = len(self.messages)
+        if self.budget is None or not self._fits(self._render(start, start, summary)):
+            return self._render(start, count, summary), count
+        limit = self.budget * self._PROBE_SLACK
+        if self._estimate(start, count) <= limit and self._fits(whole := self._render(start, count, summary)):
+            return whole, count
+        lo = bisect_right(self._boundaries, start)
+        hi = bisect_right(self._boundaries, limit, lo=lo, key=lambda end: self._estimate(start, end))
+        # A longer chunk never renders shorter, so the chunks that fit come first.
+        fitting = bisect_left(
+            self._boundaries,
+            True,
+            lo=lo,
+            hi=hi,
+            key=lambda end: not self._fits(self._render(start, end, summary)),
+        )
+        if fitting > lo:
+            end = self._boundaries[fitting - 1]
+            return self._render(start, end, summary), end
+        end = self._boundaries[lo]
+        return self._truncated(self.messages[start:end], summary), end
+
+    def _truncated(self, messages: list[ModelMessage], summary: str | None) -> str:
+        """The prompt for *messages*, too large for one request, with its tool output cut until it fits.
+
+        Only tool output and harness data are cut, so a request whose other content alone doesn't fit is sent
+        with them at one character, for the provider to decide.
+        """
+        longest = self.summarizer.tool_return_max_chars or len(self._prompt(messages, summary, None))
+        fitting = bisect_left(
+            range(1, longest + 1),
+            True,
+            key=lambda max_chars: not self._fits(self._prompt(messages, summary, max_chars)),
+        )
+        return self._prompt(messages, summary, max(fitting, 1))
+
+    def _estimate(self, start: int, end: int) -> int:
+        return self._tokens[end] - self._tokens[start]
+
+    def _fits(self, prompt: str) -> bool:
+        assert self.budget is not None
+        return estimate_text_tokens(prompt, self.summarizer.tokenizer) <= self.budget
+
+    def _render(self, start: int, end: int, summary: str | None) -> str:
+        """The summary request's prompt for the messages from *start* to *end*, from their rendered elements."""
+        formatted = '\n'.join(self._elements[self._offsets[start] : self._offsets[end]])
+        return self._wrap(formatted, self._data[end] > self._data[start], summary)
+
+    def _prompt(self, messages: list[ModelMessage], summary: str | None, tool_return_max_chars: int | None) -> str:
+        """The summary request's prompt for *messages*, rendered with *tool_return_max_chars*."""
+        formatted = format_transcript(
+            messages, skip_previous_summary=self.skip_previous_summary, tool_return_max_chars=tool_return_max_chars
+        )
+        has_data = any(
+            _is_transcript_data(part)
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+        )
+        return self._wrap(formatted, has_data, summary)
+
+    def _wrap(self, formatted: str, has_data: bool, summary: str | None) -> str:
+        """The summary request's prompt for the *formatted* transcript, updating *summary* when there is one."""
+        prompt = self.summarizer.summary_prompt.format(messages=formatted)
+        if has_data:
+            prompt = f'{prompt}\n\n{_HARNESS_DATA_INSTRUCTION}'
+        if summary is not None:
+            prompt = (
+                f'{prompt}\n\n{_INCREMENTAL_UPDATE_INSTRUCTION}\n\n'
+                f'<previous-summary>\n{_neutralize_transcript_tags(summary)}\n</previous-summary>'
+            )
+        return prompt

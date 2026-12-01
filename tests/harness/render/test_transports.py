@@ -4,16 +4,26 @@ import dataclasses
 import inspect
 from dataclasses import dataclass
 from datetime import date
+from typing import Annotated
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, Json, computed_field, with_config
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 from render.workflows import TaskContext, Workflows
 from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, RunContext, Tool
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolKind, ToolReturnPart
+from pydantic_ai.messages import (
+    ImageUrl,
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolKind,
+    ToolReturnPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import FunctionToolset
@@ -155,6 +165,253 @@ async def test_function_arguments_are_revalidated_after_the_json_boundary() -> N
         )
     ]
     assert 'typed-arguments__function_toolset__<agent>.call_tool' in context.task_names
+
+
+def aliased_argument_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    del info
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[TextPart('aliased arguments arrived')])
+    args = {'guestName': 'Ada', 'nights': 2}
+    return ModelResponse(parts=[ToolCallPart('book', args, tool_call_id='book')])
+
+
+async def test_aliased_function_arguments_are_revalidated_after_the_json_boundary() -> None:
+    """Render's JSON codec ships validated arguments by Python name, while the tool's schema reads `guestName`."""
+    seen: list[tuple[str, int]] = []
+    runtime = RenderWorkflows[None](Workflows(), deps_type=type(None))
+    agent = Agent[None, str](
+        FunctionModel(aliased_argument_model),
+        name='aliased-arguments',
+        deps_type=type(None),
+        capabilities=[runtime],
+    )
+
+    @agent.tool_plain
+    async def book(guest: Annotated[str, Field(alias='guestName')], nights: int) -> str:
+        seen.append((guest, nights))
+        return 'ok'
+
+    async def run_agent_impl(ctx: TaskContext) -> str:
+        del ctx
+        return (await agent.run('book Paris for Ada')).output
+
+    run_agent = runtime.task(run_agent_impl)
+    context = RecordingTaskContext()
+    pending = run_agent.func(context)
+    assert inspect.isawaitable(pending)
+
+    assert await pending == 'aliased arguments arrived'
+    assert seen == [('Ada', 2)]
+    assert 'aliased-arguments__function_toolset__<agent>.call_tool' in context.task_names
+
+
+class Room(BaseModel):
+    name: str = Field(alias='roomName')
+    max_price: float | None = Field(None, alias='maxPrice')
+
+
+@pydantic_dataclass
+class Guest:
+    name: Annotated[str, Field(alias='guestName')]
+
+
+def nested_aliased_argument_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    del info
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[TextPart('nested aliased arguments arrived')])
+    args = {'room': {'roomName': 'A1', 'maxPrice': 10}, 'guest': {'guestName': 'Ada'}}
+    return ModelResponse(parts=[ToolCallPart('book', args, tool_call_id='book')])
+
+
+async def test_nested_aliased_function_arguments_cross_the_json_boundary_by_alias() -> None:
+    """By Python name, the required `roomName` would fail revalidation and `maxPrice` would revalidate to its default.
+
+    Not a VCR test: the claim is about the arguments crossing into the chained task run, and no provider request
+    is involved.
+    """
+    seen: list[tuple[str, float | None, str]] = []
+    runtime = RenderWorkflows[None](Workflows(), deps_type=type(None))
+    agent = Agent[None, str](
+        FunctionModel(nested_aliased_argument_model),
+        name='nested-aliased-arguments',
+        deps_type=type(None),
+        capabilities=[runtime],
+    )
+
+    @agent.tool_plain
+    async def book(room: Room, guest: Guest) -> str:
+        seen.append((room.name, room.max_price, guest.name))
+        return 'ok'
+
+    async def run_agent_impl(ctx: TaskContext) -> str:
+        del ctx
+        return (await agent.run('book A1 for Ada')).output
+
+    run_agent = runtime.task(run_agent_impl)
+    pending = run_agent.func(RecordingTaskContext())
+    assert inspect.isawaitable(pending)
+
+    assert await pending == 'nested aliased arguments arrived'
+    assert seen == [('A1', 10.0, 'Ada')]
+
+
+class Batch(BaseModel):
+    nums: Json[list[int]]
+
+
+class Line(BaseModel):
+    image: ImageUrl
+    nums: Json[list[int]] | None = None
+
+    @computed_field
+    @property
+    def count(self) -> int:
+        return len(self.nums or [])
+
+
+def json_argument_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    del info
+    returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    if returns:
+        return ModelResponse(parts=[TextPart(', '.join(f'{part.tool_name}: {part.outcome}' for part in returns))])
+    return ModelResponse(
+        parts=[
+            ToolCallPart('sum_nums', {'nums': '[1, 2]'}, tool_call_id='nums'),
+            ToolCallPart('sum_batch', {'nums': '[3, 4]'}, tool_call_id='batch'),
+            ToolCallPart('sum_named', {'a': '[5]', 'b': '[6]'}, tool_call_id='named'),
+            ToolCallPart(
+                'tally',
+                {
+                    'lines': [
+                        {'image': {'url': 'https://example.com/a', 'media_type': 'image/png'}, 'nums': '[7]'},
+                        {'image': {'url': 'https://example.com/b', 'media_type': 'image/gif'}},
+                    ],
+                    'label': 'images',
+                },
+                tool_call_id='tally',
+            ),
+        ]
+    )
+
+
+async def test_json_function_arguments_cross_the_json_boundary_as_json_strings() -> None:
+    """A validated `Json` value is the parsed list, which the tool's schema rejects with `json_type` after the boundary.
+
+    So it crosses as a JSON string again: at the top level, nested in a model and taken by `**kwargs`. The rest of
+    the argument crosses as before, so the `ImageUrl` media types, computed fields that `round_trip=True` would
+    leave out, still reach the tool.
+
+    Not a VCR test: the claim is about the arguments crossing into the chained task run, and no provider request
+    is involved.
+    """
+    seen: dict[str, object] = {}
+    runtime = RenderWorkflows[None](Workflows(), deps_type=type(None))
+    agent = Agent[None, str](
+        FunctionModel(json_argument_model),
+        name='json-arguments',
+        deps_type=type(None),
+        capabilities=[runtime],
+    )
+
+    @agent.tool_plain
+    async def sum_nums(nums: Json[list[int]]) -> int:
+        seen['sum_nums'] = nums
+        return sum(nums)
+
+    @agent.tool_plain
+    async def sum_batch(batch: Batch) -> int:
+        seen['sum_batch'] = batch.nums
+        return sum(batch.nums)
+
+    @agent.tool_plain
+    async def sum_named(**named: Json[list[int]]) -> int:
+        seen['sum_named'] = named
+        return sum(map(sum, named.values()))
+
+    @agent.tool_plain
+    async def tally(lines: list[Line], label: str) -> int:
+        seen['tally'] = [(line.image.media_type, line.nums) for line in lines], label
+        return len(lines)
+
+    async def run_agent_impl(ctx: TaskContext) -> str:
+        del ctx
+        return (await agent.run('sum the numbers')).output
+
+    run_agent = runtime.task(run_agent_impl)
+    pending = run_agent.func(RecordingTaskContext())
+    assert inspect.isawaitable(pending)
+
+    assert await pending == 'sum_nums: success, sum_batch: success, sum_named: success, tally: success'
+    assert seen == {
+        'sum_nums': [1, 2],
+        'sum_batch': [3, 4],
+        'sum_named': {'a': [5], 'b': [6]},
+        'tally': ([('image/png', [7]), ('image/gif', None)], 'images'),
+    }
+
+
+class Venue(TypedDict):
+    room: Annotated[str, Field(alias='roomName')]
+
+
+@with_config(ConfigDict(validate_by_name=True))
+class NamedVenue(TypedDict):
+    room: Annotated[str, Field(alias='roomName')]
+
+
+def typed_dict_aliased_argument_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    del info
+    returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    if returns:
+        return ModelResponse(parts=[TextPart(', '.join(f'{part.tool_name}: {part.outcome}' for part in returns))])
+    args = {'venue': {'roomName': 'A1'}, 'guests': 2}
+    return ModelResponse(
+        parts=[
+            ToolCallPart('book_venue', args, tool_call_id='venue'),
+            ToolCallPart('book_named_venue', args, tool_call_id='named-venue'),
+        ]
+    )
+
+
+async def test_typed_dict_aliased_fields_need_validate_by_name_to_cross_the_json_boundary() -> None:
+    """A validated `TypedDict` parameter is a plain dict keyed by Python name, so it crosses the boundary that way.
+
+    The serializer for the arguments sees no field types, so it can't write the `TypedDict`'s aliases. After the
+    boundary, the tool's schema reads `roomName`, so the argument revalidates only when the `TypedDict` also
+    validates by name.
+
+    Not a VCR test: the claim is about the arguments crossing into the chained task run, and no provider request
+    is involved.
+    """
+    seen: list[str] = []
+    runtime = RenderWorkflows[None](Workflows(), deps_type=type(None))
+    agent = Agent[None, str](
+        FunctionModel(typed_dict_aliased_argument_model),
+        name='typed-dict-aliased-arguments',
+        deps_type=type(None),
+        capabilities=[runtime],
+    )
+
+    # Revalidation rejects the by-name `venue`, so this tool never runs.
+    @agent.tool_plain
+    async def book_venue(venue: Venue, guests: int) -> str:  # pragma: no cover
+        return venue['room']
+
+    @agent.tool_plain
+    async def book_named_venue(venue: NamedVenue, guests: int) -> str:
+        seen.append(venue['room'])
+        return 'ok'
+
+    async def run_agent_impl(ctx: TaskContext) -> str:
+        del ctx
+        return (await agent.run('book A1')).output
+
+    run_agent = runtime.task(run_agent_impl)
+    pending = run_agent.func(RecordingTaskContext())
+    assert inspect.isawaitable(pending)
+
+    assert await pending == 'book_venue: retried, book_named_venue: success'
+    assert seen == ['A1']
 
 
 async def test_invalid_typed_arguments_follow_normal_model_retry_control_flow() -> None:
@@ -411,3 +668,28 @@ async def test_worker_context_names_tools_by_kind_on_copies() -> None:
 
     context = RecordingTaskContext()
     assert 'kinds checked' in await run_agent_in_task(agent, runtime, context)
+
+
+def test_model_request_transport_carries_the_attempt() -> None:
+    """The child task gets the attempt at the request step, which its stream events record as their origin's.
+
+    Not a VCR test: the claim is about the attempt crossing the Render payload boundary, which involves no provider
+    request.
+    """
+    from pydantic_ai.durable_exec import ModelRequestParams
+    from pydantic_ai.messages import ModelRequest
+    from pydantic_ai.models import ModelRequestParameters
+
+    agent = Agent(TestModel(), name='attempt-transport', capabilities=[RenderWorkflows(Workflows())])
+    runtime = RenderWorkflows.from_agent(agent)
+    assert runtime is not None
+    transport = runtime.get_durable_operation_backend().parameter_transports.model_request(ModelResponse)
+    params = ModelRequestParams(
+        None,
+        messages=[ModelRequest.user_text_prompt('hi')],
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(),
+        run_context=RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1),
+        attempt=3,
+    )
+    assert transport.load(transport.dump(params), runtime=None).attempt == 3
