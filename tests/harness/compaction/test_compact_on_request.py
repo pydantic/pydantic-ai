@@ -27,7 +27,7 @@ from pydantic_ai_harness.compaction import (
 from tests.conftest import try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
-from .._recording_durability import RecordingDurability
+from .._recording_durability import FunctionToolsetRejectingDurability
 
 with try_import() as logfire_import_successful:
     from logfire.testing import CaptureLogfire
@@ -103,12 +103,6 @@ def _agent(script: Script, *capabilities: Any) -> Agent[None, str]:
         return 'looked'
 
     return Agent(script.model(), deps_type=type(None), tools=[look], capabilities=list(capabilities))
-
-
-class RuntimeFunctionToolsetRejectingDurability(RecordingDurability):
-    """A durable engine that refuses a function toolset it did not register when the agent was built, as most do."""
-
-    engine_spec = replace(RecordingDurability.engine_spec, unsupported_runtime_toolset_kinds=frozenset({'function'}))
 
 
 SCHEDULED = 'Compaction scheduled: older history will be compacted before your next turn.'
@@ -197,7 +191,7 @@ class TestCompactOnRequest:
                 ModelResponse(parts=[TextPart('done')]),
             ]
         )
-        durability = RuntimeFunctionToolsetRejectingDurability()
+        durability = FunctionToolsetRejectingDurability()
         agent = Agent(
             script.model(),
             name='durable',
