@@ -2074,7 +2074,9 @@ class TestRestateChangedInstructions:
             return ModelResponse(parts=[TextPart('ok')])
 
         model = FunctionModel(respond, profile=ModelProfile(supports_inline_system_prompts=True))
-        agent = Agent[None, str](model, capabilities=[capability or RestateChangedInstructions[None]()])
+        agent = Agent[None, str](
+            model, deps_type=type(None), capabilities=[capability or RestateChangedInstructions[None]()]
+        )
         for name in rules:
             agent.instructions(name=name, on_change=on_change)(functools.partial(rules.__getitem__, name))
         return agent, seen
@@ -2174,6 +2176,7 @@ class TestRestateChangedInstructions:
 
         agent = Agent[None, str](
             FunctionModel(respond, profile=ModelProfile(supports_inline_system_prompts=True)),
+            deps_type=type(None),
             capabilities=[Source(), RestateChangedInstructions[None]()],
         )
         history = agent.run_sync('one').all_messages()
