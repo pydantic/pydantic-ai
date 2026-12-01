@@ -187,6 +187,15 @@ class ToolInputStreamingPart(BaseUIPart):
     title: str | None = None
     state: Literal['input-streaming'] = 'input-streaming'
     input: Any | None = None
+    raw_input: Any | None = None
+    """The AI SDK's `rawInput`: the argument text received so far (AI SDK 7).
+
+    Accepted but not acted on: the call is incomplete either way, and `input` already carries the
+    partial arguments. The SDK drops the field once the part leaves `input-streaming`, so it never
+    needs to round-trip.
+    """
+    input_encoding: Literal['json', 'text'] | None = None
+    """The AI SDK's `inputEncoding` (AI SDK 7): how to decode `rawInput`, `'json'` or `'text'`."""
     provider_executed: bool | None = None
     call_provider_metadata: ProviderMetadata | None = None
     approval: ToolApproval | None = None
@@ -306,6 +315,15 @@ class DynamicToolInputStreamingPart(BaseUIPart):
     title: str | None = None
     state: Literal['input-streaming'] = 'input-streaming'
     input: Any | None = None
+    raw_input: Any | None = None
+    """The AI SDK's `rawInput`: the argument text received so far (AI SDK 7).
+
+    Accepted but not acted on: the call is incomplete either way, and `input` already carries the
+    partial arguments. The SDK drops the field once the part leaves `input-streaming`, so it never
+    needs to round-trip.
+    """
+    input_encoding: Literal['json', 'text'] | None = None
+    """The AI SDK's `inputEncoding` (AI SDK 7): how to decode `rawInput`, `'json'` or `'text'`."""
     provider_executed: bool | None = None
     call_provider_metadata: ProviderMetadata | None = None
     approval: ToolApproval | None = None

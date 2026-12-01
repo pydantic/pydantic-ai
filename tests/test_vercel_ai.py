@@ -336,6 +336,111 @@ def test_submit_message_accepts_tool_parent_fields(part: dict[str, object], part
     assert parsed_part.provider_executed is True
 
 
+def _streaming_tool_history_body(part: dict[str, object]) -> dict[str, object]:
+    """A client-held history containing one interrupted (`input-streaming`) tool call, as a dict."""
+    return {
+        'trigger': 'submit-message',
+        'id': 'req_123',
+        'messages': [
+            {'id': 'msg_1', 'role': 'user', 'parts': [{'type': 'text', 'text': 'look it up'}]},
+            {'id': 'msg_2', 'role': 'assistant', 'parts': [part]},
+            {'id': 'msg_3', 'role': 'user', 'parts': [{'type': 'text', 'text': 'never mind'}]},
+        ],
+    }
+
+
+@pytest.mark.parametrize('dynamic', [False, True])
+def test_build_run_input_accepts_raw_input_and_input_encoding_on_input_streaming_parts(dynamic: bool):
+    """AI SDK 7 sends `rawInput`/`inputEncoding` on an `input-streaming` tool part; history carrying them must validate.
+
+    A turn interrupted while tool arguments were still streaming leaves the part in
+    `input-streaming` with both fields set, and `useChat` sends it back with the next message.
+    Both fields are spec-defined on this state only, so they are accepted but not acted on.
+    """
+    part: dict[str, object] = {
+        'type': 'dynamic-tool' if dynamic else 'tool-lookup',
+        'toolCallId': 'call_1',
+        'state': 'input-streaming',
+        'input': {'query': 'par'},
+        'rawInput': '{"query": "par',
+        'inputEncoding': 'json',
+    }
+    if dynamic:
+        part['toolName'] = 'lookup'
+
+    run_input = VercelAIAdapter.build_run_input(json.dumps(_streaming_tool_history_body(part)).encode())
+
+    assert isinstance(run_input, SubmitMessage)
+    parsed_part = run_input.messages[1].parts[0]
+    assert isinstance(parsed_part, DynamicToolInputStreamingPart if dynamic else ToolInputStreamingPart)
+    assert parsed_part.raw_input == '{"query": "par'
+    assert parsed_part.input_encoding == 'json'
+
+
+async def test_post_chat_accepts_interrupted_streaming_history_with_raw_input():
+    """The same history reaches `Agent` through the adapter instead of failing request validation with a 422."""
+    part: dict[str, object] = {
+        'type': 'tool-lookup',
+        'toolCallId': 'call_1',
+        'state': 'input-streaming',
+        'input': {'query': 'par'},
+        'rawInput': '{"query": "par',
+        'inputEncoding': 'json',
+    }
+    data = _streaming_tool_history_body(part)
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': json.dumps(data).encode('utf-8')}
+
+    starlette_request = Request(
+        scope={
+            'type': 'http',
+            'method': 'POST',
+            'headers': [(b'content-type', b'application/json')],
+        },
+        receive=receive,
+    )
+
+    response = await VercelAIAdapter.dispatch_request(starlette_request, agent=Agent(model=TestModel()))
+
+    assert isinstance(response, StreamingResponse)
+
+    chunks: list[str | dict[str, Any]] = []
+
+    async def send(data: MutableMapping[str, Any]) -> None:
+        body = cast(bytes, data.get('body', b'')).decode('utf-8').strip().removeprefix('data: ')
+        if not body:
+            return
+        if body == '[DONE]':
+            chunks.append('[DONE]')
+
+    await response.stream_response(send)
+
+    assert chunks == ['[DONE]']
+
+
+@pytest.mark.parametrize('dynamic', [False, True])
+def test_submit_message_still_rejects_non_spec_keys_on_input_streaming_parts(dynamic: bool):
+    """`extra='forbid'` still rejects keys the AI SDK never defined on the part, for both part families."""
+    part: dict[str, object] = {
+        'type': 'dynamic-tool' if dynamic else 'tool-lookup',
+        'toolCallId': 'call_1',
+        'state': 'input-streaming',
+        'input': {'query': 'par'},
+        'nonsense_key': 'nope',
+    }
+    if dynamic:
+        part['toolName'] = 'lookup'
+
+    with pytest.raises(ValidationError) as exc_info:
+        VercelAIAdapter.build_run_input(json.dumps(_streaming_tool_history_body(part)).encode())
+
+    # `UIMessagePart` is an undiscriminated union, so every member that fails to match reports its
+    # own errors; only the ones located on `nonsense_key` itself say why the part was rejected.
+    errors = {error['type'] for error in exc_info.value.errors() if error['loc'][-1] == 'nonsense_key'}
+    assert errors == snapshot({'extra_forbidden'})
+
+
 @pytest.mark.skipif(not openai_import_successful(), reason='OpenAI not installed')
 async def test_run(allow_model_requests: None, openai_api_key: str):
     """The streamed tool-input JSON preserves SDK model serialization order.
