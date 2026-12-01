@@ -13,6 +13,7 @@ from pydantic_ai_harness.permissions._capability import (
     ask_permissions,
     denial_message,
     permission_requests,
+    person_only_request,
 )
 from pydantic_ai_harness.permissions._rules import (
     PermissionRule,
@@ -40,4 +41,5 @@ __all__ = (
     'parse_permission_rule',
     'parse_permission_rules',
     'permission_requests',
+    'person_only_request',
 )
