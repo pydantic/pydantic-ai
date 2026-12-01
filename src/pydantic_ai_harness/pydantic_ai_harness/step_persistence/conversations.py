@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PureWindowsPath
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 from uuid import uuid4
 
 from anyio.to_thread import run_sync
@@ -28,7 +28,6 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai_harness._history import STORED_HISTORY_CONTEXT
 from pydantic_ai_harness._message_text import user_prompt_texts
-from pydantic_ai_harness._warn import warn_class_renamed
 from pydantic_ai_harness.media import SqliteMediaStore, externalize_media, restore_media
 
 
@@ -476,19 +475,3 @@ class SqliteSessionStore:
                             (source.id,),
                         )
                 conn.execute('DELETE FROM runs WHERE conversation_id=?', (source.id,))
-
-
-if TYPE_CHECKING:
-    # Deprecated aliases, resolved by `__getattr__` at runtime with a warning.
-    SqliteConversationStore = SqliteSessionStore
-    ConversationConflict = SessionConflict
-
-
-def __getattr__(name: str) -> object:
-    if name == 'SqliteConversationStore':
-        warn_class_renamed(name, 'SqliteSessionStore', __name__)
-        return SqliteSessionStore
-    if name == 'ConversationConflict':
-        warn_class_renamed(name, 'SessionConflict', __name__)
-        return SessionConflict
-    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

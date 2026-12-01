@@ -43,6 +43,7 @@ from pydantic_ai_harness.system_reminders import GeneratedReminder
             for name in (
                 'cache_stability',
                 'context',
+                'current_time',
                 'docker_sandbox',
                 'docs',
                 'filesystem',
@@ -63,6 +64,7 @@ def test_moved_module_paths_are_gone(module: str) -> None:
 @pytest.mark.parametrize(
     ('module', 'name'),
     [
+        ('pydantic_ai_harness', 'CurrentTime'),
         ('pydantic_ai_harness', 'DockerSandbox'),
         ('pydantic_ai_harness', 'InputGuard'),
         ('pydantic_ai_harness.bubblewrap_sandbox', 'BubblewrapSandbox'),
@@ -83,6 +85,8 @@ def test_moved_module_paths_are_gone(module: str) -> None:
         ('pydantic_ai_harness.planning', 'PlanEventType'),
         ('pydantic_ai_harness.spend_limits', 'SpendStore'),
         ('pydantic_ai_harness.step_persistence', 'SnapshotSaved'),
+        ('pydantic_ai_harness.step_persistence.conversations', 'ConversationConflict'),
+        ('pydantic_ai_harness.step_persistence.conversations', 'SqliteConversationStore'),
         ('pydantic_ai_harness.tool_output_limits', 'LocalFileStore'),
         ('pydantic_ai_harness.tool_output_limits', 'WorkspaceStore'),
     ],
