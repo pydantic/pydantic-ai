@@ -618,25 +618,24 @@ jobs:
       - name: Import the gh-aw shim on the pinned engine runtime
         if: ${{ !cancelled() }}
         run: |
-          version=$(yq --front-matter=extract '.engine.version' .github/workflows/shared/engine-zai.md)
-          # The step of `shared/engine-zai.md` that installs the runtime before the engine, from this
-          # checkout's lock rather than the default branch's.
+          # The workflows install the lock of the definition revision `shared/engine-zai.md` imports,
+          # which can be older than this checkout's.
+          revision=$(grep -oP '^  - pydantic/pydantic-ai/src/pydantic_ai_harness/gh-aw/pydantic\.md@\K[0-9a-f]{40}$' \
+            .github/workflows/shared/engine-zai.md)
+          git fetch --quiet --depth=1 origin "$revision"
+          git show "$revision:src/pydantic_ai_harness/gh-aw/requirements.txt" > "$RUNNER_TEMP/pydantic-ai-engine-requirements.txt"
+          # The install of that definition's "Preinstall Pydantic AI coder agent" step.
           python3 -P -m pip install --quiet --user --disable-pip-version-check \
-            --require-hashes --no-deps --only-binary :all: -r .github/workflows/shared/engine-zai-requirements.txt
+            --require-hashes --no-deps --only-binary :all: -r "$RUNNER_TEMP/pydantic-ai-engine-requirements.txt"
           # `install-sandbox-tools.sh` exposes this binary inside the agent sandbox.
           "$HOME/.local/bin/rg" --version
-          # Copied from the "Preinstall Pydantic AI coder agent" step of the engine definition revision
-          # `shared/engine-zai.md` imports, with the Logfire install that the workflows' OTLP endpoint
-          # turns on. Update it when that import changes. `--no-index` fails it when the lock above
-          # leaves out a package it would install.
-          python3 -P -m pip install --quiet --user --disable-pip-version-check --no-index \
-            "pydantic-ai-harness[coder]==$version" "pydantic-ai-pax==$version" \
-            "pydantic-ai-slim[anthropic,openai,mcp,spec]>=2.59.0" "cryptography>=48.0.1" "logfire>=4.39.0"
           bash .github/scripts/stage-gh-aw-agent.sh
           # The engine then imports the agent module `PAI_AGENT` names, with the environment
           # `shared/engine-zai.md` gives it: `PAI_OTEL_EXPORT_PATH` makes the import instrument HTTPX and MCP.
           PYTHONPATH=/tmp/gh-aw/workflow-python PAI_OTEL_EXPORT_PATH=/tmp/gh-aw/pydantic-ai-private-otel.jsonl \
             python3 -P -c 'import pydantic_ai_gh_aw_shim.agent'
+          # With `PAI_OTEL_EXPORT_PATH` set, the engine wrapper exports its spans through this module.
+          python3 -P -c 'import opentelemetry.exporter.otlp.json.file'
 
   # Fails when a change makes a function's cognitive complexity exceed the limit, or grow while above it.
   complexity:
