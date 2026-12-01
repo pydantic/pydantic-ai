@@ -16,12 +16,15 @@ from __future__ import annotations as _annotations
 
 import json
 import os
+import time
 from collections.abc import Mapping
 from dataclasses import KW_ONLY, dataclass, field
+from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Protocol, Self
 from urllib.parse import urlencode
 
+import anyio
 import httpx2
 from pydantic import Field, TypeAdapter, ValidationError
 
@@ -59,12 +62,19 @@ __all__ = (
     'OpenAICodexCredentials',
     'OpenAICodexOAuthFlow',
     'OpenAICodexProvider',
+    'OpenAICodexDeviceCode',
+    'OpenAICodexDeviceFlow',
 )
 
 _PROVIDER_NAME = 'openai-codex'
 _CODEX_BASE_URL = 'https://chatgpt.com/backend-api/codex'
 _AUTHORIZE_URL = 'https://auth.openai.com/oauth/authorize'
 _TOKEN_URL = 'https://auth.openai.com/oauth/token'
+_DEVICE_AUTH_BASE_URL = 'https://auth.openai.com/api/accounts/deviceauth'
+_DEVICE_USERCODE_URL = f'{_DEVICE_AUTH_BASE_URL}/usercode'
+_DEVICE_TOKEN_URL = f'{_DEVICE_AUTH_BASE_URL}/token'
+_DEFAULT_DEVICE_POLL_INTERVAL = 5.0
+_DEFAULT_DEVICE_TIMEOUT_SECONDS = 900.0
 # The public Codex CLI client: OpenAI's registration pins the redirect URI to exactly this
 # localhost URI (probed: alternates rejected pre-login); override `redirect_uri=` only with your own client.
 _PUBLIC_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann'
@@ -306,6 +316,158 @@ class OpenAICodexOAuthFlow(OAuthFlow[OpenAICodexCredentials]):
             provider_name=_PROVIDER_NAME,
         )
         return _credentials_from_token_response(data)
+
+
+@dataclass(frozen=True)
+class OpenAICodexDeviceCode:
+    """Device authorization challenge returned by the Codex device-code endpoint."""
+
+    device_auth_id: str
+    user_code: str
+    interval: float = _DEFAULT_DEVICE_POLL_INTERVAL
+    expires_at: str | None = None
+    verification_uri: str | None = None
+
+
+@dataclass
+class _DeviceTokenResponse:
+    """Token or polling response payload from the Codex device-token endpoint."""
+
+    access_token: str | None = None
+    refresh_token: str | None = None
+    id_token: str | None = None
+    account_id: str | None = None
+    error: str | None = None
+    error_description: str | None = None
+
+
+_device_code_ta = TypeAdapter(OpenAICodexDeviceCode)
+_device_token_ta = TypeAdapter(_DeviceTokenResponse)
+
+
+class OpenAICodexDeviceFlow:
+    """Device-code login flow for headless environments (servers, containers, SSH)."""
+
+    def __init__(
+        self,
+        *,
+        client_id: str = _PUBLIC_CLIENT_ID,
+        usercode_url: str = _DEVICE_USERCODE_URL,
+        token_url: str = _DEVICE_TOKEN_URL,
+        http_client: httpx2.AsyncClient | None = None,
+    ) -> None:
+        self.client_id = client_id
+        self.usercode_url = usercode_url
+        self.token_url = token_url
+        self._http_client = http_client
+
+    async def request_user_code(self) -> OpenAICodexDeviceCode:
+        """Request a device/user code from the Codex device-auth endpoint."""
+        payload = {'client_id': self.client_id}
+        if self._http_client is None:
+            async with httpx2.AsyncClient(timeout=httpx2.Timeout(timeout=30, connect=5)) as client:
+                response = await client.post(self.usercode_url, json=payload)
+        else:
+            response = await self._http_client.post(self.usercode_url, json=payload)
+
+        if response.status_code != 200:
+            raise CredentialsRefreshError(
+                f'Device code request to {self.usercode_url} failed with status {response.status_code}: '
+                f'{response.text[:200]}',
+                _PROVIDER_NAME,
+            )
+        try:
+            return _device_code_ta.validate_python(response.json())
+        except ValueError as e:
+            detail = e.json(include_input=False) if isinstance(e, ValidationError) else str(e)
+            raise CredentialsRefreshError(
+                f'Device code endpoint {self.usercode_url} returned an unexpected response.\n\n{detail}',
+                _PROVIDER_NAME,
+            ) from None
+
+    async def poll_for_credentials(
+        self,
+        device_code: OpenAICodexDeviceCode,
+        *,
+        timeout: float = _DEFAULT_DEVICE_TIMEOUT_SECONDS,
+    ) -> OpenAICodexCredentials:
+        """Poll the device-token endpoint until credentials are returned or an error occurs."""
+        interval = max(float(device_code.interval), 0.05)
+        deadline = time.monotonic() + timeout
+
+        while True:
+            if time.monotonic() >= deadline:
+                raise CredentialsRefreshError('Device code authorization timed out.', _PROVIDER_NAME)
+
+            body_payload = {
+                'client_id': self.client_id,
+                'device_auth_id': device_code.device_auth_id,
+                'user_code': device_code.user_code,
+            }
+            if self._http_client is None:
+                async with httpx2.AsyncClient(timeout=httpx2.Timeout(timeout=30, connect=5)) as client:
+                    response = await client.post(self.token_url, json=body_payload)
+            else:
+                response = await self._http_client.post(self.token_url, json=body_payload)
+
+            if response.status_code in (400, 428):
+                try:
+                    err = _device_token_ta.validate_python(response.json())
+                except ValueError:
+                    err = _DeviceTokenResponse()
+                if err.error == 'authorization_pending':
+                    await anyio.sleep(interval)
+                    continue
+                if err.error == 'slow_down':
+                    interval += timedelta(seconds=5).total_seconds()
+                    await anyio.sleep(interval)
+                    continue
+                detail = err.error_description or err.error or response.text[:200]
+                raise CredentialsRefreshError(
+                    f'Device token polling failed with status {response.status_code}: {detail}',
+                    _PROVIDER_NAME,
+                )
+
+            if response.status_code != 200:
+                raise CredentialsRefreshError(
+                    f'Device token polling failed with status {response.status_code}: {response.text[:200]}',
+                    _PROVIDER_NAME,
+                )
+
+            try:
+                token_data = _device_token_ta.validate_python(response.json())
+            except ValueError as e:
+                detail = e.json(include_input=False) if isinstance(e, ValidationError) else str(e)
+                raise CredentialsRefreshError(
+                    f'Device token endpoint {self.token_url} returned an unexpected response.\n\n{detail}',
+                    _PROVIDER_NAME,
+                ) from None
+
+            if token_data.error == 'authorization_pending':
+                await anyio.sleep(interval)
+                continue
+            if token_data.error == 'slow_down':
+                interval += timedelta(seconds=5).total_seconds()
+                await anyio.sleep(interval)
+                continue
+            if token_data.error:
+                detail = token_data.error_description or token_data.error
+                raise CredentialsRefreshError(f'Device authorization failed: {detail}', _PROVIDER_NAME)
+
+            if not token_data.access_token or not token_data.refresh_token:
+                raise CredentialsRefreshError(
+                    f'Device token endpoint {self.token_url} returned incomplete token credentials.',
+                    _PROVIDER_NAME,
+                )
+
+            return _credentials_from_token_response(
+                _TokenResponse(
+                    access_token=token_data.access_token,
+                    refresh_token=token_data.refresh_token,
+                    id_token=token_data.id_token,
+                    account_id=token_data.account_id,
+                )
+            )
 
 
 class OpenAICodexProvider(OAuthCredentialsProvider[OpenAICodexCredentials]):
