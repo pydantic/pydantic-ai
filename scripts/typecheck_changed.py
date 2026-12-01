@@ -27,8 +27,13 @@ is a project of its own, which runs whole whenever a change reaches a file under
 `PYRIGHT_TIME_BUDGET` fails a passing run that took longer than that many seconds, so a change
 that makes Pyright itself slow fails its own pull request rather than `main`.
 
+With `--parts`, it instead runs the Pyright command that follows over the root project in that
+many runs, one after the other; `make typecheck-pyright` does this when `PYRIGHT_PARTS` is set.
+See `check_in_parts`.
+
 Usage:
     python scripts/typecheck_changed.py
+    python scripts/typecheck_changed.py --parts <n> <pyright command>...
 """
 
 from __future__ import annotations
@@ -46,7 +51,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import chain
+from itertools import chain, pairwise
 from pathlib import Path
 
 from pydantic import TypeAdapter, ValidationError
@@ -294,6 +299,49 @@ def main(run: Runner = run_command, clock: Clock = time.monotonic) -> int:
     }
     checkpoint_path.write_bytes(_CHECKPOINT_ADAPTER.dump_json(_Checkpoint(keys=keys, files=files)))
     return 0
+
+
+def check_in_parts(parts: int, command: Sequence[str], run: Runner = run_command, clock: Clock = time.monotonic) -> int:
+    """Check the root project with `command` in `parts` runs, one after the other, and return an exit code.
+
+    Each run gets one consecutive slice of the files Pyright reports on, in the order Pyright
+    lists them and sliced the way `--threads` first divides them between its workers. A process
+    holds the types of everything it has checked, and empties that cache when its heap nears Node's
+    limit, even in the middle of a file. What it reports can then change: a used `import a.b` reads
+    as unused (https://github.com/pydantic/pydantic-ai/issues/15632). A slice can stay under a
+    limit the whole project outgrows.
+
+    Every part runs even after one fails, so a failure in one does not hide the errors in another.
+    Returns the last failing part's code, `0` when all pass, and `2` for fewer than one part, which
+    runs nothing.
+    """
+    if parts < 1:
+        print(f'`--parts` is {parts}, which is not a positive number of runs.')
+        return 2
+    project = _load_project()
+    if project is None:
+        print('Type-checking every file in one run: the Pyright file list is not one this script can reproduce.')
+        return run(command)
+    # Pyright walks each `include` entry in turn, and in each directory takes its files before its
+    # subdirectories, each sorted by name: `(False, name)` sorts before `(True, name)`.
+    paths = sorted(
+        (path for path in _tracked_files() if _is_checked(path, project)),
+        key=lambda path: (
+            next(index for index, entry in enumerate(project.include) if _covers(entry, path)),
+            [*((True, directory) for directory in path.split('/')[:-1]), (False, path.rpartition('/')[2])],
+        ),
+    )
+    # `runMultiThreaded` in Pyright's `pyright.ts` gives file `i` to worker `floor(i / (len / parts))`,
+    # so part `k` starts at `ceil(k * len / parts)`.
+    bounds = [-(-index * len(paths) // parts) for index in range(parts + 1)]
+    code = 0
+    for index, (start, stop) in enumerate(pairwise(bounds), start=1):
+        if start == stop:
+            continue
+        started = clock()
+        code = run([*command, *paths[start:stop]]) or code
+        print(f'Part {index} of {parts}: {stop - start} files from `{paths[start]}`, {clock() - started:.0f}s.')
+    return code
 
 
 def _pyright_commands(options: Sequence[str], paths: Sequence[str], nested: Sequence[str]) -> list[list[str]]:
@@ -568,4 +616,6 @@ def _git(*arguments: str) -> str:
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--parts']:
+        sys.exit(check_in_parts(int(sys.argv[2]), sys.argv[3:]))
     sys.exit(main())

@@ -483,40 +483,34 @@ jobs:
           UV_NO_SYNC: "1"
         run: make typecheck-changed
 
-      # MEASUREMENT for #15632, not for merge: runs stock pyright on the pull request as two
-      # single-process runs, one after the other, each over one half of the file list split the way
-      # `--threads 2` splits it, with a 12 GB heap and `--verbose`, then `.github/scripts`. No
-      # `PYRIGHT_TIME_BUDGET`, so only `timeout-minutes` bounds a stall. The next step reports each
-      # Node process's cache flushes and sampled heap and RSS peaks. The fix replaces this head.
       - name: Type-check with Pyright
-        id: pyright
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' && steps.pyright-rs-check.outcome != 'success' }}
         # Fail a pyright run that stalls. `PYRIGHT_TIME_BUDGET` below judges a run only once pyright
         # exits, and only on pull requests, so a stalled pyright held this step for over 44 minutes
-        # (#15192), with nothing to stop it before GitHub's 6-hour job limit. From 2026-11-28 to 30 the
-        # step passed in 4.1 to 8.8 minutes over 32 merge-group runs and 4.2 to 11.1 over 30 `main`
-        # pushes; 20 is about 1.8x that maximum.
+        # (#15192), with nothing to stop it before GitHub's 6-hour job limit. A merge group or `main`
+        # push makes two runs here, then one for `.github/scripts`; together they took 294 and 373 s
+        # on #15641, and 20 minutes is about 3x the slower.
         timeout-minutes: 20
         env:
-          # The `Makefile` leaves pyright single-process by default, for laptops where a worker
-          # per core swaps. A runner has the memory, and this step is the longest in the job, so
-          # CI opts back in. Each worker is its own Node process holding most of the project's
-          # types, and empties its whole type cache whenever its heap passes 90% of Node's limit,
-          # then re-evaluates everything it still needs, which a 6 GB heap makes rarer. Three
-          # workers with it no longer fit the runner's 16 GB: on 2026-11-27 they filled its memory
-          # and swap, which matches the runners merge groups lost mid-pyright. Two fit with 3 GB to
-          # spare. They take up to about 370 s, the pull request budget below, so a pull request,
-          # which gets here only when pyright-rs did not pass, keeps three and the risk of running
-          # out of memory. A 4 GB heap also fits three workers, but they empty the cache about 30
-          # times a run, and one `--verbose` run then reported an `Unnecessary "# pyright: ignore"`
-          # error that other runs did not. Whether two workers ever do that is not measured.
-          # MEASUREMENT: this head runs two single-process halves with a 12 GB heap; the paragraph
-          # above describes the worker setting the fix starts from.
-          NODE_OPTIONS: --max-old-space-size=12288
-          PYRIGHT_PYTHON_IGNORE_WARNINGS: "1"
-          # MEASUREMENT: this head sets no budget; `timeout-minutes` bounds a stall. The text below is
-          # the pull request budget the fix restores: it fails a passing pyright run that outlasts this
-          # many seconds, so a change that makes
+          # A pyright process empties its type cache once its heap passes about 86% of Node's limit,
+          # even in the middle of a file, and can then report a used `import a.b` as unused or a
+          # type as unknown (#15632). So merge groups and `main` pushes check the root project as two
+          # single-process runs, one after the other, each over half of pyright's file list, with a
+          # 12 GB heap (`PYRIGHT_PARTS`). Two samples of each layout, on different runners (#15641);
+          # wall is the sum of pyright's own times, `.github/scripts` included:
+          #
+          #   layout                              cache flushes  heap                      runner peak      wall
+          #   two workers in parallel, 6 GB heap  11 and 44      5.4 to 5.7 GB at flush    12.8 to 13.1 GB  317 and 327 s
+          #   one process, 12 GB heap             46 and 51      10.7 to 11.2 GB at flush  13.0 GB          319 and 328 s
+          #   two halves in turn, 12 GB heap      0              8.0 and 6.1 GB at most    9.7 GB           294 and 373 s
+          #
+          # Three workers in parallel fill the runner's 16 GB. A pull request gets here only when
+          # pyright-rs did not pass, and keeps them with a 6 GB heap, and with that the risk of
+          # running out of memory and of flushing: the halves took up to 373 s, over its 370 s budget.
+          PYRIGHT_THREADS: ${{ github.event_name == 'pull_request' && '3' || '' }}
+          PYRIGHT_PARTS: ${{ github.event_name != 'pull_request' && '2' || '' }}
+          NODE_OPTIONS: ${{ github.event_name == 'pull_request' && '--max-old-space-size=6144' || '--max-old-space-size=12288' }}
+          # Fail a passing pyright run that outlasts this many seconds, so a change that makes
           # pyright itself slow fails its own PR instead of `main`. #8077 made pyright slow and
           # nothing caught it (see #8177): pyright ran 328 to 490 s over the five `main` runs
           # between those two. The budget was 110 (1.1x the p99 of 60 main runs, derived in
@@ -545,101 +539,11 @@ jobs:
           # of 231 s. 370 is about 1.1x the `main` maximum. Passing `main` runs now reach the 328 s of
           # #8077's fastest regressed run, so the budget no longer fails that absolute range; #8077 took
           # the median from 88.5 s to at least 3.7x that, and a run 1.5x today's median fails 370.
-          PYRIGHT_TIME_BUDGET: ''
+          # A pull request reaches this step only when pyright-rs did not run or did not pass. The
+          # budget times this step alone, so a pyright-rs run before it never counts against it.
+          PYRIGHT_TIME_BUDGET: ${{ github.event_name == 'pull_request' && '370' || '' }}
           UV_NO_SYNC: "1"
-        # `bash -eo pipefail`, so a failing pyright fails the step through the `tee` below.
-        shell: bash
-        run: |
-          # Tag every line a Node process writes with its pid: workers log `--verbose` to stderr
-          # and the main process to stdout, neither saying which process wrote it.
-          cat > "$RUNNER_TEMP/pid-prefix.js" <<'EOF'
-          for (const stream of [process.stdout, process.stderr]) {
-            const write = stream.write.bind(stream);
-            stream.write = (chunk, ...rest) =>
-              write(String(chunk).replace(/^(?=.)/gm, `[pid ${process.pid}] `), ...rest);
-          }
-          EOF
-          export NODE_OPTIONS="$NODE_OPTIONS --require $RUNNER_TEMP/pid-prefix.js"
-          echo "runner memory: $(free -m | awk '/^Mem:/{print $2}') MB, swap: $(free -m | awk '/^Swap:/{print $2}') MB"
-          # One sample a second: runner used memory and swap, then pid:RSS of each Node process (MB),
-          # matched on the executable in `args`: `comm` does not read `node` for them on the runner.
-          (
-            while :; do
-              echo "$(free -m | awk '/^Mem:/{print $3}') $(free -m | awk '/^Swap:/{print $3}')" \
-                "$(ps -eo pid=,rss=,args= | awk '$3 ~ /node/ {printf "%s:%d ", $1, $2 / 1024}')"
-              sleep 1
-            done
-          ) > "$RUNNER_TEMP/pyright-memory.log" &
-          sampler=$!
-          start=$SECONDS
-          # The two queues `runMultiThreaded` builds for `--threads 2`, from a copy of pyright patched
-          # to write them and exit before it starts a worker.
-          dist=$(uv run python -c 'import os, pyright; print(os.path.join(os.path.dirname(pyright.__file__), "dist"))')
-          cp -r "$dist" "$RUNNER_TEMP/pyright-split"
-          python3 - "$RUNNER_TEMP/pyright-split/dist/pyright-internal.js" <<'EOF'
-          import sys
-
-          path = sys.argv[1]
-          text = open(path).read()
-          anchor = 's.info(`Found ${u.length} files to analyze`),'
-          assert text.count(anchor) == 1, 'runMultiThreaded changed: update the measurement'
-          dump = (
-              'process.env.PYRIGHT_DUMP_QUEUES&&(require("fs").writeFileSync(process.env.PYRIGHT_DUMP_QUEUES,'
-              'JSON.stringify(g.map(q=>q.map(f=>f.uri.toString())))),process.exit(0)),'
-          )
-          open(path, 'w').write(text.replace(anchor, dump + anchor))
-          EOF
-          PYRIGHT_DUMP_QUEUES="$RUNNER_TEMP/queues.json" uv run node "$RUNNER_TEMP/pyright-split/index.js" --threads 2
-          python3 - "$RUNNER_TEMP/queues.json" "$RUNNER_TEMP" <<'EOF'
-          import json
-          import sys
-          from urllib.parse import unquote, urlparse
-
-          for index, queue in enumerate(json.load(open(sys.argv[1]))):
-              with open(f'{sys.argv[2]}/half-{index}.txt', 'w') as out:
-                  out.writelines(unquote(urlparse(uri).path) + '\n' for uri in queue)
-          EOF
-          status=0
-          for half in 0 1; do
-            mapfile -t files < "$RUNNER_TEMP/half-$half.txt"
-            run_start=$SECONDS
-            uv run pyright --verbose "${files[@]}" 2>> "$RUNNER_TEMP/pyright-stderr.log" \
-              | tee -a "$RUNNER_TEMP/pyright-stdout.log" || status=$?
-            echo "half $half: ${#files[@]} files, first ${files[0]}, $((SECONDS - run_start)) s"
-          done
-          run_start=$SECONDS
-          uv run pyright --verbose -p .github/scripts 2>> "$RUNNER_TEMP/pyright-stderr.log" \
-            | tee -a "$RUNNER_TEMP/pyright-stdout.log" || status=$?
-          echo ".github/scripts: $((SECONDS - run_start)) s"
-          echo "all pyright runs took $((SECONDS - start)) s"
-          kill "$sampler"
-          exit "$status"
-
-      # MEASUREMENT for #15632, not for merge: runs after a stalled step too.
-      - name: Report pyright cache flushes and memory
-        if: ${{ !cancelled() && steps.pyright.outcome != 'skipped' }}
-        shell: bash
-        run: |
-          echo "::group::pyright stderr"
-          cat "$RUNNER_TEMP/pyright-stderr.log"
-          echo "::endgroup::"
-          # Heap stats are logged at most once a second, and memory sampled once a second, so
-          # every peak below is a sampled peak.
-          cat "$RUNNER_TEMP/pyright-stdout.log" "$RUNNER_TEMP/pyright-stderr.log" > "$RUNNER_TEMP/pyright-all.log"
-          echo "per Node process: cache flushes, sampled peak used heap (MB), sampled peak RSS (MB), used heap at each flush (MB)"
-          awk 'FILENAME == ARGV[1] {
-                 for (i = 3; i <= NF; i++) { split($i, a, ":"); seen[a[1]] = 1; if (a[2] + 0 > rss[a[1]]) rss[a[1]] = a[2] + 0 }
-                 if ($1 > used) used = $1; if ($2 > swap) swap = $2; next
-               }
-               /^\[pid [0-9]+\] / {
-                 p = $2; sub(/]/, "", p); seen[p] = 1
-                 if (/Emptying type cache/) { flushes[p]++; match($0, /Used [0-9]+MB/); at[p] = at[p] " " substr($0, RSTART + 5, RLENGTH - 7) }
-                 if (/Heap stats/) { match($0, /used_heap_size=[0-9]+/); v = substr($0, RSTART + 15, RLENGTH - 15) + 0; if (v > heap[p]) heap[p] = v }
-               }
-               END {
-                 for (p in seen) printf "pid %s: %d flushes, heap %d MB, RSS %d MB, flushed at:%s\n", p, flushes[p], heap[p], rss[p], at[p]
-                 printf "runner: sampled peak used %d MB, sampled peak swap %d MB\n", used, swap
-               }' "$RUNNER_TEMP/pyright-memory.log" "$RUNNER_TEMP/pyright-all.log"
+        run: make typecheck-changed
 
       # Run inside `quality checks`, which finishes several minutes before the test/coverage critical path.
       - name: Check public API compatibility with the latest release
