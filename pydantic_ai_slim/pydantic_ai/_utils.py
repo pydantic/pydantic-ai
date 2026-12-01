@@ -358,6 +358,21 @@ async def cancel_and_drain(*tasks: asyncio.Task[Any], msg: object = None) -> Non
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+@asynccontextmanager
+async def acquire_shielded(lock: anyio.Lock) -> AsyncGenerator[None]:
+    """Hold `lock` for the block, shielding only the acquire from `anyio` cancellation.
+
+    A cancelled scope can't stop an exit before it releases its entry, but it still cuts an `await` in the block
+    that doesn't shield itself.
+    """
+    with anyio.CancelScope(shield=True):
+        await lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 def in_cancelled_anyio_scope() -> bool:
     """Whether the current task is inside a cancelled `anyio` cancel scope that no shield stops."""
     # `anyio` reports a cancelled enclosing scope as a deadline of minus infinity.
