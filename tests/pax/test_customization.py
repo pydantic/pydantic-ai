@@ -225,3 +225,45 @@ async def test_loading_docs_does_not_read_docs_or_inject_the_guide(monkeypatch: 
     assert loaded.content is not None
     assert 'search_pax_docs' in loaded.content and 'read_pax_docs' in loaded.content
     assert '# Customizing Pax' not in loaded.content
+
+
+async def test_guide_concise_example_reads_through_the_workspace(tmp_path: Path) -> None:
+    """The guide's `Concise` plugin example runs and reads through `ctx.workspace`."""
+    guide = files('pydantic_ai_pax').joinpath('customization.md').read_text(encoding='utf-8')
+    code = (
+        guide.split('class Concise(', 1)[0].rsplit('```python\n', 1)[1]
+        + 'class Concise('
+        + guide.split('class Concise(', 1)[1].split('```', 1)[0]
+    )
+    namespace: dict[str, object] = {}
+    exec(code, namespace)
+    plugin_class = namespace['Concise']
+    assert isinstance(plugin_class, type)
+
+    (tmp_path / 'notes.txt').write_text('one\ntwo\nthree\n')
+    loaded = load_plugin(plugin_class, PluginHost[None](name='concise', console=Console(), settings={}))  # pyright: ignore[reportArgumentType]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('line_count', {'path': 'notes.txt'})])
+        if len(messages) == 3:
+            return ModelResponse(parts=[ToolCallPart('line_count', {'path': 'missing.txt'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        capabilities=[*loaded.capabilities, LocalWorkspace(tmp_path)],
+    )
+    result = await agent.run('Count lines')
+    returns = [
+        part
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert [(part.outcome, part.content) for part in returns] == [
+        ('success', 3),
+        ('retried', 'missing.txt does not exist.'),
+    ]
