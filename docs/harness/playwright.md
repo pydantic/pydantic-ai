@@ -300,8 +300,8 @@ blocked tab in the provider browser and retry. Only `http(s)` pages,
 `about:blank`, and Chromium error pages are adopted. Non-web tabs (such as
 `chrome://`, extension pages, `file:`, `data:`, or `blob:`) and tabs containing
 non-web frames other than inline `srcdoc`, `data:`, or `blob:` subframes are
-ignored, and if an adopted tab moves to one while attached, the session stops
-using it and returns a tool error. Extensions such as password managers inject
+ignored and do not count toward the eight-tab limit; if an adopted tab moves to
+one while attached, the session stops using it and returns a tool error. Extensions such as password managers inject
 their UI as a non-web frame, so use a profile whose extensions do not. A frame
 injected during a call (such as an extension's autofill menu) can still be
 captured by that call's `snapshot` or `screenshot_on_navigate` before the next
