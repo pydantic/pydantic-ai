@@ -580,9 +580,12 @@ async def test_acp_settings_configure_capabilities_models_and_approval(tmp_path:
     response, client = await _run_shell_command('echo ok')
     assert response.stop_reason == 'end_turn'
     assert client.asked == []
-    response, client = await _run_shell_command('rm -rf /nonexistent-acp-test-path')
+    gone = tmp_path / 'gone'
+    gone.mkdir()
+    response, client = await _run_shell_command(f'rm -rf {gone}')
     assert response.stop_reason == 'end_turn'
     assert client.asked == ['shell']
+    assert not gone.exists()
 
 
 async def test_initialize_advertises_embedded_context_only(tmp_path: Path) -> None:
@@ -833,6 +836,8 @@ async def test_acp_surface_composition_precedence_and_presenter_chaining(tmp_pat
 
 
 async def test_thought_chunks_and_default_usage_update_work_by_default(tmp_path: Path) -> None:
+    from pydantic_ai.messages import ModelResponse
+
     store = SettingsStore(tmp_path / 'config.db')
     calls = 0
 
@@ -855,6 +860,8 @@ async def test_thought_chunks_and_default_usage_update_work_by_default(tmp_path:
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
             response = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hello')])
+            history = adapter.session_history(session.session_id) or ()
+            last_response = next(msg for msg in reversed(history) if isinstance(msg, ModelResponse))
 
     assert response.stop_reason == 'end_turn'
     thoughts = ''.join(
@@ -866,7 +873,7 @@ async def test_thought_chunks_and_default_usage_update_work_by_default(tmp_path:
     usage_updates = [u for u in client.updates if isinstance(u, schema.UsageUpdate)]
     assert len(usage_updates) == 1
     assert usage_updates[0].size == 64_000
-    assert usage_updates[0].used >= 0
+    assert usage_updates[0].used == last_response.usage.input_tokens + last_response.usage.output_tokens
 
 
 @pytest.mark.parametrize(

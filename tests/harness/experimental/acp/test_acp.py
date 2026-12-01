@@ -2840,3 +2840,16 @@ class TestCommandsAndUsageUpdate:
         await adapter.new_session(cwd=str(tmp_path))
         await adapter.close()
         assert set(asyncio.all_tasks()) <= before
+
+    @pytest.mark.parametrize('names', [('',), ('/ping',), ('two words',), ('ping', 'ping')])
+    def test_invalid_or_duplicate_command_names_rejected(self, names: tuple[str, ...]) -> None:
+        from pydantic_ai_harness.experimental.acp import ACPCommand
+
+        async def _noop(_text: str) -> str:  # pragma: no cover
+            return ''
+
+        with pytest.raises(ValueError):
+            PydanticAIACPAgent(
+                Agent(TestModel()),
+                commands=[ACPCommand(name=name, description='desc', handler=_noop) for name in names],
+            )

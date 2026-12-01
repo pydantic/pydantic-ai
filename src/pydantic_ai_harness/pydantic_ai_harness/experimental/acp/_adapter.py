@@ -227,6 +227,19 @@ class _ToolCallFields:
     locations: list[schema.ToolCallLocation] | None
 
 
+def _index_commands(commands: Sequence[ACPCommand]) -> dict[str, ACPCommand]:
+    indexed: dict[str, ACPCommand] = {}
+    for cmd in commands:
+        if not cmd.name or cmd.name.startswith('/') or any(ch.isspace() for ch in cmd.name):
+            raise ValueError(
+                f'Invalid ACPCommand name {cmd.name!r}: must be non-empty, without whitespace or leading "/"'
+            )
+        if cmd.name in indexed:
+            raise ValueError(f'Duplicate ACPCommand name: {cmd.name!r}')
+        indexed[cmd.name] = cmd
+    return indexed
+
+
 class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
     """An ACP agent backed by a Pydantic AI [`Agent`][pydantic_ai.Agent].
 
@@ -348,7 +361,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         self._models: tuple[str, ...] = known_model_names() if models == 'all' else tuple(models) if models else ()
         self._model_resolver = model_resolver
         self._usage_limits = usage_limits if usage_limits is not None else UsageLimits(request_limit=None)
-        self._commands: dict[str, ACPCommand] = {cmd.name: cmd for cmd in commands}
+        self._commands: dict[str, ACPCommand] = _index_commands(commands)
         self._usage_update = usage_update
         self._client_capabilities: schema.ClientCapabilities | None = None
         self._conn: Client | None = None
