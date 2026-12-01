@@ -140,3 +140,6 @@ class SpendSnapshot:
 
     budgets: tuple[BudgetStatus, ...]
     """One entry per configured budget, in the order they were declared."""
+
+    provider_name: str | None = None
+    """The provider that served the response, when it reported one."""
