@@ -214,15 +214,21 @@ session; edit the project file to change it permanently. When a name exists in
 more than one place, your own server wins, then plugin settings, then
 `.clai/mcp_servers.json`, then `.mcp.json`.
 
-Accepting a file lets its servers run; it doesn't make them yours. A project
-server has the authority Pax gives the folder's files, which
-[folder trust](docs/reference.md#folder-trust) sets. In a trusted folder it is
-offered like your own servers. In an untrusted one, Pax lowers its capability
-to `'none'` authority with `with_authority`, eager or on demand, so what the
-capability sends mid-conversation reaches the model as the repository's data,
-not as yours. Its tool names and descriptions still reach the model as the
-server wrote them. Your own servers and plugin-settings servers keep your
-authority in any folder.
+Accepting a file lets its servers run; it doesn't make them yours. A server's
+authority is that of the file that configures it: Pax asks the session's folder
+for that file's level, which [folder trust](docs/reference.md#folder-trust) sets.
+A `.mcp.json` in a folder above the one you started in, up to the repository
+root, has the level of the folder you started in. It never rises from what the
+server says about itself.
+
+| Where the server is configured | Authority | How Pax offers it |
+|---|---|---|
+| Your `mcp.json`, or plugin settings | `'operator'` | Its tools, as any of your servers |
+| A project file in a trusted folder | `'operator'` | The same, once you accept the file |
+| A project file in an untrusted or undecided folder | `'none'` | Its capability is lowered with `with_authority`, eager or on demand, so what it sends mid-conversation reaches the model as the repository's data; its tool names and descriptions still reach the model as the server wrote them |
+
+The authority is read from the folder's workspace even while a `/sandbox`
+conversation works in the sandbox's own.
 
 ### Plugin settings and gaps
 

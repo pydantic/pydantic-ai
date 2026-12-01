@@ -5,6 +5,7 @@ sees one catalog line until it loads it, and only then does a run connect the se
 A server with `"defer_loading": false` is eager instead: the first prompt (or `/mcp start`) connects it.
 A server from a repository's project file has that file's authority, which the session's folder trust sets:
 in an untrusted folder its capability is lowered to `'none'`, eager or on demand (see `MCPServers.authority`).
+The file may sit in a folder above the session's, up to the repository root.
 A connected server holds the connection open between prompts, which the dashboard reports as `running`.
 A server that fails to connect is marked `error` and left out, so it cannot fail the prompt.
 `stop` releases the connection and disables the server.
@@ -41,7 +42,7 @@ from pydantic_ai_pax.mcp.settings import (
 from pydantic_ai_pax.mcp.store import MCPStore
 from pydantic_ai_pax.mcp.tokens import OAuthSignIn, TokenStore
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError, not_signed_in
-from pydantic_ai_pax.runtime.session import folder_authority
+from pydantic_ai_pax.runtime.session import authority_of_ancestor_file
 
 if TYPE_CHECKING:
     from pydantic_ai.mcp import MCPToolset
@@ -247,13 +248,13 @@ class MCPServers:
         """The most authority the server's capability has: that of the file that configures it.
 
         Your `mcp.json` and plugin settings are yours, so `'operator'`. A project file is the repository's: it has the
-        authority the session gives its folder's files (`folder_authority`), which folder trust sets, as for the
+        authority the session's `LocalWorkspace` gives that file (`authority_of`), which folder trust sets, as for the
         instruction files Pax reads from the folder and the folders above it. Accepting the file with `/mcp trust`
         lets its servers run; it doesn't change their authority.
         """
-        if entry.source != 'project':
+        if entry.source != 'project' or entry.path is None:
             return 'operator'
-        return await folder_authority(self.store.workspace)
+        return await authority_of_ancestor_file(entry.path)
 
     async def toolset(self, ctx: RunContext[None]) -> AbstractToolset[None] | None:
         """The enabled eager servers for this run with `'operator'` authority, each prefixed with its name.

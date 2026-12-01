@@ -45,7 +45,7 @@ from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
 from pydantic_ai_pax.runtime.session import (
     ModelDefaults,
     SessionModels,
-    folder_authority,
+    authority_of,
     resolve_model_name,
     supports_local_workspace,
 )
@@ -368,7 +368,7 @@ class _ProjectSkills(WrapperCapability[DepsT]):
     capability functions resolve, so a sandbox one supplies wins (see `local_workspace`). `Skills` reads
     its catalog in `for_run`, before then, and would find no workspace. It reads the project directory
     instead, where the run works unless a capability function supplies a workspace of its own, with the
-    `authority` the session gives that directory's files when it is the session's folder (`folder_authority`).
+    `authority` the session gives that directory's files (`authority_of`).
     Below `'operator'`, `list_skills` and `load_skill` read the skills again when called, so the skills' tools
     read that directory in the same run too; at `'operator'` they read the run's workspace.
 
@@ -383,7 +383,7 @@ class _ProjectSkills(WrapperCapability[DepsT]):
     async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
         if ctx.workspace.attached:
             return await super().for_run(ctx)
-        authority = await folder_authority(self.project.ref.id)
+        authority = await authority_of(self.project.ref.id)
         if authority == 'operator':
             return await super().for_run(replace(ctx, workspace=Workspace(self.project)))
         project = AuthorityWorkspace(Workspace(self.project), authority=authority)

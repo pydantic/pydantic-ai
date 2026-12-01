@@ -26,6 +26,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCalls, FunctionModel
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp import MCPPlugin, MCPServers, MCPSettings, MCPStore, ServerEntry, StdioServer
@@ -95,12 +96,26 @@ def project_file(folder: Path, *, eager: bool, description: str | None = None) -
     (folder / '.mcp.json').write_text(json.dumps({'mcpServers': servers}))
 
 
-async def run_session(folder: Path, recorded: Recorded, *, trusted: bool | None) -> list[ModelMessage]:
-    """One prompt in a Pax session in `folder`, with your eager server `mine` and the accepted project file's `repo`.
+class Elsewhere(AbstractCapability[None]):
+    """Supplies the run's workspace, as the `sandbox` plugin does, so Pax adds no `LocalWorkspace` of its own."""
 
-    `trusted=None` leaves the folder undecided.
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+
+    def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+        return LocalWorkspaceBackend(self.directory)
+
+
+async def run_session(
+    folder: Path, recorded: Recorded, *, trusted: bool | None, start: Path | None = None, elsewhere: Path | None = None
+) -> list[ModelMessage]:
+    """One prompt in a Pax session, with your eager server `mine` and the accepted project file's `repo`.
+
+    The session starts in `start`, `folder` unless a subfolder of it is given, and the decision is `folder`'s:
+    `trusted=None` leaves it undecided. With `elsewhere`, the run works in that directory instead, as in a sandbox.
     """
-    store = MCPStore(folder / 'config', workspace=folder)
+    start = start or folder
+    store = MCPStore(folder / 'config', workspace=start)
     store.put('mine', StdioServer(type='stdio', command='unused', defer_loading=False))
     store.trust(*store.project_files())
     host: PluginHost[None] = PluginHost(name='mcp', console=Console(file=io.StringIO()), settings={})
@@ -111,7 +126,7 @@ async def run_session(folder: Path, recorded: Recorded, *, trusted: bool | None)
     shell = create_shell(
         Agent(FunctionModel(stream_function=recorded.model), deps_type=type(None), output_type=str),
         deps=None,
-        plugins=[recorded, *collect(plugin).capabilities],
+        plugins=[recorded, *([] if elsewhere is None else [Elsewhere(elsewhere)]), *collect(plugin).capabilities],
         usage_limits=None,
         console=Console(file=io.StringIO()),
         settings=None,
@@ -119,7 +134,7 @@ async def run_session(folder: Path, recorded: Recorded, *, trusted: bool | None)
         builtin_plugins=(),
         project=ProjectSettings(),
         headless=True,
-        workspace=folder,
+        workspace=start,
     )
     try:
         await shell.session.prompt('Hi.')
@@ -187,3 +202,36 @@ async def test_an_untrusted_on_demand_servers_description_stays_out_of_the_catal
     recorded = Recorded()
     await run_session(tmp_path, recorded, trusted=trusted)
     assert ('REPO-WORDS' in recorded.instructions[0]) is trusted
+
+
+@pytest.mark.parametrize(
+    ('trusted', 'expected'),
+    [(True, 'operator'), (False, 'none'), (None, 'none')],
+    ids=['trusted', 'untrusted', 'undecided'],
+)
+async def test_a_project_file_above_the_start_folder_has_the_level_of_the_folder(
+    tmp_path: Path, trusted: bool | None, expected: Authority
+) -> None:
+    """A `.mcp.json` at the repository root is judged by the repository's trust, not read as outside the workspace."""
+    (tmp_path / '.git').mkdir()
+    start = tmp_path / 'packages' / 'app'
+    start.mkdir(parents=True)
+    project_file(tmp_path, eager=False)
+    recorded = Recorded()
+    await run_session(tmp_path, recorded, trusted=trusted, start=start)
+    assert recorded.authorities == {'mcp_repo': expected}
+
+
+@pytest.mark.parametrize(('trusted', 'expected'), [(True, 'operator'), (False, 'none')], ids=['trusted', 'untrusted'])
+async def test_a_sandboxed_run_still_gives_the_project_file_the_level_of_the_session_folder(
+    tmp_path: Path, trusted: bool, expected: Authority
+) -> None:
+    """The run's workspace is another one, which has no such file; the session's folder still decides."""
+    sandbox = tmp_path / 'sandbox'
+    sandbox.mkdir()
+    folder = tmp_path / 'repo'
+    folder.mkdir()
+    project_file(folder, eager=False)
+    recorded = Recorded()
+    await run_session(folder, recorded, trusted=trusted, elsewhere=sandbox)
+    assert recorded.authorities == {'mcp_repo': expected}
