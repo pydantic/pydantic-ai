@@ -483,10 +483,11 @@ jobs:
           UV_NO_SYNC: "1"
         run: make typecheck-changed
 
-      # MEASUREMENT for #15632, not for merge: runs stock pyright on the pull request as one process
-      # (no `--threads`) with a 12 GB heap, and no `PYRIGHT_TIME_BUDGET`, so only `timeout-minutes`
-      # bounds a stall, with `--verbose`; the next step reports each Node process's cache flushes
-      # and sampled heap and RSS peaks. The fix replaces this head.
+      # MEASUREMENT for #15632, not for merge: runs stock pyright on the pull request as two
+      # single-process runs, one after the other, each over one half of the file list split the way
+      # `--threads 2` splits it, with a 12 GB heap and `--verbose`, then `.github/scripts`. No
+      # `PYRIGHT_TIME_BUDGET`, so only `timeout-minutes` bounds a stall. The next step reports each
+      # Node process's cache flushes and sampled heap and RSS peaks. The fix replaces this head.
       - name: Type-check with Pyright
         id: pyright
         if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' }}
@@ -509,11 +510,10 @@ jobs:
           # out of memory. A 4 GB heap also fits three workers, but they empty the cache about 30
           # times a run, and one `--verbose` run then reported an `Unnecessary "# pyright: ignore"`
           # error that other runs did not. Whether two workers ever do that is not measured.
-          # MEASUREMENT: this head runs one process with a 12 GB heap; the paragraph above describes
-          # the worker setting the fix starts from.
-          PYRIGHT_THREADS: ''
+          # MEASUREMENT: this head runs two single-process halves with a 12 GB heap; the paragraph
+          # above describes the worker setting the fix starts from.
           NODE_OPTIONS: --max-old-space-size=12288
-          PYRIGHT: uv run pyright --verbose
+          PYRIGHT_PYTHON_IGNORE_WARNINGS: "1"
           # MEASUREMENT: this head sets no budget; `timeout-minutes` bounds a stall. The text below is
           # the pull request budget the fix restores: it fails a passing pyright run that outlasts this
           # many seconds, so a change that makes
@@ -571,10 +571,47 @@ jobs:
             done
           ) > "$RUNNER_TEMP/pyright-memory.log" &
           sampler=$!
-          status=0
           start=$SECONDS
-          make typecheck-changed 2> "$RUNNER_TEMP/pyright-stderr.log" | tee "$RUNNER_TEMP/pyright-stdout.log" || status=$?
-          echo "make typecheck-changed took $((SECONDS - start)) s"
+          # The two queues `runMultiThreaded` builds for `--threads 2`, from a copy of pyright patched
+          # to write them and exit before it starts a worker.
+          dist=$(uv run python -c 'import os, pyright; print(os.path.join(os.path.dirname(pyright.__file__), "dist"))')
+          cp -r "$dist" "$RUNNER_TEMP/pyright-split"
+          python3 - "$RUNNER_TEMP/pyright-split/dist/pyright-internal.js" <<'EOF'
+          import sys
+
+          path = sys.argv[1]
+          text = open(path).read()
+          anchor = 's.info(`Found ${u.length} files to analyze`),'
+          assert text.count(anchor) == 1, 'runMultiThreaded changed: update the measurement'
+          dump = (
+              'process.env.PYRIGHT_DUMP_QUEUES&&(require("fs").writeFileSync(process.env.PYRIGHT_DUMP_QUEUES,'
+              'JSON.stringify(g.map(q=>q.map(f=>f.uri.toString())))),process.exit(0)),'
+          )
+          open(path, 'w').write(text.replace(anchor, dump + anchor))
+          EOF
+          PYRIGHT_DUMP_QUEUES="$RUNNER_TEMP/queues.json" uv run node "$RUNNER_TEMP/pyright-split/index.js" --threads 2
+          python3 - "$RUNNER_TEMP/queues.json" "$RUNNER_TEMP" <<'EOF'
+          import json
+          import sys
+          from urllib.parse import unquote, urlparse
+
+          for index, queue in enumerate(json.load(open(sys.argv[1]))):
+              with open(f'{sys.argv[2]}/half-{index}.txt', 'w') as out:
+                  out.writelines(unquote(urlparse(uri).path) + '\n' for uri in queue)
+          EOF
+          status=0
+          for half in 0 1; do
+            mapfile -t files < "$RUNNER_TEMP/half-$half.txt"
+            run_start=$SECONDS
+            uv run pyright --verbose "${files[@]}" 2>> "$RUNNER_TEMP/pyright-stderr.log" \
+              | tee -a "$RUNNER_TEMP/pyright-stdout.log" || status=$?
+            echo "half $half: ${#files[@]} files, first ${files[0]}, $((SECONDS - run_start)) s"
+          done
+          run_start=$SECONDS
+          uv run pyright --verbose -p .github/scripts 2>> "$RUNNER_TEMP/pyright-stderr.log" \
+            | tee -a "$RUNNER_TEMP/pyright-stdout.log" || status=$?
+          echo ".github/scripts: $((SECONDS - run_start)) s"
+          echo "all pyright runs took $((SECONDS - start)) s"
           kill "$sampler"
           exit "$status"
 
