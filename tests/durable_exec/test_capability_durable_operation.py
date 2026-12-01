@@ -2198,6 +2198,20 @@ def _edit_a_part_in_place(request_context: ModelRequestContext) -> None:
     part.content = f'{part.content} (edited)'
 
 
+def _drop_a_part_in_place(request_context: ModelRequestContext) -> None:
+    # Shortens a message's parts in place, as a filter dropping a part does, which moves where later parts start.
+    for message in request_context.messages:
+        if isinstance(message, ModelResponse):
+            message.parts = message.parts[:-1]
+
+
+def _add_a_new_part_twice(request_context: ModelRequestContext) -> None:
+    last = request_context.messages[-1]
+    assert isinstance(last, ModelRequest)
+    part = UserPromptPart('TWICE')
+    last.parts = [*last.parts, part, part]
+
+
 def _append_to_messages(request_context: ModelRequestContext) -> None:
     request_context.messages.append(ModelRequest(parts=[UserPromptPart('APPENDED')]))
     request_context.messages += [ModelRequest(parts=[UserPromptPart('ADDED')])]
@@ -2211,6 +2225,8 @@ def _assign_request_only_copy(request_context: ModelRequestContext) -> None:
 _HISTORY_CHANGES: dict[str, Callable[[ModelRequestContext], None]] = {
     'change_last_request_in_place': _change_last_request_in_place,
     'edit_a_part_in_place': _edit_a_part_in_place,
+    'drop_a_part_in_place': _drop_a_part_in_place,
+    'add_a_new_part_twice': _add_a_new_part_twice,
     'append_to_messages': _append_to_messages,
     'assign_request_only_copy': _assign_request_only_copy,
 }
@@ -2358,6 +2374,8 @@ async def _run_history_change(
     [
         ('before_model_request', 'change_last_request_in_place'),
         ('before_model_request', 'edit_a_part_in_place'),
+        ('before_model_request', 'drop_a_part_in_place'),
+        ('before_model_request', 'add_a_new_part_twice'),
         ('before_model_request', 'append_to_messages'),
         ('before_model_request', 'assign_request_only_copy'),
         ('prepare_model_request', 'change_last_request_in_place'),

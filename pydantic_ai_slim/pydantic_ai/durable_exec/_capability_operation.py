@@ -228,7 +228,8 @@ class HookHistoryWatch:
         part_positions: dict[int, int] = {}
         for position, part in enumerate(given.parts):
             part_positions.setdefault(id(part), position)
-        part_starts = list(accumulate((len(message.parts) for message in given.messages), initial=0))
+        # From the snapshot: the hook may have changed the given messages' parts in place.
+        part_starts = list(accumulate((len(message.parts) for message in self._before.messages), initial=0))
 
         message_sources: list[_ObjectSource | None] = []
         part_sources: list[list[_ObjectSource | None] | None] = []
@@ -308,10 +309,11 @@ class _ModelRequestContextResult(ModelRequestContextProjection):
         rebuilt: list[ModelMessage] = []
         for copied, source, part_sources in zip(returned, self.message_sources, self.part_sources, strict=True):
             message = copied if source is None else _carry(messages[source.index], copied, source)
-            if part_sources is not None:
+            if part_sources is None:
+                parts.extend(message.parts)
+            else:
                 _keep_parts(message, copied, part_sources, parts)
             messages.append(message)
-            parts.extend(message.parts)
             rebuilt.append(message)
         context.messages = rebuilt[: len(self.messages)]
         if appended := rebuilt[len(self.messages) :]:
@@ -322,11 +324,14 @@ class _ModelRequestContextResult(ModelRequestContextProjection):
 def _keep_parts(
     message: ModelMessage, copied: ModelMessage, sources: list[_ObjectSource | None], parts: list[_Part]
 ) -> None:
-    """Give `message` the parts of `copied`, with the live part objects in `parts` where `sources` names them."""
-    kept = [
-        part if source is None else _carry(parts[source.index], part, source)
-        for part, source in zip(copied.parts, sources, strict=True)
-    ]
+    """Give `message` the parts of `copied`, with the live part objects in `parts` where `sources` names them.
+
+    Each kept part is added to `parts` as it is kept, as a later part of the same message can be the same object.
+    """
+    kept: list[_Part] = []
+    for part, source in zip(copied.parts, sources, strict=True):
+        kept.append(part if source is None else _carry(parts[source.index], part, source))
+        parts.append(kept[-1])
     if len(kept) != len(message.parts) or any(part is not current for part, current in zip(kept, message.parts)):
         # The parts of `copied`, a message of the same kind as `message`.
         message.parts = cast(Any, kept)
