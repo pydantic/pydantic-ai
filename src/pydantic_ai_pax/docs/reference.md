@@ -4205,6 +4205,7 @@ What it serves:
   and `--database` work as in `pax` too. Model names resolve as in `pax`, so `openai-codex:` and
   `github-copilot:` use the sign-ins saved with `/login`; `/model settings` does not apply. A
   `chain:` fallback chain cannot run here, so `pax acp` stops at launch when the model is one.
+  The session also offers your saved non-chain models through ACP's `model` config option.
 - **Each session works in the folder the client opens**: its file and shell tools, and the
   instruction files `repo_context` reads, are that folder's, not the one `pax acp` started in. Agent
   Skills in that folder are too, but those in the folders above it, up to the repository root, still

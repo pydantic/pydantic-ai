@@ -4,7 +4,7 @@ stdout carries the protocol alone, so anything else Pax says goes to stderr.
 """
 
 import sys
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -13,14 +13,23 @@ from acp import schema
 from anyio import to_thread
 
 from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness.experimental.acp import ACPSession, ACPSessionConfig, PydanticAIACPAgent
+from pydantic_ai_harness.experimental.acp import (
+    ACPSession,
+    ACPSessionConfig,
+    PydanticAIACPAgent,
+    ToolCallPresentation,
+    chain_presenters,
+    default_coding_presenter,
+)
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_pax.app import open_stock_agent
 from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.runtime.session import local_workspace
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
 
@@ -103,6 +112,40 @@ async def _session_config(session: ACPSession, *, store: SettingsStore) -> ACPSe
     return ACPSessionConfig(deps=None, capabilities=[workspace])
 
 
+def _nonempty_str(args: Mapping[str, object], key: str) -> str | None:
+    value = args.get(key)
+    return value if isinstance(value, str) and value else None
+
+
+def _present_pax_tool(call: ToolCallPart) -> ToolCallPresentation | None:
+    """Present Coder's `shell`, `grep`, and `list_files` calls as ACP execute/search cards."""
+    args = call.args_as_dict()
+    if call.tool_name == 'shell':
+        return ToolCallPresentation(kind='execute') if _nonempty_str(args, 'command') is not None else None
+    if call.tool_name == 'grep':
+        if _nonempty_str(args, 'pattern') is None:
+            return None
+    elif call.tool_name != 'list_files':
+        return None
+    path = _nonempty_str(args, 'path')
+    locations = (schema.ToolCallLocation(path=path),) if path is not None else ()
+    return ToolCallPresentation(kind='search', locations=locations)
+
+
+_PROMPT_CAPABILITIES = schema.PromptCapabilities(embedded_context=True)
+_TOOL_PRESENTER = chain_presenters(_present_pax_tool, default_coding_presenter)
+
+
+async def _advertised_models(model: Model | str | None, *, store: SettingsStore) -> tuple[str, ...] | None:
+    """Selectable models for ACP's `model` config option: the configured model first, then saved non-chain models."""
+    if isinstance(model, Model):
+        return None
+    saved = await to_thread.run_sync(store.models)
+    candidates = (model, *saved) if model is not None else saved
+    advertised = tuple(dict.fromkeys(name for name in candidates if chain_name(name) is None))
+    return advertised or None
+
+
 @asynccontextmanager
 async def open_acp_agent(
     *, workspace: Path, model: Model | str | None, store: SettingsStore, usage_limits: UsageLimits
@@ -115,6 +158,7 @@ async def open_acp_agent(
     is off: a delegated task cannot pass an approval up to the client yet
     (https://github.com/pydantic/pydantic-ai/issues/4302).
     """
+    models = await _advertised_models(model, store=store)
     async with open_stock_agent(
         workspace=workspace,
         model=model,
@@ -127,6 +171,9 @@ async def open_acp_agent(
             name=agent_name(),
             version=installed().version,
             session_config=lambda session: _session_config(session, store=store),
+            prompt_capabilities=_PROMPT_CAPABILITIES,
+            tool_presenter=_TOOL_PRESENTER,
+            models=models,
             usage_limits=usage_limits,
         )
 
