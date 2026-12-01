@@ -2,10 +2,12 @@
 
 from __future__ import annotations as _annotations
 
+from importlib.metadata import requires
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from inline_snapshot import snapshot
+from packaging.requirements import Requirement
 
 from ..conftest import try_import
 
@@ -464,3 +466,17 @@ def test_include_baggage_false_skips_snapshot(capfire: CaptureLogfire):
     record = capfire.log_exporter.get_finished_logs()[0].log_record
     assert 'tenant' not in dict(record.attributes or {})
     assert _baggage.get_all(record.context) == {}
+
+
+@pytest.mark.parametrize(
+    'opentelemetry_version',
+    [
+        pytest.param('1.34.1', id='LogRecord rejects context and event_name'),
+        pytest.param('1.36.0', id='SDK cannot export the API LogRecord'),
+    ],
+)
+def test_declared_floor_excludes_opentelemetry_that_drops_events(opentelemetry_version: str):
+    """Reads the declared requirement because every install CI resolves gets a newer `opentelemetry-api`."""
+    requirements = [Requirement(requirement) for requirement in requires('pydantic-evals') or []]
+    admitted = [r.specifier.contains(opentelemetry_version) for r in requirements if r.name == 'opentelemetry-api']
+    assert admitted == [False]
