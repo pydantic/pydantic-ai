@@ -23,9 +23,10 @@ from pydantic_ai.messages import (
     InstructionId,
     ModelMessage,
     ModelRequest,
+    ModelResponse,
 )
 from pydantic_ai.models import ModelRequestContext
-from pydantic_ai.models.function import AgentInfo, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -69,7 +70,8 @@ def in_process(monkeypatch: pytest.MonkeyPatch) -> None:
 class Recorded(AbstractCapability[None]):
     """The authority of each MCP server's capability, and the tools and instructions of each request."""
 
-    def __init__(self) -> None:
+    def __init__(self, load: str | None = None) -> None:
+        self.load = load
         self.authorities: dict[str, Authority] = {}
         self.tools: list[str] = []
         self.instructions: list[str] = []
@@ -87,7 +89,10 @@ class Recorded(AbstractCapability[None]):
     async def model(self, messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         self.tools = sorted(tool.name for tool in info.function_tools)
         self.instructions.append(info.instructions or '')
-        yield 'done'
+        if self.load and not any(isinstance(message, ModelResponse) for message in messages):
+            yield {0: DeltaToolCall(name='load_capability', json_args=json.dumps({'id': self.load}))}
+        else:
+            yield 'done'
 
 
 def project_file(folder: Path, *, eager: bool, description: str | None = None) -> None:
@@ -152,12 +157,15 @@ async def run_session(
 async def test_an_on_demand_project_server_has_the_authority_folder_trust_gives_its_file(
     tmp_path: Path, trusted: bool | None, expected: Authority
 ) -> None:
-    """`/mcp trust accept` lets the repository's servers run; the folder's trust decides their authority."""
+    """`/mcp trust accept` lets the repository's servers run; the folder's trust decides their authority.
+
+    Your server `mine` is offered whatever the folder's trust, and the model loads `repo` on its first step.
+    """
     project_file(tmp_path, eager=False)
-    recorded = Recorded()
+    recorded = Recorded(load='mcp_repo')
     await run_session(tmp_path, recorded, trusted=trusted)
     assert recorded.authorities == {'mcp_repo': expected}
-    assert recorded.tools == ['load_capability', 'mine_check']
+    assert recorded.tools == ['load_capability', 'mine_check', 'repo_lookup']
 
 
 @pytest.mark.parametrize(('trusted', 'expected'), [(True, None), (False, 'none')], ids=['trusted', 'untrusted'])
@@ -217,9 +225,10 @@ async def test_a_project_file_above_the_start_folder_has_the_level_of_the_folder
     start = tmp_path / 'packages' / 'app'
     start.mkdir(parents=True)
     project_file(tmp_path, eager=False)
-    recorded = Recorded()
+    recorded = Recorded(load='mcp_repo')
     await run_session(tmp_path, recorded, trusted=trusted, start=start)
     assert recorded.authorities == {'mcp_repo': expected}
+    assert recorded.tools == ['load_capability', 'mine_check', 'repo_lookup']
 
 
 @pytest.mark.parametrize(('trusted', 'expected'), [(True, 'operator'), (False, 'none')], ids=['trusted', 'untrusted'])
@@ -232,6 +241,7 @@ async def test_a_sandboxed_run_still_gives_the_project_file_the_level_of_the_ses
     folder = tmp_path / 'repo'
     folder.mkdir()
     project_file(folder, eager=False)
-    recorded = Recorded()
+    recorded = Recorded(load='mcp_repo')
     await run_session(folder, recorded, trusted=trusted, elsewhere=sandbox)
     assert recorded.authorities == {'mcp_repo': expected}
+    assert recorded.tools == ['load_capability', 'mine_check', 'repo_lookup']
