@@ -10,8 +10,6 @@ from __future__ import annotations as _annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from types import SimpleNamespace
-from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -25,9 +23,11 @@ from .._inline_snapshot import snapshot
 from ..conftest import try_import
 
 with try_import() as imports_successful:
-    from botocore.hooks import HierarchicalEmitter
+    import boto3
+    from botocore.stub import Stubber
     from google.genai.types import FinishReason as GoogleFinishReason, GenerateContentResponse
     from mistralai.client.models import AssistantMessage as MistralAssistantMessage
+    from mypy_boto3_bedrock_runtime import BedrockRuntimeClient
     from openai.types.chat import ChatCompletion
     from openai.types.chat.chat_completion import Choice
     from openai.types.chat.chat_completion_message import ChatCompletionMessage
@@ -55,30 +55,24 @@ def _mistral(monkeypatch: pytest.MonkeyPatch) -> Model:
     )
 
 
-class _BedrockClient:
-    """A Bedrock Runtime client whose `converse` returns `response`."""
-
-    def __init__(self, response: dict[str, Any]):
-        self._response = response
-        self.meta = SimpleNamespace(endpoint_url='https://bedrock.stub', events=HierarchicalEmitter())
-
-    def converse(self, **_: Any) -> dict[str, Any]:
-        return self._response
-
-
 def _bedrock(stop_reason: str) -> Callable[[pytest.MonkeyPatch], Model]:
     def build(monkeypatch: pytest.MonkeyPatch) -> Model:
-        client = _BedrockClient(
+        client: BedrockRuntimeClient = boto3.client(  # pyright: ignore[reportUnknownMemberType]
+            'bedrock-runtime', region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test'
+        )
+        # A stub answers in place of the API, as no model returns an empty response with this stop reason on demand.
+        stubber = Stubber(client)
+        stubber.add_response(
+            'converse',
             {
                 'output': {'message': {'role': 'assistant', 'content': []}},
                 'stopReason': stop_reason,
                 'usage': {'inputTokens': 10, 'outputTokens': 0, 'totalTokens': 10},
                 'metrics': {'latencyMs': 1},
-            }
+            },
         )
-        return BedrockConverseModel(
-            'us.amazon.nova-micro-v1:0', provider=BedrockProvider(bedrock_client=cast(Any, client))
-        )
+        stubber.activate()
+        return BedrockConverseModel('us.amazon.nova-micro-v1:0', provider=BedrockProvider(bedrock_client=client))
 
     return build
 
