@@ -15806,8 +15806,13 @@ async def test_openai_responses_web_search_results_in_later_run(
             'user',
         ]
     )
-    quote = result.output.strip('"')
-    assert any(quote in item['output'] for item in sent if item.get('type') == 'function_call_output')
+    outputs = [item['output'] for item in sent if item.get('type') == 'function_call_output']
+    assert any(result.output.strip('"') in output for output in outputs)
+    # The recorded results have OpenAI's refs, so a change in their format fails here once this is recorded again.
+    recorded_refs = re.compile(r'\ue200cite|turn\d+[a-z]+\d+')
+    kept = [str(part.content) for part in history[-1].parts if isinstance(part, NativeToolReturnPart)]
+    assert all(recorded_refs.search(content) for content in kept)
+    assert not any(recorded_refs.search(output) for output in outputs)
 
 
 async def test_openai_responses_web_search_results_replay(allow_model_requests: None):
