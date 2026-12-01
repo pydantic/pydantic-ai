@@ -138,7 +138,7 @@ def summarize_task(text: str) -> str:  # the Celery/RQ task body
 - Don't cache an `http_client` or SDK client you created across `asyncio.run()` calls, or share one between worker threads: Pydantic AI never replaces a client you pass in, so it fails on the next loop with the SDK's own `Event loop is closed` error. Create it inside the `async with` block, or give each thread its own.
 - `run_sync()` from a pool of threads replaces the agent's client on every thread change without closing the old one, so enter the agent in each task or give each thread its own model.
 
-See [Models overview](https://pydantic.dev/docs/ai/models/overview/) for the client lifecycle.
+See [Models overview](https://pydantic.dev/docs/ai/models/overview/#http-client-lifecycle) for the client lifecycle.
 
 ## For enterprise questions
 
