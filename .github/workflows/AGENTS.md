@@ -422,8 +422,8 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
 - `publish` validates every finding against its check's files, and drops a finding on a line outside
   GitHub's patch for its file. The job log counts every dropped finding. A dropped `critical` or
   `high` finding marks its check `INCOMPLETE`. A dropped `medium` finding leaves the verdict
-  unchanged. GitHub omits the patch of a diff too large to show. `publish` keeps a finding on such
-  a file and puts it in the review body.
+  unchanged. A file whose patch GitHub did not return, such as a diff too large to show, has no
+  patch to drop against: `publish` keeps every finding on it and puts each in the review body.
   When there are findings, it posts one `COMMENT` review with each check's usage and the receipt
   `<!-- pr-review-checks run=… head=… -->`, which douwebot's clean approval gate does not count as a
   douwebot finding. Each finding carries a hidden key built from its check, path, side, line text,

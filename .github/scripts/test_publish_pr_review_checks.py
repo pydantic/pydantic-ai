@@ -509,5 +509,5 @@ def test_a_different_finding_on_the_same_line_is_still_posted(tmp_path: Path) ->
     _publish_on(github, tmp_path, 'c' * 40, _finding('Fix.'), _finding('Another problem.'))
     first, second = github.reviews
     assert [str(comment['body']).split('\n\n')[1] for comment in second.comments] == ['Another problem.']
-    assert '1 more findings repeat comments an earlier run posted on the same lines.' in second.body
+    assert '1 more findings repeat findings an earlier run posted.' in second.body
     assert second.commit_id == 'c' * 40 and first.commit_id == HEAD

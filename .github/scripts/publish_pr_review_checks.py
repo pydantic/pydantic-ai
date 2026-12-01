@@ -251,7 +251,7 @@ def review_payload(
         f'- `{result.check}` ({result.outcome.lower()}): {result.coverage}' for result in results
     )
     if repeated:
-        body += f'\n\n{repeated} more findings repeat comments an earlier run posted on the same lines.'
+        body += f'\n\n{repeated} more findings repeat findings an earlier run posted.'
     body += '\n\n<details><summary>Usage</summary>\n\n' + usage_table(results) + '\n\n</details>' + sections
     body += f'\n\n<!-- pr-review-checks run={run_id} head={head} -->'
     return json.dumps({'commit_id': head, 'event': 'COMMENT', 'body': body, 'comments': comments})
@@ -271,8 +271,8 @@ def publish(github: ReviewChecksGitHub, env: Mapping[str, str]) -> None:
         return
     results = load_results(Path(env['RESULTS_DIR']), checks)
     # The review job already left out findings off git's changed lines. GitHub's patches are what an inline
-    # comment lands on, so a finding on a line a patch shows but does not change is dropped here too. GitHub omits
-    # the patch of a diff too large to show; a finding on such a file stays, and the review body carries it.
+    # comment lands on, so a finding on a line a patch shows but does not change is dropped here too. A finding on a
+    # file whose patch GitHub did not return, such as a diff too large to show, stays, and the review body carries it.
     files = github.pull_files()
     changed = {file.filename: _changed_lines(file.patch) for file in files}
     omitted = {file.filename for file in files if not file.patch}
@@ -289,7 +289,7 @@ def publish(github: ReviewChecksGitHub, env: Mapping[str, str]) -> None:
         results[check] = result.model_copy(update=update)
     state, description = verdict(checks, results)
     ordered = [results[check] for check in checks if check in results]
-    # A finding an earlier run already posted on the same line still counts toward the verdict, but is not posted again.
+    # A finding an earlier run already posted still counts toward the verdict, but is not posted again.
     posted = github.posted_finding_keys() if any(result.findings for result in ordered) else set[str]()
     if any(finding_key(r.check, f, changed) not in posted for r in ordered for f in r.findings):
         run_id = int(env['GITHUB_RUN_ID'])
