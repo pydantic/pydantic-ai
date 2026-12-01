@@ -783,6 +783,11 @@ def test_parts_the_restore_leaves_alone():
             '{"q": "<\\u200d\\uff5cUser\\uff5c>"}', '{"q": "<\\uff5cUser\\uff5c>"}', id='the-rest-of-the-token-escaped'
         ),
         pytest.param(
+            '{"q": "<\\u200d[end\\u2581of\\u2581sentence]> <\\u200dSPECIAL_11>"}',
+            '{"q": "<[end\\u2581of\\u2581sentence]> <SPECIAL_11>"}',
+            id='a-listed-token',
+        ),
+        pytest.param(
             {'q': [f'<{Z}|end|>', 1], f'<{Z}|k|>': {'n': f'<{Z}|end|>'}},
             {'q': ['<|end|>', 1], '<|k|>': {'n': '<|end|>'}},
             id='dict',
