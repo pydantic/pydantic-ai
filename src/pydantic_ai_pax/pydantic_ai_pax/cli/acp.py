@@ -509,7 +509,7 @@ async def open_acp_agent(
             capabilities=[permissions, KeepDelegatesChecked[None](permissions=permissions)],
             plugin_settings={'coder': {'sub_agents': effective.acp_sub_agents}},
         ) as agent:
-            yield _build_pax_adapter(
+            adapter = _build_pax_adapter(
                 agent,
                 composed=composed,
                 effective=effective,
@@ -517,6 +517,10 @@ async def open_acp_agent(
                 model=model,
                 usage_limits=usage_limits,
             )
+            try:
+                yield adapter
+            finally:
+                await adapter.close()
         return
 
     async with _open_plugin_agent(
@@ -534,7 +538,7 @@ async def open_acp_agent(
             default_model=model,
             explicit_models_setting=explicit_models_setting,
         )
-        yield _build_pax_adapter(
+        adapter = _build_pax_adapter(
             agent,
             composed=composed,
             effective=effective,
@@ -543,6 +547,10 @@ async def open_acp_agent(
             usage_limits=usage_limits,
             configured_capabilities=plugin_capabilities,
         )
+        try:
+            yield adapter
+        finally:
+            await adapter.close()
 
 
 async def serve_acp(

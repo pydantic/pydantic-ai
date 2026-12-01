@@ -2752,12 +2752,15 @@ class TestCommandsAndUsageUpdate:
             seen_usage.append(usage)
             return schema.UsageUpdate(session_update='usage_update', used=usage.input_tokens, size=100_000)
 
+        async def echo(text: str) -> str:
+            return f'got: {text}'
+
         store = InMemorySessionStore()
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(
             Agent(TestModel(custom_output_text='hello')),
             session_store=store,
             commands=(
-                ACPCommand(name='echo', description='Echo text', handler=lambda text: f'got: {text}'),
+                ACPCommand(name='echo', description='Echo text', handler=echo),
                 ACPCommand(name='slow', description='Wait', handler=slow),
             ),
             usage_update=build_usage,
@@ -2801,11 +2804,13 @@ class TestCommandsAndUsageUpdate:
         reloaded: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(
             Agent(TestModel(custom_output_text='hello')),
             session_store=store,
-            commands=(ACPCommand(name='echo', description='Echo text', handler=lambda text: f'got: {text}'),),
+            commands=(ACPCommand(name='echo', description='Echo text', handler=echo),),
         )
         reloaded.on_connect(reloaded_client)
         await reloaded.initialize(protocol_version=1)
         await reloaded.load_session(cwd=str(tmp_path), session_id=session.session_id)
+        await reloaded.close()
+        await adapter.close()
         assert any(
             isinstance(u, schema.UserMessageChunk)
             and isinstance(u.content, schema.TextContentBlock)
@@ -2818,3 +2823,20 @@ class TestCommandsAndUsageUpdate:
             and u.content.text == 'got: /echo hi'
             for u in reloaded_client.updates
         )
+
+    async def test_close_drains_available_commands_task_without_close_session(self, tmp_path: Path) -> None:
+        from pydantic_ai_harness.experimental.acp import ACPCommand
+
+        async def ping(_text: str) -> str:  # pragma: no cover
+            return 'pong'
+
+        before = set(asyncio.all_tasks())
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(
+            Agent(TestModel(custom_output_text='hello')),
+            commands=(ACPCommand(name='ping', description='Ping', handler=ping),),
+        )
+        adapter.on_connect(FakeClient())
+        await adapter.initialize(protocol_version=1)
+        await adapter.new_session(cwd=str(tmp_path))
+        await adapter.close()
+        assert set(asyncio.all_tasks()) <= before

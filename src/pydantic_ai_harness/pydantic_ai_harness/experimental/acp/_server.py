@@ -84,7 +84,10 @@ async def run_acp_stdio(
     )
     # `session/close` is still UNSTABLE in the ACP SDK, and the SDK's router rejects unstable
     # methods with `method_not_found` unless this flag is set. Keep enabled until close stabilizes.
-    await acp.run_agent(adapter, use_unstable_protocol=True)
+    try:
+        await acp.run_agent(adapter, use_unstable_protocol=True)
+    finally:
+        await adapter.close()
 
 
 def run_acp_stdio_sync(

@@ -244,9 +244,14 @@ Pass `commands` (each an `ACPCommand(name, description, handler)`) to advertise 
 ```python
 from pydantic_ai_harness.experimental.acp import ACPCommand, run_acp_stdio_sync
 
+
+async def ping(_text: str) -> str:
+    return 'pong'
+
+
 run_acp_stdio_sync(
     agent,
-    commands=[ACPCommand(name='ping', description='Check connection', handler=lambda _text: 'pong')],
+    commands=[ACPCommand(name='ping', description='Check connection', handler=ping)],
 )
 ```
 

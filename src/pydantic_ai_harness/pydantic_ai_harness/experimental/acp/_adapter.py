@@ -454,6 +454,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         # state over the transcript and history we are about to restore.
         prior = self._sessions.pop(session_id, None)
         if prior is not None:
+            await self._cancel_session_tasks(session_id)
             await self._cancel_active_turn(prior)
         config = await self._build_config(session_id, cwd, mcp_servers)
         state = SessionState(
@@ -555,7 +556,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         return await result if isawaitable(result) else result
 
     def _schedule_available_commands(self, session_id: str) -> None:
-        """Send `availableCommandsUpdate` after the session response is flushed, cancelled on session close."""
+        """Send `availableCommandsUpdate` after the session response is flushed, cancelled on close."""
         if not self._commands or self._conn is None:
             return
         conn = self._conn
@@ -567,26 +568,19 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         )
 
         async def _send() -> None:
+            # Yield once so the `session/new` or `session/load` response flushes before the update.
+            await anyio.sleep(0)
             if session_id not in self._sessions:
                 return
             try:
                 await conn.session_update(session_id=session_id, update=update)
-            except (acp.RequestError, ConnectionError, BrokenPipeError, asyncio.CancelledError):
+            except (acp.RequestError, ConnectionError, BrokenPipeError):
                 pass
-            except Exception:
-                _logger.exception('failed to send availableCommandsUpdate for ACP session %s', session_id)
 
-        loop = asyncio.get_running_loop()
-
-        def _start() -> None:
-            if session_id not in self._sessions:
-                return
-            task = loop.create_task(_send())
-            bucket = self._session_tasks.setdefault(session_id, set())
-            bucket.add(task)
-            task.add_done_callback(bucket.discard)
-
-        loop.call_soon(_start)
+        task = asyncio.get_running_loop().create_task(_send())
+        bucket = self._session_tasks.setdefault(session_id, set())
+        bucket.add(task)
+        task.add_done_callback(bucket.discard)
 
     async def _cancel_session_tasks(self, session_id: str) -> None:
         tasks = list(self._session_tasks.pop(session_id, ()))
@@ -595,6 +589,11 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         for task in tasks:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+
+    async def close(self) -> None:
+        """Cancel and drain any background session tasks held by this adapter."""
+        for session_id in list(self._session_tasks):
+            await self._cancel_session_tasks(session_id)
 
     def _match_command(self, prompt: list[PromptContentBlock]) -> tuple[ACPCommand, str] | None:
         if not self._commands or len(prompt) != 1 or not isinstance(prompt[0], schema.TextContentBlock):
@@ -613,8 +612,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         prompt: list[PromptContentBlock],
         text: str,
     ) -> schema.PromptResponse:
-        result = cmd.handler(text)
-        output = await result if isawaitable(result) else result
+        output = await cmd.handler(text)
         if self._sessions.get(state.session_id) is state:
             chunk = acp.update_agent_message_text(output) if output else None
             if chunk is not None and self._conn is not None:
