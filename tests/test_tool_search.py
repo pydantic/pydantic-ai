@@ -5542,8 +5542,7 @@ def test_optional_builtin_dropped_with_empty_corpus():
 
 async def test_named_strategy_builtin_kept_in_agent_request_with_empty_corpus():
     """A named strategy's `ToolSearchTool` is not optional, so an agent run keeps it in the request even when no
-    deferred tool gives it a corpus, and a model without native tool search still rejects it. Only an optional
-    one is dropped."""
+    deferred tool gives it a corpus."""
     native_tools_seen: list[list[AbstractNativeTool]] = []
 
     def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

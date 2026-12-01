@@ -41,6 +41,7 @@ from pydantic_ai import (
     AgentRunResultEvent,
     ApprovalRequired,
     CancellationToken,
+    EndStrategy,
     RunCancelled,
     UserError,
     capture_run_messages,
@@ -296,7 +297,7 @@ async def test_exhaustive_sibling_cancellation_keeps_tool_result_finished_in_sam
 @pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
 @pytest.mark.parametrize('message', [None, '', 'stop tools'])
 async def test_tool_cancellation_preserves_sibling_cancellation_message(
-    message: str | None, end_strategy: Literal['graceful', 'exhaustive']
+    message: str | None, end_strategy: EndStrategy
 ) -> None:
     tool_started = asyncio.Event()
     cancellation_args: list[tuple[object, ...]] = []
