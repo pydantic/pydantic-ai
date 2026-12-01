@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
 from inline_snapshot import snapshot
@@ -36,6 +37,7 @@ from pydantic_ai._special_tokens import (
     break_special_tokens_in_messages,
     restore_special_tokens,
     restore_special_tokens_in_parts,
+    restore_special_tokens_in_stream,
 )
 from pydantic_ai.direct import model_request, model_request_batch, model_request_stream
 from pydantic_ai.messages import (
@@ -601,6 +603,16 @@ ROUTE_CASES: list[tuple[str, str, str, bool]] = [
     ('vercel', 'VercelProvider', 'alibaba/qwen3.8-27b', True),
     ('vercel', 'VercelProvider', 'bare-model', True),
     ('vercel', 'VercelProvider', 'anthropic/claude-opus-5-5', False),
+    ('otari', 'OtariProvider', 'together:qwen/qwen3.8-27b', True),
+    ('otari', 'OtariProvider', 'my-routing-policy', True),
+    ('otari', 'OtariProvider', 'anthropic:claude-opus-5-5', False),
+    ('otari', 'OtariProvider', 'openai:gpt-6-luna', False),
+    # The backend in the name wins over a model name that reads as a lab's own API.
+    ('otari', 'OtariProvider', 'ollama:command-r', True),
+    ('otari', 'OtariProvider', 'vllm/CohereLabs/command-a', True),
+    ('otari', 'OtariProvider', 'groq:openai/gpt-oss-120b', True),
+    ('stav', 'StavProvider', 'deepseek-ai/deepseek-v4-flash-0731', True),
+    ('stav', 'StavProvider', 'anthropic/claude-sonnet-4-5', False),
     ('azure', 'AzureProvider', 'deepseek-v4-pro', True),
     ('azure', 'AzureProvider', 'grok-4.7', False),
     ('azure', 'AzureProvider', 'gpt-6-luna', False),
@@ -908,6 +920,51 @@ async def test_held_text_is_sent_before_the_next_part_starts():
     )
     end = next(i for i, event in enumerate(events) if isinstance(event, PartEndEvent))
     assert held < end
+
+
+@pytest.mark.parametrize('parts', [50, 100])
+async def test_a_new_part_flushes_only_the_text_parts_fed_since_the_last_one(parts: int):
+    """Flushing every text part so far at each new part made a stream of many parts quadratic.
+
+    No `FunctionModel` streams more than one text part, so the restorer gets the events directly.
+    """
+
+    async def events() -> AsyncIterator[PartStartEvent]:
+        for index in range(parts):
+            yield PartStartEvent(index=index, part=TextPart('a'))
+
+    text_restorer = _special_tokens._StreamedTextRestorer  # pyright: ignore[reportPrivateUsage]
+    with patch.object(text_restorer, 'flush', autospec=True, side_effect=text_restorer.flush) as flush:
+        async for _ in restore_special_tokens_in_stream(events(), StreamRestorer()):
+            pass
+
+    # Each part but the first flushes the one before it, and the end of the stream flushes them all.
+    assert flush.call_count == 2 * parts - 1
+
+
+async def test_text_held_in_two_parts_is_sent_in_part_order():
+    """Held text goes out in part order, whichever part was fed last.
+
+    No `FunctionModel` streams more than one text part, so the restorer gets the events directly.
+    """
+
+    async def events() -> AsyncIterator[PartStartEvent | PartDeltaEvent]:
+        yield PartStartEvent(index=0, part=TextPart('a'))
+        yield PartStartEvent(index=1, part=TextPart('b'))
+        yield PartDeltaEvent(index=1, delta=TextPartDelta(f'<{Z}'))
+        yield PartDeltaEvent(index=0, delta=TextPartDelta(f'<{Z}'))
+        yield PartStartEvent(index=2, part=TextPart('c'))
+
+    restored = [event async for event in restore_special_tokens_in_stream(events(), StreamRestorer())]
+    assert restored == [
+        PartStartEvent(index=0, part=TextPart('a')),
+        PartStartEvent(index=1, part=TextPart('b')),
+        PartDeltaEvent(index=1, delta=TextPartDelta('<')),
+        PartDeltaEvent(index=0, delta=TextPartDelta('<')),
+        PartDeltaEvent(index=0, delta=TextPartDelta(Z)),
+        PartDeltaEvent(index=1, delta=TextPartDelta(Z)),
+        PartStartEvent(index=2, part=TextPart('c')),
+    ]
 
 
 @pytest.mark.parametrize('args', [f'{{"query": "<{Z}', '{"query": "a\\'], ids=['joiner', 'escape'])

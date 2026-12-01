@@ -222,7 +222,8 @@ def test_native_output_profile_default_transforms_schema(allow_model_requests: N
         title: str = Field(min_length=1)
 
     agent = Agent(model, output_type=Decision)
-    agent.run_sync('Should we ship the feature?')
+    with pytest.warns(UserWarning, match='removed constraint information'):
+        agent.run_sync('Should we ship the feature?')
 
     completion_kwargs = get_mock_chat_completion_kwargs(mock_client)[-1]
     output_schema = completion_kwargs['output_config']['format']['schema']
@@ -370,7 +371,8 @@ def test_no_tools_profile_default_native_output(
         title: str = Field(min_length=1)
 
     agent = Agent(model, output_type=Decision)
-    result = agent.run_sync('Should we ship the feature? Give a confidence (0-1) and a short title.')
+    with pytest.warns(UserWarning, match='removed constraint information'):
+        result = agent.run_sync('Should we ship the feature? Give a confidence (0-1) and a short title.')
 
     assert isinstance(result.output, Decision)
 
@@ -669,7 +671,7 @@ THINKING_OUTPUT_CASES = {
     'sonnet-4-6-thinking': ThinkingOutputCase(
         'claude-sonnet-4-6',
         {'thinking': 'high'},
-        {'thinking': {'type': 'adaptive'}, 'tool_choice': None, 'output_format': True},
+        {'thinking': {'type': 'adaptive', 'display': 'summarized'}, 'tool_choice': None, 'output_format': True},
         thinks=True,
     ),
     # Rejects a forced choice outright, and can't turn thinking off.
@@ -763,6 +765,10 @@ def test_default_output_mode_stays_put_when_thinking_toggles_per_step(
     ] == snapshot(
         [
             {'thinking': {'type': 'disabled'}, 'tool_choice': {'type': 'any'}},
-            {'thinking': {'type': 'adaptive'}, 'tool_choice': {'type': 'auto'}, 'output_config': {'effort': 'high'}},
+            {
+                'thinking': {'type': 'adaptive', 'display': 'summarized'},
+                'tool_choice': {'type': 'auto'},
+                'output_config': {'effort': 'high'},
+            },
         ]
     )

@@ -1,6 +1,7 @@
 ---
-# Trusted host-side Z.AI health check. Keep ZAI_API_KEY in the provider_health job, the agent-start recheck below
-# and the record step of provider_health_record, never in the agent container.
+# Trusted host-side Z.AI health check. Keep ZAI_API_KEY in the provider_health job, the
+# agent-start recheck below, the record step of provider_health_record and the OpenCode threat detection step in
+# shared/engine-zai.md, never in the agent container.
 jobs:
   provider_health:
     name: Check Z.AI provider health
@@ -106,7 +107,8 @@ jobs:
 # decided, and incidents opened in the meantime must still stop inference. Once the job
 # holds the slot, these steps rerun the default-branch controller with the gate's identity
 # and replace its artifact, so the monitor reconciles the decision the run acted on.
-# They run on the host before any workspace script; the key never reaches the container.
+# They run on the host before any workspace script; the key never reaches the container. The later steps read the
+# recheck's outputs; keep its step id.
 # A blocked decision fails the job before the engine starts: a `noop` would still spend
 # a threat-detection pass.
 pre-agent-steps:
@@ -130,6 +132,7 @@ pre-agent-steps:
       python3 "$RUNNER_TEMP/provider-health/agent_provider_health.py" check \
         --output "$RUNNER_TEMP/provider-health/provider-health.json"
   - name: Replace health decision for the incident monitor
+    id: agent_start_health_artifact
     if: (!cancelled()) && steps.agent_start_health.outputs.ready != ''
     continue-on-error: true
     uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

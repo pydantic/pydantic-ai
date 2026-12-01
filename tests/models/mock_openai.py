@@ -19,8 +19,9 @@ with try_import() as imports_successful:
     from openai.types.responses.response_output_item import ResponseOutputItem
 
     from pydantic_ai.messages import ModelMessage, ModelResponse
+    from pydantic_ai.models._history_digest import history_hasher
     from pydantic_ai.models.openai import NOT_GIVEN, OMIT
-    from pydantic_ai.models.openai._history_digest import history_hasher, with_history_digest
+    from pydantic_ai.models.openai._history_digest import with_history_digest
 
     MockChatCompletion = chat.ChatCompletion | Exception
     MockChatCompletionChunk = chat.ChatCompletionChunk | Exception
@@ -233,3 +234,17 @@ def response_message(
         tools=[],
         usage=usage,
     )
+
+
+def response_stream(events: Sequence[responses.ResponseStreamEvent]) -> list[responses.ResponseStreamEvent]:
+    """`events` between a `response.created` and a `response.completed` event, numbered in stream order."""
+    response = response_message([])
+    return [
+        responses.ResponseCreatedEvent(response=response, type='response.created', sequence_number=0),
+        *(event.model_copy(update={'sequence_number': index}) for index, event in enumerate(events, 1)),
+        responses.ResponseCompletedEvent(
+            response=response.model_copy(update={'status': 'completed'}),
+            type='response.completed',
+            sequence_number=len(events) + 1,
+        ),
+    ]

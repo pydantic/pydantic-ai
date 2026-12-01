@@ -21,6 +21,7 @@ from httpx2 import (
     AsyncByteStream as HTTPX2AsyncByteStream,
     AsyncClient as HTTPX2AsyncClient,
     ConnectError as HTTPX2ConnectError,
+    HTTPStatusError as HTTPX2HTTPStatusError,
     MockTransport as HTTPX2MockTransport,
     ReadError as HTTPX2ReadError,
     Request as HTTPX2Request,
@@ -47,6 +48,7 @@ from pydantic_ai import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelSettingsDeltaPart,
     NativeToolCallPart,
     NativeToolReturnPart,
     PartDeltaEvent,
@@ -68,7 +70,7 @@ from pydantic_ai import (
     WebCitationSource,
     capture_run_messages,
 )
-from pydantic_ai._framing import SYSTEM_VOICE_ANNOUNCEMENT
+from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai._utils import PeekableAsyncStream
 from pydantic_ai.agent import Agent
 from pydantic_ai.capabilities import NativeTool
@@ -76,8 +78,11 @@ from pydantic_ai.exceptions import (
     ContentFilterError,
     ModelAPIError,
     ModelConnectionError,
+    ModelEmptyResponseError,
     ModelHTTPError,
+    ModelRateLimitError,
     ModelRetry,
+    OutputTokenLimitExceeded,
     UnexpectedModelBehavior,
     UserError,
 )
@@ -342,6 +347,7 @@ async def test_google_model_structured_output(allow_model_requests: None, google
                         tool_name='final_result',
                         args={'temperature': '30°C', 'date': '2022-01-01', 'city': 'London'},
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(
@@ -370,6 +376,7 @@ async def test_google_model_structured_output(allow_model_requests: None, google
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -1032,6 +1039,74 @@ async def test_google_model_multiple_documents_in_history(
     assert result.output == snapshot('Both documents contain the text "Dummy PDF file" at the top of the page.')
 
 
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_google_gemini_api_drops_penalties(
+    allow_model_requests: None, google_provider: GoogleProvider, vcr: Cassette
+):
+    """The Gemini API rejects `presence_penalty` and `frequency_penalty` for every model, so they're not sent."""
+    agent = Agent(
+        GoogleModel('gemini-2.5-flash-lite', provider=google_provider),
+        model_settings=ModelSettings(presence_penalty=0.5, frequency_penalty=0.5),
+    )
+
+    result = await agent.run('Reply with just: ok')
+
+    assert result.output.strip() == snapshot('ok')
+    assert single_request_body(vcr)['generationConfig'] == snapshot({'responseModalities': ['TEXT']})
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_google_cloud_sends_penalties(allow_model_requests: None, vertex_provider: GoogleProvider, vcr: Cassette):
+    """Google Cloud accepts `presence_penalty` and `frequency_penalty` for Gemini 2.5 Flash-Lite, so they're sent."""
+    agent = Agent(
+        GoogleModel('gemini-2.5-flash-lite', provider=vertex_provider),
+        model_settings=ModelSettings(presence_penalty=0.5, frequency_penalty=0.5),
+    )
+
+    result = await agent.run('Reply with just: ok')
+
+    assert result.output.strip() == snapshot('ok')
+    assert single_request_body(vcr)['generationConfig'] == snapshot(
+        {'presencePenalty': 0.5, 'frequencyPenalty': 0.5, 'responseModalities': ['TEXT']}
+    )
+
+
+@pytest.mark.parametrize(
+    'model_name,supports_penalties',
+    [
+        ('gemini-2.5-flash', True),
+        ('gemini-2.5-flash-image', True),
+        ('gemini-3-flash-preview', True),
+        ('gemini-3.1-flash-lite', True),
+        ('gemini-3.1-pro-preview', True),
+        ('gemini-3.5-flash', True),
+        ('gemini-3.1-flash-lite-image', False),
+        ('gemini-3-pro-image', False),
+        ('gemini-3.5-flash-lite', False),
+        ('gemini-3.8-flash', False),
+        ('gemini-4-argon', False),
+        # An unrecognized name, like a tuned model's endpoint, keeps sending them.
+        ('projects/p/locations/l/endpoints/123', True),
+    ],
+)
+def test_google_cloud_penalty_support_by_model(model_name: str, supports_penalties: bool):
+    """Which models Google Cloud accepts penalties for (verified live); the Gemini API accepts them for none.
+
+    A unit test over the model names, since a recording per name would only repeat the request that
+    `test_google_cloud_sends_penalties` and `test_google_gemini_api_drops_penalties` record.
+    """
+    google_cloud = GoogleModel(
+        model_name, provider=GoogleCloudProvider(client=Client(vertexai=True, project='p', location='global'))
+    )
+    gemini_api = GoogleModel(model_name, provider=GoogleProvider(api_key='key'))
+    penalties = {'frequency_penalty', 'presence_penalty'}
+
+    assert google_cloud.profile.get('google_supports_penalties') is supports_penalties
+    assert (penalties <= google_cloud._unsupported_settings()) is not supports_penalties  # pyright: ignore[reportPrivateUsage]
+    assert gemini_api.profile.get('google_supports_penalties') is False
+    assert penalties <= gemini_api._unsupported_settings()  # pyright: ignore[reportPrivateUsage]
+
+
 async def test_google_model_safety_settings(allow_model_requests: None, google_provider: GoogleProvider):
     m = GoogleModel('gemini-1.5-flash', provider=google_provider)
     settings = GoogleModelSettings(
@@ -1616,6 +1691,7 @@ Hourly forecasts show temperatures remaining in the low 70s during the afternoon
                     citations=IsCitationList(),
                 ),
                 next_part_kind='builtin-tool-call',
+                canonical_system='google',
             ),
             PartStartEvent(
                 index=1,
@@ -1626,6 +1702,7 @@ Hourly forecasts show temperatures remaining in the low 70s during the afternoon
                     provider_name='google',
                 ),
                 previous_part_kind='text',
+                canonical_system='google',
             ),
             PartEndEvent(
                 index=1,
@@ -1636,6 +1713,7 @@ Hourly forecasts show temperatures remaining in the low 70s during the afternoon
                     provider_name='google',
                 ),
                 next_part_kind='builtin-tool-return',
+                canonical_system='google',
             ),
             PartStartEvent(
                 index=2,
@@ -1673,6 +1751,7 @@ Hourly forecasts show temperatures remaining in the low 70s during the afternoon
                     provider_name='google',
                 ),
                 previous_part_kind='builtin-tool-call',
+                canonical_system='google',
             ),
         ]
     )
@@ -1964,6 +2043,7 @@ async def test_google_model_web_fetch_tool_stream(allow_model_requests: None, go
                     tool_call_id=IsStr(),
                     provider_name='google',
                 ),
+                canonical_system='google',
             ),
             PartEndEvent(
                 index=0,
@@ -1974,6 +2054,7 @@ async def test_google_model_web_fetch_tool_stream(allow_model_requests: None, go
                     provider_name='google',
                 ),
                 next_part_kind='builtin-tool-return',
+                canonical_system='google',
             ),
             PartStartEvent(
                 index=1,
@@ -1990,6 +2071,7 @@ async def test_google_model_web_fetch_tool_stream(allow_model_requests: None, go
                     provider_name='google',
                 ),
                 previous_part_kind='builtin-tool-call',
+                canonical_system='google',
             ),
             PartStartEvent(
                 index=2,
@@ -2015,6 +2097,7 @@ async def test_google_model_web_fetch_tool_stream(allow_model_requests: None, go
                     provider_details={'citations': IsList(length=(1, ...))},
                     citations=IsCitationList(),
                 ),
+                canonical_system='google',
             ),
         ]
     )
@@ -2497,6 +2580,7 @@ I've identified the core user intent: to learn safe street-crossing. Now, I'm fo
                     provider_details={'thought_signature': IsStr()},
                 ),
                 previous_part_kind='thinking',
+                canonical_system='google',
             ),
             FinalResultEvent(tool_name=None, tool_call_id=None),
             PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=IsStr())),
@@ -2557,6 +2641,7 @@ The most important rule is to **stay alert and be predictable**. Always assume a
                     provider_name='google',
                     provider_details={'thought_signature': IsStr()},
                 ),
+                canonical_system='google',
             ),
         ]
     )
@@ -2776,7 +2861,11 @@ async def test_google_tool_config_any_with_tool_without_args(
                 conversation_id=IsStr(),
             ),
             ModelResponse(
-                parts=[ToolCallPart(tool_name='final_result', args={'bar': 'hello'}, tool_call_id=IsStr())],
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result', args={'bar': 'hello'}, tool_call_id=IsStr(), tool_kind='output'
+                    )
+                ],
                 usage=RequestUsage(
                     input_tokens=27,
                     output_tokens=5,
@@ -2803,6 +2892,7 @@ async def test_google_tool_config_any_with_tool_without_args(
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -3045,6 +3135,7 @@ async def test_google_tool_output(allow_model_requests: None, google_provider: G
                         tool_name='final_result',
                         args={'city': 'Mexico City', 'country': 'Mexico'},
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(
@@ -3073,6 +3164,7 @@ async def test_google_tool_output(allow_model_requests: None, google_provider: G
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -4534,6 +4626,18 @@ async def test_google_stream_usage_is_live_mid_stream(allow_model_requests: None
     assert usage_seen == snapshot([(18, 66), (18, 114), (18, 115)])
 
 
+async def test_google_empty_stream_raises_model_empty_response_error(
+    allow_model_requests: None, google_provider: GoogleProvider, mocker: MockerFixture
+):
+    """Mocked because the API doesn't send an empty stream on demand."""
+    model = GoogleModel('gemini-2.5-flash', provider=google_provider)
+    mocker.patch.object(model.client.aio.models, 'generate_content_stream', return_value=_aiter_chunks([]))
+
+    with pytest.raises(ModelEmptyResponseError, match='Streamed response ended without content or tool calls'):
+        async with Agent(model).run_stream('Hello'):
+            pass
+
+
 async def test_google_stream_usage_retains_dropped_field_mid_stream(
     allow_model_requests: None, google_provider: GoogleProvider, mocker: MockerFixture
 ):
@@ -5038,6 +5142,7 @@ async def test_google_model_file_search_tool_stream(allow_model_requests: None, 
                         tool_call_id=IsStr(),
                         provider_name='google',
                     ),
+                    canonical_system='google',
                 ),
                 PartEndEvent(
                     index=0,
@@ -5048,6 +5153,7 @@ async def test_google_model_file_search_tool_stream(allow_model_requests: None, 
                         provider_name='google',
                     ),
                     next_part_kind='text',
+                    canonical_system='google',
                 ),
                 PartStartEvent(
                     index=1,
@@ -5081,6 +5187,7 @@ async def test_google_model_file_search_tool_stream(allow_model_requests: None, 
                         citations=IsCitationList(),
                     ),
                     next_part_kind='builtin-tool-return',
+                    canonical_system='google',
                 ),
                 PartStartEvent(
                     index=2,
@@ -5097,6 +5204,7 @@ async def test_google_model_file_search_tool_stream(allow_model_requests: None, 
                         provider_name='google',
                     ),
                     previous_part_kind='text',
+                    canonical_system='google',
                 ),
             ]
         )
@@ -5723,6 +5831,7 @@ async def test_thinking_with_tool_calls_from_other_model(
                         tool_name='final_result',
                         args={'city': 'Mexico City', 'country': 'Mexico'},
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         provider_name='google',
                         provider_details={'thought_signature': IsStr()},
                     )
@@ -5753,6 +5862,7 @@ async def test_thinking_with_tool_calls_from_other_model(
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -6061,6 +6171,45 @@ async def test_google_count_tokens_api_error_is_wrapped(allow_model_requests: No
     assert exc_info.value.body == error_response
     assert exc_info.value.retry_after == 7
     assert isinstance(exc_info.value.__cause__, errors.ClientError)
+
+
+@pytest.mark.parametrize(
+    ('transport_error', 'expected'),
+    [
+        pytest.param(HTTPX2HTTPStatusError, ModelRateLimitError, id='gave-up-status'),
+        pytest.param(HTTPX2ConnectError, ModelConnectionError, id='connect'),
+    ],
+)
+async def test_google_count_tokens_transport_error_is_wrapped(
+    allow_model_requests: None,
+    transport_error: type[HTTPX2HTTPStatusError | HTTPX2ConnectError],
+    expected: type[ModelAPIError],
+):
+    """A transport failure from `count_tokens` is mapped like one from the request, not raised as the raw `httpx2` error.
+
+    Not a VCR test: a retrying transport that gave up on a status, or a refused connection, raises before
+    `google.genai` sees a response, so there is nothing to record.
+    """
+
+    async def handler(request: HTTPX2Request) -> HTTPX2Response:
+        if transport_error is HTTPX2ConnectError:
+            raise HTTPX2ConnectError('connection refused', request=request)
+        response = HTTPX2Response(429, request=request)
+        raise HTTPX2HTTPStatusError('Client error 429', request=request, response=response)
+
+    async with HTTPX2AsyncClient(transport=HTTPX2MockTransport(handler)) as http_client:
+        model = GoogleModel(
+            'gemini-2.5-flash',
+            provider=GoogleProvider(api_key='test-key', http_client=http_client, base_url='http://localhost'),
+        )
+
+        with pytest.raises(ModelAPIError) as exc_info:
+            await Agent(model).run(
+                'test', usage_limits=UsageLimits(input_tokens_limit=100, count_tokens_before_request=True)
+            )
+
+    assert isinstance(exc_info.value, expected)
+    assert isinstance(exc_info.value.__cause__, transport_error)
 
 
 async def test_google_model_retrying_after_empty_response(allow_model_requests: None, google_provider: GoogleProvider):
@@ -6409,6 +6558,7 @@ async def test_google_streaming_tool_call_thought_signature(
                     provider_name='google',
                     provider_details={'thought_signature': IsStr()},
                 ),
+                canonical_system='google',
             ),
             PartEndEvent(
                 index=0,
@@ -6419,6 +6569,7 @@ async def test_google_streaming_tool_call_thought_signature(
                     provider_name='google',
                     provider_details={'thought_signature': IsStr()},
                 ),
+                canonical_system='google',
             ),
             FunctionToolCallEvent(
                 part=ToolCallPart(
@@ -6502,7 +6653,10 @@ async def test_google_non_leading_system_prompt_wraps_as_user_message(google_pro
 
     assert system_instruction == {
         'role': 'user',
-        'parts': [{'text': SYSTEM_VOICE_ANNOUNCEMENT}, {'text': 'You are helpful.'}],
+        'parts': [
+            {'text': lookalike_note_announcement(system_role=False)},
+            {'text': 'You are helpful.'},
+        ],
     }
     contents_any = cast(list[Any], contents)
     wrapped_texts = [
@@ -6887,9 +7041,9 @@ async def test_google_failed_tool_return_keeps_files_out_of_error_payload(google
             {
                 'role': 'user',
                 'parts': [
-                    {'text': '<tool_result tool_name="final_result" tool_call_id="test_id" file_id="report">'},
+                    {'text': '<pyai:tool_result tool_name="final_result" tool_call_id="test_id" file_id="report">'},
                     {'inline_data': {'data': b'fakeimg', 'mime_type': 'image/png'}},
-                    {'text': '</tool_result>'},
+                    {'text': '</pyai:tool_result>'},
                 ],
             },
         ]
@@ -6897,7 +7051,7 @@ async def test_google_failed_tool_return_keeps_files_out_of_error_payload(google
 
 
 async def test_google_prepends_empty_user_turn_when_first_content_is_model(google_provider: GoogleProvider):
-    """Test that an empty user turn is prepended when contents start with a model response.
+    """Test that an empty user turn is prepended when contents start with a model function call.
 
     This happens when there's a conversation history with a model response (containing tool calls)
     followed by tool results, but no initial user prompt. The Gemini API requires that function
@@ -6946,6 +7100,72 @@ async def test_google_prepends_empty_user_turn_when_first_content_is_model(googl
                     },
                 ],
             },
+        ]
+    )
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_google_leading_text_model_turn_sent_as_is(
+    allow_model_requests: None, google_provider: GoogleProvider, vcr: Cassette
+):
+    """Gemini accepts contents that start with a text model turn, so no empty user turn is prepended."""
+    agent = Agent(GoogleModel('gemini-3.8-flash', provider=google_provider))
+
+    result = await agent.run(
+        'What is its population? Answer in one sentence.',
+        message_history=[ModelResponse(parts=[TextPart(content='Hi! I can tell you about Paris.')])],
+    )
+
+    assert single_request_body(vcr)['contents'] == snapshot(
+        [
+            {'parts': [{'text': 'Hi! I can tell you about Paris.'}], 'role': 'model'},
+            {'parts': [{'text': 'What is its population? Answer in one sentence.'}], 'role': 'user'},
+        ]
+    )
+    assert result.output == snapshot(
+        'The city of Paris has a population of approximately 2.1 million residents, expanding to over 12 million in its greater metropolitan area.'
+    )
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_google_cloud_leading_text_model_turn_sent_as_is(
+    allow_model_requests: None, vertex_provider: GoogleProvider, vcr: Cassette
+):
+    """Google Cloud also accepts contents that start with a text model turn, so no empty user turn is prepended."""
+    agent = Agent(GoogleModel('gemini-3.8-flash', provider=vertex_provider))
+
+    result = await agent.run(
+        'What is its population? Answer in one sentence.',
+        message_history=[ModelResponse(parts=[TextPart(content='Hi! I can tell you about Paris.')])],
+    )
+
+    assert single_request_body(vcr)['contents'] == snapshot(
+        [
+            {'parts': [{'text': 'Hi! I can tell you about Paris.'}], 'role': 'model'},
+            {'parts': [{'text': 'What is its population? Answer in one sentence.'}], 'role': 'user'},
+        ]
+    )
+    assert result.output == snapshot(
+        'As of recent estimates, the city proper of Paris has a population of approximately 2.1 million people, with over 12 million living in its greater metropolitan area.'
+    )
+
+
+async def test_google_prepends_empty_user_turn_when_only_content_is_model(google_provider: GoogleProvider):
+    """A model turn with nothing after it still gets an empty user turn first.
+
+    Only a text model turn followed by more turns was verified to be accepted without it, and some models reject a
+    request whose only turn is a model turn, so the empty user turn stays for this case.
+    Unit test (not VCR): an agent run never sends a request that ends with a model turn.
+    """
+    m = GoogleModel('gemini-3.8-flash', provider=google_provider)
+
+    messages: list[ModelMessage] = [ModelResponse(parts=[TextPart(content='Hi! I can tell you about Paris.')])]
+    _, contents = await m._map_messages(messages, ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
+
+    assert contents == snapshot(
+        [
+            {'role': 'user', 'parts': [{'text': ''}]},
+            {'role': 'model', 'parts': [{'text': 'Hi! I can tell you about Paris.'}]},
         ]
     )
 
@@ -7256,6 +7476,8 @@ async def test_google_prompt_feedback_streaming(
     response_msg = body_json[0]
     assert response_msg['parts'] == []
     assert response_msg['finish_reason'] == 'content_filter'
+    # A blocked prompt ends the stream without a chunk that reports a finish reason.
+    assert response_msg['state'] == 'complete'
     assert response_msg['provider_details']['block_reason'] == 'PROHIBITED_CONTENT'
     if with_details:
         assert response_msg['provider_details']['block_reason_message'] == 'The prompt was blocked.'
@@ -7892,3 +8114,116 @@ async def test_google_non_json_response_body_raises_model_api_error(
     cause = errors.UnknownApiResponseError if call == 'stream' else json.JSONDecodeError
     assert isinstance(exc_info.value.__cause__, cause)
     assert exc_info.value.message.startswith('Failed to decode response as JSON')
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_google_tool_output_cut_off_by_max_tokens(allow_model_requests: None, gemini_api_key: str, stream: bool):
+    """An output tool call the token limit cut off raises right away instead of re-prompting the model with the same limit.
+
+    Gemini drops a function call it cut off: the response has no parts (or only an empty text part carrying a thought
+    signature when streamed), though it used up the output tokens, so it's reported as cut off before any output.
+    """
+    model = GoogleModel('gemini-3.8-flash', provider=GoogleProvider(api_key=gemini_api_key))
+
+    class City(BaseModel):
+        name: str
+        country: str
+
+    class Cities(BaseModel):
+        cities: list[City]
+
+    agent = Agent(
+        model, output_type=ToolOutput(Cities), model_settings=GoogleModelSettings(max_tokens=300, thinking='minimal')
+    )
+    prompt = 'List the 100 largest cities in the world.'
+
+    with capture_run_messages() as messages:
+        with pytest.raises(
+            OutputTokenLimitExceeded,
+            match=r'Model token limit \(300\) exceeded before any response was generated\.',
+        ):
+            if stream:
+                # With no output in the response, `run_stream()` raises as it's entered.
+                async with agent.run_stream(prompt):
+                    pass
+            else:
+                await agent.run(prompt)
+
+    if stream:
+        assert messages == snapshot(
+            [
+                ModelRequest(
+                    parts=[
+                        UserPromptPart(content='List the 100 largest cities in the world.', timestamp=IsDatetime()),
+                        ModelSettingsDeltaPart(settings={'thinking': 'minimal'}, top_level=True),
+                    ],
+                    timestamp=IsDatetime(),
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+                ModelResponse(
+                    parts=[
+                        TextPart(
+                            content='',
+                            provider_name='google',
+                            provider_details={
+                                'thought_signature': 'EqEBCp4BAWkUfRP7ynS1W6zbP4Tp9cpWW3iHvlW+gwxxMPouEuK+44kwIPmeHQgD3QMVR4TF47Pkyo5YnJT2e2LMzwBQV0IEeoUwAf0VgZhXjY2Elj0CY2RTio+viAJAuY9/CSNvVNent6fHRHe7qJ276p6SMv/qwVkcPLRzXVCw2rMAXwU/2OTwJr2Z2RrXtEWO79BNLfJ0rQPWKb7QeY1sCsA='
+                            },
+                        )
+                    ],
+                    usage=RequestUsage(
+                        details={'text_prompt_tokens': 93},
+                        input_tokens=93,
+                        input_text_tokens=93,
+                        output_tokens=296,
+                        cost=Decimal('0.00117975'),
+                    ),
+                    model_name='gemini-3.8-flash',
+                    model_id='google:gemini-3.8-flash',
+                    timestamp=IsDatetime(),
+                    provider_name='google',
+                    provider_url='https://generativelanguage.googleapis.com/',
+                    canonical_system='google',
+                    provider_details={'finish_reason': 'MAX_TOKENS'},
+                    provider_response_id='kv8Fa6fZEbCeqtsPmZODqAo',
+                    finish_reason='length',
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+            ]
+        )
+    else:
+        assert messages == snapshot(
+            [
+                ModelRequest(
+                    parts=[
+                        UserPromptPart(content='List the 100 largest cities in the world.', timestamp=IsDatetime()),
+                        ModelSettingsDeltaPart(settings={'thinking': 'minimal'}, top_level=True),
+                    ],
+                    timestamp=IsDatetime(),
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+                ModelResponse(
+                    parts=[],
+                    usage=RequestUsage(
+                        details={'text_prompt_tokens': 93},
+                        input_tokens=93,
+                        input_text_tokens=93,
+                        output_tokens=296,
+                        cost=Decimal('0.00117975'),
+                    ),
+                    model_name='gemini-3.8-flash',
+                    model_id='google:gemini-3.8-flash',
+                    timestamp=IsDatetime(),
+                    provider_name='google',
+                    provider_url='https://generativelanguage.googleapis.com/',
+                    canonical_system='google',
+                    provider_details={'finish_reason': 'MAX_TOKENS'},
+                    provider_response_id='if8Fa47rLrGnmtkPt7uUmAE',
+                    finish_reason='length',
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+            ]
+        )

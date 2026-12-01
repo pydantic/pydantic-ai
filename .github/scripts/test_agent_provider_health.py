@@ -8,10 +8,13 @@ import json
 import ssl
 import sys
 import threading
+from collections.abc import Generator, Mapping
+from contextlib import contextmanager
 from dataclasses import replace
 from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import ANY
 
 import pytest
 
@@ -48,6 +51,12 @@ def _fake_github_run_id(monkeypatch: pytest.MonkeyPatch) -> None:
 def _no_incident_reread_delay(monkeypatch: pytest.MonkeyPatch) -> None:
     """Re-read open incidents without waiting unless a test records the delay."""
     monkeypatch.setattr(health, '_INCIDENT_READ_DELAY_SECONDS', 0)
+
+
+@pytest.fixture(autouse=True)
+def _no_otlp_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Export no decision span unless a test serves its own endpoint."""
+    monkeypatch.delenv('OTEL_EXPORTER_OTLP_ENDPOINT', raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -890,6 +899,26 @@ def test_check_requires_the_actual_run_attempt(tmp_path: Path, monkeypatch: pyte
     assert not output.exists()
 
 
+def test_main_reports_a_github_http_error_and_closes_it(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A GitHub HTTP error that escapes a command fails the run with its status, and is closed."""
+    error = health.urllib.error.HTTPError('issues', 502, 'Bad Gateway', Message(), None)
+
+    class _UnreadableIncidents(FakeGitHub):
+        def open_incidents(self) -> list[health.Issue]:
+            raise error
+
+    monkeypatch.setattr(health, 'GitHubClient', lambda *_: _UnreadableIncidents())  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
+    monkeypatch.setenv('GITHUB_REPOSITORY', 'org/repo')
+    monkeypatch.setenv('GITHUB_TOKEN', 'token')
+
+    assert health.main(['monitor']) == 1
+    assert capsys.readouterr().err == 'provider-health failed: HTTP Error 502: Bad Gateway\n'
+    # Only Python 3.14+ warns about an unclosed `HTTPError`, and CI runs this file on 3.13.
+    assert error.closed
+
+
 @pytest.mark.parametrize('run_attempt', [None, True, 0, -1, '2'])
 def test_attempt_contract_rejects_missing_or_invalid_values(run_attempt: object, tmp_path: Path) -> None:
     """Health artifacts require positive integer attempts; invalid agent attempts stay untyped."""
@@ -1257,7 +1286,7 @@ def test_monitor_creates_one_assigned_labeled_incident_then_reuses_it() -> None:
     assert len(client.posts) == 1
     payload: object = client.posts[0]
     payload_data = _mapping(payload) or {}
-    assert payload_data['labels'] == ['agentic-workflows', 'pydanty:meta']
+    assert payload_data['labels'] == ['area:agentic-workflows', 'pydanty:meta']
     assert payload_data['assignees'] == ['dsfaccini']
     body = payload_data.get('body')
     assert isinstance(body, str)
@@ -1308,6 +1337,7 @@ def test_real_shim_result_is_idempotently_monitored_and_blocks_other_workflows(
         workflow, task_key, trigger_event, 1, health.Failure('plan_limit', 429, None)
     )
     monkeypatch.setattr(health, '_fetch_zai_quota', lambda *_: health.Quota('exhausted', '2026-10-01T17:00:00Z'))  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
+    monkeypatch.setenv('ZAI_API_KEY', 'zai-key')
     # The host record reads the same metadata from the engine's terminal session record.
     agent_session = tmp_path / 'agent-session.jsonl'
     terminal = {'status': 'failure', 'metadata': {'provider_health': result_event['provider_health']}}
@@ -2336,6 +2366,7 @@ def test_scope_rules_for_typed_and_untyped_failures() -> None:
 
 _SCHEDULED_RUN = ('Pydantic AI Stale Issues Finder', 'Stale Issues:schedule:main:abc123:', 'schedule')
 _CREDENTIAL_REJECTED = health.Quota('unknown', diagnostic='http_error', http_status=401)
+_FORBIDDEN = health.Quota('unknown', diagnostic='http_error', http_status=403)
 _PLAN_EXHAUSTED = health.Quota('exhausted', '2026-10-22T18:00:00Z')
 
 
@@ -2358,7 +2389,12 @@ def _agent_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: BaseE
 
 
 def _record(
-    session: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quota: health.Quota
+    session: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    quota: health.Quota,
+    *,
+    health_artifact: Path | None = None,
 ) -> tuple[Path, list[str]]:
     """Run the host-side `record` command with a stubbed Z.ai check, returning the record path and checked keys."""
     probes: list[str] = []
@@ -2370,12 +2406,28 @@ def _record(
     monkeypatch.setattr(health, '_fetch_zai_quota', probe)
     monkeypatch.setenv('ZAI_API_KEY', 'zai-host-key')
     record = tmp_path / 'provider-health' / 'run-result.json'
-    assert health.main(['record', '--agent-session', str(session), '--output', str(record)]) == 0
+    extra = ['--health-artifact', str(health_artifact)] if health_artifact is not None else []
+    assert health.main(['record', '--agent-session', str(session), *extra, '--output', str(record)]) == 0
     return record, probes
 
 
 def _zai_error(status: int, code: str) -> ModelHTTPError:
     return ModelHTTPError(status, 'glm-5.3', {'error': {'code': code, 'message': 'provider detail'}})
+
+
+# The 403 body in the agent log of https://github.com/pydantic/pydantic-ai/actions/runs/45107391472.
+_AWF_CACHE_MISS_REFUSAL = ModelHTTPError(
+    403,
+    'glm-5.3-flash',
+    {
+        'error': {
+            'type': 'max_cache_misses_exceeded',
+            'message': 'Maximum consecutive cache misses exceeded (5 / 5).',
+            'consecutive_cache_misses': 5,
+            'max_cache_misses': 5,
+        }
+    },
+)
 
 
 @pytest.mark.parametrize(
@@ -2434,6 +2486,11 @@ def test_record_confirms_a_provider_failure_only_when_its_own_zai_check_observes
         pytest.param(None, None, id='success'),
         pytest.param(
             _zai_error(429, '1302'), {'kind': 'rate_limit', 'http_status': 429, 'retry_at': None}, id='rate-limit'
+        ),
+        pytest.param(
+            _AWF_CACHE_MISS_REFUSAL,
+            {'kind': 'cache_miss_limit', 'http_status': 403, 'retry_at': None},
+            id='awf-cache-miss-refusal',
         ),
     ],
 )
@@ -2516,6 +2573,15 @@ def _monitor_scheduled_run(
     ('error', 'quota', 'kind'),
     [
         pytest.param(_zai_error(401, '1000'), _CREDENTIAL_REJECTED, 'authentication', id='credential'),
+        pytest.param(_zai_error(403, '1000'), _FORBIDDEN, 'authentication', id='forbidden'),
+        pytest.param(
+            ModelHTTPError(
+                403, 'glm-5.3', {'error': {'type': 'permission_denied_limit_exceeded', 'message': 'proxy detail'}}
+            ),
+            _FORBIDDEN,
+            'authentication',
+            id='other-awf-refusal',
+        ),
         pytest.param(_zai_error(429, '1310'), _PLAN_EXHAUSTED, 'plan_limit', id='plan-limit'),
     ],
 )
@@ -2545,6 +2611,82 @@ def test_provider_incident_opens_only_from_a_host_confirmed_record(
         'Pydantic AI Bug Hunter', 'other-task', 'schedule', 1, health.Quota('healthy'), client.issues
     )
     assert blocked.ready is not confirmed
+
+
+@pytest.mark.parametrize(
+    'host_quota',
+    [
+        pytest.param(health.Quota('healthy'), id='host-check-passed'),
+        # A host check that rejects the key would otherwise confirm a provider incident.
+        pytest.param(_FORBIDDEN, id='host-check-rejected'),
+    ],
+)
+def test_awf_cache_miss_refusal_opens_no_incident(
+    host_quota: health.Quota, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """AWF's API proxy refusing a run at its consecutive cache-miss cap stays local to that run."""
+    session = _agent_session(tmp_path, monkeypatch, _AWF_CACHE_MISS_REFUSAL)
+    record, _ = _record(session, tmp_path, monkeypatch, host_quota)
+
+    client = _monitor_scheduled_run(tmp_path, monkeypatch, agent_session=session, run_result=record)
+
+    assert client.posts == []
+    assert 'Transient request failure remains local to this attempt' in capsys.readouterr().out
+
+
+def test_awf_cache_miss_refusal_without_a_host_record_opens_no_task_incident(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Read from the agent artifact alone, the refusal still opens no incident, even with a failed inference step."""
+    workflow = 'CI Review'
+    task_key = 'CI Review:workflow_run:pr-123:head-a1b2'
+    monkeypatch.setenv('GITHUB_WORKFLOW', workflow)
+    monkeypatch.setenv('PYDANTIC_AI_TASK_KEY', task_key)
+    monkeypatch.setenv('PYDANTIC_AI_TRIGGER_EVENT', 'workflow_run')
+    monkeypatch.setenv('PYDANTIC_AI_RUN_ATTEMPT', '1')
+    shim.emit_result('agent run failed', usage=None, session_id='s', is_error=True, error=_AWF_CACHE_MISS_REFUSAL)
+    agent_artifact = tmp_path / 'agent-stdio.log'
+    agent_artifact.write_text(capsys.readouterr().out)
+    assert health.parse_run_result(agent_artifact) == health.RunResult(
+        workflow, task_key, 'workflow_run', 1, health.Failure('cache_miss_limit', 403, None)
+    )
+    health_artifact = tmp_path / 'provider-health.json'
+    _write_health(
+        health_artifact,
+        health.Health(
+            workflow,
+            task_key,
+            'workflow_run',
+            1,
+            True,
+            'Provider health check passed',
+            '2026-10-01T12:00:00Z',
+            health.Quota('healthy'),
+        ),
+    )
+    client = FakeGitHub()
+    # Without the typed result, this failed inference step would open a task incident.
+    client.jobs[('70', 1)] = _FAILED_INFERENCE_JOBS
+    monkeypatch.setattr(health, 'GitHubClient', lambda *_: client)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
+    monkeypatch.setenv('GITHUB_REPOSITORY', 'org/repo')
+    monkeypatch.setenv('GITHUB_TOKEN', 'token')
+
+    _monitor_command(
+        argparse.Namespace(
+            repository=None,
+            run_id=70,
+            run_attempt=1,
+            conclusion='failure',
+            health_artifact=health_artifact,
+            run_result=None,
+            agent_artifact=agent_artifact,
+            dry_run=False,
+            recover_issue=None,
+        )
+    )
+
+    assert client.posts == []
+    assert 'Transient request failure remains local to this attempt' in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -3434,11 +3576,23 @@ def test_named_workflow_and_task_recovery_refuses_quota_only_closure(
     assert client.closed == []
 
 
-def test_marker_from_body_rejects_deeply_nested_json() -> None:
-    """Malformed nested issue markers cannot abort monitoring."""
-    body = health.MARKER_PREFIX + '{"nested":' + '[' * 10_000 + '0' + ']' * 10_000 + '} -->'
+def test_marker_from_body_rejects_deeply_nested_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Malformed nested issue markers cannot abort monitoring.
 
-    assert _marker_from_body(body) is None
+    From Python 3.14, whether `json.loads` raises `RecursionError` at this depth depends on the stack size.
+    The marker's parse is replaced with one that raises it, to reach that case on any stack.
+    """
+    marker = '{"nested":' + '[' * 10_000 + '0' + ']' * 10_000 + '}'
+    loads = json.loads
+
+    def loads_marker_too_deep(s: str) -> object:
+        if s == marker:
+            raise RecursionError('maximum recursion depth exceeded while decoding a JSON array from a unicode string')
+        return loads(s)
+
+    monkeypatch.setattr(json, 'loads', loads_marker_too_deep)
+
+    assert _marker_from_body(health.MARKER_PREFIX + marker + ' -->') is None
 
 
 def test_monitor_ignores_successful_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3827,3 +3981,307 @@ def test_monitor_does_not_classify_untrusted_terminal_metadata_without_host_stag
     )
 
     assert client.posts == []
+
+
+def _stub_quota(monkeypatch: pytest.MonkeyPatch, quota: health.Quota) -> None:
+    """Answer the gate's Z.ai check with `quota`."""
+    monkeypatch.setattr(health, '_fetch_zai_quota', lambda *_: quota)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
+    monkeypatch.setenv('ZAI_API_KEY', 'zai-key')
+
+
+def _run_gate_decision(
+    client: FakeGitHub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[health.Health, str]:
+    """Run `check` as the CI Review gate, returning its decision and its step outputs."""
+    monkeypatch.setattr(health, 'GitHubClient', lambda *_: client)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
+    monkeypatch.setenv('GITHUB_WORKFLOW', 'CI Review')
+    monkeypatch.setenv('PYDANTIC_AI_TASK_KEY', 'task-1')
+    monkeypatch.setenv('PYDANTIC_AI_TRIGGER_EVENT', 'workflow_run')
+    monkeypatch.setenv('PYDANTIC_AI_RUN_ATTEMPT', '1')
+    monkeypatch.setenv('GITHUB_REPOSITORY', 'org/repo')
+    monkeypatch.setenv('GITHUB_TOKEN', 'github-token')
+    github_output = tmp_path / 'output'
+    github_output.write_text('')
+    monkeypatch.setenv('GITHUB_OUTPUT', str(github_output))
+    artifact = tmp_path / 'provider-health.json'
+
+    assert health.main(['check', '--output', str(artifact)]) == 0
+    return _health_from_json(json.loads(artifact.read_text())), github_output.read_text()
+
+
+@contextmanager
+def _http_server(handler: type[BaseHTTPRequestHandler]) -> Generator[str]:
+    """Serve `handler` on a local port, yielding its base URL."""
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f'http://127.0.0.1:{server.server_address[1]}'
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+class _Collector(BaseHTTPRequestHandler):
+    """An OTLP/HTTP endpoint recording each POST's path, `Authorization` header and body."""
+
+    received: list[tuple[str, str | None, bytes]] = []
+    status = 200
+
+    def do_POST(self) -> None:
+        self.received.append(
+            (self.path, self.headers.get('Authorization'), self.rfile.read(int(self.headers['Content-Length'])))
+        )
+        self.send_response(self.status)
+        self.send_header('Location', '/elsewhere')
+        self.end_headers()
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+def _otlp(values: Mapping[str, Mapping[str, object]]) -> list[dict[str, object]]:
+    return [{'key': key, 'value': value} for key, value in values.items()]
+
+
+@pytest.mark.parametrize('job', ['agent', 'provider_health'])
+def test_each_decision_exports_one_span(job: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each decision reaches the OTLP endpoint as one span with its quota windows.
+
+    The agent-start recheck joins gh-aw's agent-job trace. The gate runs before that trace exists and starts its own.
+    """
+    _stub_quota(monkeypatch, _parse_zai_quota(_quota_response(interval_percentage=100)))
+    received: list[tuple[str, str | None, bytes]] = []
+    monkeypatch.setattr(_Collector, 'received', received)
+    monkeypatch.setenv('OTEL_EXPORTER_OTLP_HEADERS', 'Authorization=logfire%20fixture-token')
+    monkeypatch.setenv('OTEL_SERVICE_NAME', 'gh-aw.pydantic-ai-pr-review')
+    monkeypatch.setenv(
+        'OTEL_RESOURCE_ATTRIBUTES', 'service.name=other,gh-aw.workflow.name=CI%20Review,github.run_id=43'
+    )
+    monkeypatch.setenv('GITHUB_JOB', job)
+    # A default-branch dispatch with a recovery issue, which the span also records.
+    monkeypatch.setenv('PYDANTIC_AI_RECOVERY_ISSUE', '7')
+    monkeypatch.setenv('GITHUB_EVENT_NAME', 'workflow_dispatch')
+    monkeypatch.setenv('GITHUB_REF', 'refs/heads/main')
+    if job == 'agent':
+        monkeypatch.setenv('GITHUB_AW_OTEL_TRACE_ID', 'a' * 32)
+        monkeypatch.setenv('GITHUB_AW_OTEL_PARENT_SPAN_ID', 'b' * 16)
+    else:
+        monkeypatch.delenv('GITHUB_AW_OTEL_TRACE_ID', raising=False)
+        monkeypatch.delenv('GITHUB_AW_OTEL_PARENT_SPAN_ID', raising=False)
+
+    with _http_server(_Collector) as endpoint:
+        monkeypatch.setenv('OTEL_EXPORTER_OTLP_ENDPOINT', endpoint + '/')
+        decision, _ = _run_gate_decision(FakeGitHub(), tmp_path, monkeypatch)
+
+    assert (decision.ready, decision.reason) == (False, 'Z.ai quota is exhausted')
+    [(path, authorization, body)] = received
+    assert (path, authorization) == ('/v1/traces', 'logfire fixture-token')
+    attributes = {
+        'github.job': {'stringValue': job},
+        'provider_health.ready': {'boolValue': False},
+        'provider_health.reason': {'stringValue': 'Z.ai quota is exhausted'},
+        'provider_health.workflow': {'stringValue': 'CI Review'},
+        'provider_health.task_key': {'stringValue': 'task-1'},
+        'provider_health.trigger_event': {'stringValue': 'workflow_run'},
+        'provider_health.run_attempt': {'intValue': '1'},
+        'provider_health.recovery_issue': {'intValue': '7'},
+        'provider_health.primary.ready': {'boolValue': False},
+        'provider_health.primary.reason': {'stringValue': 'Z.ai quota is exhausted'},
+        'provider_health.primary.quota.status': {'stringValue': 'exhausted'},
+        'provider_health.primary.quota.reset_at': {'stringValue': '2026-10-03T07:35:26Z'},
+        'provider_health.primary.quota.interval_remaining_percent': {'doubleValue': 0.0},
+        'provider_health.primary.quota.weekly_remaining_percent': {'doubleValue': 84.0},
+        'provider_health.primary.quota.interval_reset_at': {'stringValue': '2026-10-03T07:35:26Z'},
+        'provider_health.primary.quota.weekly_reset_at': {'stringValue': '2026-10-08T14:54:29Z'},
+    }
+    resource = {
+        'service.name': {'stringValue': 'gh-aw.pydantic-ai-pr-review'},
+        'gh-aw.workflow.name': {'stringValue': 'CI Review'},
+        'github.run_id': {'stringValue': '43'},
+    }
+    exported = json.loads(body)
+    trace_id = exported['resourceSpans'][0]['scopeSpans'][0]['spans'][0]['traceId']
+    if job == 'agent':
+        trace = {'traceId': 'a' * 32, 'parentSpanId': 'b' * 16}
+    else:
+        assert len(trace_id) == 32 and set(trace_id) <= set('0123456789abcdef')
+        trace = {'traceId': trace_id}
+    span = {
+        **trace,
+        'spanId': ANY,
+        'name': 'Z.AI provider health decision',
+        'kind': 1,
+        'startTimeUnixNano': ANY,
+        'endTimeUnixNano': ANY,
+        'attributes': _otlp(attributes),
+    }
+    scope = {'scope': {'name': 'agent_provider_health'}, 'spans': [span]}
+    assert exported == {'resourceSpans': [{'resource': {'attributes': _otlp(resource)}, 'scopeSpans': [scope]}]}
+
+
+@pytest.mark.parametrize(
+    ('headers', 'status', 'endpoint', 'sent', 'warning'),
+    [
+        ('Authorization=', 200, None, False, None),
+        ('Authorization=token', 302, None, True, 'HTTP 302'),
+        # `http.client` rejects the header with a `ValueError` whose message repeats the header value.
+        ('Authorization=token%0Asecret-fixture', 200, None, False, 'ValueError'),
+        ('Authorization=token', 200, 'localhost:4318', False, 'the OTLP endpoint has no http(s) scheme'),
+        ('Authorization=token', 200, 'https://[::1', False, 'ValueError'),
+    ],
+)
+def test_decision_span_export_never_changes_the_decision(
+    headers: str,
+    status: int,
+    endpoint: str | None,
+    sent: bool,
+    warning: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A run without the token sends nothing; a refused or invalid export only warns, without the token."""
+    _stub_quota(monkeypatch, health.Quota('healthy'))
+    received: list[tuple[str, str | None, bytes]] = []
+    monkeypatch.setattr(_Collector, 'received', received)
+    monkeypatch.setattr(_Collector, 'status', status)
+    monkeypatch.setenv('OTEL_EXPORTER_OTLP_HEADERS', headers)
+
+    with _http_server(_Collector) as url:
+        monkeypatch.setenv('OTEL_EXPORTER_OTLP_ENDPOINT', endpoint or url)
+        decision, outputs = _run_gate_decision(FakeGitHub(), tmp_path, monkeypatch)
+
+    assert decision.ready
+    assert outputs == 'ready=true\nreason=Provider health check passed\n'
+    assert [path for path, _, _ in received] == (['/v1/traces'] if sent else [])
+    out = capsys.readouterr().out
+    assert 'secret-fixture' not in out
+    warnings = [line for line in out.splitlines() if line.startswith('::warning::')]
+    assert warnings == ([] if warning is None else [f'::warning::Could not export the provider health span: {warning}'])
+
+
+class _BrokenEndpoint(BaseHTTPRequestHandler):
+    """An OTLP endpoint that drops the connection, or answers with a line that is not an HTTP status line."""
+
+    reply = b''
+
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers['Content-Length']))
+        self.wfile.write(self.reply)
+        self.close_connection = True
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+@pytest.mark.parametrize(('reply', 'error'), [(b'', 'RemoteDisconnected'), (b'not http\r\n', 'BadStatusLine')])
+def test_a_broken_export_connection_only_warns(
+    reply: bytes, error: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A dropped connection (`OSError`) or a reply that is not HTTP (`HTTPException`) warns, and the decision stands."""
+    _stub_quota(monkeypatch, health.Quota('healthy'))
+    monkeypatch.setattr(_BrokenEndpoint, 'reply', reply)
+    monkeypatch.setenv('OTEL_EXPORTER_OTLP_HEADERS', 'Authorization=token')
+
+    with _http_server(_BrokenEndpoint) as url:
+        monkeypatch.setenv('OTEL_EXPORTER_OTLP_ENDPOINT', url)
+        decision, outputs = _run_gate_decision(FakeGitHub(), tmp_path, monkeypatch)
+
+    assert decision.ready
+    assert outputs == 'ready=true\nreason=Provider health check passed\n'
+    warnings = [line for line in capsys.readouterr().out.splitlines() if line.startswith('::warning::')]
+    assert warnings == [f'::warning::Could not export the provider health span: {error}']
+
+
+def test_a_blocked_decision_exports_its_unknown_quota_diagnostic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A gate blocked by an unreadable quota exports the diagnostic, and no account or backup attribute."""
+    _stub_quota(monkeypatch, health.Quota('unknown', diagnostic='http_error', http_status=503))
+    received: list[tuple[str, str | None, bytes]] = []
+    monkeypatch.setattr(_Collector, 'received', received)
+    monkeypatch.setenv('OTEL_EXPORTER_OTLP_HEADERS', 'Authorization=token')
+
+    with _http_server(_Collector) as url:
+        monkeypatch.setenv('OTEL_EXPORTER_OTLP_ENDPOINT', url)
+        decision, _ = _run_gate_decision(FakeGitHub(), tmp_path, monkeypatch)
+
+    assert not decision.ready
+    [(_, _, body)] = received
+    [span] = json.loads(body)['resourceSpans'][0]['scopeSpans'][0]['spans']
+    attributes = {item['key']: item['value'] for item in span['attributes']}
+    assert not any(key == 'provider_health.account' or key.startswith('provider_health.backup.') for key in attributes)
+    assert {key: value for key, value in attributes.items() if key.startswith('provider_health.primary.')} == {
+        'provider_health.primary.ready': {'boolValue': False},
+        'provider_health.primary.reason': {'stringValue': decision.reason},
+        'provider_health.primary.quota.status': {'stringValue': 'unknown'},
+        'provider_health.primary.quota.diagnostic': {'stringValue': 'http_error'},
+        'provider_health.primary.quota.http_status': {'intValue': '503'},
+    }
+
+
+def test_record_checks_the_zai_api_key_without_reading_a_passed_health_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An older lock passes `--health-artifact`; the record accepts it and checks `ZAI_API_KEY` without reading it."""
+    session = _agent_session(tmp_path, monkeypatch, _zai_error(401, '1000'))
+
+    record, probes = _record(
+        session,
+        tmp_path,
+        monkeypatch,
+        _CREDENTIAL_REJECTED,
+        health_artifact=tmp_path / 'absent' / 'provider-health.json',
+    )
+
+    assert probes == ['zai-host-key']
+    assert json.loads(record.read_text())['provider_confirmed'] is True
+
+
+def test_health_artifact_from_the_two_account_gate_still_parses() -> None:
+    """The monitor reads an artifact the two-account gate wrote, and ignores its `account` and `accounts` fields."""
+    exhausted: dict[str, object] = {
+        'status': 'exhausted',
+        'reset_at': '2026-10-22T18:00:00Z',
+        'interval_remaining_percent': 0,
+        'weekly_remaining_percent': 40,
+        'interval_reset_at': '2026-10-22T18:00:00Z',
+        'weekly_reset_at': '2026-10-27T00:00:00Z',
+    }
+    reason = 'Provider health check passed on the backup Z.ai account; primary account: Z.ai quota is exhausted'
+    artifact: dict[str, object] = {
+        'version': 1,
+        'workflow': 'CI Review',
+        'task_key': 'task-1',
+        'trigger_event': 'workflow_run',
+        'run_attempt': 1,
+        'ready': True,
+        'reason': reason,
+        'checked_at': '2026-10-22T16:00:00Z',
+        'quota': exhausted,
+        'run_id': '43',
+        'account': 'backup',
+        'accounts': [
+            {'account': 'primary', 'ready': False, 'reason': 'Z.ai quota is exhausted', 'quota': exhausted},
+            {
+                'account': 'backup',
+                'ready': True,
+                'reason': 'Provider health check passed',
+                'quota': {'status': 'healthy'},
+            },
+        ],
+    }
+
+    assert _health_from_json(artifact) == health.Health(
+        'CI Review',
+        'task-1',
+        'workflow_run',
+        1,
+        True,
+        reason,
+        '2026-10-22T16:00:00Z',
+        health.Quota('exhausted', '2026-10-22T18:00:00Z', 0.0, 40.0, '2026-10-22T18:00:00Z', '2026-10-27T00:00:00Z'),
+        run_id='43',
+    )
