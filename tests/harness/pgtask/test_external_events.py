@@ -29,7 +29,6 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCall
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai_harness.pgtask import PGTaskDurability, fail_external_event, resolve_external_event
-from pydantic_ai_harness.pgtask._external_events import _SIGNAL_PREFIX  # pyright: ignore[reportPrivateUsage]
 
 from ._task import PGTaskDatabase, checkpoints, run_in_task
 
@@ -68,7 +67,8 @@ def _agent(records: _Records, *, answer: bool = False, timeout: timedelta | None
     agent = Agent(
         FunctionModel(_delete_then_report),
         name='approvals',
-        capabilities=[PGTaskDurability(), HandleDeferredToolCalls[None](ask, timeout=timeout)],
+        deps_type=type(None),
+        capabilities=[PGTaskDurability[None](), HandleDeferredToolCalls[None](ask, timeout=timeout)],
     )
     agent.tool_plain(name='delete', requires_approval=True)(delete)
     return agent
@@ -148,13 +148,13 @@ async def test_the_first_resolution_wins(pgtask_db: PGTaskDatabase) -> None:
 
 async def test_a_timeout_denies_the_call(pgtask_db: PGTaskDatabase) -> None:
     records = _Records()
-    agent = _agent(records, timeout=timedelta(seconds=0.3))
+    agent = _agent(records, timeout=timedelta(milliseconds=1))  # real-wait: pgtask times out on the database clock
 
     await _run(pgtask_db, records, agent)
 
     assert (
         records.outputs[-1]
-        == 'denied: No decision on this tool call arrived: No resolution arrived within 0:00:00.300000.'
+        == 'denied: No decision on this tool call arrived: No resolution arrived within 0:00:00.001000.'
     )
     assert records.asked_about == [['call-1']]
     assert records.deleted == []
@@ -167,7 +167,7 @@ async def test_a_replay_after_a_timeout_denies_again_without_waiting(
     """pgtask checkpoints the timeout (as `{'outcome': 'timeout'}`, returned to the waiter as `None`), so a later attempt replays the timeout:
     it doesn't wait again, and a resolution that arrived after the timeout doesn't change the outcome."""
     records = _Records()
-    agent = _agent(records, timeout=timedelta(seconds=0.3))
+    agent = _agent(records, timeout=timedelta(milliseconds=1))  # real-wait: pgtask times out on the database clock
 
     async def body(attempt: int) -> None:
         records.outputs.append((await agent.run('delete a.txt')).output)
@@ -178,7 +178,7 @@ async def test_a_replay_after_a_timeout_denies_again_without_waiting(
 
     task_id = await run_in_task(pgtask_db, body, attempts=3)
 
-    denied = 'denied: No decision on this tool call arrived: No resolution arrived within 0:00:00.300000.'
+    denied = 'denied: No decision on this tool call arrived: No resolution arrived within 0:00:00.001000.'
     assert records.outputs == [denied, denied]
     assert records.asked_about == [['call-1']]
     assert records.deleted == []
@@ -203,7 +203,7 @@ async def test_a_signal_not_emitted_by_resolve_external_event_fails_the_wait(pgt
     async def signal_directly(client: Client, token: str) -> None:
         task_id, _, event_key = token.rpartition(':')
         # The `DeferredToolResults` JSON signaled directly, without the envelope `resolve_external_event` adds.
-        await client.emit_signal(task_id, f'{_SIGNAL_PREFIX}{event_key}', {'approvals': {'call-1': True}})
+        await client.emit_signal(task_id, f'pydantic_ai__external_event:{event_key}', {'approvals': {'call-1': True}})
 
     await _run(pgtask_db, records, _agent(records), signal_directly)
 
