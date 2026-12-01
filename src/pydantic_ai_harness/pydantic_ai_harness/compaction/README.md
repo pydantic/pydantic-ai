@@ -670,10 +670,14 @@ denied and never ran, are left out. The check reads the whole log once, through 
 `count_unlogged` durable operation, and only when the reset clears a tool call. When the log can't
 be read, every cleared call counts: when no conversation ID is known, or when `compact_now` runs
 with a `WorkspaceWorkLogStore` that keeps logs in the run's workspace, since there is no run.
+Each notice records the count, and the next reset adds its own to it: a call an earlier reset
+cleared is gone from the history but still missing from the log, so a later reset that clears only
+logged calls still says some are missing. Like the number, the count starts over when no notice is
+in the history the run gets.
 
 The notice is a `ResetNoticePart`, an instruction
 [capability part](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) in the application's voice, like a [receipt](#compaction-receipts): the model gets it as a mid-conversation system message, and a later compaction or summary doesn't take it for the user's words. Its
-typed fields `number`, `work_log` (the log's handle) and `kept_responses` are never sent to the
+typed fields `number`, `work_log` (the log's handle), `kept_responses` and `unlogged_tool_calls` are never sent to the
 model; find notices in history by the type. The default text tells the model that the conversation before this point was cleared and it is continuing the same task, how many times this conversation has been cleared, that the work log holds its earlier tool calls and replies (the replies only when `WorkLog.record_text` is on), how to pick up where it left off with the tools that search and read the log (under the names the model sees), to read a file again before editing it, since a log entry can be out of date, and what the reset kept. When the log lacks some of the cleared calls, it adds that a call missing from the log may still have run. Its mentions of calls made inside code and of calling the tools from code apply when [Code Mode](../code_mode/) is on the agent. That wording, without the sentence about missing calls, was measured live across providers. The handle is what the [store](../work_log/README.md#stores)'s `locate` returns: a file path or a workspace directory, and none for the in-memory store or a store given its own `workspace=`, whose log the agent can reach only through the tools.
 
 To write your own, pass `notice=`, a function from a `ResetNotice` to the text:
@@ -689,7 +693,7 @@ To write your own, pass `notice=`, a function from a `ResetNotice` to the text:
 | `kept_user_prompts` | User prompts after the first kept ahead of the tail |
 | `kept_messages` | Messages kept in the tail |
 | `kept_tool_calls` | Tool calls kept with their results in the tail |
-| `unlogged_tool_calls` | Tool calls this reset cleared that the work log holds no entry for, `0` when it holds every one |
+| `unlogged_tool_calls` | Tool calls this conversation's resets cleared, this one included, that the work log holds no entry for, `0` when it holds every one |
 
 `default_reset_notice` renders the default text from the same facts.
 

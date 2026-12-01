@@ -485,6 +485,32 @@ class TestResetCompaction:
             ]
         )
 
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    @pytest.mark.parametrize('logged', [False, True], ids=['imported', 'recorded'])
+    async def test_a_later_reset_still_says_an_earlier_cleared_call_is_missing(self, logged: bool) -> None:
+        """The first reset clears the history's lookup; the second clears only lookups the log holds."""
+        work_log = WorkLog[None](InMemoryWorkLogStore())
+        reset = ResetCompaction(work_log, keep_messages=0)
+        history = await (_recorded if logged else _imported)(work_log)
+        first = await compact_now(reset, history, model=Script().model(), conversation_id=_CONVERSATION)
+        script = Script([_call('Rome', 'c2'), _call('Milan', 'c3')])
+        continued = await _agent(script, work_log=work_log).run(
+            'Now Rome and Milan.', message_history=first, conversation_id=_CONVERSATION
+        )
+
+        second = await compact_now(
+            reset, continued.all_messages(), model=Script().model(), conversation_id=_CONVERSATION
+        )
+
+        # The first reset's lookup is gone from the history, but the count it recorded carries over.
+        assert [
+            (part.number, part.unlogged_tool_calls, 'Some of the cleared tool calls are not in it' in part.content)
+            for message in second
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ResetNoticePart)
+        ] == [(2, 0, False) if logged else (2, 1, True)]
+
     async def test_requests_under_the_trigger_keep_the_cache_prefix(self) -> None:
         work_log = WorkLog[None](InMemoryWorkLogStore())
         script = Script([_call('Paris', 'c1'), _call('Rome', 'c2')])
