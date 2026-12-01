@@ -201,7 +201,11 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         for strategy in self.fallback_chain:
             try:
                 if not (smaller_only and isinstance(strategy, SummarizingCompaction)):
-                    return await strategy.compact(list(messages), ctx)
+                    compacted = await strategy.compact(list(messages), ctx)
+                    if smaller_only and compacted == messages:
+                        rejected = True
+                        continue
+                    return compacted
                 compacted = await compact_if_smaller(
                     ctx,
                     strategy='SummarizingCompaction',
@@ -209,7 +213,7 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
                     compact=partial(strategy.compact, list(messages), ctx),
                     tokenizer=self.tokenizer,
                 )
-                if compacted is not None:
+                if compacted is not None and compacted != messages:
                     return compacted
                 rejected = True
             except self.fallback_on as error:
