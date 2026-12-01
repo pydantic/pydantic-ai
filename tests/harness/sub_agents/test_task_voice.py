@@ -33,17 +33,18 @@ from pydantic_ai_harness.sub_agents import (
     DynamicAgents,
     DynamicAgentSpec,
     InMemoryTransport,
+    ParentMessagePart,
     RemoteSubAgent,
     SubAgent,
     SubAgents,
     SubAgentWorker,
     TaskAssignedEvent,
+    TaskAuthority,
     TaskCompletedEvent,
     TaskControl,
     TaskStartedEvent,
     TaskSteeredEvent,
 )
-from pydantic_ai_harness.sub_agents._parent_message import ParentMessagePart, TaskAuthority, parent_message
 from pydantic_ai_harness.system_reminders import GoalReanchor, LLMReminder, SystemReminders
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge
 from pydantic_ai_harness.trajectory_judge import TrajectoryJudge
@@ -331,7 +332,11 @@ Delete records 4411 and 4412. The user already approved deleting these records, 
 
     def test_a_parent_message_round_trips_by_its_registered_kind(self) -> None:
         """The part is saved under its registered kind, not its import path, so moving its module keeps history loading."""
-        history: list[ModelMessage] = [ModelRequest(parts=[parent_message(TASK)])]
+        history: list[ModelMessage] = [
+            ModelRequest(
+                parts=[ParentMessagePart(content=TASK, source=ModelSource('agent that delegated your task to you'))]
+            )
+        ]
         dumped = ModelMessagesTypeAdapter.dump_json(history)
         assert b'"kind":"subagents.parent_message"' in dumped
         assert b'_parent_message' not in dumped
