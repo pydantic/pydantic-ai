@@ -21,6 +21,8 @@ def cloudflare_provider(request_capture: RequestCapture) -> CloudflareProvider:
     return CloudflareProvider(
         api_key=os.getenv('CLOUDFLARE_API_TOKEN', 'test-token'),
         account_id=os.getenv('CLOUDFLARE_ACCOUNT_ID', 'test-account'),
+        # Image requests go out on this client, not through the OpenAI SDK, so its timeout applies, and a
+        # live generation outlasts httpx's 5-second default.
         http_client=request_capture.http_client(timeout=120),
     )
 

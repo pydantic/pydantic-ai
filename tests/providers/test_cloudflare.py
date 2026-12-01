@@ -1,3 +1,5 @@
+"""Provider configuration makes no request, so there is nothing for VCR to record."""
+
 import httpx2
 import pytest
 

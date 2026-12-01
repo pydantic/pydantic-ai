@@ -25,7 +25,7 @@ def cloudflare_provider(request_capture: RequestCapture) -> CloudflareProvider:
     return CloudflareProvider(
         api_key=os.getenv('CLOUDFLARE_API_TOKEN', 'test-token'),
         account_id=os.getenv('CLOUDFLARE_ACCOUNT_ID', 'test-account'),
-        http_client=request_capture.http_client(timeout=120),
+        http_client=request_capture.client,
     )
 
 
