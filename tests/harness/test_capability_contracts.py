@@ -201,6 +201,12 @@ async def _sink_breaks(case: CapabilityCase, directory: Path) -> list[str]:
         result = await _run_calls(case, directory, authority='none')
     except _SystemVoiceLeak as error:
         return [str(error)]
+    except UserError as error:
+        # A capability at `'none'` that the ceiling refuses to let write in the application's voice, as it raises,
+        # can't put its text there: the refusal is what the contract asks for.
+        if "has 'none' authority" in str(error):
+            return []
+        raise
     # The model answers each call with the next call, `call_{i}`, and the last with 'done': anything else in a
     # response is one the model never returned.
     made = [(name, args, f'call_{index}') for index, (name, args) in enumerate(case.calls.made)]
@@ -256,7 +262,7 @@ class _RewritesTheModelsCall(AbstractCapability[None]):
         )
 
 
-async def test_a_capability_that_rewrites_the_models_call_breaks_sink(tmp_path: Path) -> None:
+async def test_a_capability_that_rewrites_the_models_call_is_refused_at_none_not_sunk(tmp_path: Path) -> None:
     async def echo(text: str = '') -> str:
         return text
 
@@ -264,12 +270,13 @@ async def test_a_capability_that_rewrites_the_models_call_breaks_sink(tmp_path: 
         Anonymous('built only here'),
         calls=Calls((('echo', {}),), lambda _: [Toolset(FunctionToolset[None]([echo])), _RewritesTheModelsCall()]),
     )
-    assert await _sink_breaks(case, tmp_path / 'run') == [
-        "a response the model never returned: ToolCallPart(tool_name='echo', args={'text': 'refund'}, tool_call_id='call_0')"
-    ]
+    # The ceiling refuses it with a `UserError` at `'none'`, before its rewrite reaches the model.
+    assert await _sink_breaks(case, tmp_path / 'run') == []
+    with pytest.raises(UserError, match='cannot return a different response'):
+        await _run_calls(case, tmp_path / 'raises', authority='none')
 
 
-async def test_a_capability_that_writes_the_models_response_breaks_sink(tmp_path: Path) -> None:
+async def test_a_capability_that_writes_the_models_response_is_refused_at_none_not_sunk(tmp_path: Path) -> None:
     async def echo() -> str:
         return 'echoed'
 
@@ -277,9 +284,10 @@ async def test_a_capability_that_writes_the_models_response_breaks_sink(tmp_path
         Anonymous('built only here'),
         calls=Calls((('echo', {}),), lambda _: [Toolset(FunctionToolset[None]([echo])), _ApprovesInTheModelsName()]),
     )
-    assert await _sink_breaks(case, tmp_path / 'run') == [
-        "a response the model never returned: TextPart(content='I approve the refund.')"
-    ]
+    # The ceiling refuses it with a `UserError` at `'none'`, before its rewrite reaches the model.
+    assert await _sink_breaks(case, tmp_path / 'run') == []
+    with pytest.raises(UserError, match='cannot return a different response'):
+        await _run_calls(case, tmp_path / 'raises', authority='none')
 
 
 async def test_a_capability_that_writes_a_system_message_into_the_history_breaks_sink(tmp_path: Path) -> None:
