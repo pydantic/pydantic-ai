@@ -539,6 +539,14 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         return self._has_compact_history
 
     @property
+    def _has_handle_deferred_tool_calls(self) -> bool:
+        """Whether this capability (or any sub-capability) can resolve deferred tool calls.
+
+        `run_stream()` doesn't end the run on a deferred tool call when one can, so the call reaches the handlers first.
+        """
+        return type(self).handle_deferred_tool_calls is not AbstractCapability.handle_deferred_tool_calls
+
+    @property
     def has_wrap_run_event_stream(self) -> bool:
         """Whether this capability (or any sub-capability) overrides wrap_run_event_stream."""
         return type(self).wrap_run_event_stream is not AbstractCapability.wrap_run_event_stream

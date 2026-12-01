@@ -395,14 +395,29 @@ def _recorded_at_pause(output: object, added: list[_messages.ModelMessage]) -> l
 
 @dataclass
 class _FinalResultCut:
-    """Truncates a model request's event stream at its `FinalResultEvent`, keeping that event."""
+    """Truncates a model request's event stream at its `FinalResultEvent`, keeping that event.
 
+    With `defer_to_handlers`, a `FinalResultEvent` set off by a deferred tool call doesn't cut the stream: the run goes
+    on to the tool calls, so the capabilities' deferred tool call handlers get the call first, as in `run()`.
+    """
+
+    defer_to_handlers: bool = False
     final_result_event: _messages.FinalResultEvent | None = None
 
     async def events(self, stream: AgentStream[Any, Any]) -> AsyncIterator[_messages.AgentStreamEvent]:
+        started_part: _messages.ModelResponsePart | None = None
         async for event in stream:
             yield event
-            if isinstance(event, _messages.FinalResultEvent):
+            if isinstance(event, _messages.PartStartEvent):
+                started_part = event.part
+            elif isinstance(event, _messages.FinalResultEvent):
+                # A deferred tool call is the only tool call part whose `FinalResultEvent` names no tool.
+                if (
+                    self.defer_to_handlers
+                    and event.tool_name is None
+                    and isinstance(started_part, _messages.ToolCallPart)
+                ):
+                    continue
                 self.final_result_event = event
                 break
 
@@ -1286,7 +1301,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                         # `node.stream()` applies the capability chain, so `cut` truncates the handler's view at the
                         # final result without hiding later events from capabilities: the rest of the stream still
                         # flows through them as it's consumed.
-                        cut = _FinalResultCut()
+                        cut = _FinalResultCut(
+                            defer_to_handlers=cap._has_handle_deferred_tool_calls  # pyright: ignore[reportPrivateUsage]
+                        )
                         truncated = cut.events(stream)
                         # Drains after the handler (same as the `run()` path) so the response is fully built.
                         await self._hand_events_to(event_stream_handler, run_ctx, truncated)

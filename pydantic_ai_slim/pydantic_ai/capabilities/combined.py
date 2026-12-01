@@ -295,6 +295,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         )
 
     @property
+    def _has_handle_deferred_tool_calls(self) -> bool:
+        return any(c._has_handle_deferred_tool_calls for c in self._dispatch)
+
+    @property
     def _can_supply_model(self) -> bool:
         return any(c.defer_loading is not True and c._can_supply_model for c in self._dispatch)
 

@@ -238,6 +238,13 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         return self.wrapped._handles_compact_history(ctx)
 
     @property
+    def _has_handle_deferred_tool_calls(self) -> bool:
+        return (
+            type(self).handle_deferred_tool_calls is not WrapperCapability.handle_deferred_tool_calls
+            or self.wrapped._has_handle_deferred_tool_calls
+        )
+
+    @property
     def has_wrap_run_event_stream(self) -> bool:
         return (
             type(self).wrap_run_event_stream is not WrapperCapability.wrap_run_event_stream

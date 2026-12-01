@@ -947,6 +947,12 @@ class Hooks(AbstractCapability[AgentDepsT]):
         return type(self).after_model_request is not Hooks.after_model_request or bool(self._get('after_model_request'))
 
     @property
+    def _has_handle_deferred_tool_calls(self) -> bool:
+        return bool(self._get('handle_deferred_tool_calls')) or (
+            type(self).handle_deferred_tool_calls is not Hooks.handle_deferred_tool_calls
+        )
+
+    @property
     def has_wrap_run_event_stream(self) -> bool:
         return (
             bool(self._get('wrap_run_event_stream'))
