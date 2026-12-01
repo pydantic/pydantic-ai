@@ -183,7 +183,10 @@ jobs:
           # `test-clai2-clipboard` runs on macOS and Windows runners, so only for a change that reaches
           # `pydantic-ai-pax` or the job itself.
           is_clai2_input() {
-            is_clai2 "$1" || [ "$1" = .github/workflows/ci.yml ]
+            is_clai2 "$1" || case "$1" in
+              .github/workflows/ci.yml|.github/actions/setup-uv/*) return 0 ;;
+              *) return 1 ;;
+            esac
           }
 
           # The Linux web job follows its reusable workflow, the action that builds the web UI, and the
@@ -276,7 +279,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -669,7 +672,7 @@ jobs:
           # on a push or a merge group, the commit before it on the branch.
           fetch-depth: 2
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: complexity
@@ -695,7 +698,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: mypy
@@ -716,7 +719,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: docs-assets
@@ -769,7 +772,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -923,7 +926,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1210,7 +1213,7 @@ jobs:
             exit 1
           fi
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1458,7 +1461,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1533,7 +1536,7 @@ jobs:
         if: env.RENDER_LOCAL_RUNTIME == 'true'
         shell: bash
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/render-cli.zip" \
+          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/render-cli.zip" \
             "https://github.com/render-oss/cli/releases/download/v${RENDER_CLI_VERSION}/cli_${RENDER_CLI_VERSION}_linux_amd64.zip"
           echo "${RENDER_CLI_SHA256}  $RUNNER_TEMP/render-cli.zip" | sha256sum --check --quiet
           unzip -q "$RUNNER_TEMP/render-cli.zip" "cli_v${RENDER_CLI_VERSION}" -d "$RUNNER_TEMP/render-cli"
@@ -1613,7 +1616,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1731,7 +1734,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.11"
           enable-cache: true
@@ -1777,7 +1780,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1805,7 +1808,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -1869,7 +1872,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -1910,7 +1913,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -1988,7 +1991,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
@@ -2103,7 +2106,7 @@ jobs:
         run: |
           H=src/pydantic_ai_harness
           # `Makefile` because the jobs below run its `integration-*` targets.
-          shared=(pyproject.toml uv.lock Makefile "$H/pyproject.toml" .github/workflows/ci.yml)
+          shared=(pyproject.toml uv.lock Makefile "$H/pyproject.toml" .github/workflows/ci.yml .github/actions/setup-uv)
           detect() {
             local name=$1; shift
             if git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- "$@" "${shared[@]}"; then
@@ -2155,7 +2158,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2202,7 +2205,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2241,7 +2244,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2279,7 +2282,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2324,7 +2327,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2362,7 +2365,7 @@ jobs:
           GOBIN: ${{ github.workspace }}/.bin
           GOTOOLCHAIN: auto
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2392,7 +2395,7 @@ jobs:
       - name: Install bubblewrap and socat
         uses: ./.github/actions/install-subprocess-isolation-deps
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2450,7 +2453,7 @@ jobs:
           merge-multiple: true
           path: .coverage
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
           cache-suffix: dev
