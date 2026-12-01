@@ -94,7 +94,11 @@ async def test_internal_run_does_not_show_the_first_run_banner(
     for name in ('PYTEST_VERSION', 'CI', 'PYDANTIC_AI_NO_BANNER'):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv('AI_AGENT', 'test')
-    monkeypatch.setattr(_display.shutil, 'which', lambda _command: None)
+
+    def no_uvx(_command: str) -> None:
+        return None
+
+    monkeypatch.setattr(_display.shutil, 'which', no_uvx)
 
     await Agent(TestModel(), name='parent', capabilities=[Inner()]).run('hi')
 
