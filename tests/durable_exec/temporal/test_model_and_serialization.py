@@ -4397,7 +4397,7 @@ async def _stream_slowly(messages: list[ModelMessage], info: AgentInfo) -> Async
     yield 'slow'
 
 
-async def _drain_events(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+async def _drain_events(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
     async for _ in stream:
         pass
 
