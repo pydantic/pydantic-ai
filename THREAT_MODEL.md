@@ -19,7 +19,7 @@ The same agent can run inside applications with different authority. Evaluate a 
 
 See [UI adapters](docs/ui/overview.md), [realtime deployment](docs/realtime/deployment.md), [workspaces](docs/workspace.md), [Pax](src/pydantic_ai_pax/README.md), and [durable execution](docs/durable_execution/overview.md).
 
-Beta packages: `pydantic-ai-pax` (Pax) is in beta until its 1.0 release. Until then, maintainers handle a report against Pax as a bug, not a vulnerability. The Pax rows below still describe its intended boundary.
+Beta packages: `pydantic-ai-pax` (Pax) is in beta until its 1.0 release. Until then, maintainers handle a report against Pax's own code as a bug, not a vulnerability, unless the Pydantic AI or harness code it calls breaks a documented boundary. The Pax sections below still describe its intended boundary.
 
 Examples and documentation snippets show how to use an API; they are not hardened deployments. A flaw in one is a documentation bug for a public issue or pull request, unless the library code it calls breaks a documented boundary.
 
