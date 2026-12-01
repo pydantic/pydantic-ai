@@ -3173,7 +3173,8 @@ async def test_run_stream_tool_metadata_yields_data_chunks(serialized: bool):
             FileChunk(url='https://example.com/file.png', media_type='image/png'),
             # Protocol-control chunk — filtered out by iter_metadata_chunks
             ToolInputStartChunk(tool_call_id='call_x', tool_name='other'),
-            DataChunk(type='data-valid', data={'survived': True}),
+            # Non-default fields, so a rebuild that dropped one would change the output
+            DataChunk(type='data-valid', id='d1', data={'survived': True}, transient=True),
         ]
         if serialized:
             return ToolReturn(return_value='Data sent', metadata=[chunk.model_dump(mode='json') for chunk in metadata])
@@ -3211,7 +3212,7 @@ async def test_run_stream_tool_metadata_yields_data_chunks(serialized: bool):
                 'filename': 'doc.pdf',
             },
             {'type': 'file', 'url': 'https://example.com/file.png', 'mediaType': 'image/png'},
-            {'type': 'data-valid', 'data': {'survived': True}},
+            {'type': 'data-valid', 'id': 'd1', 'data': {'survived': True}, 'transient': True},
             {'type': 'finish-step'},
             {'type': 'start-step'},
             {'type': 'text-start', 'id': IsStr()},
