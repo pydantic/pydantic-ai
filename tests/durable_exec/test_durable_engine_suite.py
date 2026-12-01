@@ -500,7 +500,7 @@ async def test_the_model_fallback_case_falls_back_without_an_engine(tmp_path: Pa
     calls = CALLS['ModelFallback']
     model = conformance._scripted_model(calls.made)  # pyright: ignore[reportPrivateUsage]
     capabilities = [part for part in calls.build(tmp_path) if isinstance(part, AbstractCapability)]
-    result = await Agent(model, capabilities=capabilities).run(PROMPT)
+    result = await Agent(model, deps_type=type(None), capabilities=capabilities).run(PROMPT)
     assert result.output == ANSWER
     assert [message.model_name for message in result.all_messages() if isinstance(message, ModelResponse)] == [
         'conformance:fallback',
