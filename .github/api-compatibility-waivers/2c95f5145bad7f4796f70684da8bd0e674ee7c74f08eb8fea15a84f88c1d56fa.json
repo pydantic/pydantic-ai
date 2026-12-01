@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "Pax 0.x: changes `Settings.permissions` (`run.permissions`) default from `'full'` to `'auto'` (part of #14694). Existing saved `run.permissions` overrides are preserved; users who want unrestricted access run `/permissions full` once.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15753"
+}
