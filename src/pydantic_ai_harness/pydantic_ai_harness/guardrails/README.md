@@ -515,7 +515,7 @@ def no_ssn(part: StreamGuardrailPart) -> GuardrailResult:
 agent = Agent('openai:gpt-5.4', capabilities=[StreamGuardrail(guard=no_ssn)])
 ```
 
-A text or thinking part is complete at its end event, so its first chunk is delayed by the part's generation time plus the guard's latency. A tool call is complete only when the model response ends, since a provider can still stream its arguments after another part starts; it is then released as one start and one end event carrying the screened part.
+A text or thinking part is complete at its end event, so its first chunk is delayed by the part's generation time plus the guard's latency. A tool call is complete only when the model response ends, since a provider can still stream its arguments after another part starts; it is then released as one start and one end event carrying the screened part. A delta that arrives after its part was released is dropped, since the guard never saw it.
 
 The guard screens the event stream: `run_stream_events()`, the `event_stream_handler` argument to a run, `node.stream()` under `iter()`, and the UI adapters built on them. It does not screen:
 
