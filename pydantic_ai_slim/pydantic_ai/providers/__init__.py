@@ -245,10 +245,12 @@ class Provider(ABC, Generic[InterfaceClient]):
         if self._entered_count == 0:
             # No matching `__aenter__` - keep this a no-op so the provider can be re-entered cleanly.
             return
-        async with self._enter_lock:
-            self._entered_count -= 1
-            if self._entered_count == 0 and self._own_http_client is not None:
-                await self._own_http_client.aclose()
+        # Shielded so an exit inside a cancelled scope still releases its entry and closes the client.
+        with anyio.CancelScope(shield=True):
+            async with self._enter_lock:
+                self._entered_count -= 1
+                if self._entered_count == 0 and self._own_http_client is not None:
+                    await self._own_http_client.aclose()
 
     def __repr__(self) -> str:
         return f'{self.__class__.__name__}(name={self.name}, base_url={self.base_url})'  # pragma: lax no cover
@@ -293,7 +295,7 @@ def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
             from .azure import AzureProvider
 
             return AzureProvider
-        case 'google' | 'google-decisions':
+        case 'google' | 'google-interactions' | 'google-decisions':
             from .google import GoogleProvider
 
             return GoogleProvider

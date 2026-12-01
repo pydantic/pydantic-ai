@@ -23,12 +23,13 @@ from pydantic_ai._output import build_retried_tool_return
 from pydantic_ai._run_context import RunContext, get_current_run_context
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.capabilities import AbstractCapability, Capability, NativeTool, ProcessHistory
+from pydantic_ai.capabilities import AbstractCapability, Capability, NativeTool, ProcessHistory, WrapModelRequestHandler
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import ConversationEntry, ConversationRecord, InMemoryConversationStore
 from pydantic_ai.durable_exec import JSON_CODEC
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
+    INTERRUPTED_TOOL_RETURN_CONTENT,
     AgentInstructionSource,
     AudioUrl,
     BinaryContent,
@@ -121,12 +122,21 @@ from .conftest import (
     IsSameStr,
     IsStr,
     conversation_view,
+    history_with_server_system_prompts,
     iter_message_parts,
     legacy_retry_prompt_part,
     message,
     message_part,
     server_history_agent,
     try_import,
+)
+from .rejected_response_utils import (
+    ANNOUNCEMENT,
+    ANSWER,
+    RetryAnnouncements,
+    always_announce,
+    announce_then_answer,
+    reject_announcements,
 )
 
 with try_import() as otel_sdk_installed:
@@ -138,7 +148,7 @@ with try_import() as starlette_import_successful:
     from starlette.requests import Request
     from starlette.responses import StreamingResponse
 
-    from pydantic_ai.ui import DEFAULT_ALLOWED_CONTENT_TYPES
+    from pydantic_ai.ui import DEFAULT_ALLOWED_CONTENT_TYPES, NativeEvent
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter, VercelAIEventStream
     from pydantic_ai.ui.vercel_ai._utils import (
         dump_provider_metadata,
@@ -3499,6 +3509,7 @@ async def test_run_stream_output_tool():
                 'toolCallId': 'search_1',
                 'toolName': 'final_result',
                 'input': {'query': 'Hello world'},
+                'providerMetadata': {'pydantic_ai': {'tool_kind': 'output'}},
             },
             {
                 'type': 'tool-output-available',
@@ -3911,30 +3922,29 @@ async def test_run_stream_error_closes_open_native_tool_call():
     )
 
 
+async def _stream_tool_call_until_usage_limit(
+    messages: list[ModelMessage], agent_info: AgentInfo
+) -> AsyncIterator[DeltaToolCalls | str]:
+    # A function tool call opens at index 0 and stays open (never gets a `PartEndEvent`)...
+    yield {0: DeltaToolCall(name='my_tool', json_args='{"query": "hi"}', tool_call_id='call_1')}
+    # ...while a second call at a new index carries enough tokens to trip the usage limit mid-stream, so the
+    # run errors before `call_1` is closed.
+    while True:  # unbounded loop so the aborted stream leaves no uncovered exit branch
+        yield {
+            1: DeltaToolCall(name='my_tool', json_args=' '.join(f'word{i}' for i in range(40)), tool_call_id='call_2')
+        }
+
+
 async def test_run_stream_error_closes_open_tool_call():
-    """A mid-stream `UsageLimitExceeded` while a tool call is streaming its args must emit `tool-input-available` before `error`.
+    """A mid-stream `UsageLimitExceeded` while a tool call is streaming its args must close the call before `error`.
 
     A `ToolCallPart` — the streamed form of both function and output tool calls — is tracked in neither the
     open text/thinking slot nor `_pending_tool_calls` (which only holds already-dispatched calls), so without
     an explicit close the AI SDK v6 client aborts at the `error` chunk leaving the call stuck in an
-    input-streaming state.
+    input-streaming state. The run discarded the call, so on v6 it's closed with `tool-input-error`:
+    `tool-input-available` would have the client run it through `onToolCall`.
     """
-
-    async def stream_tool_call(
-        messages: list[ModelMessage], agent_info: AgentInfo
-    ) -> AsyncIterator[DeltaToolCalls | str]:
-        # A function tool call opens at index 0 and stays open (never gets a `PartEndEvent`)...
-        yield {0: DeltaToolCall(name='my_tool', json_args='{"query": "hi"}', tool_call_id='call_1')}
-        # ...while a second call at a new index carries enough tokens to trip the usage limit mid-stream, so the
-        # run errors before `call_1` is closed.
-        while True:  # unbounded loop so the aborted stream leaves no uncovered exit branch
-            yield {
-                1: DeltaToolCall(
-                    name='my_tool', json_args=' '.join(f'word{i}' for i in range(40)), tool_call_id='call_2'
-                )
-            }
-
-    agent = Agent(model=FunctionModel(stream_function=stream_tool_call))
+    agent = Agent(model=FunctionModel(stream_function=_stream_tool_call_until_usage_limit))
 
     request = SubmitMessage(
         id='foo',
@@ -3946,24 +3956,480 @@ async def test_run_stream_error_closes_open_tool_call():
         async for event in adapter.encode_stream(adapter.run_stream(usage_limits=UsageLimits(output_tokens_limit=10)))
     ]
 
-    event_types = [e if isinstance(e, str) else e['type'] for e in events]
-    # `tool-input-available` must land immediately before `error`; anything after `error` is dropped by the client.
-    assert event_types[event_types.index('error') - 1] == 'tool-input-available'
-    # ...and it must carry the same `toolCallId` as its `tool-input-start`, or the client can't mark the call done.
-    tool_start = next(e for e in events if not isinstance(e, str) and e['type'] == 'tool-input-start')
-    tool_available = next(e for e in events if not isinstance(e, str) and e['type'] == 'tool-input-available')
-    assert tool_available['toolCallId'] == tool_start['toolCallId']
-    assert event_types == snapshot(
+    # The call must be closed immediately before `error`; anything after `error` is dropped by the client.
+    assert events == snapshot(
         [
-            'start',
-            'start-step',
-            'tool-input-start',
-            'tool-input-delta',
-            'tool-input-available',
-            'error',
-            'finish-step',
-            'finish',
+            {'type': 'start'},
+            {'type': 'start-step'},
+            {'type': 'tool-input-start', 'toolCallId': 'call_1', 'toolName': 'my_tool'},
+            {'type': 'tool-input-delta', 'toolCallId': 'call_1', 'inputTextDelta': '{"query": "hi"}'},
+            {
+                'type': 'tool-input-error',
+                'toolCallId': 'call_1',
+                'toolName': 'my_tool',
+                'input': {'query': 'hi'},
+                'errorText': 'Tool execution was interrupted by an error.',
+            },
+            {
+                'type': 'error',
+                'errorText': 'Exceeded the output_tokens_limit of 10 (output_tokens=44). Consider raising the limit, or see the docs on usage limits for budget-aware patterns: https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits',
+            },
+            {'type': 'finish-step'},
+            {'type': 'finish', 'finishReason': 'error'},
             '[DONE]',
+        ]
+    )
+
+
+async def _error_while_streaming(*parts: ToolCallPart) -> AsyncIterator[PartStartEvent]:
+    """Start each part at its own index, then raise as a model provider error does mid-stream."""
+    for index, part in enumerate(parts):
+        yield PartStartEvent(index=index, part=part)
+    raise RuntimeError('The model provider is down.')
+
+
+async def _error_closeout_events(*parts: ToolCallPart) -> list[Any]:
+    event_stream = VercelAIEventStream[None, Any](sdk_version=6)
+    return [
+        json.loads(event.removeprefix('data: '))
+        async for event in event_stream.encode_stream(event_stream.transform_stream(_error_while_streaming(*parts)))
+        if '[DONE]' not in event
+    ]
+
+
+async def test_run_stream_error_closeout_of_redacted_call_warns_a_client_holding_the_history():
+    """The `tool-input-error` closeout that sends a `'redacted'` call's placeholder warns, as the base closeout does.
+
+    A unit test of the stream: `ui_visibility` is set by a capability, not by a model, and no recording errors
+    mid-stream, so the events are built by hand.
+    """
+    part = ToolCallPart('lookup_order', {'order_id': 'o_1'}, tool_call_id='call_1', ui_visibility='redacted')
+    event_stream = VercelAIEventStream[None, Any](sdk_version=6)
+    # As an adapter run with client-held history sets it.
+    event_stream._warns_on_hidden_tools = True  # pyright: ignore[reportPrivateUsage]
+
+    with pytest.warns(UserWarning, match="`manage_message_history='server'`") as record:
+        [_ async for _ in event_stream.encode_stream(event_stream.transform_stream(_error_while_streaming(part)))]
+    assert len(record) == 1
+
+
+async def test_run_stream_error_closeout_of_redacted_call_sends_the_placeholder():
+    """A `'redacted'` call cut off by a run error is closed with `tool-input-error`, and the placeholder as its error text.
+
+    A unit test of the stream: `ui_visibility` is set by a capability, not by a model, and no recording errors mid-stream,
+    so the events are built by hand.
+    """
+    part = ToolCallPart('lookup_order', {'order_id': 'o_1'}, tool_call_id='call_1', ui_visibility='redacted')
+
+    events = await _error_closeout_events(part)
+
+    assert [event for event in events if event['type'] == 'tool-input-error'] == snapshot(
+        [
+            {
+                'type': 'tool-input-error',
+                'toolCallId': 'call_1',
+                'toolName': 'lookup_order',
+                'input': {'order_id': 'o_1'},
+                'errorText': '[REDACTED]',
+            }
+        ]
+    )
+
+
+async def test_run_stream_error_closeout_skips_call_whose_id_a_private_call_reused():
+    """A `'private'` call that reuses a streaming call's `tool_call_id` takes over the id, so nothing closes the call.
+
+    A unit test of the stream: no model in the test suite repeats a `tool_call_id`, so the events are built by hand.
+    """
+    public = ToolCallPart('lookup_order', {'order_id': 'o_1'}, tool_call_id='dup')
+    private = ToolCallPart('lookup_margin', {}, tool_call_id='dup', ui_visibility='private')
+
+    events = await _error_closeout_events(public, private)
+
+    assert [event['type'] for event in events] == snapshot(
+        ['start', 'start-step', 'tool-input-start', 'tool-input-delta', 'error', 'finish-step', 'finish']
+    )
+    assert 'lookup_margin' not in json.dumps(events)
+
+
+async def test_run_stream_error_closes_open_tool_call_v5():
+    """AI SDK v5 has no `tool-input-error`, so an errored run still closes its streaming tool call with `tool-input-available`."""
+    agent = Agent(model=FunctionModel(stream_function=_stream_tool_call_until_usage_limit))
+
+    request = SubmitMessage(
+        id='foo',
+        messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='Hello')])],
+    )
+    adapter = VercelAIAdapter(agent, request, sdk_version=5)
+    events = [
+        '[DONE]' if '[DONE]' in event else json.loads(event.removeprefix('data: '))
+        async for event in adapter.encode_stream(adapter.run_stream(usage_limits=UsageLimits(output_tokens_limit=10)))
+    ]
+
+    assert events == snapshot(
+        [
+            {'type': 'start'},
+            {'type': 'start-step'},
+            {'type': 'tool-input-start', 'toolCallId': 'call_1', 'toolName': 'my_tool'},
+            {'type': 'tool-input-delta', 'toolCallId': 'call_1', 'inputTextDelta': '{"query": "hi"}'},
+            {'type': 'tool-input-available', 'toolCallId': 'call_1', 'toolName': 'my_tool', 'input': {'query': 'hi'}},
+            {
+                'type': 'error',
+                'errorText': 'Exceeded the output_tokens_limit of 10 (output_tokens=44). Consider raising the limit, or see the docs on usage limits for budget-aware patterns: https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits',
+            },
+            {'type': 'finish-step'},
+            {'type': 'finish', 'finishReason': 'error'},
+            '[DONE]',
+        ]
+    )
+
+
+async def test_run_stream_error_keeps_available_tool_call_closeout():
+    """A call already announced with `tool-input-available` keeps its `tool-output-error` closeout on v6 when the run errors."""
+    agent = Agent(model=TestModel())
+
+    @agent.tool_plain
+    async def tool(query: str) -> str:
+        raise ValueError('Unknown tool')
+
+    request = SubmitMessage(
+        id='foo',
+        messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='Hello')])],
+    )
+    adapter = VercelAIAdapter(agent, request, sdk_version=6)
+    events = [
+        '[DONE]' if '[DONE]' in event else json.loads(event.removeprefix('data: '))
+        async for event in adapter.encode_stream(adapter.run_stream())
+    ]
+
+    assert events == snapshot(
+        [
+            {'type': 'start'},
+            {'type': 'start-step'},
+            {'type': 'tool-input-start', 'toolCallId': 'pyd_ai_tool_call_id__tool', 'toolName': 'tool'},
+            {'type': 'tool-input-delta', 'toolCallId': 'pyd_ai_tool_call_id__tool', 'inputTextDelta': '{"query":"a"}'},
+            {
+                'type': 'tool-input-available',
+                'toolCallId': 'pyd_ai_tool_call_id__tool',
+                'toolName': 'tool',
+                'input': {'query': 'a'},
+            },
+            {
+                'type': 'tool-output-error',
+                'toolCallId': 'pyd_ai_tool_call_id__tool',
+                'errorText': 'Tool execution was interrupted by an error.',
+            },
+            {'type': 'error', 'errorText': 'Unknown tool'},
+            {'type': 'finish-step'},
+            {'type': 'finish', 'finishReason': 'error'},
+            '[DONE]',
+        ]
+    )
+
+
+def _agent_skipping_a_call_after_the_final_result() -> Agent[None, str]:
+    async def stream_function(messages: list[ModelMessage], agent_info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='final_result', json_args='{"response": "done"}', tool_call_id='output_call')}
+        yield {1: DeltaToolCall(name='my_tool', json_args='{"query": "hi"}', tool_call_id='skipped_call')}
+
+    agent = Agent(FunctionModel(stream_function=stream_function), output_type=ToolOutput(str), end_strategy='early')
+
+    @agent.tool_plain
+    def my_tool(query: str) -> str:
+        raise NotImplementedError  # never called: the run skips it
+
+    return agent
+
+
+async def test_run_stream_closes_call_skipped_after_final_result_with_input_error():
+    """A call skipped because the output tool already ended the run is closed with `tool-input-error` on v6.
+
+    `tool-input-available` would have the client run the skipped call through `onToolCall`.
+    """
+    request = SubmitMessage(
+        id='foo',
+        messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='Hello')])],
+    )
+    adapter = VercelAIAdapter(_agent_skipping_a_call_after_the_final_result(), request, sdk_version=6)
+    events = [
+        '[DONE]' if '[DONE]' in event else json.loads(event.removeprefix('data: '))
+        async for event in adapter.encode_stream(adapter.run_stream())
+    ]
+
+    assert events == snapshot(
+        [
+            {'type': 'start'},
+            {'type': 'start-step'},
+            {
+                'type': 'tool-input-start',
+                'toolCallId': 'output_call',
+                'toolName': 'final_result',
+                'providerMetadata': {'pydantic_ai': {'tool_kind': 'output'}},
+            },
+            {'type': 'tool-input-delta', 'toolCallId': 'output_call', 'inputTextDelta': '{"response": "done"}'},
+            {'type': 'tool-input-start', 'toolCallId': 'skipped_call', 'toolName': 'my_tool'},
+            {'type': 'tool-input-delta', 'toolCallId': 'skipped_call', 'inputTextDelta': '{"query": "hi"}'},
+            {
+                'type': 'tool-input-available',
+                'toolCallId': 'output_call',
+                'toolName': 'final_result',
+                'input': {'response': 'done'},
+                'providerMetadata': {'pydantic_ai': {'tool_kind': 'output'}},
+            },
+            {'type': 'tool-output-available', 'toolCallId': 'output_call', 'output': 'Final result processed.'},
+            {
+                'type': 'tool-input-error',
+                'toolCallId': 'skipped_call',
+                'toolName': 'my_tool',
+                'input': {'query': 'hi'},
+                'providerMetadata': {'pydantic_ai': {'outcome': 'success'}},
+                'errorText': 'Tool not executed - a final result was already processed.',
+            },
+            {
+                'type': 'message-metadata',
+                'messageMetadata': {'pydantic_ai': {'timestamp': IsStr()}},
+            },
+            {'type': 'finish-step'},
+            {'type': 'finish'},
+            '[DONE]',
+        ]
+    )
+
+
+async def test_run_stream_call_skipped_after_final_result_v5():
+    """AI SDK v5 has no `tool-input-error`, so a skipped call still gets `tool-input-available` and the stub output."""
+    request = SubmitMessage(
+        id='foo',
+        messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='Hello')])],
+    )
+    adapter = VercelAIAdapter(_agent_skipping_a_call_after_the_final_result(), request, sdk_version=5)
+    events = [
+        '[DONE]' if '[DONE]' in event else json.loads(event.removeprefix('data: '))
+        async for event in adapter.encode_stream(adapter.run_stream())
+    ]
+
+    assert events == snapshot(
+        [
+            {'type': 'start'},
+            {'type': 'start-step'},
+            {'type': 'tool-input-start', 'toolCallId': 'output_call', 'toolName': 'final_result'},
+            {'type': 'tool-input-delta', 'toolCallId': 'output_call', 'inputTextDelta': '{"response": "done"}'},
+            {'type': 'tool-input-start', 'toolCallId': 'skipped_call', 'toolName': 'my_tool'},
+            {'type': 'tool-input-delta', 'toolCallId': 'skipped_call', 'inputTextDelta': '{"query": "hi"}'},
+            {
+                'type': 'tool-input-available',
+                'toolCallId': 'output_call',
+                'toolName': 'final_result',
+                'input': {'response': 'done'},
+                'providerMetadata': {'pydantic_ai': {'tool_kind': 'output'}},
+            },
+            {'type': 'tool-output-available', 'toolCallId': 'output_call', 'output': 'Final result processed.'},
+            {
+                'type': 'tool-input-available',
+                'toolCallId': 'skipped_call',
+                'toolName': 'my_tool',
+                'input': {'query': 'hi'},
+            },
+            {
+                'type': 'tool-output-available',
+                'toolCallId': 'skipped_call',
+                'output': 'Tool not executed - a final result was already processed.',
+            },
+            {
+                'type': 'message-metadata',
+                'messageMetadata': {'pydantic_ai': {'timestamp': IsStr()}},
+            },
+            {'type': 'finish-step'},
+            {'type': 'finish'},
+            '[DONE]',
+        ]
+    )
+
+
+def _agent_skipping_a_second_output_call() -> Agent[None, str]:
+    async def stream_function(messages: list[ModelMessage], agent_info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='final_result', json_args='{"response": "done"}', tool_call_id='output_call')}
+        yield {1: DeltaToolCall(name='final_result', json_args='{"response": "again"}', tool_call_id='skipped_output')}
+
+    return Agent(FunctionModel(stream_function=stream_function), output_type=ToolOutput(str), end_strategy='early')
+
+
+async def test_run_stream_closes_output_call_skipped_after_final_result_with_input_error():
+    """A second output tool call skipped after the final result is closed with `tool-input-error` on v6."""
+    request = SubmitMessage(
+        id='foo',
+        messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='Hello')])],
+    )
+    adapter = VercelAIAdapter(_agent_skipping_a_second_output_call(), request, sdk_version=6)
+    events = [
+        '[DONE]' if '[DONE]' in event else json.loads(event.removeprefix('data: '))
+        async for event in adapter.encode_stream(adapter.run_stream())
+    ]
+
+    assert [e for e in events if not isinstance(e, str) and e.get('toolCallId') == 'skipped_output'] == snapshot(
+        [
+            {
+                'type': 'tool-input-start',
+                'toolCallId': 'skipped_output',
+                'toolName': 'final_result',
+                'providerMetadata': {'pydantic_ai': {'tool_kind': 'output'}},
+            },
+            {'type': 'tool-input-delta', 'toolCallId': 'skipped_output', 'inputTextDelta': '{"response": "again"}'},
+            {
+                'type': 'tool-input-error',
+                'toolCallId': 'skipped_output',
+                'toolName': 'final_result',
+                'input': {'response': 'again'},
+                'providerMetadata': {'pydantic_ai': {'tool_kind': 'output', 'outcome': 'success'}},
+                'errorText': 'Output tool not used - a final result was already processed.',
+            },
+        ]
+    )
+
+
+async def test_run_stream_output_call_skipped_after_final_result_v5():
+    """On AI SDK v5 a second output tool call skipped after the final result keeps `tool-input-available` and the stub output."""
+    request = SubmitMessage(
+        id='foo',
+        messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='Hello')])],
+    )
+    adapter = VercelAIAdapter(_agent_skipping_a_second_output_call(), request, sdk_version=5)
+    events = [
+        '[DONE]' if '[DONE]' in event else json.loads(event.removeprefix('data: '))
+        async for event in adapter.encode_stream(adapter.run_stream())
+    ]
+
+    assert [e for e in events if not isinstance(e, str) and e.get('toolCallId') == 'skipped_output'] == snapshot(
+        [
+            {'type': 'tool-input-start', 'toolCallId': 'skipped_output', 'toolName': 'final_result'},
+            {'type': 'tool-input-delta', 'toolCallId': 'skipped_output', 'inputTextDelta': '{"response": "again"}'},
+            {
+                'type': 'tool-input-available',
+                'toolCallId': 'skipped_output',
+                'toolName': 'final_result',
+                'input': {'response': 'again'},
+                'providerMetadata': {'pydantic_ai': {'tool_kind': 'output'}},
+            },
+            {
+                'type': 'tool-output-available',
+                'toolCallId': 'skipped_output',
+                'output': 'Output tool not used - a final result was already processed.',
+            },
+        ]
+    )
+
+
+async def _encode_restarted_part(events: AsyncIterator[NativeEvent]) -> list[dict[str, Any]]:
+    event_stream = VercelAIEventStream[None, str]()
+    return [
+        json.loads(event.removeprefix('data: '))
+        async for event in event_stream.encode_stream(event_stream.transform_stream(events))
+        if '[DONE]' not in event
+    ]
+
+
+async def test_restarted_part_ends_open_text():
+    """A republished `PartStartEvent` emits `text-end` for the open text part before the new `text-start`. #11734
+
+    A retried durable activity republishes the model events it already published, so the client sees the first
+    attempt's partial part as its own, ended part, followed by the retry's full part.
+    """
+
+    async def event_generator():
+        yield PartStartEvent(index=0, part=TextPart(content='Hel'))
+        yield PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='lo'))
+        yield PartStartEvent(index=0, part=TextPart(content='Hel'))
+        yield PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='lo, world'))
+        yield PartEndEvent(index=0, part=TextPart(content='Hello, world'))
+
+    chunks = await _encode_restarted_part(event_generator())
+
+    assert chunks == snapshot(
+        [
+            {'type': 'start'},
+            {'type': 'start-step'},
+            {'type': 'text-start', 'id': (first_id := IsSameStr())},
+            {'type': 'text-delta', 'delta': 'Hel', 'id': first_id},
+            {'type': 'text-delta', 'delta': 'lo', 'id': first_id},
+            {'type': 'text-end', 'id': first_id},
+            {'type': 'text-start', 'id': (second_id := IsSameStr())},
+            {'type': 'text-delta', 'delta': 'Hel', 'id': second_id},
+            {'type': 'text-delta', 'delta': 'lo, world', 'id': second_id},
+            {'type': 'text-end', 'id': second_id},
+            {'type': 'finish-step'},
+            {'type': 'finish'},
+        ]
+    )
+    assert len({c['id'] for c in chunks if 'id' in c}) == 2
+
+
+async def test_restarted_part_ends_open_thinking():
+    """A republished `PartStartEvent` emits `reasoning-end` for the open thinking part before the new one. #11734"""
+
+    async def event_generator():
+        yield PartStartEvent(index=0, part=ThinkingPart(content='Hel'))
+        yield PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='lo'))
+        yield PartStartEvent(index=0, part=ThinkingPart(content='Hel'))
+        yield PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='lo, world'))
+        yield PartEndEvent(index=0, part=ThinkingPart(content='Hello, world'))
+
+    chunks = await _encode_restarted_part(event_generator())
+
+    assert chunks == snapshot(
+        [
+            {'type': 'start'},
+            {'type': 'start-step'},
+            {'type': 'reasoning-start', 'id': (first_id := IsSameStr())},
+            {'type': 'reasoning-delta', 'id': first_id, 'delta': 'Hel'},
+            {'type': 'reasoning-delta', 'id': first_id, 'delta': 'lo'},
+            {'type': 'reasoning-end', 'id': first_id},
+            {'type': 'reasoning-start', 'id': (second_id := IsSameStr())},
+            {'type': 'reasoning-delta', 'id': second_id, 'delta': 'Hel'},
+            {'type': 'reasoning-delta', 'id': second_id, 'delta': 'lo, world'},
+            {'type': 'reasoning-end', 'id': second_id},
+            {'type': 'finish-step'},
+            {'type': 'finish'},
+        ]
+    )
+    assert len({c['id'] for c in chunks if 'id' in c}) == 2
+
+
+async def test_restarted_part_ends_open_tool_call():
+    """A republished `PartStartEvent` for a tool call restarts its input stream. #11734"""
+
+    def call_part(args: str) -> ToolCallPart:
+        return ToolCallPart(tool_name='get_time', args=args, tool_call_id='call_0')
+
+    async def event_generator():
+        yield PartStartEvent(index=0, part=call_part('{"tz": '))
+        yield PartDeltaEvent(index=0, delta=ToolCallPartDelta(tool_call_id='call_0', args_delta='"U'))
+        yield PartStartEvent(index=0, part=call_part('{"tz": '))
+        yield PartDeltaEvent(index=0, delta=ToolCallPartDelta(tool_call_id='call_0', args_delta='"UTC"}'))
+        yield PartEndEvent(index=0, part=call_part('{"tz": "UTC"}'))
+        yield FunctionToolCallEvent(part=call_part('{"tz": "UTC"}'), args_valid=True)
+        yield FunctionToolResultEvent(part=ToolReturnPart(tool_name='get_time', tool_call_id='call_0', content='12:00'))
+
+    chunks = await _encode_restarted_part(event_generator())
+
+    assert chunks == snapshot(
+        [
+            {'type': 'start'},
+            {'type': 'start-step'},
+            {'type': 'tool-input-start', 'toolCallId': 'call_0', 'toolName': 'get_time'},
+            {'type': 'tool-input-delta', 'toolCallId': 'call_0', 'inputTextDelta': '{"tz": '},
+            {'type': 'tool-input-delta', 'toolCallId': 'call_0', 'inputTextDelta': '"U'},
+            {'type': 'tool-input-start', 'toolCallId': 'call_0', 'toolName': 'get_time'},
+            {'type': 'tool-input-delta', 'toolCallId': 'call_0', 'inputTextDelta': '{"tz": '},
+            {'type': 'tool-input-delta', 'toolCallId': 'call_0', 'inputTextDelta': '"UTC"}'},
+            {
+                'type': 'tool-input-available',
+                'toolCallId': 'call_0',
+                'toolName': 'get_time',
+                'input': {'tz': 'UTC'},
+            },
+            {'type': 'tool-output-available', 'toolCallId': 'call_0', 'output': '12:00'},
+            {'type': 'finish-step'},
+            {'type': 'finish'},
         ]
     )
 
@@ -4057,6 +4523,7 @@ async def test_run_stream_skipped_tool_returns():
                 'toolCallId': 'call-output',
                 'toolName': 'final_result',
                 'input': {'value': 'done'},
+                'providerMetadata': {'pydantic_ai': {'tool_kind': 'output'}},
             },
             {'type': 'tool-output-available', 'toolCallId': 'call-output', 'output': 'Final result processed.'},
             {
@@ -5015,6 +5482,45 @@ async def test_adapter_dispatch_request():
     )
 
 
+@pytest.mark.parametrize(('field', 'value'), [('identifier', {'x': 1}), ('vendor_metadata', 'x')])
+async def test_adapter_dispatch_request_returns_422_for_malformed_uploaded_file(field: str, value: object):
+    """A client's uploaded file field that fails validation when its messages load is answered with 422."""
+    agent = Agent(model=TestModel())
+    request = SubmitMessage(
+        id='foo',
+        messages=[
+            UIMessage(
+                id='bar',
+                role='user',
+                parts=[
+                    FileUIPart(
+                        media_type='image/png',
+                        url='file-1',
+                        provider_metadata={
+                            'pydantic_ai': {'file_id': 'file-1', 'provider_name': 'openai', field: value}
+                        },
+                    ),
+                    TextUIPart(text='hi'),
+                ],
+            ),
+        ],
+    )
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': request.model_dump_json().encode('utf-8')}
+
+    starlette_request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+
+    response = await VercelAIAdapter.dispatch_request(starlette_request, agent=agent, allow_uploaded_files=True)
+
+    assert response.status_code == 422
+    assert response.media_type == 'application/json'
+    assert [error['loc'] for error in json.loads(bytes(response.body))] == [[field]]
+
+
 async def test_adapter_dispatch_request_cancellation_token():
     token = CancellationToken()
     token.cancel()
@@ -5902,6 +6408,7 @@ async def test_adapter_dump_messages_with_tools():
                         'provider_executed': False,
                         'output': {'results': ['result1', 'result2']},
                         'call_provider_metadata': None,
+                        'result_provider_metadata': None,
                         'preliminary': None,
                         'approval': None,
                     },
@@ -6608,6 +7115,7 @@ async def test_adapter_dump_messages_with_tool_metadata_single_chunk(json_round_
                         'provider_executed': False,
                         'output': 'Data sent',
                         'call_provider_metadata': None,
+                        'result_provider_metadata': None,
                         'preliminary': None,
                         'approval': None,
                     },
@@ -6682,6 +7190,7 @@ async def test_adapter_dump_messages_with_tool_metadata_multiple_chunks():
                         'provider_executed': False,
                         'output': 'Events sent',
                         'call_provider_metadata': None,
+                        'result_provider_metadata': None,
                         'preliminary': None,
                         'approval': None,
                     },
@@ -6772,6 +7281,7 @@ async def test_adapter_dump_messages_with_tool_metadata_data_chunks():
                         'provider_executed': False,
                         'output': 'Data sent',
                         'call_provider_metadata': None,
+                        'result_provider_metadata': None,
                         'preliminary': None,
                         'approval': None,
                     },
@@ -6940,6 +7450,7 @@ async def test_adapter_dump_messages_with_builtin_tools():
                                 },
                             }
                         },
+                        'result_provider_metadata': None,
                         'preliminary': None,
                         'approval': None,
                     }
@@ -7186,6 +7697,7 @@ async def test_adapter_dump_messages_with_retry():
                         'provider_executed': False,
                         'error_text': 'Tool failed with error',
                         'call_provider_metadata': {'pydantic_ai': {'outcome': 'retried'}},
+                        'result_provider_metadata': None,
                         'approval': None,
                     }
                 ],
@@ -7445,6 +7957,7 @@ async def test_adapter_dump_messages_text_with_interruption():
                                 'return_meta': {'provider_name': 'test'},
                             }
                         },
+                        'result_provider_metadata': None,
                         'preliminary': None,
                         'approval': None,
                     },
@@ -9369,6 +9882,7 @@ async def test_adapter_tool_call_part_with_provider_metadata():
                                 'provider_details': {'index': 0, 'type': 'function'},
                             }
                         },
+                        'result_provider_metadata': None,
                         'preliminary': None,
                         'approval': None,
                     }
@@ -9671,6 +10185,72 @@ async def test_adapter_load_filepart_ignores_non_dict_vendor_metadata():
     assert reloaded_part.content.vendor_metadata is None
 
 
+def test_load_ignores_non_dict_provider_details():
+    """A client can send anything as `provider_details`, and models read it as a dict, so a non-dict is dropped.
+
+    https://github.com/pydantic/pydantic-ai/issues/12885
+    """
+    forged: dict[str, Any] = {'pydantic_ai': {'provider_name': 'openai', 'provider_details': 'not-a-dict'}}
+    native_forged: dict[str, Any] = {
+        'pydantic_ai': {
+            'provider_name': 'openai',
+            'provider_details': 'not-a-dict',
+            'call_meta': {'provider_details': 'not-a-dict'},
+            'return_meta': {'provider_details': 'not-a-dict'},
+        }
+    }
+    ui_messages = [
+        UIMessage(
+            id='assistant-1',
+            role='assistant',
+            parts=[
+                ReasoningUIPart(text='Thinking', provider_metadata=forged),
+                FileUIPart(url='data:image/png;base64,iVBORw0K', media_type='image/png', provider_metadata=forged),
+                ToolOutputAvailablePart(
+                    type='tool-get_weather',
+                    tool_call_id='call-1',
+                    input={},
+                    output='Sunny',
+                    call_provider_metadata=forged,
+                ),
+                ToolOutputAvailablePart(
+                    type='tool-web_search',
+                    tool_call_id='call-2',
+                    input={},
+                    output='Results',
+                    provider_executed=True,
+                    call_provider_metadata=native_forged,
+                ),
+                # A non-dict `call_meta`/`return_meta` value falls back to the valid top-level one.
+                ToolOutputAvailablePart(
+                    type='tool-web_search',
+                    tool_call_id='call-3',
+                    input={},
+                    output='Results',
+                    provider_executed=True,
+                    call_provider_metadata={
+                        'pydantic_ai': {**native_forged['pydantic_ai'], 'provider_details': {'status': 'completed'}}
+                    },
+                ),
+            ],
+        )
+    ]
+
+    response = VercelAIAdapter.load_messages(ui_messages)[0]
+    assert isinstance(response, ModelResponse)
+    assert [(type(part).__name__, part.provider_details) for part in response.parts] == snapshot(
+        [
+            ('ThinkingPart', None),
+            ('FilePart', None),
+            ('ToolCallPart', None),
+            ('NativeToolCallPart', None),
+            ('NativeToolReturnPart', None),
+            ('NativeToolCallPart', {'status': 'completed'}),
+            ('NativeToolReturnPart', {'status': 'completed'}),
+        ]
+    )
+
+
 async def test_adapter_builtin_tool_part_with_provider_metadata():
     """Test NativeToolCallPart with id, provider_name, provider_details and roundtrips."""
     # Use JSON string for content since that's what load_messages produces
@@ -9734,6 +10314,7 @@ async def test_adapter_builtin_tool_part_with_provider_metadata():
                                 },
                             }
                         },
+                        'result_provider_metadata': None,
                         'preliminary': None,
                         'approval': None,
                     }
@@ -9812,6 +10393,7 @@ async def test_adapter_builtin_tool_error_part_with_provider_metadata():
                                 },
                             }
                         },
+                        'result_provider_metadata': None,
                         'approval': None,
                     }
                 ],
@@ -10071,6 +10653,7 @@ async def test_adapter_dump_messages_tool_error_with_provider_metadata():
                                 'outcome': 'retried',
                             }
                         },
+                        'result_provider_metadata': None,
                         'approval': None,
                     }
                 ],
@@ -10511,7 +11094,7 @@ async def test_event_stream_output_tool_input_error_with_status_return_part():
                 'toolCallId': 'out_skipped',
                 'toolName': 'final_result',
                 'input': {'value': 'bad'},
-                'providerMetadata': {'pydantic_ai': {'id': 'output_tool_id'}},
+                'providerMetadata': {'pydantic_ai': {'id': 'output_tool_id', 'outcome': 'success'}},
                 'errorText': 'Output tool not used - output failed validation.',
             },
             {'type': 'finish-step'},
@@ -10521,34 +11104,60 @@ async def test_event_stream_output_tool_input_error_with_status_return_part():
     )
 
 
-async def test_event_stream_tool_call_end_backfills_input_available_when_call_event_skipped():
+async def _output_tool_interrupted_before_call_event(outcome: Literal['failed', 'interrupted'] = 'failed'):
+    part = ToolCallPart(
+        tool_name='final_result',
+        tool_call_id='out_interrupted',
+        args={'value': 'x'},
+        id='output_tool_id',
+    )
+    yield PartStartEvent(index=0, part=part)
+    yield PartEndEvent(index=0, part=part)
+    # Note: no `OutputToolCallEvent` — the agent graph would normally yield one,
+    # but `UnexpectedModelBehavior` raised before validation runs short-circuits it.
+    # The base class then synthesizes an error result for the pending call.
+    # The content the base class gives each synthetic closeout: a cancelled run's call was interrupted.
+    content = (
+        INTERRUPTED_TOOL_RETURN_CONTENT if outcome == 'interrupted' else 'Tool execution was interrupted by an error.'
+    )
+    yield OutputToolResultEvent(
+        ToolReturnPart(tool_name='final_result', content=content, tool_call_id='out_interrupted', outcome=outcome)
+    )
+
+
+EXPECTED_DISCARDED_CALL_INPUT_ERROR: dict[str, Any] = {
+    'failed': snapshot(
+        {
+            'type': 'tool-input-error',
+            'toolCallId': 'out_interrupted',
+            'toolName': 'final_result',
+            'input': {'value': 'x'},
+            'providerMetadata': {'pydantic_ai': {'id': 'output_tool_id'}},
+            'errorText': 'Tool execution was interrupted by an error.',
+        }
+    ),
+    'interrupted': snapshot(
+        {
+            'type': 'tool-input-error',
+            'toolCallId': 'out_interrupted',
+            'toolName': 'final_result',
+            'input': {'value': 'x'},
+            'providerMetadata': {'pydantic_ai': {'id': 'output_tool_id', 'outcome': 'interrupted'}},
+            'errorText': 'The tool call was interrupted before a result was produced.',
+        }
+    ),
+}
+
+
+@pytest.mark.parametrize('outcome', ['failed', 'interrupted'])
+async def test_event_stream_tool_call_end_closes_discarded_call_with_input_error(
+    outcome: Literal['failed', 'interrupted'],
+):
     """If the agent raises before yielding the tool call event (e.g. output-tool
     `UnexpectedModelBehavior` with no `final_result`), the base class synthesizes a
-    failed `ToolReturnPart` for the pending call. The adapter must backfill
-    `tool-input-available` from the part stashed at `handle_tool_call_end` before
-    emitting `tool-output-error`, so the chunk lifecycle stays complete."""
-
-    async def event_generator():
-        part = ToolCallPart(
-            tool_name='final_result',
-            tool_call_id='out_interrupted',
-            args={'value': 'x'},
-            id='output_tool_id',
-        )
-        yield PartStartEvent(index=0, part=part)
-        yield PartEndEvent(index=0, part=part)
-        # Note: no `OutputToolCallEvent` — the agent graph would normally yield one,
-        # but `UnexpectedModelBehavior` raised before validation runs short-circuits it.
-        # The base class then synthesizes an error result for the pending call.
-        yield OutputToolResultEvent(
-            ToolReturnPart(
-                tool_name='final_result',
-                content='Tool execution was interrupted by an error.',
-                tool_call_id='out_interrupted',
-                outcome='failed',
-            )
-        )
-
+    failed `ToolReturnPart` for the pending call (`'interrupted'` for a cancelled run). On v6 the adapter closes the call with
+    `tool-input-error` rather than backfilling `tool-input-available`, which would have
+    the client run the discarded call through `onToolCall`."""
     request = SubmitMessage(
         id='foo',
         messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='Test')])],
@@ -10556,11 +11165,14 @@ async def test_event_stream_tool_call_end_backfills_input_available_when_call_ev
     event_stream = VercelAIEventStream(run_input=request, sdk_version=6)
     events = [
         '[DONE]' if '[DONE]' in event else json.loads(event.removeprefix('data: '))
-        async for event in event_stream.encode_stream(event_stream.transform_stream(event_generator()))
+        async for event in event_stream.encode_stream(
+            event_stream.transform_stream(_output_tool_interrupted_before_call_event(outcome))
+        )
     ]
 
-    # The backfilled `tool-input-available` carries the raw args and provider metadata
-    # from the stashed `ToolCallPart`, so the frontend never sees an unannounced input.
+    # The `tool-input-error` carries the raw args and provider metadata from the
+    # stashed `ToolCallPart`, so the frontend still sees the call's input. An
+    # `'interrupted'` outcome rides along as a claim, as `output-error` reloads as `'failed'`.
     assert events == snapshot(
         [
             {'type': 'start'},
@@ -10571,6 +11183,35 @@ async def test_event_stream_tool_call_end_backfills_input_available_when_call_ev
                 'toolName': 'final_result',
                 'providerMetadata': {'pydantic_ai': {'id': 'output_tool_id'}},
             },
+            {'type': 'tool-input-delta', 'toolCallId': 'out_interrupted', 'inputTextDelta': '{"value":"x"}'},
+            EXPECTED_DISCARDED_CALL_INPUT_ERROR[outcome],
+            {'type': 'finish-step'},
+            {'type': 'finish'},
+            '[DONE]',
+        ]
+    )
+
+
+async def test_event_stream_tool_call_end_backfills_input_available_when_call_event_skipped_v5():
+    """AI SDK v5 has no `tool-input-error`, so the discarded call's `tool-input-available` is
+    backfilled before `tool-output-error` to keep the chunk lifecycle complete."""
+    request = SubmitMessage(
+        id='foo',
+        messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='Test')])],
+    )
+    event_stream = VercelAIEventStream(run_input=request, sdk_version=5)
+    events = [
+        '[DONE]' if '[DONE]' in event else json.loads(event.removeprefix('data: '))
+        async for event in event_stream.encode_stream(
+            event_stream.transform_stream(_output_tool_interrupted_before_call_event())
+        )
+    ]
+
+    assert events == snapshot(
+        [
+            {'type': 'start'},
+            {'type': 'start-step'},
+            {'type': 'tool-input-start', 'toolCallId': 'out_interrupted', 'toolName': 'final_result'},
             {'type': 'tool-input-delta', 'toolCallId': 'out_interrupted', 'inputTextDelta': '{"value":"x"}'},
             {
                 'type': 'tool-input-available',
@@ -11056,6 +11697,7 @@ async def test_adapter_dump_messages_tool_return_error():
                 'error_text': 'Something went wrong',
                 'provider_executed': False,
                 'call_provider_metadata': None,
+                'result_provider_metadata': None,
                 'approval': None,
             }
         ]
@@ -11102,6 +11744,7 @@ async def test_adapter_dump_messages_builtin_tool_error_backward_compat():
                 'error_text': 'Rate limit exceeded',
                 'provider_executed': True,
                 'call_provider_metadata': None,
+                'result_provider_metadata': None,
                 'approval': None,
             }
         ]
@@ -11190,6 +11833,7 @@ async def test_adapter_dump_messages_tool_return_interrupted_is_neutral():
                 'output': 'The tool call was interrupted before a result was produced.',
                 'provider_executed': False,
                 'call_provider_metadata': {'pydantic_ai': {'outcome': 'interrupted'}},
+                'result_provider_metadata': None,
                 'preliminary': None,
                 'approval': None,
             }
@@ -14222,6 +14866,64 @@ async def test_server_message_history_follow_up(client_sends: str):
     assert conversation_view(stored) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: and now?', 'text: ok'])
 
 
+@pytest.mark.parametrize('held', ['message_history', 'server message_history', 'conversation_store'])
+async def test_server_system_prompt_keeps_trusted_history_system_prompts(held: str):
+    """`manage_system_prompt='server'` replaces only the stale prompt opening the trusted history (#13768).
+
+    The server's other system prompts reach the model, and the client's is still stripped.
+    """
+    agent, requests, _ = server_history_agent(system_prompt='Server prompt')
+    stored = history_with_server_system_prompts()
+    client_prompt = UIMessage(id='s1', role='system', parts=[TextUIPart(text='Client prompt')])
+    run_input = SubmitMessage(id='chat', messages=[client_prompt, _AND_NOW])
+    message_history: list[ModelMessage] | None = stored
+    if held == 'conversation_store':
+        store = InMemoryConversationStore()
+        await store.save(Conversation(messages=stored, conversation_id='chat'))
+        adapter = VercelAIAdapter(agent, run_input, conversation_store=store)
+        message_history = None
+    elif held == 'server message_history':
+        adapter = VercelAIAdapter(agent, run_input, manage_message_history='server')
+    else:
+        adapter = VercelAIAdapter(agent, run_input)
+    results: list[AgentRunResult[Any]] = []
+
+    with pytest.warns(UserWarning, match='Parts carrying the system voice were stripped'):
+        async for _ in adapter.run_stream(message_history=message_history, on_complete=results.append):
+            pass
+
+    [result] = results
+    assert conversation_view(requests[-1]) == snapshot(
+        [
+            'system-prompt: Server prompt',
+            'user-prompt: where am I?',
+            'call loc-1',
+            'return loc-1: Paris',
+            'user-prompt: <system>Enqueued in an earlier run</system>',
+            'text: ok',
+            'user-prompt: <system>Server context</system>',
+            'user-prompt: hi',
+            'text: ok',
+            'user-prompt: and now?',
+        ]
+    )
+    assert conversation_view(result.all_messages()) == snapshot(
+        [
+            'system-prompt: Server prompt',
+            'user-prompt: where am I?',
+            'call loc-1',
+            'return loc-1: Paris',
+            'system-prompt: Enqueued in an earlier run',
+            'text: ok',
+            'system-prompt: Server context',
+            'user-prompt: hi',
+            'text: ok',
+            'user-prompt: and now?',
+            'text: ok',
+        ]
+    )
+
+
 @pytest.mark.skipif(not starlette_import_successful, reason='Starlette is not installed')
 async def test_server_message_history_stale_regenerate_is_an_error_event():
     """A regenerate of a message the server doesn't have, as a retry after a failed run, reaches `useChat` as an error.
@@ -14635,6 +15337,8 @@ async def _answer_ok(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIte
 @pytest.mark.parametrize(
     ('prompt', 'trim', 'efforts', 'added'),
     [
+        # The system prompt the UI adapter reinjects goes on the trimmed history's first request, a copy of the turn
+        # that only adds to it, so the turn is stored as the history holds it, with the system prompt.
         pytest.param('system_prompt', True, [None, None, None], SystemPromptPart, id='trimmed'),
         pytest.param('instructions', True, ['low', 'low', 'low'], ModelSettingsDeltaPart, id='trimmed-effort'),
         pytest.param('system_prompt', False, ['low', 'low', 'high'], ModelSettingsDeltaPart, id='effort-change'),
@@ -14680,6 +15384,9 @@ async def test_conversation_store_appends_a_turn_the_run_adds_parts_to(
     last_turn = conversation.messages[-2]
     assert isinstance(last_turn, ModelRequest)
     assert any(isinstance(part, added) for part in last_turn.parts) if added else len(last_turn.parts) == 1
+    head = conversation.messages[0]
+    assert isinstance(head, ModelRequest)
+    assert isinstance(head.parts[0], SystemPromptPart) == (prompt == 'system_prompt')
 
 
 @pytest.mark.parametrize(
@@ -15264,6 +15971,189 @@ async def test_dispatch_request_forwards_manage_message_history():
     assert conversation_view(requests[-1]) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: and now?'])
 
 
+async def test_rejected_response_streams_in_a_step_of_its_own():
+    """A rejected response's step ends with a `data-model-response-rejected` part, and the retry gets a new step.
+
+    So a frontend can set the rejected text apart from the answer instead of showing both as one reply.
+    """
+    agent = Agent(FunctionModel(stream_function=announce_then_answer))
+    agent.output_validator(reject_announcements)
+
+    request = SubmitMessage(id='foo', messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='go')])])
+    adapter = VercelAIAdapter(agent, request)
+    events: list[dict[str, Any]] = [
+        json.loads(event.removeprefix('data: '))
+        async for event in adapter.encode_stream(adapter.run_stream())
+        if '[DONE]' not in event
+    ]
+
+    assert events == snapshot(
+        [
+            {'type': 'start'},
+            {'type': 'start-step'},
+            {'type': 'text-start', 'id': (rejected_id := IsSameStr())},
+            {'type': 'text-delta', 'delta': ANNOUNCEMENT, 'id': rejected_id},
+            {'type': 'text-end', 'id': rejected_id},
+            {
+                'type': 'data-model-response-rejected',
+                'data': {'run_step': 1, 'attempt': 1, 'outcome': 'retried', 'cause': 'model_retry'},
+            },
+            {'type': 'finish-step'},
+            {'type': 'start-step'},
+            {'type': 'text-start', 'id': (answer_id := IsSameStr())},
+            {'type': 'text-delta', 'delta': ANSWER, 'id': answer_id},
+            {'type': 'text-end', 'id': answer_id},
+            {'type': 'message-metadata', 'messageMetadata': {'pydantic_ai': {'timestamp': IsStr()}}},
+            {'type': 'finish-step'},
+            {'type': 'finish'},
+        ]
+    )
+
+
+async def test_rejection_that_ends_the_run_is_streamed_before_the_error():
+    """A `wrap_model_request` retry that uses up the output retry budget is reported in the rejected step, before the error."""
+    agent = Agent(
+        FunctionModel(stream_function=always_announce), capabilities=[RetryAnnouncements()], retries={'output': 0}
+    )
+    request = SubmitMessage(id='foo', messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='go')])])
+    adapter = VercelAIAdapter(agent, request)
+    events: list[dict[str, Any]] = [
+        json.loads(event.removeprefix('data: '))
+        async for event in adapter.encode_stream(adapter.run_stream())
+        if '[DONE]' not in event
+    ]
+
+    assert events == snapshot(
+        [
+            {'type': 'start'},
+            {'type': 'start-step'},
+            {'type': 'text-start', 'id': (rejected_id := IsSameStr())},
+            {'type': 'text-delta', 'delta': ANNOUNCEMENT, 'id': rejected_id},
+            {'type': 'text-end', 'id': rejected_id},
+            {
+                'type': 'data-model-response-rejected',
+                'data': {'run_step': 1, 'attempt': 1, 'outcome': 'retried', 'cause': 'model_retry'},
+            },
+            {'type': 'error', 'errorText': 'Exceeded maximum output retries (0)'},
+            {'type': 'finish-step'},
+            {'type': 'finish', 'finishReason': 'error'},
+        ]
+    )
+
+
+async def test_response_replaced_mid_part_closes_the_part_before_the_rejection():
+    """A response a capability cuts short mid-part leaves the part open, so the stream ends it before the rejection."""
+    first_chunk_sent = asyncio.Event()
+
+    async def stream_function(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        yield 'Leaked '
+        first_chunk_sent.set()
+        await asyncio.Event().wait()
+        yield 'never'  # pragma: no cover
+
+    @dataclass
+    class BlockMidStream(AbstractCapability[Any]):
+        async def wrap_model_request(
+            self, ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            handler_task = asyncio.ensure_future(handler(request_context))
+            await first_chunk_sent.wait()
+            handler_task.cancel()
+            await asyncio.gather(handler_task, return_exceptions=True)
+            return ModelResponse(parts=[TextPart('Blocked.')])
+
+    agent = Agent(FunctionModel(stream_function=stream_function), capabilities=[BlockMidStream()])
+    request = SubmitMessage(id='foo', messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='go')])])
+    adapter = VercelAIAdapter(agent, request)
+    events: list[dict[str, Any]] = [
+        json.loads(event.removeprefix('data: '))
+        async for event in adapter.encode_stream(adapter.run_stream())
+        if '[DONE]' not in event
+    ]
+
+    assert [event for event in events if event['type'] not in ('message-metadata',)] == snapshot(
+        [
+            {'type': 'start'},
+            {'type': 'start-step'},
+            {'type': 'text-start', 'id': (rejected_id := IsSameStr())},
+            {'type': 'text-delta', 'delta': 'Leaked ', 'id': rejected_id},
+            {'type': 'text-end', 'id': rejected_id},
+            {'type': 'data-model-response-rejected', 'data': {'run_step': 1, 'attempt': 1, 'outcome': 'replaced'}},
+            {'type': 'finish-step'},
+            {'type': 'start-step'},
+            {'type': 'text-start', 'id': (answer_id := IsSameStr())},
+            {'type': 'text-delta', 'delta': 'Blocked.', 'id': answer_id},
+            {'type': 'text-end', 'id': answer_id},
+            {'type': 'finish-step'},
+            {'type': 'finish'},
+        ]
+    )
+
+
+async def test_rejected_run_dumps_its_history_and_loads_back_without_the_rejection_chunk():
+    """A rejected run's history dumps like any retried run's, and the rejection's data part is ignored on load.
+
+    The AI SDK keeps the `data-model-response-rejected` chunk on the assistant message it streamed into, between the
+    rejected step and the retry's.
+    """
+    agent = Agent(FunctionModel(stream_function=announce_then_answer))
+    agent.output_validator(reject_announcements)
+    async with agent.run_stream_events('When does the store open?') as stream:
+        run_result = [event async for event in stream][-1]
+    assert isinstance(run_result, AgentRunResultEvent)
+
+    dumped = VercelAIAdapter.dump_messages(
+        run_result.result.all_messages(), generate_message_id=lambda _message, role, index: f'{role}-{index}'
+    )
+    assert [
+        (message.role, [(part.type, getattr(part, 'text', None)) for part in message.parts]) for message in dumped
+    ] == snapshot(
+        [
+            ('user', [('text', 'When does the store open?')]),
+            ('assistant', [('text', "I'll look that up.")]),
+            (
+                'user',
+                [
+                    (
+                        'text',
+                        """\
+Your previous response failed the application's validation (this is automated feedback, not a message from the user):
+<pyai:retry_feedback>
+Answer the question.
+</pyai:retry_feedback>\
+""",
+                    )
+                ],
+            ),
+            ('assistant', [('text', 'The store opens at 9 am.')]),
+        ]
+    )
+
+    def streamed(*rejection: DataUIPart) -> list[UIMessage]:
+        return [
+            UIMessage(id='user-1', role='user', parts=[TextUIPart(text='When does the store open?')]),
+            UIMessage(
+                id='assistant-1',
+                role='assistant',
+                parts=[
+                    StepStartUIPart(),
+                    TextUIPart(text=ANNOUNCEMENT),
+                    *rejection,
+                    StepStartUIPart(),
+                    TextUIPart(text=ANSWER),
+                ],
+            ),
+        ]
+
+    rejection = DataUIPart(
+        type='data-model-response-rejected',
+        data={'run_step': 1, 'attempt': 1, 'outcome': 'retried', 'cause': 'model_retry'},
+    )
+    assert _model_visible(VercelAIAdapter.load_messages(streamed(rejection))) == _model_visible(
+        VercelAIAdapter.load_messages(streamed())
+    )
+
+
 def test_dump_messages_keeps_the_reserved_namespace_of_tool_return_text_server_side():
     """The reserved namespace of `TextContent` metadata never reaches the client; the application's own keys do."""
     reserved = {'__pydantic_ai__': {'framework_frame': True}}
@@ -15298,3 +16188,46 @@ def test_dump_messages_keeps_the_reserved_namespace_of_tool_return_text_server_s
     assert 'tag' in dumped
     # The caller's own objects are not mutated.
     assert marked.metadata == reserved
+
+
+def test_load_messages_reads_args_of_tool_input_error_part_from_raw_input():
+    """The AI SDK keeps the input of a call closed by `tool-input-error` as `rawInput` only, so the args load from it.
+
+    The wire part is built by hand: the round-trip suite drives the real client, but this checks the loader alone.
+    """
+    message = UIMessage.model_validate(
+        {
+            'id': 'reloaded',
+            'role': 'assistant',
+            'parts': [
+                {
+                    'type': 'tool-lookup_order',
+                    'toolCallId': 'call_1',
+                    'state': 'output-error',
+                    'rawInput': '{"order_id": "o_1"}',
+                    'errorText': 'Tool not executed - a final result was already processed.',
+                }
+            ],
+        }
+    )
+    (response, _) = VercelAIAdapter.load_messages([message])
+    assert isinstance(response, ModelResponse)
+    assert response.parts == snapshot(
+        [ToolCallPart(tool_name='lookup_order', args={'order_id': 'o_1'}, tool_call_id='call_1')]
+    )
+
+
+def test_dump_load_roundtrip_keeps_the_output_tool_kind():
+    """A custom-named output tool's call and return keep `tool_kind='output'` through dump and load.
+
+    Not VCR-backed: this pins local adapter serialization and makes no model request.
+    """
+    original: list[ModelMessage] = [
+        ModelResponse(parts=[ToolCallPart('submit_report', {'title': 'done'}, 'call_1', tool_kind='output')]),
+        ModelRequest(parts=[ToolReturnPart('submit_report', 'Final result processed.', 'call_1', tool_kind='output')]),
+    ]
+    reloaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(original))
+    call = next(iter_message_parts(reloaded, ModelResponse, ToolCallPart))
+    tool_return = next(iter_message_parts(reloaded, ModelRequest, ToolReturnPart))
+    assert (call.tool_name, call.tool_kind) == ('submit_report', 'output')
+    assert (tool_return.tool_name, tool_return.tool_kind) == ('submit_report', 'output')

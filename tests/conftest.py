@@ -4,6 +4,7 @@ import ast
 import asyncio
 import dataclasses
 import importlib.util
+import json
 import os
 import re
 import secrets
@@ -70,7 +71,7 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 
-from . import cassette_hooks, cost_guards, gc_isolation, span_schema
+from . import cassette_hooks, collection_guard, cost_guards, gc_isolation, span_schema
 from ._inline_snapshot import Builder, Custom, customize
 from ._ports import reserve_loopback_port
 from ._timeouts import READINESS_WAIT_TIMEOUT
@@ -92,6 +93,10 @@ with suppress(ImportError):
 # https://github.com/pydantic/pydantic-ai/issues/7660.
 with suppress(ImportError):
     import openai  # pyright: ignore[reportUnusedImport] # noqa: F401
+
+# Every request a test prepares checks that no text below `'operator'` reaches the model as a system message (C2 in
+# `agent_docs/capability-conformance.md`).
+pydantic_ai.models._check_system_voice = True  # pyright: ignore[reportPrivateUsage]
 
 T = TypeVar('T')
 
@@ -138,6 +143,7 @@ os.environ.setdefault('HF_HUB_DISABLE_PROGRESS_BARS', '1')
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    config.pluginmanager.register(collection_guard, collection_guard.PLUGIN_NAME)
     config.pluginmanager.register(cost_guards, cost_guards.PLUGIN_NAME)
     config.pluginmanager.register(gc_isolation, gc_isolation.PLUGIN_NAME)
     config.pluginmanager.register(span_schema, span_schema.PLUGIN_NAME)
@@ -176,6 +182,7 @@ if TYPE_CHECKING:
 
     from pydantic_ai.providers.bedrock import BedrockProvider
     from pydantic_ai.providers.xai import XaiProvider
+    from pydantic_ai.tools import ToolUIVisibility
 
     def IsInstance(arg: type[T]) -> T: ...
     def IsDatetime(*args: Any, **kwargs: Any) -> datetime: ...
@@ -466,12 +473,14 @@ def anyio_backend(pytestconfig: pytest.Config) -> str:
 # Each entry should say why the blocking call is acceptable; anything not listed here should be
 # fixed (e.g. offloaded to a thread with `anyio.to_thread.run_sync`) rather than exempted.
 BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
-    # pytest-examples finds the caller of a captured `print()` with `inspect.stack()`, which resolves
-    # each frame's file with `os.path.abspath`, and matches it to the example with `Path.samefile`,
-    # which calls `os.stat`. An example printing from inside a running event loop trips the detector
-    # on the harness's own calls. Exempting the capture entry point leaves these calls from example
-    # and library code detectable.
-    ('os.stat', 'pytest_examples/run_code.py', '__call__'),
+    # pytest-examples' print capture matches the caller of a captured `print()` to the example with
+    # `Path.samefile`, which calls `os.stat`, in `_include_file` (and the `include_print` callback it
+    # calls) and in `_find_line_number`. Its own entry point, `MockPrintFunction.__call__`, also finds
+    # the caller with `inspect.stack()`, which calls `os.path.abspath` and `os.stat`; `test_docs_examples`
+    # replaces that entry point with `mock_print`, which calls only the first two. An example printing
+    # from inside a running event loop trips the detector on these calls. Exempting the capture's own
+    # functions leaves calls from example and library code outside the capture detectable.
+    ('os.stat', 'pytest_examples/run_code.py', ('__call__', '_include_file', '_find_line_number')),
     ('os.path.abspath', 'pytest_examples/run_code.py', '__call__'),
     # On Windows, `ntpath.relpath` makes each path absolute with `GetFullPathNameW`, which reads no disk for
     # the absolute paths the file tools pass it.
@@ -547,6 +556,9 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     # for a relative path. The harness relativizes absolute workspace paths with it.
     ('os.path.abspath', '<frozen posixpath>', 'relpath'),
     ('os.path.abspath', 'posixpath.py', 'relpath'),
+    # Pax looks for its config and state folders, and moves one under the old `pydantic-clai2` name, once per
+    # process for each, on the first `config_dir()` or `state_dir()` call, which may be in async code.
+    ('os.stat', 'pydantic_ai_pax/paths.py', 'pax_dir'),
     # Spawning a Monty worker pool locates the worker binary, once per pool.
     ('os.stat', 'pydantic_monty/_binary.py', 'find_monty_binary'),
     # Inside a Temporal workflow, Code Mode reaches Monty through a blocking portal, the only way to reach it
@@ -706,6 +718,9 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
     # pydantic-ai-pax's commands, menus, and sign-ins check and update its own small files in the user's folders.
     ('pydantic_ai_pax/config/api_keys.py', ('save_key', 'load_keys')),
     ('pydantic_ai_pax/config/project_settings.py', ('_present', 'load_project_settings')),
+    # A session's trust in its folder is looked up as the shell is built: where the folder's repository is, and
+    # the decision saved for it.
+    ('pydantic_ai_pax/runtime/workspace_trust.py', ('saved', 'from_scope', 'trust_scope')),
     ('pydantic_ai_pax/ui/menus/key_menu.py', 'storage'),
     ('pydantic_ai_pax/builtin_plugins/coder_folders.py', ('_directory_problem', '_same_directory', 'path')),
     ('pydantic_ai_pax/builtin_plugins/logfire.py', 'credentials'),
@@ -1075,6 +1090,10 @@ DEPRECATED_MODELS_IN_RECORDINGS: tuple[str, ...] = (
     'claude-opus-4-5-20251101',
     # Anthropic, no retirement date: https://github.com/pydantic/pydantic-ai/issues/14036
     'claude-mythos-preview',
+    # Google, retires 2026-10-20 on Google Cloud and 2026-12-01 on the Gemini API:
+    # https://github.com/pydantic/pydantic-ai/issues/14676
+    'gemini-2.5-pro',
+    'gemini-2.5-flash',
     # OpenAI, retires 2025-07-14: https://github.com/pydantic/pydantic-ai/issues/14037
     'gpt-4.5-preview',
     # OpenAI, retires 2025-10-27: https://github.com/pydantic/pydantic-ai/issues/14037
@@ -2054,6 +2073,25 @@ def legacy_retry_prompt_part(
     return part
 
 
+def sse_data(encoded: Sequence[str]) -> list[dict[str, Any]]:
+    """The JSON payloads of a server-sent event stream, without its closing `[DONE]`."""
+    return [
+        json.loads(line.removeprefix('data: '))
+        for line in ''.join(encoded).splitlines()
+        if line.startswith('data: ') and line != 'data: [DONE]'
+    ]
+
+
+def tool_part_stamps(messages: Sequence[ModelMessage]) -> list[tuple[str, str, ToolUIVisibility | None]]:
+    """Each tool call and return part in `messages`, as `(part kind, tool name, ui_visibility stamp)`."""
+    return [
+        (part.part_kind, part.tool_name, part.ui_visibility)
+        for message in messages
+        for part in message.parts
+        if isinstance(part, (ToolCallPart, ToolReturnPart, NativeToolCallPart, NativeToolReturnPart))
+    ]
+
+
 _RequestPartT = TypeVar(
     '_RequestPartT',
     bound=SystemPromptPart
@@ -2129,7 +2167,7 @@ def conversation_view(messages: Sequence[ModelMessage]) -> list[str]:
 
 
 def server_history_agent(
-    toolsets: Sequence[AbstractToolset[None]] = (),
+    toolsets: Sequence[AbstractToolset[None]] = (), *, system_prompt: str | Sequence[str] = ()
 ) -> tuple[Agent[None, str | DeferredToolRequests], list[list[ModelMessage]], list[str]]:
     """An agent for the UI adapters' server-held history tests, with the model requests and tool runs it records.
 
@@ -2154,6 +2192,7 @@ def server_history_agent(
         deps_type=type(None),
         output_type=[str, DeferredToolRequests],
         toolsets=toolsets,
+        system_prompt=system_prompt,
     )
 
     @agent.tool_plain(requires_approval=True)
@@ -2162,6 +2201,26 @@ def server_history_agent(
         return f'Deleted {path}'
 
     return agent, requests, deleted
+
+
+def history_with_server_system_prompts() -> list[ModelMessage]:
+    """A trusted stored history opening with a stale copy of the agent's prompt, and carrying the server's own after it.
+
+    One system prompt an earlier run enqueued, and server context in a later request.
+    """
+    return [
+        ModelRequest(parts=[SystemPromptPart('Stale prompt'), UserPromptPart('where am I?')]),
+        ModelResponse(parts=[ToolCallPart('get_location', {}, tool_call_id='loc-1')]),
+        ModelRequest(
+            parts=[
+                ToolReturnPart('get_location', 'Paris', tool_call_id='loc-1'),
+                SystemPromptPart('Enqueued in an earlier run'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(parts=[SystemPromptPart('Server context'), UserPromptPart('hi')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
 
 
 # endregion

@@ -52,6 +52,7 @@ from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions, Pr
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 from tests.function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN
+from tests.pax.test_headless import untrusted_notice
 
 
 def write(directory: Path, content: dict[str, JsonValue]) -> Path:
@@ -397,6 +398,7 @@ APPROVED_ONLY: dict[str, JsonValue] = {
     'accounts.pool': False,
     'sessions.naming': False,
     'sessions.naming_model': 'test:namer',
+    'run.decision_model': 'system-one:nimble',
 }
 """A non-default value for each key that waits for approval, by `/set` key."""
 
@@ -677,7 +679,7 @@ async def test_headless_ignores_unapproved_keys_with_a_notice(
     assert captured.out == 'done\n'
     assert captured.err == (
         'Project settings not applied until you approve them with /project approve in a Pax session: '
-        'tool_retries, permissions\n'
+        f'tool_retries, permissions\n{untrusted_notice(store)}'
     )
 
 
@@ -811,7 +813,7 @@ async def test_a_headless_run_keeps_to_a_stricter_project_mode(
     assert await headless.run_headless(text='go', settings=settings_for(project), store=store, project=project) == 0
     written = {path for path in tmp_path.rglob('*') if path.is_file()} - before - {tmp_path / 'sessions.db'}
     assert bool({path for path in written if not path.name.startswith('sessions.db')}) is not declared
-    assert capsys.readouterr().err == '', 'the mode applied, so nothing is reported as left out'
+    assert capsys.readouterr().err == untrusted_notice(store), 'the mode applied, so only trust is reported'
 
 
 def shell_in(directory: Path, store: SettingsStore) -> SessionRuntime[None, str]:
@@ -870,6 +872,16 @@ def test_the_banner_prints_a_project_path_as_written(tmp_path: Path) -> None:
     output = io.StringIO()
     print_welcome(ProjectSettings(path=path), Console(file=output, width=300))
     assert f'Project settings: {path}\n' in output.getvalue()
+
+
+def test_the_welcome_ends_with_a_blank_line(tmp_path: Path) -> None:
+    """The first prompt is set off from the welcome, the project report included.
+
+    Not a VCR test: the welcome is local console output, printed before any model request.
+    """
+    output = io.StringIO()
+    print_welcome(ProjectSettings(path=tmp_path / PROJECT_FILE), Console(file=output, width=300))
+    assert output.getvalue().endswith(f'Project settings: {tmp_path / PROJECT_FILE}\n\n')
 
 
 @pytest.mark.parametrize('flag', [True, False], ids=['with-launch-flags', 'without'])
@@ -1052,3 +1064,12 @@ def test_the_banner_prints_unknown_keys_as_written_and_inert(tmp_path: Path) -> 
     text = output.getvalue()
     assert 'Ignoring unknown settings: [red]key[/red], esc\\x1b]0;title, line\\x0abreak\n' in text
     assert '\x1b' not in text
+
+
+def test_the_launch_banner_names_input_setup_in_its_static_hints() -> None:
+    output = io.StringIO()
+    print_welcome(ProjectSettings(), Console(file=output, width=300))
+    assert (
+        '/new starts a session; /resume restores one; /input sets up keys; /exit quits. Esc or Ctrl+C interrupts a turn.\n'
+        in output.getvalue()
+    )
