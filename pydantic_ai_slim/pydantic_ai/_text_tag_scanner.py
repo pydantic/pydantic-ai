@@ -16,6 +16,7 @@ from __future__ import annotations as _annotations
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from itertools import groupby
 from typing import Literal
 
 DEFAULT_HOLDBACK_CAP = 400
@@ -173,27 +174,30 @@ class TagEnd:
 Segment = Text | TagStart | TagBody | TagEnd
 
 
+def _run_key(segment: Segment) -> tuple[type, TagSpec | None] | None:
+    """What adjacent segments share to be merged: text with text, and a tag's body with the same tag's body."""
+    if isinstance(segment, Text):
+        return Text, None
+    if isinstance(segment, TagBody):
+        return TagBody, segment.spec
+    return None
+
+
+def _join(run: list[Segment]) -> Segment:
+    first = run[0]
+    text = ''.join(segment.text for segment in run if isinstance(segment, Text | TagBody))
+    if isinstance(first, Text):
+        return Text(text)
+    assert isinstance(first, TagBody)
+    return TagBody(first.spec, text)
+
+
 def _coalesce(segments: list[Segment]) -> list[Segment]:
     """Merge adjacent text segments, and adjacent body segments of the same tag, joining each run once."""
     out: list[Segment] = []
-    runs: list[list[str]] = []  # the pieces of the segment at the same position of `out`
-    for segment in segments:
-        last = out[-1] if out else None
-        if (isinstance(segment, Text) and isinstance(last, Text)) or (
-            isinstance(segment, TagBody) and isinstance(last, TagBody) and last.spec is segment.spec
-        ):
-            runs[-1].append(segment.text)
-        else:
-            out.append(segment)
-            runs.append([segment.text] if isinstance(segment, Text | TagBody) else [])
-    for i, pieces in enumerate(runs):
-        if len(pieces) > 1:
-            segment = out[i]
-            if isinstance(segment, Text):
-                out[i] = Text(''.join(pieces))
-            else:
-                assert isinstance(segment, TagBody)
-                out[i] = TagBody(segment.spec, ''.join(pieces))
+    for key, group in groupby(segments, _run_key):
+        run = list(group)
+        out.extend(run if key is None or len(run) == 1 else [_join(run)])
     return out
 
 
@@ -348,18 +352,22 @@ class TextTagScanner:
 
             spec, length, could_become_tag = self._match_open(buf, start, final)
             if spec is not None:
-                self._active = spec
-                self._text_seen = self._text_seen or not spec.start_only
-                if spec.body == 'text':
-                    out.append(TagStart(spec, buf[start : start + length]))
-                else:
-                    self._open_raw = buf[start : start + length]
+                self._open_tag(spec, buf[start : start + length], out)
                 return start + length, False
             if could_become_tag and not final:
                 return start, True
             self._emit_text(out, buf[start])
             pos = start + 1
         return pos, False
+
+    def _open_tag(self, spec: TagSpec, raw: str, out: list[Segment]) -> None:
+        self._active = spec
+        # A tag that isn't `start_only` uses up the start of the text.
+        self._text_seen = self._text_seen or not spec.start_only
+        if spec.body == 'text':
+            out.append(TagStart(spec, raw))
+        else:
+            self._open_raw = raw
 
     def _match_open(self, buf: str, start: int, final: bool) -> tuple[TagSpec | None, int, bool]:
         """Match an opening tag at `start`: the spec and length of the tag, or else whether it may still become one.
