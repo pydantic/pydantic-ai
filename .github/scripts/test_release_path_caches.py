@@ -159,6 +159,7 @@ def _run_jobs(workflow: str, context: dict[str, str]) -> dict[str, RunJob]:
 
 def _producer(workflow: str, consumer: RunJob, download: Step, jobs: dict[str, RunJob]) -> RunJob:
     """The job that uploads the artifact `download` names by ID."""
+    assert ' / ' not in consumer.name, f'{consumer.name} is in a called workflow, whose own jobs `needs` would name'
     by_id = BY_ID.fullmatch(download.options.get('artifact-ids', ''))
     assert by_id is not None and download.options.keys() <= {'artifact-ids', 'path'}, (
         f'{consumer.name} must download by ID only: {download.options}'
