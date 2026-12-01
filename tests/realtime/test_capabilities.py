@@ -1855,6 +1855,59 @@ async def test_loading_a_capability_reveals_its_tools() -> None:
     assert load_request.parts[1] == ToolAvailabilityDeltaPart(tools_added=['get_forecast'], tool_call_id='load')
 
 
+async def test_a_processor_that_drops_the_load_unloads_the_capabilitys_tools() -> None:
+    """A processor that drops the turn which loaded a capability leaves it unloaded: no tools, no instructions, no calls.
+
+    As in a standard run, what's loaded follows the processed history, not the raw seed.
+    """
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain
+    async def get_forecast(city: str) -> str:  # pragma: no cover
+        """Look up the weather forecast for a city."""
+        return f'Sunny in {city}.'
+
+    class Weather(AbstractCapability[None]):
+        id = 'weather'
+        defer_loading = True
+
+        def get_description(self) -> str:
+            return 'Weather forecasts.'
+
+        def get_toolset(self) -> FunctionToolset[None]:
+            return toolset
+
+        def get_instructions(self) -> str | None:
+            return 'Always quote temperatures in Celsius.'
+
+    def load_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'weather'})])
+        return ModelResponse(parts=[TextPart('Loaded.')])
+
+    history = (
+        await Agent(FunctionModel(load_then_answer), deps_type=type(None), capabilities=[Weather()]).run('Hi.')
+    ).all_messages()
+
+    def keep_first(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return messages[:1]
+
+    connection = _ScriptedConnection()
+    model = FakeRealtimeModel(connection, profile=_UPDATES)
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[Weather(), ProcessHistory(keep_first)])
+    async with agent.realtime(model, message_history=history).session() as session:
+        events = await _converse(
+            session, connection, [_call('get_forecast', '{"city": "Oslo"}', call_id='forecast'), _ANSWER]
+        )
+
+    assert model.last_tools is not None
+    assert [tool.name for tool in model.last_tools] == ['load_capability']
+    assert model.last_instructions is not None
+    assert 'Celsius' not in model.last_instructions
+    (result,) = [event.part for event in events if isinstance(event, FunctionToolResultEvent)]
+    assert result.content != 'Sunny in Oslo.'
+
+
 async def test_a_loaded_capabilitys_prepare_tools_shapes_the_update() -> None:
     """The update carries the tools as the loaded capability's own `prepare_tools` hook prepares them, as a run's next request does."""
     toolset = FunctionToolset[None]()

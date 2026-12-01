@@ -4762,17 +4762,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                         yielded = True
                     return
             await session_stack.enter_async_context(toolset)
-            tool_manager = await ToolManager[AgentDepsT](
-                toolset, root_capability=run_capability, default_max_retries=max_tool_retries
-            ).for_run_step(run_context)
-            tool_defs = tool_manager.tool_defs
-
-            # Resolve authored instructions, then fold in toolset-contributed
-            # instructions, mirroring the run/iter graph. Capability-contributed instructions come from
-            # the resolved capabilities (like `iter`), not just the init-time snapshot.
-            sourced_instructions = self._get_instructions(
-                additional_instructions=instructions, cap_instructions=resolved_caps.instructions
-            )
             # As in a standard run (`UserPromptNode`), the agent's system prompts open a fresh conversation,
             # while seeded history is taken to carry its own, with its dynamic system prompts re-evaluated.
             # The model sends this standing prompt as instructions, and the session records it.
@@ -4788,6 +4777,39 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 system_prompt_parts = await _system_prompt.resolve_system_prompts(
                     self._system_prompts, self._system_prompt_functions, run_context
                 )
+
+            # As before a standard run's request, the history processors (`process_history` hooks) run over the
+            # history the session is seeded with: once, after `before_run` and the re-evaluated system prompts, and
+            # before the session's tools and instructions are resolved and the history is replayed to the provider.
+            # What they leave is the session's seed: what the provider is seeded with, what the session records as its
+            # history's start, and what a reconnect replays. The state loaded above, from the raw seed, is what a
+            # deferred processor the seed loaded runs on.
+            seeded_history = await _process_realtime_seed(run_capability, run_context, seeded_history)
+            # What the model has loaded and had revealed follows the processed seed, as a standard run refreshes it
+            # after its `before_run` and history processing: a processor that drops the turn which loaded a capability
+            # drops its tools, hooks and instructions too. KEEP IN SYNC with `_refresh_loaded_capability_ids` and
+            # `_refresh_discovered_tool_names`.
+            run_context.loaded_capability_ids.clear()
+            run_context.loaded_capability_ids.update(
+                registered_loaded_capability_ids(seeded_history, run_context.capabilities.keys())
+            )
+            run_context.discovered_tool_names.clear()
+            run_context.discovered_tool_names.update(parse_discovered_tools(seeded_history))
+            # Re-checked against what the processed seed loads: a model that keeps its opening tools can't be given
+            # those of a capability the processors unloaded.
+            deferred_capability_ids = _realtime_deferred_capability_ids(run_context, model)
+
+            tool_manager = await ToolManager[AgentDepsT](
+                toolset, root_capability=run_capability, default_max_retries=max_tool_retries
+            ).for_run_step(run_context)
+            tool_defs = tool_manager.tool_defs
+
+            # Resolve authored instructions, then fold in toolset-contributed
+            # instructions, mirroring the run/iter graph. Capability-contributed instructions come from
+            # the resolved capabilities (like `iter`), not just the init-time snapshot.
+            sourced_instructions = self._get_instructions(
+                additional_instructions=instructions, cap_instructions=resolved_caps.instructions
+            )
 
             # A standard run states a loaded deferred capability's instructions in history, after its load return,
             # which seeding skips: a session has no channel for them. They join the session's own instructions
@@ -4832,23 +4854,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 function_tools=model_request_parameters.declared_function_tools,
             )
 
-            # As before a standard run's request, the history processors (`process_history` hooks) run over the
-            # history the session is seeded with: once, after `before_run` and the re-evaluated system prompts, and
-            # before the history is folded into the session's instructions and replayed to the provider. What they
-            # leave is the session's seed: what the provider is seeded with, what the session records as its
-            # history's start, and what a reconnect replays.
-            seeded_history = await _process_realtime_seed(run_capability, run_context, seeded_history)
-            # The instructions of the capabilities the seed loaded follow what it now loads: a processor that drops
-            # the turn which loaded one drops its instructions too, as the model in a standard run wouldn't see them.
-            instruction_parts = await _refold_loaded_instructions(
-                instruction_parts,
-                loaded_capability_ids,
-                _session_loaded_capability_ids(seeded_history, run_context, run_capability, warn=False),
-                lambda: resolve_instruction_parts(run_context, tool_manager.toolset),
-            )
-            model_request_parameters = dataclasses.replace(
-                model_request_parameters, instruction_parts=instruction_parts
-            )
             resolved_instructions = _messages.InstructionPart.join(instruction_parts)
             request_messages: list[_messages.ModelMessage] = [
                 *seeded_history,
@@ -5779,24 +5784,6 @@ async def _process_realtime_seed(
     return list(processed)
 
 
-async def _refold_loaded_instructions(
-    instruction_parts: list[_messages.InstructionPart],
-    loaded_capability_ids: list[str],
-    processed_ids: list[str],
-    resolve_instruction_parts: Callable[[], Awaitable[list[_messages.InstructionPart]]],
-) -> list[_messages.InstructionPart]:
-    """Re-resolve a session's instructions if its history processors changed what its seed loads.
-
-    `loaded_capability_ids` are the on-demand capabilities the seed loaded before processing, and `processed_ids` those
-    it loads after it. The list is updated in place, since the session resolves its instructions from it again
-    before each model turn.
-    """
-    if processed_ids == loaded_capability_ids:
-        return instruction_parts
-    loaded_capability_ids[:] = processed_ids
-    return await resolve_instruction_parts()
-
-
 def _realtime_deferred_capability_ids(run_context: RunContext[Any], model: RealtimeModel) -> set[str]:
     """The ids of a session's deferred capabilities, raising for one whose loading the session couldn't deliver.
 
@@ -6213,14 +6200,11 @@ def _session_loaded_capability_ids(
     message_history: Sequence[_messages.ModelMessage] | None,
     run_context: RunContext[Any],
     run_capability: AbstractCapability[Any],
-    *,
-    warn: bool = True,
 ) -> list[str]:
     """The deferred capabilities a realtime session's seeded history loaded, whose instructions join the session's.
 
     Those below operator authority are left out, as are the eager ones below it: a session has no channel to send them
-    as data, and they must never reach it as instructions. A warning names them, unless `warn` is false (for a second
-    look at the same session's seed).
+    as data, and they must never reach it as instructions. A warning names them.
     """
     loaded = [
         (capability_id, capability)
@@ -6232,13 +6216,12 @@ def _session_loaded_capability_ids(
         for capability_id, capability in loaded
         if capability._effective_authority == 'operator'  # pyright: ignore[reportPrivateUsage]
     ]
-    if warn:
-        _warn_lowered_instructions_not_sent(
-            [
-                *(lowered_block_id(source.capability) for source in run_capability._lowered_instruction_sources()),  # pyright: ignore[reportPrivateUsage]
-                *(capability_id for capability_id, _ in loaded if capability_id not in ids),
-            ]
-        )
+    _warn_lowered_instructions_not_sent(
+        [
+            *(lowered_block_id(source.capability) for source in run_capability._lowered_instruction_sources()),  # pyright: ignore[reportPrivateUsage]
+            *(capability_id for capability_id, _ in loaded if capability_id not in ids),
+        ]
+    )
     return ids
 
 
