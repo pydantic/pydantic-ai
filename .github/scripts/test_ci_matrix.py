@@ -358,7 +358,7 @@ def test_all_extras_shards_match_the_partition(event_name: str, route: str):
     assert {(leg['python-version'], leg['shard']) for leg in legs} == expected
     assert job['timeout-minutes'] == 20
     for leg in legs:
-        version = leg['python-version']
+        version = _text(leg['python-version'])
         splits = _all_extras_splits(version, route)
         context = {**_context(event_name, route), 'matrix': leg}
         assert _render(env['SPLITS'], context) == splits
