@@ -24,7 +24,9 @@ from pydantic_ai_harness.cdp_browser import CDPBrowser, find_chrome
 from pydantic_ai_pax.config import PERMISSIONS_SETTING
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
-from pydantic_ai_pax.runtime.permissions import require_tool_approval
+from pydantic_ai_pax.runtime.permissions import (
+    _require_tool_approval,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai_pax.ui.menus.field_menu import first_error
 
 CAPABILITY_ID = 'cdp_browser'
@@ -127,7 +129,7 @@ class _CDPBrowserGuard(AbstractCapability[DepsT]):
                 raise ModelRetry(str(exc)) from None
         elif tool_def.capability_id == self.capability_id and not ctx.tool_call_approved:
             if self.permission_mode() != 'full':
-                raise require_tool_approval('Browser access can reach external hosts.')
+                raise _require_tool_approval('Browser access can reach external hosts.')
         return args
 
 
@@ -137,7 +139,8 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
     def _permission_mode(self) -> str:
         with suppress(KeyError):
             return str(self.host.setting(PERMISSIONS_SETTING))
-        return 'full'
+        # Fail closed when a host does not expose `run.permissions`.
+        return 'read-only'
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings

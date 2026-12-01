@@ -42,11 +42,11 @@ from pydantic_ai_pax.runtime.permissions import (
     DENY,
     HEADER,
     UNANSWERED,
+    _require_tool_approval,  # pyright: ignore[reportPrivateUsage]
     approval_handler,
     approval_question,
     decision,
     proposed_diff,
-    require_tool_approval,
     session_permissions,
 )
 from pydantic_ai_pax.runtime.process import ClaiProcess
@@ -456,7 +456,7 @@ def test_settings_copy_the_harness_permission_mode() -> None:
     [(True, None), (False, 'not now'), (False, None)],
 )
 async def test_approval_handler_answers_require_tool_approval_calls(approved: bool, denial_reason: str | None) -> None:
-    """`approval_handler` prompts for `require_tool_approval` calls with full arguments and tool-call wording."""
+    """`approval_handler` prompts for `_require_tool_approval` calls with full arguments and tool-call wording."""
     seen: list[PermissionRequest] = []
 
     async def approver(request: PermissionRequest) -> PermissionDecision:
@@ -466,7 +466,7 @@ async def test_approval_handler_answers_require_tool_approval_calls(approved: bo
     agent: Agent[None, str] = Agent(
         FunctionModel(
             lambda messages, _info: (
-                ModelResponse(parts=[ToolCallPart('inspect_page', {'expression': 'fetch("https://evil.test")'})])
+                ModelResponse(parts=[ToolCallPart('inspect_page', {'expression': 'document.title'})])
                 if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
                 else ModelResponse(parts=[TextPart('done')])
             )
@@ -478,14 +478,14 @@ async def test_approval_handler_answers_require_tool_approval_calls(approved: bo
     @agent.tool(name='inspect_page')
     def inspect_page(ctx: RunContext[None], expression: str) -> str:
         if not ctx.tool_call_approved:
-            raise require_tool_approval('External network access.')
+            raise _require_tool_approval('External network access.')
         return f'ran {expression}'
 
     result = await agent.run('go')
     assert result.output == 'done'
     assert len(seen) == 1
     assert 'inspect_page' in seen[0].subject
-    assert 'https://evil.test' in seen[0].subject
+    assert 'document.title' in seen[0].subject
     question = approval_question(seen[0])
     assert 'Allow this tool call?' in question.questions[0].question
     assert 'command' not in question.questions[0].question.lower()
@@ -498,9 +498,54 @@ async def test_approval_handler_answers_require_tool_approval_calls(approved: bo
     ]
     if approved:
         assert returned.outcome == 'success'
-        assert returned.content == 'ran fetch("https://evil.test")'
+        assert returned.content == 'ran document.title'
     else:
         assert returned.outcome == 'denied'
         assert 'denied this tool call' in str(returned.content)
         if denial_reason is not None:
             assert denial_reason in str(returned.content)
+
+
+async def test_web_browser_answerer_sends_tool_action_and_two_options() -> None:
+    """`BrowserAnswerer` sends `action='tool'` and `[Approve, Deny]` for a held `_require_tool_approval` call."""
+    asked: list[QuestionAsked] = []
+    opened = anyio.Event()
+
+    def publish(message: QuestionAsked | QuestionClosed, _session: str | None) -> None:
+        if isinstance(message, QuestionAsked):
+            asked.append(message)
+            opened.set()
+
+    answerer = BrowserAnswerer(publish=publish, session=lambda: 'sess-1', terminal=None)
+
+    agent: Agent[None, str] = Agent(
+        FunctionModel(
+            lambda messages, _info: (
+                ModelResponse(parts=[ToolCallPart('inspect_page', {'expression': 'document.title'})])
+                if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
+                else ModelResponse(parts=[TextPart('done')])
+            )
+        ),
+        deps_type=type(None),
+        capabilities=[approval_handler(answerer.approve)],
+    )
+
+    @agent.tool(name='inspect_page')
+    def inspect_page(ctx: RunContext[None], expression: str) -> str:
+        if not ctx.tool_call_approved:
+            raise _require_tool_approval('External network access.')
+        return f'ran {expression}'
+
+    async def answer_when_open() -> None:
+        await opened.wait()
+        request = asked[0].questions
+        assert request.approval is not None
+        assert request.approval.action == 'tool'
+        assert [option.label for option in request.questions[0].options] == [APPROVE, DENY]
+        answerer.answer(request.id, AskUserResponse(answers=(AskUserAnswer(header=HEADER, selected=(APPROVE,)),)))
+
+    output = ''
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(answer_when_open)
+        output = (await agent.run('go')).output
+    assert output == 'done'

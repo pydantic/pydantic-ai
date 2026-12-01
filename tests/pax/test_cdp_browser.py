@@ -52,7 +52,7 @@ def _host(
     settings: dict[str, JsonValue] | None = None,
     saved: list[dict[str, JsonValue]] | None = None,
     *,
-    permission_mode: PermissionMode | None = None,
+    permission_mode: PermissionMode | None = 'full',
 ) -> PluginHost[None]:
     def read_setting(key: str) -> JsonValue:
         if key == PERMISSIONS_SETTING and permission_mode is not None:
@@ -391,13 +391,14 @@ def test_settings_menu_edits_and_resets_every_field() -> None:
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-@pytest.mark.parametrize(('mode', 'allowed'), [('full', True), ('auto', False), ('read-only', False)])
+@pytest.mark.parametrize(('mode', 'allowed'), [('full', True), ('auto', False), ('read-only', False), (None, False)])
 async def test_permissions_hold_browser_cdp_outside_full(
-    fake_chrome: FakeChrome, mode: PermissionMode, allowed: bool
+    fake_chrome: FakeChrome, mode: PermissionMode | None, allowed: bool
 ) -> None:
-    """`CDPBrowserPlugin` allows `browser_cdp` in `full` and holds it for approval in `auto` and `read-only`."""
+    """`CDPBrowserPlugin` allows `browser_cdp` in `full` and fails closed when `auto`, `read-only`, or unset."""
     loaded = load_plugin(CDPBrowserPlugin, _host(permission_mode=mode))
-    perms = session_permissions(lambda: mode)
+    effective: PermissionMode = mode or 'read-only'
+    perms = session_permissions(lambda: effective)
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         tools = {tool.name for tool in info.function_tools}

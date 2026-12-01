@@ -12,7 +12,7 @@ import difflib
 import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ValidationError
 
@@ -153,9 +153,14 @@ class _ToolCallRequest(PermissionRequest):
     """A Pax plugin tool call held via `require_tool_approval` and answered through `approval_handler`."""
 
 
-def require_tool_approval(reason: str) -> ApprovalRequired:
-    """Hold a non-shell/non-write tool call for Pax's session approval handler (and `DenyUnansweredInSession`)."""
+def _require_tool_approval(reason: str) -> ApprovalRequired:  # pyright: ignore[reportUnusedFunction]
+    """Internal helper for built-in plugins to hold a non-shell/non-write tool call for Pax's approval handler."""
     return ApprovalRequired(metadata={_TOOL_APPROVAL_KEY: _ToolApprovalMetadata(reason=reason).model_dump()})
+
+
+def _approval_action(request: PermissionRequest) -> Literal['command', 'write', 'tool']:  # pyright: ignore[reportUnusedFunction]
+    """The action label for the web UI approval card: `'tool'` for internal tool-call holds, else `request.action`."""
+    return 'tool' if isinstance(request, _ToolCallRequest) else request.action
 
 
 def _tool_call_requests(requests: DeferredToolRequests) -> list[_ToolCallRequest]:

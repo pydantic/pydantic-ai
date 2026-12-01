@@ -28,8 +28,8 @@ pip:
 pip install "pydantic-ai-harness[cdp-browser]"
 ```
 
-The capability finds Chrome in the usual install locations, or at `CHROME_PATH`. Pass `chrome_path` to choose the
-binary yourself.
+The capability finds Chrome in the usual install locations, or at `CHROME_PATH` (also exposed as
+`pydantic_ai_harness.cdp_browser.find_chrome`). Pass `chrome_path` to choose the binary yourself.
 
 ## Usage
 
