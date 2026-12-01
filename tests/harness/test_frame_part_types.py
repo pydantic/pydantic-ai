@@ -6,7 +6,6 @@ Not VCR tests: the note is decided in `Model.prepare_messages`, which a `Functio
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
-from typing import Any
 
 import pytest
 
@@ -19,6 +18,7 @@ from pydantic_ai_harness import (
     BackgroundTools,
     Memory,
     Peers,
+    Planning,
     RepoContext,
     ResetCompaction,
     SubAgents,
@@ -32,10 +32,11 @@ from pydantic_ai_harness.sub_agents import SubAgent
 from pydantic_ai_harness.system_reminders import Reminder
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 
-CASES: dict[str, tuple[Callable[[], list[AbstractCapability[Any]]], list[str]]] = {
+CASES: dict[str, tuple[Callable[[], list[AbstractCapability[None]]], list[str]]] = {
     'BackgroundTools': (lambda: [BackgroundTools()], ['tool_result']),
     'Memory': (lambda: [Memory(store=InMemoryMemoryStore())], ['memory']),
     'Peers': (lambda: [Peers(network=InMemoryPeerNetwork().join(handle='a'))], ['peer_message']),
+    'Planning': (lambda: [Planning[None]()], ['plan_reminder']),
     'RepoContext': (lambda: [RepoContext(), LocalWorkspace('.')], ['context_file', 'context_file_path']),
     'ResetCompaction': (
         lambda: [
@@ -56,7 +57,7 @@ CASES: dict[str, tuple[Callable[[], list[AbstractCapability[Any]]], list[str]]] 
 }
 
 
-def _sent_texts(capabilities: list[AbstractCapability[Any]], prompt: str) -> list[str]:
+def _sent_texts(capabilities: list[AbstractCapability[None]], prompt: str) -> list[str]:
     """The text of every part the model is sent in the first request, after `prepare_messages`."""
     sent: list[str] = []
 
