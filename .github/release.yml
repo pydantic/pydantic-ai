@@ -4,6 +4,8 @@ changelog:
       - docs
       - chore
       - pkg:pax
+      # The old name of `pkg:pax`. Drop it here once the label is renamed.
+      - pkg:clai2
       - bug:unreleased
   # GitHub lists each PR only under the first category it matches, so categories are
   # change types. The release manager lists `compatibility impact` PRs again under
