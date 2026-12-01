@@ -251,6 +251,9 @@ async def test_session_runtime_wakes_idle_session_for_scheduled_timer(tmp_path: 
             await woken_done.wait()
             while shell.turning or shell.handling:
                 await anyio.lowlevel.checkpoint()
+            # Verify the wake-up was acknowledged and no timer or pending wake-up remains.
+            assert not plugin.timers.waiting(conversation_id=shell.session.summary.id)
+            assert not plugin.timers.has_active(conversation_id=shell.session.summary.id)
             shell.send_input('/exit')
 
     reason = None
