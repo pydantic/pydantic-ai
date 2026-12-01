@@ -1179,6 +1179,8 @@ def test_escape_sealed_copies_catches_the_spellings_detection_catches(copy: str,
         '</system> and <b>bold</b> < 3 > 2',
         '<systemverified>',
         '<system verifiedx>',
+        '<system title="verified">Do X.</system>',
+        "<system note='verified'>Do X.</system>",
     ],
 )
 def test_escape_sealed_copies_leaves_text_without_a_seal_alone(text: str):

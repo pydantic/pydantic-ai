@@ -391,10 +391,12 @@ _TAG_CANDIDATE: Final = re.compile(r'[<\uff1c\ufe64][^<>\uff1c\uff1e\ufe64\ufe65
 _SEAL_COPY_OPENER: Final = re.compile(r'<\s*system\s[^<>]*+(?:>|$)', re.IGNORECASE)
 _SEAL_COPY_CLOSER: Final = re.compile(r'<\s*/\s*system\s*(?:>|$)', re.IGNORECASE)
 _VERIFIED: Final = re.compile(r'\bverified\b', re.IGNORECASE)
+_QUOTED: Final = re.compile(r'"[^"]*"|\'[^\']*\'')
+"""An attribute value, so `verified` inside one (`<system title="verified">`) isn't read as the attribute."""
 
 
 def _is_seal_opener(tag: str) -> bool:
-    return _SEAL_COPY_OPENER.match(tag) is not None and _VERIFIED.search(tag) is not None
+    return _SEAL_COPY_OPENER.match(tag) is not None and _VERIFIED.search(_QUOTED.sub('', tag)) is not None
 
 
 def escape_sealed_copies(text: str) -> str:
