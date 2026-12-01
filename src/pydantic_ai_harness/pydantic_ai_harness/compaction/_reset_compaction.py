@@ -72,10 +72,9 @@ class ResetNoticePart(InstructionCapabilityPart, namespace='reset_compaction', n
     kept_responses: int
     """Model responses the reset kept after the notice, so a later reset can tell whether anything is new."""
 
-    unlogged_tool_calls: int = 0
-    """Tool calls the conversation's resets cleared, this one included, that the work log holds no entry for. A later
-    reset adds its own count to it: the calls an earlier reset cleared are gone from the history, and still missing
-    from the log."""
+    work_log_incomplete: bool = False
+    """Whether the work log lacks a tool call the conversation's resets cleared, this one included. A later reset
+    carries it on: a call an earlier reset cleared is gone from the history, and still missing from the log."""
 
 
 @dataclass(kw_only=True)
@@ -123,12 +122,11 @@ class ResetNotice:
     kept_tool_calls: int
     """Tool calls kept with their results among those messages."""
 
-    unlogged_tool_calls: int = 0
-    """Tool calls the conversation's resets cleared, this one included, that the work log holds no entry for, such as
-    calls in history passed to the run that the log never recorded, or a result passed in through
-    `DeferredToolResults`. Unlike the other counts, which cover this reset only, it adds up over the conversation's
-    resets: a call an earlier reset cleared is still missing from the log. A denied call never ran and isn't counted.
-    `0` when the log holds every one."""
+    work_log_incomplete: bool = False
+    """Whether the work log lacks a tool call the conversation's resets cleared, such as a call in history passed to
+    the run that the log never recorded, or a result passed in through `DeferredToolResults`. Unlike the other
+    fields, which cover this reset only, it covers every reset of the conversation: a call an earlier reset cleared is
+    still missing from the log. A denied call never ran and doesn't count."""
 
 
 def default_reset_notice(notice: ResetNotice) -> str:
@@ -163,7 +161,7 @@ def default_reset_notice(notice: ResetNotice) -> str:
         kept = ''
     unlogged = (
         " Some of the cleared tool calls are not in it, so a call you can't find there may still have run."
-        if notice.unlogged_tool_calls
+        if notice.work_log_incomplete
         else ''
     )
     return (
@@ -306,8 +304,8 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
     async def compact(self, messages: list[ModelMessage], ctx: RunContext[AgentDepsT]) -> list[ModelMessage]:
         """Clear all but the first request, the notice, pins, loaded state, the user's later turns and the tail.
 
-        The notice is built here, not enqueued, so a use as a strategy gets it too. It counts the cleared tool calls
-        the work log holds no entry for, so it doesn't promise the model results the log lacks.
+        The notice is built here, not enqueued, so a use as a strategy gets it too. It checks the cleared tool calls
+        against the work log, so it doesn't promise the model results the log lacks.
         """
         cutoff = find_safe_cutoff(messages, self.keep_messages)
         if cutoff <= 0:
@@ -339,7 +337,7 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
             kept_user_prompts=len(kept_prompts),
             kept_messages=len(tail),
             kept_tool_calls=len(iter_tool_pairs(tail)),
-            unlogged_tool_calls=await self._unlogged_tool_calls(ctx, messages, cutoff, log_id),
+            work_log_incomplete=await self._work_log_incomplete(ctx, messages, cutoff, log_id),
         )
         record_span_attributes({'compaction.reset.number': facts.number})
         kept_responses = sum(isinstance(message, ModelResponse) for message in tail)
@@ -353,7 +351,7 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
                 number=facts.number,
                 work_log=facts.work_log,
                 kept_responses=kept_responses,
-                unlogged_tool_calls=facts.unlogged_tool_calls,
+                work_log_incomplete=facts.work_log_incomplete,
             )
         ]
         if self.restate is not None and (state := await self._restate(ctx)):
@@ -374,17 +372,19 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
             preserve=self.preserve_loaded_capabilities,
         )
 
-    async def _unlogged_tool_calls(
+    async def _work_log_incomplete(
         self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage], cutoff: int, log_id: str | None
-    ) -> int:
-        """How many tool calls with their results the work log holds no entry for, over the conversation's resets.
+    ) -> bool:
+        """Whether the work log lacks a tool call with its result that the conversation's resets cleared.
 
-        The calls this reset clears, those before *cutoff*, are each matched as `WorkLog` records them: under the run
-        their result arrived in, since a deferred call's result comes in a later run than the call. Without a
-        conversation id the log can't be read, so every one counts. The newest earlier notice's count is added.
+        Once an earlier notice says so, the log isn't read again. Otherwise the calls this reset clears, those before
+        *cutoff*, are each matched as `WorkLog` records them: under the run their result arrived in, since a deferred
+        call's result comes in a later run than the call. Without a conversation id the log can't be read, so any
+        cleared call makes it incomplete.
         """
         earlier = newest_reset_notice(messages)
-        missing = 0 if earlier is None else earlier.unlogged_tool_calls
+        if earlier is not None and earlier.work_log_incomplete:
+            return True
         cleared = messages[:cutoff]
         calls: list[tuple[str | None, str, str]] = []
         for pair in iter_tool_pairs(cleared):
@@ -403,9 +403,9 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
             if isinstance(part, NativeToolReturnPart)
         )
         if not calls or log_id is None:
-            return missing + len(calls)
+            return bool(calls)
         # `WorkLog`'s durable operation for this check, private to the harness: no other caller needs it.
-        return missing + await self.work_log._count_unlogged(ctx, log_id, calls)  # pyright: ignore[reportPrivateUsage]
+        return await self.work_log._count_unlogged(ctx, log_id, calls) > 0  # pyright: ignore[reportPrivateUsage]
 
     @durable_operation('restate')
     async def _restate(self, ctx: RunContext[AgentDepsT]) -> str | CurrentStatePart | None:

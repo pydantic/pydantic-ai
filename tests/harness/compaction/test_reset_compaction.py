@@ -162,10 +162,10 @@ _NOTICE_OPENINGS = ('Reset #', 'The conversation before this point was cleared')
 """How the notices these tests send open: `_numbered`'s and the default text."""
 
 
-def _coverage(messages: Sequence[ModelMessage]) -> list[tuple[int, int, str]]:
-    """Every reset notice in `messages`, as its number, its count of cleared calls the log lacks, and its text."""
+def _coverage(messages: Sequence[ModelMessage]) -> list[tuple[int, bool, str]]:
+    """Every reset notice in `messages`, as its number, whether the log lacks a cleared call, and its text."""
     return [
-        (part.number, part.unlogged_tool_calls, part.content)
+        (part.number, part.work_log_incomplete, part.content)
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
@@ -349,19 +349,19 @@ class _CoverageCase:
     id: str
     history: Callable[[WorkLog[None]], Awaitable[list[ModelMessage]]]
     """Prepares the store, then returns the history the reset run continues."""
-    unlogged: int
-    """How many calls the reset clears that ran or got a result from elsewhere and are not in the log."""
+    incomplete: bool
+    """Whether the log lacks a call the reset clears that ran or got a result from elsewhere."""
 
 
 _COVERAGE_CASES = [
-    _CoverageCase('recorded', _recorded, unlogged=0),
-    _CoverageCase('imported', _imported, unlogged=1),
-    _CoverageCase('store-lacks-the-call', _store_lacks_the_call, unlogged=1),
-    _CoverageCase('native-recorded', _native_recorded, unlogged=0),
-    _CoverageCase('native-imported', _native_imported, unlogged=1),
-    _CoverageCase('external-result', _external, unlogged=1),
-    _CoverageCase('denied', _denied, unlogged=0),
-    _CoverageCase('output-tool', _output_tool, unlogged=0),
+    _CoverageCase('recorded', _recorded, incomplete=False),
+    _CoverageCase('imported', _imported, incomplete=True),
+    _CoverageCase('store-lacks-the-call', _store_lacks_the_call, incomplete=True),
+    _CoverageCase('native-recorded', _native_recorded, incomplete=False),
+    _CoverageCase('native-imported', _native_imported, incomplete=True),
+    _CoverageCase('external-result', _external, incomplete=True),
+    _CoverageCase('denied', _denied, incomplete=False),
+    _CoverageCase('output-tool', _output_tool, incomplete=False),
 ]
 
 
@@ -429,8 +429,8 @@ class TestResetCompaction:
             'Now Rome and Milan.', message_history=history, conversation_id=_CONVERSATION
         )
 
-        assert [(count, text) for _, count, text in _coverage(result.all_messages())] == [
-            (case.unlogged, _PARTIAL_COVERAGE if case.unlogged else _FULL_COVERAGE)
+        assert [(incomplete, text) for _, incomplete, text in _coverage(result.all_messages())] == [
+            (case.incomplete, _PARTIAL_COVERAGE if case.incomplete else _FULL_COVERAGE)
         ]
 
     async def test_a_reset_that_clears_no_call_keeps_the_probed_text(self) -> None:
@@ -473,7 +473,7 @@ class TestResetCompaction:
         reset = ResetCompaction(work_log, keep_messages=1, notice=notice)
         await compact_now(reset, history, model=Script().model(), conversation_id=_CONVERSATION)
 
-        assert [facts.unlogged_tool_calls for facts in received] == [0 if own_workspace else 1]
+        assert [facts.work_log_incomplete for facts in received] == [not own_workspace]
 
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_a_log_kept_in_the_run_workspace_is_read_through_it(self, tmp_path: Path) -> None:
@@ -492,7 +492,7 @@ class TestResetCompaction:
         )
 
         # The reset clears the Paris lookup, which the log holds in the run's workspace.
-        assert [facts.unlogged_tool_calls for facts in received] == [0]
+        assert [facts.work_log_incomplete for facts in received] == [False]
 
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_a_second_reset_replaces_the_notice_and_numbers_it_after_the_first(self) -> None:
@@ -533,12 +533,12 @@ class TestResetCompaction:
         )
 
         warned = 'Some of the cleared tool calls are not in it'
-        assert [(number, count, warned in text) for number, count, text in _coverage(first)] == [
-            (1, 0, False) if logged else (1, 1, True)
+        assert [(number, incomplete, warned in text) for number, incomplete, text in _coverage(first)] == [
+            (1, not logged, not logged)
         ]
-        # The first reset's lookup is gone from the history, but the count it recorded carries over.
-        assert [(number, count, warned in text) for number, count, text in _coverage(second)] == [
-            (2, 0, False) if logged else (2, 1, True)
+        # The first reset's lookup is gone from the history, but what it found carries over.
+        assert [(number, incomplete, warned in text) for number, incomplete, text in _coverage(second)] == [
+            (2, not logged, not logged)
         ]
 
     async def test_requests_under_the_trigger_keep_the_cache_prefix(self) -> None:
@@ -1023,6 +1023,33 @@ class TestResetCompaction:
             assert _seen_notices(script.seen[0]) == [f'Reset #{highest + 1}.']
 
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    @pytest.mark.parametrize('logged', [False, True], ids=['imported', 'recorded'])
+    async def test_runs_continued_from_the_whole_conversation_keep_whether_the_log_lacks_a_call(
+        self, logged: bool
+    ) -> None:
+        """`result.conversation` keeps what each reset cleared, so a later reset clears the first lookup again."""
+        work_log = WorkLog[None](InMemoryWorkLogStore())
+        runs: list[list[bool]] = []
+
+        def notice(facts: ResetNotice) -> str:
+            runs[-1].append(facts.work_log_incomplete)
+            return f'Reset #{facts.number}.'
+
+        reset = ResetCompaction(work_log, max_messages=6, notice=notice)
+        history = await (_recorded if logged else _imported)(work_log)
+        runs.append([])
+        script = Script([_call(f'city{index}', f'r{index}') for index in range(3)])
+        result = await _agent(script, reset, work_log=work_log).run(
+            'Now Rome.', message_history=history, conversation_id=_CONVERSATION
+        )
+        for prompt in ('And Milan?', 'And Oslo?'):
+            runs.append([])
+            result = await _agent(Script(), reset, work_log=work_log).run(prompt, conversation=result.conversation)
+
+        # Every reset of every run says the same, rather than adding the first lookup again each time.
+        assert [set(flags) for flags in runs] == [{not logged}] * 3
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_the_count_continues_in_a_run_resumed_from_a_step_persistence_snapshot(self) -> None:
         store = InMemoryStepStore()
         work_log = WorkLog[None](InMemoryWorkLogStore())
@@ -1135,7 +1162,7 @@ class TestResetCompaction:
         assert default_reset_notice(replace(facts, kept_first_request=False)) == snapshot(
             'The conversation before this point was cleared to free context; you are continuing the same task (cleared once in this conversation). Your earlier tool calls with full results, including calls made inside code, and your earlier replies are in the work log `logs/conv.jsonl`. To pick up where you left off, call `search_work_log` with no query to list your most recent entries, or with keywords to find one, then read only the entries you need in full with `read_work_log`; both work as tools and from code. The log shows files as they were when read: read a file again before you edit it. Your latest tool call and its result are still in this conversation.'
         )
-        assert default_reset_notice(replace(facts, unlogged_tool_calls=2)) == snapshot(
+        assert default_reset_notice(replace(facts, work_log_incomplete=True)) == snapshot(
             "The conversation before this point was cleared to free context; you are continuing the same task (cleared once in this conversation). Your earlier tool calls with full results, including calls made inside code, and your earlier replies are in the work log `logs/conv.jsonl`. Some of the cleared tool calls are not in it, so a call you can't find there may still have run. To pick up where you left off, call `search_work_log` with no query to list your most recent entries, or with keywords to find one, then read only the entries you need in full with `read_work_log`; both work as tools and from code. The log shows files as they were when read: read a file again before you edit it. The user's original request and your latest tool call and its result are still in this conversation."
         )
         # A work log that doesn't record the model's text has no replies to point at.
@@ -1170,7 +1197,7 @@ class TestResetCompaction:
                     kept_user_prompts=0,
                     kept_messages=1,
                     kept_tool_calls=0,
-                    unlogged_tool_calls=1,
+                    work_log_incomplete=True,
                 )
             ]
         )
