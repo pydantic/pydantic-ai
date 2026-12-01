@@ -17,7 +17,7 @@ from rich.console import Console
 
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.agent.wrapper import WrapperAgent
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, DynamicCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capability, DynamicCapability
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
@@ -39,6 +39,7 @@ from pydantic_ai_pax.runtime.permissions import KeepDelegatesChecked
 from pydantic_ai_pax.runtime.session import (
     ModelDefaults,
     SavedContextWindows,
+    SelectionFallback,
     SessionModels,
     StockAgent,
     local_workspace,
@@ -198,6 +199,63 @@ def _model_settings(store: SettingsStore, loader: SessionPlugins[None], name: st
     return model_settings_from_json(store.model_settings(name), model=loader.settings_model(name)).to_model_settings()
 
 
+async def _open_session_agent(
+    session: ACPSession,
+    *,
+    process: ProcessPlugins[None],
+    store: SettingsStore,
+    console: Console,
+    effective: Settings,
+    session_settings: Settings,
+    template: StockAgent[None, str],
+    model_name: str | None,
+) -> tuple[StockAgent[None, str], SessionPlugins[None], AsyncExitStack, ACPSessionConfig[None]]:
+    """Load per-session plugins rooted at `session.cwd`, bind them onto a `StockAgent`, and return its ACP config."""
+    folder = Path(session.cwd).resolve()
+    models = ModelResolver(console=console, store=store, pool_accounts=lambda: effective.pool_accounts)
+    loader: SessionPlugins[None]
+    model_defaults = ModelDefaults[None](lambda name: _model_settings(store, loader, name))
+    loader = SessionPlugins[None](
+        process=process,
+        console=console,
+        commands=Commands(workspace=lambda: folder),
+        session_start=lambda: SessionStart(agent=template, settings=session_settings),
+        setting=lambda key: effective.model_dump(mode='json', include={SETTING_FIELDS[key]})[SETTING_FIELDS[key]],
+        workspace=lambda: folder,
+        resolve_model=models.resolve,
+        model_settings=model_defaults.defaults,
+        settings_overrides=None if effective.acp_sub_agents else {'coder': {'sub_agents': False}},
+    )
+    models.plugins = loader.model_providers
+    permissions = Permissions[None]('read-only')
+    stack = AsyncExitStack()
+    try:
+        await loader.load_all(exclude=('ask_user',))
+        plugin_capabilities = loader.run_capabilities()
+        expanded = await models.expand(model_name) if model_name is not None else []
+        selected_model = expanded[0] if expanded else model_name
+        bound: list[AgentCapability[None]] = [
+            *plugin_capabilities,
+            permissions,
+            KeepDelegatesChecked[None](permissions=permissions),
+            NON_STRICT_SCHEMAS,
+            SessionModels[None](lambda _, name: resolve_model_name(models.resolve, name)),
+            *([] if len(expanded) <= 1 else [SelectionFallback[None](*expanded)]),
+            *([] if not effective.instructions else [Capability[None](instructions=effective.instructions)]),
+            SavedContextWindows[None](partial(saved_context_window, store)),
+            model_defaults,
+        ]
+        session_agent = template.with_plugins(bound, model=selected_model)
+        await stack.enter_async_context(session_agent)
+        config = await _session_config(session, store=store, configured=plugin_capabilities)
+    except BaseException:
+        with CancelScope(shield=True):
+            await stack.aclose()
+            await loader.close('error')
+        raise
+    return session_agent, loader, stack, config
+
+
 @asynccontextmanager
 async def open_acp_agent(
     *,
@@ -221,6 +279,8 @@ async def open_acp_agent(
     Every file write and shell command is held for approval, which the adapter asks the client for;
     `KeepDelegatesChecked` refuses any delegate that would run without `Permissions('read-only')`.
     """
+    # The agent's identity, which a distribution of Pax replaces; the command that opens it may differ.
+    name, version = agent_name(), installed().version
     if stock:
         async with open_stock_agent(
             workspace=workspace,
@@ -230,14 +290,15 @@ async def open_acp_agent(
         ) as agent:
             yield PaxACPAgent(
                 agent,
-                # The agent's identity, which a distribution of Pax replaces; the command that opens it may differ.
-                name=agent_name(),
-                version=installed().version,
+                name=name,
+                version=version,
                 session_config=lambda session: _session_config(session, store=store),
                 usage_limits=usage_limits,
             )
         return
 
+    if 'ask_user' in launch_plugins:
+        raise ValueError('`ask_user` cannot run under `acp` (requires a terminal)')
     effective = (
         settings
         if settings is not None
@@ -252,7 +313,10 @@ async def open_acp_agent(
     model_name = model if isinstance(model, str) else None
     session_settings = effective.model_copy(update={'model': model_name}) if model_name is not None else effective
     template = StockAgent(
-        model if isinstance(model, Model) else None, deps_type=type(None), output_type=str, capabilities=[]
+        model if isinstance(model, Model) else None,
+        deps_type=type(None),
+        output_type=str,
+        capabilities=[],
     )
     sessions: dict[str, tuple[StockAgent[None, str], SessionPlugins[None], AsyncExitStack]] = {}
 
@@ -265,44 +329,16 @@ async def open_acp_agent(
 
     async def build_session(session: ACPSession) -> ACPSessionConfig[None]:
         await close_session(session.session_id)
-        folder = Path(session.cwd).resolve()
-        models = ModelResolver(console=console, store=store, pool_accounts=lambda: effective.pool_accounts)
-        loader: SessionPlugins[None]
-        model_defaults = ModelDefaults[None](lambda name: _model_settings(store, loader, name))
-        loader = SessionPlugins[None](
+        session_agent, loader, stack, config = await _open_session_agent(
+            session,
             process=process,
+            store=store,
             console=console,
-            commands=Commands(workspace=lambda: folder),
-            session_start=lambda: SessionStart(agent=template, settings=session_settings),
-            setting=lambda key: effective.model_dump(mode='json', include={SETTING_FIELDS[key]})[SETTING_FIELDS[key]],
-            workspace=lambda: folder,
-            resolve_model=models.resolve,
-            model_settings=model_defaults.defaults,
-            settings_overrides=None if effective.acp_sub_agents else {'coder': {'sub_agents': False}},
+            effective=effective,
+            session_settings=session_settings,
+            template=template,
+            model_name=model_name,
         )
-        models.plugins = loader.model_providers
-        permissions = Permissions[None]('read-only')
-        stack = AsyncExitStack()
-        try:
-            await loader.load_all(exclude=('ask_user',))
-            plugin_capabilities = loader.run_capabilities()
-            bound: list[AgentCapability[None]] = [
-                *plugin_capabilities,
-                permissions,
-                KeepDelegatesChecked[None](permissions=permissions),
-                NON_STRICT_SCHEMAS,
-                SessionModels[None](lambda _, name: resolve_model_name(models.resolve, name)),
-                SavedContextWindows[None](partial(saved_context_window, store)),
-                model_defaults,
-            ]
-            session_agent = template.with_plugins(bound, model=model_name)
-            await stack.enter_async_context(session_agent)
-            config = await _session_config(session, store=store, configured=plugin_capabilities)
-        except BaseException:
-            with CancelScope(shield=True):
-                await stack.aclose()
-                await loader.close('error')
-            raise
         sessions[session.session_id] = (session_agent, loader, stack)
         return config
 
@@ -316,8 +352,8 @@ async def open_acp_agent(
             template,
             on_close=close_session,
             session_context=get_session_context,
-            name=agent_name(),
-            version=installed().version,
+            name=name,
+            version=version,
             session_config=build_session,
             usage_limits=usage_limits,
         )

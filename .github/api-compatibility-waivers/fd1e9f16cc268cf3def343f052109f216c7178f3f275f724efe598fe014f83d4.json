@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "Not a compatibility impact: `USER_ONLY_SETTINGS` only gains the new `acp_sub_agents` setting (alongside the already-waived `input.*` settings), which no earlier release had, so no existing project file sets it. Every setting it held before stays user-only.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15742"
+}

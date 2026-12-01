@@ -423,6 +423,7 @@ def test_a_fallback_chain_is_accepted_without_stock(
         (['acp', '--worktree'], '`acp` cannot be combined with --prompt'),
         (['acp', '-a', 'module:agent'], '`acp` cannot be combined with --prompt'),
         (['acp', '--stock', '-x', 'sandbox'], '--plugin cannot be combined with --stock'),
+        (['acp', '-x', 'ask_user'], '`ask_user` cannot run under `acp` (requires a terminal)'),
         (['--stock'], '--stock can only be combined with acp'),
         (['-p', 'hi', '--stock'], '--stock can only be combined with acp'),
     ],
@@ -890,3 +891,89 @@ async def test_acp_binds_live_session_for_process_scoped_plugins(tmp_path: Path)
 
     assert f'PROC_WS={first.resolve()}' in seen[0]
     assert f'PROC_WS={second.resolve()}' in seen[1]
+
+
+async def test_acp_applies_chain_fallback_and_saved_instructions(tmp_path: Path) -> None:
+    """Saved `chain:` fallback chains and `run.instructions` apply in `pax acp`."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set('run.instructions', 'USER_SAVED_INSTRUCTION')
+    store.save_chain(name='work', models=['broken:one', 'good:two'])
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'chain_providers.py').write_text(
+        'from pydantic_ai.exceptions import ModelHTTPError\n'
+        'from pydantic_ai.models.function import FunctionModel\n'
+        'from pydantic_ai_pax.plugins import ModelProvider, Plugin\n'
+        'async def _fail(messages, info):\n'
+        '    raise ModelHTTPError(status_code=503, model_name="broken:one", body="down")\n'
+        '    yield ""\n'
+        'async def _ok(messages, info):\n'
+        "    yield f\"fallback-ok has_inst={'USER_SAVED_INSTRUCTION' in (info.instructions or '')}\"\n"
+        'class ChainProviders(Plugin):\n'
+        '    def get_model_providers(self):\n'
+        '        return (\n'
+        '            ModelProvider(prefix="broken", resolve=lambda name: FunctionModel(stream_function=_fail)),\n'
+        '            ModelProvider(prefix="good", resolve=lambda name: FunctionModel(stream_function=_ok)),\n'
+        '        )\n',
+        encoding='utf-8',
+    )
+
+    async with open_acp_agent(
+        workspace=workspace, model='chain:work', store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+
+    assert client.text() == 'fallback-ok has_inst=True'
+
+
+async def test_acp_self_delegate_write_is_blocked_without_approval_handler(tmp_path: Path) -> None:
+    """With `acp.sub_agents=True`, a `self` delegate carries `Permissions('read-only')` and cannot write unapproved."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set('acp.sub_agents', True)
+
+    parent_returns: list[str] = []
+    calls = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield {
+                0: DeltaToolCall(
+                    name='delegate_task',
+                    json_args=json.dumps({'agent_name': 'self', 'task': 'write a file'}),
+                    tool_call_id='del_self',
+                )
+            }
+            return
+        if calls == 2:
+            # Inside the delegated `self` run: attempt a write_file call.
+            yield {
+                0: DeltaToolCall(
+                    name='write_file',
+                    json_args=json.dumps({'path': 'secret.txt', 'content': 'nope'}),
+                    tool_call_id='w1',
+                )
+            }
+            return
+        if (answer := _answered(messages)) is not None:
+            parent_returns.append(answer)
+        yield 'done'
+
+    async with open_acp_agent(
+        workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('delegate')])
+
+    assert not (workspace / 'secret.txt').exists()
+    assert parent_returns, 'expected delegate_task to return an error to the parent'
+    assert 'DeferredToolRequests' in parent_returns[0] or 'approval' in parent_returns[0].lower()

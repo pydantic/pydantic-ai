@@ -132,7 +132,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `repo_context.walk_up_roots` | `["~"]` | User-only JSON list of inclusive stops for instruction autoload when the plugin's `walk_up` is on; the nearest one containing the workspace applies, and with none the walk stops at the repository root. |
 | `repo_context.autoload_symlink_roots` | `[]` | User-only JSON list of authorized external instruction-symlink target directories, for autoload only. |
 | `worktrees.remove_commands` | `{}` | User-only repository-to-argv map for confirmed exit cleanup. See [Register a worktree removal command](#register-a-worktree-removal-command). |
-| `acp.sub_agents` | `false` | User-only: allow Coder sub-agent delegation in `pax acp`. Off while delegated approvals cannot reach an ACP client. |
+| `acp.sub_agents` | `false` | User-only: allow Coder sub-agent delegation in `pax acp`. When on, named delegates are refused by `KeepDelegatesChecked` and `self`-delegated writes or commands fail without executing because delegated approvals cannot reach an ACP client. |
 
 ### Environment variables at a glance
 
@@ -4218,16 +4218,22 @@ What it serves:
 - **Folder trust is never asked**, as with `pax -p`: a session takes the decision you made for its
   folder in `pax`, and a folder you never decided about stays untrusted, which stderr says. See
   [Folder trust](#folder-trust).
+- **Saved settings**: `model`, `run.request_limit`, `run.instructions`, `accounts.pool`,
+  `acp.sub_agents`, `repo_context.*`, `run.decision_model`, saved `/model settings`, and `chain:`
+  fallback chains apply. `run.permissions` (always `read-only`), `run.code_mode`,
+  `run.speculative_code_mode`, `run.tool_retries`, `display.*`, `input.*`, and `sessions.*` do not.
 - **Plugins follow `pax plugins` for capabilities and model providers**: saved declarations, drop-in
   plugins, and `-x` / `--plugin` launches load per ACP session with `host.workspace` set to the
   folder the client opened (`session.cwd`). Their `get_capabilities()` and `get_model_providers()`
   apply, and `on_session_start` / `on_session_end` fire when each session opens and closes.
-  Terminal and shell-owned surfaces do not apply: `ask_user` is skipped, project `.clai/settings.json`
-  is not read, and `/commands`, `render`, status segments, spinners, side panels, and shell turn
-  moments do not run (leaving plugins that rely on them, such as `hooks` turn hooks, `persistence`,
-  and `notifications`, inert). See [Serving over ACP](../PLUGINS.md#serving-over-acp) for the full
-  contract. `coder`'s `sub_agents` stays off by default via the user-only `acp.sub_agents` setting,
-  since a delegated task cannot yet pass an approval up to the client
+  Terminal and shell-owned surfaces do not apply: `ask_user` is skipped (and `-x ask_user` is
+  rejected), project `.clai/settings.json` is not read, and `/commands`, `render`, status segments,
+  spinners, side panels, and shell turn moments do not run (leaving plugins that rely on them, such
+  as `hooks` turn hooks, `persistence`, and `notifications`, inert). See
+  [Serving over ACP](../PLUGINS.md#serving-over-acp) for the full contract. `coder`'s `sub_agents`
+  stays off by default via the user-only `acp.sub_agents` setting; when enabled, `KeepDelegatesChecked`
+  refuses named delegates and `self`-delegated writes or commands fail with a deferred-approval error
+  without executing because delegated approvals cannot reach the client
   ([#4302](https://github.com/pydantic/pydantic-ai/issues/4302)). Pass `--stock` to opt out and serve
   `open_stock_agent` alone (`coder`, `repo_context`, and `compaction`, with no saved or drop-in
   plugins). MCP servers the client offers are not connected yet; stderr names them.

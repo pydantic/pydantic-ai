@@ -829,6 +829,8 @@ def _validate_acp_args(args: argparse.Namespace, parser: argparse.ArgumentParser
         )
     if args.stock and args.plugin:
         parser.error('--plugin cannot be combined with --stock')
+    if args.command == 'acp' and 'ask_user' in args.plugin:
+        parser.error('`ask_user` cannot run under `acp` (requires a terminal)')
 
 
 def _validate_login_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:

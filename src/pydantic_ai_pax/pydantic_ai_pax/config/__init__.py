@@ -257,7 +257,11 @@ class Settings(BaseModel):
     )
     acp_sub_agents: bool = Field(
         default=False,
-        description='Allow Coder sub-agent delegation in pax acp. Off while delegated approvals cannot reach an ACP client.',
+        description=(
+            'Allow Coder sub-agent delegation in pax acp. When on, named delegates are refused by '
+            'KeepDelegatesChecked and self-delegated writes or shell commands fail without running '
+            'because delegated approvals cannot reach an ACP client.'
+        ),
     )
 
     @field_validator('footer_fields')
