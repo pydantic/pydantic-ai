@@ -11,7 +11,7 @@ from termflow.tui.textinput import TextInput, TextInputResult
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference
-from pydantic_ai_pax.config.credential_store import save_codex_credentials
+from pydantic_ai_pax.config.credential_store import delete_credentials, save_codex_credentials
 from pydantic_ai_pax.plugins.keys import KeySlot, choose_key, on_loop
 from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
@@ -215,9 +215,10 @@ async def test_key_slot_lifecycle_and_notes() -> None:
     with pytest.raises(UserError, match='DEMO_TOKEN is missing'):
         await to_thread.run_sync(slot.resolve)
 
-    # Corrupt `/keys` bundle is reported by `note()` without raising.
+    # Corrupt `/keys` bundle is reported by `note()` without raising; restore it afterwards.
     await to_thread.run_sync(lambda: save_codex_credentials(account='api-keys', value='not-json'))
     assert await to_thread.run_sync(slot.note) == '/keys is unreadable'
+    await to_thread.run_sync(lambda: delete_credentials(account='api-keys'))
 
     # Clearing removes only the slot reference.
     await to_thread.run_sync(slot.clear)
