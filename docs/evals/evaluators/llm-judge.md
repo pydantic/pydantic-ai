@@ -113,7 +113,7 @@ dataset = Dataset(
 )
 ```
 
-The judge sees each part in its own section: `<Input>`, `<Output>`, `<ExpectedOutput>` and `<Rubric>`. When the input, output or expected output contains section tags, the section tags get a number, such as `<Output_1>`, and the content goes in as written.
+The judge sees each part in its own section: `<Input>`, `<Output>`, `<ExpectedOutput>` and `<Rubric>`. When the input, output or expected output contains section tags, the section tags get a number, such as `<Output_1>`, and the content goes in as written. The rubric goes in as written too, so a rubric that names a section by its tag, such as `<Output>`, then refers to whatever in the content uses that tag.
 
 ### Model Selection
 

@@ -441,8 +441,9 @@ def _build_prompt(
 
     When the input, output or expected output contains a section tag, every section's tags get the
     first number not used in any of them or in the rubric, as in `<Output_1>`. So the content goes in as
-    written, in tags it can't contain. The rubric doesn't trigger this: it can refer to the sections
-    by their tags.
+    written, in tags it can't contain. The rubric doesn't trigger this and goes in as written too, so
+    once the tags are numbered, a rubric that names a section by its tag, such as `<Output>`, refers
+    to whatever in the content uses that tag.
 
     Returns the prompt along with the opening tag of each section it carries by section name, so that
     a judge which has to put its question in a field description can name what it was actually given.

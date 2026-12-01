@@ -580,6 +580,24 @@ async def test_section_tags_are_numbered_when_the_content_contains_one(
     assert prompts == [expected_prompt]
 
 
+async def test_a_rubric_that_names_a_section_goes_in_as_written_with_numbered_section_tags() -> None:
+    model, prompts = _prompt_capture()
+    await judge_output('<output>42</output>', 'The text in <Output> is polite', model=model)
+
+    assert prompts == snapshot(
+        [
+            """\
+<Output_1>
+<output>42</output>
+</Output_1>
+<Rubric_1>
+The text in <Output> is polite
+</Rubric_1>\
+"""
+        ]
+    )
+
+
 @pytest.mark.parametrize(
     'strings,rubric',
     [
