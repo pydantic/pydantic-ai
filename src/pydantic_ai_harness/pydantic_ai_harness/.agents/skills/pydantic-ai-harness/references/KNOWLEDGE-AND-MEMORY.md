@@ -5,7 +5,7 @@ notebook the model writes and searches across runs), `ConversationSearch` (BM25 
 history `StepPersistence` already stored, including turns compaction dropped), `WorkLog` (a log
 of every tool call with its full result, and the model's replies, that the model searches and reads
 back), `Skills` (Agent Skills `SKILL.md` files loaded on demand), and `PydanticAIDocs` (fetch Pydantic AI docs pages on
-demand), and `CurrentTime` (today's date or hour in the instructions). `Skills` and the optional Pixeltable
+demand), and `AnnounceCurrentTime` (today's date or hour in the instructions). `Skills` and the optional Pixeltable
 integration require extras.
 
 | Need | Use |
@@ -15,7 +15,7 @@ integration require extras.
 | Full tool results compaction cleared or `ToolOutputLimits` reduced, including calls inside Code Mode | `WorkLog` (with `ResetCompaction`, see CONTEXT-MANAGEMENT.md) |
 | Specialized instructions the model pulls in only when relevant | `Skills` |
 | Agent that writes Pydantic AI code and needs current docs | `PydanticAIDocs` |
-| Answers that depend on today's date | `CurrentTime` |
+| Answers that depend on today's date | `AnnounceCurrentTime` |
 
 ## Memory
 
@@ -434,7 +434,7 @@ local path, the first read of each topic in a run fetches it from GitHub (every 
 `cache=False`). `~` is not expanded. It never runs git, so keep a local checkout current yourself. Use `pydantic_ai_harness.pydantic_ai_docs`; the old `docs`
 module and `PyaiDocs` names are deprecated (keep `PyaiDocs` only to load old specs).
 
-## CurrentTime
+## AnnounceCurrentTime
 
 Adds one instruction stating the weekday and date (`precision='date'`, the default) or the hour
 (`precision='hour'`) in `timezone` (an IANA name or a `tzinfo`, default UTC; a name needs the system
@@ -446,9 +446,9 @@ cache holds; there is no finer precision than the hour.
 ```python
 from pydantic_ai import Agent
 
-from pydantic_ai_harness import CurrentTime
+from pydantic_ai_harness import AnnounceCurrentTime
 
-agent = Agent('test', capabilities=[CurrentTime(timezone='Europe/Amsterdam')])
+agent = Agent('test', capabilities=[AnnounceCurrentTime(timezone='Europe/Amsterdam')])
 ```
 
 ## See also
@@ -458,6 +458,6 @@ agent = Agent('test', capabilities=[CurrentTime(timezone='Europe/Amsterdam')])
 - https://pydantic.dev/docs/ai/harness/work-log/
 - https://pydantic.dev/docs/ai/harness/skills/
 - https://pydantic.dev/docs/ai/harness/pydantic-ai-docs/
-- https://pydantic.dev/docs/ai/harness/current-time/
+- https://pydantic.dev/docs/ai/harness/announce-current-time/
 - https://pydantic.dev/docs/ai/harness/step-persistence/
 - https://pydantic.dev/docs/ai/capabilities/on-demand/
