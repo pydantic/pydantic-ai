@@ -1,15 +1,15 @@
-"""The private keyed-state engine that loaded and lowered instructions are folded, recorded and rendered with."""
+"""The private keyed-state engine that loaded and lowered instructions are folded and recorded with.
+
+These unit-test `_state` directly because what they pin can't be seen in an `Agent` run's requests or a VCR cassette:
+the order the fold keeps its keys in (which decides the order statements are rendered in only once several keys
+change together), and the recorder's decision to skip a statement that hasn't changed (which leaves no trace in what
+the model is sent). Rendering a change as a diff is covered through `Agent` runs in `test_instruction_updates.py`.
+"""
 
 from __future__ import annotations as _annotations
 
-from collections.abc import Callable
-
 from pydantic_ai import _state
 from pydantic_ai.messages import InstructionDeltaPart, ModelRequest, UserPromptPart
-
-
-def test_text_hash_is_sha256_hex():
-    assert _state.text_hash('a') == 'ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb'
 
 
 def test_statement_hash_is_lazy_and_absent_for_a_withdrawal():
@@ -65,22 +65,3 @@ def test_record_on_appends_to_every_target_and_skips_no_changes():
     assert [len(target.parts) for target in targets] == [1, 1]
     _state.record_on(targets, [change])
     assert [target.parts[-1] for target in targets] == [change, change]
-
-
-def test_render_change():
-    def diff(previous: str) -> str:
-        return f'diff from {previous}'
-
-    base = _state.text_hash('base')
-    # Matching base and a shorter diff.
-    assert render('x' * 40, 'base', base, diff) == 'diff from base'
-    # The diff isn't shorter.
-    assert render('short', 'base', base, diff) == 'short'
-    # A base the model doesn't have, no base, or no hash recorded: the full value.
-    assert render('x' * 40, 'other', base, diff) == 'x' * 40
-    assert render('x' * 40, None, base, diff) == 'x' * 40
-    assert render('x' * 40, 'base', None, diff) == 'x' * 40
-
-
-def render(full: str, previous: str | None, base_hash: str | None, diff: Callable[[str], str]) -> str:
-    return _state.render_change(full=full, previous=previous, base_hash=base_hash, diff=diff)
