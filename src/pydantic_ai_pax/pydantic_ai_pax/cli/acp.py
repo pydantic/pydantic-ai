@@ -79,57 +79,6 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
     `authenticate` stays harness's no-op: credentials are read when a turn runs.
     """
 
-    def __init__(
-        self,
-        agent: AbstractAgent[None, str],
-        *,
-        on_close: Callable[[str], Awaitable[None]] | None = None,
-        current_agent: ContextVar[AbstractAgent[None, str] | None] | None = None,
-        session_context: Callable[[str], tuple[AbstractAgent[None, str] | None, LiveRuntime | None]] | None = None,
-        name: str | None = None,
-        version: str = '0.0.0',
-        session_config: Callable[[ACPSession], Awaitable[ACPSessionConfig[None]]] | None = None,
-        usage_limits: UsageLimits | None = None,
-    ) -> None:
-        super().__init__(
-            agent,
-            name=name,
-            version=version,
-            session_config=session_config,
-            usage_limits=usage_limits,
-        )
-        self._on_close = on_close
-        self._current_agent = current_agent
-        self._session_context = session_context
-
-    async def prompt(
-        self,
-        session_id: str,
-        prompt: list[
-            schema.TextContentBlock
-            | schema.ImageContentBlock
-            | schema.AudioContentBlock
-            | schema.ResourceContentBlock
-            | schema.EmbeddedResourceContentBlock
-        ],
-        **kwargs: object,
-    ) -> schema.PromptResponse:
-        if self._current_agent is None or self._session_context is None:
-            return await super().prompt(session_id=session_id, prompt=prompt, **kwargs)
-        agent, live_session = self._session_context(session_id)
-        token = self._current_agent.set(agent)
-        with handling(live_session) if live_session is not None else nullcontext():
-            try:
-                return await super().prompt(session_id=session_id, prompt=prompt, **kwargs)
-            finally:
-                self._current_agent.reset(token)
-
-    async def close_session(self, session_id: str, **kwargs: object) -> schema.CloseSessionResponse | None:
-        response = await super().close_session(session_id, **kwargs)
-        if self._on_close is not None:
-            await self._on_close(session_id)
-        return response
-
     async def initialize(
         self,
         protocol_version: int,
@@ -152,6 +101,57 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
             args=TERMINAL_AUTH_ARGS,
         )
         return response.model_copy(update={'auth_methods': [method]})
+
+
+class _ManagedPaxACPAgent(PaxACPAgent):
+    """`PaxACPAgent` that dispatches each prompt to its session's bound agent and live-session context."""
+
+    def __init__(
+        self,
+        fallback: AbstractAgent[None, str],
+        *,
+        session_context: Callable[[str], tuple[AbstractAgent[None, str] | None, LiveRuntime | None]],
+        on_close: Callable[[str], Awaitable[None]],
+        name: str | None = None,
+        version: str = '0.0.0',
+        session_config: Callable[[ACPSession], Awaitable[ACPSessionConfig[None]]] | None = None,
+        usage_limits: UsageLimits | None = None,
+    ) -> None:
+        self._current_agent: ContextVar[AbstractAgent[None, str] | None] = ContextVar('pax_acp_agent', default=None)
+        super().__init__(
+            _SessionAgent(fallback, self._current_agent),
+            name=name,
+            version=version,
+            session_config=session_config,
+            usage_limits=usage_limits,
+        )
+        self._session_context = session_context
+        self._on_close = on_close
+
+    async def prompt(
+        self,
+        session_id: str,
+        prompt: list[
+            schema.TextContentBlock
+            | schema.ImageContentBlock
+            | schema.AudioContentBlock
+            | schema.ResourceContentBlock
+            | schema.EmbeddedResourceContentBlock
+        ],
+        **kwargs: object,
+    ) -> schema.PromptResponse:
+        agent, live_session = self._session_context(session_id)
+        token = self._current_agent.set(agent)
+        with handling(live_session) if live_session is not None else nullcontext():
+            try:
+                return await super().prompt(session_id=session_id, prompt=prompt, **kwargs)
+            finally:
+                self._current_agent.reset(token)
+
+    async def close_session(self, session_id: str, **kwargs: object) -> schema.CloseSessionResponse | None:
+        response = await super().close_session(session_id, **kwargs)
+        await self._on_close(session_id)
+        return response
 
 
 def _runs_terminal_auth(capabilities: schema.ClientCapabilities | None) -> bool:
@@ -254,11 +254,17 @@ async def open_acp_agent(
     template = StockAgent(
         model if isinstance(model, Model) else None, deps_type=type(None), output_type=str, capabilities=[]
     )
-    current_agent: ContextVar[AbstractAgent[None, str] | None] = ContextVar('pax_acp_agent', default=None)
-    dispatch_agent = _SessionAgent(template, current_agent)
     sessions: dict[str, tuple[StockAgent[None, str], SessionPlugins[None], AsyncExitStack]] = {}
 
+    async def close_session(session_id: str) -> None:
+        if (entry := sessions.pop(session_id, None)) is not None:
+            _agent, loader, stack = entry
+            with CancelScope(shield=True):
+                await stack.aclose()
+                await loader.close('exit')
+
     async def build_session(session: ACPSession) -> ACPSessionConfig[None]:
+        await close_session(session.session_id)
         folder = Path(session.cwd).resolve()
         models = ModelResolver(console=console, store=store, pool_accounts=lambda: effective.pool_accounts)
         loader: SessionPlugins[None]
@@ -268,7 +274,7 @@ async def open_acp_agent(
             console=console,
             commands=Commands(workspace=lambda: folder),
             session_start=lambda: SessionStart(agent=template, settings=session_settings),
-            setting=lambda key: effective.model_dump()[SETTING_FIELDS[key]],
+            setting=lambda key: effective.model_dump(mode='json', include={SETTING_FIELDS[key]})[SETTING_FIELDS[key]],
             workspace=lambda: folder,
             resolve_model=models.resolve,
             model_settings=model_defaults.defaults,
@@ -300,23 +306,15 @@ async def open_acp_agent(
         sessions[session.session_id] = (session_agent, loader, stack)
         return config
 
-    async def close_session(session_id: str) -> None:
-        if (entry := sessions.pop(session_id, None)) is not None:
-            _agent, loader, stack = entry
-            with CancelScope(shield=True):
-                await stack.aclose()
-                await loader.close('exit')
-
     def get_session_context(session_id: str) -> tuple[AbstractAgent[None, str] | None, LiveRuntime | None]:
         entry = sessions.get(session_id)
         return (entry[0], entry[1].live_session) if entry is not None else (None, None)
 
     reason: SessionEndReason = 'error'
     try:
-        yield PaxACPAgent(
-            dispatch_agent,
+        yield _ManagedPaxACPAgent(
+            template,
             on_close=close_session,
-            current_agent=current_agent,
             session_context=get_session_context,
             name=agent_name(),
             version=installed().version,

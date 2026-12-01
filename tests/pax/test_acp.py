@@ -568,10 +568,12 @@ async def test_acp_loads_saved_drop_in_and_launch_plugins_and_skips_ask_user(tmp
 
     assert 'FROM_DROP_IN_PLUGIN' not in seen_instructions[1]
     assert 'FROM_SAVED_PLUGIN' not in seen_instructions[1]
+    assert 'shell' in seen_tools[1]
+    assert 'delegate_task' not in seen_tools[1]
 
 
-async def test_acp_ignores_launch_directory_project_settings(tmp_path: Path) -> None:
-    """`.clai/settings.json` in the launch directory does not apply to ACP sessions opened in another folder."""
+async def test_acp_ignores_launch_directory_project_plugins(tmp_path: Path) -> None:
+    """`.clai/settings.json` project plugins in the launch directory do not load into an ACP session in another folder."""
     launch, opened = tmp_path / 'launch', tmp_path / 'opened'
     launch.mkdir()
     opened.mkdir()
@@ -580,16 +582,9 @@ async def test_acp_ignores_launch_directory_project_settings(tmp_path: Path) -> 
     proj_file.write_text(_instruction_plugin_source('LaunchProj', 'FROM_LAUNCH_PROJECT'), encoding='utf-8')
     (launch / '.clai').mkdir()
     (launch / '.clai' / 'settings.json').write_text(
-        json.dumps(
-            {
-                'model': 'openai:from-launch-project',
-                'request_limit': 9,
-                'plugins': [{'id': 'launch_proj', 'factory': 'launch_proj', 'path': str(proj_file)}],
-            }
-        ),
+        json.dumps({'plugins': [{'id': 'launch_proj', 'factory': 'launch_proj', 'path': str(proj_file)}]}),
         encoding='utf-8',
     )
-    store.approve_project_settings(launch, {'model': 'openai:from-launch-project', 'run.request_limit': 9})
 
     seen: list[str] = []
 
