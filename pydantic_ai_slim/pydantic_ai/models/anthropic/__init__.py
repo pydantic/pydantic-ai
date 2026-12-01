@@ -435,10 +435,6 @@ _FILE_AND_CONTAINER_IDS_UNSUPPORTED_CLIENTS = (AsyncAnthropicBedrock, AsyncAnthr
 _STATELESS_NATIVE_TOOL_KINDS = frozenset(
     {WebSearchTool.kind, 'web_search_tool_result', WebFetchTool.kind, ToolSearchTool.kind, AdvisorTool.kind}
 )
-# Wire types of the assistant-turn blocks that call a server-side tool. A result block in the same turn names its call by
-# `tool_use_id`; `AnthropicModel._leading_late_native_tool_results` uses them to tell a result for a call made in an
-# earlier response from one answered in the same turn.
-_NATIVE_TOOL_CALL_BLOCK_TYPES = frozenset({'server_tool_use', 'mcp_tool_use'})
 # The advisor tool is documented for the direct Anthropic API and Claude Platform on AWS only. Claude Platform on AWS
 # is `AsyncAnthropicAWS`, an `AsyncAnthropic` subclass, so it keeps the tool. The Bedrock Messages API
 # (`AsyncAnthropicBedrockMantle`, which isn't an `AsyncAnthropicBedrock` subclass) is listed explicitly: verified
@@ -3514,7 +3510,11 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         """Append a `ModelResponse`'s assistant turn to `map_context.anthropic_messages`."""
         assistant_content_params: list[_AssistantContentBlockParam] = []
         carried_thinking_params: list[BetaTextBlockParam] = []
+        late_return_ids = self._late_native_tool_return_ids(message)
+        # The blocks that open the content and are all results for native calls made in an earlier response.
+        late_results = 0
         for response_part in message.parts:
+            emitted = len(assistant_content_params)
             match response_part:
                 case TextPart():
                     self._map_text_part(message, response_part, assistant_content_params)
@@ -3538,14 +3538,21 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     raise _unconverted_speech_part_error()
                 case _:
                     assert_never(response_part)
+            if (
+                late_results == emitted
+                and isinstance(response_part, NativeToolReturnPart)
+                and response_part.tool_call_id in late_return_ids
+            ):
+                late_results = len(assistant_content_params)
         self._append_model_response_turns(
-            assistant_content_params, carried_thinking_params, map_context.anthropic_messages
+            assistant_content_params, carried_thinking_params, late_results, map_context.anthropic_messages
         )
 
     @staticmethod
     def _append_model_response_turns(
         assistant_content_params: list[_AssistantContentBlockParam],
         carried_thinking_params: list[BetaTextBlockParam],
+        late_results: int,
         anthropic_messages: list[BetaMessageParam],
     ) -> None:
         if carried_thinking_params:
@@ -3558,8 +3565,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             insert_at = len(anthropic_messages)
             while insert_at > 0 and anthropic_messages[insert_at - 1]['role'] == 'system':
                 insert_at -= 1
-            leading_results = AnthropicModel._leading_late_native_tool_results(assistant_content_params)
-            if leading_results:
+            if late_results:
                 # A response that opens with results for native calls made in an earlier
                 # response (e.g. a late `tool_search_tool_result`) can't have the carried
                 # thinking turn between that call and its result: Anthropic rejects the
@@ -3568,34 +3574,27 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 # carried-thinking user turn, so the call and its result stay adjacent and the
                 # thinking is still sent. The rest of the content follows as today.
                 anthropic_messages.insert(
-                    insert_at, {'role': 'assistant', 'content': assistant_content_params[:leading_results]}
+                    insert_at, {'role': 'assistant', 'content': assistant_content_params[:late_results]}
                 )
                 anthropic_messages.insert(insert_at + 1, {'role': 'user', 'content': carried_thinking_params})
-                assistant_content_params = assistant_content_params[leading_results:]
+                assistant_content_params = assistant_content_params[late_results:]
             else:
                 anthropic_messages.insert(insert_at, {'role': 'user', 'content': carried_thinking_params})
         if len(assistant_content_params) > 0:
             anthropic_messages.append({'role': 'assistant', 'content': assistant_content_params})
 
-    @staticmethod
-    def _leading_late_native_tool_results(
-        assistant_content_params: list[_AssistantContentBlockParam],
-    ) -> int:
-        """How many leading blocks are results for native calls made in an earlier response.
-
-        Every native tool result block names its call by `tool_use_id`, which no other assistant block has. A result is
-        late when that id names no `server_tool_use` or `mcp_tool_use` block in the same content. The count stops at the
-        first block that isn't a late result, so only a leading run is split off.
-        """
-        blocks = [cast('dict[str, Any]', block) for block in assistant_content_params]
-        call_ids = {block['id'] for block in blocks if block['type'] in _NATIVE_TOOL_CALL_BLOCK_TYPES}
-        count = 0
-        for block in blocks:
-            tool_use_id = block.get('tool_use_id')
-            if tool_use_id is None or tool_use_id in call_ids:
-                break
-            count += 1
-        return count
+    def _late_native_tool_return_ids(self, message: ModelResponse) -> set[str]:
+        """The ids of the replayed native tool returns in `message` whose call was made in an earlier response."""
+        call_ids = {
+            part.tool_call_id
+            for part in message.parts
+            if isinstance(part, NativeToolCallPart) and self._replays_native_tool_part(message, part)
+        }
+        return {
+            part.tool_call_id
+            for part in message.parts
+            if isinstance(part, NativeToolReturnPart) and part.tool_call_id not in call_ids
+        }
 
     def _register_thread_computer_calls(
         self, thread_history: Sequence[ModelMessage], map_context: _MapMessagesContext

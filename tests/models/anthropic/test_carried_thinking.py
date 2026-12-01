@@ -29,6 +29,8 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.capabilities import ToolSearch
+from pydantic_ai.messages import NativeToolSearchCallPart, NativeToolSearchReturnPart
 
 from ..._inline_snapshot import snapshot
 from ...cassette_utils import single_request_body
@@ -203,6 +205,95 @@ async def test_carried_thinking_accepted_with_thinking_enabled(
     assert result.output == snapshot(
         "A longer duration means more interest-rate risk, as the bond's price will be more sensitive to changes in interest rates."
     )
+
+
+# A `tool_search` call whose result opens the next response
+# (https://github.com/pydantic/pydantic-ai/issues/13239): the API stopped for `get_time` before the search result,
+# and the response with the result also carries reasoning. The result goes out as an assistant turn of its own,
+# ahead of the carried reasoning, so nothing sits between the `server_tool_use` and its result.
+_LATE_TOOL_SEARCH_RESULT_HISTORY: list[ModelMessage] = [
+    ModelRequest(parts=[UserPromptPart(content='Find the weather tool, and also call get_time.')]),
+    ModelResponse(
+        parts=[
+            NativeToolSearchCallPart(
+                args={'queries': ['weather']},
+                tool_call_id='srvtoolu_01',
+                provider_name='anthropic',
+                provider_details={'strategy': 'regex'},
+            ),
+            ToolCallPart('get_time', {}, 'toolu_01'),
+        ],
+        provider_name='anthropic',
+    ),
+    ModelRequest(parts=[ToolReturnPart('get_time', '12:00', 'toolu_01')]),
+    ModelResponse(
+        parts=[
+            NativeToolSearchReturnPart(
+                content={'discovered_tools': [{'name': 'get_weather'}]},
+                tool_call_id='srvtoolu_01',
+                provider_name='anthropic',
+            ),
+            ThinkingPart(content='The search found get_weather, and get_time said 12:00.', provider_name='anthropic'),
+            TextPart(content='It is 12:00, and I found get_weather.'),
+        ],
+        provider_name='anthropic',
+    ),
+]
+
+
+def _tool_search_agent(model: AnthropicModel, model_settings: AnthropicModelSettings | None = None) -> Agent[None, str]:
+    agent = Agent(model, capabilities=[ToolSearch(strategy='regex')], model_settings=model_settings)
+
+    @agent.tool_plain
+    def get_time() -> str:
+        """The current time."""
+        return '12:00'  # pragma: no cover
+
+    @agent.tool_plain(defer_loading=True)
+    def get_weather(city: str) -> str:
+        """The current weather in a city."""
+        return 'Sunny'  # pragma: no cover
+
+    return agent
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'model_settings'),
+    [
+        pytest.param('claude-sonnet-5-5', None, id='sonnet-5-5'),
+        # With extended thinking on, an assistant turn's opening is constrained, and the last assistant turn here
+        # opens with text.
+        pytest.param(
+            'claude-sonnet-4-6',
+            AnthropicModelSettings(anthropic_thinking={'type': 'enabled', 'budget_tokens': 1024}),
+            id='sonnet-4-6-thinking',
+        ),
+    ],
+)
+async def test_carried_thinking_accepted_after_late_tool_search_result(
+    allow_model_requests: None,
+    anthropic_model: AnthropicModelFactory,
+    request_capture: RequestCapture,
+    model_name: str,
+    model_settings: AnthropicModelSettings | None,
+):
+    """Anthropic answers a request whose late `tool_search_tool_result` is an assistant turn ahead of the reasoning."""
+    agent = _tool_search_agent(anthropic_model(model_name, capture=True), model_settings)
+
+    result = await agent.run('Thanks. Just say done.', message_history=_LATE_TOOL_SEARCH_RESULT_HISTORY)
+
+    assert message_shape(request_capture.body('/v1/messages')) == snapshot(
+        [
+            ('user', ['text']),
+            ('assistant', ['server_tool_use', 'tool_use']),
+            ('user', ['tool_result']),
+            ('assistant', ['tool_search_tool_result']),
+            ('user', ['text']),
+            ('assistant', ['text']),
+            ('user', ['text']),
+        ]
+    )
+    assert result.output == snapshot('Done.')
 
 
 async def test_carried_thinking_accepted_on_bedrock_transport(
