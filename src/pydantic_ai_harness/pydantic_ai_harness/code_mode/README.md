@@ -275,8 +275,7 @@ CodeMode(
 
 Pass `resource_limits='unlimited'` only when another execution boundary supplies equivalent limits:
 it removes the time and memory caps, but Monty's default suspension budget stays, since suspensions
-can't be unlimited. `max_duration_secs` is the deprecated name of `max_duration_seconds` and still
-works, with a warning.
+can't be unlimited.
 
 Nested calls also count toward the run's
 [`tool_calls_limit`](https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits), along with the
@@ -610,9 +609,8 @@ namespace, for UIs and other capabilities to follow live:
 - `SpeculativeCallClaimedEvent`, `SpeculativeCallMissedEvent`, `SpeculativeCallEvictedEvent`: once
   the snippet runs.
 
-`closed_statements` and `sandbox_function` are deprecated names of the `closed_statement_count` and
-`sandbox_function_name` fields; they still read, with a warning, and payloads saved under them still
-load.
+A payload saved under the earlier `closed_statements` and `sandbox_function` keys still loads into
+`closed_statement_count` and `sandbox_function_name`.
 
 ### Why isn't a call speculating?
 
@@ -966,8 +964,7 @@ def my_os(*, name, args, kwargs, **_):
 CodeMode(os_access=my_os)
 ```
 
-The callback takes keyword arguments and may be `async`. The deprecated positional form,
-`my_os(name, args, kwargs)`, works until the next breaking release.
+The callback takes keyword arguments and may be `async`.
 
 The return value decides the call's fate:
 

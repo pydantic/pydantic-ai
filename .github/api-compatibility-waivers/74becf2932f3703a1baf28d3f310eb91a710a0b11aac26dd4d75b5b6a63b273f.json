@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "Harness 1.0 removes the 0.x deprecation shims (#12997): the module `__getattr__` in `pydantic_ai_harness.step_persistence.conversations` only resolved the deprecated `SqliteConversationStore` and `ConversationConflict` aliases.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15602"
+}

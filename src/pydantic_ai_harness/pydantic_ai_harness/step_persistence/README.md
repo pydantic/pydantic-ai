@@ -867,8 +867,7 @@ async def move_heads(
 local session store behind Pax's resume browser: alongside the messages it
 keeps Pax's workspace, title, naming, and busy-process metadata. It was
 called `SqliteConversationStore` before the [conversation
-stores](../conversation_store/) took that name; the old name still imports from
-this module, with a `HarnessDeprecationWarning`. For conversations in an application, use core's `ConversationStore`; to copy heads
+stores](../conversation_store/) took that name. For conversations in an application, use core's `ConversationStore`; to copy heads
 already saved here, see [Moving sessions to a
 `ConversationStore`](#moving-sessions-to-a-conversationstore). A conversation
 head is separate from run checkpoints: it includes accepted prompts and
@@ -917,14 +916,6 @@ it. `listing(forked_from=...)` filters by it.
 
 The database is created owner-only where supported and is not encrypted. There
 is no automatic conversation TTL or media garbage collection.
-
-`pydantic_ai_harness.step_persistence.naming` is deprecated and emits
-`HarnessDeprecationWarning` on import: its naming prompt, queue bounds, and
-failure policy are Pax resume-browser policy, not a Harness primitive, and Pax
-now has its own copy. Copy what you use before the module is removed in a future
-release; the conversation store is unaffected. Until then, `SessionNamer` users
-must join the worker before closing its model clients or storage, and failed or
-timed-out naming requests may still incur provider usage.
 
 ## Earlier checkpoints and notifications
 

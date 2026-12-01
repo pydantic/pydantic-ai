@@ -233,7 +233,7 @@ CodeMode(
 )
 ```
 
-Pass `resource_limits='unlimited'` only when another execution boundary supplies equivalent limits: it removes the time and memory caps, but Monty's default suspension budget stays, since suspensions can't be unlimited. `max_duration_secs` is the deprecated name of `max_duration_seconds` and still works, with a warning.
+Pass `resource_limits='unlimited'` only when another execution boundary supplies equivalent limits: it removes the time and memory caps, but Monty's default suspension budget stays, since suspensions can't be unlimited.
 
 Nested calls also count toward the run's [`tool_calls_limit`](../agent.md#usage-limits), along with the `run_code` call making them. Each is checked before it runs, counting pending calls, and one that would exceed the limit ends the run with [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded], as a top-level call does, even if the snippet catches it.
 
@@ -485,7 +485,7 @@ The lifecycle is also emitted as [capability events](../capabilities/overview.md
 - `SpeculativeCallSettledEvent`: only while the stream is flowing; a call that finishes later reports on its claimed or evicted event.
 - `SpeculativeCallClaimedEvent`, `SpeculativeCallMissedEvent`, `SpeculativeCallEvictedEvent`: once the snippet runs.
 
-`closed_statements` and `sandbox_function` are deprecated names of the `closed_statement_count` and `sandbox_function_name` fields; they still read, with a warning, and payloads saved under them still load.
+A payload saved under the earlier `closed_statements` and `sandbox_function` keys still loads into `closed_statement_count` and `sandbox_function_name`.
 
 ### Why isn't a call speculating?
 
@@ -752,7 +752,7 @@ def my_os(*, name, args, kwargs, **_):
 agent = Agent('{{ anthropic:medium }}', capabilities=[CodeMode(os_access=my_os)])
 ```
 
-The callback takes keyword arguments and may be `async`. The deprecated positional form, `my_os(name, args, kwargs)`, works until the next breaking release.
+The callback takes keyword arguments and may be `async`.
 
 The return value decides the call's fate:
 

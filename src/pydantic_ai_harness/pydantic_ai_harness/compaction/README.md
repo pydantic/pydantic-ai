@@ -244,8 +244,7 @@ Each reading carries `used_tokens`, `window_tokens`, `fraction`, and `resolved` 
 window is the fallback, so the percentage is a guess). `used_tokens` follows [the accounting
 above](#what-counts-toward-the-fraction). Register the monitor *after* a compaction capability to
 see the history after same-cycle compaction (it subtracts the rewrite's heuristic reclaim and keeps
-the anchor's fixed provider overhead), or before it to see what triggered compaction. `on_usage`
-still works but is deprecated; move its callback body to a `ContextUsageMeasuredEvent` subscription.
+the anchor's fixed provider overhead), or before it to see what triggered compaction.
 
 ## Compacting outside a run: `compact_now`
 
@@ -928,8 +927,7 @@ summary in a system prompt starting `Summary of previous conversation:` still wo
 anchors the next one and is replaced by it.
 
 `summary_prompt` is the user-turn template and must contain a `{messages}` placeholder and no other
-replacement field (otherwise it emits a `HarnessDeprecationWarning`, and will raise `ValueError` in
-a future release). `instructions` sets the internal agent's static instructions, sent in the system
+replacement field (otherwise it raises `ValueError`). `instructions` sets the internal agent's static instructions, sent in the system
 prompt; override it when the summarizer endpoint requires a fixed leading instruction.
 
 The default `summary_prompt` asks for fixed section headings. Its `## Intent` section asks for the
