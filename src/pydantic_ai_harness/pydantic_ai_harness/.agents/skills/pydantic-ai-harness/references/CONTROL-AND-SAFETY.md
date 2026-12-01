@@ -631,7 +631,8 @@ print(agent.run_sync('Set up storage').output)
 - Each question is a deferred call marked `kind='question'` (`requests.kind(id) == 'question'`); `AskUser`
   answers its own in `handle_deferred_tool_calls`, after the step's other tool calls finish, one question
   at a time, through core `wait_for_external_event` like a token-taking `HandleDeferredToolCalls` handler: in process by default, journaled
-  and suspended on AWS Lambda durable functions and on Temporal (`TemporalDurability`: the answerer runs in
+  and suspended on AWS Lambda durable functions, on Absurd (an Absurd event, resolved with
+  `await pydantic_ai_harness.absurd.resolve_external_event(client, token, payload)`) and on Temporal (`TemporalDurability`: the answerer runs in
   a local activity whose result the history records, the workflow waits on a condition, and the token is
   resolved with `await pydantic_ai_harness.temporal.resolve_external_event(client, token, payload)`,
   which signals the workflow; the tool runs in an activity, which can't emit events yet (#7971), so
