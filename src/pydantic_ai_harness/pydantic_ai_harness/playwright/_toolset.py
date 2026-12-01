@@ -1228,9 +1228,19 @@ class PlaywrightBrowserSession:
         `snapshot` would read along with the page.
         """
         for index, frame in enumerate(page.frames):
-            if self._is_off_web(frame.url) and (index == 0 or not frame.url.startswith(_INLINE_SUBFRAME_PREFIXES)):
+            if self._is_off_web(frame.url) if index == 0 else self.withholds_subframe(frame.url):
                 return frame.url
         return None
+
+    def withholds_subframe(self, url: str) -> bool:
+        """Whether the session keeps a subframe showing `url` from the agent.
+
+        In the default context that is a subframe showing a document outside the web other than
+        an inline one; a tab holding it is left out too. Other contexts withhold no subframe.
+        """
+        return (
+            self._cdp_context == 'default' and self._is_off_web(url) and not url.startswith(_INLINE_SUBFRAME_PREFIXES)
+        )
 
     @staticmethod
     def _is_off_web(url: str) -> bool:
@@ -1687,17 +1697,21 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         gap for every tool that returns page text.
 
         Failures are skipped rather than raised: a frame can detach mid-read, and
-        a missing embed should not turn a successful action into an error.
+        a missing embed should not turn a successful action into an error. A frame
+        the session withholds is skipped too.
         """
         texts: list[str] = []
 
         async def sweep() -> None:
             for frame in page.frames[1:]:
+                if self._session.withholds_subframe(frame.url):
+                    continue
                 try:
                     text = await frame.inner_text('body', timeout=budget_ms)
                 except PlaywrightError:
                     continue
-                if text.strip():
+                # Checked again because the frame can navigate while it is read.
+                if text.strip() and not self._session.withholds_subframe(frame.url):
                     texts.append(f'[frame {_without_credentials(frame.url)}]\n{text}')
 
         try:

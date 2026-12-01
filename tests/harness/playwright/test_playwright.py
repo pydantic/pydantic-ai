@@ -181,6 +181,18 @@ class _HangingFrame(_FakeFrameContent):
         return ''  # pragma: no cover -- unreachable; the wait is cancelled
 
 
+class _NavigatingFrame(_FakeFrameContent):
+    """A frame that moves to another URL while its text is read."""
+
+    def __init__(self, *, url: str, moves_to: str) -> None:
+        super().__init__(url=url)
+        self._moves_to = moves_to
+
+    async def inner_text(self, selector: str, *, timeout: float | None = None) -> str:
+        self.url = self._moves_to
+        return await super().inner_text(selector, timeout=timeout)
+
+
 class _FakeConsoleMessage:
     def __init__(self, type: str, text: str) -> None:
         self.type = type
@@ -566,6 +578,18 @@ class _FakePage:
         """Deliver a page event the way Playwright's receive loop would."""
         for handler in self.handlers.get(event, []):
             handler(payload)
+
+
+class _LateFramesPage(_FakePage):
+    """A page that gets its child frames when a call reads its text."""
+
+    def __init__(self, *frames: _FakeFrameContent) -> None:
+        super().__init__(body='Page text')
+        self._late_frames = frames
+
+    async def inner_text(self, selector: str, *, timeout: float | None = None) -> str:
+        self.frames.extend(self._late_frames)
+        return await super().inner_text(selector, timeout=timeout)
 
 
 class _ControlledNavigationPage(_FakePage):
@@ -2370,6 +2394,23 @@ _EXTENSION_FRAME = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop/inline/m
 _EXTENSION_FRAME_ORIGIN = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop'
 """A frame an extension injects into the pages it runs on, and how the session names it."""
 
+_PAGE_TEXT_CALLS: dict[str, Callable[[PlaywrightBrowserToolset[None]], Awaitable[object]]] = {
+    'navigate': lambda tools: tools.navigate('https://example.com/'),
+    'click': lambda tools: tools.click('#go'),
+    'type_text': lambda tools: tools.type_text('#query', 'kiwi'),
+    'press_key': lambda tools: tools.press_key('Enter'),
+    'select_option': lambda tools: tools.select_option('#size', ['m']),
+    'hover': lambda tools: tools.hover('#menu'),
+    'get_text': lambda tools: tools.get_text(),
+    'scroll': lambda tools: tools.scroll('down'),
+    'scroll_at_point': lambda tools: tools.scroll('down', x=10, y=10),
+    'go_back': lambda tools: tools.go_back(),
+    'go_forward': lambda tools: tools.go_forward(),
+    'wait_for': lambda tools: tools.wait_for(selector='.ready'),
+    'tabs': lambda tools: tools.tabs('select', 0),
+}
+"""A call to each tool whose result carries the page's text, child frames included."""
+
 _POLICIES_FOR_BROWSER_PAGES = [
     pytest.param(EgressPolicy(allowed_domains=['example.com']), id='allowlist'),
     # The suite's resolver answers every name, so the default policy admits `chrome://version/` as host `version`.
@@ -2821,6 +2862,37 @@ class TestPlaywrightBrowserLifecycle:
             assert browser is not None
             assert session.pages == [browser.contexts[0].pages[1]]
         assert not page.closed and page.goto_calls == [] and not any(page.handlers.values())
+
+    @pytest.mark.parametrize('call', [pytest.param(call, id=tool) for tool, call in _PAGE_TEXT_CALLS.items()])
+    async def test_default_context_page_text_skips_frames_outside_the_web(
+        self, call: Callable[[PlaywrightBrowserToolset[None]], Awaitable[object]]
+    ) -> None:
+        page = _LateFramesPage(
+            _FakeFrameContent(url='https://embed.example.org/', text='Embedded text'),
+            _FakeFrameContent(url='about:srcdoc', text='Inline text'),
+            _FakeFrameContent(url=_EXTENSION_FRAME, text='Extension text'),
+        )
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        async with session:
+            result = str(await call(_toolset(page, session=session)))
+        assert 'Page text\n\n[frame https://embed.example.org/]\nEmbedded text' in result
+        assert result.endswith('[frame about:srcdoc]\nInline text')
+
+    @pytest.mark.parametrize(
+        ('url', 'moves_to'),
+        [
+            pytest.param('', _EXTENSION_FRAME, id='loading_frame'),
+            pytest.param('about:blank', _EXTENSION_FRAME, id='blank_frame'),
+            pytest.param(_EXTENSION_FRAME, 'https://embed.example.org/', id='back_to_the_web'),
+        ],
+    )
+    async def test_default_context_page_text_skips_a_frame_that_moves_while_it_is_read(
+        self, url: str, moves_to: str
+    ) -> None:
+        page = _LateFramesPage(_NavigatingFrame(url=url, moves_to=moves_to))
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        async with session:
+            assert await _toolset(page, session=session).get_text() == 'Page text'
 
     async def test_default_context_lists_and_counts_only_the_tabs_it_adopts(
         self, monkeypatch: pytest.MonkeyPatch
@@ -3794,6 +3866,12 @@ class TestEmbeddedFrames:
         )
         result = await _toolset(page).get_text()
         assert result == 'Checkout\n\n[frame https://idp.example.com/callback?code=REDACTED]\nSigning you in'
+
+    async def test_page_text_of_a_new_context_includes_every_frame(self) -> None:
+        # The session's own context holds nothing of a profile, so only the default one leaves frames out.
+        page = _FakePage(body='Versions')
+        page.frames.append(_FakeFrameContent(url='chrome://version/', text='Chromium 158'))
+        assert await _toolset(page).get_text() == 'Versions\n\n[frame chrome://version/]\nChromium 158'
 
     async def test_blank_frame_is_left_out(self) -> None:
         page = _FakePage(body='Conference')
