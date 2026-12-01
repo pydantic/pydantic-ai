@@ -1,6 +1,6 @@
 """Declarative plugins: settings, host events, capabilities, commands, and renderers."""
 
-import importlib.util
+import ast
 import inspect
 import io
 from collections.abc import Sequence
@@ -246,12 +246,17 @@ def test_plugins_all_exports_curated_public_surface() -> None:
 def test_public_all_exports_are_covered_by_api_compatibility_gate() -> None:
     repo_root = Path(__file__).parents[2]
     script_path = repo_root / '.github' / 'scripts' / 'check_api_compatibility.py'
-    spec = importlib.util.spec_from_file_location('check_api_compatibility', script_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    tree = ast.parse(script_path.read_text(encoding='utf-8'))
+    included_paths: dict[str, tuple[str, ...]] = next(
+        ast.literal_eval(node.value)
+        for node in tree.body
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == 'INCLUDED_PATHS'
+        and node.value is not None
+    )
     pax_root = (repo_root / 'src' / 'pydantic_ai_pax').resolve()
-    included = tuple((pax_root / entry).resolve() for entry in module.INCLUDED_PATHS['pydantic_ai_pax'])
+    included = tuple((pax_root / entry).resolve() for entry in included_paths['pydantic_ai_pax'])
 
     for public_module in (pydantic_ai_pax, plugins_module):
         for name in public_module.__all__:
