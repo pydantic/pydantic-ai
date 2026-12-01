@@ -21,6 +21,7 @@ from pydantic_ai.workspaces.windows import WindowsWorkspaceBackend
 from pydantic_ai_harness import Coder
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.shell import Shell, ShellToolset
+from pydantic_ai_harness.shell._jobs import JobClaimedError
 
 from .._tool_calls import call_tool, call_tools
 
@@ -116,7 +117,7 @@ class TestShellOnWindows:
         directory = project / '.pydantic-ai-harness' / 'shell' / started.rsplit('ID: ', 1)[1].strip()
         # Without a handle, the claimed directory is a launch still in flight, or one whose reply was lost.
         (directory / 'handle').unlink()
-        with pytest.raises(RuntimeError, match='is claimed by an earlier launch of this tool call that recorded no'):
+        with pytest.raises(JobClaimedError, match='is claimed by an earlier launch of this tool call that recorded no'):
             await toolset.start_command(ctx, 'Write-Output hi')
 
     async def test_the_wrapper_reads_its_script_from_the_job_directory(self, project: Path) -> None:

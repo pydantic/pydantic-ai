@@ -19,18 +19,21 @@ import pytest
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.shell import Shell, ShellToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.conftest import try_import
 
 from .._tool_calls import call_tool
 
-pytest.importorskip('temporalio')
+with try_import() as imports_successful:
+    from temporalio.activity import ActivityCancellationDetails
+    from temporalio.common import RetryPolicy
+    from temporalio.testing import ActivityEnvironment
 
-from temporalio.activity import ActivityCancellationDetails
-from temporalio.common import RetryPolicy
-from temporalio.testing import ActivityEnvironment
+    from pydantic_ai_harness.temporal import TemporalRunContext
 
-from pydantic_ai_harness.temporal import TemporalRunContext
-
-pytestmark = [pytest.mark.skipif(os.name == 'nt', reason='POSIX shell commands and process groups')]
+pytestmark = [
+    pytest.mark.skipif(not imports_successful(), reason='temporalio not installed'),
+    pytest.mark.skipif(os.name == 'nt', reason='POSIX shell commands and process groups'),
+]
 
 
 class StatusPolls(LocalWorkspaceBackend):
@@ -124,9 +127,10 @@ async def test_foreground_wait_ends_before_the_activity_times_out(tmp_path: Path
 async def test_foreground_wait_keeps_the_callers_timeout_in_a_long_activity(
     tmp_path: Path, timeout: timedelta | None
 ) -> None:
+    # The command outlives the first polls, so a wait the activity cut short would return it still running.
     toolset = _toolset()
     env = _activity(timeout)
-    output = await env.run(toolset.shell, _ctx(LocalWorkspaceBackend(tmp_path)), 'echo done', timeout=20)
+    output = await env.run(toolset.shell, _ctx(LocalWorkspaceBackend(tmp_path)), 'sleep 0.5; echo done', timeout=20)
     assert 'done' in output and '"exit_code": 0' in output
 
 
@@ -134,7 +138,7 @@ async def _cancel_while_waiting(
     backend: StatusPolls,
     toolset: ShellToolset[None],
     command: str,
-    details: ActivityCancellationDetails,
+    details: dict[str, bool],
     env: ActivityEnvironment | None = None,
 ) -> None:
     """Start `command` in an activity attempt and cancel the attempt with `details` once the call waits on it."""
@@ -142,7 +146,7 @@ async def _cancel_while_waiting(
     attempt = asyncio.ensure_future(env.run(toolset.shell, _ctx(backend), command, timeout=200))
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         await backend.polled.wait()
-    env.cancel(details)
+    env.cancel(ActivityCancellationDetails(**details))
     with pytest.raises(asyncio.CancelledError):
         await attempt
 
@@ -150,17 +154,15 @@ async def _cancel_while_waiting(
 @pytest.mark.parametrize(
     'details, started_ago',
     [
-        pytest.param(ActivityCancellationDetails(timed_out=True), None, id='timed_out'),
-        pytest.param(ActivityCancellationDetails(not_found=True, timed_out=True), None, id='not_found_timed_out'),
+        pytest.param({'timed_out': True}, None, id='timed_out'),
+        pytest.param({'not_found': True, 'timed_out': True}, None, id='not_found_timed_out'),
         # The server timed the attempt out before the worker's own timer did.
-        pytest.param(
-            ActivityCancellationDetails(not_found=True), timedelta(minutes=6), id='not_found_past_start_to_close'
-        ),
-        pytest.param(ActivityCancellationDetails(worker_shutdown=True), None, id='worker_shutdown'),
+        pytest.param({'not_found': True}, timedelta(minutes=6), id='not_found_past_start_to_close'),
+        pytest.param({'worker_shutdown': True}, None, id='worker_shutdown'),
     ],
 )
 async def test_an_abandoned_attempt_leaves_the_command_for_the_retry(
-    tmp_path: Path, details: ActivityCancellationDetails, started_ago: timedelta | None
+    tmp_path: Path, details: dict[str, bool], started_ago: timedelta | None
 ) -> None:
     # Temporal runs a timed-out or shut-down attempt again. The retry names the same job, so it attaches to the
     # command instead of finding it killed under it, or launching it a second time.
@@ -185,16 +187,16 @@ async def test_an_abandoned_attempt_leaves_the_command_for_the_retry(
 @pytest.mark.parametrize(
     'details, attempt',
     [
-        pytest.param(ActivityCancellationDetails(cancel_requested=True), 'any', id='cancel_requested'),
-        pytest.param(ActivityCancellationDetails(paused=True), 'any', id='paused'),
+        pytest.param({'cancel_requested': True}, 'any', id='cancel_requested'),
+        pytest.param({'paused': True}, 'any', id='paused'),
         # Before the start-to-close timeout, `not_found` alone means the workflow closed, as cancelling the run can.
-        pytest.param(ActivityCancellationDetails(not_found=True), 'any', id='not_found_before_start_to_close'),
-        pytest.param(ActivityCancellationDetails(timed_out=True), 'last', id='last_attempt'),
-        pytest.param(ActivityCancellationDetails(timed_out=True), 'past_schedule_to_close', id='schedule_to_close'),
+        pytest.param({'not_found': True}, 'any', id='not_found_before_start_to_close'),
+        pytest.param({'timed_out': True}, 'last', id='last_attempt'),
+        pytest.param({'timed_out': True}, 'past_schedule_to_close', id='schedule_to_close'),
     ],
 )
 async def test_a_cancellation_with_no_retry_to_attach_still_stops_the_command(
-    tmp_path: Path, details: ActivityCancellationDetails, attempt: str
+    tmp_path: Path, details: dict[str, bool], attempt: str
 ) -> None:
     toolset = _toolset()
     backend = StatusPolls(tmp_path, hang=attempt == 'past_schedule_to_close')

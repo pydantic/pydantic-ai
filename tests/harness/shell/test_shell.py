@@ -56,7 +56,7 @@ from pydantic_ai_harness._workspace import READ_ONLY_FAILURE
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.code_mode import CodeMode
 from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS, Shell
-from pydantic_ai_harness.shell._jobs import Job
+from pydantic_ai_harness.shell._jobs import Job, JobClaimedError
 from pydantic_ai_harness.shell._policy import is_interactive_command
 from pydantic_ai_harness.shell._toolset import ShellToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -584,7 +584,7 @@ class TestDurableJob:
         # A claimed job directory without a handle is a launch still in flight, or one that ended before recording it.
         (Path(job.directory) / 'handle').unlink()
         # Not a `ModelRetry`: the model can't make the same call again, and a new call would launch it again.
-        with pytest.raises(RuntimeError, match='is claimed by an earlier launch of this tool call that recorded no'):
+        with pytest.raises(JobClaimedError, match='is claimed by an earlier launch of this tool call that recorded no'):
             await toolset.start_command(ctx, command)
         assert (shell_dir / 'side-effects.txt').read_text().splitlines() == ['one']
 
@@ -615,7 +615,7 @@ class TestDurableJob:
             assert await toolset.start_command(retry, command) == first
         else:
             with pytest.raises(
-                RuntimeError, match='is claimed by an earlier launch of this tool call that recorded no'
+                JobClaimedError, match='is claimed by an earlier launch of this tool call that recorded no'
             ):
                 await toolset.start_command(retry, command)
             assert backend.handle_reads == 3
