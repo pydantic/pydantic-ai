@@ -94,6 +94,21 @@ Claude Code runs those tools itself, as it would in a Claude Code session, and e
 
 Every one of a server's tools goes into each request, so bringing all of a large account's connectors can add tens of thousands of tokens; name the servers you need. The servers in a project's `.mcp.json` aren't brought, since Claude Code loads them only with the project's own settings, which could also run its hooks. When the model calls one of your agent's tools and one of Claude Code's in the same response, the result of Claude Code's comes at the start of the next response.
 
+## Web search
+
+[`WebSearchTool`][pydantic_ai.native_tools.WebSearchTool] is supported through Claude Code's own web search tool, which is on only in a session whose request has the tool:
+
+```python {title="claude_agent_web_search.py" test="skip - requires a Claude Code sign-in"}
+from pydantic_ai import Agent, WebSearchTool
+from pydantic_ai.capabilities import NativeTool
+
+agent = Agent('claude-agent:{{ anthropic:medium.name }}', capabilities=[NativeTool(WebSearchTool())])
+result = agent.run_sync('What is the latest Pydantic AI release?')
+print(result.output)
+```
+
+Claude Code runs the search itself, so it counts against your plan's usage. Each search and its result come back as a [`NativeToolCallPart`][pydantic_ai.messages.NativeToolCallPart] and a [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart] named `web_search`, as with the [`anthropic` provider](anthropic.md), but a result has only the title and URL of each link, which is what Claude Code reports. A `WebSearchTool` with `allowed_domains`, `blocked_domains`, `max_uses` or `external_web_access=False` raises a `UserError`, as Claude Code takes none of them from a request. [`WebFetchTool`][pydantic_ai.native_tools.WebFetchTool] isn't supported, as Claude Code would fetch the page from your machine.
+
 ## What Claude Code adds to the request
 
 With your instructions as its system prompt, Claude Code still adds:
@@ -130,7 +145,7 @@ Compared with the same agent on the [`anthropic` provider](anthropic.md), a requ
 - Prompt caching is always on: Claude Code places its own cache breakpoints, so the unified [`cache`][pydantic_ai.settings.ModelSettings.cache] setting and [`CachePoint`][pydantic_ai.messages.CachePoint]s have no effect.
 - Of the `anthropic_*` settings, Claude Code takes `anthropic_thinking` and `anthropic_effort`. `anthropic_betas` and `anthropic_metadata` are ignored with an `UnsupportedSettingWarning`, since the request they shape no longer carries them; the other tuning settings, such as the `anthropic_cache_*` ones, are ignored silently.
 - The model can't be forced to call a tool, so structured output uses [tool output](../output.md#tool-output), with a retry when the model answers in text. Native (JSON schema) output isn't available.
-- Anthropic's server-side tools, such as web search and code execution, aren't available, and neither are uploaded files, batches, on-demand compaction, fast mode or [token counting](../agent.md#usage-limits) ahead of a request.
+- Anthropic's server-side tools other than [web search](#web-search), such as code execution, aren't available, and neither are uploaded files, batches, on-demand compaction, fast mode or [token counting](../agent.md#usage-limits) ahead of a request.
 - Documents and images in a user prompt reach the model, and so does [`citations`][pydantic_ai.settings.ModelSettings.citations] for documents. A tool's result reaches Claude Code over MCP, which carries text and images only, so a document a tool returns is replaced by a note.
 - Claude Code runs a conversation's tool calls one at a time, after the model's response ends.
 - Errors Claude Code reports before it responds come as the [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError] the Anthropic API would have raised: a [`ModelAuthenticationError`][pydantic_ai.exceptions.ModelAuthenticationError] when Claude Code isn't signed in, and a status of 429 with a `Retry-After` header when you've reached your plan's limit. When Claude Code fails to start, or exits before it responds, the error has a status of 500. A failure after the response has started raises a [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError], as a broken API stream would.

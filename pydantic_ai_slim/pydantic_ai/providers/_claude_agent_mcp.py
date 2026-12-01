@@ -9,6 +9,7 @@ maps to `NativeToolCallPart` and `NativeToolReturnPart`. `replay_blocks` turns t
 
 from __future__ import annotations as _annotations
 
+import json
 import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
@@ -17,6 +18,8 @@ from typing import Literal
 from pydantic import JsonValue
 
 MCP_PREFIX = 'mcp__'
+CLAUDE_CODE_WEB_SEARCH = 'WebSearch'
+"""Claude Code's own web search tool, which `ResponseEvents` shows as Anthropic's `web_search` server tool."""
 
 _USAGE_FIELDS = ('input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens')
 
@@ -46,6 +49,36 @@ def _result_content(content: str | list[dict[str, JsonValue]] | None) -> list[Js
     ]
 
 
+_LINKS = re.compile(r'^Links: (\[.*\])$', re.MULTILINE)
+
+
+def _text(content: str | list[dict[str, JsonValue]] | None) -> str:
+    if isinstance(content, str) or content is None:
+        return content or ''
+    return '\n'.join(str(block.get('text')) for block in content if block.get('type') == 'text')
+
+
+def _search_results(content: str | list[dict[str, JsonValue]] | None) -> list[JsonValue]:
+    """The `web_search_result` blocks for the links in the text of a `WebSearch` result, which Claude Code lists as JSON."""
+    if not (links := _LINKS.search(_text(content))):
+        return []
+    try:
+        found = json.loads(links[1])
+    except ValueError:
+        return []
+    return [
+        {
+            'type': 'web_search_result',
+            'url': link['url'],
+            'title': link['title'],
+            'encrypted_content': '',
+            'page_age': None,
+        }
+        for link in found
+        if isinstance(link, dict) and isinstance(link.get('url'), str) and isinstance(link.get('title'), str)
+    ]
+
+
 @dataclass
 class ResponseEvents:
     """Turns the API calls of one Claude Code turn into the server-sent events of one response."""
@@ -55,6 +88,10 @@ class ResponseEvents:
     """The configured name of each server, by the name Claude Code writes in its tool names."""
     external_calls: set[str]
     """The IDs of the calls Claude Code runs itself, shared with the session so a later response can find them."""
+    web_searches: set[str]
+    """The IDs of those that are `WebSearch` calls, shared with the session like the above."""
+    web_search: bool
+    """Whether the session offers Claude Code's `WebSearch` tool."""
     offset: int = 0
     started: bool = False
     continuing: bool = False
@@ -88,13 +125,22 @@ class ResponseEvents:
     def tool_result(
         self, tool_use_id: str, content: str | list[dict[str, JsonValue]] | None, is_error: bool | None
     ) -> Iterator[dict[str, JsonValue]]:
-        """The result of one of Claude Code's own tool calls, as an MCP connector result block."""
-        block: dict[str, JsonValue] = {
-            'type': 'mcp_tool_result',
-            'tool_use_id': tool_use_id,
-            'is_error': bool(is_error),
-            'content': _result_content(content),
-        }
+        """The result of one of Claude Code's own tool calls, as an MCP connector or web search result block."""
+        block: dict[str, JsonValue]
+        if tool_use_id in self.web_searches:
+            error: JsonValue = {'type': 'web_search_tool_result_error', 'error_code': 'unavailable'}
+            block = {
+                'type': 'web_search_tool_result',
+                'tool_use_id': tool_use_id,
+                'content': error if is_error else _search_results(content),
+            }
+        else:
+            block = {
+                'type': 'mcp_tool_result',
+                'tool_use_id': tool_use_id,
+                'is_error': bool(is_error),
+                'content': _result_content(content),
+            }
         yield {'type': 'content_block_start', 'index': self.offset, 'content_block': block}
         yield {'type': 'content_block_stop', 'index': self.offset}
         self.offset += 1
@@ -111,6 +157,17 @@ class ResponseEvents:
         if not isinstance(block, dict) or block.get('type') != 'tool_use' or not isinstance(block.get('name'), str):
             return event
         name = str(block['name'])
+        if name == CLAUDE_CODE_WEB_SEARCH and self.web_search:
+            self._calls_external = True
+            self.external_calls.add(str(block.get('id')))
+            self.web_searches.add(str(block.get('id')))
+            search: dict[str, JsonValue] = {
+                'type': 'server_tool_use',
+                'id': block.get('id'),
+                'name': 'web_search',
+                'input': {},
+            }
+            return {**event, 'content_block': search}
         if (external := server_and_tool(name, self.own_prefix)) is None:
             self._calls_ours = True
             return event
@@ -146,6 +203,18 @@ class ResponseEvents:
         yield event
 
 
+def _replayed_search_results(content: JsonValue) -> str | None:
+    """A web search result's links as Claude Code's `WebSearch` lists them, or `None` for an error."""
+    if not isinstance(content, list):
+        return None
+    links = [
+        {'title': result.get('title'), 'url': result.get('url')}
+        for result in content
+        if isinstance(result, dict) and result.get('type') == 'web_search_result'
+    ]
+    return f'Links: {json.dumps(links)}'
+
+
 def replay_blocks(
     role: Literal['user', 'assistant'], blocks: list[dict[str, JsonValue]], own_prefix: str
 ) -> Iterator[tuple[Literal['user', 'assistant'], list[dict[str, JsonValue]]]]:
@@ -167,6 +236,9 @@ def replay_blocks(
                     'input': block.get('input'),
                 }
                 frames[-1][1].append(call)
+            case 'server_tool_use' if block.get('name') == 'web_search':
+                search: dict[str, JsonValue] = {**block, 'type': 'tool_use', 'name': CLAUDE_CODE_WEB_SEARCH}
+                frames[-1][1].append(search)
             case 'mcp_tool_result':
                 result: dict[str, JsonValue] = {
                     'type': 'tool_result',
@@ -175,6 +247,16 @@ def replay_blocks(
                     'is_error': bool(block.get('is_error')),
                 }
                 frames.append(('user', [result]))
+                frames.append(('assistant', []))
+            case 'web_search_tool_result':
+                found = _replayed_search_results(block.get('content'))
+                search_result: dict[str, JsonValue] = {
+                    'type': 'tool_result',
+                    'tool_use_id': block.get('tool_use_id'),
+                    'content': found or 'The web search failed.',
+                    'is_error': found is None,
+                }
+                frames.append(('user', [search_result]))
                 frames.append(('assistant', []))
             case _:
                 frames[-1][1].append(block)
