@@ -15,6 +15,7 @@ from typing_extensions import TypedDict
 WORKFLOWS = Path(__file__).parents[1] / 'workflows'
 BUILD_ACTION = './.github/actions/build-clai2-web-ui'
 STATIC = 'src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/web/static'
+STATIC_PATHS = (STATIC, '${{ env.STATIC }}')
 SOURCE = 'src/pydantic_ai_pax/web-ui/src/App.tsx'
 ARTIFACT = 'clai2-web-static'
 
@@ -154,7 +155,7 @@ def _provides_the_build(step: dict[str, object]) -> bool:
     if step.get('uses') == BUILD_ACTION:
         return True
     options = STEP_ADAPTER.validate_python(step.get('with', {}))
-    return str(step.get('uses', '')).startswith('actions/download-artifact@') and options.get('name') == ARTIFACT
+    return str(step.get('uses', '')).startswith('actions/download-artifact@') and options.get('path') in STATIC_PATHS
 
 
 @pytest.mark.parametrize(
@@ -182,7 +183,7 @@ def test_packages_ship_a_bundle_built_from_source(workflow: str, job: str, packa
 def test_a_downloaded_build_replaces_the_committed_bundle(workflow: str, job: str):
     steps = _steps(workflow, job)
     download = next(index for index, step in enumerate(steps) if _provides_the_build(step))
-    assert STEP_ADAPTER.validate_python(steps[download]['with'])['path'] in (STATIC, '${{ env.STATIC }}')
+    assert STEP_ADAPTER.validate_python(steps[download]['with'])['path'] in STATIC_PATHS
     assert str(steps[download - 1]['run']) in (f'rm -rf {STATIC}', 'rm -rf "$STATIC"')
 
 
@@ -196,7 +197,7 @@ def test_the_build_is_handed_over_as_an_artifact(workflow: str, job: str):
     options = STEP_ADAPTER.validate_python(steps[upload]['with'])
     assert build < upload
     assert options['name'] == ARTIFACT
-    assert options['path'] in (STATIC, '${{ env.STATIC }}')
+    assert options['path'] in STATIC_PATHS
     assert options['overwrite'] == 'true'
     if workflow == 'clai2-web.yml':
         # `release-build` downloads it, also on a rerun of a failed release days later.

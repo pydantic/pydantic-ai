@@ -1,4 +1,4 @@
-"""Jobs whose output ships build from clean caches.
+"""Jobs whose output ships build from clean caches, and download the artifacts they ship by ID.
 
 What ships is a tagged release, Pax's `main` channel, and the web UI bundle and engine pin committed for them.
 A job is on that path when it ships something itself, or when a job on the path downloads an artifact it uploads.
@@ -45,7 +45,15 @@ EXPRESSION = re.compile(
 )
 
 
+# A download names the upload's `artifact-id`. `none` fails the download when that output is empty, which
+# `download-artifact` would otherwise read as every artifact of the run.
+BY_ID = re.compile(r"\$\{\{ needs\.(?P<job>[\w-]+)\.outputs\.(?P<output>[\w-]+) \|\| 'none' \}\}")
+JOB_OUTPUT = re.compile(r'\$\{\{ jobs\.(?P<job>[\w-]+)\.outputs\.(?P<output>[\w-]+) \}\}')
+UPLOAD_ID = re.compile(r'\$\{\{ steps\.(?P<step>[\w-]+)\.outputs\.artifact-id \}\}')
+
+
 class Step(BaseModel):
+    id: str = ''
     uses: str = ''
     run: str = ''
     options: dict[str, str] = Field(default_factory=dict[str, str], alias='with')
@@ -58,6 +66,8 @@ class Step(BaseModel):
 class Job(BaseModel):
     uses: str = ''
     options: dict[str, str] = Field(default_factory=dict[str, str], alias='with')
+    needs: list[str] | str = []
+    outputs: dict[str, str] = {}
     steps: list[Step] = []
 
 
@@ -65,8 +75,13 @@ class Input(BaseModel):
     default: str = ''
 
 
+class Output(BaseModel):
+    value: str
+
+
 class Call(BaseModel):
     inputs: dict[str, Input] = {}
+    outputs: dict[str, Output] = {}
 
 
 class Triggers(BaseModel):
@@ -92,7 +107,7 @@ class RunJob:
     """A job of a workflow run, with the context its expressions read."""
 
     name: str
-    steps: list[Step]
+    job: Job
     context: dict[str, str]
 
 
@@ -123,31 +138,55 @@ def _called(inputs: dict[str, Input], options: dict[str, str], context: dict[str
     }
 
 
-def _run_jobs(workflow: str, context: dict[str, str]) -> Iterator[RunJob]:
+def _call(workflow: str) -> Call:
+    triggers = _workflow(workflow).on
+    assert isinstance(triggers, Triggers), workflow
+    # `workflow_call:` without inputs or outputs loads as an empty string.
+    return triggers.workflow_call if isinstance(triggers.workflow_call, Call) else Call()
+
+
+def _run_jobs(workflow: str, context: dict[str, str]) -> dict[str, RunJob]:
+    jobs: dict[str, RunJob] = {}
     for name, job in _workflow(workflow).jobs.items():
         if not job.uses:
-            yield RunJob(name, job.steps, context)
+            jobs[name] = RunJob(name, job, context)
             continue
         called = Path(job.uses).name
-        triggers = _workflow(called).on
-        assert isinstance(triggers, Triggers), called
-        inputs = triggers.workflow_call.inputs if isinstance(triggers.workflow_call, Call) else {}
-        for run_job in _run_jobs(called, _called(inputs, job.options, context)):
-            yield RunJob(f'{name} / {run_job.name}', run_job.steps, run_job.context)
+        for inner, run_job in _run_jobs(called, _called(_call(called).inputs, job.options, context)).items():
+            jobs[f'{name} / {inner}'] = RunJob(f'{name} / {inner}', run_job.job, run_job.context)
+    return jobs
 
 
-def _artifacts(job: RunJob, action: str) -> set[str]:
-    return {step.options['name'] for step in job.steps if step.action == action}
+def _producer(workflow: str, consumer: RunJob, download: Step, jobs: dict[str, RunJob]) -> RunJob:
+    """The job that uploads the artifact `download` names by ID."""
+    by_id = BY_ID.fullmatch(download.options.get('artifact-ids', ''))
+    assert by_id is not None and download.options.keys() <= {'artifact-ids', 'path'}, (
+        f'{consumer.name} must download by ID only: {download.options}'
+    )
+    name, output = by_id['job'], by_id['output']
+    needs = consumer.job.needs
+    assert name in ([needs] if isinstance(needs, str) else needs), f'{consumer.name} does not need {name}'
+    called = _workflow(workflow).jobs[name].uses
+    if called:
+        job_output = JOB_OUTPUT.fullmatch(_call(Path(called).name).outputs[output].value)
+        assert job_output is not None, f'{called} does not pass on a job output as {output}'
+        name, output = f'{name} / {job_output["job"]}', job_output['output']
+    producer = jobs[name]
+    upload_id = UPLOAD_ID.fullmatch(producer.job.outputs[output])
+    assert upload_id is not None, f'{name} output {output} is not an artifact ID'
+    assert [step.action for step in producer.job.steps if step.id == upload_id['step']] == ['actions/upload-artifact']
+    return producer
 
 
 def _release_path(workflow: str, shipping: str, ref_type: str) -> list[RunJob]:
-    jobs = list(_run_jobs(workflow, {'github.ref_type': ref_type}))
-    path = [job for job in jobs if job.name == shipping]
+    jobs = _run_jobs(workflow, {'github.ref_type': ref_type})
+    path = [jobs[shipping]]
     for consumer in path:  # Grows as producers are found.
-        for artifact in _artifacts(consumer, 'actions/download-artifact'):
-            producers = [job for job in jobs if artifact in _artifacts(job, 'actions/upload-artifact')]
-            assert producers, f'{consumer.name} downloads {artifact}, which no job of {workflow} uploads'
-            path += [job for job in producers if job not in path]
+        for step in consumer.job.steps:
+            if step.action == 'actions/download-artifact':
+                producer = _producer(workflow, consumer, step, jobs)
+                if producer not in path:
+                    path.append(producer)
     return path
 
 
@@ -168,7 +207,7 @@ def _caches(steps: list[Step], context: dict[str, str]) -> Iterator[str]:
 
 @pytest.mark.parametrize(('shipping', 'ref_type'), SHIPPING_JOBS.items())
 def test_release_path_jobs_build_from_clean_caches(shipping: tuple[str, str], ref_type: str):
-    caches = {job.name: list(_caches(job.steps, job.context)) for job in _release_path(*shipping, ref_type)}
+    caches = {job.name: list(_caches(job.job.steps, job.context)) for job in _release_path(*shipping, ref_type)}
     assert caches == {name: [] for name in caches}
 
 
@@ -202,13 +241,31 @@ def test_every_publishing_job_is_a_shipping_job():
 
 
 def test_web_ui_job_keeps_its_caches_on_branches():
-    web_ui = next(
-        job for job in _run_jobs('ci.yml', {'github.ref_type': 'branch'}) if job.name == 'test-clai2-web / web-ui'
-    )
-    assert list(_caches(web_ui.steps, web_ui.context)) == [
+    web_ui = _run_jobs('ci.yml', {'github.ref_type': 'branch'})['test-clai2-web / web-ui']
+    assert list(_caches(web_ui.job.steps, web_ui.context)) == [
         "actions/setup-node needs `cache` '', not 'npm'",
         "astral-sh/setup-uv needs `enable-cache` 'false', not 'true'",
     ]
+
+
+@pytest.mark.parametrize(
+    'options',
+    [
+        pytest.param({'name': 'release-dist'}, id='name'),
+        pytest.param({'pattern': 'release-*'}, id='pattern'),
+        pytest.param({}, id='every artifact'),
+        pytest.param({'artifact-ids': '${{ needs.release-build.outputs.artifact-id }}'}, id='no fallback'),
+        pytest.param(
+            {'artifact-ids': "${{ needs.release-build.outputs.artifact-id || 'none' }}", 'run-id': '1'},
+            id='another run',
+        ),
+        pytest.param({'artifact-ids': "${{ needs.check.outputs.artifact-id || 'none' }}"}, id='not a need'),
+    ],
+)
+def test_a_download_that_is_not_by_id_is_reported(options: dict[str, str]):
+    jobs = _run_jobs('ci.yml', {'github.ref_type': 'tag'})
+    with pytest.raises(AssertionError, match='must download by ID only|does not need'):
+        _producer('ci.yml', jobs['release'], Step.model_validate({'with': options}), jobs)
 
 
 @pytest.mark.parametrize(
