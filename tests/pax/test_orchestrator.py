@@ -1089,3 +1089,20 @@ def test_a_live_session_without_agent_messages_gets_the_text_as_input() -> None:
     channel = SessionChannel(session=cast('LiveSession', session), service=cast('WebService', None))
     channel.send_agent_message('  say hi  ', source='orchestrating agent')
     assert entered == ['say hi']
+
+
+@pytest.mark.parametrize('line', ['/clear', 'clear', '!rm -rf build'])
+def test_a_live_session_without_agent_messages_refuses_an_agents_command_line(line: str) -> None:
+    """Typed into an older session's prompt, an agent's command or shell line would run, so it's refused."""
+    entered: list[str] = []
+
+    class OlderSession:
+        conversation = SimpleNamespace(conversation_id='c1')
+
+        def send_input(self, text: str, /, *, images: Sequence[object] = ()) -> None:
+            entered.append(text)  # pragma: no cover
+
+    channel = SessionChannel(session=cast('LiveSession', OlderSession()), service=cast('WebService', None))
+    with pytest.raises(ValueError, match='command line'):
+        channel.send_agent_message(line, source='orchestrating agent')
+    assert entered == []

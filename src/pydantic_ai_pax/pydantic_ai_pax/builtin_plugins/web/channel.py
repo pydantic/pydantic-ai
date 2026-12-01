@@ -317,8 +317,12 @@ class SessionChannel:
             raise ValueError('Type a prompt.')
         if isinstance(self.session, AgentMessageSession):
             self.session.send_agent_message(text, source=source)
-        else:
-            self.session.send_input(text)
+            return
+        # A `LiveSession` written before `send_agent_message` gets the text as typed input, as it did before; its
+        # prompt would run a `/command`, `clear` or `!` line, so an agent's such line is refused instead.
+        if is_command_input(expand_bare_command(text)) or text.startswith('!'):
+            raise ValueError("This session can't take a command line from another agent.")
+        self.session.send_input(text)
 
     def _menu(self, text: str) -> str | None:
         """The command whose menu bare `text` opens in the page, if it is one."""
