@@ -100,9 +100,9 @@ from pydantic_ai.models import (
     _request_scoped_tail_texts,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.models.instrumented import (  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.models.instrumented import (
     InstrumentationSettings,
-    _otel_message_role,
+    _otel_message_role,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
