@@ -23,6 +23,7 @@ from ..profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ..providers import Provider
 from ..providers.deepseek import DeepSeekModelName, DeepSeekModelProfile
 from ..settings import ModelSettings
+from ..tools import ToolDefinition
 from . import ModelRequestParameters
 
 try:
@@ -525,25 +526,51 @@ class DeepSeekChatModel(OpenAIChatModel):
             return None
         return super()._get_web_search_options(model_request_parameters)
 
-    @override
-    def _get_tool_choice(
-        self, model_settings: OpenAIChatModelSettings, model_request_parameters: ModelRequestParameters
-    ) -> tuple[list[chat.ChatCompletionToolParam], ChatCompletionToolChoiceOptionParam | None]:
-        tools, tool_choice = super()._get_tool_choice(model_settings, model_request_parameters)
+    def _web_tools(self, model_request_parameters: ModelRequestParameters) -> list[chat.ChatCompletionToolParam]:
         if not self.profile.get('deepseek_supports_web_tools', False):
-            return tools, tool_choice
+            return []
         # The SDK's tool union doesn't declare DeepSeek's server-side tools.
-        web_tools = [
+        return [
             cast(chat.ChatCompletionToolParam, {'type': _CHAT_WEB_TOOLS[tool.kind]})
             for tool in model_request_parameters.native_tools
             if isinstance(tool, WebSearchTool | WebFetchTool)
         ]
+
+    @override
+    def _get_tool_choice(
+        self, model_settings: OpenAIChatModelSettings, model_request_parameters: ModelRequestParameters
+    ) -> tuple[list[chat.ChatCompletionToolParam], ChatCompletionToolChoiceOptionParam | None]:
+        web_tools = self._web_tools(model_request_parameters)
         if web_tools:
-            for tool in tools:
-                if tool['type'] == 'function':  # pragma: no branch
-                    # DeepSeek ignores `strict` on its default endpoint, but rejects it beside its web tools.
-                    tool['function'].pop('strict', None)
+            # DeepSeek ignores `strict` on its default endpoint, but rejects it beside its web tools.
+            model_request_parameters = replace(
+                model_request_parameters,
+                function_tools=[replace(tool, strict=None) for tool in model_request_parameters.function_tools],
+                output_tools=[replace(tool, strict=None) for tool in model_request_parameters.output_tools],
+            )
+        tools, tool_choice = super()._get_tool_choice(model_settings, model_request_parameters)
         return [*web_tools, *tools], tool_choice
+
+    @override
+    def _map_tool_choice_restriction(
+        self,
+        tool_choice_mode: Literal['auto', 'required'],
+        tool_names: set[str],
+        tool_defs: dict[str, ToolDefinition],
+        model_settings: OpenAIChatModelSettings,
+        model_request_parameters: ModelRequestParameters,
+    ) -> tuple[dict[str, ToolDefinition], ChatCompletionToolChoiceOptionParam]:
+        mapped_defs, tool_choice = super()._map_tool_choice_restriction(
+            tool_choice_mode, tool_names, tool_defs, model_settings, model_request_parameters
+        )
+        if (
+            isinstance(tool_choice, dict)
+            and tool_choice['type'] == 'function'
+            and self._web_tools(model_request_parameters)
+        ):
+            # DeepSeek rejects a named choice beside its web tools, even with thinking off, but accepts `required`.
+            return {name: tool for name, tool in tool_defs.items() if name in tool_names}, 'required'
+        return mapped_defs, tool_choice
 
     @override
     def _validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:

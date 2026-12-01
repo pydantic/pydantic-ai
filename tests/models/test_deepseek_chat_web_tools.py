@@ -15,6 +15,7 @@ from pydantic import BaseModel, JsonValue
 from pydantic_ai import Agent, ModelRequest, ModelResponse, Tool, ToolCallPartDelta, ToolOutput
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, WebFetch, WebSearch
+from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ContentCitationAnchor,
@@ -33,6 +34,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.native_tools import WebFetchTool, WebSearchTool
+from pydantic_ai.tools import ToolDefinition
 
 from ..conftest import RequestCapture, try_import
 
@@ -753,6 +755,44 @@ async def test_strict_dropped_beside_web_tools(
     assert isinstance(tools, list)
     functions = [tool['function'] for tool in tools if isinstance(tool, dict) and tool['type'] == 'function']
     assert [is_str_dict(function) and function.get('strict') for function in functions] == [None if web_fetch else True]
+
+
+@pytest.mark.parametrize('web_fetch', [True, False])
+async def test_named_tool_choice_beside_web_tools(
+    web_fetch: bool, request_capture: RequestCapture, allow_model_requests: None
+) -> None:
+    """A choice of one tool goes out by name, except beside the web tools, where DeepSeek rejects it.
+
+    There, only that tool is declared and a call is required. DeepSeek's own rejection isn't recorded, so a mock transport
+    answers and the test reads the request.
+    """
+    model = DeepSeekChatModel(
+        'deepseek-flash', provider=_mock_provider(request_capture, _completion({'content': 'ok'}))
+    )
+    object_schema: dict[str, JsonValue] = {'type': 'object', 'properties': {}, 'additionalProperties': False}
+    await model_request(
+        model,
+        [ModelRequest.user_text_prompt('Look.')],
+        model_settings={'tool_choice': ['lookup'], 'thinking': False},
+        model_request_parameters=ModelRequestParameters(
+            function_tools=[
+                ToolDefinition(name='lookup', parameters_json_schema=object_schema),
+                ToolDefinition(name='other', parameters_json_schema=object_schema),
+            ],
+            native_tools=[WebFetchTool()] if web_fetch else [],
+        ),
+    )
+    body = request_capture.body(CHAT_PATH)
+    lookup, other = (
+        {'type': 'function', 'function': {'name': name, 'description': '', 'parameters': object_schema}}
+        for name in ('lookup', 'other')
+    )
+    if web_fetch:
+        assert body['tools'] == [{'type': 'deepseek_read_url'}, lookup]
+        assert body['tool_choice'] == 'required'
+    else:
+        assert body['tools'] == [lookup, other]
+        assert body['tool_choice'] == {'type': 'function', 'function': {'name': 'lookup'}}
 
 
 @pytest.mark.parametrize('stream', [False, True], ids=['non_streamed', 'streamed'])
