@@ -19,6 +19,7 @@ STAGE = TagSpec.named('stage', body='json')
 APP_STAGE = TagSpec.named('app:stage', body='json')
 NOTE = TagSpec.named('note', body='text')
 THINK = TagSpec.literal('<think>', '</think>')
+START_THINK = TagSpec.literal('<think>', '</think>', start_only=True)
 
 
 def md(text: str) -> str:
@@ -228,6 +229,49 @@ def test_default_holdback_cap():
     assert scan([STAGE], f'<stage>{body}</stage>') == [Text(f'<stage>{body}</stage>')]
 
 
+def test_start_only_tag_is_recognized_at_the_start_of_the_text_and_after_whitespace():
+    assert scan([START_THINK], ' \n<think>a</think>b') == [
+        Text(' \n'),
+        TagStart(START_THINK, '<think>'),
+        TagBody(START_THINK, 'a'),
+        TagEnd(START_THINK, '</think>', closed=True),
+        Text('b'),
+    ]
+
+
+def test_start_only_tag_is_text_after_other_text_and_stops_holding():
+    assert scan([START_THINK], 'a<think>b</think>') == [Text('a<think>b</think>')]
+    scanner = TextTagScanner([START_THINK])
+    assert scanner.feed('a') == [Text('a')]
+    assert scanner.feed('<thi') == [Text('<thi')]
+    assert not scanner.holding
+
+
+def test_start_only_tag_is_recognized_again_after_it_ends_or_the_text_is_flushed():
+    assert scan([START_THINK], '<think>a</think> <think>b</think>c<think>') == [
+        TagStart(START_THINK, '<think>'),
+        TagBody(START_THINK, 'a'),
+        TagEnd(START_THINK, '</think>', closed=True),
+        Text(' '),
+        TagStart(START_THINK, '<think>'),
+        TagBody(START_THINK, 'b'),
+        TagEnd(START_THINK, '</think>', closed=True),
+        Text('c<think>'),
+    ]
+    scanner = TextTagScanner([START_THINK])
+    scanner.feed('a')
+    scanner.flush()
+    assert scanner.feed('<think>b')[0] == TagStart(START_THINK, '<think>')
+
+
+def test_start_only_tag_still_leaves_other_tags_anywhere():
+    assert scan([START_THINK, STAGE], 'a<think>b</think><stage>{}</stage>')[1:] == [
+        TagStart(STAGE, '<stage>'),
+        TagBody(STAGE, '{}'),
+        TagEnd(STAGE, '</stage>', closed=True),
+    ]
+
+
 def test_literal_tag_longer_than_the_cap_still_matches():
     spec = TagSpec.literal('<' + 'a' * 30 + '>', '</a>', holdback_cap=5)
     assert spec.holdback_cap == 32
@@ -305,6 +349,8 @@ FRAGMENTS = [
     '</note>',
     '<think>',
     '</think>',
+    '<start>',
+    '</start>',
     '<app:stage>',
     '</app:stage>',
     ' thinking',
@@ -327,6 +373,7 @@ def test_every_chunking_gives_the_same_segments(skip_code: bool, cap: int):
         TagSpec.named('note', body='text', holdback_cap=cap),
         TagSpec.literal('<think>', '</think>', holdback_cap=cap),
         TagSpec.literal(' thinking', ' response', holdback_cap=cap),
+        TagSpec.literal('<start>', '</start>', holdback_cap=cap, start_only=True),
     ]
     rng = random.Random(3007)
     for _ in range(600):

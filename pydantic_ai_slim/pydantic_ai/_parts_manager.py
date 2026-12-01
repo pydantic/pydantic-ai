@@ -279,8 +279,9 @@ class ModelResponsePartsManager:
             provider_details: An optional dictionary of provider-specific details for the text part.
             citations: Citations to attach to the text part.
             thinking_tags: If provided, will handle content between the thinking tags as thinking parts. The tags
-                are recognized wherever they fall in the text, including when they are split across deltas, in which
-                case the text that may be the start of a tag is held back until the next delta (or `flush_text_tags`).
+                are only recognized at the start of a text part (after any whitespace), as `<think>` further into the
+                text may be an example in code. They are found however the stream is chunked, so when split across deltas
+                the text that may be the start of a tag is held back until the next delta (or `flush_text_tags`).
             ignore_leading_whitespace: If True, will ignore leading whitespace in the content.
 
         Yields:
@@ -300,7 +301,7 @@ class ModelResponsePartsManager:
         state = self._embedded_thinking.get(vendor_part_id)
         if state is None:
             state = self._embedded_thinking[vendor_part_id] = _EmbeddedThinkingState(
-                TextTagScanner([TagSpec.literal(*thinking_tags)])
+                TextTagScanner([TagSpec.literal(*thinking_tags, start_only=True)])
             )
         state.provider_name = provider_name
         state.ignore_leading_whitespace = ignore_leading_whitespace

@@ -86,10 +86,19 @@ class TagSpec:
     match_close: _Matcher = field(repr=False, compare=False)
     holdback_cap: int = DEFAULT_HOLDBACK_CAP
     """The most characters held back while the tag's opening tag (and, for a `'json'` body, the whole tag) completes."""
+    start_only: bool = False
+    """Whether the tag is only recognized at the start of the text, after any whitespace, or after a previous
+    `start_only` tag has ended. Anywhere else its opening tag is plain text."""
 
     @classmethod
     def literal(
-        cls, open_tag: str, close_tag: str, *, body: BodyKind = 'text', holdback_cap: int = DEFAULT_HOLDBACK_CAP
+        cls,
+        open_tag: str,
+        close_tag: str,
+        *,
+        body: BodyKind = 'text',
+        holdback_cap: int = DEFAULT_HOLDBACK_CAP,
+        start_only: bool = False,
     ) -> TagSpec:
         """A tag whose opening and closing tags are exact strings, like the `thinking_tags` of a model profile."""
         return cls(
@@ -100,10 +109,18 @@ class TagSpec:
             match_open=_literal_matcher(open_tag),
             match_close=_literal_matcher(close_tag),
             holdback_cap=max(holdback_cap, len(open_tag), len(close_tag)),
+            start_only=start_only,
         )
 
     @classmethod
-    def named(cls, name: str, *, body: BodyKind = 'text', holdback_cap: int = DEFAULT_HOLDBACK_CAP) -> TagSpec:
+    def named(
+        cls,
+        name: str,
+        *,
+        body: BodyKind = 'text',
+        holdback_cap: int = DEFAULT_HOLDBACK_CAP,
+        start_only: bool = False,
+    ) -> TagSpec:
         """An XML-style tag, `<name ...>body</name>`, with the name literal or namespaced (`app:name`).
 
         Whitespace is allowed after the `<` and `</`, and the opening tag may carry attributes, which stay in the
@@ -117,6 +134,7 @@ class TagSpec:
             match_open=_named_open_matcher(name),
             match_close=_named_close_matcher(name),
             holdback_cap=holdback_cap,
+            start_only=start_only,
         )
 
 
@@ -170,6 +188,7 @@ class TextTagScanner:
         self._buf = ''
         self._active: TagSpec | None = None
         self._open_raw = ''
+        self._text_seen = False
         self._reset_code_state()
 
     @property
@@ -202,6 +221,7 @@ class TextTagScanner:
             if (spec := self.streaming_spec) is not None:
                 out.append(TagEnd(spec, '', closed=False))
                 self._active = None
+            self._text_seen = False
             self._reset_code_state()
         return out
 
@@ -263,6 +283,7 @@ class TextTagScanner:
         if self._skip_code:
             self._track_code(text)
         if text:
+            self._text_seen = self._text_seen or bool(text.strip())
             if out and isinstance(last := out[-1], Text):
                 out[-1] = Text(last.text + text)
             else:
@@ -324,7 +345,7 @@ class TextTagScanner:
         """Match an opening tag at `start`: the spec and length of the tag, or else whether it may still become one."""
         could_become_tag = False
         for spec in self._specs:
-            if buf[start] != spec.open_trigger:
+            if buf[start] != spec.open_trigger or (spec.start_only and self._text_seen):
                 continue
             state, length = spec.match_open(buf[start : start + spec.holdback_cap])
             if state == 'match':
@@ -344,6 +365,7 @@ class TextTagScanner:
             if state == 'match':
                 out.append(TagEnd(spec, buf[start : start + length], closed=True))
                 self._active = None
+                self._text_seen = self._text_seen and not spec.start_only
                 return start + length, False
             if state == 'partial' and len(buf) - start <= spec.holdback_cap and not final:
                 return start, True

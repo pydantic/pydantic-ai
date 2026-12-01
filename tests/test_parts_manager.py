@@ -517,6 +517,11 @@ def test_thinking_delta_nested_callback_mutation_matches_unbuffered_apply(
 
 
 def test_handle_text_deltas_with_think_tags():
+    """A thinking tag only counts at the start of a text part, so one after text is plain text.
+
+    https://github.com/pydantic/pydantic-ai/pull/3206: "What if the model outputs `<think>` in the middle of its
+    text, inside a code block with XML? We shouldn't treat that as thinking then, just text."
+    """
     manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
     thinking_tags = ('<think>', '</think>')
 
@@ -524,77 +529,37 @@ def test_handle_text_deltas_with_think_tags():
     assert event == snapshot(
         PartStartEvent(index=0, part=TextPart(content='pre-', part_kind='text'), event_kind='part_start')
     )
-    assert manager.get_parts() == snapshot([TextPart(content='pre-', part_kind='text')])
 
-    event = next(manager.handle_text_delta(vendor_part_id='content', content='thinking', thinking_tags=thinking_tags))
-    assert event == snapshot(
-        PartDeltaEvent(
-            index=0, delta=TextPartDelta(content_delta='thinking', part_delta_kind='text'), event_kind='part_delta'
-        )
-    )
-    assert manager.get_parts() == snapshot([TextPart(content='pre-thinking', part_kind='text')])
+    for content in ['<think>', 'thinking', '</think>', 'post-']:
+        event = next(manager.handle_text_delta(vendor_part_id='content', content=content, thinking_tags=thinking_tags))
+        assert event == PartDeltaEvent(index=0, delta=TextPartDelta(content_delta=content))
+    assert manager.get_parts() == snapshot([TextPart(content='pre-<think>thinking</think>post-', part_kind='text')])
 
-    event = next(manager.handle_text_delta(vendor_part_id='content', content='<think>', thinking_tags=thinking_tags))
-    assert event == snapshot(
-        PartStartEvent(index=1, part=ThinkingPart(content='', part_kind='thinking'), event_kind='part_start')
-    )
-    assert manager.get_parts() == snapshot(
-        [TextPart(content='pre-thinking', part_kind='text'), ThinkingPart(content='', part_kind='thinking')]
-    )
 
-    event = next(manager.handle_text_delta(vendor_part_id='content', content='thinking', thinking_tags=thinking_tags))
-    assert event == snapshot(
-        PartDeltaEvent(
-            index=1,
-            delta=ThinkingPartDelta(content_delta='thinking', part_delta_kind='thinking'),
-            event_kind='part_delta',
-        )
-    )
-    assert manager.get_parts() == snapshot(
-        [TextPart(content='pre-thinking', part_kind='text'), ThinkingPart(content='thinking', part_kind='thinking')]
-    )
+@pytest.mark.parametrize(
+    'deltas',
+    [
+        pytest.param(['foo<think>bar</think>'], id='mid-text'),
+        pytest.param(['foo', '<think>', 'bar', '</think>'], id='mid-text-whole-deltas'),
+        pytest.param(['foo<th', 'ink>bar</thi', 'nk>'], id='mid-text-split'),
+        pytest.param(['Use:\n```xml\n<think>bar</think>\n```'], id='code-fence'),
+        pytest.param(['Use `<think>bar</think>`'], id='inline-code'),
+    ],
+)
+def test_thinking_tag_after_text_is_text(deltas: list[str]):
+    manager, _ = _feed_thinking_deltas(deltas)
+    assert manager.get_parts() == [TextPart(''.join(deltas))]
 
-    event = next(manager.handle_text_delta(vendor_part_id='content', content=' more', thinking_tags=thinking_tags))
-    assert event == snapshot(
-        PartDeltaEvent(
-            index=1, delta=ThinkingPartDelta(content_delta=' more', part_delta_kind='thinking'), event_kind='part_delta'
-        )
-    )
-    assert manager.get_parts() == snapshot(
-        [
-            TextPart(content='pre-thinking', part_kind='text'),
-            ThinkingPart(content='thinking more', part_kind='thinking'),
-        ]
-    )
 
-    events = list(manager.handle_text_delta(vendor_part_id='content', content='</think>', thinking_tags=thinking_tags))
-    assert events == []
-
-    event = next(manager.handle_text_delta(vendor_part_id='content', content='post-', thinking_tags=thinking_tags))
-    assert event == snapshot(
-        PartStartEvent(index=2, part=TextPart(content='post-', part_kind='text'), event_kind='part_start')
-    )
-    assert manager.get_parts() == snapshot(
-        [
-            TextPart(content='pre-thinking', part_kind='text'),
-            ThinkingPart(content='thinking more', part_kind='thinking'),
-            TextPart(content='post-', part_kind='text'),
-        ]
-    )
-
-    event = next(manager.handle_text_delta(vendor_part_id='content', content='thinking', thinking_tags=thinking_tags))
-    assert event == snapshot(
-        PartDeltaEvent(
-            index=2, delta=TextPartDelta(content_delta='thinking', part_delta_kind='text'), event_kind='part_delta'
-        )
-    )
-    assert manager.get_parts() == snapshot(
-        [
-            TextPart(content='pre-thinking', part_kind='text'),
-            ThinkingPart(content='thinking more', part_kind='thinking'),
-            TextPart(content='post-thinking', part_kind='text'),
-        ]
-    )
+def test_thinking_tag_starts_each_text_part_after_a_thinking_part():
+    manager, _ = _feed_thinking_deltas(['\n<think>a</think>\n<th', 'ink>b</think>c<think>d</think>'])
+    assert manager.get_parts() == [
+        TextPart('\n'),
+        ThinkingPart('a'),
+        TextPart('\n'),
+        ThinkingPart('b'),
+        TextPart('c<think>d</think>'),
+    ]
 
 
 THINK_TAGS = ('<think>', '</think>')
@@ -634,18 +599,13 @@ def test_thinking_tags_split_across_deltas_or_sharing_a_delta(deltas: list[str],
     ]
 
 
-def test_thinking_tag_after_text_in_the_same_delta():
-    manager, _ = _feed_thinking_deltas(['Let me think. <think>hmm</think>', 'Done.'])
-    assert manager.get_parts() == [TextPart('Let me think. '), ThinkingPart('hmm'), TextPart('Done.')]
-
-
 def test_thinking_tag_events_when_split():
     manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
 
     def feed(content: str) -> list[ModelResponseStreamEvent]:
         return list(manager.handle_text_delta(vendor_part_id='content', content=content, thinking_tags=THINK_TAGS))
 
-    assert feed('pre <thi') == [PartStartEvent(index=0, part=TextPart('pre '))]
+    assert feed(' <thi') == [PartStartEvent(index=0, part=TextPart(' '))]
     assert feed('nk>a') == [
         PartStartEvent(index=1, part=ThinkingPart('')),
         PartDeltaEvent(index=1, delta=ThinkingPartDelta(content_delta='a')),
@@ -656,9 +616,11 @@ def test_thinking_tag_events_when_split():
 
 
 def test_text_that_is_not_a_thinking_tag_is_released():
-    manager, events = _feed_thinking_deltas(['1 <', ' 2 and <thi', 'ng> and </', 'think>'])
-    assert manager.get_parts() == [TextPart('1 < 2 and <thing> and </think>')]
-    assert [e for e in events if isinstance(e, PartStartEvent)] == [PartStartEvent(index=0, part=TextPart('1 '))]
+    manager, events = _feed_thinking_deltas(['<', ' 2 and <thi', 'ng> and </', 'think>'])
+    assert manager.get_parts() == [TextPart('< 2 and <thing> and </think>')]
+    assert [e for e in events if isinstance(e, PartStartEvent)] == [
+        PartStartEvent(index=0, part=TextPart('< 2 and <thi'))
+    ]
 
 
 def test_thinking_tag_held_back_at_the_end_of_the_stream_is_flushed():
@@ -682,24 +644,23 @@ def test_held_back_text_is_released_when_another_part_starts():
     assert list(manager.handle_text_delta(vendor_part_id='other', content='b', thinking_tags=THINK_TAGS)) == [
         PartStartEvent(index=0, part=TextPart('b'))
     ]
-    assert list(manager.handle_text_delta(vendor_part_id='content', content='a <thi', thinking_tags=THINK_TAGS)) == [
-        PartStartEvent(index=1, part=TextPart('a '))
+    assert list(manager.handle_text_delta(vendor_part_id='content', content=' <thi', thinking_tags=THINK_TAGS)) == [
+        PartStartEvent(index=1, part=TextPart(' '))
     ]
     assert list(manager.handle_thinking_delta(vendor_part_id='reasoning', content='r')) == [
         PartDeltaEvent(index=1, delta=TextPartDelta(content_delta='<thi')),
         PartStartEvent(index=2, part=ThinkingPart('r')),
     ]
-    assert list(manager.handle_text_delta(vendor_part_id='content', content='x <', thinking_tags=THINK_TAGS)) == [
-        PartDeltaEvent(index=1, delta=TextPartDelta(content_delta='x '))
-    ]
+    assert list(manager.handle_text_delta(vendor_part_id='second', content='<', thinking_tags=THINK_TAGS)) == []
     assert list(manager.handle_tool_call_delta_events(vendor_part_id='tool', tool_name='t', args='{}')) == [
-        PartDeltaEvent(index=1, delta=TextPartDelta(content_delta='<')),
-        PartStartEvent(index=3, part=ToolCallPart('t', '{}', tool_call_id=IsStr())),
+        PartStartEvent(index=3, part=TextPart('<')),
+        PartStartEvent(index=4, part=ToolCallPart('t', '{}', tool_call_id=IsStr())),
     ]
     assert manager.get_parts() == [
         TextPart('b'),
-        TextPart('a <thix <'),
+        TextPart(' <thi'),
         ThinkingPart('r'),
+        TextPart('<'),
         ToolCallPart('t', '{}', IsStr()),
     ]
 
@@ -733,10 +694,10 @@ def test_ignore_leading_whitespace_with_thinking_tags():
     assert manager.get_parts() == [TextPart('<thi')]
 
 
-def test_citations_go_on_the_first_text_of_a_delta_that_has_thinking():
+def test_citations_go_on_the_text_of_a_delta_that_has_thinking():
     citation = Citation(sources=[WebCitationSource(url='https://example.com')])
-    manager, _ = _feed_thinking_deltas(['a<think>b</think>c'], citations=[citation])
-    assert manager.get_parts() == [TextPart('a', citations=[citation]), ThinkingPart('b'), TextPart('c')]
+    manager, _ = _feed_thinking_deltas(['<think>b</think>c'], citations=[citation])
+    assert manager.get_parts() == [ThinkingPart('b'), TextPart('c', citations=[citation])]
 
 
 def test_text_delta_on_a_non_text_part_still_raises_with_thinking_tags():
@@ -1357,7 +1318,7 @@ async def test_stream_end_releases_held_back_text():
     class HoldingStream(StreamedResponse):
         async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
             for event in self._parts_manager.handle_text_delta(
-                vendor_part_id='content', content='ends with <thi', thinking_tags=THINK_TAGS
+                vendor_part_id='content', content=' <thi', thinking_tags=THINK_TAGS
             ):
                 yield event
 
@@ -1368,7 +1329,5 @@ async def test_stream_end_releases_held_back_text():
 
     stream = HoldingStream(model_request_parameters=ModelRequestParameters())
     events = [event async for event in stream]
-    assert [e for e in events if isinstance(e, PartStartEvent)] == [
-        PartStartEvent(index=0, part=TextPart('ends with '))
-    ]
-    assert stream.get().parts == [TextPart('ends with <thi')]
+    assert [e for e in events if isinstance(e, PartStartEvent)] == [PartStartEvent(index=0, part=TextPart(' '))]
+    assert stream.get().parts == [TextPart(' <thi')]
