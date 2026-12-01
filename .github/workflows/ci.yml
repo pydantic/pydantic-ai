@@ -1455,9 +1455,9 @@ jobs:
 
       - run: mkdir .coverage
 
-      # The Temporal tests download the dev-server binary on first use, to the directory that
-      # `temporal_dev_server_cache_dir` in tests/temporal_utils.py returns; cache it so a CDN
-      # hiccup can't fail the suite at setup (#5399).
+      # `download Temporal binaries` below downloads the dev-server and test-server binaries to the
+      # directory that `temporal_dev_server_cache_dir` in tests/temporal_utils.py returns; cache them
+      # so most runs need no download (#5399).
       # Separate key per resolution: the lowest leg may resolve a different temporalio version
       # wanting a different binary. A stale restored dir is safe because the SDK names the
       # binary by its own version and re-downloads on a miss.
@@ -1474,6 +1474,40 @@ jobs:
         run: uv sync --all-packages --all-extras --no-extra sentence-transformers --resolution lowest-direct
         env:
           UV_FROZEN: "0"
+
+      # The SDK downloads a missing binary with no timeout and no retry, so a stalled download in a
+      # test fixture hangs the job until `timeout-minutes` (#15745). Starting each server once
+      # downloads its binary here instead, with a timeout and retries, unless the cache restored it. A
+      # killed attempt leaves a `.downloading` file that the next attempt would wait on for a minute,
+      # so each attempt deletes it first. `timeout` runs inside `uv run`, so syncing the environment
+      # doesn't count against it. The `durable-exec` leg of a `pydantic-ai-harness`-only change starts
+      # no server.
+      - name: download Temporal binaries
+        if: matrix.suite == 'harness-temporal' || needs.classify.outputs.harness_only != 'true'
+        shell: bash
+        run: |
+          script='
+          import asyncio
+          from temporalio.testing import WorkflowEnvironment
+          from tests.temporal_utils import temporal_dev_server_cache_dir
+
+          async def main():
+              for start in WorkflowEnvironment.start_local, WorkflowEnvironment.start_time_skipping:
+                  async with await start(download_dest_dir=temporal_dev_server_cache_dir()):
+                      pass
+
+          asyncio.run(main())
+          '
+          for i in 1 2 3; do
+            (( i == 1 )) || sleep 15
+            rm -f ~/.cache/temporal-dev-server/*.downloading
+            if uv run ${{ matrix.resolution == 'lowest' && '--no-sync' || '--all-packages --all-extras --no-extra sentence-transformers' }} \
+              timeout 60 python -c "$script"; then
+              exit 0
+            fi
+            echo "::warning::Temporal binary download attempt $i failed."
+          done
+          exit 1
 
       # `--all-extras` matches the all-extras matrix cell these tests used to run in, so
       # the module-level `try_import` skip-gating (logfire, mcp, openai, anthropic, ...)
@@ -1993,6 +2027,35 @@ jobs:
             temporal-cli-${{ runner.os }}-${{ runner.arch }}-locked-
 
       - run: mkdir .coverage
+
+      # See the matching step in `test-durable-exec`.
+      - name: download Temporal binaries
+        shell: bash
+        run: |
+          script='
+          import asyncio
+          from temporalio.testing import WorkflowEnvironment
+          from tests.temporal_utils import temporal_dev_server_cache_dir
+
+          async def main():
+              for start in WorkflowEnvironment.start_local, WorkflowEnvironment.start_time_skipping:
+                  async with await start(download_dest_dir=temporal_dev_server_cache_dir()):
+                      pass
+
+          asyncio.run(main())
+          '
+          for i in 1 2 3; do
+            (( i == 1 )) || sleep 15
+            rm -f ~/.cache/temporal-dev-server/*.downloading
+            if uv run --all-extras --no-extra mcp-tasks --no-extra sentence-transformers --all-packages \
+              timeout 60 python -c "$script"; then
+              exit 0
+            fi
+            echo "::warning::Temporal binary download attempt $i failed."
+          done
+          exit 1
+        env:
+          COVERAGE_PROCESS_START: ""
 
       # `--with` layers FastMCP 3 and the MCP SDK v1 it pins over the locked environment without
       # mutating it. `--no-extra mcp-tasks`: that extra is FastMCP 4's tasks extension, which FastMCP 3
