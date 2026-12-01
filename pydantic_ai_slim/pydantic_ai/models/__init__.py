@@ -5866,6 +5866,22 @@ def _sendable_request_parts(  # pyright: ignore[reportUnusedFunction]
             yield part
 
 
+def sendable_request_parts(parts: Sequence[ModelRequestPart]) -> list[ModelRequestPart]:
+    """A request's parts as a model adapter maps them, for a [custom model](../models/overview.md#custom-models).
+
+    After [`prepare_messages`][pydantic_ai.models.Model.prepare_messages], which `Agent` runs before every request, a
+    request holds [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s,
+    [`UserPromptPart`][pydantic_ai.messages.UserPromptPart]s and
+    [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart]s, plus two kinds an adapter has to render: a
+    [`CompactionPart`][pydantic_ai.messages.CompactionPart] that a local compaction, such as Pydantic AI Harness's
+    `SummarizingCompaction`, stored as its summary, and the deprecated `RetryPromptPart`. This renders each of those
+    two into a [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], as the built-in adapters send them: the summary
+    inside the frame that says it's historical context, not new instructions. Every other part comes through
+    unchanged, so an index into the request still lines up.
+    """
+    return list(_sendable_request_parts(parts))
+
+
 def _unprepared_part_error(part: _UnpreparedPart) -> UserError:  # pyright: ignore[reportUnusedFunction]
     """The error for a request part that reached an adapter with no way to render it.
 
