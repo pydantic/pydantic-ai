@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import warnings
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -13,6 +13,7 @@ from decimal import Decimal, InvalidOperation, localcontext
 from typing import Any, cast
 
 import pytest
+from inline_snapshot import snapshot
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -23,6 +24,8 @@ from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
+    CompactionRequest,
+    CompactionResult,
     Hooks,
     ModelFallback,
     WrapModelRequestHandler,
@@ -46,6 +49,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.messages import (
     AgentStreamEvent,
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelRequestAttempt,
@@ -79,6 +83,7 @@ from pydantic_ai_harness.spend_limits import (
 )
 from pydantic_ai_harness.spend_limits._exceptions import SpendCompositionWarning
 from pydantic_graph import End
+from tests.capability_models import BilledThenFailsModel
 from tests.continuation_utils import ScriptedContinuationModel, StreamSegment
 
 pytestmark = [
@@ -2558,6 +2563,41 @@ class TestFallbackAttempts:
         # A response either one rejected is reported as a failed attempt, not as the answer.
         assert recorded[0] == recorded[1] == [('gpt-4o-mini', True), ('gpt-4o', reject_all)]
 
+    @pytest.mark.parametrize('moved_on_by', ['FallbackModel', 'ModelFallback'])
+    async def test_a_streamed_attempt_billed_before_it_failed_is_charged_once(self, moved_on_by: str):
+        """A stream that failed before its first event, after the provider reported usage, is charged once.
+
+        Not a VCR test: a provider reporting usage on opening a stream and then failing before any output depends on
+        its load, so it can't be recorded on demand.
+        """
+
+        async def answer_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield 'ok'
+
+        def answer() -> FunctionModel:
+            return FunctionModel(stream_function=answer_stream, model_name='gpt-4o')
+
+        async def consume(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+            async for _ in events:
+                pass
+
+        guard = SpendLimits[None](budgets=[Budget(window='total')], price=lambda r: Decimal(r.usage.input_tokens))
+        if moved_on_by == 'FallbackModel':
+            agent = Agent(
+                FallbackModel(BilledThenFailsModel(answer()), answer()), deps_type=type(None), capabilities=[guard]
+            )
+        else:
+            agent = Agent(
+                BilledThenFailsModel(answer()), deps_type=type(None), capabilities=[guard, ModelFallback(answer())]
+            )
+        result = await agent.run('hi', event_stream_handler=consume)
+
+        billed = result.response.usage.input_tokens
+        assert (await guard.status())[0].spent == Spent(
+            usd=Decimal(100 + billed), tokens=result.usage.total_tokens, requests=2
+        )
+        assert result.usage.input_tokens == 100 + billed
+
     async def test_a_capability_rejection_is_charged_once_when_a_later_attempt_is_recovered(self):
         """The response a recovery returns carries the rejected attempt, which was already charged as billed."""
         calls: list[int] = []
@@ -3328,6 +3368,100 @@ class TestInterruptedStreams:
 
         assert usage.total_tokens == 120
         assert (await limits.status())[0].spent == Spent(usd=Decimal('120'), tokens=120, requests=2)
+
+
+@dataclass
+class _SummarizeOnRequest(AbstractCapability[None]):
+    """Requests compaction of the first step's request, and compacts it into a summary billed like a model call."""
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if ctx.run_step == 1:
+            ctx.request_compaction(reason='threshold')
+        return request_context
+
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+        part = CompactionPart(content='summary')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), *request.messages[-1:]],
+            part=part,
+            handler='summarize',
+            usage=RequestUsage(input_tokens=1000, output_tokens=50),
+        )
+
+
+def _compacting_agent(
+    model: FunctionModel, events: list[SpendRecordedEvent], *capabilities: AbstractCapability[None]
+) -> Agent[None, str]:
+    """An agent that compacts its first request, charging `SpendLimits` and recording what it accrues."""
+    hooks = Hooks[None]()
+
+    @hooks.on.event(SpendRecordedEvent)
+    async def record_spend(ctx: RunContext[None], event: SpendRecordedEvent) -> None:
+        events.append(event)
+
+    guard = SpendLimits[None](budgets=[Budget(window='total')], price=lambda r: Decimal(r.usage.input_tokens))
+    return Agent(model, deps_type=type(None), capabilities=[guard, hooks, _SummarizeOnRequest(), *capabilities])
+
+
+async def _consume(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+    async for _ in events:
+        pass
+
+
+def _fails_to_open(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    raise ModelHTTPError(status_code=503, model_name='primary')
+
+
+async def _answer(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    yield 'ok'
+
+
+class TestDiscardedCompactions:
+    """A compaction billed for an attempt whose stream then fails to open is charged as a failed attempt."""
+
+    async def test_the_model_asking_for_a_retry(self):
+        calls = 0
+
+        async def retry_then_answer(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise ModelRetry('try again')
+            yield 'ok'
+
+        events: list[SpendRecordedEvent] = []
+        agent = _compacting_agent(FunctionModel(stream_function=retry_then_answer, model_name='primary'), events)
+
+        await agent.run('hi', event_stream_handler=_consume)
+
+        assert [(event.model, event.failed_attempt) for event in events] == snapshot(
+            [('primary', True), ('primary', False), ('primary', False)]
+        )
+
+    async def test_a_fallback_after_the_failure(self):
+        events: list[SpendRecordedEvent] = []
+        agent = _compacting_agent(
+            FunctionModel(stream_function=_fails_to_open, model_name='primary'),
+            events,
+            ModelFallback(FunctionModel(stream_function=_answer, model_name='fallback')),
+        )
+
+        await agent.run('hi', event_stream_handler=_consume)
+
+        assert [(event.model, event.failed_attempt) for event in events] == snapshot(
+            [('primary', True), ('fallback', False), ('fallback', False)]
+        )
+
+    async def test_an_unrecovered_failure(self):
+        events: list[SpendRecordedEvent] = []
+        agent = _compacting_agent(FunctionModel(stream_function=_fails_to_open, model_name='primary'), events)
+
+        with pytest.raises(ModelHTTPError):
+            await agent.run('hi', event_stream_handler=_consume)
+
+        assert [(event.model, event.failed_attempt) for event in events] == snapshot([('primary', True)])
 
 
 class TestDeprecatedStore:

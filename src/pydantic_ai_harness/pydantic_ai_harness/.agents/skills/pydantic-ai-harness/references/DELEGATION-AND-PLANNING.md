@@ -185,7 +185,8 @@ Gotchas:
   call, and resume with `deferred_tool_results=delegated_results(result.output, answers)`: the child continues from
   its history. Approving the delegate call itself approves none of the child's calls: it reruns the task. The child's history waits
   server-side in `deferred_state_store` (in memory per instance when unset; pass a shared store to resume in
-  another process). Durable
+  another process). A resume runs the sub-agent and tools registered under the same delegate and tool
+  names at resume time, even if a later deployment replaced their implementation. Durable
   execution and `task_control` refuse it.
 - `SubAgent(keep_partial_output=True)` appends the child's last text response, framed as
   `<partial_output>`, to the steering message when its timeout or own usage budget stops it. The text
@@ -517,6 +518,11 @@ Gotchas:
 - Delivered results skip tool-result/tool-error hooks; an unexpected tool failure shows the model only the error type.
 - Sequential tools and realtime sessions run normally. Do not call `ctx.enqueue()` inside a durable
   activity.
+- A run that executes tools sequentially (AWS Lambda in every durable run, Absurd and pgtask by default,
+  DBOS with a workspace attached and no child-workflow toolsets) runs background tools in the foreground,
+  gives the model no background instructions, and emits one `UserWarning` per run naming the affected tools.
+  With DBOS child-workflow toolsets, every other tool is marked `sequential` and runs in the foreground with
+  no warning.
 
 ## See also
 
