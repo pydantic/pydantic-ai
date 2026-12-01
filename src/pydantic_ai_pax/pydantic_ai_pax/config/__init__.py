@@ -258,9 +258,9 @@ class Settings(BaseModel):
     acp_sub_agents: bool = Field(
         default=False,
         description=(
-            'Allow Coder sub-agent delegation in pax acp. When on, named delegates are refused by '
-            'KeepDelegatesChecked and self-delegated writes or shell commands fail without running '
-            'because delegated approvals cannot reach an ACP client.'
+            'Let Coder delegate tasks to itself in pax acp. Delegated tasks cannot ask the ACP client for '
+            'approval, so a delegated file write or command fails instead of running, and named sub-agents '
+            'are refused.'
         ),
     )
 

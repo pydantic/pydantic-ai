@@ -522,14 +522,21 @@ async def test_acp_loads_saved_drop_in_and_launch_plugins_and_skips_ask_user(tmp
     disabled_file.write_text(_instruction_plugin_source('DisabledNote', 'FROM_DISABLED_PLUGIN'), encoding='utf-8')
     launch_file = tmp_path / 'launch_note.py'
     launch_file.write_text(_instruction_plugin_source('LaunchNote', 'FROM_LAUNCH_PLUGIN'), encoding='utf-8')
+    ask_user_file = tmp_path / 'ask_user_note.py'
+    ask_user_file.write_text(_instruction_plugin_source('AskUserNote', 'FROM_ASK_USER_PLUGIN'), encoding='utf-8')
 
     store.save_plugin(PluginSettings(id='saved_note', factory='saved_note', path=str(saved_file)))
     store.save_plugin(
         PluginSettings(id='disabled_note', factory='disabled_note', path=str(disabled_file), enabled=False)
     )
     store.save_plugin(PluginSettings(id='launch_note', factory='launch_note', path=str(launch_file), enabled=False))
+    store.save_plugin(PluginSettings(id='ask_user', factory='ask_user_note', path=str(ask_user_file)))
     store.approve_files(
-        {saved_file.resolve(): file_sha256(saved_file), launch_file.resolve(): file_sha256(launch_file)}
+        {
+            saved_file.resolve(): file_sha256(saved_file),
+            launch_file.resolve(): file_sha256(launch_file),
+            ask_user_file.resolve(): file_sha256(ask_user_file),
+        }
     )
 
     seen_instructions: list[str] = []
@@ -548,8 +555,12 @@ async def test_acp_loads_saved_drop_in_and_launch_plugins_and_skips_ask_user(tmp
         usage_limits=UsageLimits(),
         launch_plugins=('launch_note',),
     ) as adapter:
+        with pytest.raises(RuntimeError, match='outside an active prompt'):
+            _ = adapter._agent.output_type  # pyright: ignore[reportPrivateUsage]
         async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            with pytest.raises(acp.RequestError):
+                await conn.prompt(session_id='unknown-session', prompt=[acp.text_block('hi')])
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
             await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
 
@@ -557,7 +568,7 @@ async def test_acp_loads_saved_drop_in_and_launch_plugins_and_skips_ask_user(tmp
     assert 'FROM_SAVED_PLUGIN' in seen_instructions[0]
     assert 'FROM_LAUNCH_PLUGIN' in seen_instructions[0]
     assert 'FROM_DISABLED_PLUGIN' not in seen_instructions[0]
-    assert 'ask_user_question' not in seen_tools[0]
+    assert 'FROM_ASK_USER_PLUGIN' not in seen_instructions[0]
 
     # Explicit stock-only opt-out excludes user plugins.
     async with open_acp_agent(

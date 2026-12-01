@@ -132,7 +132,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `repo_context.walk_up_roots` | `["~"]` | User-only JSON list of inclusive stops for instruction autoload when the plugin's `walk_up` is on; the nearest one containing the workspace applies, and with none the walk stops at the repository root. |
 | `repo_context.autoload_symlink_roots` | `[]` | User-only JSON list of authorized external instruction-symlink target directories, for autoload only. |
 | `worktrees.remove_commands` | `{}` | User-only repository-to-argv map for confirmed exit cleanup. See [Register a worktree removal command](#register-a-worktree-removal-command). |
-| `acp.sub_agents` | `false` | User-only: allow Coder sub-agent delegation in `pax acp`. When on, named delegates are refused by `KeepDelegatesChecked` and `self`-delegated writes or commands fail without executing because delegated approvals cannot reach an ACP client. |
+| `acp.sub_agents` | `false` | User-only: let Coder delegate tasks to itself in `pax acp`. Delegated tasks cannot ask the ACP client for approval, so a delegated file write or command fails instead of running, and named sub-agents are refused. |
 
 ### Environment variables at a glance
 

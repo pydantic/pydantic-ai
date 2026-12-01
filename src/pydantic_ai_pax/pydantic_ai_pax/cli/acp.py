@@ -5,7 +5,7 @@ stdout carries the protocol alone, so anything else Pax says goes to stderr.
 
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
@@ -63,20 +63,20 @@ arguments, giving `pax --login`. Both sign in and exit, as the RFD asks.
 class _SessionAgent(WrapperAgent[None, str]):
     """Dispatches each ACP prompt to that session's bound `StockAgent` via a `ContextVar`.
 
-    Workaround while harness's `PydanticAIACPAgent` accepts a single agent and reads `self._agent` only inside
-    `prompt()`; once `ACPSessionConfig` supports a per-session agent
-    (https://github.com/pydantic/pydantic-ai/issues/15766), `_ManagedPaxACPAgent` can drop this wrapper.
+    Fails closed if accessed outside `prompt()`. Workaround while harness's `PydanticAIACPAgent` accepts a
+    single agent and reads `self._agent` only inside `prompt()`; once `ACPSessionConfig` supports a
+    per-session agent (https://github.com/pydantic/pydantic-ai/issues/15766), `_ManagedPaxACPAgent` can drop
+    this wrapper.
     """
 
-    def __init__(
-        self, fallback: AbstractAgent[None, str], current: ContextVar[AbstractAgent[None, str] | None]
-    ) -> None:
-        self._fallback = fallback
+    def __init__(self, current: ContextVar[AbstractAgent[None, str] | None]) -> None:
         self._current = current
 
     @property
     def wrapped(self) -> AbstractAgent[None, str]:
-        return self._current.get() or self._fallback
+        if (agent := self._current.get()) is None:
+            raise RuntimeError('ACP session agent accessed outside an active prompt')
+        return agent
 
 
 class PaxACPAgent(PydanticAIACPAgent[None, str]):
@@ -115,9 +115,8 @@ class _ManagedPaxACPAgent(PaxACPAgent):
 
     def __init__(
         self,
-        fallback: AbstractAgent[None, str],
         *,
-        session_context: Callable[[str], tuple[AbstractAgent[None, str] | None, LiveRuntime | None]],
+        session_context: Callable[[str], tuple[AbstractAgent[None, str], LiveRuntime]],
         on_close: Callable[[str], Awaitable[None]],
         name: str,
         version: str,
@@ -128,7 +127,7 @@ class _ManagedPaxACPAgent(PaxACPAgent):
     ) -> None:
         self._current_agent: ContextVar[AbstractAgent[None, str] | None] = ContextVar('pax_acp_agent', default=None)
         super().__init__(
-            _SessionAgent(fallback, self._current_agent),
+            _SessionAgent(self._current_agent),
             name=name,
             version=version,
             session_config=session_config,
@@ -153,7 +152,7 @@ class _ManagedPaxACPAgent(PaxACPAgent):
     ) -> schema.PromptResponse:
         agent, live_session = self._session_context(session_id)
         token = self._current_agent.set(agent)
-        with handling(live_session) if live_session is not None else nullcontext():
+        with handling(live_session):
             try:
                 return await super().prompt(session_id=session_id, prompt=prompt, **kwargs)
             finally:
@@ -373,14 +372,15 @@ async def open_acp_agent(
         sessions[session.session_id] = (session_agent, loader, stack)
         return config
 
-    def get_session_context(session_id: str) -> tuple[AbstractAgent[None, str] | None, LiveRuntime | None]:
+    def get_session_context(session_id: str) -> tuple[AbstractAgent[None, str], LiveRuntime]:
         entry = sessions.get(session_id)
-        return (entry[0], entry[1].live_session) if entry is not None else (None, None)
+        if entry is None:
+            raise acp.RequestError.invalid_params({'session_id': f'Unknown session: {session_id}'})
+        return entry[0], entry[1].live_session
 
     reason: SessionEndReason = 'error'
     try:
         yield _ManagedPaxACPAgent(
-            template,
             on_close=close_session,
             session_context=get_session_context,
             name=name,
