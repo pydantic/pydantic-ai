@@ -1,4 +1,6 @@
-"""Jobs with write permissions build from clean caches."""
+"""A job with a write or `id-token` permission, or with no `permissions:` block at the job or workflow level, restores
+no cache.
+"""
 
 from __future__ import annotations
 
