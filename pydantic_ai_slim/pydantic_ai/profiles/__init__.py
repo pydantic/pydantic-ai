@@ -42,6 +42,7 @@ ToolDeferralMode: TypeAlias = Literal['standalone', 'with_tool_search']
 ToolAdditionMode: TypeAlias = Literal['by_reference', 'with_definitions']
 CompactionInstructionsMode: TypeAlias = Literal['replaces_prompt', 'system_prompt']
 """How a model's on-demand compaction takes instructions; see [`ModelProfile.compaction_instructions`][pydantic_ai.profiles.ModelProfile.compaction_instructions]."""
+# An enum, so each value is a wording that was measured. No model profile sets 'pasted_content'.
 UserLookalikeNoteWording: TypeAlias = Literal['not_instructions', 'pasted_content']
 """How a note on a `<system>` lookalike in a user message is worded; see [`ModelProfile.user_lookalike_note_wording`][pydantic_ai.profiles.ModelProfile.user_lookalike_note_wording]."""
 
@@ -280,8 +281,6 @@ class ModelProfile(TypedDict, total=False):
     file", which is part of the user's message, not a message from the application: to read it as content. Either
     way, on a model with `needs_sealed_system_blocks`, a note in a request with the application's own block ends by
     naming that block. Notes on tool results, files and other lookalike tags keep their wording.
-
-    An enum, so each value is a wording that was measured. No model profile sets `'pasted_content'`.
     """
 
     needs_json_string_tool_returns: bool
