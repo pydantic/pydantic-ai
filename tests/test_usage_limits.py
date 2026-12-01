@@ -26,6 +26,7 @@ from pydantic_ai import (
     ModelRequestContext,
     ModelResponse,
     ModelResponseStreamEvent,
+    RequestLimitApproachingWarning,
     RetryInfo,
     RunContext,
     TextPart,
@@ -93,6 +94,81 @@ def test_retry_limit() -> None:
 
     with pytest.raises(UsageLimitExceeded, match=re.escape('The next request would exceed the request_limit of 1')):
         test_agent.run_sync('Hello', usage_limits=UsageLimits(request_limit=1))
+
+
+def _looping_agent(calls_before_output: int) -> Agent[None, str]:
+    """An agent whose model calls a tool `calls_before_output` times, then answers: that many requests plus one."""
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if sum(isinstance(m, ModelResponse) for m in messages) < calls_before_output:
+            return ModelResponse(parts=[ToolCallPart('ping', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if sum(isinstance(m, ModelResponse) for m in messages) < calls_before_output:
+            yield {0: DeltaToolCall(name='ping', json_args='{}')}
+        else:
+            yield 'done'
+
+    agent = Agent(FunctionModel(model_function, stream_function=stream_function))
+
+    @agent.tool_plain
+    def ping() -> str:
+        return 'pong'
+
+    return agent
+
+
+async def test_request_limit_approaching_warning_default_limits() -> None:
+    agent = _looping_agent(44)  # 45 requests
+    with pytest.warns(RequestLimitApproachingWarning, match=r'model request 40 of the 50 the default') as record:
+        result = await agent.run('go')
+    assert result.output == 'done'
+    assert len(record) == 1
+    assert 'UsageLimits(request_limit=50)' in str(record[0].message)
+    assert 'UsageLimits(request_limit=200)' in str(record[0].message)
+
+    with pytest.warns(RequestLimitApproachingWarning) as record:
+        with pytest.raises(UsageLimitExceeded, match='The next request would exceed the request_limit of 50'):
+            agent_forever = _looping_agent(1000)
+            await agent_forever.run('go')
+    assert len(record) == 1
+
+    with pytest.warns(RequestLimitApproachingWarning) as record:
+        async with agent.run_stream('go') as stream:
+            await stream.get_output()
+    assert len(record) == 1
+
+    with pytest.warns(RequestLimitApproachingWarning) as record:
+        async with agent.iter('go') as agent_run:
+            async for _ in agent_run:
+                pass
+    assert len(record) == 1
+
+    with pytest.warns(RequestLimitApproachingWarning) as record:
+        async with agent.run_stream_events('go') as events:
+            async for _ in events:
+                pass
+    assert len(record) == 1
+
+
+def test_request_limit_approaching_warning_run_sync() -> None:
+    with pytest.warns(RequestLimitApproachingWarning) as record:
+        _looping_agent(44).run_sync('go')
+    assert len(record) == 1
+
+
+async def test_request_limit_approaching_warning_not_emitted() -> None:
+    # Fewer than 40 requests with the default limits
+    await _looping_agent(38).run('go')  # 39 requests
+
+    # An explicit limit is the caller's choice, even when it equals the default
+    agent = _looping_agent(44)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', RequestLimitApproachingWarning)
+        await agent.run('go', usage_limits=UsageLimits())
+        await agent.run('go', usage_limits=UsageLimits(request_limit=50))
+        await agent.run('go', usage_limits=UsageLimits(request_limit=None))
 
 
 async def test_streamed_text_limits() -> None:
