@@ -695,7 +695,7 @@ def test_the_ask_of_a_wait_for_an_external_event_has_a_pinned_operation_name() -
     from pydantic_ai.capabilities import HandleDeferredToolCalls
     from pydantic_ai.durable_exec.temporal import TemporalDurability
 
-    def handler(ctx: RunContext[Any], requests: DeferredToolRequests, token: str) -> None: ...
+    def handler(ctx: RunContext[Any], requests: DeferredToolRequests, token: str) -> None: ...  # pragma: no cover
 
     agent = Agent(
         TestModel(),
@@ -711,6 +711,8 @@ def test_the_ask_of_a_wait_for_an_external_event_has_a_pinned_operation_name() -
     assert 'agent__compat__capability__approvals__ask' in names
     assert 'agent__compat__external_event_ask' in names
 
+    # Both names are persisted: the Temporal activity name above (`__ask`), and the step name the journal engines
+    # (DBOS, Absurd, pgtask, Prefect) record for the same operation (`.ask`).
     operation_id = CapabilityOperationId('approvals', operation='ask')
     assert JournalOperationNamer('compat').operation_name(operation_id) == 'compat__capability__approvals.ask'
 

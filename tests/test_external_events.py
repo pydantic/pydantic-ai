@@ -851,10 +851,10 @@ class TestAskAsDurableOperation:
 class _Operations(AbstractCapability[None]):
     id = 'operations'
 
-    async def _plain(self, ctx: RunContext[None], token: str) -> None: ...
+    async def _plain(self, ctx: RunContext[None], token: str) -> None: ...  # pragma: no cover
 
     @durable_operation('op')
-    async def op(self, ctx: RunContext[None], token: str) -> None: ...
+    async def op(self, ctx: RunContext[None], token: str) -> None: ...  # pragma: no cover
 
 
 def _call_probe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -868,7 +868,7 @@ async def test_dispatches_as_durable_operation(durable: bool) -> None:
     capability = _Operations()
     answers: dict[str, bool] = {}
 
-    def function(token: str) -> None: ...
+    def function(token: str) -> None: ...  # pragma: no cover
 
     agent = Agent(
         FunctionModel(_call_probe),
