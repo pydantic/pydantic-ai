@@ -59,6 +59,7 @@ from pydantic_ai_harness.playwright import (
     PlaywrightBrowserToolset,
     RequestKind,
 )
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._legacy_durable_wrappers import (
     LEGACY_DURABLE_WRAPPERS,
     LegacyDurableWrapper,
@@ -184,10 +185,8 @@ class _HangingFrame(_FakeFrameContent):
 class _NavigatingFrame(_FakeFrameContent):
     """A frame that moves to another URL while its text is read or waited on."""
 
-    def __init__(
-        self, *, url: str, moves_to: str, wait_for_error: PlaywrightError | None = None, wait_delay: float = 0.0
-    ) -> None:
-        super().__init__(url=url, wait_for_error=wait_for_error, wait_delay=wait_delay)
+    def __init__(self, *, url: str, moves_to: str) -> None:
+        super().__init__(url=url)
         self._moves_to = moves_to
 
     async def inner_text(self, selector: str, *, timeout: float | None = None) -> str:
@@ -199,6 +198,21 @@ class _NavigatingFrame(_FakeFrameContent):
     ) -> object:
         self.url = self._moves_to
         return await super().wait_for_selector(selector, timeout=timeout, state=state)
+
+
+class _WaitingFrame(_NavigatingFrame):
+    """A frame that moves to another URL during a wait, and whose wait then ends only by being cancelled."""
+
+    wait_ended = False
+
+    async def wait_for_selector(
+        self, selector: str, *, timeout: float | None = None, state: str | None = None
+    ) -> object:
+        await super().wait_for_selector(selector, timeout=timeout, state=state)
+        try:
+            await anyio.Event().wait()
+        finally:
+            self.wait_ended = True
 
 
 class _FakeConsoleMessage:
@@ -2915,18 +2929,14 @@ class TestPlaywrightBrowserLifecycle:
     ) -> None:
         monkeypatch.setattr(toolset_module, '_WAIT_FRAME_CHECK_MS', 1)
         page = _FakePage(body='Page text')
-        page.frames.append(
-            _NavigatingFrame(
-                url='about:blank',
-                moves_to=_EXTENSION_FRAME,
-                wait_for_error=PlaywrightTimeoutError('Timeout 5000ms exceeded.'),
-                wait_delay=5,
-            )
-        )
+        frame = _WaitingFrame(url='about:blank', moves_to=_EXTENSION_FRAME)
+        page.frames.append(frame)
         session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
         async with session:
-            result = await _toolset(page, session=session).wait_for(selector='.menu', gone=True)
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                result = await _toolset(page, session=session).wait_for(selector='.menu', gone=True)
         assert result == "Gone '.menu'.\n\nPage text"
+        assert frame.wait_ended
 
     async def test_default_context_lists_and_counts_only_the_tabs_it_adopts(
         self, monkeypatch: pytest.MonkeyPatch
