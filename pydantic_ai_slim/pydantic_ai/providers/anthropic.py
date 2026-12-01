@@ -415,7 +415,7 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
             # `definitions` folds into the description and its `$ref`s dangle, which Anthropic accepts in a tool sent
             # without `strict` and rejects with a 400 in a tool sent with it.
             with suppress(UserError, ValueError, TypeError):
-                return type(self)(
+                return AnthropicJsonSchemaTransformer(
                     moved,
                     strict=True,
                     prefer_inlined_defs=self.prefer_inlined_defs,

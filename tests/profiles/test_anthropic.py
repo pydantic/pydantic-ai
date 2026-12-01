@@ -602,14 +602,14 @@ def test_draft07_definitions_kept_without_strict(strict: bool | None):
 
 @pytest.mark.parametrize('strict', [None, False, True])
 @pytest.mark.parametrize('root', [[1, 2], 'x', None], ids=['list', 'str', 'none'])
-def test_malformed_root_raises_user_error(root: JsonSchema, strict: bool | None):
+def test_malformed_root_raises_user_error(root: object, strict: bool | None):
     """A root that isn't an object or a boolean raises `JsonSchemaTransformer`'s `UserError`, whatever `strict` is.
 
-    Such a root arrives typed as a schema, from a plain-dict tool schema. A unit test: the error is raised in the
-    constructor, before any request is built.
+    Such a root can arrive from a plain-dict tool schema. A unit test: the error is raised in the constructor, before
+    any request is built.
     """
     with pytest.raises(UserError, match='Invalid JSON Schema at `<root>`: a schema must be an object or a boolean'):
-        AnthropicJsonSchemaTransformer(root, strict=strict)
+        AnthropicJsonSchemaTransformer(root, strict=strict)  # pyright: ignore[reportArgumentType]
 
 
 def test_constructor_takes_the_base_keyword_arguments():
