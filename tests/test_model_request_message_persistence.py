@@ -341,14 +341,16 @@ async def test_request_hook_can_store_a_new_request_in_place_of_the_one_sent() -
         model_messages.append(messages)
         return ModelResponse(parts=[TextPart(content='done')])
 
-    class RedactStoredRequest(AbstractCapability[Any]):
+    class RedactStoredRequest(AbstractCapability[None]):
         async def before_model_request(
-            self, ctx: RunContext[Any], request_context: ModelRequestContext
+            self, ctx: RunContext[None], request_context: ModelRequestContext
         ) -> ModelRequestContext:
             ctx.messages[-1] = redacted
             return request_context
 
-    result = await Agent(FunctionModel(model_function), capabilities=[RedactStoredRequest()]).run('secret')
+    result = await Agent(FunctionModel(model_function), deps_type=type(None), capabilities=[RedactStoredRequest()]).run(
+        'secret'
+    )
 
     sent = model_messages[0][-1]
     assert isinstance(sent, ModelRequest)
