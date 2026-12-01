@@ -419,8 +419,8 @@ def test_a_separator_inside_a_line_keeps_the_line_numbers(tmp_path: Path) -> Non
 
 @pytest.mark.parametrize(
     'files',
-    [[PullFile(filename='a.py', patch='@@ -9 +9 @@\n-old = 9\n+new = 9')], [PullFile(filename='a.py')], []],
-    ids=['unchanged line', 'patch omitted', 'file unlisted'],
+    [[PullFile(filename='a.py', patch='@@ -9 +9 @@\n-old = 9\n+new = 9')], []],
+    ids=['unchanged line', 'file unlisted'],
 )
 @pytest.mark.parametrize(
     ('severity', 'expected'),
@@ -434,6 +434,16 @@ def test_a_dropped_finding_fails_the_status_only_when_blocking(
     publish(github, _publish_env(tmp_path, _result('general', severity)))
     assert github.reviews == []
     assert [status[1:3] for status in github.statuses] == [expected]
+
+
+def test_a_finding_on_a_file_whose_patch_github_omitted_goes_in_the_review_body(tmp_path: Path) -> None:
+    """GitHub omits the patch of a diff too large to show, so no comment can go inline; the author still reads it."""
+    github = FakeGitHub(files=[PullFile(filename='a.py')])
+    publish(github, _publish_env(tmp_path, _result('general', 'high')))
+    assert [status[1:3] for status in github.statuses] == [('failure', 'Blocking findings: general')]
+    [review] = github.reviews
+    assert review.comments == []
+    assert '### `a.py:3` (`RIGHT`)' in review.body
 
 
 @pytest.mark.parametrize(
