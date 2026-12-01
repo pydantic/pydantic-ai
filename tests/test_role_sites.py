@@ -262,11 +262,11 @@ def test_every_role_site_has_a_reason():
         ('def f():\n    return frame(SYSTEM_TAG, x)', {('m.py', 'f', SYSTEM_FRAME)}),
         ("def f():\n    return f'{SEALED_SYSTEM_OPEN}{x}'", {('m.py', 'f', SYSTEM_FRAME)}),
         # Not sites: a provider name, an `OMIT` reset, a comparison, an `isinstance` check and a data tag.
-        ('def f():\n    return g(system=self.system)', set()),
-        ('def f():\n    return g(system=OMIT)', set()),
-        ("def f(m):\n    return m['role'] == 'system'", set()),
-        ('def f(p):\n    return isinstance(p, SystemPromptPart)', set()),
-        ("def f():\n    return frame('tool_result', x)", set()),
+        ('def f():\n    return g(system=self.system)', set[Site]()),
+        ('def f():\n    return g(system=OMIT)', set[Site]()),
+        ("def f(m):\n    return m['role'] == 'system'", set[Site]()),
+        ('def f(p):\n    return isinstance(p, SystemPromptPart)', set[Site]()),
+        ("def f():\n    return frame('tool_result', x)", set[Site]()),
     ],
 )
 def test_the_scan_detects(source: str, expected: set[Site]):
