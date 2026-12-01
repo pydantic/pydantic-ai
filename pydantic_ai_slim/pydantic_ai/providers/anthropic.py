@@ -355,33 +355,26 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
     written.
     """
 
-    def __init__(
-        self,
-        schema: JsonSchema,
-        *,
-        strict: bool | None = None,
-        prefer_inlined_defs: bool = False,
-        simplify_nullable_unions: bool = False,
-    ):
-        super().__init__(
-            schema,
-            strict=strict,
-            prefer_inlined_defs=prefer_inlined_defs,
-            simplify_nullable_unions=simplify_nullable_unions,
-        )
+    def walk(self) -> JsonSchema:
+        # The caller (pydantic_ai.models._customize_tool_def or _customize_output_object) coalesces
+        # - output_object.strict = self.is_strict_compatible
+        # - tool_def.strict = self.is_strict_compatible
+        # the reason we don't default to `strict=True` is that the transformation could be lossy
+        # so in order to change the behavior (default to True), we need to come up with logic that will check for lossiness
+        # https://github.com/pydantic/pydantic-ai/issues/3541
+        self.is_strict_compatible = self.strict is True  # not compatible when strict is False/None
+
         # `transform_schema()` keeps only `$defs`: it moves draft-07 `definitions`, where zod v4 and `pydantic.v1` put
         # subschemas, into the description, leaving the `$ref`s into them pointing at nothing. Anthropic also rejects a
         # strict schema that has both keys. So once a `$ref` outside `definitions` points into one of its entries,
         # every entry goes under `$defs`, as if the schema had been written with `$defs`, and an entry whose name
         # `$defs` already uses gets a fresh `<name>_<n>`. A `definitions` that nothing outside points into is left to
         # `transform_schema()`, which Anthropic accepts, while an untyped entry under `$defs` would make it raise.
-        self._moved: JsonSchema | None = None
-        """`schema` with its `definitions` moved under `$defs`, for `walk()` to try before `schema` as written."""
-        definitions = schema.get('definitions')
-        outside = {key: value for key, value in schema.items() if key != 'definitions'}
+        definitions = self.schema.get('definitions')
+        outside = {key: value for key, value in self.schema.items() if key != 'definitions'}
         defs = outside.get('$defs', {})
         if (
-            strict is True
+            self.strict is True
             and is_str_dict(definitions)
             and is_str_dict(defs)
             and any(self._refs_into_definitions(outside, definitions))
@@ -398,22 +391,11 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
             for node, name, rest in self._refs_into_definitions(moved, definitions):
                 target = targets[name].replace('~', '~0').replace('/', '~1')
                 node['$ref'] = f'#/$defs/{target}{rest}'
-            self._moved = moved
-
-    def walk(self) -> JsonSchema:
-        # The caller (pydantic_ai.models._customize_tool_def or _customize_output_object) coalesces
-        # - output_object.strict = self.is_strict_compatible
-        # - tool_def.strict = self.is_strict_compatible
-        # the reason we don't default to `strict=True` is that the transformation could be lossy
-        # so in order to change the behavior (default to True), we need to come up with logic that will check for lossiness
-        # https://github.com/pydantic/pydantic-ai/issues/3541
-        self.is_strict_compatible = self.strict is True  # not compatible when strict is False/None
-
-        if (moved := self._moved) is not None:
             # The move is best effort. When the moved schema fails, because a moved entry isn't a schema the walk can
             # take or one `transform_schema()` can type (such as `{}`), the schema is transformed as written instead:
             # `definitions` folds into the description and its `$ref`s dangle, which Anthropic accepts in a tool sent
-            # without `strict` and rejects with a 400 in a tool sent with it.
+            # without `strict` and rejects with a 400 in a tool sent with it. The moved schema has no `definitions`
+            # left, so its own walk moves nothing.
             with suppress(UserError, ValueError, TypeError):
                 return AnthropicJsonSchemaTransformer(
                     moved,

@@ -612,18 +612,6 @@ def test_malformed_root_raises_user_error(root: object, strict: bool | None):
         AnthropicJsonSchemaTransformer(root, strict=strict)  # pyright: ignore[reportArgumentType]
 
 
-def test_constructor_takes_the_base_keyword_arguments():
-    """The constructor takes the keyword arguments of `JsonSchemaTransformer`'s.
-
-    A unit test: no request passes these arguments; only code constructing the transformer directly does.
-    """
-    transformer = AnthropicJsonSchemaTransformer(
-        _tree_schema('$defs'), strict=True, prefer_inlined_defs=True, simplify_nullable_unions=True
-    )
-
-    assert (transformer.prefer_inlined_defs, transformer.simplify_nullable_unions) == (True, True)
-
-
 # =============================================================================
 # Transformer Tests - dict field warnings
 # =============================================================================

@@ -1,5 +1,0 @@
-{
-  "against": "v2.77.0",
-  "reason": "`AnthropicJsonSchemaTransformer.__init__` keeps the signature it inherits from `JsonSchemaTransformer.__init__`, so every call stays valid. The checker reports it because the class had no `__init__` of its own before.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15392"
-}
