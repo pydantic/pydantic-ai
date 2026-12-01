@@ -17,6 +17,28 @@ typed, one-action-per-call browsing, use [Playwright Browser](playwright.md) ins
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: CDP Browser: drive a throwaway Chrome tab with raw CDP commands
+    accDescr: The model, directly or through a CodeMode script, calls browser_cdp on CDPBrowser with a CDP method and params and receives the command result, event, or screenshot. Commands outside allowed_methods are refused with a retry. Allowed commands go to a Chrome tab running with a throwaway profile for the duration of the run. Every HTTP request and WebSocket from Chrome passes through the egress guard (CDP Fetch interception and local WebSocket proxy), which forwards allowed sites on the web and refuses private addresses and hosts disallowed by the policy.
+    model(["model<br/>directly or via CodeMode"])
+    tool["CDPBrowser()<br/>browser_cdp(method, params)"]:::capability
+    disallowed["commands outside<br/>allowed_methods"]:::blocked
+    chrome["Chrome tab<br/>throwaway profile,<br/>one per run"]:::external
+    guard["egress guard<br/>CDP Fetch +<br/>WebSocket proxy"]:::capability
+    web["allowed sites<br/>on the web"]:::external
+    refused["private addresses and<br/>disallowed hosts"]:::blocked
+    model <-->|"CDP command,<br/>result or screenshot"| tool
+    tool -.-x|"retry"| disallowed
+    tool <-->|"allowed CDP<br/>commands"| chrome
+    chrome -->|"HTTP and<br/>WebSockets"| guard
+    guard --> web
+    guard -.-x|"refused"| refused
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Installation
 
 The `cdp-browser` extra pulls in the websocket client. Chrome or Chromium is a separate install:
