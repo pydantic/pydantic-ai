@@ -8,12 +8,14 @@ from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
     Callable,
+    Iterable,
     Iterator,
     Mapping,
     Sequence,
 )
 from contextlib import aclosing
 from copy import deepcopy
+from functools import partial
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Generic, Literal, assert_never, cast
 
@@ -433,11 +435,21 @@ def _cancel_message(error: BaseException) -> object:
     return error.args[0] if isinstance(error, asyncio.CancelledError) and len(error.args) != 0 else None
 
 
-def _tool_availability_events(parts: _FunctionCallParts) -> Iterator[_messages.ToolAvailabilityDeltaEvent]:
-    """Yield the event for each tool reveal among a settled call's parts."""
-    for part in parts:
-        if isinstance(part, _messages.ToolAvailabilityDeltaPart):
-            yield _messages.ToolAvailabilityDeltaEvent(part=part)
+def _tool_availability_events(parts: _FunctionCallParts) -> list[_messages.AgentStreamEvent]:
+    """The event for each tool reveal among a settled call's parts."""
+    return [
+        _messages.ToolAvailabilityDeltaEvent(part=part)
+        for part in parts
+        if isinstance(part, _messages.ToolAvailabilityDeltaPart)
+    ]
+
+
+def _function_result_event(result: _FunctionCallResult) -> _messages.FunctionToolResultEvent:
+    """The result event of a settled function call."""
+    tool_parts, tool_user_content = result
+    tool_part = tool_parts[0]
+    assert isinstance(tool_part, _messages.ToolReturnPart)
+    return _messages.FunctionToolResultEvent(tool_part, content=tool_user_content)
 
 
 def last_response_index(history: Sequence[_messages.ModelMessage]) -> int | None:
@@ -1072,16 +1084,12 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
 
     def _record_function_result(
         self, result: _FunctionCallResult, index: int, *, call: _messages.ToolCallPart, results: _CallResults
-    ) -> _messages.FunctionToolResultEvent:
-        """Record a settled function call's parts in `results`, and return its result event."""
+    ) -> None:
+        """Record a settled function call's parts in `results`."""
         tool_parts, tool_user_content = result
         results.function_parts[index] = tool_parts
         if tool_user_content:
             results.user_parts[index] = self._tool_user_part(call, tool_user_content)
-
-        tool_part = tool_parts[0]
-        assert isinstance(tool_part, _messages.ToolReturnPart)
-        return _messages.FunctionToolResultEvent(tool_part, content=tool_user_content)
 
     def _append_remaining_parts(self, results: _CallResults) -> None:
         """Append every call's parts still in `results` to `output_parts` in emission order, then their user content."""
@@ -1160,7 +1168,9 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             # consistent ordering.
             self._append_remaining_parts(results)
 
-        for event in self._take_submissions(tool_calls, results):
+        # Lazy, so each call's submission is taken once the consumer is done with the earlier calls' events.
+        settled = map(partial(self._take_settled_submission, tool_calls, results), sorted(results.function_parts))
+        for event in chain.from_iterable(settled):
             yield event
 
         self._populate_deferred_calls(
@@ -1210,7 +1220,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 case exceptions.ApprovalRequired() as deferral:
                     results.deferrals[index] = 'unapproved', deferral.metadata
                 case _:
-                    return self._record_function_result(task.result(), index, call=tool_calls[index], results=results)
+                    self._record_function_result(task.result(), index, call=tool_calls[index], results=results)
+                    return _function_result_event(task.result())
         finally:
             # A failed task's traceback includes this frame, so retaining the task would form a cycle.
             del task
@@ -1235,14 +1246,13 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 # yet; no result event is emitted for them, so event order is unchanged.
                 self._record_function_result(task.result(), index, call=tool_calls[index], results=results)
 
-    def _take_submissions(
-        self, tool_calls: list[_messages.ToolCallPart], results: _CallResults
-    ) -> Iterator[_messages.ToolAvailabilityDeltaEvent]:
-        """Take each settled call's submission in emission order, yielding the events for its reveals."""
-        for index in sorted(results.function_parts):
-            parts = results.function_parts[index]
-            self._take_submission(tool_calls[index], parts[0])
-            yield from _tool_availability_events(parts)
+    def _take_settled_submission(
+        self, tool_calls: list[_messages.ToolCallPart], results: _CallResults, index: int
+    ) -> list[_messages.AgentStreamEvent]:
+        """Take a settled call's submission, and return the events for its reveals."""
+        parts = results.function_parts[index]
+        self._take_submission(tool_calls[index], parts[0])
+        return _tool_availability_events(parts)
 
     def _populate_deferred_calls(
         self,
@@ -1681,14 +1691,16 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
 
             self._settle_final_result(executable_indices, results)
 
-            for event in self._append_in_emission_order(executable_indices, results):
+            self._prune_reveals(results)
+            # Lazy, so each call's parts are appended once the consumer is done with the earlier calls' events.
+            for event in chain.from_iterable(map(partial(self._append_call, results), executable_indices)):
                 yield event
         finally:
-            # Partial capture on exception or mid-stream close: surface completed function-tool
-            # returns so `CallToolsNode._handle_tool_calls` can record them in the interrupted
-            # request — but only those `_append_in_emission_order` didn't already append, since the
-            # yields of its events are suspension points and an interruption delivered there
-            # would otherwise make this cleanup duplicate everything it got through.
+            # Append the user content, which follows every call's parts. On exception or mid-stream close,
+            # also surface completed function-tool returns so `CallToolsNode._handle_tool_calls` can
+            # record them in the interrupted request — but only those `_append_call` didn't already
+            # append, since the yields of its events are suspension points and an interruption delivered
+            # there would otherwise make this cleanup duplicate everything it got through.
             self._append_remaining_parts(results)
 
         self._populate_deferred_calls(
@@ -1756,7 +1768,8 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
         ordered_events: bool,
     ) -> _messages.FunctionToolResultEvent | None:
         """Record a settled function call, and return its result event unless `ordered_events` holds it back."""
-        event = self._record_function_result(result, index, call=self.tool_calls[index], results=results)
+        self._record_function_result(result, index, call=self.tool_calls[index], results=results)
+        event = _function_result_event(result)
         if self._is_retry_wins_trigger(event.part, kind=self.call_kinds[index]):
             self.retry_wins_triggered = True
         if not ordered_events:
@@ -1776,34 +1789,28 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
                 self.ctx.state.check_incomplete_tool_call()  # pragma: lax no cover
                 raise r.raise_exc
 
-    def _append_in_emission_order(
-        self, executable_indices: list[int], results: _ExhaustiveResults[NodeRunEndT]
-    ) -> Iterator[_messages.AgentStreamEvent]:
-        """Move each call's parts from `results` to `output_parts` in emission order, yielding its events.
+    def _append_call(
+        self, results: _ExhaustiveResults[NodeRunEndT], index: int
+    ) -> Iterable[_messages.AgentStreamEvent]:
+        """Move a call's parts from `results` to `output_parts`, and return its events.
 
-        Lazy, so a consumer that stops at one of these events stops the appends there too. Parts leave `results`
-        as they're appended, so `_append_remaining_parts` appends only the rest.
+        Function parts leave `results` as they're appended, so `_append_remaining_parts` appends only the rest.
         """
-        self._prune_reveals(results)
-        for i in executable_indices:
-            if self.call_kinds[i] == 'output':
-                r = results.output_results[i]
-                is_winner = self.final_result is not None and r.call.tool_call_id == self.final_result.tool_call_id
-                if is_winner and self.final_result_was_set_externally:
-                    # Streamed-in winner: record "processed" without claiming it was selected here.
-                    yield from self._emit_winning_output(r.call)
-                else:
-                    yield from self._emit_settled_output(r, is_winner=is_winner)
-            elif i in results.function_parts:
-                parts = results.function_parts.pop(i)
-                self.output_parts.extend(parts)
-                # Under `parallel_ordered_events`, yield the held-back result event here so events
-                # stream in emission order; otherwise it was already yielded as the task completed.
-                if i in results.function_events:
-                    yield results.function_events[i]
-                yield from _tool_availability_events(parts)
-        for i in sorted(results.user_parts):
-            self.output_parts.append(results.user_parts.pop(i))
+        if self.call_kinds[index] == 'output':
+            r = results.output_results[index]
+            is_winner = self.final_result is not None and r.call.tool_call_id == self.final_result.tool_call_id
+            if is_winner and self.final_result_was_set_externally:
+                # Streamed-in winner: record "processed" without claiming it was selected here.
+                return self._emit_winning_output(r.call)
+            return self._emit_settled_output(r, is_winner=is_winner)
+        if index not in results.function_parts:
+            return ()
+        parts = results.function_parts.pop(index)
+        self.output_parts.extend(parts)
+        # Under `parallel_ordered_events`, yield the held-back result event here so events
+        # stream in emission order; otherwise it was already yielded as the task completed.
+        held_back = [results.function_events[index]] if index in results.function_events else []
+        return [*held_back, *_tool_availability_events(parts)]
 
     def _record_completed_results(
         self,
