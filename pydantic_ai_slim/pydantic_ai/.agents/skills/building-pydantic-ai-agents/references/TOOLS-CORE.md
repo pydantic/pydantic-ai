@@ -35,6 +35,14 @@ Default choices:
 - `Tool(...)` in `tools=[...]` when the tool should be reusable across agents
 - `FunctionToolset` when multiple related tools should be managed as a group
 
+## Share Thread-Bound Resources With Sync Tools
+
+Sync tools run on worker threads, and parallel tool calls (and concurrent runs) can run them at the same time. Thread-bound or non-thread-safe resources, such as a SQLAlchemy `scoped_session` (its session is thread-local, so a tool on a worker thread doesn't get the session the calling code set up) or one shared `Session`, break in confusing ways. `UseThreadExecutor` doesn't help: it only bounds the pool, and tools still run on its worker threads, possibly concurrently ([docs](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#parallel-tool-calls-concurrency)).
+
+- Carry the session factory (a `sessionmaker`, not a session) in `deps`, and have each DB tool open its own session, e.g. `with ctx.deps.session_factory() as session:`, so nothing depends on which thread runs it.
+- Or make the tool `async def` and use an async driver/`AsyncSession`, so it runs on the event loop.
+- If tools must share one non-thread-safe resource, guard it with a `threading.Lock`; `sequential=True` serializes tools only within one run, not across concurrent runs. A library that needs single-thread affinity goes behind an `async def` tool that dispatches to a module-level `ThreadPoolExecutor(max_workers=1)` with `run_in_executor`.
+
 ## Describe Enum Options to the Model
 
 An `Enum` parameter or field reaches the model as a bare list of values. Mix in `UseEnumMemberDocstrings` to
