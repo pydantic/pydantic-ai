@@ -4,6 +4,7 @@ import json
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeAlias, cast
 
 import pydantic_core
@@ -129,6 +130,7 @@ class ModelRetry(Exception):
         )
 
 
+@dataclass(eq=False)
 class ToolFailed(Exception):
     """Exception to raise to report a terminal tool failure to the model.
 
@@ -146,9 +148,8 @@ class ToolFailed(Exception):
     message: str
     """The failure message to return to the model."""
 
-    def __init__(self, message: str):
-        self.message = message
-        super().__init__(message)
+    def __post_init__(self) -> None:
+        super().__init__(self.message)
 
     def __eq__(self, other: object) -> bool:
         return isinstance(other, self.__class__) and other.message == self.message
