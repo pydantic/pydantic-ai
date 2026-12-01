@@ -1698,7 +1698,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         try:
             yield
         finally:
-            self._calling_run_contexts.remove(run_context)
+            # By identity: `RunContext` equality compares `deps`, which needn't be comparable.
+            calling = self._calling_run_contexts
+            del calling[next(i for i, recorded in enumerate(calling) if recorded is run_context)]
 
     def _sampling_run_context(self) -> RunContext[object] | None:
         """The run a sampling request on a kept-alive stdio session is served in.
