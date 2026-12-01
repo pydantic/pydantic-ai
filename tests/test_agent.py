@@ -12,7 +12,6 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any, Final, Generic, Literal, NewType, Optional, Self, TypeVar, Union
 
 import anyio
-import anyio.lowlevel
 import pytest
 from dirty_equals import IsJson
 from pydantic import AliasChoices, AliasPath, BaseModel, Field, TypeAdapter, ValidationError, field_validator
@@ -216,6 +215,7 @@ from .conftest import (
     no_leaked_tasks,
 )
 from .continuation_utils import ScriptedContinuationModel, scripted_response
+from .model_lifecycle_utils import CheckpointingLifecycleModel
 
 requires_openai = pytest.mark.skipif(OpenAIProvider is None, reason='openai not installed')  # pyright: ignore[reportUnnecessaryComparison]
 requires_anthropic = pytest.mark.skipif(AnthropicProvider is None, reason='anthropic not installed')  # pyright: ignore[reportUnnecessaryComparison]
@@ -11470,20 +11470,10 @@ async def test_agent_exit_in_cancelled_scope_closes_what_it_entered():
     """An agent whose exit runs inside a cancelled scope still exits its model, and a later entry starts over.
 
     The exit's lock acquire is a cancellation checkpoint. If the cancellation lands there, the agent counts as
-    entered for good, so no later pair enters or exits its model.
+    entered for good, so no later pair enters or exits its model. No request is made, so this isn't a VCR test.
     """
     events: list[str] = []
-
-    class RecordingModel(TestModel):
-        async def __aenter__(self) -> Self:
-            events.append('enter')
-            return self
-
-        async def __aexit__(self, *args: Any) -> None:
-            await anyio.lowlevel.checkpoint()
-            events.append('exit')
-
-    agent = Agent(RecordingModel())
+    agent = Agent(CheckpointingLifecycleModel(events, include_exit_exception=False))
 
     with anyio.CancelScope() as scope:
         async with agent:
@@ -11497,22 +11487,21 @@ async def test_agent_exit_in_cancelled_scope_closes_what_it_entered():
 
 @requires_openai
 async def test_provider_exit_in_cancelled_scope_closes_client():
-    """A provider whose exit runs inside a cancelled scope still closes its client, and a later entry builds a new one."""
+    """A provider whose exit runs inside a cancelled scope still closes its client, and a later entry reopens it.
+
+    No request is made, so this isn't a VCR test.
+    """
     provider = OpenAIProvider(api_key='test-key')
-    first_client = provider.client._client  # pyright: ignore[reportPrivateUsage]
 
     with anyio.CancelScope() as scope:
         async with provider:
-            assert provider.client._client is first_client  # pyright: ignore[reportPrivateUsage]
-            assert not first_client.is_closed
+            assert not provider.client.is_closed()
             scope.cancel()
-    assert first_client.is_closed
+    assert provider.client.is_closed()
 
     async with provider:
-        second_client = provider.client._client  # pyright: ignore[reportPrivateUsage]
-        assert second_client is not first_client
-        assert not second_client.is_closed
-    assert second_client.is_closed
+        assert not provider.client.is_closed()
+    assert provider.client.is_closed()
 
 
 @requires_openai

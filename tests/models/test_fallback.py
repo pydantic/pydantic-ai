@@ -7,10 +7,9 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, timedelta
 from decimal import Decimal
-from typing import Any, Literal, Self, cast
+from typing import Any, Literal, cast
 
 import anyio
-import anyio.lowlevel
 import httpx2
 import pytest
 from dirty_equals import IsJson, IsOneOf
@@ -73,7 +72,6 @@ from pydantic_ai.models import (
 from pydantic_ai.models.fallback import FallbackModel, ResponseRejected
 from pydantic_ai.models.function import AgentInfo, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings, InstrumentedModel
-from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.native_tools._tool_search import ToolSearchTool
 from pydantic_ai.output import OutputObjectDefinition
@@ -84,6 +82,7 @@ from tests.function_model_prefix import FALLBACK_REWINDS
 
 from .._inline_snapshot import snapshot
 from ..conftest import IsDatetime, IsFloat, IsInstance, IsInt, IsNow, IsStr, strip_logfire_metrics, try_import
+from ..model_lifecycle_utils import CheckpointingLifecycleModel
 
 with try_import() as openai_imports_successful:
     from anthropic.types.beta import BetaTextBlock, BetaUsage
@@ -3204,19 +3203,15 @@ async def test_fallback_model_instrumented_lifecycle():
 
 
 async def test_fallback_model_exit_in_cancelled_scope_exits_sub_models():
-    """A `FallbackModel` whose exit runs inside a cancelled scope still exits its models, and a later entry starts over."""
+    """A `FallbackModel` whose exit runs inside a cancelled scope still exits its models, and a later entry starts over.
+
+    No request is made, so this isn't a VCR test.
+    """
     events: list[str] = []
-
-    class RecordingModel(TestModel):
-        async def __aenter__(self) -> Self:
-            events.append('enter')
-            return self
-
-        async def __aexit__(self, *args: Any) -> None:
-            await anyio.lowlevel.checkpoint()
-            events.append('exit')
-
-    fallback = FallbackModel(RecordingModel(), RecordingModel())
+    fallback = FallbackModel(
+        CheckpointingLifecycleModel(events, include_exit_exception=False),
+        CheckpointingLifecycleModel(events, include_exit_exception=False),
+    )
 
     with anyio.CancelScope() as scope:
         async with fallback:
