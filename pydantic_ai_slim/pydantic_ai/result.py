@@ -134,6 +134,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
             ):
                 continue
             last_response = response
+            self._raise_if_interrupted()
 
             try:
                 yield await self.validate_response_output(response, allow_partial=True)
@@ -141,6 +142,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 pass
 
         if self._raw_stream_response.final_result_event is not None:  # pragma: no branch
+            self._raise_if_interrupted()
             response = self.response
             # Final validation with allow_partial=False (the default).
             # We always yield the final result even if the content matches the last partial yield, because:
@@ -293,14 +295,27 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         if self._output_validated:
             return deepcopy(cast(OutputDataT, self._cached_output))
 
+        self._raise_if_interrupted()
+
         # Iterate through any stream events
         async for _ in self:
             pass
+
+        # `cancel()` may have landed while draining
+        self._raise_if_interrupted()
 
         # Final validation with `allow_partial=False` (default)
         self._cached_output = await self.validate_response_output(self.response)
         self._output_validated = True
         return deepcopy(self._cached_output)
+
+    def _raise_if_interrupted(self) -> None:
+        """Refuse to validate an output once `cancel()` interrupted the response.
+
+        A response the provider had already finished when `cancel()` arrived stays `'complete'`, so it still has an output.
+        """
+        if self.cancelled and self.response.state != 'complete':
+            raise _cancelled_stream_error()
 
     def _settled_output(self) -> tuple[OutputDataT, str | None]:
         """The validated output and the name of the output tool that produced it, if any.
@@ -310,11 +325,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         without a final response, and there is no output to settle on.
         """
         if self._cached_output is None and self.cancelled:
-            raise exceptions.UserError(
-                'The stream was cancelled before it produced an output, so this run has no settled '
-                'result. The messages recorded up to the interruption are still available from '
-                '`all_messages()`.'
-            )
+            raise _cancelled_stream_error()
         final_result_event = self._raw_stream_response.final_result_event
         return (
             cast(OutputDataT, self._cached_output),
@@ -1142,8 +1153,9 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
             await self._stream_response.cancel()
             # Record the interrupted response in _all_messages so all_messages()
             # includes it. is_complete guard prevents double-append if the stream
-            # was already fully consumed before cancel was called.
-            if not self.is_complete:
+            # was already fully consumed before cancel was called. A response the provider
+            # had already finished isn't interrupted, so the run still finishes normally.
+            if not self.is_complete and self.response.state != 'complete':
                 self.is_complete = True
                 self._record_response(self.response)
 
@@ -1404,6 +1416,14 @@ class FinalResult(Generic[OutputDataT]):
     """ID of the tool call that produced the final output; `None` if the output came from unstructured text content."""
 
     __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+def _cancelled_stream_error() -> exceptions.UserError:
+    return exceptions.UserError(
+        'The stream was cancelled before it produced an output, so this run has no settled '
+        'result. The messages recorded up to the interruption are still available from '
+        '`all_messages()`.'
+    )
 
 
 def _get_usage_checking_stream_response(
