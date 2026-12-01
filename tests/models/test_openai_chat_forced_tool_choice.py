@@ -3,15 +3,17 @@
 from __future__ import annotations as _annotations
 
 import json
+import pickle
 from typing import Any
 
 import httpx2
 import pytest
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, ModelFeatureUnsupportedError, ModelHTTPError, ToolOutput
+from pydantic_ai import Agent, ModelFeatureUnsupportedError, ModelHTTPError, RunContext, ToolOutput
 from pydantic_ai.capabilities import ModelFallback
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.settings import ModelSettings, ToolOrOutput
 
 from ..conftest import try_import
 
@@ -19,6 +21,8 @@ with try_import() as imports_successful:
     from openai import AsyncOpenAI
 
     from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.models.openai._chat_model import _forces_a_tool_call  # pyright: ignore[reportPrivateUsage]
+    from pydantic_ai.profiles.openai import OpenAIModelProfile
     from pydantic_ai.providers.openai import OpenAIProvider
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='openai not installed')
@@ -65,17 +69,21 @@ class AutoOnlyApi:
             200, content=''.join([*events, 'data: [DONE]\n\n']), headers={'content-type': 'text/event-stream'}
         )
 
-    def model(self) -> OpenAIChatModel:
+    def model(self, profile: OpenAIModelProfile | None = None) -> OpenAIChatModel:
         client = AsyncOpenAI(
             api_key='test',
             base_url='https://example.com/v1',
             http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(self.handle)),
         )
-        return OpenAIChatModel('llama-4', provider=OpenAIProvider(openai_client=client))
+        return OpenAIChatModel('llama-4', provider=OpenAIProvider(openai_client=client), profile=profile)
 
     @property
     def tool_choices(self) -> list[Any]:
         return [body.get('tool_choice') for body in self.bodies]
+
+
+def _force_a_tool_call(ctx: RunContext[None]) -> ModelSettings:
+    return {'tool_choice': 'required'}
 
 
 def _weather_agent(model: OpenAIChatModel, **kwargs: Any) -> Agent[None, Fruit]:
@@ -91,7 +99,7 @@ def _weather_agent(model: OpenAIChatModel, **kwargs: Any) -> Agent[None, Fruit]:
 async def test_rejected_user_forced_tool_choice_is_feature_unsupported(allow_model_requests: None) -> None:
     """A 400 for a `tool_choice` the user forced is a `ModelFeatureUnsupportedError`, and the request isn't sent again."""
     api = AutoOnlyApi()
-    agent = _weather_agent(api.model(), model_settings=lambda ctx: {'tool_choice': 'required'})
+    agent = _weather_agent(api.model(), model_settings=_force_a_tool_call)
 
     with pytest.raises(ModelFeatureUnsupportedError) as exc_info:
         await agent.run('Weather?')
@@ -100,14 +108,16 @@ async def test_rejected_user_forced_tool_choice_is_feature_unsupported(allow_mod
     assert isinstance(exc_info.value, ModelHTTPError)
     assert exc_info.value.status_code == 400
     assert api.tool_choices == ['required']
+    # It survives pickling, as a durable engine stores it, with its feature.
+    restored = pickle.loads(pickle.dumps(exc_info.value))
+    assert isinstance(restored, ModelFeatureUnsupportedError) and isinstance(restored, ModelHTTPError)
+    assert (restored.feature, restored.status_code, restored.body) == ('tool_choice', 400, exc_info.value.body)
 
 
 async def test_rejected_user_forced_tool_choice_falls_back(allow_model_requests: None) -> None:
     """`ModelFallback` moves on to the next model when the API rejects a `tool_choice` the user forced."""
     api = AutoOnlyApi()
-    agent = _weather_agent(
-        api.model(), model_settings=lambda ctx: {'tool_choice': 'required'}, capabilities=[ModelFallback(TestModel())]
-    )
+    agent = _weather_agent(api.model(), model_settings=_force_a_tool_call, capabilities=[ModelFallback(TestModel())])
 
     result = await agent.run('Weather?')
 
@@ -143,3 +153,62 @@ async def test_rejected_unrelated_400_is_not_sent_again(allow_model_requests: No
 
     assert not isinstance(exc_info.value, ModelFeatureUnsupportedError)
     assert api.tool_choices == ['required']
+
+
+async def test_rejected_allowed_tools_choice_in_auto_mode_is_not_feature_unsupported(
+    allow_model_requests: None,
+) -> None:
+    """A 400 naming `tool_choice` for an `allowed_tools` choice in `auto` mode, which forces no call, stays a rejection."""
+    api = AutoOnlyApi()
+    model = api.model(OpenAIModelProfile(openai_chat_supports_allowed_tools=True))
+    agent = Agent(model, model_settings={'tool_choice': ToolOrOutput(function_tools=['get_weather'])})
+
+    @agent.tool_plain
+    def get_weather() -> str:
+        return 'sunny'  # pragma: no cover
+
+    @agent.tool_plain
+    def get_time() -> str:
+        return 'noon'  # pragma: no cover
+
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await agent.run('Weather?')
+
+    assert not isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert api.tool_choices == [
+        {
+            'type': 'allowed_tools',
+            'allowed_tools': {'mode': 'auto', 'tools': [{'type': 'function', 'function': {'name': 'get_weather'}}]},
+        }
+    ]
+
+
+def test_feature_unsupported_is_not_a_for_category_category() -> None:
+    """`ModelHTTPError.for_category` has no `feature` to give a feature rejection, so it refuses the category."""
+    with pytest.raises(TypeError, match='ModelFeatureUnsupportedError is not an error category'):
+        ModelHTTPError.for_category(
+            ModelFeatureUnsupportedError,  # pyright: ignore[reportArgumentType]
+            status_code=400,
+            model_name='llama-4',
+        )
+
+
+@pytest.mark.parametrize(
+    ('tool_choice', 'forces'),
+    [
+        pytest.param(None, False, id='unset'),
+        pytest.param('auto', False, id='auto'),
+        pytest.param('none', False, id='none'),
+        pytest.param('required', True, id='required'),
+        pytest.param({'type': 'function', 'function': {'name': 'get_weather'}}, True, id='named'),
+        pytest.param(
+            {'type': 'allowed_tools', 'allowed_tools': {'mode': 'auto', 'tools': []}}, False, id='allowed-auto'
+        ),
+        pytest.param(
+            {'type': 'allowed_tools', 'allowed_tools': {'mode': 'required', 'tools': []}}, True, id='allowed-required'
+        ),
+    ],
+)
+def test_which_tool_choices_force_a_call(tool_choice: Any, forces: bool) -> None:
+    """Only a `tool_choice` that requires a call is one an API rejecting forcing can be refusing."""
+    assert _forces_a_tool_call(tool_choice) is forces

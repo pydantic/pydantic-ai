@@ -413,7 +413,9 @@ class ModelRequestParameters:
         default=None, repr=False, compare=False
     )
     """The request's `ModelSettings['framing_announcement']`, for `Model.prepare_messages`; `None` when unset."""
-    _unforced_tool_choice: Annotated[bool, Field(exclude=True)] = field(default=False, repr=False, compare=False)
+    _unforced_tool_choice: Annotated[bool, Field(exclude_if=lambda unforced: not unforced)] = field(
+        default=False, repr=False, compare=False
+    )
     """Whether the run found this model rejects a forced `tool_choice` that Pydantic AI resolved itself, such as an
     output tool's, so `resolve_tool_choice` leaves it unforced."""
     tool_visibility: dict[str, ToolVisibility] | None = None

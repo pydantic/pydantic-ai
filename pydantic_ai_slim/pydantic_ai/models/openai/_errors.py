@@ -16,8 +16,8 @@ from ..._utils import is_str_dict as _is_str_dict
 from ...exceptions import (
     ModelConnectionError,
     ModelContextWindowExceededError,
-    ModelFeatureUnsupportedError,
     ModelRequestRejectedError,
+    _HTTPModelFeatureUnsupportedError,  # pyright: ignore[reportPrivateUsage]
 )
 from ...messages import ModelResponse
 from .. import (
@@ -130,15 +130,24 @@ def status_error(
     ):
         # OpenRouter forwards the upstream provider's overflow behind a generic rejection; a specific category wins.
         category = ModelContextWindowExceededError
+    if status_code == 403 and flags_input(metadata):
+        # OpenRouter sends a 403 for flagged input too: a rejected request, not a credentials problem.
+        category = ModelRequestRejectedError
     if (
         forced_tool_choice
         and category is ModelRequestRejectedError
         and _model_errors.rejects_forced_tool_choice(status_code, message)
     ):
-        category = ModelFeatureUnsupportedError
-    if status_code == 403 and flags_input(metadata):
-        # OpenRouter sends a 403 for flagged input too: a rejected request, not a credentials problem.
-        category = ModelRequestRejectedError
+        return _HTTPModelFeatureUnsupportedError(
+            status_code,
+            model_name,
+            body,
+            feature='tool_choice',
+            headers=headers,
+            suggested_model_id=suggested_model_id,
+            provider_error_code=code,
+            provider_error_type=error_type,
+        )
     return ModelHTTPError.for_category(
         category,
         status_code=status_code,

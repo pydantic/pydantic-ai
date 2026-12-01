@@ -582,7 +582,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
 
         drop_unsupported_params(profile, model_settings)
 
-        forced_tool_choice = tool_choice not in (None, 'auto', 'none')
+        forced_tool_choice = _forces_a_tool_call(tool_choice)
         with (
             map_api_errors(self.model_name, self._provider.model_id_namespace, forced_tool_choice=forced_tool_choice),
             map_decode_errors(self.model_name),
@@ -1690,3 +1690,17 @@ def _chat_extra_body(
     if _is_str_dict(extra_body):
         return {**defaults, **extra_body}
     return extra_body
+
+
+def _forces_a_tool_call(tool_choice: ChatCompletionToolChoiceOptionParam | None) -> bool:
+    """Whether the `tool_choice` sent requires a tool call: `'required'`, a named tool, or `allowed_tools` in `required` mode.
+
+    An `allowed_tools` choice in `auto` mode only restricts which tools may be called, so it doesn't force one.
+    """
+    if tool_choice == 'required':
+        return True
+    if not isinstance(tool_choice, dict):
+        return False
+    if tool_choice['type'] == 'allowed_tools':
+        return tool_choice['allowed_tools']['mode'] == 'required'
+    return True

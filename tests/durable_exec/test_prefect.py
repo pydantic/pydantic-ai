@@ -2721,6 +2721,8 @@ def test_cache_policy_keys_for_instruction_ids_are_pinned():
 
     assert key_for(part) == snapshot('371a510820fa52497114a702b5fe1bcf')
     assert key_for(parameters) == snapshot('a7303d336722ed24df27df4bca54d50f')
+    # A run that unforced its tool choice sends a different request, so the flag forks the key once set.
+    assert key_for(replace(parameters, _unforced_tool_choice=True)) != key_for(parameters)
     assert [key_for(id) for id in ids] == snapshot(
         [
             '5006ff5014df6944343041dd24711207',

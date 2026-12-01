@@ -1363,15 +1363,41 @@ class _HTTPModelSchemaTooComplexError(_CategorizedHTTPError, ModelSchemaTooCompl
 
 
 class _HTTPModelFeatureUnsupportedError(ModelFeatureUnsupportedError, _CategorizedHTTPError):
-    """An API's rejection of a forced `tool_choice`, which only `OpenAIChatModel` classifies this way."""
+    """An API's rejection of a feature the request asked for, like the forced `tool_choice` `OpenAIChatModel` classifies.
 
-    def __init__(self, status_code: int, model_name: str, body: object | None = None, **kwargs: Any):
+    It isn't one of `ModelHTTPError.for_category`'s categories, as that has no `feature` to give it: it's built
+    directly. `feature` defaults to `'tool_choice'`, the one rejection classified this way, so a durable engine that
+    rebuilds the error from its status, model and body, then restores its state, gets the feature it recorded.
+    """
+
+    def __init__(
+        self,
+        status_code: int,
+        model_name: str,
+        body: object | None = None,
+        *,
+        feature: ModelFeature | str = 'tool_choice',
+        **kwargs: Any,
+    ):
         # `ModelFeatureUnsupportedError` comes first so the MRO reads as the category, but its `__init__` takes no
         # status, so `ModelHTTPError`'s runs directly.
-        self.feature = 'tool_choice'
+        self.feature = feature
         ModelHTTPError.__init__(self, status_code, model_name, body, **kwargs)
 
-    __reduce__ = _CategorizedHTTPError.__reduce__
+    def __reduce__(self) -> tuple[Any, ...]:
+        # Pickle finds a class by its name, which is the category's, so rebuild the error with its feature.
+        return (
+            _http_feature_unsupported_error,
+            (self.feature, self.status_code, self.model_name, self.body),
+            self.__getstate__(),
+        )
+
+
+def _http_feature_unsupported_error(
+    feature: ModelFeature | str, status_code: int, model_name: str, body: object | None
+) -> ModelHTTPError:
+    """Rebuild a pickled `_HTTPModelFeatureUnsupportedError`; its state is restored afterwards."""
+    return _HTTPModelFeatureUnsupportedError(status_code, model_name, body, feature=feature)
 
 
 _HTTP_CATEGORY_CLASSES: dict[type[ModelAPIError], type[_CategorizedHTTPError]] = {
@@ -1386,7 +1412,6 @@ _HTTP_CATEGORY_CLASSES: dict[type[ModelAPIError], type[_CategorizedHTTPError]] =
     ModelAuthenticationError: _HTTPModelAuthenticationError,
     ModelNotFoundError: _HTTPModelNotFoundError,
     ModelSchemaTooComplexError: _HTTPModelSchemaTooComplexError,
-    ModelFeatureUnsupportedError: _HTTPModelFeatureUnsupportedError,
 }
 
 
