@@ -63,13 +63,13 @@ from ..models import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
 )
 from ..native_tools import (
     AbstractNativeTool,
@@ -846,7 +846,7 @@ class XaiModel(Model[AsyncClient]):
             detail = item.vendor_metadata['detail']
         image_url = item.url
         if item.force_download:
-            downloaded = await download_item(item, data_format='base64_uri', type_format='extension')
+            downloaded = await _download_item(item, data_format='base64_uri', type_format='extension')
             image_url = downloaded['data']
         return image(image_url, detail=detail)
 
@@ -872,7 +872,7 @@ class XaiModel(Model[AsyncClient]):
     async def _map_document_url(self, item: DocumentUrl) -> chat_types.Content:
         # Download on every request, so each one is checked against its own `force_download` permission,
         # then upload to xAI files API (skipped when these bytes were uploaded before)
-        downloaded = await download_item(item, data_format='bytes')
+        downloaded = await _download_item(item, data_format='bytes')
         filename = item.identifier or 'document'
         # Add the document extension for the downloaded media type, when one is known
         extension = _document_format(downloaded['data_type'])

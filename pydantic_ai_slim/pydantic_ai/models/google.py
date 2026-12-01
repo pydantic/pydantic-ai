@@ -83,6 +83,7 @@ from . import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _google_common,
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _suggest_known_model_id_from_provider_error,  # pyright: ignore[reportPrivateUsage]
@@ -91,7 +92,6 @@ from . import (
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
     get_user_agent,
 )
 from ._decode_errors import MapStreamDecodeErrors, map_decode_errors
@@ -1679,7 +1679,7 @@ class GoogleModel(Model[Client]):
             return ('file', file.url, file.media_type)
         elif isinstance(file, FileUrl):
             if file.force_download or (not self._is_google_cloud and not _utils.is_google_files_api_url(file.url)):
-                downloaded_item = await download_item(file, data_format='bytes')
+                downloaded_item = await _download_item(file, data_format='bytes')
                 return ('inline', downloaded_item['data'], downloaded_item['data_type'])
             else:
                 return ('file', file.url, file.media_type)  # pragma: lax no cover

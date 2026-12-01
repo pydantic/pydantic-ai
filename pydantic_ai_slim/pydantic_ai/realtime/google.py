@@ -94,7 +94,8 @@ from ..messages import (
 from ..models import (
     ModelRequestParameters,
     _conversation_summary_text,  # pyright: ignore[reportPrivateUsage]
-    download_item,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
+    _within_request_download_budget,  # pyright: ignore[reportPrivateUsage]
 )
 from ..models._google_common import snap_thinking_level, thinking_effort_to_level
 from ..models._speech import assistant_speech_text
@@ -605,6 +606,7 @@ def _automatic_vad_from_turn_detection(turn_detection: TurnDetection) -> Automat
     return result
 
 
+@_within_request_download_budget
 async def _seed_turns(
     messages: Sequence[ModelMessage], *, profile: RealtimeModelProfile, provider_name: str, function_parts: bool
 ) -> list[genai_types.Content]:
@@ -1957,6 +1959,7 @@ class GoogleRealtimeConnection(RealtimeConnection):
             await self._session.send_tool_response(function_responses=function_response)
         self._tool_calls.pop(content.tool_call_id, None)
 
+    @_within_request_download_budget
     async def _tool_result_content(
         self, items: Sequence[UserContent], *, tool_call_id: str, name: str
     ) -> tuple[list[str], list[genai_types.FunctionResponsePart]]:
@@ -1997,7 +2000,7 @@ class GoogleRealtimeConnection(RealtimeConnection):
         if isinstance(item, BinaryContent):
             data, media_type = item.data, item.media_type
         elif isinstance(item, ImageUrl) and any(mime_type.startswith('image/') for mime_type in supported):
-            downloaded = await download_item(item, data_format='bytes')
+            downloaded = await _download_item(item, data_format='bytes')
             data, media_type = downloaded['data'], downloaded['data_type']
         if data is None or media_type not in supported:
             carries = f'{", ".join(supported)} content, inline or from an `ImageUrl`' if supported else 'only text'

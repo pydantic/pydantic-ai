@@ -1585,7 +1585,7 @@ async def test_send_tool_result_media_goes_in_function_response_parts(monkeypatc
         assert (item.url, data_format) == ('https://example.com/chart.webp', 'bytes')
         return {'data': b'webp', 'data_type': 'image/webp'}
 
-    monkeypatch.setattr(rt_google, 'download_item', download_image)
+    monkeypatch.setattr(rt_google, '_download_item', download_image)
     session = _RecordingSession()
     conn = _conn_with_tool_result_media(session)
     _register_call(conn)
@@ -1679,7 +1679,7 @@ async def test_send_tool_result_image_url_is_not_downloaded_where_images_are_uns
     async def download_image(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError('downloaded an image the model cannot carry')  # pragma: no cover
 
-    monkeypatch.setattr(rt_google, 'download_item', download_image)
+    monkeypatch.setattr(rt_google, '_download_item', download_image)
     conn = _conn(_RecordingSession())
     _register_call(conn)
     with pytest.raises(UserError, match='carry only text, so `ImageUrl` content attached'):
@@ -1713,7 +1713,7 @@ async def test_send_tool_result_media_download_failure_forgets_the_call(monkeypa
     async def download_image(*args: Any, **kwargs: Any) -> Any:
         raise httpx.ConnectError('unreachable')
 
-    monkeypatch.setattr(rt_google, 'download_item', download_image)
+    monkeypatch.setattr(rt_google, '_download_item', download_image)
     session = _RecordingSession()
     conn = _conn_with_tool_result_media(session)
     _register_call(conn)
@@ -2473,7 +2473,7 @@ async def test_connect_seeds_message_history(monkeypatch: pytest.MonkeyPatch) ->
         ),
         ModelResponse(parts=[SpeechPart(speaker='assistant', transcript='spoken answer')]),
     ]
-    monkeypatch.setattr('pydantic_ai.realtime._utils.download_item', download_image)
+    monkeypatch.setattr('pydantic_ai.realtime._utils._download_item', download_image)
     model = _model(session)
     async with _connect(model, 'x', messages=history) as conn:
         _ = [e async for e in conn]

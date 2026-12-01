@@ -76,12 +76,12 @@ from . import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
 )
 
 __all__ = (
@@ -954,7 +954,7 @@ class DecisionModel(Model[InterfaceClient]):
             if isinstance(item, BinaryContent):
                 images.append(item)
             else:
-                downloaded = await download_item(item, data_format='bytes')
+                downloaded = await _download_item(item, data_format='bytes')
                 image = BinaryContent(
                     downloaded['data'], media_type=downloaded['data_type'], vendor_metadata=item.vendor_metadata
                 )

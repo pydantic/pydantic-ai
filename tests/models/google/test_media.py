@@ -390,7 +390,7 @@ async def test_gcs_video_url_raises_error_on_google(mapping_model: GoogleModel):
 async def test_http_video_url_downloads_on_google(mapping_model: GoogleModel, mocker: MockerFixture):
     """HTTP VideoUrls are downloaded on the Gemini API (google) with video_metadata preserved."""
     mock_download = mocker.patch(
-        'pydantic_ai.models.google.download_item',
+        'pydantic_ai.models.google._download_item',
         return_value={'data': b'fake video data', 'data_type': 'video/mp4'},
     )
 

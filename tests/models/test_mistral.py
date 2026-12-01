@@ -3057,7 +3057,7 @@ async def test_txt_url_input(allow_model_requests: None):
         media_type='text/plain',
     )
 
-    with patch('pydantic_ai.models.mistral.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.mistral._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {'data': 'Dummy TXT file', 'data_type': 'text/plain'}
         result = await agent.run(['hello', document_url])
 
@@ -3533,7 +3533,7 @@ async def test_image_url_force_download() -> None:
     """Test that force_download=True calls download_item for ImageUrl in MistralModel."""
     m = MistralModel('mistral-large-2512', provider=MistralProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.mistral.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.mistral._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
             'data_type': 'image/png',
@@ -3567,7 +3567,7 @@ async def test_image_url_no_force_download() -> None:
     """Test that force_download=False does not call download_item for ImageUrl in MistralModel."""
     m = MistralModel('mistral-large-2512', provider=MistralProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.mistral.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.mistral._download_item', new_callable=AsyncMock) as mock_download:
         messages = [
             ModelRequest(
                 parts=[
@@ -3670,7 +3670,7 @@ async def test_document_url_force_download() -> None:
     """Test that force_download=True calls download_item for DocumentUrl PDF in MistralModel."""
     m = MistralModel('mistral-large-2512', provider=MistralProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.mistral.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.mistral._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': 'data:application/pdf;base64,JVBERi0xLjQKJdPr6eEKMSAwIG9iago8PC9UeXBlL',
             'data_type': 'application/pdf',
@@ -3704,7 +3704,7 @@ async def test_document_url_no_force_download() -> None:
     """Test that force_download=False does not call download_item for DocumentUrl PDF in MistralModel."""
     m = MistralModel('mistral-large-2512', provider=MistralProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.mistral.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.mistral._download_item', new_callable=AsyncMock) as mock_download:
         messages = [
             ModelRequest(
                 parts=[

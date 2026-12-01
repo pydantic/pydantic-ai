@@ -15,7 +15,7 @@ from pydantic_ai.exceptions import (
     UserError,
 )
 from pydantic_ai.messages import BinaryImage, ImageUrl, UploadedFile
-from pydantic_ai.models import check_allow_model_requests, download_item
+from pydantic_ai.models import _download_item, check_allow_model_requests  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.models._decode_errors import map_decode_errors
 from pydantic_ai.models._transport_errors import transport_error_message
 from pydantic_ai.providers import Provider, infer_provider
@@ -315,7 +315,7 @@ class GoogleImageGenerationModel(ImageGenerationModel):
                     "`ImageUrl(url, media_type='image/png')`."
                 ) from e
             return PartDict(file_data=FileDataDict(file_uri=image.url, mime_type=media_type))
-        downloaded_image = await download_item(image, data_format='bytes')
+        downloaded_image = await _download_item(image, data_format='bytes')
         return PartDict(
             inline_data=BlobDict(
                 data=downloaded_image['data'],

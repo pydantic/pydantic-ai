@@ -1211,7 +1211,7 @@ async def test_google_image_generation_warns_for_unmergeable_extra_body():
 @pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
 async def test_google_image_generation_downloads_image_url(monkeypatch: pytest.MonkeyPatch):
     download_mock = AsyncMock(return_value={'data': b'downloaded', 'data_type': 'image/webp'})
-    monkeypatch.setattr(google_images, 'download_item', download_mock)
+    monkeypatch.setattr(google_images, '_download_item', download_mock)
     requests: list[httpx2.Request] = []
 
     def handle_request(request: httpx2.Request) -> httpx2.Response:
@@ -1261,7 +1261,7 @@ async def test_google_cloud_image_generation_downloads_files_api_url(monkeypatch
     Not a VCR test because `download_item` is monkeypatched, so no fetch reaches the wire.
     """
     download_mock = AsyncMock(return_value={'data': b'downloaded', 'data_type': 'image/webp'})
-    monkeypatch.setattr(google_images, 'download_item', download_mock)
+    monkeypatch.setattr(google_images, '_download_item', download_mock)
     requests: list[httpx2.Request] = []
 
     def handle_request(request: httpx2.Request) -> httpx2.Response:
@@ -1308,7 +1308,7 @@ async def test_google_image_generation_force_download_beats_files_api_shortcut(m
     this one goes unvisited. Forwarding here would silently drop an explicitly requested download.
     """
     download_mock = AsyncMock(return_value={'data': b'downloaded', 'data_type': 'image/webp'})
-    monkeypatch.setattr(google_images, 'download_item', download_mock)
+    monkeypatch.setattr(google_images, '_download_item', download_mock)
     requests: list[httpx2.Request] = []
 
     def handle_request(request: httpx2.Request) -> httpx2.Response:
@@ -1553,7 +1553,7 @@ async def test_google_cloud_image_generation_forwards_gcs_references(monkeypatch
     `gs://` URL is not downloadable, so the old inline path could not have served it at all.
     """
     download_mock = AsyncMock(side_effect=AssertionError('a gs:// reference must not be downloaded'))
-    monkeypatch.setattr(google_images, 'download_item', download_mock)
+    monkeypatch.setattr(google_images, '_download_item', download_mock)
     requests: list[httpx2.Request] = []
 
     def handle_request(request: httpx2.Request) -> httpx2.Response:
@@ -1677,7 +1677,7 @@ async def test_google_image_generation_gcs_url_is_not_forwarded_on_the_gemini_ap
     being forwarded as a `fileData` part the API would fail on server-side.
     """
     download_mock = AsyncMock(side_effect=ValueError('Unsupported URL scheme: gs'))
-    monkeypatch.setattr(google_images, 'download_item', download_mock)
+    monkeypatch.setattr(google_images, '_download_item', download_mock)
     model = GoogleImageGenerationModel('gemini-3.1-flash-image', provider=GoogleProvider(api_key='test-api-key'))
     image_url = ImageUrl('gs://bucket/brand/logo.png')
 
@@ -3068,7 +3068,7 @@ async def test_xai_image_generation_downloads_forced_image_url(monkeypatch: pyte
     download_mock = AsyncMock(
         return_value={'data': 'data:image/webp;base64,ZG93bmxvYWRlZC1pbWFnZQ==', 'data_type': 'image/webp'}
     )
-    monkeypatch.setattr(xai_images, 'download_item', download_mock)
+    monkeypatch.setattr(xai_images, '_download_item', download_mock)
     mock_client = AsyncMock()
     mock_client.image.sample.return_value = _xai_image_responses(b'edited-image')[0]
     model = XaiImageGenerationModel(
@@ -4403,7 +4403,7 @@ async def test_openai_image_edit_vcr(openai_api_key: str, assets_path: Path):
 @pytest.mark.skipif(not openai_imports_successful(), reason='OpenAI not installed')
 async def test_openai_image_edit_downloads_image_url(monkeypatch: pytest.MonkeyPatch, openai_mock_client: AsyncMock):
     download_mock = AsyncMock(return_value={'data': b'downloaded', 'data_type': 'image/webp'})
-    monkeypatch.setattr(openai_images, 'download_item', download_mock)
+    monkeypatch.setattr(openai_images, '_download_item', download_mock)
 
     openai_mock_client.images.edit.return_value = _openai_png_response()
     provider = OpenAIProvider(openai_client=cast(AsyncOpenAI, openai_mock_client))

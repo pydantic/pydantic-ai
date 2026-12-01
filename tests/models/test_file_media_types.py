@@ -73,7 +73,7 @@ class TestOpenAIChatAudio:
         """The adapter refuses by the URL's media type, before downloading it or building a request."""
         mock_client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='ok', role='assistant')))
 
-        with patch('pydantic_ai.models.openai._chat_model.download_item') as mock_download:
+        with patch('pydantic_ai.models.openai._chat_model._download_item') as mock_download:
             with pytest.raises(UserError, match=f"takes WAV and MP3 audio only, not '{media_type}'"):
                 await Agent(self._model(mock_client)).run(['Listen.', AudioUrl(url)])
         mock_download.assert_not_called()

@@ -7,15 +7,19 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, AudioUrl, DocumentUrl, ImageUrl, VideoUrl
+from pydantic_ai.images.base import ImageGenerationModel
+from pydantic_ai.images.result import ImageGenerationResult
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
 from pydantic_ai.models import (
     ModelRequestContext,
     ModelRequestParameters,
     UserError,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _open_request_download_budget,  # pyright: ignore[reportPrivateUsage]
     download_item,
 )
 from pydantic_ai.models.batch import BatchRequest
+from pydantic_ai.realtime._openai_protocol import user_message_item  # pyright: ignore[reportPrivateUsage]
 
 from ..conftest import IsInstance, IsStr, try_import
 from .conftest import mock_downloads
@@ -250,6 +254,57 @@ async def test_download_item_outside_a_model_request_has_no_total(monkeypatch: p
         for i in range(3):
             downloaded = await download_item(DocumentUrl(url=f'https://93.184.215.14/doc{i}.txt'), data_format='bytes')
             assert len(downloaded['data']) == 1024
+
+
+async def test_internal_download_requires_a_download_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The library's own download path refuses to run outside a per-request budget, and runs inside one."""
+    _serve_text_files(monkeypatch, 16)
+    item = DocumentUrl(url='https://93.184.215.14/doc0.txt')
+
+    with pytest.raises(RuntimeError, match=r'open one with `_open_request_download_budget\(\)`'):
+        await _download_item(item, data_format='bytes')
+
+    with _open_request_download_budget():
+        assert len((await _download_item(item, data_format='bytes'))['data']) == 16
+
+
+async def test_image_generation_downloads_share_one_total_per_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each `ImageGenerationModel.generate` call has a download total of its own, with no per-model code."""
+    _serve_text_files(monkeypatch, 1024)
+
+    class DownloadingImageModel(ImageGenerationModel):
+        model_name = 'downloading'
+        system = 'test'
+
+        async def generate(  # pyright: ignore[reportIncompatibleMethodOverride]
+            self, prompt: str, *, images: object = None, settings: object = None
+        ) -> ImageGenerationResult:
+            for i in range(3):
+                await _download_item(DocumentUrl(url=f'https://93.184.215.14/doc{i}.txt'), data_format='bytes')
+            raise NotImplementedError
+
+    with (
+        patch('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560),
+        pytest.raises(ValueError, match='exceed the total of 2560 bytes'),
+    ):
+        await DownloadingImageModel().generate('draw')
+
+
+async def test_realtime_message_downloads_share_one_total(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The images of one realtime message share a download total."""
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(
+            200, content=b'x' * 1024, headers={'content-type': 'image/png'}, request=request
+        ),
+    )
+    content = [ImageUrl(url=f'https://93.184.215.14/img{i}.png') for i in range(3)]
+
+    with (
+        patch('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560),
+        pytest.raises(ValueError, match='exceed the total of 2560 bytes'),
+    ):
+        await user_message_item(content, provider_name='openai', supports_images=True)
 
 
 async def test_concurrent_downloads_in_a_model_request_share_one_total(monkeypatch: pytest.MonkeyPatch) -> None:
