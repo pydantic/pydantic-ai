@@ -557,9 +557,24 @@ async def test_a_nested_call_waits_for_approval_in_dbos_workflow(dbos_instance: 
     assert _deleted == ['a.txt']
 
     steps = await dbos_instance.list_workflow_steps_async(workflow_id)
+    # The wait is recorded in the workflow: its key, the handler's answer, and the receive with its timeout.
+    wait_steps = [
+        step['function_name']
+        for step in steps
+        if 'external_event' in step['function_name'] or step['function_name'] in ('DBOS.recv', 'DBOS.sleep')
+    ]
+    assert wait_steps == [
+        'code_mode_dbos_approval_agent__external_event.deferred_tool_calls',
+        'code_mode_dbos_approval_agent__external_event.deferred_tool_calls.ask',
+        'DBOS.recv',
+        'DBOS.sleep',
+    ]
     fork = await DBOS.fork_workflow_async(workflow_id, steps[-1]['function_id'])
     assert await fork.get_result(polling_interval_sec=0.01) == 'done: deleted a.txt'
     assert _approval_tokens == [token], 'the replay does not ask again'
+    # The approval is replayed from the recorded steps, but `delete` is a plain function tool, not a DBOS step, so the
+    # fork runs it again.
+    assert _deleted == ['a.txt', 'a.txt']
 
 
 @pytest.mark.parametrize('tool_name', ['lookup', 'lookup_in_order'])
