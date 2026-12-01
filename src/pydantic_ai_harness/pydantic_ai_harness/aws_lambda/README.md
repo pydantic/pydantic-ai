@@ -387,10 +387,9 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
   name, so those changes fail with `NonDeterministicExecutionError`. Renaming the agent, a toolset
   `id`, or a tool, or changing the ID a non-default model runs under (a `models=` key or the
   `model=` passed to `agent.run`, which appears in [step names](#what-gets-checkpointed)) fails the
-  same way. On SDK 1.x, mismatches go
-  undetected and a step receives another step's recorded result, which usually fails to decode but
-  can return the wrong data. Deploy changes under a new published version and let in-flight
-  executions drain on the old one.
+  same way. On SDK 1.x, mismatches go undetected and a step receives another step's recorded result,
+  which usually fails to decode but can return the wrong data. Deploy changes under a new published
+  version and let in-flight executions drain on the old one.
 - **A held dynamic toolset is built outside any step.** A `DynamicToolset` built with
   `per_run_step=False` is resolved once per run and held for its steps. Its factory, and the
   `for_run` of the toolset it returns (for an `MCPToolset`, its `auth` or `headers` function), run in
