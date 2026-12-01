@@ -81,7 +81,7 @@ Write it about Pydantic AI, not about the repository: no code, file paths, names
 
 Cite line numbers only from a read of the file at the reviewed commit (`grep -n`, `sed -n`), and re-check any a sub-agent supplies. For a change tied to a date, such as a model retirement or a provider reroute, say what the installed version does after that date. Before rating how severe an exposure is, check the other branches of the same function.
 
-Lead with one line: installed versions, latest versions, and the number of findings in each section. Then:
+Lead with one line: installed versions, latest versions, and the number of findings in each section. Then these sections, in order:
 
 1. **Available now:** adoption findings whose replacement the repository can already import.
 2. **After upgrading to X:** findings that need a newer release, grouped by the release that brings them, from both passes.
@@ -90,6 +90,7 @@ Lead with one line: installed versions, latest versions, and the number of findi
 5. **Considered and kept:** candidates where the custom code should stay, and why.
 6. **Blind spots:** what the scan couldn't judge, such as agents built dynamically, code generated at run time, and behavior that only shows under load or after a crash.
 7. **Feedback for Pydantic AI:** the block from [section 4](#4-feedback-for-pydantic-ai).
+8. **Run notes:** how complete the scan was, so the user can check it: the importing files read and not read with their line counts, the written-against version of each part, the built-in cross-check table, the names swept and hits read, the release-note lines kept, and the searches run.
 
 Each finding gives `file:line` evidence, what the code does today, the replacement and where it's documented, the release that has it, the gain, the effort and risk, and the caveats from its docs page that apply. Rank findings by risk removed first (correctness, security, cost) and convenience last. Fewer findings you're sure of beat many you're not: leave out anything you couldn't confirm in the code and in the docs.
 
