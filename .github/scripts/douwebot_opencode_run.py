@@ -94,8 +94,8 @@ ZAI = Provider(
 # OpenCode 2.2.5 spells for the `low` variant of a Coding Plan model (`zaiChat` in packages/core/src/variant.ts), which
 # send Z.AI `reasoning_effort: "low"`. Set on the model rather than chosen as a variant, they also reach the agents
 # that title, compact and summarize the run.
-# DeepSeek V4.1 Flash on Mistral reasons only when a request sets `reasoning_effort` (see `docs/models/mistral.md`), and
-# OpenCode 2.2.5 sets none for it unless the model's settings do. Its entry sends `reasoning_effort: "low"`.
+# DeepSeek V4.1 Flash on Mistral reasons only when a request sets `reasoning_effort` (`docs/capabilities/thinking.md`),
+# and OpenCode 2.2.5 sets none for it unless the model's settings do. Its entry sends `reasoning_effort: "low"`.
 MODEL_DECLARATIONS: dict[str, dict[str, object]] = {
     'zai-coding-plan/glm-5.4': {
         'limit': {'context': 1_000_000, 'output': 131_072},
