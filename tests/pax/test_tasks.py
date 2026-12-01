@@ -62,6 +62,7 @@ from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.tasks import Status, TaskPresentation, Tasks, task_row, task_tree
 from pydantic_ai_pax.ui.menus.task_view import open_tasks, task_rows, transcript_blocks
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
+from pydantic_ai_pax.ui.prompt.prompt_queue import QueuedPrompt
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from pydantic_ai_pax.ui.rendering.history import turn_starts
@@ -683,16 +684,16 @@ async def test_background_completion_continues_parent_without_user_input(
     captured: list[list[ModelMessage]] = []
     output = io.StringIO()
     reads = 0
-    original_read = LivePrompt.read
+    original_read = LivePrompt.read_prompt
 
-    async def read(live: LivePrompt) -> str:
+    async def read(live: LivePrompt) -> QueuedPrompt:
         nonlocal reads
         reads += 1
         if reads == 2:
             idle.set()
         return await original_read(live)
 
-    monkeypatch.setattr(LivePrompt, 'read', read)
+    monkeypatch.setattr(LivePrompt, 'read_prompt', read)
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         request = messages[0]
@@ -808,16 +809,16 @@ async def test_cancelling_a_turn_leaves_its_background_child_running(
     """A user's stop ends the turn; a child that turn started in the background runs on and still reports."""
     child_started, parent_waiting, idle, release, continued = (asyncio.Event() for _ in range(5))
     reads = 0
-    original_read = LivePrompt.read
+    original_read = LivePrompt.read_prompt
 
-    async def read(live: LivePrompt) -> str:
+    async def read(live: LivePrompt) -> QueuedPrompt:
         nonlocal reads
         reads += 1
         if reads == 2:
             idle.set()
         return await original_read(live)
 
-    monkeypatch.setattr(LivePrompt, 'read', read)
+    monkeypatch.setattr(LivePrompt, 'read_prompt', read)
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         request = messages[0]
@@ -884,14 +885,14 @@ async def test_consumed_background_report_does_not_start_another_turn(
     Terminal[None, str](console=shell.console, transcript=TranscriptBuffer(), history=InMemoryHistory()).attach(shell)
     reads = 0
 
-    async def read(live: LivePrompt) -> str:
+    async def read(live: LivePrompt) -> QueuedPrompt:
         nonlocal reads
         reads += 1
         if reads == 1:
             raise PromptWakeup
         raise EOFError
 
-    monkeypatch.setattr(LivePrompt, 'read', read)
+    monkeypatch.setattr(LivePrompt, 'read_prompt', read)
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
         assert await shell.run() == 'eof'
     assert reads == 2
@@ -918,16 +919,16 @@ async def test_a_background_task_question_reaches_the_parent_which_answers_it(
     activities: list[str] = []
     output = io.StringIO()
     reads = 0
-    original_read = LivePrompt.read
+    original_read = LivePrompt.read_prompt
 
-    async def read(live: LivePrompt) -> str:
+    async def read(live: LivePrompt) -> QueuedPrompt:
         nonlocal reads
         reads += 1
         if reads == 2:
             idle.set()
         return await original_read(live)
 
-    monkeypatch.setattr(LivePrompt, 'read', read)
+    monkeypatch.setattr(LivePrompt, 'read_prompt', read)
     questions = 0
 
     def counted(
@@ -1080,16 +1081,16 @@ async def test_a_question_asked_after_a_turns_last_read_starts_the_next_turn(
     """A question asked once the turn read its last queued message, as it still receives, waits for the next turn."""
     ending, queued, idle, continued = (asyncio.Event() for _ in range(4))
     reads = 0
-    original_read = LivePrompt.read
+    original_read = LivePrompt.read_prompt
 
-    async def read(live: LivePrompt) -> str:
+    async def read(live: LivePrompt) -> QueuedPrompt:
         nonlocal reads
         reads += 1
         if reads == 2:
             idle.set()
         return await original_read(live)
 
-    monkeypatch.setattr(LivePrompt, 'read', read)
+    monkeypatch.setattr(LivePrompt, 'read_prompt', read)
 
     @dataclass
     class AskAfterTheLastRead(AbstractCapability[None]):

@@ -38,10 +38,10 @@ class QueuedPrompt:
     text: str
     recorded: str = ''
     """The raw draft `accept` saved to history for this prompt, before command expansion."""
+    id: str = field(default_factory=lambda: uuid4().hex)
     source: str | None = None
     """Who wrote it when another agent did, such as `'orchestrating agent'`: it runs as that agent's message, never a
     `/command`, `!` line or the user's prompt. `None` for what the user typed or a plugin entered as the user."""
-    id: str = field(default_factory=lambda: uuid4().hex)
 
 
 def find_queued(entries: list[QueuedPrompt], input_id: str) -> QueuedPrompt:

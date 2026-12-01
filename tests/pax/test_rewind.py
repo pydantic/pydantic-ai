@@ -39,6 +39,7 @@ from pydantic_ai_pax.runtime.rewind import RewindPoint
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.ui.menus.rewind import build_rewind_menu, rewind
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
+from pydantic_ai_pax.ui.prompt.prompt_queue import QueuedPrompt
 from tests.pax.menu_script import Script, pick
 from tests.pax.test_compaction import make_plugin, two_turns
 from tests.pax.test_live_prompt import editor
@@ -277,12 +278,12 @@ async def test_save_conflict_preserves_history_and_draft(tmp_path: Path) -> None
 async def test_shell_opens_rewind_between_turns_and_releases_input(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
-    read = LivePrompt.read
+    read = LivePrompt.read_prompt
     reads = 0
     before: list[ModelMessage] = []
     after: list[ModelMessage] = []
 
-    async def request(live: LivePrompt) -> str:
+    async def request(live: LivePrompt) -> QueuedPrompt:
         nonlocal reads
         reads += 1
         if reads <= 2:
@@ -308,7 +309,7 @@ async def test_shell_opens_rewind_between_turns_and_releases_input(
         after.extend(conversation.messages)
         return result
 
-    monkeypatch.setattr(LivePrompt, 'read', request)
+    monkeypatch.setattr(LivePrompt, 'read_prompt', request)
     monkeypatch.setattr('pydantic_ai_pax.runtime.session_runtime.rewind', choose)
     output = StringIO()
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
