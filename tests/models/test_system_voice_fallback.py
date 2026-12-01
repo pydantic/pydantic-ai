@@ -566,6 +566,31 @@ def test_the_announcement_joins_an_existing_standing_prompt(
 
 
 @pytest.mark.skipif(not google_available(), reason='google-genai not installed')
+def test_the_announcement_joining_a_standing_prompt_can_leave_out_quoted_content():
+    """`announcement_omits_quoted_content` also applies where the announcement joins an existing system prompt."""
+    model = GoogleModel(
+        'gemini-3.8-flash',
+        provider=GoogleProvider(api_key='mock-api-key'),
+        settings={'framing_announcement': 'always'},
+        profile=ModelProfile(announcement_omits_quoted_content=True),
+    )
+    params = ModelRequestParameters()
+
+    prepared = model.prepare_messages(
+        [ModelRequest(parts=[SystemPromptPart('Be brief.'), UserPromptPart('Hi')])], params
+    )
+
+    first = prepared[0]
+    assert isinstance(first, ModelRequest)
+    system = [part.content for part in first.parts if isinstance(part, SystemPromptPart)]
+    assert system == [
+        lookalike_note_announcement(system_role=False, omits_quoted_content=True),
+        'Be brief.',
+    ]
+    assert 'quoted content' not in system[0]
+
+
+@pytest.mark.skipif(not google_available(), reason='google-genai not installed')
 def test_the_first_request_renders_the_same_on_every_request():
     """The first request renders identically as the conversation grows, so the cached prefix keeps matching."""
     model = GoogleModel('gemini-3.8-flash', provider=GoogleProvider(api_key='mock-api-key'))
