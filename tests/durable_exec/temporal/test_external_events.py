@@ -31,6 +31,7 @@ from tests.temporal_utils import temporal_dev_server_cache_dir
 
 try:
     from temporalio import workflow
+    from temporalio.api.history.v1 import MarkerRecordedEventAttributes
     from temporalio.client import Client, WorkflowHandle, WorkflowHistory
     from temporalio.common import RetryPolicy
     from temporalio.contrib.pydantic import pydantic_data_converter
@@ -451,14 +452,18 @@ async def test_a_token_from_elsewhere_is_refused(temporal_env: WorkflowEnvironme
         await resolve_external_event(temporal_env.client, 'not-a-token', {'approvals': {}})
 
 
+def _marker_name(marker: MarkerRecordedEventAttributes) -> str:
+    """A marker's name, with the ID of a patch, or the activity type of a local activity."""
+    if marker.marker_name == 'core_patch':
+        return f'core_patch:{json.loads(marker.details["patch-data"].payloads[0].data)["id"]}'
+    if marker.marker_name == 'core_local_activity':
+        return f'core_local_activity:{json.loads(marker.details["data"].payloads[0].data)["activity_type"]}'
+    return marker.marker_name
+
+
 def _event_names(history: WorkflowHistory) -> tuple[list[str], list[str]]:
-    """The names of the markers, with the ID of each patch marker, and of the activities scheduled in a history."""
-    markers = [
-        marker.marker_name
-        if marker.marker_name != 'core_patch'
-        else f'core_patch:{json.loads(marker.details["patch-data"].payloads[0].data)["id"]}'
-        for marker in (event.marker_recorded_event_attributes for event in history.events)
-    ]
+    """The names of the markers, as `_marker_name` gives them, and of the activities scheduled in a history."""
+    markers = [_marker_name(event.marker_recorded_event_attributes) for event in history.events]
     activities = [
         event.activity_task_scheduled_event_attributes.activity_type.name
         for event in history.events
@@ -495,7 +500,7 @@ async def test_ask_runs_on_the_workers_agent_not_the_sandboxes_copy(
     markers, activities = _event_names(history)
     assert 'agent__temporal_worker_approvals__capability__approvals__ask' in activities
     assert f'core_patch:{_ASK_OPERATION_PATCH}' in markers
-    assert 'core_local_activity' not in markers
+    assert not [marker for marker in markers if marker.endswith('__external_event_ask')]
     assert records.deleted == []
 
     await Replayer(
@@ -529,7 +534,7 @@ async def test_an_in_flight_wait_recorded_in_the_local_activity_replays_there(
     assert records.asked_about == [['call-1']], 'the upgraded worker does not ask again'
     history = await handle.fetch_history()
     markers, activities = _event_names(history)
-    assert 'core_local_activity' in markers
+    assert 'core_local_activity:agent__temporal_in_flight__external_event_ask' in markers
     assert f'core_patch:{_ASK_OPERATION_PATCH}' not in markers
     assert 'agent__temporal_in_flight__capability__approvals__ask' not in activities
 
@@ -563,7 +568,7 @@ async def test_an_answer_from_the_operation_is_recorded_and_reused(
     history = await handle.fetch_history()
     markers, activities = _event_names(history)
     assert activities.count('agent__temporal_operation_policy__capability__approvals__ask') == 2
-    assert 'core_local_activity' not in markers
+    assert not [marker for marker in markers if marker.endswith('__external_event_ask')]
     assert not any(event.HasField('workflow_execution_signaled_event_attributes') for event in history.events)
     assert records.handler_calls == 2
 
