@@ -9,6 +9,7 @@ import io
 from collections.abc import Callable
 from pathlib import Path
 
+import anyio
 import pytest
 from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import create_pipe_input
@@ -29,6 +30,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, PluginHost, load_plugin
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.own_plugin_fixture import Unbound, port_scan, whois
 
 SCANNER = PluginSettings(id='scanner', factory='tests.pax.own_plugin_fixture:Scanner')
@@ -43,7 +45,11 @@ async def _start(
     launch_plugins: tuple[str, ...] = (),
 ) -> str:
     output = io.StringIO()
-    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+    with (
+        anyio.fail_after(READINESS_WAIT_TIMEOUT),
+        create_pipe_input() as pipe,
+        create_app_session(input=pipe, output=DummyOutput()),
+    ):
         pipe.send_text(f'{keys}/exit\r')
         await chat(
             Agent(TestModel(), deps_type=type(None)),

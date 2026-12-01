@@ -935,6 +935,10 @@ def test_relaunch_argv(tmp_path: Path) -> None:
         '--web',
         '--minimal',
     ]
+    # With `-x`, `--minimal` comes first and the launch's plugins after it, as the new build parses them.
+    assert relaunch_argv(
+        _args(minimal=True, plugin=['scanner']), executable='/b/pax', session_id='s', launch_plugins=['scanner']
+    ) == ['/b/pax', '--minimal', '--plugin', 'scanner', '--resume', 's']
     # The launch's `-x` plugins still loaded restart too; one dropped since launch (`gone`) stays off.
     plugins = _args(plugin=['sandbox', 'gone', 'mcp'])
     assert relaunch_argv(plugins, executable='/b/pax', session_id='s', launch_plugins=['sandbox', 'mcp']) == [
