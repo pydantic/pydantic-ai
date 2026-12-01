@@ -30,8 +30,6 @@ runs:
         python-version: ${{ inputs.python-version }}
         enable-cache: ${{ inputs.enable-cache }}
         cache-suffix: ${{ inputs.cache-suffix }}
-        # Temporary: fails attempt 1 in the `complexity` job only, to show attempt 2. Reverted next.
-        manifest-file: ${{ inputs.cache-suffix == 'complexity' && 'https://releases.astral.sh/github/versions/main/v1/forced-failure.ndjson' || '' }}
 
     - if: steps.first-attempt.outcome == 'failure'
       uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
