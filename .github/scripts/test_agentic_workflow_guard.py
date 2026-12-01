@@ -152,7 +152,15 @@ def test_ci_review_checks_out_the_pr_after_every_setup_step():
     checkouts = [step['with']['ref'] for step in steps if step.get('uses', '').startswith('actions/checkout@')]
     names = [step.get('name') for step in steps]
     head = names.index('Check out the PR head')
+    setup = [
+        'Setup Python',
+        'Setup uv',
+        'Setup Node.js',
+        'Install AWF binary',
+        'Install tools for AWF sandbox (ripgrep)',
+    ]
 
+    assert all(names.index(name) < head for name in setup)
     assert checkouts == ['${{ github.event.repository.default_branch }}']
     assert names[head : head + 3] == [
         'Check out the PR head',
