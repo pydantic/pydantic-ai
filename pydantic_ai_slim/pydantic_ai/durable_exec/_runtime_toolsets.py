@@ -103,9 +103,10 @@ def reject_durable_unsupported_run_capabilities(
     The run binds it against the wrapped agent, which has no durability capability for it to refuse. A capability
     function resolves only once the run starts, so it isn't checked.
     """
-    if unsupported := _durable_unsupported(
+    run_capabilities: list[AbstractCapability[Any]] = [
         capability for capability in capabilities or () if isinstance(capability, AbstractCapability)
-    ):
+    ]
+    if unsupported := _durable_unsupported(run_capabilities):
         name, reason = unsupported
         raise UserError(
             f'`{name}` does not support durable execution, so it cannot be passed to a run of the deprecated '

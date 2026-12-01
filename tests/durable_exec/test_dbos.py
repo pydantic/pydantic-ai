@@ -423,7 +423,7 @@ async def test_dbos_agent_rejects_a_workspace_in_its_workflow(dbos: DBOS, tmp_pa
         await dbos_agent.run('Use the workspace.', workspace=LocalWorkspaceBackend(tmp_path))
 
 
-class DurableUnsupportedCapability(AbstractCapability[None]):
+class DurableUnsupportedCapability(AbstractCapability[Any]):
     _durable_unsupported_reason = 'it holds live state that a replay cannot restore'
 
 

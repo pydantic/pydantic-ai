@@ -557,7 +557,7 @@ async def test_prefect_agent_rejects_a_workspace_inside_a_flow(tmp_path: Path) -
         await run_agent()
 
 
-class DurableUnsupportedCapability(AbstractCapability[None]):
+class DurableUnsupportedCapability(AbstractCapability[Any]):
     _durable_unsupported_reason = 'it holds live state that a replay cannot restore'
 
 

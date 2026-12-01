@@ -3184,7 +3184,7 @@ async def test_temporal_agent_still_takes_a_workspace_outside_a_workflow() -> No
     assert result.output == '{"probe_workspace":"connected"}'
 
 
-class DurableUnsupportedCapability(AbstractCapability[None]):
+class DurableUnsupportedCapability(AbstractCapability[Any]):
     _durable_unsupported_reason = 'it holds live state that a replay cannot restore'
 
 
