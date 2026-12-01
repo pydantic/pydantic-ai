@@ -224,21 +224,30 @@ class _SavedModelOverrides(AbstractCapability[None]):
 
 
 def _family_defaults(store: SettingsStore, selected_model: str | None) -> Callable[[str], ModelSettings | None]:
-    """Family defaults for a model, preserving the selected model/chain row's defaults as in the shell."""
+    """Family defaults for a model; for `selected_model`, only those its saved overrides leave unset."""
     from pydantic_ai_pax.models.model_settings import default_model_settings
 
     def defaults(name: str) -> ModelSettings | None:
         selected = store.model_settings(selected_model) if selected_model is not None else {}
-        saved = selected if name == selected_model else store.model_settings(name)
-        return default_model_settings(model=name, saved=saved, selected=selected)
+        return default_model_settings(model=name, saved=selected if name == selected_model else {}, selected=selected)
 
     return defaults
 
 
-def _saved_overrides(store: SettingsStore, loader: SessionPlugins[None], name: str) -> ModelSettings | None:
+def _saved_overrides(
+    store: SettingsStore, loader: SessionPlugins[None], selected_model: str | None, name: str
+) -> ModelSettings | None:
     from pydantic_ai_pax.models.model_settings import model_settings_from_json
 
-    return model_settings_from_json(store.model_settings(name), model=loader.settings_model(name)).to_model_settings()
+    key = selected_model if selected_model is not None and chain_name(selected_model) is not None else name
+    return model_settings_from_json(store.model_settings(key), model=loader.settings_model(key)).to_model_settings()
+
+
+async def _close_session_parts(loader: SessionPlugins[None], stack: AsyncExitStack, reason: SessionEndReason) -> None:
+    """Close a session's agent stack and plugins independently so one error never skips the other."""
+    async with AsyncExitStack() as cleanup:
+        cleanup.push_async_callback(loader.close, reason)
+        cleanup.push_async_callback(stack.aclose)
 
 
 async def _open_session_agent(
@@ -288,15 +297,14 @@ async def _open_session_agent(
             *([] if not effective.instructions else [Capability[None](instructions=effective.instructions)]),
             SavedContextWindows[None](partial(saved_context_window, store)),
             model_defaults,
-            _SavedModelOverrides(lambda name: _saved_overrides(store, loader, name)),
+            _SavedModelOverrides(lambda name: _saved_overrides(store, loader, model_name, name)),
         ]
         session_agent = template.with_plugins(bound, model=selected_model)
         await stack.enter_async_context(session_agent)
         config = await _session_config(session, store=store, configured=plugin_capabilities)
     except BaseException:
         with CancelScope(shield=True):
-            await stack.aclose()
-            await loader.close('error')
+            await _close_session_parts(loader, stack, 'error')
         raise
     return session_agent, loader, stack, config
 
@@ -393,8 +401,7 @@ async def open_acp_agent(
         if (entry := sessions.pop(session_id, None)) is not None:
             _agent, loader, stack = entry
             with CancelScope(shield=True):
-                await stack.aclose()
-                await loader.close('exit')
+                await _close_session_parts(loader, stack, 'exit')
 
     async def build_session(session: ACPSession) -> ACPSessionConfig[None]:
         await close_session(session.session_id)
@@ -434,8 +441,7 @@ async def open_acp_agent(
         with CancelScope(shield=True):
             async with AsyncExitStack() as cleanup:
                 for _agent, loader, stack in list(sessions.values()):
-                    cleanup.push_async_callback(loader.close, reason)
-                    cleanup.push_async_callback(stack.aclose)
+                    cleanup.push_async_callback(_close_session_parts, loader, stack, reason)
                 sessions.clear()
 
 

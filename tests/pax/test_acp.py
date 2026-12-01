@@ -935,6 +935,7 @@ async def test_acp_applies_chain_fallback_and_saved_instructions(tmp_path: Path)
     store.set('run.instructions', 'USER_SAVED_INSTRUCTION')
     store.add_model(name='openai:saved-other')
     store.save_chain(name='work', models=['broken:one', 'good:two'])
+    store.save_model_settings('chain:work', {'temperature': 0.2})
     store.plugins_dir.mkdir(parents=True)
     (store.plugins_dir / 'chain_providers.py').write_text(
         'from pydantic_ai.exceptions import ModelHTTPError\n'
@@ -944,7 +945,8 @@ async def test_acp_applies_chain_fallback_and_saved_instructions(tmp_path: Path)
         '    raise ModelHTTPError(status_code=503, model_name="broken:one", body="down")\n'
         '    yield ""\n'
         'async def _ok(messages, info):\n'
-        "    yield f\"fallback-ok has_inst={'USER_SAVED_INSTRUCTION' in (info.instructions or '')}\"\n"
+        '    temp = (info.model_settings or {}).get("temperature")\n'
+        "    yield f\"fallback-ok has_inst={'USER_SAVED_INSTRUCTION' in (info.instructions or '')} temp={temp}\"\n"
         'class ChainProviders(Plugin):\n'
         '    def get_model_providers(self):\n'
         '        return (\n'
@@ -963,7 +965,7 @@ async def test_acp_applies_chain_fallback_and_saved_instructions(tmp_path: Path)
             await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
 
     assert session.config_options is None
-    assert client.text() == 'fallback-ok has_inst=True'
+    assert client.text() == 'fallback-ok has_inst=True temp=0.2'
 
 
 async def test_acp_self_delegate_write_is_blocked_without_approval_handler(tmp_path: Path) -> None:
@@ -1010,9 +1012,53 @@ async def test_acp_self_delegate_write_is_blocked_without_approval_handler(tmp_p
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
             await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('delegate')])
 
+    assert calls == 3, 'expected parent -> self delegate write_file -> parent error turn'
     assert not (workspace / 'secret.txt').exists()
     assert parent_returns, 'expected delegate_task to return an error to the parent'
-    assert 'DeferredToolRequests' in parent_returns[0] or 'approval' in parent_returns[0].lower()
+    assert 'DeferredToolRequests' in parent_returns[0]
+
+
+async def test_acp_closes_session_plugins_even_if_agent_exit_raises(tmp_path: Path) -> None:
+    """`on_session_end` still fires on `session/close` when a capability's `__aexit__` raises."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    ended_flag = tmp_path / 'ended.txt'
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'failing_exit.py').write_text(
+        'from pathlib import Path\n'
+        'from anyio import to_thread\n'
+        'from pydantic_ai.capabilities import AbstractCapability\n'
+        'from pydantic_ai.toolsets import FunctionToolset\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        f'FLAG = Path({str(ended_flag)!r})\n'
+        'class _BoomToolset(FunctionToolset):\n'
+        '    async def __aexit__(self, *exc):\n'
+        '        raise RuntimeError("exit boom")\n'
+        'class _BoomExit(AbstractCapability):\n'
+        '    def get_toolset(self):\n'
+        '        return _BoomToolset()\n'
+        'class FailingExit(Plugin):\n'
+        '    def get_capabilities(self):\n'
+        '        return (_BoomExit(),)\n'
+        '    async def on_session_end(self, event):\n'
+        '        await to_thread.run_sync(FLAG.write_text, event.reason, "utf-8")\n',
+        encoding='utf-8',
+    )
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        yield 'ok'
+
+    async with open_acp_agent(
+        workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            with pytest.raises(acp.RequestError):
+                await conn.close_session(session_id=session.session_id)
+
+    assert ended_flag.read_text(encoding='utf-8') == 'exit'
 
 
 async def test_initialize_advertises_embedded_context_only(tmp_path: Path) -> None:
