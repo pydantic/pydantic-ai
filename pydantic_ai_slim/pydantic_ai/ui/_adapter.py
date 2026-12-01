@@ -16,6 +16,7 @@ from typing import (
     Literal,
     Protocol,
     Self,
+    TypeAlias,
     cast,
     runtime_checkable,
 )
@@ -47,6 +48,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
+    ModelResponseRejectedEvent,
     ModelSettingsDeltaPart,
     NativeToolCallPart,
     NativeToolReturnPart,
@@ -64,7 +66,12 @@ from pydantic_ai.messages import (
     _is_tool_result_part,  # pyright: ignore[reportPrivateUsage]
     _sanitize_messages,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_ai.models import KnownModelName, Model, ModelRequestContext
+from pydantic_ai.models import (
+    KnownModelName,
+    Model,
+    ModelRequestContext,
+    _standing_system_prompt_count,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.output import OutputDataT, OutputSpec
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.settings import ModelSettings
@@ -411,6 +418,30 @@ def tool_availability_delta_from_payload(payload: Mapping[str, Any]) -> ToolAvai
     if part.tool_call_id is not None and not part.tool_call_id.strip():
         part.tool_call_id = None
     return part
+
+
+RejectedResponseOutcome: TypeAlias = Literal['retried', 'replaced']
+"""What followed a rejected response, as a UI rejection payload's `outcome` reports it: `'retried'` when the model was
+asked again, or `'replaced'` when a capability answered instead."""
+
+
+def model_response_rejected_payload(event: ModelResponseRejectedEvent) -> dict[str, Any]:
+    """Serialize a [`ModelResponseRejectedEvent`][pydantic_ai.messages.ModelResponseRejectedEvent] for a UI data channel.
+
+    The payload says which response was rejected and how, so a frontend can set its output apart from what follows:
+    its `outcome`, with the retry's `cause` when the model was asked again. The feedback the model is asked again
+    with is left out: it's addressed to the model, and can say what an output validator checks for.
+    """
+    reason = event.reason
+    payload: dict[str, Any] = {'run_step': event.run_step, 'attempt': event.attempt}
+    outcome: RejectedResponseOutcome
+    if isinstance(reason, RetryFeedbackPart):
+        outcome = 'retried'
+        payload.update(outcome=outcome, cause=reason.retry.cause)
+    else:
+        outcome = 'replaced'
+        payload.update(outcome=outcome)
+    return payload
 
 
 def capability_load_delta_payload(part: CapabilityLoadDeltaPart) -> dict[str, Any]:
@@ -761,6 +792,34 @@ def _report_store_failure(action: str, error: Exception) -> None:
         pass
 
 
+@dataclass
+class _ServerSystemPromptReinjector(ReinjectSystemPrompt[AgentDepsT]):
+    """The reinjector `manage_system_prompt='server'` adds, which keeps the server's own system prompts in the history.
+
+    The adapter strips every system prompt from the client's messages, so the ones left in the history a run starts
+    with came from the trusted `message_history` or `conversation_store`. Of those, it replaces the standing prompt
+    that opens the history, which can be a stale copy of the agent's own, and every rendering of a dynamic system
+    prompt, which the agent renders again. The base class also replaces any of the rest that repeats the agent's
+    configured prompt. A server-authored part in that standing prompt, like context right after the agent's prompt,
+    is replaced with it: nothing tells it apart from a stale prompt.
+    """
+
+    def _spared_history_parts(self, messages: Sequence[ModelMessage]) -> list[SystemPromptPart]:
+        first_request = next((message for message in messages if isinstance(message, ModelRequest)), None)
+        standing: Sequence[ModelRequestPart] = (
+            first_request.parts[: _standing_system_prompt_count(first_request)] if first_request else []
+        )
+        return [
+            part
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, SystemPromptPart)
+            and part.dynamic_ref is None
+            and not any(part is standing_part for standing_part in standing)
+        ]
+
+
 def pending_tool_calls(message_history: Sequence[ModelMessage]) -> list[ToolCallPart]:
     """The tool calls of `message_history`'s last response that no request after it answers."""
     history = list(message_history)
@@ -900,6 +959,13 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     requests), and the agent's own system prompt is reinjected at the head of the
     first request via the
     [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt] capability.
+    When the history comes from the server (a `message_history` passed to a run method, or the
+    conversation loaded from the
+    [`conversation_store`][pydantic_ai.ui.UIAdapter.conversation_store]), the reinjector replaces
+    the system prompt that history opens with, which can be a stale copy of the agent's own, plus
+    any other copy or dynamic rendering of the agent's prompt. It keeps the history's other system
+    prompts, such as one an earlier run enqueued. A system prompt the server put right after the
+    agent's, in the opening request, is replaced along with it.
     Request-level [`instructions`][pydantic_ai.messages.ModelRequest.instructions] on
     frontend messages are reset to `None` as well.
 
@@ -1667,8 +1733,11 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             # occupies the `reinject_system_prompt` slot a user's own reinjector may hold. Keeping the
             # default here would make a user reinjector supplied for this run a hard duplicate-id
             # error, and silently supersede an agent-level one. Server mode stays authoritative
-            # either way: this instance always runs, deriving a distinct id when it has to.
-            run_capabilities.append(ReinjectSystemPrompt(replace_existing=True, id=None))
+            # either way: this instance always runs, deriving a distinct id when it has to. It replaces
+            # the history's standing prompt and any other copy or rendering of the agent's own, and
+            # keeps the server's other system prompts, since `sanitize_messages` already stripped the
+            # client's.
+            run_capabilities.append(_ServerSystemPromptReinjector(replace_existing=True, id=None))
         run_capabilities.extend(self._ui_visibility_capabilities())
         if capabilities:
             run_capabilities.extend(capabilities)
@@ -1922,6 +1991,11 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                     **kwargs,
                 ),
             )
+            # Only a client-held history loads the client's messages on their own. The server-held paths load
+            # them against the stored history, where AG-UI fills in a tool result's call from it, so reading
+            # `messages` there would fail a valid request.
+            if adapter._client_holds_history:
+                adapter.messages
         except ValidationError as e:
             return validation_error_response(e)
 

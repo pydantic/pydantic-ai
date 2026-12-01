@@ -33,9 +33,11 @@ from pydantic_ai.messages import (
     ToolCallPartDelta,
     ToolReturnPart,
 )
+from pydantic_ai.models import infer_model_profile
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_pax.commands import Command
+from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.session_runtime import create_shell
@@ -663,3 +665,68 @@ async def test_a_fragment_wider_than_the_terminal_gives_way_to_the_built_in_fiel
     async with StatusLine(Console(file=output, force_terminal=True, width=60, height=24), status):
         pass
     assert Text.from_ansi(output.getvalue()).plain.endswith('m | context: ?/? tokens | ready')
+
+
+CLAUDE = 'anthropic:claude-sonnet-4-5'
+
+
+@pytest.mark.parametrize(
+    ('selected', 'saved_as', 'saved'),
+    [
+        (CLAUDE, CLAUDE, None),
+        (CLAUDE, CLAUDE, 32_000),
+        ('chain:pair', CLAUDE, 32_000),
+        ('anthropic@work:claude-sonnet-4-5', 'anthropic@work:claude-sonnet-4-5', 32_000),
+        ('anthropic@work:claude-sonnet-4-5', 'anthropic@*:claude-sonnet-4-5', 32_000),
+        ('anthropic@work:claude-sonnet-4-5', CLAUDE, 32_000),
+    ],
+)
+async def test_the_status_row_shows_the_saved_context_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selected: str, saved_as: str, saved: int | None
+) -> None:
+    """Before a request, the window saved for the selected model, its accounts or plain name, or a chain's first model."""
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'test-key')
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_chain(name='pair', models=[CLAUDE, 'openai:gpt-5'])
+    if saved is not None:
+        store.save_model_settings(saved_as, {'context_window': saved})
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=[],
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=selected),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        load_plugins=False,
+    )
+    try:
+        shell.show_model()
+        assert shell.status.model_window == (saved or infer_model_profile(CLAUDE).get('context_window'))
+    finally:
+        await shell.close('exit')
+
+
+async def test_the_shell_shows_the_saved_window_without_compaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With `compaction` off, the shell reads the request's window itself, the saved one over the model's."""
+    inputs(monkeypatch, ['hello', '/exit'])
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings('test', {'context_window': 32_000})
+    shell = create_shell(
+        Agent(TestModel(profile={'context_window': 1_000_000})),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+    )
+    await shell.run()
+    assert shell.status.context_window == 32_000

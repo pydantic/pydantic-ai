@@ -51,6 +51,7 @@ flowchart TB
 | `DeduplicateFileReads` | zero-LLM | Blanks file reads superseded by a newer read of the same file | The agent re-reads files and only the latest version matters |
 | `SummarizingCompaction` | one LLM call | Summarizes older messages, keeping the recent tail | Old context matters but must shrink; use behind the cheap tiers |
 | `RelevanceCompaction` | one judge request per new step, plus an optional summary | Keeps, reduces, or drops each older step by a judge model's answers | Some old tool results are needed verbatim, others are dead weight |
+| `ResetCompaction` | zero-LLM | Clears the history down to the first request, the user's later turns and a short tail, with a notice pointing the model at a [`WorkLog`](../work_log/) | A long autonomous run can look up its earlier tool results instead of keeping them in context |
 | `TieredCompaction` | escalates | Runs cheap passes first, summarizes only if still over `target_tokens` | The sensible default: pay for a summary only when needed |
 | `FallbackCompaction` | depends on chain | Tries the next strategy when one raises | Summarization can fail and truncation must keep the run alive |
 | `CompactOnRequest` | depends on strategy | Gives the model a tool to request compaction before its next request | The model knows when a phase of work ends better than a size trigger |
@@ -282,16 +283,22 @@ Inside a run, it takes the parent run's `conversation_id`.
 
 ## `FallbackCompaction`: recover when a strategy fails
 
+> [!WARNING]
+> **Compatibility impact:** `FallbackCompaction` now tries the next strategy on
+> `UnexpectedModelBehavior` by default, such as a summary that exhausted its retries, instead of
+> propagating it. Pass `fallback_on=(ModelAPIError, FallbackExceptionGroup)` to keep the previous
+> selection.
+
 `TieredCompaction` advances when a tier does not reclaim enough; `FallbackCompaction` advances when
-a strategy raises an exception in `fallback_on`, by default `ModelAPIError` and
-`FallbackExceptionGroup` (raised when every model in a `FallbackModel` fails). When its own trigger
-runs the chain, it also advances past a `SummarizingCompaction` whose result [isn't
-smaller](#a-summary-that-isnt-smaller), and leaves the history unchanged if no strategy shrinks it.
-Each attempt gets a fresh list of the original message objects, so a failed strategy's list changes
-do not reach the next; strategies must still not mutate message objects (the `CompactionStrategy`
-contract). If every strategy fails, the last exception is re-raised. Other exceptions, cancellation,
-and other `BaseException` subclasses pass through immediately; `fallback_on` accepts only
-`Exception` subclasses.
+a strategy raises an exception in `fallback_on`, by default `ModelAPIError`,
+`FallbackExceptionGroup` (raised when every model in a `FallbackModel` fails) and
+`UnexpectedModelBehavior`. When its own trigger runs the chain, it also advances past a
+`SummarizingCompaction` whose result [isn't smaller](#a-summary-that-isnt-smaller), and leaves the
+history unchanged if no strategy shrinks it. Each attempt gets a fresh list of the original message
+objects, so a failed strategy's list changes do not reach the next; strategies must still not mutate
+message objects (the `CompactionStrategy` contract). If every strategy fails, the last exception is
+re-raised. Other exceptions, cancellation, and other `BaseException` subclasses pass through
+immediately; `fallback_on` accepts only `Exception` subclasses.
 
 Register it with `Agent(..., capabilities=[fallback])`, here falling back from summarization to
 deterministic truncation:
@@ -570,8 +577,8 @@ before any is sent; their tokens are added to run usage and checked against toke
 return. On a laptop running Ollama, one judge request for a step of a few thousand tokens took 5 to
 10 seconds, so a long history's first compaction can take minutes.
 
-A judge error propagates, like a summary error. Wrap the strategy in `FallbackCompaction` to fall
-back to one that makes no model requests:
+A judge error propagates, like a summary error on an explicit call. Wrap the strategy in
+`FallbackCompaction` to fall back to one that makes no model requests:
 
 ```python
 from pydantic_ai_harness.compaction import FallbackCompaction, RelevanceCompaction, SlidingWindowCompaction
@@ -596,6 +603,125 @@ The two-question split and concurrent per-step requests come from
 [fast-jev-compaction](https://github.com/tamaratran/fast-jev-compaction) (MIT), which compacts
 Claude Code transcripts with TypeSafe's Jev; its measurements also motivated showing the judge each
 step's content and ranking steps. No code is shared.
+
+## `ResetCompaction`: clear the context, keep the work log
+
+A long autonomous run can fill its context window many times. Clearing old tool results a few at a
+time rewrites the cached prefix on every clear, and the model often runs the same reads again to get
+back what was cleared. `ResetCompaction` clears the history in one step instead, down to the task
+and the latest step, and leaves the model a notice saying where its earlier work is: a
+[`WorkLog`](../work_log/), which keeps every tool call with its full result and the model's replies,
+and which the model searches and reads with its own tools.
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai_harness import ToolOutputLimits, WorkLog
+from pydantic_ai_harness.compaction import ResetCompaction
+from pydantic_ai_harness.work_log import WorkspaceWorkLogStore
+
+work_log = WorkLog(WorkspaceWorkLogStore())
+agent = Agent(
+    'anthropic:claude-sonnet-5',
+    capabilities=[
+        LocalWorkspace('.'),
+        work_log,
+        ResetCompaction(work_log, max_fraction=0.6),
+        ToolOutputLimits(),  # keeps one large result from filling the kept tail
+    ],
+)
+```
+
+Pass the `WorkLog` that is on the agent: the notice names its log. `Agent(...)` raises a `UserError`
+when no `WorkLog` is registered, and a run raises one at its start when the agent's `WorkLog` under
+that `id` is not the one `ResetCompaction` holds. A `WorkLog` passed only to `agent.run(capabilities=...)` does not satisfy the check for a `ResetCompaction` on the agent. The `WorkLog` needs an `id` (the default `'work_log'`): with `id=None` the run raises, since the check can't find it.
+
+The reset keeps, in order:
+
+1. the first user request, as it was, with its system prompt; harness data merged into it, such as
+   an earlier notice, is left out;
+2. the notice, then the `restate` text when there is any;
+3. pinned parts the reset would otherwise drop;
+4. the records of loaded [on-demand capabilities](#on-demand-capabilities-across-compaction) and
+   [tool search discoveries](#tool-search-discoveries-across-compaction), as the other strategies
+   that drop history keep them; `preserve_loaded_capabilities=False` unloads them instead;
+5. what the user wrote in each later turn older than the tail, all in one request and without the
+   tool results or harness data that came in the same requests, when `keep_user_prompts=True` (the
+   default);
+6. the newest `keep_messages` messages (default `2`), with each tool call kept with its return.
+   `keep_messages=0` still keeps the newest message, the request being answered. The tail also
+   reaches back to the latest response that names a workspace (its `workspace_ref`) when only
+   requests follow it, as the other strategies' tails do.
+
+Everything else leaves the history. The work log holds the tool calls and replies among it: it is for
+results that are expensive to get again and for what the model already did, not for a file's current
+contents, which the model reads again before it edits. With `keep_user_prompts=False` only the first
+request and the tail keep the user's words, and the log doesn't hold the rest. An earlier notice and its `restate` text in the kept tail
+are removed, so each reset replaces the last notice rather than adding one.
+
+The notice is a `ResetNoticePart`, an instruction
+[capability part](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) in the application's voice, like a [receipt](#compaction-receipts): the model gets it as a mid-conversation system message, and a later compaction or summary doesn't take it for the user's words. Its
+typed fields `number`, `work_log` (the log's handle) and `kept_responses` are never sent to the
+model; find notices in history by the type. The default text tells the model that the conversation before this point was cleared and it is continuing the same task, how many times this conversation has been cleared, that the work log holds its earlier tool calls and replies (the replies only when `WorkLog.record_text` is on), how to pick up where it left off with the tools that search and read the log (under the names the model sees), to read a file again before editing it, since a log entry can be out of date, and what the reset kept. Its mentions of calls made inside code and of calling the tools from code apply when [Code Mode](../code_mode/) is on the agent. That wording was measured live across providers. The handle is what the [store](../work_log/README.md#stores)'s `locate` returns: a file path or a workspace directory, and none for the in-memory store or a store given its own `workspace=`, whose log the agent can reach only through the tools.
+
+To write your own, pass `notice=`, a function from a `ResetNotice` to the text:
+
+| Field | Meaning |
+| --- | --- |
+| `number` | Resets in this conversation, this one included, counting from `1` |
+| `work_log` | The log's handle, or `None` for the in-memory store or when no conversation ID is known: not from the run, `compact_now`'s `conversation_id=`, or any message in the history |
+| `search_tool`, `read_tool` | The names the model sees for `search_work_log` and `read_work_log` |
+| `replies_logged` | Whether the work log records the model's replies (`WorkLog.record_text`) |
+| `cleared_messages` | Messages this reset removed |
+| `kept_first_request` | Whether the first user request was kept |
+| `kept_user_prompts` | User prompts after the first kept ahead of the tail |
+| `kept_messages` | Messages kept in the tail |
+| `kept_tool_calls` | Tool calls kept with their results in the tail |
+
+`default_reset_notice` renders the default text from the same facts.
+
+`restate` adds the state of the task after the notice: an async function of the `RunContext` that
+returns text, a `CurrentStatePart`, or `None` or an empty string to add nothing. It reaches the model
+in a `<current_state>` frame. Text is recorded as the output of the `restate` callable (a `ToolResultSource` named after it), so text in it that looks like a frame gets a note naming its author, as command output such as `git status` should. Return `CurrentStatePart(content=..., source=OperatorSource())` for text your application wrote itself, or another source for text from elsewhere. It runs as the
+`restate` durable operation of the stable default `id='reset_compaction'`, so a replay reuses the
+recorded result. An exception it raises fails the request, as any hook error does; as a `TieredCompaction` tier, when `TieredCompaction` runs on its own trigger, one of its `skip_on` errors skips the tier instead, and as a `FallbackCompaction` entry one of its `fallback_on` errors moves on to the next entry.
+
+Each notice records its number, and the next reset counts on from the highest number in the history,
+so the count continues in a run resumed from saved history, such as a
+[`StepPersistence`](../step_persistence/) snapshot. The work log records the same number in each
+entry's `context`. `result.conversation` holds the cleared messages too, so a run continued from it resets again on its first request, as the other strategies compact it again; pass `result.all_messages()` to carry the reset history and its cached prefix instead. The count starts over at `1` when no notice is in the history the run gets, such as a `ConversationStore.load(limit=...)` window that leaves it out, or history a UI
+client sends back, which carries no capability parts.
+
+**Triggers.** It takes the [triggers](#triggers) of `SlidingWindowCompaction`: `max_messages`,
+`max_tokens`, or `max_fraction` with `context_window` and `fallback_context_window`. Like
+`SlidingWindowCompaction`, it needs a trigger when it's registered on an agent, and a run raises a
+`UserError` at its start without one. As a strategy, in `TieredCompaction`, `FallbackCompaction`,
+`CompactOnRequest` or `compact_now`, it needs none: their calls to its `compact` reset whenever the history is longer than the kept tail.
+
+**Repeats.** After a reset it doesn't reset again until the model has added a response beyond what
+the reset kept. If the kept history alone is over the trigger, though, it resets after every new
+response. The kept user turns share one request, so they don't add to a `max_messages` count, but
+their text adds to a token trigger with every turn
+([#14959](https://github.com/pydantic/pydantic-ai/issues/14959)). Set the trigger well above what `keep_messages` keeps, and add
+[`ToolOutputLimits`](../tool_output_limits/), which reduces a large result when the tool returns it,
+so one oversized tool result in the tail doesn't keep the history over the trigger. `ToolOutputLimits` leaves the work log's own results alone, and a `read_work_log` page can reach 50,000 characters, so keep the trigger above that too.
+
+**With other capabilities.**
+
+- Don't combine it with `SlidingWindowCompaction` or `SummarizingCompaction`, on the agent or as a tier. The notice's request holds no user turn, so `SlidingWindowCompaction` drops the notice and `SummarizingCompaction` summarizes it. `RelevanceCompaction` keeps it, since it keeps every request before the first response as it was. In `TieredCompaction`, put
+  it last, after passes that blank content in place such as `ClearToolResults`, so it runs only when
+  they didn't free enough.
+- It orders itself ahead of [`Planning`](../planning/), so after a reset Planning records the
+  current plan again in the same request.
+- `CompactOnRequest` orders itself after it, and stands down for a request it already reset.
+- Used as a strategy (a tier, a fallback entry, `CompactOnRequest`'s strategy or `compact_now`), its
+  `WorkLog` check doesn't run. The `WorkLog` must still be on the agent, or the log stays empty.
+- A reset moves the cached prefix like any rewrite, so
+  [`WarnOnCacheBusts`](../warn_on_cache_busts/) can warn on the request after it.
+
+It holds a `WorkLog` instance and callables, so it can't be loaded from an
+[agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/): `get_serialization_name()`
+returns `None`. Build it in Python.
 
 ## `SlidingWindowCompaction` and `ClearToolResults` options
 
@@ -709,8 +835,7 @@ agent = Agent(
 
 `TieredCompaction` calls each tier's `compact` directly, re-measuring after each and stopping once
 under `target_tokens`, so a tier needs no `max_*` trigger of its own. Registered directly on an
-agent without a trigger, `ClearToolResults`, `SlidingWindowCompaction` and `SummarizingCompaction`
-raise `UserError`. Any object with `async def compact(messages, ctx) -> list[ModelMessage]` (the
+agent without a trigger, `ClearToolResults`, `SlidingWindowCompaction`, `SummarizingCompaction` and `ResetCompaction` raise `UserError`. Any object with `async def compact(messages, ctx) -> list[ModelMessage]` (the
 `CompactionStrategy` protocol) can be a tier.
 
 Each tier keeps some messages as they are: its `keep_tokens` or `keep_messages` tail, which holds
@@ -726,7 +851,7 @@ on its [span](#tracing) when the history changes. If no tier changes the history
 emitted; the warning still reports the estimate and target. Pass `preserve_first_user_message=False`
 to a tier that may drop or summarize the first user message.
 
-On its own trigger, `TieredCompaction` skips a tier that raises one of its `skip_on` exceptions (by default `ModelAPIError`, `FallbackExceptionGroup` and `UnexpectedModelBehavior`, such as a summarizer whose provider is down or that exhausted its retries; unlike `FallbackCompaction`'s `fallback_on`, this includes `UnexpectedModelBehavior`, because the next tier can still shrink the history without that model) and moves on to the next tier. The skipped tier's receipts are discarded, a warning is logged, and a `compact_messages` span records the tier as `compaction.strategy`, with `compaction.skipped='tier_failed'` and `error.type`. Other exceptions, such as programming errors and `UsageLimitExceeded`, propagate, as does every exception on a direct `compact()` call, so a `FallbackCompaction` around it still falls back. Pass `skip_on=()` to propagate every tier failure.
+On its own trigger, `TieredCompaction` skips a tier that raises one of its `skip_on` exceptions (by default `ModelAPIError`, `FallbackExceptionGroup` and `UnexpectedModelBehavior`, such as a summarizer whose provider is down or that exhausted its retries, the same selection as `FallbackCompaction`'s `fallback_on`) and moves on to the next tier. The skipped tier's receipts are discarded, a warning is logged, and a `compact_messages` span records the tier as `compaction.strategy`, with `compaction.skipped='tier_failed'` and `error.type`. Other exceptions, such as programming errors and `UsageLimitExceeded`, propagate, as does every exception on a direct `compact()` call, so a `FallbackCompaction` around it still falls back. Pass `skip_on=()` to propagate every tier failure.
 
 ## Cache tradeoff (read before using `ClearToolResults`)
 
@@ -734,6 +859,12 @@ Clearing, deduplicating, clamping, and summarizing rewrite message content, inva
 provider's prompt cache from the edit onward, so the next request pays a cache write.
 `ClearToolResults`' `min_clear_tokens` skips a clear that reclaims too little to be worth it. For
 `ClampOversizedMessages` the bust is unavoidable: the alternative is a failed request.
+
+`ResetCompaction` keeps the messages up to and including the first user request as they were, so the
+cached prefix stays valid through them, and rewrites what follows, which after a reset is short.
+Between resets the history only grows, so each request extends the previous one's prefix. Where
+`ClearToolResults` rewrites the prefix from the oldest result it clears on every clear, a reset
+rewrites it once, and the model reads back from the work log only what it still needs.
 
 ## Model inheritance
 
@@ -744,9 +875,10 @@ It must write text: if the agent runs one that can't, such as TypeSafe's Jev dec
 An empty or whitespace-only summary is retried within the summary run's output retries; exhausting
 them raises `UnexpectedModelBehavior` instead of writing an empty summary. Retries count against the
 nested run's [usage limits](#usage-accounting), raising `UsageLimitExceeded` if that budget runs out
-first. To fall back on either failure, set `FallbackCompaction`'s
-`fallback_on=(UnexpectedModelBehavior, UsageLimitExceeded)`, preferably with a fallback that makes
-no model requests. This does not increase the parent run's limits.
+first. On its own trigger, such a failure is [skipped](#a-summary-that-fails). To fall back when the
+summary run exhausts its usage limits, add `UsageLimitExceeded` to `FallbackCompaction`'s
+`fallback_on`, preferably with a fallback that makes no model requests. This does not increase the
+parent run's limits.
 
 `model_settings` merges over the summary model's defaults without mutating the model or the
 dictionary. `summarization_capabilities` attaches capabilities to the summary agent; the outer
@@ -849,6 +981,55 @@ See the [token-retention
 guide](https://pydantic.dev/docs/ai/harness/compaction/#token-retention-after-automatic-compaction)
 for the automatic-compaction example, tokenizer accounting, and fallback/budget guidance.
 
+## A history larger than the summarizer's window
+
+When the summary request wouldn't fit the summarizer model's context window with room left for the
+summary, the history is summarized in chunks, oldest first. Chunks end on message boundaries, each
+tool call kept with its returns, and each next request updates the summary so far as an incremental
+compaction does, until the rest fits in one request. No message is left out; a history that fits is
+still one request.
+
+- The window is the summarizer model's own `context_window` (its profile's, else the pricing
+  registry's). When neither knows it, the request goes out whole.
+- The room left for the summary is the summarizer's `max_tokens` model setting, else a quarter of
+  the window, at most 8,192 tokens.
+- Requests are measured with the `tokenizer`, or the text estimate, as the triggers are.
+- A message (or a tool call with its returns) too large for a request alone has its tool output and
+  harness data cut further, with the truncation marker, until it fits. It is never dropped.
+- When the prompt template, `instructions` and summary so far don't fit on their own, the request
+  goes out whole, for the provider to decide.
+- A summary is written in at most 32 requests. A history that needs more fails with
+  `ModelContextWindowExceededError`, as an overflowing request does: before any request when its
+  estimated size already needs more, and otherwise once the rest can't fit the requests left. On
+  the capability's own trigger, that's a [summary that fails](#a-summary-that-fails) like any
+  other: the history is left unchanged, the span records `compaction.skipped='summary_failed'` with
+  `error.type` `ModelContextWindowExceededError`, and the trigger tries again on the next request.
+  A direct `compact()` or `compact_now()`, or a `TieredCompaction` tier, raises it, and
+  `FallbackCompaction` falls back on it by default. Summarize such histories with a model with a
+  larger window.
+
+Each chunk is a summary request of the run, and the `compact_messages` span records how many there
+were as `compaction.summary_calls`. A `RelevanceCompaction` summarizer fits its request the same way.
+
+## A summary that fails
+
+On its own trigger, `SummarizingCompaction` treats a summary that fails with
+`UnexpectedModelBehavior` (exhausted retries, an empty or truncated summary), `ModelAPIError` or
+`FallbackExceptionGroup` as a skipped attempt, not a failed run: the history and its receipts are
+left as they were, and a `compact_messages` span records `compaction.skipped='summary_failed'` and
+`error.type`. `UsageLimitExceeded` and programming errors such as `UserError` still propagate. The
+summary call's usage still counts, and while the trigger stays exceeded, each next request tries
+again. A direct `compact()` or `compact_now()` on a `SummarizingCompaction`, or a `TieredCompaction`
+tier, raises the error; a `FallbackCompaction` follows its `fallback_on`, which by default includes
+`UnexpectedModelBehavior`, and re-raises the last error if every strategy fails.
+
+Under Temporal, a failed summary currently arrives as `ActivityError` wrapping an
+`ApplicationError`, so it still propagates
+([#12291](https://github.com/pydantic/pydantic-ai/issues/12291)). Under AWS Lambda and Azure
+Durable Task, it reaches the run as the engine's own error type too, so it propagates rather than
+being skipped ([#13318](https://github.com/pydantic/pydantic-ai/issues/13318)). DBOS and Prefect
+re-raise it with its type, so the attempt is skipped there.
+
 ## A summary that isn't smaller
 
 System prompts, the first user turn, the recent tail, pinned parts and receipts are kept, so with a
@@ -925,11 +1106,13 @@ cardinality low:
 | `compaction.tokens_after` | int | Estimated token count after compaction |
 | `compaction.model_requested` | bool | `true` when the model asked through `CompactOnRequest` or `PruneToolResults`; absent otherwise |
 | `compaction.background` | str | Only with `background_start`: `used`, `stale`, or `failed`, what became of the background result |
-| `compaction.skipped` | str | `tier_failed` when a `TieredCompaction` tier raised and was skipped, or `not_smaller` when an automatic summary was discarded for not being smaller; with `not_smaller`, the `*_after` attributes describe the discarded result. Absent otherwise |
-| `error.type` | str | With `compaction.skipped='tier_failed'`: the exception's fully qualified class name |
+| `compaction.skipped` | str | `summary_failed` when an automatic summary failed, `tier_failed` when a `TieredCompaction` tier raised and was skipped, or `not_smaller` when an automatic summary was discarded for not being smaller; with `not_smaller`, the `*_after` attributes describe the discarded result. Absent otherwise |
+| `error.type` | str | With `compaction.skipped='summary_failed'` or `'tier_failed'`: the exception's fully qualified class name |
+| `compaction.summary_calls` | int | When the summarized history was split into chunks to fit the summarizer's window: the number of summary requests. Absent when one request was enough |
 | `compaction.target_unreached` | bool | `TieredCompaction` only: `true` when every tier ran and the history is still estimated above the target. Absent otherwise |
 | `compaction.target_tokens` | int | With `compaction.target_unreached`: the resolved target |
 | `compaction.estimate` | int | With `compaction.target_unreached`: the estimate the stop decision used, anchored on provider-reported usage when there is any |
+| `compaction.reset.number` | int | `ResetCompaction` only: the reset's number in the conversation, this one included. Set when the reset ran, including when its `restate` then raised and `TieredCompaction` skipped the tier |
 
 Only `gen_ai.conversation.compacted` comes from the OpenTelemetry GenAI semantic convention; the
 rest are harness-specific. Token counts use the strategy's `tokenizer`, else the text estimate
@@ -973,6 +1156,16 @@ SlidingWindowCompaction(max_messages=80, keep_messages=40, receipts=True)
   `SlidingWindowCompaction`'s says the dropped context is gone. `ClearToolResults`,
   `DeduplicateFileReads`, and `ClampOversizedMessages` blank in place, keep every message, and cross
   no boundary, so they emit none.
+- **Voice.** Each receipt is a `CompactionReceiptPart`, a capability part in the application's voice
+  that stays with the compacted history: the model sees it where the compaction cut, as a
+  mid-conversation system message, or as a `<system>` block on a model without one, never as the
+  user's words, so it doesn't start a user turn. Its text is only the strategy's own wording with
+  counts, the `by` attribution and the handle filled in. Find receipts in history by this type.
+  Earlier versions wrote receipts as user prompts; one in a saved history is still recognized, by
+  its metadata, never its text, and replaced at the next compaction, which already moves the cached
+  prefix.
+- **Client-held history.** A UI adapter in its default `manage_system_prompt='server'` mode leaves
+  capability parts out of the dump, so history the client sends back has no receipts.
 - **Receipt slot.** `SlidingWindowCompaction` counts its receipt toward `keep_messages`
   (`keep_messages=40` keeps the receipt and 39 messages), but the receipt never takes the last slot:
   `keep_messages=1` keeps the receipt and the newest message.
@@ -1025,7 +1218,7 @@ load from code (`RunContext.load_capability`) leaves. Removing that record would
 capability (its tools leave the request and its instructions stop) while the summary may still say
 it's loaded.
 
-So when `SummarizingCompaction`, `SlidingWindowCompaction` or `RelevanceCompaction` removes a load,
+So when `SummarizingCompaction`, `SlidingWindowCompaction`, `RelevanceCompaction` or `ResetCompaction` removes a load,
 it records it again the way a load from code is recorded, right after the summary (or before the
 kept messages when there's none): a `CapabilityLoadDeltaPart` naming the capability, then the
 `ToolAvailabilityDeltaPart` revealing its tools, if any. This is a framework record of what's
@@ -1050,8 +1243,8 @@ load records, so loads survive them. Provider-native compaction (`OpenAICompacti
 
 A tool found through tool search stays discovered while its discovery record is in the history after
 the latest compaction: the model's `search_tools` exchange, the provider's native search result, or
-a `ToolReturn.tools` reveal. When `SummarizingCompaction`, `SlidingWindowCompaction` or
-`RelevanceCompaction` removes that record, it re-records the discovery as a
+a `ToolReturn.tools` reveal. When `SummarizingCompaction`, `SlidingWindowCompaction`,
+`RelevanceCompaction` or `ResetCompaction` removes that record, it re-records the discovery as a
 `ToolAvailabilityDeltaPart` naming the tools, where it records capability loads. This is a framework
 record of what the model was shown, not a search it never made, so a provider's native search result
 is kept the same way as a local one. The tools stay in the request and the model can call them

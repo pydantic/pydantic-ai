@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install tools that the agent needs inside the AWF sandbox.
+# Expose tools that the agent needs inside the AWF sandbox.
 #
 # Runs in `pre-agent-steps` (on the runner, open network, after checkout)
 # before AWF starts the firewalled container. Tools are exposed via:
@@ -16,15 +16,14 @@ toolcache_bin="/opt/hostedtoolcache/gh-aw-tools/current/x64/bin"
 sudo mkdir -p "$toolcache_bin"
 
 # --- ripgrep ---
-# The agent's native Grep tool wraps `rg` for fast code search.
-echo "[install-sandbox-tools] Installing ripgrep..."
-uv tool install ripgrep --force --quiet
-rg_path="$(uv tool dir --bin)/rg"
+# The agent's native Grep tool wraps `rg` for fast code search. The `ripgrep` wheel in
+# `.github/workflows/shared/engine-zai-requirements.txt` installs the binary to the user scripts directory.
+rg_path="$HOME/.local/bin/rg"
 if [ -x "$rg_path" ]; then
   sudo ln -sf "$rg_path" "$toolcache_bin/rg"
   echo "[install-sandbox-tools] rg -> $toolcache_bin/rg"
 else
-  echo "::warning::ripgrep install succeeded but rg binary not found at $rg_path"
+  echo "::warning::rg binary not found at $rg_path"
 fi
 
 # --- uv ---

@@ -30,6 +30,7 @@ from ...messages import (
     UploadedFileProviderName,
     VideoUrl,
 )
+from .._utils import custom_file_identifier
 
 if TYPE_CHECKING:
     from ag_ui.core import FileSource
@@ -65,12 +66,13 @@ _CONTENT_TYPE_MAP: dict[type[AGUIContentTypes], type[PydanticAIUrlType]] = {
     DocumentInputContent: DocumentUrl,
 }
 
-# `vendor_metadata` and (for URL types) `force_download` are carried under dedicated keys inside
-# the input content's generic `metadata` field, mirroring the `vendor_metadata` key the
+# `vendor_metadata`, a custom `identifier` and (for URL types) `force_download` are carried under
+# dedicated keys inside the input content's generic `metadata` field, mirroring the keys the
 # `UploadedFile` round-trip already uses, so we only ever read back our own values and ignore
 # unrelated client metadata.
 _VENDOR_METADATA_KEY = 'vendor_metadata'
 _FORCE_DOWNLOAD_KEY = 'force_download'
+_IDENTIFIER_KEY = 'identifier'
 
 
 def dump_metadata(
@@ -81,6 +83,8 @@ def dump_metadata(
         metadata[_VENDOR_METADATA_KEY] = item.vendor_metadata
     if isinstance(item, PydanticAIUrlType) and item.force_download is not False:
         metadata[_FORCE_DOWNLOAD_KEY] = item.force_download
+    if (identifier := custom_file_identifier(item)) is not None:
+        metadata[_IDENTIFIER_KEY] = identifier
     return metadata or None
 
 
@@ -126,18 +130,30 @@ def multimodal_input_to_content(
     metadata = part.metadata
     vendor_metadata: dict[str, Any] | None = None
     force_download: ForceDownloadMode = False
+    identifier: str | None = None
     if is_str_dict(metadata):
         vendor_metadata = metadata.get(_VENDOR_METADATA_KEY)
         force_download = metadata.get(_FORCE_DOWNLOAD_KEY, False)
+        # Anything but a non-empty string counts as no identifier, so the computed one applies.
+        restored_identifier = metadata.get(_IDENTIFIER_KEY)
+        identifier = restored_identifier if isinstance(restored_identifier, str) and restored_identifier else None
     if isinstance(source, InputContentUrlSource):
         return _CONTENT_TYPE_MAP[type(part)](
             url=source.value,
             media_type=source.mime_type or None,
             force_download=force_download,
             vendor_metadata=vendor_metadata,
+            identifier=identifier,
         )
     if isinstance(source, InputContentDataSource):
-        return BinaryContent(data=b64decode(source.value), media_type=source.mime_type, vendor_metadata=vendor_metadata)
+        return BinaryContent.narrow_type(
+            BinaryContent(
+                data=b64decode(source.value),
+                media_type=source.mime_type,
+                vendor_metadata=vendor_metadata,
+                identifier=identifier,
+            )
+        )
     assert isinstance(source, FileSource)  # url, data and file are the only sources the SDK accepts
     provider_name = _UPLOADED_FILE_PROVIDERS.get(source.provider) if source.provider is not None else None
     if provider_name is None:

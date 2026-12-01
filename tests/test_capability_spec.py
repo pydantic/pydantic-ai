@@ -15,7 +15,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, Self, TypeVar, cast
+from typing import Any, Self, TypeVar, cast, get_args
 from unittest.mock import AsyncMock, patch
 
 import httpx2
@@ -47,6 +47,7 @@ from pydantic_ai.capabilities import (
     Instrumentation,
     LocalWorkspace,
     ModelFallback,
+    NativeCompaction,
     NativeTool,
     PrefixTools,
     RaiseContentFilterError,
@@ -97,7 +98,7 @@ from .capability_models import (
     noop_greet as _noop_greet,
     registered_capability_context as _registered_capability_context,
 )
-from .conftest import IsStr, iter_message_parts, remove_schema_descriptions, try_import
+from .conftest import iter_message_parts, remove_schema_descriptions, try_import
 
 _SEARCH_TOOLS_NAME = ToolSearch.function_tool_name
 
@@ -158,6 +159,7 @@ def test_capability_types() -> None:
             'LocalWorkspace': LocalWorkspace,
             'MCP': MCP,
             'ModelFallback': ModelFallback,
+            'NativeCompaction': NativeCompaction,
             'PrefixTools': PrefixTools,
             'ReinjectSystemPrompt': ReinjectSystemPrompt,
             'RetryOnModelErrors': RetryOnModelErrors,
@@ -200,7 +202,7 @@ async def test_instrumentation_removes_binary_content_from_nested_lists(
     spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
     tool_span = next(span for span in spans if span['name'] == 'execute_tool image_list')
     assert tool_span['attributes']['gen_ai.tool.call.result'] == snapshot(
-        [{'media_type': 'image/png', 'vendor_metadata': None, 'kind': 'binary', 'identifier': IsStr()}]
+        [{'type': 'blob', 'mime_type': 'image/png', 'modality': 'image'}]
     )
 
 
@@ -900,6 +902,7 @@ def test_agent_from_spec_model_with_custom_provider(monkeypatch: pytest.MonkeyPa
 def test_agent_from_spec_model_with_provider_errors(
     monkeypatch: pytest.MonkeyPatch, model_spec: dict[str, Any], message: str
 ) -> None:
+    # Unit (not VCR): every case fails while the model is built, before any request.
     monkeypatch.setenv('MY_UNSET_API_KEY', '')
 
     with pytest.raises(UserError, match=re.escape(message)):
@@ -922,6 +925,7 @@ def test_agent_from_spec_model_with_provider_for_another_model_class() -> None:
 
 
 def test_agent_from_spec_model_with_unknown_provider() -> None:
+    # Unit (not VCR): the provider name is rejected while the spec is loaded.
     with pytest.raises(UserError) as exc_info:
         Agent.from_spec(_model_spec('MyGateway'))
 
@@ -943,16 +947,17 @@ def test_agent_from_spec_model_with_codex_provider(monkeypatch: pytest.MonkeyPat
 @pytest.mark.parametrize(
     'provider_class, message',
     [
-        (TestModel, 'All custom provider classes must be subclasses of Provider'),
+        (lambda: TestModel, 'All custom provider classes must be subclasses of Provider'),
         (
-            KebabNamedProvider,
+            # Looked up when the test runs: the class only exists when `openai` is installed.
+            lambda: KebabNamedProvider,
             "Custom provider class KebabNamedProvider has the name 'azure', which is a provider name.",
         ),
     ],
 )
-def test_custom_provider_types_validation(provider_class: type[Any], message: str) -> None:
+def test_custom_provider_types_validation(provider_class: Callable[[], type[Any]], message: str) -> None:
     with pytest.raises(ValueError, match=re.escape(message)):
-        Agent.from_spec(_model_spec('Azure'), custom_provider_types=[provider_class])
+        Agent.from_spec(_model_spec('Azure'), custom_provider_types=[provider_class()])
 
 
 def test_agent_from_spec_model_override_skips_model_spec(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -969,6 +974,7 @@ def test_agent_from_spec_model_override_skips_model_spec(monkeypatch: pytest.Mon
 @pytest.mark.parametrize('via', ['run', 'override'])
 async def test_run_time_spec_model_with_provider(via: str) -> None:
     """A model spec in a run-time spec is built too."""
+    # Unit (not VCR): the run is entered but never steps, so the model is built and checked without a request.
     agent = Agent('test')
     spec = _model_spec({'OpenAICompatible': _GATEWAY_PROVIDER})
 
@@ -1043,6 +1049,7 @@ model:
     ],
 )
 def test_to_file_roundtrip_model_spec(tmp_path: Path, fmt: str, expected: str) -> None:
+    # Unit (not VCR): a spec written to a file and read back, with no model built.
     spec = AgentSpec.model_validate(
         _model_spec({'OpenAICompatible': {**_GATEWAY_PROVIDER, 'api_key': {'env': 'MY_GATEWAY_API_KEY'}}})
     )
@@ -1116,6 +1123,18 @@ def test_model_spec_json_schema() -> None:
         }
     )
     assert {'OpenAI', 'openai', 'Azure', 'azure', 'OpenAICodex'} <= names_without_arguments
+    # Every name a spec takes is in the schema, for each provider whose optional dependencies are installed.
+    from pydantic_ai.providers.gateway import UpstreamProvider
+
+    upstreams = [value for literal in get_args(UpstreamProvider) for value in get_args(literal)]
+    expected_names = {f'gateway/{upstream}' for upstream in upstreams}
+    for name, class_key in _PROVIDER_CLASS_KEYS.items():
+        try:
+            _builtin_provider_class(name)
+        except ImportError:  # pragma: no cover
+            continue
+        expected_names |= {name, class_key}
+    assert expected_names - (names_without_arguments | names_with_arguments.keys()) == set()
     assert 'OpenAICompatible' not in names_without_arguments
     assert 'MyGateway' not in names_without_arguments
     assert remove_schema_descriptions(
@@ -1166,6 +1185,7 @@ def test_model_spec_json_schema() -> None:
     )
 
 
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
 def test_spec_provider_names() -> None:
     """Each provider name a spec takes resolves to the built-in class with its class-style name, and covers every provider."""
     # Unit (not VCR): this guards the provider-name table against drift from `infer_provider_class`.
@@ -1193,14 +1213,38 @@ def test_spec_provider_names() -> None:
         all_classes.update(
             cls for cls in provider_classes if cls.__module__ == module.__name__ and not inspect.isabstract(cls)
         )
-    assert sorted(cls.__name__ for cls in all_classes - resolved) == snapshot(
-        ['GitHubProvider', 'OpenAIChatGPTProvider', 'OpenAIDecisionsProvider']
-    )
+    # Left out on purpose: a provider a spec can't configure, a deprecated one, and the embedding and voice providers.
+    # Those whose optional dependencies aren't installed aren't found at all.
+    left_out = {cls.__name__ for cls in all_classes - resolved}
+    assert left_out <= {
+        'ElevenLabsProvider',
+        'GitHubProvider',
+        'OpenAIChatGPTProvider',
+        'OpenAIDecisionsProvider',
+        'SentenceTransformersProvider',
+        'VoyageAIProvider',
+    }
+    assert {'GitHubProvider', 'OpenAIChatGPTProvider', 'OpenAIDecisionsProvider'} <= left_out
 
 
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
 def test_provider_takes_secret_str() -> None:
     assert OpenAIProvider(api_key=SecretStr('openai-key')).client.api_key == 'openai-key'
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+def test_credential_not_typed_secret_str_is_still_env_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An `api_key` is a credential whatever its type, so a spec can only take it from an environment variable."""
+    # Unit (not VCR): building the model from a spec sends no request.
+    monkeypatch.setenv('MY_OTARI_KEY', 'otari-key')
+    otari = _builtin_provider_class('otari')
+    assert 'SecretStr' not in str(otari.__init__.__annotations__.get('api_key'))
+    agent = Agent.from_spec(_model_spec({'Otari': {'api_key': {'env': 'MY_OTARI_KEY'}}}, 'otari:some-model'))
+    provider = agent.model._provider  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
+    assert provider.client.api_key == 'otari-key'  # pyright: ignore[reportUnknownMemberType]
+
+    with pytest.raises(UserError, match='is a secret, so a spec can only reference an environment variable'):
+        Agent.from_spec(_model_spec({'Otari': {'api_key': 'inline-key'}}, 'otari:some-model'))
 
 
 def test_provider_client_types_unknown() -> None:
@@ -1944,6 +1988,7 @@ def test_model_json_schema_with_capabilities():
                             ],
                             'title': 'Thinking',
                         },
+                        'thinking_summary': {'title': 'Thinking Summary', 'type': 'boolean'},
                         'citations': {'title': 'Citations', 'type': 'boolean'},
                         'cache': {
                             'anyOf': [
@@ -2526,6 +2571,13 @@ def test_model_json_schema_with_capabilities():
                     'title': 'spec_ModelFallback',
                     'type': 'object',
                 },
+                'spec_NativeCompaction': {
+                    'additionalProperties': False,
+                    'properties': {'NativeCompaction': {'$ref': '#/$defs/spec_params_NativeCompaction'}},
+                    'required': ['NativeCompaction'],
+                    'title': 'spec_NativeCompaction',
+                    'type': 'object',
+                },
                 'spec_ImageGeneration': {
                     'additionalProperties': False,
                     'properties': {'ImageGeneration': {'$ref': '#/$defs/spec_params_ImageGeneration'}},
@@ -2749,6 +2801,7 @@ def test_model_json_schema_with_capabilities():
                             ],
                             'title': 'Effort',
                         },
+                        'summary': {'anyOf': [{'type': 'boolean'}, {'type': 'null'}], 'title': 'Summary'},
                     },
                     'title': 'spec_params_Thinking',
                     'type': 'object',
@@ -2784,11 +2837,14 @@ def test_model_json_schema_with_capabilities():
                                         'ModelContextWindowExceededError',
                                         'ModelAuthenticationError',
                                         'ModelNotFoundError',
+                                        'ModelSchemaTooComplexError',
+                                        'ModelFeatureUnsupportedError',
                                         'ModelRequestTimeout',
                                         'ModelEmptyResponseError',
                                         'ModelInvalidResponseError',
                                         'ContentFilterError',
                                         'OutputTokenLimitExceeded',
+                                        'UnsupportedSettingWarning',
                                     ],
                                     'type': 'string',
                                 },
@@ -2808,11 +2864,14 @@ def test_model_json_schema_with_capabilities():
                                             'ModelContextWindowExceededError',
                                             'ModelAuthenticationError',
                                             'ModelNotFoundError',
+                                            'ModelSchemaTooComplexError',
+                                            'ModelFeatureUnsupportedError',
                                             'ModelRequestTimeout',
                                             'ModelEmptyResponseError',
                                             'ModelInvalidResponseError',
                                             'ContentFilterError',
                                             'OutputTokenLimitExceeded',
+                                            'UnsupportedSettingWarning',
                                         ],
                                         'type': 'string',
                                     },
@@ -2825,6 +2884,17 @@ def test_model_json_schema_with_capabilities():
                     },
                     'required': ['models'],
                     'title': 'spec_params_ModelFallback',
+                    'type': 'object',
+                },
+                'spec_params_NativeCompaction': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
+                        'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
+                        'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
+                        'focus_as_system_prompt': {'title': 'Focus As System Prompt', 'type': 'boolean'},
+                    },
+                    'title': 'spec_params_NativeCompaction',
                     'type': 'object',
                 },
                 'spec_params_ImageGeneration': {
@@ -3025,6 +3095,8 @@ def test_model_json_schema_with_capabilities():
                                         'ModelContextWindowExceededError',
                                         'ModelAuthenticationError',
                                         'ModelNotFoundError',
+                                        'ModelSchemaTooComplexError',
+                                        'ModelFeatureUnsupportedError',
                                         'ModelRequestTimeout',
                                         'ModelEmptyResponseError',
                                         'ModelInvalidResponseError',
@@ -3049,6 +3121,8 @@ def test_model_json_schema_with_capabilities():
                                             'ModelContextWindowExceededError',
                                             'ModelAuthenticationError',
                                             'ModelNotFoundError',
+                                            'ModelSchemaTooComplexError',
+                                            'ModelFeatureUnsupportedError',
                                             'ModelRequestTimeout',
                                             'ModelEmptyResponseError',
                                             'ModelInvalidResponseError',
@@ -3099,6 +3173,8 @@ def test_model_json_schema_with_capabilities():
                                 {'$ref': '#/$defs/spec_MCP'},
                                 {'$ref': '#/$defs/short_spec_ModelFallback'},
                                 {'$ref': '#/$defs/spec_ModelFallback'},
+                                {'const': 'NativeCompaction', 'type': 'string'},
+                                {'$ref': '#/$defs/spec_NativeCompaction'},
                                 {'$ref': '#/$defs/spec_PrefixTools'},
                                 {'const': 'ReinjectSystemPrompt', 'type': 'string'},
                                 {'$ref': '#/$defs/spec_ReinjectSystemPrompt'},
@@ -3384,6 +3460,8 @@ def test_model_json_schema_with_capabilities():
                             {'$ref': '#/$defs/spec_MCP'},
                             {'$ref': '#/$defs/short_spec_ModelFallback'},
                             {'$ref': '#/$defs/spec_ModelFallback'},
+                            {'const': 'NativeCompaction', 'type': 'string'},
+                            {'$ref': '#/$defs/spec_NativeCompaction'},
                             {'$ref': '#/$defs/spec_PrefixTools'},
                             {'const': 'ReinjectSystemPrompt', 'type': 'string'},
                             {'$ref': '#/$defs/spec_ReinjectSystemPrompt'},
@@ -3912,7 +3990,7 @@ def test_from_file_without_model(tmp_path: Path):
 
 class TestRunWithSpecAdditional:
     async def test_run_with_spec_and_run_instructions_merged(self):
-        """When run() passes both instructions and spec instructions, they merge."""
+        """When run() passes both instructions and spec instructions, they merge, the run's first."""
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             instructions = next(
@@ -3927,8 +4005,7 @@ class TestRunWithSpecAdditional:
             spec={'instructions': 'spec instructions'},
             instructions='run instructions',
         )
-        assert 'run instructions' in result.output
-        assert 'spec instructions' in result.output
+        assert result.output == 'instructions: run instructions\n\nspec instructions'
 
     async def test_run_with_spec_metadata_only(self):
         """Spec metadata is used when run() doesn't pass metadata."""
@@ -3989,7 +4066,7 @@ class TestRunWithSpecAdditional:
 
 class TestOverrideWithSpecAdditional:
     async def test_override_with_spec_name(self):
-        """Override with spec providing agent name."""
+        """Override with spec providing agent name; an explicit `name=` wins over the spec's."""
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             return make_text_response('ok')
@@ -4002,16 +4079,26 @@ class TestOverrideWithSpecAdditional:
         assert result.output == 'ok'
         assert agent.name == 'original'
 
+        with agent.override(spec={'name': 'spec-name'}, name='explicit-name'):
+            assert agent.name == 'explicit-name'
+
     async def test_override_with_spec_model(self):
-        """Override with spec providing model."""
+        """Override with spec providing model; an explicit `model=` wins over the spec's."""
         agent = Agent('test', name='test-agent')
 
         with agent.override(spec={'model': 'test'}):
             result = await agent.run('hello')
         assert result.output == 'success (no tool calls)'
 
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return make_text_response('from explicit model')
+
+        with agent.override(spec={'model': 'test'}, model=FunctionModel(model_fn)):
+            result = await agent.run('hello')
+        assert result.output == 'from explicit model'
+
     async def test_override_with_spec_model_settings(self):
-        """Override with spec providing model_settings."""
+        """Override with spec providing model_settings; an explicit `model_settings=` wins over the spec's."""
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             max_tokens = info.model_settings.get('max_tokens') if info.model_settings else None
@@ -4023,8 +4110,12 @@ class TestOverrideWithSpecAdditional:
             result = await agent.run('hello')
         assert 'max_tokens=42' in result.output
 
+        with agent.override(spec={'model_settings': {'max_tokens': 42}}, model_settings={'max_tokens': 7}):
+            result = await agent.run('hello')
+        assert 'max_tokens=7' in result.output
+
     async def test_override_with_spec_metadata(self):
-        """Override with spec providing metadata."""
+        """Override with spec providing metadata; an explicit `metadata=` wins over the spec's."""
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             return make_text_response('ok')
@@ -4034,6 +4125,10 @@ class TestOverrideWithSpecAdditional:
         with agent.override(spec={'metadata': {'env': 'test'}}):
             result = await agent.run('hello')
         assert result.metadata == {'env': 'test'}
+
+        with agent.override(spec={'metadata': {'env': 'test'}}, metadata={'env': 'explicit'}):
+            result = await agent.run('hello')
+        assert result.metadata == {'env': 'explicit'}
 
 
 # --- Capability construction tests ---

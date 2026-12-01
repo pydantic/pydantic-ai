@@ -29,7 +29,13 @@ from pydantic_core.core_schema import SerializationInfo, SerializerFunctionWrapH
 from typing_extensions import TypedDict
 
 from pydantic_ai._agent_graph import EndStrategy
-from pydantic_ai._spec import CapabilitySpec, ProviderSpec, build_registry, build_schema_types
+from pydantic_ai._spec import (
+    CapabilitySpec,
+    ProviderSpec,
+    build_registry,
+    build_schema_types,
+    has_generated_dataclass_init,
+)
 from pydantic_ai._utils import get_function_type_hints, is_str_dict
 from pydantic_ai.agent.abstract import AgentRetries
 from pydantic_ai.exceptions import UserError
@@ -401,23 +407,50 @@ def load_capability_from_nested_spec(spec: CapabilitySpec | dict[str, Any] | str
 
 def _build_capability_schema_types(registry: Mapping[str, type[Any]]) -> list[Any]:
     """Build a list of schema types for capabilities from a registry."""
+    return build_schema_types(registry, get_schema_target=_capability_schema_target)
 
-    def _get_schema_target(cls: type[Any]) -> Any:
-        # When from_spec is not overridden, it delegates to cls(*args, **kwargs).
-        # Use __init__ directly so build_schema_types sees the actual parameter types.
-        # Fall back to from_spec if __init__ hints can't be resolved (e.g. TYPE_CHECKING imports).
-        if 'from_spec' not in cls.__dict__:
-            try:
-                get_function_type_hints(cls.__init__)
-                return cls.__init__
-            except (NameError, TypeError, AttributeError):
-                pass
+
+def _capability_schema_target(cls: type[Any]) -> Any:
+    """The callable whose parameters the agent spec schema publishes for `cls`."""
+    if 'from_spec' in cls.__dict__:
         return cls.from_spec
+    # When from_spec is not overridden, it delegates to cls(*args, **kwargs).
+    # Use __init__ directly so build_schema_types sees the actual parameter types.
+    try:
+        get_function_type_hints(cls.__init__)
+        return cls.__init__
+    except (NameError, TypeError, AttributeError):
+        pass
+    # build_schema_types resolves the hints of an `__init__` that `@dataclass` generated one parameter at a time, so a
+    # hint that doesn't resolve (e.g. a TYPE_CHECKING import) leaves only its own parameter unannotated. Any other
+    # `__init__` may take parameters its signature doesn't show. Fall back to from_spec, which publishes only the name,
+    # if a superclass overrides it (perhaps as a `staticmethod`), the `__init__` isn't generated, or the spec forms
+    # can't be built.
+    from pydantic_ai.capabilities.abstract import AbstractCapability
 
-    return build_schema_types(
-        registry,
-        get_schema_target=_get_schema_target,
-    )
+    overridden = getattr(cls.from_spec, '__func__', None) is not AbstractCapability.from_spec.__func__
+    if overridden or not has_generated_dataclass_init(cls):
+        return cls.from_spec
+    # Any exception while building the spec forms keeps the class on from_spec, not only the ones a hint is known to
+    # raise: its name-only entry always builds.
+    try:
+        schema_types = build_schema_types({cls.__name__: cls}, get_schema_target=lambda _: cls.__init__)
+        # The agent spec schema finds its `ModelSettings` and `CapabilitySpec` definitions by name, and a type sharing
+        # one of their names renames both.
+        agent_spec_types = TypeAdapter(
+            tuple[ModelSettings, CapabilitySpec], config=ConfigDict(arbitrary_types_allowed=True)
+        )
+        _, combined = TypeAdapter.json_schemas(
+            [
+                ('agent_spec', 'validation', agent_spec_types),
+                *((index, 'validation', TypeAdapter(schema_type)) for index, schema_type in enumerate(schema_types)),
+            ]
+        )
+    except Exception:
+        return cls.from_spec
+    if schema_types and all(name in combined['$defs'] for name in ('ModelSettings', 'CapabilitySpec')):
+        return cls.__init__
+    return cls.from_spec
 
 
 def _replace_capability_spec_refs(schema: dict[str, Any], cap_items_schema: dict[str, Any]) -> None:
@@ -465,7 +498,6 @@ _PROVIDER_CLASS_KEYS: dict[str, str] = {
     'cohere': 'Cohere',
     'system-one': 'SystemOne',
     'crusoe': 'Crusoe',
-    'elevenlabs': 'ElevenLabs',
     'xai': 'Xai',
     'moonshotai': 'MoonshotAI',
     'meta': 'Meta',
@@ -481,17 +513,16 @@ _PROVIDER_CLASS_KEYS: dict[str, str] = {
     'ovhcloud': 'OVHcloud',
     'alibaba': 'Alibaba',
     'sambanova': 'SambaNova',
-    'sentence-transformers': 'SentenceTransformers',
     'snowflake': 'Snowflake',
     'stav': 'Stav',
     'typesafe': 'TypeSafe',
-    'voyageai': 'VoyageAI',
     'zai': 'Zai',
 }
 """The provider names a spec takes, with the class-style name of the built-in provider class each resolves to.
 
 These are the names `infer_provider` takes, plus `'openai-compatible'`, which only specs take. Left out are
-deprecated providers and `'openai-chatgpt'`, whose provider needs credentials a spec can't hold. Listing the class
+deprecated providers, `'openai-chatgpt'`, whose provider needs credentials a spec can't hold, and the embedding and
+voice providers (`'elevenlabs'`, `'sentence-transformers'`, `'voyageai'`), since a spec's model is a chat model. Listing the class
 names lets a class be imported on its own when a spec names it.
 """
 
@@ -550,12 +581,13 @@ def _load_provider(spec: ProviderSpec, custom_provider_types: Sequence[type[Prov
 
     custom_registry = _get_custom_provider_registry(custom_provider_types)
     target: Callable[..., Provider[Any]]
+    params_target: Callable[..., Any]
     if name in custom_registry:
         target = custom_registry[name].from_spec
-        params = _provider_spec_params(_provider_spec_target(custom_registry[name]))
+        params_target = _provider_spec_target(custom_registry[name])
     elif name.startswith('gateway/'):
         target = functools.partial(_gateway_provider_from_spec, name.removeprefix('gateway/'))
-        params = _provider_spec_params(_gateway_provider_from_spec)
+        params_target = _gateway_provider_from_spec
     else:
         provider_name = name if name in _PROVIDER_CLASS_KEYS else _provider_name_for_class_key(name)
         if provider_name is None:
@@ -566,7 +598,8 @@ def _load_provider(spec: ProviderSpec, custom_provider_types: Sequence[type[Prov
             )
         provider_class = _builtin_provider_class(provider_name)
         target = provider_class.from_spec
-        params = _provider_spec_params(_provider_spec_target(provider_class))
+        params_target = _provider_spec_target(provider_class)
+    params = _provider_spec_params(params_target)
 
     kwargs = {
         param: _resolve_env_var(name, param, value, secret=param in params and _is_secret_type(params[param][0]))
@@ -577,6 +610,12 @@ def _load_provider(spec: ProviderSpec, custom_provider_types: Sequence[type[Prov
         kwargs = TypeAdapter(params_typed_dict).validate_python(kwargs)
     except ValidationError as e:
         raise UserError(f'Invalid arguments for provider {name!r}: {e}') from e
+    # A credential whose parameter doesn't take a `SecretStr` gets the plain value the environment variable holds.
+    plain = _plain_credentials(params_target)
+    kwargs = {
+        param: value.get_secret_value() if param in plain and isinstance(value, SecretStr) else value
+        for param, value in kwargs.items()
+    }
     return target(**kwargs)
 
 
@@ -691,6 +730,20 @@ def _is_secret_type(tp: Any) -> bool:
     return tp is SecretStr or SecretStr in get_args(tp)
 
 
+_CREDENTIAL_PARAMS = frozenset({'api_key'})
+"""Parameters that hold a credential, so a spec may only reference an environment variable for them.
+
+This covers providers whose parameter isn't typed as a `SecretStr`, such as an API key that may also be a callable,
+so an inline key can't slip into a spec, and from there into a file `AgentSpec.to_file` writes.
+"""
+
+
+def _plain_credentials(target: Callable[..., Any]) -> set[str]:
+    """The credential parameters of a provider's spec target that don't take a `SecretStr`."""
+    hints = get_function_type_hints(target)
+    return {name for name in _CREDENTIAL_PARAMS if name in hints and not _is_secret_type(hints[name])}
+
+
 def _has_json_schema(tp: Any) -> bool:
     try:
         TypeAdapter(tp).json_schema()
@@ -711,6 +764,9 @@ def _provider_spec_params(target: Callable[..., Any]) -> dict[str, tuple[Any, bo
         if p.name == 'self' or p.kind in (p.POSITIONAL_ONLY, p.VAR_POSITIONAL, p.VAR_KEYWORD) or p.name not in hints:
             continue
         tp = hints[p.name]
+        if p.name in _CREDENTIAL_PARAMS and not _is_secret_type(tp):
+            # Read from an environment variable like a `SecretStr` parameter; `_load_provider` passes the plain value.
+            tp = SecretStr | None if type(None) in get_args(tp) else SecretStr
         if _is_secret_type(tp) or _has_json_schema(tp):
             params[p.name] = (tp, p.default is p.empty)
     return params

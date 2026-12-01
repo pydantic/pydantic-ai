@@ -13,6 +13,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
 from types import NoneType
 from typing import Any, Literal, cast
 
@@ -20,7 +21,7 @@ import anyio
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from pydantic_ai import RetryFeedbackPart, UsageLimitUnavailableWarning
+from pydantic_ai import ModelResponseOrigin, RetryFeedbackPart, UsageLimitUnavailableWarning
 from pydantic_ai._run_context import RunContext
 from pydantic_ai.agent import Agent, capture_run_messages
 from pydantic_ai.capabilities import (
@@ -48,7 +49,9 @@ from pydantic_ai.messages import (
     FunctionToolCallEvent,
     ModelMessage,
     ModelRequest,
+    ModelRequestAttempt,
     ModelResponse,
+    ModelResponseRejectedEvent,
     PartEndEvent,
     PartStartEvent,
     RetryInfo,
@@ -87,7 +90,7 @@ from .capability_models import (
     tool_calling_model,
     tool_calling_stream_function,
 )
-from .conftest import IsDatetime, IsStr
+from .conftest import IsDatetime, IsInstance, IsStr
 from .continuation_utils import ScriptedContinuationModel, StreamSegment, scripted_response
 
 _SEARCH_TOOLS_NAME = ToolSearch.function_tool_name
@@ -1893,6 +1896,26 @@ class TestSkipModelRequestInteraction:
             [
                 PartStartEvent(index=0, part=TextPart(content='model ')),
                 FinalResultEvent(tool_name=None, tool_call_id=None),
+                ModelResponseRejectedEvent(
+                    response=ModelResponse(
+                        parts=[TextPart(content='model ')],
+                        usage=RequestUsage(input_tokens=50, output_tokens=1),
+                        model_name='function::stream_function',
+                        model_id='function:function::stream_function',
+                        timestamp=IsDatetime(),
+                        state='incomplete',
+                    ),
+                    reason=ModelRequestAttempt(
+                        model_name='function::stream_function',
+                        provider_name='function',
+                        outcome='rejected',
+                        timestamp=IsDatetime(),
+                        duration=IsInstance(timedelta),
+                        usage=RequestUsage(input_tokens=50, output_tokens=1),
+                    ),
+                    run_step=1,
+                    attempt=1,
+                ),
                 PartStartEvent(index=0, part=TextPart(content='replaced')),
                 FinalResultEvent(tool_name=None, tool_call_id=None),
                 PartEndEvent(index=0, part=TextPart(content='replaced')),
@@ -1901,6 +1924,14 @@ class TestSkipModelRequestInteraction:
         assert isinstance(events[-1], AgentRunResultEvent)
         assert events[-1].result.output == 'replaced'
         assert model_stream_closed.is_set()
+
+        # The replacement is the request step's next attempt, so a consumer can drop the stopped stream's events.
+        stopped = ModelResponseOrigin(run_id=events[-1].result.run_id, run_step=1)
+        replacement = ModelResponseOrigin(run_id=events[-1].result.run_id, run_step=1, attempt=2)
+        assert [
+            event.origin for event in events if isinstance(event, PartStartEvent | FinalResultEvent | PartEndEvent)
+        ] == [stopped, stopped, replacement, replacement, replacement]
+        assert replacement.supersedes(stopped)
 
     async def test_wrap_model_request_retrying_after_stopping_its_handler_mid_stream(self):
         """`ModelRetry` after stopping the handler mid-stream ends the stream and retries the request."""
@@ -1941,6 +1972,12 @@ class TestSkipModelRequestInteraction:
         )
         assert isinstance(events[-1], AgentRunResultEvent)
         assert events[-1].result.output == 'retried'
+        # The retry is a new request step, rather than another attempt at the same one.
+        run_id = events[-1].result.run_id
+        assert [event.origin for event in events if isinstance(event, PartStartEvent)] == [
+            ModelResponseOrigin(run_id=run_id, run_step=1),
+            ModelResponseOrigin(run_id=run_id, run_step=2),
+        ]
 
 
 class TestPrepareToolsHook:
