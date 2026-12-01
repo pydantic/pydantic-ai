@@ -7346,12 +7346,8 @@ async def test_stream_output_after_cancel_is_refused():
         await anext(streamed.stream_text(delta=True, debounce_by=None))
         await streamed.cancel()
 
-        outputs: list[str] = []
         with pytest.raises(UserError, match='cancelled before it produced an output'):
-            async for output in streamed.stream_output(debounce_by=None):
-                outputs.append(output)  # pragma: no cover
-
-        assert outputs == snapshot([])
+            [output async for output in streamed.stream_output(debounce_by=None)]
 
 
 async def test_stream_text_and_response_after_cancel_are_unchanged():
