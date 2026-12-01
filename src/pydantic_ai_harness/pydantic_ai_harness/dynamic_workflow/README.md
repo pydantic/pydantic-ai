@@ -8,20 +8,24 @@ unless the script returns or prints them.
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/dynamic_workflow/)
 
 ```mermaid
-sequenceDiagram
+flowchart LR
     accTitle: Dynamic Workflow: coordinate sub-agents with one script
-    accDescr: The orchestrator model calls run_workflow with one Python script, and the DynamicWorkflow capability runs it in the Monty sandbox. The capability starts two reviewer sub-agent runs in parallel, one for auth.py and one for parser.py, and their two reports stay in the sandbox. It passes both reports to a summarizer run and returns only the summary to the orchestrator model.
-    participant model as orchestrator model
-    participant cap as DynamicWorkflow()<br/>Monty sandbox
-    participant agents as sub-agent runs
-    model->>cap: run_workflow,<br/>one Python script
-    cap->>agents: reviewer, auth.py
-    cap->>agents: reviewer, parser.py,<br/>in parallel
-    agents-->>cap: two reports
-    Note over cap: both reports stay here
-    cap->>agents: summarizer,<br/>both reports
-    agents-->>cap: summary
-    cap-->>model: summary only
+    accDescr: The orchestrator model calls run_workflow with one Python script, and DynamicWorkflow runs it in the Monty sandbox. The script starts two reviewer sub-agent runs in parallel, one for auth.py and one for parser.py, and their two reports stay in the sandbox. It passes both reports to a summarizer run and returns only the summary to the orchestrator model.
+    model(["orchestrator model"])
+    cap["DynamicWorkflow()<br/>Monty sandbox<br/>reports stay here"]:::capability
+    reviewers["reviewer x 2<br/>auth.py, parser.py<br/>in parallel"]:::external
+    summarizer["summarizer"]:::external
+
+    model -->|"run_workflow,<br/>one script"| cap
+    cap -->|"two tasks"| reviewers
+    reviewers -->|"two reports"| cap
+    cap -->|"both reports"| summarizer
+    summarizer -->|"summary"| cap
+    cap -->|"summary only"| model
+
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
 ```
 
 ## The idea
@@ -434,7 +438,7 @@ reach runtime validation; they are still rejected before a sub-agent runs.
 
 > **Warning: an uncaught error aborts the whole script**
 >
-> A sub-agent failure surfaces as `RuntimeError`. The script can catch it with
+> A failed sub-agent call raises `RuntimeError` in the script. The script can catch it with
 > `try`/`except RuntimeError`; an uncaught failure aborts the whole script and the model retries it.
 > If a script does fail after some sub-agents already finished, the retry prompt lists bounded
 > previews of up to the 20 most recent completed results. The model can reuse an untruncated preview
@@ -502,28 +506,19 @@ runs close to it can stop at a different point on replay and cause a `Nondetermi
 
 ## Running under other durable engines
 
-`DBOSDurability` numbers a workflow's steps in the order they start, so the steps of concurrent
-sub-agents would interleave by timing and recovery could replay one sub-agent's results into another
-call. When any sub-agent in the catalog carries it, every sub-agent call the script makes, and every
-`asyncio.sleep` it gathers, runs one at a time inside a DBOS workflow, including calls to sub-agents
-without `DBOSDurability`. An `asyncio.gather` over sub-agents then takes the sum of their run times
-rather than the longest. Each call runs as ordinary workflow code, as it would outside
-`DynamicWorkflow`. A sub-agent that carries `DBOSDurability` keeps checkpoints for its model
-requests, MCP tool calls, and tools decorated with `@DBOS.step`, and DBOS checks the roles those
-`@DBOS.step` tools require. Recovery replays a call's finished steps and runs on from there. Other
-function tools run as workflow code and run again on recovery, so put side effects in `@DBOS.step`
-tools. A sub-agent without `DBOSDurability` keeps no checkpoints for its model requests, so recovery
-runs those again. Recording each call as one DBOS step would let the calls overlap, but DBOS runs a
-step called from inside another step as a plain function call, without its own checkpoint or role
-check.
+When any sub-agent in the catalog carries `DBOSDurability`, the script's sub-agent calls, and any
+`asyncio.sleep` it gathers, run one at a time inside a DBOS workflow, so recovery replays each
+call's steps in order. An `asyncio.gather` over sub-agents then takes the sum of their run times
+rather than the longest. A sub-agent that carries `DBOSDurability` checkpoints its model requests,
+MCP tool calls, and tools decorated with `@DBOS.step`, DBOS checks the roles those `@DBOS.step`
+tools require, and recovery runs on from its last checkpoint. Its other function tools run again on
+recovery, so put side effects in `@DBOS.step` tools. A sub-agent without `DBOSDurability` keeps no
+checkpoints, so recovery runs its model requests again.
 
-`AWSLambdaDurability` numbers a context's steps in the order they start too. When sub-agents carry it,
-the calls a script makes before it next waits run as the branches of one Lambda `parallel` operation,
-named after the tool, in the order the script made them. Sub-agents still run concurrently. Each
-branch has a child context of its own, whose step IDs derive from the branch's position, so a
-sub-agent's model requests and tool calls keep their own checkpoints. A branch's output is checkpointed
-with the `serdes` in the sub-agent's `step_config`, like its steps. Recovery returns each finished
-branch's recorded output, and an unfinished branch replays its own checkpoints and runs on from there.
+When sub-agents carry `AWSLambdaDurability`, the calls a script makes before it next waits run as
+branches of one Lambda `parallel` operation, so they still run concurrently and each keeps its own
+checkpoints. Recovery returns each finished branch's recorded output and resumes an unfinished one
+from its checkpoints.
 
 Under other engines, sub-agents run concurrently.
 
