@@ -318,6 +318,7 @@ jobs:
           .github/scripts/test_ci_content_classifier.py
           .github/scripts/test_gh_aw_engine_pin_bump.py
           .github/scripts/test_clai2_web_bundle.py
+          .github/scripts/test_write_permission_caches.py
           .github/scripts/test_shard_durations.py
           .github/scripts/test_ci_matrix.py
           scripts/test_gather_pydantic_ai_review_context.py
@@ -487,25 +488,29 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' && steps.pyright-rs-check.outcome != 'success' }}
         # Fail a pyright run that stalls. `PYRIGHT_TIME_BUDGET` below judges a run only once pyright
         # exits, and only on pull requests, so a stalled pyright held this step for over 44 minutes
-        # (#15192), with nothing to stop it before GitHub's 6-hour job limit. From 2026-11-28 to 30 the
-        # step passed in 4.1 to 8.8 minutes over 32 merge-group runs and 4.2 to 11.1 over 30 `main`
-        # pushes; 20 is about 1.8x that maximum.
+        # (#15192), with nothing to stop it before GitHub's 6-hour job limit. A merge group or `main`
+        # push makes two runs here, then one for `.github/scripts`; together they took 294 to 373 s
+        # on #15641, and 20 minutes is about 3x the slowest.
         timeout-minutes: 20
         env:
-          # The `Makefile` leaves pyright single-process by default, for laptops where a worker
-          # per core swaps. A runner has the memory, and this step is the longest in the job, so
-          # CI opts back in. Each worker is its own Node process holding most of the project's
-          # types, and empties its whole type cache whenever its heap passes 90% of Node's limit,
-          # then re-evaluates everything it still needs, which a 6 GB heap makes rarer. Three
-          # workers with it no longer fit the runner's 16 GB: on 2026-11-27 they filled its memory
-          # and swap, which matches the runners merge groups lost mid-pyright. Two fit with 3 GB to
-          # spare. They take up to about 370 s, the pull request budget below, so a pull request,
-          # which gets here only when pyright-rs did not pass, keeps three and the risk of running
-          # out of memory. A 4 GB heap also fits three workers, but they empty the cache about 30
-          # times a run, and one `--verbose` run then reported an `Unnecessary "# pyright: ignore"`
-          # error that other runs did not. Whether two workers ever do that is not measured.
-          PYRIGHT_THREADS: ${{ github.event_name == 'pull_request' && '3' || '2' }}
-          NODE_OPTIONS: --max-old-space-size=6144
+          # A pyright process empties its type cache once its heap passes about 86% of Node's limit,
+          # even in the middle of a file, and can then report a used `import a.b` as unused or a
+          # type as unknown (#15632). So merge groups and `main` pushes check the root project as two
+          # single-process runs, one after the other, each over half of pyright's file list, with a
+          # 12 GB heap (`PYRIGHT_PARTS`). Two samples of each layout and three of the halves, on
+          # different runners (#15641); wall is the sum of pyright's own times, `.github/scripts` included:
+          #
+          #   layout                              cache flushes  heap                      runner peak      wall
+          #   two workers in parallel, 6 GB heap  11 and 44      5.4 to 5.7 GB at flush    12.8 to 13.1 GB  317 and 327 s
+          #   one process, 12 GB heap             46 and 51      10.7 to 11.2 GB at flush  13.0 GB          319 and 328 s
+          #   two halves in turn, 12 GB heap      0              8.4 and 6.2 GB at most    9.7 GB           294 to 373 s
+          #
+          # Three workers in parallel fill the runner's 16 GB. A pull request gets here only when
+          # pyright-rs did not pass, and keeps them with a 6 GB heap, and with that the risk of
+          # running out of memory and of flushing: the halves took up to 373 s, over its 370 s budget.
+          PYRIGHT_THREADS: ${{ github.event_name == 'pull_request' && '3' || '' }}
+          PYRIGHT_PARTS: ${{ github.event_name != 'pull_request' && '2' || '' }}
+          NODE_OPTIONS: ${{ github.event_name == 'pull_request' && '--max-old-space-size=6144' || '--max-old-space-size=12288' }}
           # Fail a passing pyright run that outlasts this many seconds, so a change that makes
           # pyright itself slow fails its own PR instead of `main`. #8077 made pyright slow and
           # nothing caught it (see #8177): pyright ran 328 to 490 s over the five `main` runs
@@ -549,12 +554,29 @@ jobs:
         run: |
           # Exclude the tag being built: once its GitHub release exists, `gh release view`
           # would otherwise compare the release to itself and make this gate a no-op.
-          # Take the highest version, not the newest: a V1 maintenance release can be published last.
-          release_tag=$(gh release list --repo pydantic/pydantic-ai --limit 20 \
+          # Try the highest versions first, not the newest: a V1 maintenance release can be published last.
+          candidates=$(gh release list --repo pydantic/pydantic-ai --limit 1000 \
             --exclude-drafts --exclude-pre-releases --json tagName \
             | jq -r --arg current "$GITHUB_REF_NAME" \
               'map(select(.tagName != $current and (.tagName | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))))
-               | max_by(.tagName | ltrimstr("v") | split(".") | map(tonumber)).tagName // empty')
+               | sort_by(.tagName | ltrimstr("v") | split(".") | map(tonumber)) | reverse | .[].tagName')
+          # Compare against the highest release this commit contains. A release tagged at main's head is
+          # not in a branch cut before it, or in an older main commit re-run afterwards, and comparing
+          # those against it reports everything it added as removed. The shallow checkout lacks the
+          # history to answer that, so fetch just the commits (no trees or blobs) into a separate bare
+          # repository. Fetching them into the checkout would make it a partial clone, and the tag's
+          # trees that `check_api_compatibility.py` reads would then arrive one lazy fetch at a time.
+          ancestry="$RUNNER_TEMP/release-ancestry"
+          git init --quiet --bare "$ancestry"
+          git -C "$ancestry" fetch --quiet --filter=tree:0 --no-tags \
+            "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA" 'refs/tags/v*:refs/tags/v*'
+          release_tag=
+          for tag in $candidates; do
+            if git -C "$ancestry" merge-base --is-ancestor "$tag" "$GITHUB_SHA"; then
+              release_tag=$tag
+              break
+            fi
+          done
           if [ -z "$release_tag" ]; then
             echo '::error::Could not find a prior stable release for the API compatibility baseline.'
             exit 1
@@ -566,6 +588,8 @@ jobs:
       # from the default branch, so nothing downstream re-checks it. `--published` refuses an
       # `engine.version` PyPI does not serve.
       - run: uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_version.py --published
+      # The definition installs its runtime from `gh-aw/requirements.txt` at the blob id and sha256 it names.
+      - run: uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py check
 
       - run: uv build --all-packages --no-sources
       - run: uv run python .github/scripts/check_http_dependencies.py
@@ -584,28 +608,39 @@ jobs:
         with:
           python-version: "3.12"
 
+      # The published engine definition's install, in an environment of its own. `--no-deps` skips
+      # pip's dependency check, so `pip check` fails a lock that leaves out a dependency.
+      - name: Install the published gh-aw engine runtime from its lock
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/engine-runtime"
+          "$RUNNER_TEMP/engine-runtime/bin/python" -P -m pip install --quiet --disable-pip-version-check \
+            --require-hashes --no-deps --only-binary :all: -r src/pydantic_ai_harness/gh-aw/requirements.txt
+          "$RUNNER_TEMP/engine-runtime/bin/python" -P -m pip check
+          "$RUNNER_TEMP/engine-runtime/bin/pax" --help
+          "$RUNNER_TEMP/engine-runtime/bin/python" -P -c 'from pydantic_ai_harness import Coder'
+
       - name: Import the gh-aw shim on the pinned engine runtime
         if: ${{ !cancelled() }}
         run: |
-          version=$(yq --front-matter=extract '.engine.version' .github/workflows/shared/engine-zai.md)
-          # The step of `shared/engine-zai.md` that installs the runtime before the engine, from this
-          # checkout's lock rather than the default branch's.
+          # The workflows install the lock of the definition revision `shared/engine-zai.md` imports,
+          # which can be older than this checkout's.
+          revision=$(grep -oP '^  - pydantic/pydantic-ai/src/pydantic_ai_harness/gh-aw/pydantic\.md@\K[0-9a-f]{40}$' \
+            .github/workflows/shared/engine-zai.md)
+          git fetch --quiet --depth=1 origin "$revision"
+          git show "$revision:src/pydantic_ai_harness/gh-aw/requirements.txt" > "$RUNNER_TEMP/pydantic-ai-engine-requirements.txt"
+          # The install of that definition's "Preinstall Pydantic AI coder agent" step.
           python3 -P -m pip install --quiet --user --disable-pip-version-check \
-            --require-hashes --no-deps --only-binary :all: -r .github/workflows/shared/engine-zai-requirements.txt
+            --require-hashes --no-deps --only-binary :all: -r "$RUNNER_TEMP/pydantic-ai-engine-requirements.txt"
           # `install-sandbox-tools.sh` exposes this binary inside the agent sandbox.
           "$HOME/.local/bin/rg" --version
-          # Copied from the "Preinstall Pydantic AI coder agent" step of the engine definition revision
-          # `shared/engine-zai.md` imports, with the Logfire install that the workflows' OTLP endpoint
-          # turns on. Update it when that import changes. `--no-index` fails it when the lock above
-          # leaves out a package it would install.
-          python3 -P -m pip install --quiet --user --disable-pip-version-check --no-index \
-            "pydantic-ai-harness[coder]==$version" "pydantic-ai-pax==$version" \
-            "pydantic-ai-slim[anthropic,openai,mcp,spec]>=2.59.0" "cryptography>=48.0.1" "logfire>=4.39.0"
           bash .github/scripts/stage-gh-aw-agent.sh
           # The engine then imports the agent module `PAI_AGENT` names, with the environment
           # `shared/engine-zai.md` gives it: `PAI_OTEL_EXPORT_PATH` makes the import instrument HTTPX and MCP.
           PYTHONPATH=/tmp/gh-aw/workflow-python PAI_OTEL_EXPORT_PATH=/tmp/gh-aw/pydantic-ai-private-otel.jsonl \
             python3 -P -c 'import pydantic_ai_gh_aw_shim.agent'
+          # With `PAI_OTEL_EXPORT_PATH` set, the engine wrapper exports its spans through this module.
+          python3 -P -c 'import opentelemetry.exporter.otlp.json.file'
 
   # Fails when a change makes a function's cognitive complexity exceed the limit, or grow while above it.
   complexity:
@@ -2603,15 +2638,19 @@ jobs:
 
   gh-aw-engine-pin:
     name: gh-aw engine / read pin
-    needs: [release]
+    needs: [release, release-build]
     if: ${{ !cancelled() && needs.release.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # `uv run --script` resolves the guard script's dependencies from PyPI without a lockfile, so it
-    # runs in its own job, on its own runner, with no write token: a step can extend `GITHUB_PATH`
-    # for the steps after it, so a separate step would not keep a dependency away from the token.
+    # `uv run --script` resolves the guard scripts' dependencies, and `gh_aw_engine_lock.py` the
+    # engine runtime, from PyPI, so this runs in its own job, on its own runner, with no write token:
+    # a step can extend `GITHUB_PATH` for the steps after it, so a separate step would not keep a
+    # dependency away from the token.
     permissions:
       contents: read
+    outputs:
+      lock-blob: ${{ steps.lock.outputs.blob }}
+      lock-sha256: ${{ steps.lock.outputs.sha256 }}
     # The workflow-level `GIT_CONFIG_*` would otherwise carry the token here. Nothing here installs
     # from git.
     env:
@@ -2633,12 +2672,39 @@ jobs:
         run: |
           version=$(uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_version.py)
 
+      # The pin bump below also moves the definition to a runtime lock compiled for the release.
+      - name: Compile the engine runtime lock for the release
+        id: lock
+        env:
+          RELEASED: ${{ needs.release-build.outputs.harness-version }}
+        run: |
+          if ! [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "${GITHUB_REF_NAME} is not a final release."
+            exit 0
+          fi
+          uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py compile "$RELEASED"
+          lock=src/pydantic_ai_harness/gh-aw/requirements.txt
+          {
+            echo "blob=$(git hash-object "$lock")"
+            echo "sha256=$(sha256sum "$lock" | cut -d ' ' -f 1)"
+          } >> "$GITHUB_OUTPUT"
+
+      - if: steps.lock.outputs.blob != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gh-aw-engine-lock
+          path: |
+            src/pydantic_ai_harness/gh-aw/requirements.in
+            src/pydantic_ai_harness/gh-aw/requirements.txt
+          if-no-files-found: error
+
   # `src/pydantic_ai_harness/gh-aw/pydantic.md` pins the `pydantic-ai-harness` release a generated
   # gh-aw workflow installs, and consumers compile the definition straight from the default branch.
-  # Shipping a bump is therefore an ordinary pull request against that file, and this job publishes
-  # nothing: when the harness release just cut is not the release the definition names, it opens
-  # that pull request for a maintainer to merge when the released version is newer than the pin,
-  # and closes the pin bumps it opened for earlier releases.
+  # Shipping a bump is therefore an ordinary pull request against that file and the runtime lock
+  # next to it, and this job publishes nothing: when the harness release just cut is not the release
+  # the definition names, it opens that pull request for a maintainer to merge when the released
+  # version is newer than the pin, and closes the pin bumps it opened for earlier releases. It writes
+  # only `pydantic.md`, `requirements.in` and `requirements.txt`.
   #
   # The writes use a `pydantic-docs` App installation token, not GITHUB_TOKEN: GitHub starts no
   # workflow runs for a pull request opened with GITHUB_TOKEN, so the pull request would arrive
@@ -2655,6 +2721,8 @@ jobs:
       # The harness releases as `0.<minor>.<patch>` with every tag, so the tag name is not
       # the version the engine installs.
       RELEASED: ${{ needs.release-build.outputs.harness-version }}
+      LOCK_BLOB: ${{ needs.gh-aw-engine-pin.outputs.lock-blob }}
+      LOCK_SHA256: ${{ needs.gh-aw-engine-pin.outputs.lock-sha256 }}
     steps:
       - name: Check whether the release moved past the definition
         id: guard
@@ -2678,6 +2746,13 @@ jobs:
           repositories: pydantic-ai
           permission-contents: write
           permission-pull-requests: write
+
+      # `requirements.in` and `requirements.txt`, compiled by `gh-aw-engine-pin` for this release.
+      - if: steps.guard.outputs.bump == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gh-aw-engine-lock
+          path: ${{ runner.temp }}/gh-aw-engine-lock
 
       - name: Open the pin bump pull request
         if: steps.guard.outputs.bump == 'true'
@@ -2743,15 +2818,23 @@ jobs:
             echo "${definition} on ${DEFAULT_BRANCH} already pins ${PINNED} or a newer version."
             exit 0
           fi
-          if ! awk -v released="$RELEASED" '
+          if ! [[ "$LOCK_BLOB" =~ ^[0-9a-f]{40}$ && "$LOCK_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::gh-aw-engine-pin compiled no engine runtime lock for ${RELEASED}."
+            exit 1
+          fi
+          # `engine.version`, and the preinstall step's values that name the runtime lock.
+          if ! awk -v released="$RELEASED" -v blob="$LOCK_BLOB" -v digest="$LOCK_SHA256" '
             NR == 1 { frontmatter = ($0 == "---") }
             NR > 1 && frontmatter && $0 == "---" { frontmatter = 0 }
             frontmatter && /^[^ #]/ { engine = ($0 == "engine:") }
-            frontmatter && engine && /^  version:/ { $0 = "  version: \"" released "\""; found = 1 }
+            frontmatter && engine && /^  version:/ { $0 = "  version: \"" released "\""; found++ }
+            frontmatter && /^ +lock_version=/ { sub(/=.*/, "=" released); found++ }
+            frontmatter && /^ +lock_blob=/ { sub(/=.*/, "=" blob); found++ }
+            frontmatter && /^ +lock_sha256=/ { sub(/=.*/, "=" digest); found++ }
             { print }
-            END { exit !found }
+            END { exit found != 4 }
           ' "$current" > "$bumped"; then
-            echo "::error::${definition} on ${DEFAULT_BRANCH} has no engine.version line in its frontmatter."
+            echo "::error::${definition} on ${DEFAULT_BRANCH} needs one engine.version line and one lock_version, lock_blob and lock_sha256 line in its frontmatter."
             exit 1
           fi
           if cmp -s "$current" "$bumped"; then
@@ -2764,6 +2847,25 @@ jobs:
           if ! gh api "repos/${GH_REPO}/git/ref/heads/${branch}" --silent 2>/dev/null; then
             gh api "repos/${GH_REPO}/git/refs" -f ref="refs/heads/${branch}" -f sha="${base_sha}" --silent
           fi
+          for name in requirements.in requirements.txt; do
+            path="src/pydantic_ai_harness/gh-aw/${name}"
+            compiled="${RUNNER_TEMP}/gh-aw-engine-lock/${name}"
+            on_branch="${RUNNER_TEMP}/${name}.branch"
+            gh api "repos/${GH_REPO}/contents/${path}?ref=${branch}" \
+              -H 'Accept: application/vnd.github.raw' > "$on_branch"
+            if ! cmp -s "$on_branch" "$compiled"; then
+              file_sha=$(gh api "repos/${GH_REPO}/contents/${path}?ref=${branch}" --jq .sha)
+              # The lock's base64 is longer than a command-line argument may be, so the body goes in a file.
+              request="${RUNNER_TEMP}/${name}.put.json"
+              {
+                printf '{"branch":"%s","sha":"%s","message":"%s","content":"' "$branch" "$file_sha" \
+                  "chore: compile the gh-aw engine runtime lock for ${RELEASED}"
+                base64 -w0 "$compiled"
+                printf '"}'
+              } > "$request"
+              gh api -X PUT "repos/${GH_REPO}/contents/${path}" --input "$request" --silent
+            fi
+          done
           on_branch="${RUNNER_TEMP}/pydantic.branch.md"
           gh api "repos/${GH_REPO}/contents/${definition}?ref=${branch}" \
             -H 'Accept: application/vnd.github.raw' > "$on_branch"
@@ -2782,7 +2884,9 @@ jobs:
           cat > "${RUNNER_TEMP}/pin-bump.md" <<EOF
           \`engine.version\` in \`${definition}\` is the \`pydantic-ai-harness\` release that generated gh-aw workflows install. This bumps it from \`${PINNED}\` to \`${RELEASED}\`, which the [\`${GITHUB_REF_NAME}\` release run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) that opened this pull request just published.
 
-          Consumers compile the definition from the default branch, so merging this ships the new pin on their next recompile. CI's \`gh_aw_engine_version.py --published\` check confirms PyPI serves \`${RELEASED}\`.
+          It also moves the definition to \`requirements.txt\` compiled for \`${RELEASED}\`, the hash-locked runtime the definition installs. The compile applies the root project's exclude-newer window.
+
+          Consumers compile the definition from the default branch, so merging this ships the new pin on their next recompile. CI's \`gh_aw_engine_version.py --published\` check confirms PyPI serves \`${RELEASED}\`, and \`gh_aw_engine_lock.py check\` confirms the definition names the committed lock.
           EOF
 
           gh pr create --head "${branch}" --base "${DEFAULT_BRANCH}" --title "${title}" \
