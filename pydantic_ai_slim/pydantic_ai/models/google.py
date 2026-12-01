@@ -1783,8 +1783,7 @@ class _GoogleStreamedFunctionCall:
     Each fragment carries a JSONPath (RFC 9535, e.g. `$.meta.author` or `$.tags[0]`) plus one typed value:
     `string_value` slices of the decoded string, `number_value`, `bool_value` or `null_value`. Paths arrive
     in order and each completes before the next; a bare `$.tags[]` path closes the array. Fragments are
-    decoded to incremental JSON text, and the accumulated tree is serialized at call completion so
-    out-of-order paths and float-typed integers cannot corrupt the final arguments.
+    decoded to incremental JSON text, and `close` yields the delimiters that complete it when the call ends.
     """
 
     tool_name: str
@@ -1792,7 +1791,6 @@ class _GoogleStreamedFunctionCall:
     provider_details: dict[str, Any] | None
     vendor_part_id: UUID = field(default_factory=uuid4)
 
-    _tree: dict[str, Any] = field(default_factory=dict[str, Any], init=False)
     # Containers currently open in the emitted JSON text, plus per level whether an entry was already
     # emitted (length always len(_open) + 1: level 0 is the root object).
     _open: list[str | int] = field(default_factory=list[str | int], init=False)
@@ -1815,9 +1813,15 @@ class _GoogleStreamedFunctionCall:
             else:
                 yield from self._emit_value(segments, partial_arg)
 
-    def build_args(self) -> dict[str, Any]:
-        """The arguments reconciled from all received fragments."""
-        return self._tree
+    def close(self) -> Iterator[str]:
+        """Yield the JSON text that completes the streamed arguments when the call ends."""
+        if not self._started:
+            yield '{}'
+            return
+        if self._open_string_path is not None:
+            yield '"'
+        yield from reversed(self._closers)
+        yield '}'
 
     def _close_array(self, prefix: list[str | int]) -> Iterator[str]:
         if self._open[: len(prefix)] == prefix:
@@ -1827,8 +1831,7 @@ class _GoogleStreamedFunctionCall:
             del self._closers[len(prefix) - 1 :]
             del self._need_comma[len(prefix) :]
         else:
-            # Empty array: record it in the tree and emit it as the value at the path.
-            self._set_tree_value(prefix, [])
+            # Empty array: emit it as the value at the path.
             yield from self._emit_value(prefix, raw_json='[]')
 
     def _emit_value(
@@ -1884,11 +1887,10 @@ class _GoogleStreamedFunctionCall:
             self._need_comma.append(False)
 
     def _fragment_value(self, segments: list[str | int], partial_arg: PartialArg) -> str:
-        """The JSON text for one typed fragment, updating the accumulated tree."""
+        """The JSON text for one typed fragment."""
         path_key = tuple(segments)
         if partial_arg.string_value is not None:
             continuing = self._open_string_path == path_key
-            self._set_tree_value(segments, partial_arg.string_value, append_string=continuing)
             escaped = json.dumps(partial_arg.string_value)[1:-1]
             if continuing:
                 self._open_string_path = path_key if partial_arg.will_continue else None
@@ -1898,42 +1900,13 @@ class _GoogleStreamedFunctionCall:
                 return f'"{escaped}'
             return f'"{escaped}"'
         if partial_arg.bool_value is not None:
-            self._set_tree_value(segments, partial_arg.bool_value)
             return json.dumps(partial_arg.bool_value)
         if partial_arg.null_value is not None:
-            self._set_tree_value(segments, None)
             return 'null'
         if partial_arg.number_value is not None:
-            self._set_tree_value(segments, partial_arg.number_value)
             return json.dumps(partial_arg.number_value)
         # Defensive: the provider always sends exactly one typed value.
         return 'null'  # pragma: no cover
-
-    def _set_tree_value(self, segments: list[str | int], value: Any, *, append_string: bool = False) -> None:
-        # The tree interleaves dicts and lists following the path shape; a single precise type cannot express it.
-        node: Any = self._tree
-        for seg, next_seg in zip(segments, segments[1:]):
-            node = _tree_child(node, seg, {} if isinstance(next_seg, str) else [])
-        last = segments[-1]
-        if isinstance(node, dict):
-            existing: Any = node.get(last)
-            node[last] = existing + value if append_string and isinstance(existing, str) else value
-            return
-        index = last if isinstance(last, int) else len(node)
-        if index == len(node):
-            node.append(value)
-        else:
-            node[index] = node[index] + value if append_string else value
-
-
-def _tree_child(node: Any, seg: str | int, default: dict[str, Any] | list[Any]) -> Any:
-    """The child of a dict or list node of the arguments tree at `seg`, created as `default` if missing."""
-    if isinstance(node, dict):
-        return node.setdefault(seg, default)
-    index = seg if isinstance(seg, int) else len(node)
-    if index == len(node):
-        node.append(default)
-    return node[index]
 
 
 def _parse_google_json_path(json_path: str) -> tuple[list[str | int], bool]:
@@ -2169,18 +2142,12 @@ class GeminiStreamedResponse(StreamedResponse):
             opens_streamed_call or not (function_call.name or function_call.args or function_call.partial_args)
         )
         if self._streamed_call_state is not None and ends_streamed_call:
-            # Replace the streamed argument text with the arguments reconciled from the received
-            # fragments, so provider ordering and float-typed integers cannot corrupt the final
-            # tool arguments. An empty function-call part closes a streamed call; a new opening
-            # chunk reconciles the previous call defensively so two calls never share identity.
+            # Complete the streamed argument text as a final delta, so the call keeps the single
+            # `PartStartEvent` it opened with. An empty function-call part closes a streamed call;
+            # a new opening chunk closes the previous call defensively so two calls never share identity.
             state = self._streamed_call_state
-            yield self._parts_manager.handle_tool_call_part(
-                vendor_part_id=state.vendor_part_id,
-                tool_name=state.tool_name,
-                args=state.build_args(),
-                tool_call_id=state.tool_call_id,
-                provider_name=self.provider_name if state.provider_details else None,
-                provider_details=state.provider_details,
+            yield from self._parts_manager.handle_tool_call_delta_events(
+                vendor_part_id=state.vendor_part_id, args=''.join(state.close())
             )
             self._streamed_call_state = None
         if opens_streamed_call:

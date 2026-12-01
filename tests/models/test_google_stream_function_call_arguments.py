@@ -6,7 +6,7 @@ from typing import Any, cast
 
 import pytest
 
-from pydantic_ai import ModelRequest, UserPromptPart
+from pydantic_ai import ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.messages import (
     ModelResponseStreamEvent,
     PartDeltaEvent,
@@ -61,9 +61,12 @@ class ModelRequestParametersStub:
 
 
 async def _stream_chunks(
-    model: GoogleModel, chunks: list[dict[str, Any]], capture: list[dict[str, Any]]
+    model: GoogleModel,
+    chunks: list[dict[str, Any]],
+    capture: list[dict[str, Any]],
+    responses: list[ModelResponse] | None = None,
 ) -> AsyncIterator[ModelResponseStreamEvent]:
-    """Yield the model stream's events, stubbing the transport boundary and capturing request configs."""
+    """Yield the model stream's events, stubbing the transport boundary and capturing request configs and the final response."""
 
     async def generate_content_stream(*args: Any, **kwargs: Any) -> AsyncIterator[GenerateContentResponse]:
         capture.append(cast(dict[str, Any], kwargs.get('config', args[-1] if args else None)))
@@ -83,6 +86,8 @@ async def _stream_chunks(
     ) as stream:
         async for event in stream:
             yield event
+        if responses is not None:
+            responses.append(stream.get())
 
 
 @pytest.fixture
@@ -108,6 +113,22 @@ _OPENING_CHUNK: dict[str, Any] = {
 }
 
 
+def _tool_call_starts(events: list[ModelResponseStreamEvent]) -> list[ToolCallPart]:
+    return [
+        event.part for event in events if isinstance(event, PartStartEvent) and isinstance(event.part, ToolCallPart)
+    ]
+
+
+def _streamed_args(events: list[ModelResponseStreamEvent]) -> str:
+    return ''.join(
+        event.delta.args_delta
+        for event in events
+        if isinstance(event, PartDeltaEvent)
+        and isinstance(event.delta, ToolCallPartDelta)
+        and isinstance(event.delta.args_delta, str)
+    )
+
+
 def _fragment_chunk(partial_args: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         'candidates': [
@@ -129,7 +150,7 @@ _CLOSING_CHUNK: dict[str, Any] = {
 async def test_google_model_iter_stream_function_call_arguments_partial_args_deltas(
     allow_model_requests: None, vertex_model: GoogleModel
 ):
-    """Fragments decode to JSON-text deltas under one vendor part id, reconciled into final arguments."""
+    """Fragments decode to JSON-text deltas under the call's single `PartStartEvent`, completed when the call ends."""
     chunks = [
         _OPENING_CHUNK,
         _fragment_chunk([{'json_path': '$.body', 'string_value': 'Body start. ', 'will_continue': True}]),
@@ -144,36 +165,26 @@ async def test_google_model_iter_stream_function_call_arguments_partial_args_del
         _CLOSING_CHUNK,
     ]
     capture: list[dict[str, Any]] = []
-    events = [event async for event in _stream_chunks(vertex_model, chunks, capture)]
+    responses: list[ModelResponse] = []
+    events = [event async for event in _stream_chunks(vertex_model, chunks, capture, responses)]
 
     # Gating: Vertex streaming with the flag on sends the option inside the function-calling config.
     tool_config = capture[0].get('tool_config')
     assert tool_config is not None
     assert tool_config.get('function_calling_config', {}).get('stream_function_call_arguments') is True
 
-    deltas = [
-        event.delta
-        for event in events
-        if isinstance(event, PartDeltaEvent) and isinstance(event.delta, ToolCallPartDelta)
-    ]
-    args_text = ''.join(d.args_delta for d in deltas if isinstance(d.args_delta, str))
-    assert 'Body start. The rest.' in args_text
-
-    final_parts = [
-        event.part
-        for event in events
-        if isinstance(event, PartStartEvent)
-        and isinstance(event.part, ToolCallPart)
-        and event.part.tool_name == 'save_doc'
-    ]
-    assert len(final_parts) >= 1
-    final_part = final_parts[-1]
-    assert final_part.args == {
+    expected = {
         'body': 'Body start. The rest.',
         'meta': {'author': 'Pydantic', 'pages': 3.0},
         'priority': 2.0,
         'tags': ['a', 'b'],
     }
+    # One call has one part lifecycle: the opening chunk starts it, and the closing chunk only appends a delta.
+    assert [part.tool_name for part in _tool_call_starts(events)] == ['save_doc']
+    assert json.loads(_streamed_args(events)) == expected
+    [tool_call] = responses[0].tool_calls
+    assert tool_call.tool_call_id == 'call-1'
+    assert tool_call.args_as_dict() == expected
 
 
 async def test_google_model_iter_stream_function_call_arguments_gating(
@@ -226,20 +237,19 @@ async def test_google_model_iter_stream(allow_model_requests: None, vertex_model
         _fragment_chunk([{'json_path': '$.body', 'string_value': 'Two', 'will_continue': False}]),
         _CLOSING_CHUNK,
     ]
-    capture: list[dict[str, Any]] = []
-    events = [event async for event in _stream_chunks(vertex_model, chunks, capture)]
-    finals = [
-        event.part
-        for event in events
-        if isinstance(event, PartStartEvent) and isinstance(event.part, ToolCallPart) and event.part.args
+    responses: list[ModelResponse] = []
+    events = [event async for event in _stream_chunks(vertex_model, chunks, [], responses)]
+    assert [part.tool_call_id for part in _tool_call_starts(events)] == ['call-1', 'call-2']
+    assert [(call.tool_call_id, call.args_as_dict()) for call in responses[0].tool_calls] == [
+        ('call-1', {'body': 'One'}),
+        ('call-2', {'body': 'Two'}),
     ]
-    assert [part.args for part in finals] == [{'body': 'One'}, {'body': 'Two'}]
 
 
 async def test_google_model_iter_stream_function_call_arguments_nested_paths(
     allow_model_requests: None, vertex_model: GoogleModel
 ):
-    """Object elements in arrays, nested arrays and empty arrays stream valid JSON and reconcile correctly."""
+    """Object elements in arrays, nested arrays and empty arrays stream valid JSON."""
     chunks = [
         _OPENING_CHUNK,
         _fragment_chunk([{'json_path': '$.items[0].name', 'string_value': 'a', 'will_continue': False}]),
@@ -255,19 +265,34 @@ async def test_google_model_iter_stream_function_call_arguments_nested_paths(
         _fragment_chunk([{'json_path': '$.notes[]', 'will_continue': False}]),
         _CLOSING_CHUNK,
     ]
-    events = [event async for event in _stream_chunks(vertex_model, chunks, [])]
+    responses: list[ModelResponse] = []
+    events = [event async for event in _stream_chunks(vertex_model, chunks, [], responses)]
 
-    streamed = ''.join(
-        event.delta.args_delta
-        for event in events
-        if isinstance(event, PartDeltaEvent)
-        and isinstance(event.delta, ToolCallPartDelta)
-        and isinstance(event.delta.args_delta, str)
-    )
     expected = {'items': [{'name': 'a'}, {'name': 'b'}], 'matrix': [[1.0, 2.0], [3.0]], 'tags': [], 'notes': ['xy']}
-    assert json.loads(streamed + '}') == expected
+    assert len(_tool_call_starts(events)) == 1
+    assert json.loads(_streamed_args(events)) == expected
+    assert responses[0].tool_calls[0].args_as_dict() == expected
 
-    final_parts = [
-        event.part for event in events if isinstance(event, PartStartEvent) and isinstance(event.part, ToolCallPart)
+
+@pytest.mark.parametrize(
+    'fragments,expected',
+    [
+        pytest.param([], {}, id='no-fragments'),
+        pytest.param(
+            [_fragment_chunk([{'json_path': '$.meta.author', 'string_value': 'Pyd', 'will_continue': True}])],
+            {'meta': {'author': 'Pyd'}},
+            id='open-string',
+        ),
+    ],
+)
+async def test_google_model_iter_stream_function_call_arguments_close_completes_json(
+    allow_model_requests: None, vertex_model: GoogleModel, fragments: list[dict[str, Any]], expected: dict[str, Any]
+):
+    """A call that ends with no fragments, or mid-string, still streams valid JSON arguments."""
+    responses: list[ModelResponse] = []
+    events = [
+        event
+        async for event in _stream_chunks(vertex_model, [_OPENING_CHUNK, *fragments, _CLOSING_CHUNK], [], responses)
     ]
-    assert final_parts[-1].args == expected
+    assert json.loads(_streamed_args(events)) == expected
+    assert responses[0].tool_calls[0].args_as_dict() == expected
