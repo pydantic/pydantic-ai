@@ -77,3 +77,7 @@ Incoming text is delivered as a `PeerMessagePart`, a [capability part](https://p
 Unlike [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/), `Peers` does not create a child run, forward dependencies or usage, or wait for another agent's result. Its tools use core's tool-call spans. Delivered peer content is part of the conversation and follows core's content-capture setting. Delivery is observable through `EnqueuedMessagesEvent`; the host can inspect `LocalPeerInbox.pending()` for outstanding messages. The capability adds no per-message or persistence spans, leaving transport admission and inbox telemetry to the host instead of duplicating message records.
 
 `Peers` does not support durable execution yet: the engine records neither inbox reads nor sends, so a replay could deliver different messages. Combining it with any [durable execution](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/) capability raises `UserError` when the agent is constructed.
+
+## Telemetry
+
+`Peers` emits no spans of its own. Its tools are ordinary tool calls in core's tool spans. Delivered peer messages are enqueued into the conversation, which core reports as an `EnqueuedMessagesEvent`, and follow core's content-capture setting. It adds no per-message or persistence spans, and makes no model or network calls of its own: transport admission and inbox telemetry are left to the host.

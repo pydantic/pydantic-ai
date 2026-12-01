@@ -249,6 +249,12 @@ two of one name, so an agent built that way now needs a distinct `id` on each.
   first resolution in a process waits for the initial fetch of the variables config; set
   `block_before_first_resolve=False` in `logfire.VariablesOptions` to resolve against the code default instead.
 
+## Telemetry
+
+`ManagedPrompt` emits no spans of its own. It resolves the managed variable once per run in `wrap_run` and attaches the selected label, and the version on Logfire 4.34 and later, as baggage to every span of the run, so a trace shows which prompt each run used.
+
+If the resolved prompt is not a valid template, the code default is used and the baggage describes that default. The fallback is reported with a `RuntimeWarning` and logged on the Logfire instance, not recorded in the run's trace.
+
 ## API reference
 
 The resolved prompt is a `str`. Pass the bare prompt name (the `prompt__` prefix and

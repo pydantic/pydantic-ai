@@ -50,6 +50,10 @@ The notice is an instruction block named `notice` with `on_change='append'`, ret
 - It adds no tools, model settings, or spans. The appended change is part of the recorded message history, which core's spans include when content is included in traces.
 - Its default `id` is `'label_cross_model_history'`, which qualifies the block's id as `capability:label_cross_model_history:notice`. Two instances merge into one, so the notice is stated once.
 
+## Telemetry
+
+`LabelCrossModelHistory` emits no spans, events, or callbacks. The notice is an instruction block appended to the message history when it starts to apply and withdrawn when it stops, so the `chat` span's messages show when a request carried it, with the content behind the usual instrumentation settings.
+
 ## API reference
 
 - [`pydantic_ai_harness.label_cross_model_history` source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/label_cross_model_history/)

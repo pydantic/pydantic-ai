@@ -83,6 +83,10 @@ Unlike [Subagents](subagents.md), [Peers][pydantic_ai_harness.peers.Peers] does 
 
 `Peers` does not support durable execution yet: the engine records neither inbox reads nor sends, so a replay could deliver different messages. Combining it with any [durable execution](../durable_execution/overview.md) capability raises [UserError][pydantic_ai.exceptions.UserError] when the agent is constructed.
 
+## Telemetry
+
+`Peers` emits no spans of its own. Its tools are ordinary tool calls in core's tool spans. Delivered peer messages are enqueued into the conversation, which core reports as an `EnqueuedMessagesEvent`, and follow core's content-capture setting. It adds no per-message or persistence spans, and makes no model or network calls of its own: transport admission and inbox telemetry are left to the host.
+
 ## API reference
 
 ::: pydantic_ai_harness.peers.Peers

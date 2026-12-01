@@ -145,11 +145,6 @@ An agent with a durability capability (such as
 at construction, and so is wrapping the agent in a deprecated wrapper agent such as `TemporalAgent`: a live browser
 cannot survive activity replay or a worker restart.
 
-`CDPBrowser` emits no spans of its own. Core's tool-call spans record each `browser_cdp` call, with its arguments and
-result under the usual content settings. Requests the egress policy refuses get no span: Chrome reports them on its
-event stream outside any tool call, and a refused navigation already shows in its tool result as
-`net::ERR_BLOCKED_BY_CLIENT`.
-
 ## Choosing a browser capability
 
 | Capability | What the model gets | Best with |
@@ -197,3 +192,9 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
   [#14329](https://github.com/pydantic/pydantic-ai/issues/14329).
 - It cannot attach to a browser that is already running; that is tracked in
   [#14246](https://github.com/pydantic/pydantic-ai/issues/14246).
+
+## Telemetry
+
+`CDPBrowser` emits no spans of its own. Core's tool-call spans record each `browser_cdp` call, with its arguments and result under the usual content settings. Requests the egress policy refuses get no span: Chrome reports them on its event stream outside any tool call, and a refused navigation already shows in its tool result as `net::ERR_BLOCKED_BY_CLIENT`.
+
+Chrome launches when the run starts, even when the run never calls the tool, and closes when the run ends (see [Lifecycle](#lifecycle)). That launch is not traced.

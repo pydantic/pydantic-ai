@@ -333,3 +333,7 @@ the same tool wins over it.
 
 `name=` sets the activity name prefix (the agent's `name` by default), `models=` registers extra models
 by ID for `agent.run(model=...)`, and `event_stream_handler=` runs a handler as activities.
+
+## Telemetry
+
+`AzureDurableTaskDurability` emits no spans of its own. Pydantic AI spans created in orchestrator code are emitted again on every replay, so one instrumented run shows its agent run and model request spans several times (see [Replay and side effects](#replay-and-side-effects)); the spans of work done in activities are not repeated.

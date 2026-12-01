@@ -255,6 +255,10 @@ Each completed turn reports its token counts (input/output/total, plus cached to
 - **Slash commands.** The adapter does not yet advertise any commands (`available_commands`), so no slash commands appear in the client.
 - **MCP servers.** Client-offered MCP servers are surfaced to your `session_config` to turn into toolsets (advertise the transports with `mcp_capabilities`); the adapter does not auto-connect them. Resource metadata is not yet wired end-to-end.
 
+## Telemetry
+
+The adapter emits no spans of its own. It runs the agent through its normal run, so core's agent run, model request, and tool spans cover each prompt turn, and it translates the run's stream events into ACP session updates for the client. If a cancellation lands while a turn's session state is being saved, the adapter logs a warning through `logging` and answers the prompt as `cancelled`.
+
 ## API
 
 ```python {test="skip"}
