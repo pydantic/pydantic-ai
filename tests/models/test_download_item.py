@@ -19,7 +19,6 @@ from pydantic_ai.models import (
     download_item,
 )
 from pydantic_ai.models.batch import BatchRequest
-from pydantic_ai.realtime._openai_protocol import user_message_item  # pyright: ignore[reportPrivateUsage]
 
 from ..conftest import IsInstance, IsStr, try_import
 from .conftest import mock_downloads
@@ -288,23 +287,6 @@ async def test_image_generation_downloads_share_one_total_per_request(monkeypatc
         pytest.raises(ValueError, match='exceed the total of 2560 bytes'),
     ):
         await DownloadingImageModel().generate('draw')
-
-
-async def test_realtime_message_downloads_share_one_total(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The images of one realtime message share a download total."""
-    mock_downloads(
-        monkeypatch,
-        lambda request: httpx2.Response(
-            200, content=b'x' * 1024, headers={'content-type': 'image/png'}, request=request
-        ),
-    )
-    content = [ImageUrl(url=f'https://93.184.215.14/img{i}.png') for i in range(3)]
-
-    with (
-        patch('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560),
-        pytest.raises(ValueError, match='exceed the total of 2560 bytes'),
-    ):
-        await user_message_item(content, provider_name='openai', supports_images=True)
 
 
 async def test_concurrent_downloads_in_a_model_request_share_one_total(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -102,6 +102,7 @@ from pydantic_ai.usage import RequestUsage, UsageLimits
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..conftest import IsDatetime, IsNow, legacy_retry_prompt_part, no_leaked_tasks, try_import
+from ..models.conftest import mock_downloads
 from .simulation._loop import SimulatedLoop
 
 with try_import() as imports_successful:
@@ -1301,6 +1302,30 @@ async def test_tool_result_media_the_backend_cannot_read_is_refused(item: UserCo
 
     with pytest.raises(UserError, match=match):
         await connection.send(result)
+
+    assert sent == []
+
+
+async def test_tool_result_downloads_share_one_total(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The images of one tool result (here ones sent as downloaded data, rather than by URL) share one download total."""
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(
+            200, content=b'x' * 1024, headers={'content-type': 'image/png'}, request=request
+        ),
+    )
+    monkeypatch.setattr('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560)
+    sent: list[dict[str, Any]] = []
+
+    class _Recorder(OpenAILiveConnection):
+        async def _send_event(self, event: dict[str, Any]) -> None:
+            sent.append(event)  # pragma: no cover
+
+    connection = _Recorder(object(), provider_name='openai')  # pyright: ignore[reportArgumentType]
+    images = [ImageUrl(url=f'https://93.184.215.14/img{i}.png', force_download=True) for i in range(3)]
+
+    with pytest.raises(ValueError, match='exceed the total of 2560 bytes'):
+        await connection.send(ToolResult('c1', output='see these', content=images))
 
     assert sent == []
 

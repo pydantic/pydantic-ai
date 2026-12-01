@@ -19,6 +19,7 @@ from typing import Any, Literal, TypeAlias, cast, get_args, get_origin
 from unittest.mock import patch
 
 import anyio
+import httpx2
 import pytest
 from genai_prices.data_snapshot import get_snapshot
 from inline_snapshot import snapshot
@@ -119,6 +120,7 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, UsageLimits
 
 from ..conftest import IsDatetime, legacy_retry_prompt_part, try_import
+from ..models.conftest import mock_downloads
 from ..realtime_connections import lifecycle_events
 from .test_session import FakeRealtimeModel, make_tool_manager
 from .ws_helpers import collect_codec_events, collect_session_events
@@ -362,6 +364,17 @@ def _connect(
         model_settings=model_settings,
         model_request_parameters=ModelRequestParameters(function_tools=tools or []),
     )
+
+
+def _serve_images(monkeypatch: pytest.MonkeyPatch) -> list[ImageUrl]:
+    """Serve a 1 KiB PNG at every URL, and return three of them: each under the per-file cap, together over a 2560-byte total."""
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(
+            200, content=b'x' * 1024, headers={'content-type': 'image/png'}, request=request
+        ),
+    )
+    return [ImageUrl(url=f'https://93.184.215.14/img{i}.png') for i in range(3)]
 
 
 def test_realtime_url_for_gateway_provider(monkeypatch: pytest.MonkeyPatch):
@@ -2659,6 +2672,35 @@ async def test_connection_send_tool_result_unsupported_media_raises_with_nothing
                 content=['This is file doc.pdf:', BinaryContent(data=b'pdf', media_type='application/pdf')],
             )
         )
+    assert ws.sent == []
+
+
+async def test_connect_seed_downloads_share_one_total(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The images seeded from `message_history` share one download total for the whole seed."""
+    images = _serve_images(monkeypatch)
+    ws = FakeWebSocket([_created(), _updated()])
+    monkeypatch.setattr(rt_openai.websockets, 'connect', FakeConnect(ws))
+    history = [ModelRequest(parts=[UserPromptPart(content=[*images, 'describe these'])])]
+
+    with (
+        patch('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560),
+        pytest.raises(ValueError, match='exceed the total of 2560 bytes'),
+    ):
+        async with _connect(OpenAIRealtimeModel('gpt-realtime'), 'x', messages=history):
+            pass  # pragma: no cover
+
+
+async def test_connection_send_tool_result_downloads_share_one_total(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The images of one tool result share one download total."""
+    images = _serve_images(monkeypatch)
+    ws = FakeWebSocket([])
+    conn = OpenAIRealtimeConnection(ws)  # type: ignore[arg-type]
+
+    with (
+        patch('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560),
+        pytest.raises(ValueError, match='exceed the total of 2560 bytes'),
+    ):
+        await conn.send(ToolResult(tool_call_id='call_1', output='See files.', content=images))
     assert ws.sent == []
 
 

@@ -15,9 +15,11 @@ from contextlib import AbstractAsyncContextManager
 from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Any, Literal, cast
+from unittest.mock import patch
 
 import anyio
 import httpx
+import httpx2
 import pytest
 from inline_snapshot import snapshot
 
@@ -90,6 +92,7 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage
 
 from ..conftest import IsDatetime, IsSameStr, IsStr, legacy_retry_prompt_part, try_import
+from ..models.conftest import mock_downloads
 from .test_session import FakeRealtimeModel, make_tool_manager
 
 with try_import() as imports_successful:
@@ -143,6 +146,17 @@ def _connect(
         model_settings=model_settings,
         model_request_parameters=ModelRequestParameters(),
     )
+
+
+def _serve_images(monkeypatch: pytest.MonkeyPatch) -> list[ImageUrl]:
+    """Serve a 1 KiB PNG at every URL, and return three of them: each under the per-file cap, together over a 2560-byte total."""
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(
+            200, content=b'x' * 1024, headers={'content-type': 'image/png'}, request=request
+        ),
+    )
+    return [ImageUrl(url=f'https://93.184.215.14/img{i}.png') for i in range(3)]
 
 
 class _RecordingWebSocket:
@@ -1686,6 +1700,34 @@ async def test_send_tool_result_image_url_is_not_downloaded_where_images_are_uns
         await conn.send(
             ToolResult(tool_call_id='c1', output='done', content=[ImageUrl(url='https://example.com/a.png')])
         )
+
+
+async def test_send_tool_result_downloads_share_one_total(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The images of one tool result share one download total."""
+    images = _serve_images(monkeypatch)
+    session = _RecordingSession()
+    conn = _conn_with_tool_result_media(session)
+    _register_call(conn)
+
+    with (
+        patch('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560),
+        pytest.raises(ValueError, match='exceed the total of 2560 bytes'),
+    ):
+        await conn.send(ToolResult(tool_call_id='c1', output='done', content=images))
+    assert session._ws.sent == []  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_connect_seed_downloads_share_one_total(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The images seeded from `message_history` share one download total for the whole seed."""
+    images = _serve_images(monkeypatch)
+    history = [ModelRequest(parts=[UserPromptPart(content=[*images, 'describe these'])])]
+
+    with (
+        patch('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560),
+        pytest.raises(ValueError, match='exceed the total of 2560 bytes'),
+    ):
+        async with _connect(_model(_RecordingSession()), 'x', messages=history):
+            pass  # pragma: no cover
 
 
 async def test_send_tool_result_returned_file_goes_in_parts_without_provenance_tags() -> None:
