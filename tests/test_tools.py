@@ -8,7 +8,7 @@ import threading
 import time
 import types
 import warnings
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Annotated, Any, Literal, cast
@@ -57,7 +57,14 @@ from pydantic_ai.exceptions import (
     ToolFailed,
     UnexpectedModelBehavior,
 )
-from pydantic_ai.messages import AgentStreamEvent, DeferredToolResultsEvent, TextContent, ToolResultAttachment
+from pydantic_ai.messages import (
+    AgentStreamEvent,
+    DeferredToolResultsEvent,
+    FunctionToolCallEvent,
+    FunctionToolResultEvent,
+    TextContent,
+    ToolResultAttachment,
+)
 from pydantic_ai.models import _RenderedCapabilityBody
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -3331,6 +3338,39 @@ def test_unapproved_tool_invalid_args_retry():
     assert retry_parts[0].tool_name == 'my_tool'
 
 
+async def test_unapproved_tool_invalid_args_retry_streams_the_retry_result():
+    """The retry for an unapproved tool's invalid args is streamed as the call's result, so the call doesn't stay open."""
+
+    async def stream_llm(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name='my_tool', json_args='{"x": "not_an_int"}', tool_call_id='t1')}
+        else:
+            yield 'done'
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_llm), output_type=[str, DeferredToolRequests], deps_type=type(None)
+    )
+
+    @agent.tool_plain(retries=1, requires_approval=True)
+    def my_tool(x: int) -> int:
+        return x  # pragma: no cover
+
+    events: list[AgentStreamEvent] = []
+
+    async def record(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            events.append(event)
+
+    result = await agent.run('test', event_stream_handler=record)
+    assert result.output == 'done'
+    tool_events = [event for event in events if isinstance(event, (FunctionToolCallEvent, FunctionToolResultEvent))]
+    assert [(event.event_kind, event.tool_call_id) for event in tool_events] == snapshot(
+        [('function_tool_call', 't1'), ('function_tool_result', 't1')]
+    )
+    [result_event] = [event for event in tool_events if isinstance(event, FunctionToolResultEvent)]
+    assert result_event.part.outcome == 'retried'
+
+
 def test_unapproved_tool_invalid_args_max_retries_exceeded():
     """Test that invalid args on an unapproved tool raises UnexpectedModelBehavior when retries exhausted."""
 
@@ -3345,6 +3385,32 @@ def test_unapproved_tool_invalid_args_max_retries_exceeded():
 
     with pytest.raises(UnexpectedModelBehavior, match='exceeded max retries count of 0'):
         agent.run_sync('test')
+
+
+async def test_unapproved_tool_invalid_args_max_retries_exceeded_streams_the_call():
+    """An unapproved tool's call with invalid args is streamed before its exhausted retries end the run."""
+
+    async def stream_llm(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='my_tool', json_args='{"x": "not_an_int"}', tool_call_id='t1')}
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_llm), output_type=[str, DeferredToolRequests], deps_type=type(None)
+    )
+
+    @agent.tool_plain(retries=0, requires_approval=True)
+    def my_tool(x: int) -> int:
+        return x  # pragma: no cover
+
+    events: list[AgentStreamEvent] = []
+
+    async def record(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            events.append(event)
+
+    with pytest.raises(UnexpectedModelBehavior, match='exceeded max retries count of 0'):
+        await agent.run('test', event_stream_handler=record)
+    calls = [(event.tool_call_id, event.args_valid) for event in events if isinstance(event, FunctionToolCallEvent)]
+    assert calls == snapshot([('t1', False)])
 
 
 async def test_approval_required_toolset():

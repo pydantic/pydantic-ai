@@ -31,6 +31,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     TextContent,
     TextPart,
+    ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolResultAttachment,
     ToolReturn,
@@ -2071,6 +2072,27 @@ class TestAgentIntegration:
         assert isinstance(part.content, str) and 'too large' in part.content
         assert part.metadata is not None and 'overflow_handle' in part.metadata
         assert await store.read(part.metadata['overflow_handle']) == ('data line\n' * 500).encode('utf-8')
+
+    @pytest.mark.parametrize('action', [Truncate(max_chars=200), Spill()], ids=['truncate', 'spill'])
+    async def test_reduction_keeps_revealed_tools(self, tmp_path: Path, action: Truncate | Spill, anyio_backend: str):
+        """A reduced `ToolReturn` still reveals the deferred tools it named, so the model can call them."""
+        cap: ToolOutputLimits[object] = ToolOutputLimits(
+            bands=[Band(over=100, action=action)], store=LocalFileOverflowStore(base_dir=tmp_path)
+        )
+        agent = Agent(TestModel(call_tools=['big_tool']), capabilities=[cap])
+
+        @agent.tool_plain(defer_loading=True)
+        def hidden_tool() -> str:
+            return 'hidden'  # pragma: no cover
+
+        @agent.tool_plain
+        def big_tool() -> ToolReturn:
+            return ToolReturn(return_value='data line\n' * 500, tools=['hidden_tool'])
+
+        result = await agent.run('go')
+        deltas = [p for m in result.all_messages() for p in m.parts if isinstance(p, ToolAvailabilityDeltaPart)]
+        assert [d.tools_added for d in deltas] == [['hidden_tool']]
+        assert 'data line' in _big_tool_return(result.all_messages()).model_response_str()
 
     async def test_spill_preserves_non_mapping_metadata_through_agent_run(self, tmp_path: Path, anyio_backend: str):
         store = LocalFileOverflowStore(base_dir=tmp_path)

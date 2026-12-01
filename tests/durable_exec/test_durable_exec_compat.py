@@ -827,6 +827,8 @@ def test_call_tool_result_carries_every_tool_manager_control_flow_exception() ->
                 'model_name': None,
                 'model_id': None,
                 'timestamp': '2020-01-01T00:00:00Z',
+                'request_timestamp': None,
+                'duration': None,
                 'kind': 'response',
                 'provider_name': None,
                 'provider_url': None,
@@ -1328,7 +1330,7 @@ async def test_durable_run_rejects_non_user_content_tool_return_content_like_pla
 
     assert type(durable.value) is type(plain.value) is ValueError
     assert str(durable.value) == str(plain.value)
-    assert str(plain.value).startswith('`UserPromptPart.content[0]` must be a `UserContent` item, got `dict`.')
+    assert str(plain.value).startswith('`ToolResultAttachment.content` must be a `UserContent` item, got `dict`.')
     assert durability.recorded_names[-1] == 'compat__function_toolset__functions.call_tool:tool'
 
 
@@ -1481,14 +1483,20 @@ async def test_after_tool_execute_sees_tool_return_content_as_returned_in_durabl
     durable_seen, durable_messages = await run(JournalDurability())
 
     assert plain_seen == durable_seen == ['ImageUrl', 'dict']
-    user_parts = [
-        [part.content for part in message.parts if isinstance(part, UserPromptPart)]
+    attachments = [
+        [
+            attachment.content
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+            for attachment in part.attachments
+        ]
         for messages in (plain_messages, durable_messages)
         for message in messages
-        if isinstance(message, ModelRequest) and any(isinstance(part, ToolReturnPart) for part in message.parts)
+        if isinstance(message, ModelRequest)
+        and any(isinstance(part, ToolReturnPart) and part.attachments for part in message.parts)
     ]
-    expected = [[ImageUrl('https://example.com/kept.png'), ImageUrl('https://example.com/a.png')]]
-    assert user_parts == [expected, expected]
+    expected = [ImageUrl('https://example.com/kept.png'), ImageUrl('https://example.com/a.png')]
+    assert attachments == [expected, expected]
 
 
 async def test_on_tool_execute_error_is_not_called_for_tool_return_content_in_durable_run() -> None:
@@ -1514,7 +1522,7 @@ async def test_on_tool_execute_error_is_not_called_for_tool_return_content_in_du
 
     assert plain_errors == durable_errors == []
     assert durable_message == plain_message
-    assert plain_message.startswith('`UserPromptPart.content[1]` must be a `UserContent` item, got `dict`.')
+    assert plain_message.startswith('`ToolResultAttachment.content` must be a `UserContent` item, got `dict`.')
 
 
 async def test_tool_return_with_non_user_content_payload_golden() -> None:

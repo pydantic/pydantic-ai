@@ -1816,7 +1816,6 @@ def test_resolve_tool_activity_config_reads_metadata():
         'UserError',
         'PydanticUserError',
         'UnexpectedModelBehavior',
-        'FallbackExceptionGroup',
         'UsageLimitExceeded',
         'SuspendedResponseExpired',
         'WorkspaceTimeoutError',
@@ -1896,7 +1895,6 @@ def test_resolve_tool_activity_config_restores_round_tripped_types():
         'UserError',
         'PydanticUserError',
         'UnexpectedModelBehavior',
-        'FallbackExceptionGroup',
         'UsageLimitExceeded',
         'SuspendedResponseExpired',
         'WorkspaceTimeoutError',
@@ -2051,7 +2049,7 @@ async def test_tool_return_content_in_workflow_matches_plain_run(client: Client)
         repaired_history = await repaired_handle.fetch_history()
 
     assert rejected == f'ValueError: {plain.value}'
-    assert str(plain.value).startswith('`UserPromptPart.content[0]` must be a `UserContent` item, got `dict`.')
+    assert str(plain.value).startswith('`ToolResultAttachment.content` must be a `UserContent` item, got `dict`.')
     assert repaired == plain_repaired
     for name, history in (('non_user_content_agent', rejected_history), ('repaired_content_agent', repaired_history)):
         scheduled = [
