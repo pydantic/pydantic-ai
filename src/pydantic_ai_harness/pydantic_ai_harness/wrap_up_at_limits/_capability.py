@@ -88,6 +88,9 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
     `None` doesn't wrap up for time. A negative margin is refused, as it would wrap up too late.
     """
 
+    id: str | None = field(default='wrap_up_at_limits', kw_only=True)
+    """Fixed, so two `WrapUpAtLimits` on one agent combine into one, the later `prompt` winning, rather than each adding a wrap-up prompt. Pass a distinct `id` to keep them apart."""
+
     _last_remaining: float | None = field(default=None, init=False, repr=False, compare=False)
     """The seconds left before the deadline at this run's previous request."""
 

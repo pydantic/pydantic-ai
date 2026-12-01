@@ -102,6 +102,7 @@ from pydantic_ai_harness import (
     TrajectoryJudge,
     WarnNearLimits,
     WorkLog,
+    WrapUpAtLimits,
 )
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource
@@ -346,6 +347,10 @@ def _check_step_persistence(merged: StepPersistence[None]) -> None:
     assert merged.agent_name == 'second'
 
 
+def _check_wrap_up_at_limits(merged: WrapUpAtLimits[None]) -> None:
+    assert merged.prompt == 'second'
+
+
 def _check_summarizing(merged: SummarizingCompaction[None]) -> None:
     assert merged.keep_messages == 7
 
@@ -551,6 +556,13 @@ CASES: dict[str, CapabilityCase] = {
             lambda: (SpendLimits[None](), SpendLimits[None](expose_tools=False)),
             _check_spend_limits,
         )
+    ),
+    'WrapUpAtLimits': CapabilityCase(
+        Combines(
+            'one wrap-up prompt per final request; two would each add their own',
+            lambda: (WrapUpAtLimits[None](prompt='first'), WrapUpAtLimits[None](prompt='second')),
+            _check_wrap_up_at_limits,
+        ),
     ),
     'StepPersistence': CapabilityCase(
         Combines(
@@ -1006,9 +1018,6 @@ CASES: dict[str, CapabilityCase] = {
             Shell(denied_commands=[]),
             LocalWorkspace(tmp_path),
         ],
-    ),
-    'WrapUpAtLimits': CapabilityCase(
-        Anonymous('only hooks; several on one agent each add their prompt to the final request')
     ),
     'RenderWorkflows': CapabilityCase(
         Rejected('Only one durability capability can be attached to an agent.'),
