@@ -17,7 +17,7 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HandleDeferredToolCalls, WrapperCapability
-from pydantic_ai.exceptions import SkipToolExecution
+from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import (
     AgentDepsT,
@@ -36,10 +36,8 @@ from pydantic_ai_harness.permissions import (
     PermissionDecision,
     PermissionMode,
     PermissionRequest,
-    PermissionRule,
     Permissions,
     approval_ask,
-    denial_message,
     permission_requests,
 )
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
@@ -58,7 +56,6 @@ APPROVE = 'Approve'
 APPROVE_SESSION = 'Approve for this session'
 DENY = 'Deny'
 UNANSWERED = 'No one could be asked to approve it here; /permissions full lets such calls run.'
-_BROWSER_REASON = 'Browser access can reach external hosts.'
 _QUESTION_LENGTH = 500
 """What an `ask_user` question may hold; a longer command is cut, so the terminal prints it in full first."""
 
@@ -82,16 +79,7 @@ def session_permissions(
     The runtime keeps them for the session, so approvals remembered for its conversations end with it. It binds the
     `DenyUnanswered` backstop only to runs no one can be asked in: see `unattended_only`.
     """
-    permissions = Permissions[AgentDepsT](
-        lambda ctx: mode(),
-        rules=(
-            PermissionRule[AgentDepsT](
-                'ask',
-                tools=lambda _ctx, td: mode() != 'full' and td.name == 'browser_cdp',
-                reason=_BROWSER_REASON,
-            ),
-        ),
-    )
+    permissions = Permissions[AgentDepsT](lambda ctx: mode())
     return (
         permissions,
         DenyUnansweredInSession[AgentDepsT](),
@@ -111,7 +99,7 @@ class DenyUnansweredInSession(DenyUnanswered[AgentDepsT]):
     ) -> DeferredToolResults | None:
         results = await super().handle_deferred_tool_calls(ctx, requests=requests)
         if results is not None:
-            for held in (*permission_requests(requests), *_browser_requests(requests)):
+            for held in (*permission_requests(requests), *_tool_call_requests(requests)):
                 results.approvals[held.call.tool_call_id] = ToolDenied(UNANSWERED)
         return results
 
@@ -154,44 +142,62 @@ class ApprovalHandler(HandleDeferredToolCalls[AgentDepsT]):
     """Answers the calls `Permissions` holds by asking someone; a session that binds one is attended."""
 
 
-class _BrowserCall(BaseModel):
-    method: str | None = None
-    params: dict[str, object] | None = None
+_TOOL_APPROVAL_KEY = 'pax_tool_approval'
 
 
-def _browser_subject(call: ToolCallPart) -> str:
-    try:
-        parsed = _BrowserCall.model_validate(call.args_as_dict())
-    except ValidationError:
-        return 'browser_cdp'
-    url = parsed.params.get('url') if parsed.params is not None else None
-    if parsed.method is not None and isinstance(url, str):
-        return f'browser_cdp {parsed.method} {url}'
-    return f'browser_cdp {parsed.method}' if parsed.method is not None else 'browser_cdp'
+class _ToolApprovalMetadata(BaseModel):
+    reason: str
 
 
-def _browser_requests(requests: DeferredToolRequests) -> list[PermissionRequest]:
-    return [
-        PermissionRequest(call=call, action='command', subject=_browser_subject(call), reason=_BROWSER_REASON)
-        for call in requests.approvals
-        if call.tool_name == 'browser_cdp' and requests.metadata.get(call.tool_call_id) == {'reason': _BROWSER_REASON}
-    ]
+class _ToolCallRequest(PermissionRequest):
+    """A Pax plugin tool call held via `require_tool_approval` and answered through `approval_handler`."""
+
+
+def require_tool_approval(reason: str) -> ApprovalRequired:
+    """Hold a non-shell/non-write tool call for Pax's session approval handler (and `DenyUnansweredInSession`)."""
+    return ApprovalRequired(metadata={_TOOL_APPROVAL_KEY: _ToolApprovalMetadata(reason=reason).model_dump()})
+
+
+def _tool_call_requests(requests: DeferredToolRequests) -> list[_ToolCallRequest]:
+    found: list[_ToolCallRequest] = []
+    for call in requests.approvals:
+        meta = requests.metadata.get(call.tool_call_id)
+        if not isinstance(meta, dict) or _TOOL_APPROVAL_KEY not in meta:
+            continue
+        try:
+            parsed = _ToolApprovalMetadata.model_validate(meta[_TOOL_APPROVAL_KEY])
+        except ValidationError:  # pragma: no cover -- only `require_tool_approval` writes this key.
+            continue
+        found.append(
+            _ToolCallRequest(
+                call=call,
+                action='command',
+                subject=f'{call.tool_name}({call.args_as_json_str()})',
+                reason=parsed.reason,
+            )
+        )
+    return found
+
+
+def _tool_call_denial(reason: str | None) -> str:
+    message = 'The user denied this tool call, so it did not run.'
+    return f'{message} Their reason: {reason}' if reason else message
 
 
 def approval_handler(approve: Approver) -> ApprovalHandler[AgentDepsT]:
-    """Answer the calls `Permissions` holds with `approve`, leaving other deferred calls to later handlers."""
+    """Answer calls `Permissions` holds and Pax tool calls held with `require_tool_approval` using `approve`."""
     ask_harness = approval_ask(approve)
 
     async def ask(ctx: RunContext[AgentDepsT], requests: DeferredToolRequests, token: str) -> DeferredToolResults:
         results = await ask_harness(ctx, requests, token)
-        browser_held = _browser_requests(requests)
-        if not browser_held:
+        held = _tool_call_requests(requests)
+        if not held:
             return results
         approvals: dict[str, bool | DeferredToolApprovalResult] = dict(results.approvals)
-        for request in browser_held:
+        for request in held:
             chosen = await approve(request)
             approvals[request.call.tool_call_id] = (
-                ToolApproved() if chosen.approved else ToolDenied(denial_message(request, reason=chosen.reason))
+                ToolApproved() if chosen.approved else ToolDenied(_tool_call_denial(chosen.reason))
             )
         return DeferredToolResults(approvals=approvals, metadata=results.metadata)
 
@@ -228,7 +234,7 @@ def approval_question(request: PermissionRequest) -> AskUserRequest:
         text = text[: _QUESTION_LENGTH - 1] + '…'
     noun = 'command' if request.action == 'command' else 'file'
     options: list[QuestionOption] = [QuestionOption(label=APPROVE, description='Run it this once.')]
-    if request.call.tool_name != 'browser_cdp':
+    if not isinstance(request, _ToolCallRequest):
         options.append(
             QuestionOption(label=APPROVE_SESSION, description=f'Run it on this {noun} without asking again.')
         )
@@ -253,6 +259,8 @@ def shown_in_full(request: PermissionRequest) -> bool:
 
 
 def _question_text(request: PermissionRequest) -> str:
+    if isinstance(request, _ToolCallRequest):
+        return _printable(f'{request.reason} Allow this tool call?\n{request.subject}')
     if request.action == 'command':
         return _printable(f'{request.reason} Run this command?\n{request.subject}')
     return _printable(f'{request.reason} Write {request.subject}?')

@@ -6,7 +6,8 @@ or Chromium is unavailable, loading the capability returns a clear, actionable e
 """
 
 import shutil
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Generic
@@ -19,9 +20,11 @@ from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Valida
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai_harness.cdp_browser import CDPBrowser, _client as cdp_client
+from pydantic_ai_harness.cdp_browser import CDPBrowser, find_chrome
+from pydantic_ai_pax.config import PERMISSIONS_SETTING
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
+from pydantic_ai_pax.runtime.permissions import require_tool_approval
 from pydantic_ai_pax.ui.menus.field_menu import first_error
 
 CAPABILITY_ID = 'cdp_browser'
@@ -86,7 +89,7 @@ def _check_chrome_available(chrome_path: str | None) -> None:
             )
         return
     try:
-        found = cdp_client.find_chrome()
+        found = find_chrome()
     except FileNotFoundError:
         raise FileNotFoundError(
             'Chrome or Chromium is not available: no browser binary was found. '
@@ -102,11 +105,12 @@ def _check_chrome_available(chrome_path: str | None) -> None:
 
 
 @dataclass
-class _ChromeAvailabilityGuard(AbstractCapability[DepsT]):
-    """Check Chrome availability when the model loads `cdp_browser`, returning a retryable error if missing."""
+class _CDPBrowserGuard(AbstractCapability[DepsT]):
+    """Check Chrome availability on load and hold `browser_cdp` for approval outside `full` permission mode."""
 
     capability_id: str
     chrome_path: str | None
+    permission_mode: Callable[[], str]
 
     async def before_tool_execute(
         self,
@@ -121,11 +125,19 @@ class _ChromeAvailabilityGuard(AbstractCapability[DepsT]):
                 await anyio.to_thread.run_sync(_check_chrome_available, self.chrome_path)
             except FileNotFoundError as exc:
                 raise ModelRetry(str(exc)) from None
+        elif tool_def.capability_id == self.capability_id and not ctx.tool_call_approved:
+            if self.permission_mode() != 'full':
+                raise require_tool_approval('Browser access can reach external hosts.')
         return args
 
 
 class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
     """Deferred `CDPBrowser` capability with a settings menu and load-time Chrome availability check."""
+
+    def _permission_mode(self) -> str:
+        with suppress(KeyError):
+            return str(self.host.setting(PERMISSIONS_SETTING))
+        return 'full'
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings
@@ -140,7 +152,11 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
                 allowed_domains=settings.allowed_domains,
                 block_private_addresses=settings.block_private_addresses,
             ),
-            _ChromeAvailabilityGuard[DepsT](capability_id=CAPABILITY_ID, chrome_path=settings.chrome_path),
+            _CDPBrowserGuard[DepsT](
+                capability_id=CAPABILITY_ID,
+                chrome_path=settings.chrome_path,
+                permission_mode=self._permission_mode,
+            ),
         )
 
     def settings_menu(self) -> SettingsMenu:

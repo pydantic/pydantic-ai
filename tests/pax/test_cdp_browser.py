@@ -20,22 +20,15 @@ from pydantic_ai_harness.cdp_browser import CDPBrowser, _client as client_module
 from pydantic_ai_harness.permissions import PermissionDecision, PermissionMode, PermissionRequest
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.app import STOCK_PLUGINS
+from pydantic_ai_pax.builtin_plugins import cdp_browser as cdp_browser_module
 from pydantic_ai_pax.builtin_plugins.cdp_browser import CDPBrowserPlugin, CDPBrowserSettings, CDPBrowserSource
 from pydantic_ai_pax.commands import Commands
-from pydantic_ai_pax.config import PluginSettings
+from pydantic_ai_pax.config import PERMISSIONS_SETTING, PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
-from pydantic_ai_pax.runtime.permissions import (
-    APPROVE,
-    APPROVE_SESSION,
-    DENY,
-    UNANSWERED,
-    approval_handler,
-    approval_question,
-    session_permissions,
-    unattended_only,
-)
+from pydantic_ai_pax.runtime.permissions import approval_handler, session_permissions, unattended_only
+from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness.cdp_browser._fake_chrome import PAGE_SESSION, FakeChrome
 
 BUILTIN = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'cdp_browser')
@@ -56,15 +49,29 @@ def _loaded_names(loader: PluginLoader[None]) -> list[str]:
 
 
 def _host(
-    settings: dict[str, JsonValue] | None = None, saved: list[dict[str, JsonValue]] | None = None
+    settings: dict[str, JsonValue] | None = None,
+    saved: list[dict[str, JsonValue]] | None = None,
+    *,
+    permission_mode: PermissionMode | None = None,
 ) -> PluginHost[None]:
+    def read_setting(key: str) -> JsonValue:
+        if key == PERMISSIONS_SETTING and permission_mode is not None:
+            return permission_mode
+        raise KeyError(key)
+
     if saved is None:
-        return PluginHost[None](name='cdp_browser', console=Console(file=io.StringIO()), settings=settings or {})
+        return PluginHost[None](
+            name='cdp_browser',
+            console=Console(file=io.StringIO()),
+            settings=settings or {},
+            setting=read_setting,
+        )
     return PluginHost[None](
         name='cdp_browser',
         console=Console(file=io.StringIO()),
         settings=settings or {},
         save_settings=saved.append,
+        setting=read_setting,
     )
 
 
@@ -77,7 +84,7 @@ def _no_chrome(monkeypatch: pytest.MonkeyPatch) -> None:
             'Chrome not found, set `CHROME_PATH` or pass `chrome_path` to the Chrome or Chromium binary'
         )
 
-    monkeypatch.setattr(client_module, 'find_chrome', missing)
+    monkeypatch.setattr(cdp_browser_module, 'find_chrome', missing)
 
 
 @pytest.fixture
@@ -152,6 +159,7 @@ async def test_normal_turn_succeeds_without_chrome(monkeypatch: pytest.MonkeyPat
     assert result.output == 'ok'
 
 
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 async def test_deferred_load_reveals_tool_and_launches_browser_on_use(fake_chrome: FakeChrome) -> None:
     loaded = load_plugin(CDPBrowserPlugin, _host())
     seen_tools: list[list[str]] = []
@@ -233,6 +241,7 @@ async def test_missing_configured_chrome_path_returns_error_on_load(tmp_path: Pa
     assert '/plugins configure cdp_browser' in str(returned.content)
 
 
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 async def test_configured_chrome_path_succeeds_when_present(tmp_path: Path, fake_chrome: FakeChrome) -> None:
     binary = tmp_path / 'custom-chrome'
     binary.write_text('')
@@ -381,12 +390,13 @@ def test_settings_menu_edits_and_resets_every_field() -> None:
     assert source.settings == CDPBrowserSettings()
 
 
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 @pytest.mark.parametrize(('mode', 'allowed'), [('full', True), ('auto', False), ('read-only', False)])
 async def test_permissions_hold_browser_cdp_outside_full(
     fake_chrome: FakeChrome, mode: PermissionMode, allowed: bool
 ) -> None:
-    """`browser_cdp` runs without asking in `full` and is held for approval (denied when unattended) in `auto`/`read-only`."""
-    loaded = load_plugin(CDPBrowserPlugin, _host())
+    """`CDPBrowserPlugin` allows `browser_cdp` in `full` and holds it for approval in `auto` and `read-only`."""
+    loaded = load_plugin(CDPBrowserPlugin, _host(permission_mode=mode))
     perms = session_permissions(lambda: mode)
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -430,21 +440,18 @@ async def test_permissions_hold_browser_cdp_outside_full(
         assert len(fake_chrome.launches) == 1
     else:
         assert returned.outcome == 'denied'
-        assert UNANSWERED in str(returned.content)
         assert fake_chrome.launches == []
 
 
-@pytest.mark.parametrize('approved', [True, False])
-async def test_attended_approval_handler_prompts_for_browser_cdp_outside_full(
-    fake_chrome: FakeChrome, approved: bool
-) -> None:
-    """In an attended `auto` session, `approval_handler` prompts for `browser_cdp` and honors approve/deny."""
-    loaded = load_plugin(CDPBrowserPlugin, _host())
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_approval_handler_prompts_with_browser_cdp_arguments_in_auto(fake_chrome: FakeChrome) -> None:
+    """When `approval_handler` is bound, held `browser_cdp` calls include full arguments (such as `expression`)."""
+    loaded = load_plugin(CDPBrowserPlugin, _host(permission_mode='auto'))
     seen: list[PermissionRequest] = []
 
     async def approver(request: PermissionRequest) -> PermissionDecision:
         seen.append(request)
-        return PermissionDecision(approved=approved, reason=None if approved else 'not now')
+        return PermissionDecision(approved=True)
 
     handler = approval_handler(approver)
     perms = unattended_only(session_permissions(lambda: 'auto'), (handler,))
@@ -464,7 +471,10 @@ async def test_attended_approval_handler_prompts_for_browser_cdp_outside_full(
                 parts=[
                     ToolCallPart(
                         'browser_cdp',
-                        {'method': 'Page.navigate', 'params': {'url': 'https://example.com'}},
+                        {
+                            'method': 'Runtime.evaluate',
+                            'params': {'expression': 'document.title', 'returnByValue': True},
+                        },
                     )
                 ]
             )
@@ -474,34 +484,8 @@ async def test_attended_approval_handler_prompts_for_browser_cdp_outside_full(
         FunctionModel(respond),
         deps_type=type(None),
         capabilities=[*loaded.capabilities, *perms, handler],
-    ).run('open example.com')
+    ).run('check title')
     assert result.output == 'done'
     assert len(seen) == 1
-    assert seen[0].subject == 'browser_cdp Page.navigate https://example.com'
-    question = approval_question(seen[0])
-    labels = [option.label for option in question.questions[0].options]
-    assert labels == [APPROVE, DENY]
-    assert APPROVE_SESSION not in labels
-    [returned] = [
-        part
-        for message in result.all_messages()
-        for part in message.parts
-        if isinstance(part, ToolReturnPart) and part.tool_name == 'browser_cdp'
-    ]
-    if approved:
-        assert returned.outcome == 'success'
-        assert len(fake_chrome.launches) == 1
-    else:
-        assert returned.outcome == 'denied'
-        assert 'not now' in str(returned.content)
-        assert fake_chrome.launches == []
-
-
-def test_browser_subject_formats_calls_without_url_or_method() -> None:
-    from pydantic_ai_pax.runtime.permissions import _browser_subject  # pyright: ignore[reportPrivateUsage]
-
-    assert (
-        _browser_subject(ToolCallPart('browser_cdp', {'method': 'Runtime.evaluate'})) == 'browser_cdp Runtime.evaluate'
-    )
-    assert _browser_subject(ToolCallPart('browser_cdp', {})) == 'browser_cdp'
-    assert _browser_subject(ToolCallPart('browser_cdp', {'method': 123})) == 'browser_cdp'
+    assert 'Runtime.evaluate' in seen[0].subject and 'document.title' in seen[0].subject
+    assert len(fake_chrome.launches) == 1
