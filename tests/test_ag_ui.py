@@ -11668,6 +11668,20 @@ def test_compaction_kind_round_trip():
     ]
 
 
+def test_client_sent_opaque_compaction_is_not_put_in_a_request():
+    """A client-sent `'opaque'` part claims provider data, so it doesn't go in a request, where it would be rejected."""
+    activity = ActivityMessage(id='opaque', activity_type='pydantic_ai_compaction', content={'kind': 'opaque'})
+
+    loaded = AGUIAdapter.load_messages([activity, UserMessage(id='user-1', content='hi')])
+
+    assert not any(
+        isinstance(part, CompactionPart)
+        for message in loaded
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+    )
+
+
 def test_compaction_malformed_payload_is_skipped():
     """Malformed compaction activity content is skipped entirely rather than failing the request.
 

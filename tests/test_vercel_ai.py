@@ -13104,6 +13104,23 @@ def test_compaction_kind_round_trip():
     ]
 
 
+def test_client_sent_opaque_compaction_is_not_put_in_a_request():
+    """A client-sent `'opaque'` part claims provider data, so it doesn't go in a request, where it would be rejected."""
+    messages = VercelAIAdapter.load_messages(
+        [
+            UIMessage(
+                id='u1',
+                role='user',
+                parts=[DataUIPart(type='data-compaction', data={'kind': 'opaque'}), TextUIPart(text='hi')],
+            )
+        ]
+    )
+
+    assert [part for message in messages for part in message.parts if isinstance(message, ModelRequest)] == [
+        UserPromptPart('hi', timestamp=IsDatetime())
+    ]
+
+
 def _compaction_parts(messages: list[ModelMessage]) -> list[CompactionPart]:
     return [part for message in messages for part in message.parts if isinstance(part, CompactionPart)]
 

@@ -4356,7 +4356,8 @@ class CompactionPart:
     def __post_init__(self) -> None:
         # Runs on construction, `replace()` and deserialization, so a history stored before `encrypted_content` was
         # a field, with the payload in `provider_details`, loads into it. The field wins when both are set.
-        # TODO(v3): stop mirroring the payload into `provider_details`; only read the legacy key.
+        # TODO(v3): stop mirroring the payload into `provider_details`, which stores each encrypted blob twice in
+        # serialized histories, UI payloads and durable-execution payloads; only read the legacy key.
         legacy = self.provider_details.get(_LEGACY_ENCRYPTED_CONTENT_KEY) if self.provider_details else None
         if self.encrypted_content is None:
             if isinstance(legacy, str):
@@ -4874,14 +4875,19 @@ def _check_speech_part(part: SpeechPart, speaker: Literal['user', 'assistant']) 
         raise ValueError(f'`SpeechPart` in `{owner}.parts` must have `speaker={speaker!r}`, got {part.speaker!r}')
 
 
+def _is_request_compaction_part(part: CompactionPart) -> bool:
+    """Whether `part` can sit in a `ModelRequest`: a summary no provider produced, with no provider data."""
+    return (
+        part.provider_name is None
+        and part.id is None
+        and part.provider_details is None
+        and part.encrypted_content is None
+        and part.kind != 'opaque'
+    )
+
+
 def _check_compaction_part(part: CompactionPart, speaker: Literal['user', 'assistant']) -> None:
-    if speaker == 'user' and (
-        part.provider_name is not None
-        or part.id is not None
-        or part.provider_details is not None
-        or part.encrypted_content is not None
-        or part.kind == 'opaque'
-    ):
+    if speaker == 'user' and not _is_request_compaction_part(part):
         raise ValueError(
             'A `CompactionPart` in `ModelRequest.parts` is a summary no provider produced, so it must not '
             "set `provider_name`, `id`, `encrypted_content` or `provider_details`, or be `'opaque'`; a provider's "

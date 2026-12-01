@@ -63,6 +63,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
     _dangling_tool_calls_by_response,  # pyright: ignore[reportPrivateUsage]
     _drop_compaction_parts,  # pyright: ignore[reportPrivateUsage]
+    _is_request_compaction_part,  # pyright: ignore[reportPrivateUsage]
     _is_tool_result_part,  # pyright: ignore[reportPrivateUsage]
     _sanitize_messages,  # pyright: ignore[reportPrivateUsage]
 )
@@ -398,7 +399,7 @@ def structured_content_from_payload(payload: object, text: str) -> StructuredCon
 
 def is_request_compaction_part(part: CompactionPart) -> bool:
     """Whether *part* can sit in a `ModelRequest`: a summary no provider produced, with no provider data."""
-    return part.provider_name is None and part.id is None and part.provider_details is None
+    return _is_request_compaction_part(part)
 
 
 def tool_availability_delta_payload(part: ToolAvailabilityDeltaPart) -> dict[str, Any]:
