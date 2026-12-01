@@ -24,7 +24,6 @@ from pathlib import Path
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.exceptions import UserError
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -68,8 +67,6 @@ class CaseWorkflow:
 @dataclass
 class _Temporal:
     client: Client
-    refused: dict[str, str]
-    """Why Temporal refused the agent of each case it did."""
 
 
 def _activity_config() -> ActivityConfig:
@@ -83,23 +80,19 @@ def _activity_config() -> ActivityConfig:
 @pytest.fixture(scope='module')
 async def temporal(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterator[_Temporal]:
     """One dev server, and one worker for every case's agent, built here rather than at collection."""
-    refused: dict[str, str] = {}
     for name, case in CASES.items():
         if not (DURABLE_TEMPORAL.applies(name, case) and installed(name)):
             continue
         assert case.calls is not None
-        try:
-            _AGENTS[name] = Agent(
-                one_call_per_response(case.calls.made),
-                name=f'{name}_agent',
-                deps_type=type(None),
-                capabilities=[
-                    *build_case(name, tmp_path_factory.mktemp(name)),
-                    TemporalDurability[None](activity_config=_activity_config()),
-                ],
-            )
-        except UserError as error:
-            refused[name] = str(error)
+        _AGENTS[name] = Agent(
+            one_call_per_response(case.calls.made),
+            name=f'{name}_agent',
+            deps_type=type(None),
+            capabilities=[
+                *build_case(name, tmp_path_factory.mktemp(name)),
+                TemporalDurability[None](activity_config=_activity_config()),
+            ],
+        )
     async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
         client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
         async with Worker(
@@ -109,14 +102,12 @@ async def temporal(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterator[_T
             plugins=[AgentPlugin(agent) for agent in _AGENTS.values()],
             workflow_runner=_RUNNER,
         ):
-            yield _Temporal(client, refused)
+            yield _Temporal(client)
     _AGENTS.clear()
 
 
 async def _breaks(name: str, temporal: _Temporal, count_requests: Callable[[], Counter[str]]) -> list[str]:
     """How the case of `name` breaks `DURABLE_TEMPORAL`."""
-    if (refusal := temporal.refused.get(name)) is not None:
-        return [f'Temporal refuses the agent: {refusal}']
     calls = CASES[name].calls
     assert calls is not None
     workflow_id = f'{name}-{uuid.uuid4()}'
