@@ -4573,7 +4573,8 @@ class BaseToolCallPart(Generic[ArgsT_co]):
                 `False` (the default), such JSON is handled gracefully by
                 returning `{'INVALID_JSON': '<raw args>'}` so that the value
                 can still be sent to a model API (e.g. during a retry flow)
-                without crashing.
+                without crashing. A lone surrogate stays in `<raw args>`, though, so
+                that value still can't be encoded as UTF-8 to send.
         """
         if not self.args:
             return {}
