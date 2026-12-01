@@ -321,12 +321,12 @@ model as a structured message rather than raised, so the agent can decide how
 to proceed. Each result includes the run ID, which the model can pass back as
 `previous_run_id` to ask follow-up questions in the context of a previous run.
 
-Inline execution polls runs sequentially:
+With inline execution:
 
-- **Timeouts**: `timeout_ms` applies to each run individually, so a turn that
-  starts multiple runs can wait up to `timeout_ms` per run. A timed-out run
-  keeps running on Exa, and the retry prompt gives the model its run ID to
-  follow up on.
+- **Timeouts**: runs are polled sequentially and `timeout_ms` applies to each
+  run individually, so a turn that starts multiple runs can wait up to
+  `timeout_ms` per run. A timed-out run keeps running on Exa, and the retry
+  prompt gives the model its run ID to follow up on.
 - **Cancellation on abort**: if the agent run is cancelled while polling, or
   polling fails with an unrecoverable error, the capability cancels any Exa
   runs nothing will read (unfinished runs and timed-out runs left for
@@ -402,8 +402,9 @@ The default client wraps an `exa_py.AsyncExa` configured from `EXA_API_KEY` and
 exposes only the methods the capabilities call. If `EXA_API_KEY` is unset, the
 capability still constructs, and building the `Agent` fails with a setup hint.
 Because an `AsyncExa` connection pool is tied to its event loop, the default
-client rebuilds `AsyncExa` when the agent runs on a new event loop after the
-previous one stops (for example, in a second `asyncio.run`).
+client rebuilds `AsyncExa` when the agent runs on a new asyncio event loop
+after the previous one stops (for example, in a second `asyncio.run`). Under
+Trio it keeps the existing client.
 
 Pass a custom client to configure authentication or the base URL explicitly, or
 to substitute a fake in tests. Any object satisfying the `ExaClient` protocol
