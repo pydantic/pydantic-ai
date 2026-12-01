@@ -67,6 +67,35 @@ you store a `Conversation` without a `ConversationStore`. See
 [Input and History](./INPUT-AND-HISTORY.md#work-with-message-history) and **A failed run's work
 isn't lost** in `SKILL.md`.
 
+## Use the memory you already have
+
+If the application already stores what the agent needs to remember about an account, customer or other entity, that database is the agent's memory. Don't add a second store for it. Expose it as a typed, entity-scoped read (and write) tool whose entity comes from `ctx.deps`, not from a model-supplied argument, so the model can't ask for another entity's records. For data the model should read before the user's question, load the slice in your code and put it in the prompt, or enqueue it with `ctx.enqueue(..., placement='before_prompt')` (see [Capabilities and Hooks](./CAPABILITIES-AND-HOOKS.md)).
+
+```python {test="skip" lint="skip"}
+from dataclasses import dataclass
+
+from pydantic_ai import Agent, RunContext
+
+
+@dataclass
+class Deps:
+    account_id: str
+    db: Database  # your own database client
+
+
+agent = Agent('openai:gpt-5.2', deps_type=Deps)
+
+
+@agent.tool
+async def get_open_invoices(ctx: RunContext[Deps]) -> list[Invoice]:
+    """List this account's open invoices."""
+    return await ctx.deps.db.open_invoices(ctx.deps.account_id)
+```
+
+The Harness `Memory` capability is for the other case: a notebook the model itself writes and searches across runs, whose namespace is likewise resolved by your code (for example from `ctx.deps`), not by the model. See the [Pydantic AI Harness docs](https://pydantic.dev/docs/ai/harness/).
+
+When several independent consumers (webhooks, queue workers, users) act on one account, key the `ConversationStore` conversation by the account or entity (`Conversation(conversation_id=account_id)`) so they share one history, and expect the conflicts above: `save` raises `ConversationConflict` when another consumer saved first. Pydantic AI doesn't order runs per account, so if concurrent runs must not both act, serialize them per account yourself (a queue partitioned by account, or a lock) before the run.
+
 ## Human approval that resumes later
 
 [Deferred tools](./TOOLS-ADVANCED.md) end the run, and a later run resumes it. The run does not sit
