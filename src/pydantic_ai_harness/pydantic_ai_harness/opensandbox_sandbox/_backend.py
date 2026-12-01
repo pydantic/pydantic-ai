@@ -18,8 +18,10 @@ changing how sandboxes are created, attached to, or how commands run and stop:
 - A sandbox's `timeout` deletes it when it runs out, files included; `renew` sets a new one.
 - The SDK runs on asyncio only, and each `Sandbox` holds an HTTP transport bound to the event loop that opened it.
 
-File operations go through execd's file API (`Sandbox.files`), which answers a download of a directory with a
-500 and deletes a missing path without error, so the backend probes file type and existence before it acts.
+File operations go through execd's file API (`Sandbox.files`). It answers a probe of a missing path with a 404,
+drops the connection on a download of a directory, deletes a missing path without error and follows a symlink it
+deletes, so the backend probes type and existence before it acts. It also expands `$NAME` in a path, so a path
+holding `$`, and the removal of a symlink, go through the shell instead.
 """
 
 from __future__ import annotations as _annotations
@@ -29,9 +31,10 @@ import posixpath
 import secrets
 import shlex
 import time
-from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from datetime import timedelta
+from typing import TypeVar
 
 import anyio
 import anyio.lowlevel
@@ -50,6 +53,7 @@ from pydantic_ai.workspaces import (
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
+from pydantic_ai.workspaces.workspace import _ShellFilesystem  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_harness._workspace_provider import (
     absolute_path,
     check_env,
@@ -81,6 +85,8 @@ __all__ = ('OpenSandboxBackend', 'destroy_sandbox')
 PROVIDER = 'opensandbox'
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar('_T')
 
 _PID_DIR = '/tmp/pydantic-ai'
 """Where each command records its PID for a later stop. The server creates the sandbox, so unlike Docker's there is
@@ -175,10 +181,6 @@ def _api_errors(context: str) -> Generator[None]:
     try:
         yield
     except SandboxApiException as error:
-        # execd reports a file the shell refused through the errno text in a 500's message; the
-        # workspace contract wants the shell's own exception for it.
-        if 'permission denied' in str(error).lower():
-            raise PermissionError(f'{context}: {error}') from error
         if error.status_code in (401, 403):
             # The code alone keeps any credential out of the error.
             raise WorkspaceUnavailableError(
@@ -187,6 +189,50 @@ def _api_errors(context: str) -> Generator[None]:
         if error.status_code in (400, 404, 422):
             raise WorkspaceUnavailableError(f'{context}: {error}') from error
         raise
+
+
+_PATH_ERRORS: tuple[tuple[str, type[OSError]], ...] = (
+    ('permission denied', PermissionError),
+    ('not a directory', NotADirectoryError),
+    ('is a directory', IsADirectoryError),
+)
+"""The errno text execd puts in a 500's message for a path it could not use, and the builtin error each means."""
+
+
+@contextmanager
+def _file_errors(context: str, path: str) -> Generator[None]:
+    """Translate execd's file API errors: a missing path and a path-level 500 are the builtin file errors.
+
+    Every other refusal, an authentication failure included, goes through `_api_errors`.
+    """
+    with _api_errors(context):
+        try:
+            yield
+        except SandboxApiException as error:
+            if error.status_code == 404 and error.error.code == 'FILE_NOT_FOUND':
+                raise FileNotFoundError(path) from error
+            if error.status_code == 500:
+                message = str(error).lower()
+                for marker, builtin in _PATH_ERRORS:
+                    if marker in message:
+                        raise builtin(f'{context}: {error}') from error
+            raise
+
+
+class _ShellOnly(Exception):
+    """A file operation execd's file API would get wrong, which runs as shell commands instead."""
+
+
+def _native_path(path: str) -> str:
+    """Return `path` for execd's file API, or raise `_ShellOnly` when execd would not take it literally.
+
+    execd expands `$NAME` and `${NAME}` in every path it is given (before 1.2, `$1`, `$$` and the like too), so
+    a literal `$` could make it act on a path other than the one `Workspace` checked; such operations run as
+    shell commands instead, which take the path as written.
+    """
+    if '$' in path:
+        raise _ShellOnly(path)
+    return path
 
 
 async def destroy_sandbox(sandbox_id: str, connection: ConnectionConfig | None = None) -> None:
@@ -214,9 +260,9 @@ class OpenSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
     [`OpenSandbox.destroy`][pydantic_ai_harness.opensandbox_sandbox.OpenSandbox.destroy] with its ref.
 
     The image needs a POSIX `sh` and the usual file utilities. File operations go through execd's file API
-    (`Sandbox.files`): the backend probes file type and existence first, resolves symlinks with a `realpath`
-    command probe, and maps provider errors onto the protocol's typed errors. The OpenSandbox SDK runs on asyncio
-    only, so under Trio every operation raises `UserError`.
+    (`Sandbox.files`), resolving symlinks with a shell command; a path holding `$`, which execd would expand, and
+    the removal of a symlink run through the shell. The OpenSandbox SDK runs on asyncio only, so under Trio every
+    operation raises `UserError`.
 
     Args:
         image: The image for a new sandbox. Pass it or `ref`, not both.
@@ -314,36 +360,37 @@ class OpenSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
         return self._ref
 
     _NEW_FILE_MODE = 644
-    """execd file modes are the usual octal digits as an integer; the issue proposes `644` for new files."""
+    """execd file modes are the usual octal digits as an integer; a new file is not made executable."""
 
     async def read_bytes(self, path: str) -> bytes:
         """Read a file as bytes through execd's download endpoint, following symlinks."""
         absolute_path('path', path)
-        async with self._operation():
-            sandbox = await self._acquire()
+
+        async def native(sandbox: Sandbox) -> bytes:
             info = await self._info(sandbox, path)
             if info is None:
                 raise FileNotFoundError(path)
             if info.entry_type == 'directory':
+                # execd drops the connection on a download of a directory.
                 raise IsADirectoryError(path)
             if info.entry_type != 'file':
+                # A FIFO without a writer would block execd's read.
                 raise OSError(f'not a regular file: {path}')
-            with _api_errors(f'read {path}'):
+            with _file_errors(f'read {path}', path):
                 return await sandbox.files.read_bytes(path)
+
+        return await self._files(path, native, lambda shell: shell.read_bytes(path))
 
     async def write_bytes(self, path: str, data: bytes) -> None:
         """Write bytes, creating missing parents, writing through a leaf symlink, keeping an existing file's mode."""
         absolute_path('path', path)
-        async with self._operation():
-            sandbox = await self._acquire()
-            try:
-                target = await Workspace(self).realpath(path)
-            except WorkspaceError as error:
-                raise OSError(f'too many levels of symbolic links at {path}') from error
+
+        async def native(sandbox: Sandbox) -> None:
+            target = _native_path(await Workspace(self).realpath(path))
             parent = posixpath.dirname(target)
             parent_info = await self._info(sandbox, parent)
             if parent_info is None:
-                with _api_errors(f'create parent directories for {path}'):
+                with _file_errors(f'create parent directories for {path}', parent):
                     await sandbox.files.create_directories([WriteEntry(path=parent)])
             elif parent_info.entry_type != 'directory':
                 raise NotADirectoryError(parent)
@@ -352,15 +399,19 @@ class OpenSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
             if info is not None:
                 if info.entry_type == 'directory':
                     raise IsADirectoryError(path)
-                mode = info.mode or mode
-            with _api_errors(f'write {path}'):
+                # execd sets the mode it is given, so an existing file's is passed back, `0` included: execd
+                # leaves the mode alone for `0`.
+                mode = info.mode
+            with _file_errors(f'write {path}', path):
                 await sandbox.files.write_file(path=target, data=data, mode=mode)
+
+        await self._files(path, native, lambda shell: shell.write_bytes(path, data))
 
     async def stat(self, path: str) -> FileEntry:
         """Return a `FileEntry` for `path`, following symlinks as the local backend does."""
         absolute_path('path', path)
-        async with self._operation():
-            sandbox = await self._acquire()
+
+        async def native(sandbox: Sandbox) -> FileEntry:
             info = await self._info(sandbox, path)
             if info is None:
                 raise FileNotFoundError(path)
@@ -371,45 +422,44 @@ class OpenSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
                 size=None if info.entry_type == 'directory' else info.size,
             )
 
+        return await self._files(path, native, lambda shell: shell.stat(path))
+
     async def list_dir(self, path: str) -> Sequence[FileEntry]:
         """List a directory; execd refuses a directory reached through a symlink, so resolve first."""
         absolute_path('path', path)
-        async with self._operation():
-            sandbox = await self._acquire()
-            try:
-                target = await Workspace(self).realpath(path)
-            except WorkspaceError as error:
-                raise OSError(f'too many levels of symbolic links at {path}') from error
+
+        async def native(sandbox: Sandbox) -> Sequence[FileEntry]:
+            target = await Workspace(self).realpath(path)
             info = await self._info(sandbox, target)
             if info is None:
                 raise FileNotFoundError(path)
             if info.entry_type != 'directory':
                 raise NotADirectoryError(path)
-            with _api_errors(f'list {path}'):
-                entries = await sandbox.files.list_directory(DirectoryListEntry(path=target))
-            result: list[FileEntry] = []
-            for entry in sorted(entries, key=lambda entry: entry.path):
-                name = posixpath.basename(entry.path)
-                child_path = posixpath.join(path, name)
-                if entry.entry_type == 'symlink':
-                    # Follow child links for type and size, as the local backend does; a broken link keeps
-                    # its own entry with `is_dir=False` and no size.
-                    entry = await self._info(sandbox, child_path) or entry
-                result.append(
-                    FileEntry(
-                        name=name,
-                        path=child_path,
-                        is_dir=entry.entry_type == 'directory',
-                        size=None if entry.entry_type == 'directory' else entry.size,
-                    )
-                )
-            return result
+            with _file_errors(f'list {path}', path):
+                entries = await sandbox.files.list_directory(DirectoryListEntry(path=target, depth=1))
+            ordered = sorted(entries, key=lambda entry: entry.path)
+            return [await self._child_entry(sandbox, path, entry) for entry in ordered]
+
+        return await self._files(path, native, lambda shell: shell.list_dir(path))
+
+    async def _child_entry(self, sandbox: Sandbox, directory: str, entry: EntryInfo) -> FileEntry:
+        """The `FileEntry` for a listed child, following a symlink for type and size as the local backend does."""
+        name = posixpath.basename(entry.path)
+        path = posixpath.join(directory, name)
+        if entry.entry_type == 'symlink':
+            target = await self._info(sandbox, path)
+            if target is None:
+                # A broken link is a file of unknown size.
+                return FileEntry(name=name, path=path, is_dir=False, size=None)
+            entry = target
+        is_dir = entry.entry_type == 'directory'
+        return FileEntry(name=name, path=path, is_dir=is_dir, size=None if is_dir else entry.size)
 
     async def make_dir(self, path: str) -> None:
         """Create a directory and any missing parents; an existing directory is fine, an existing file is not."""
         absolute_path('path', path)
-        async with self._operation():
-            sandbox = await self._acquire()
+
+        async def native(sandbox: Sandbox) -> None:
             parent = posixpath.dirname(path)
             parent_info = await self._info(sandbox, parent)
             if parent_info is not None and parent_info.entry_type != 'directory':
@@ -419,19 +469,18 @@ class OpenSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
                 if info.entry_type == 'directory':
                     return
                 raise FileExistsError(path)
-            with _api_errors(f'create directory {path}'):
+            with _file_errors(f'create directory {path}', path):
                 await sandbox.files.create_directories([WriteEntry(path=path)])
+
+        await self._files(path, native, lambda shell: shell.make_dir(path))
 
     async def remove(self, path: str) -> None:
         """Remove a file, symlink (the link itself, not its target), FIFO, or directory tree; missing refuses."""
         absolute_path('path', path)
-        async with self._operation():
-            sandbox = await self._acquire()
+
+        async def native(sandbox: Sandbox) -> None:
             working_dir = await self.working_dir()
-            try:
-                resolved_parent = await Workspace(self).realpath(posixpath.dirname(path))
-            except WorkspaceError as error:
-                raise OSError(f'too many levels of symbolic links at {path}') from error
+            resolved_parent = await Workspace(self).realpath(posixpath.dirname(path))
             target = posixpath.join(resolved_parent, posixpath.basename(path))
             if working_dir == target or working_dir.startswith(target.rstrip('/') + '/'):
                 raise ValueError('cannot remove the workspace root or its ancestor')
@@ -439,37 +488,65 @@ class OpenSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
             if entry is None:
                 # execd deletes a missing path without error, so probe first to keep the typed error.
                 raise FileNotFoundError(path)
-            with _api_errors(f'remove {path}'):
+            if entry.entry_type == 'symlink':
+                # execd's file delete follows a link: it refuses one to a directory and keeps a broken one.
+                raise _ShellOnly
+            with _file_errors(f'remove {path}', path):
                 if entry.entry_type == 'directory':
                     await sandbox.files.delete_directories([target])
                 else:
                     await sandbox.files.delete_files([target])
 
+        await self._files(path, native, lambda shell: shell.remove(path))
+
     async def exists(self, path: str) -> bool:
         """Whether `path`, or the target of a symlink at `path`, exists."""
         absolute_path('path', path)
+
+        async def native(sandbox: Sandbox) -> bool:
+            try:
+                return await self._info(sandbox, path) is not None
+            except OSError:
+                # Such as a path under a file, as `os.path.exists` reports it.
+                return False
+
+        return await self._files(path, native, lambda shell: shell.exists(path))
+
+    async def _files(
+        self,
+        path: str,
+        native: Callable[[Sandbox], Awaitable[_T]],
+        shell: Callable[[_ShellFilesystem], Awaitable[_T]],
+    ) -> _T:
+        """Run a file operation on `path` with execd's file API, or as shell commands where execd can't.
+
+        `native` raises `_ShellOnly` for a path that only symlink resolution reveals to hold `$`, or an entry
+        execd's API would mishandle.
+        """
         async with self._operation():
             sandbox = await self._acquire()
             try:
-                return await self._info(sandbox, path) is not None
-            except (OSError, WorkspaceError):
-                return False
+                _native_path(path)
+                return await native(sandbox)
+            except _ShellOnly:
+                return await shell(_ShellFilesystem(self))
+            except SandboxException as error:
+                raise await self._translate(sandbox, error) from error
 
     async def _entry(self, sandbox: Sandbox, path: str) -> EntryInfo | None:
         """`get_file_info` on exactly `path`, which does not follow symlinks; `None` when missing."""
-        with _api_errors(f'inspect {path}'):
-            entries = await sandbox.files.get_file_info([path])
-        return entries.get(path)
+        try:
+            with _file_errors(f'inspect {path}', path):
+                entries = await sandbox.files.get_file_info([_native_path(path)])
+        except FileNotFoundError:
+            return None
+        return entries[path]
 
     async def _info(self, sandbox: Sandbox, path: str) -> EntryInfo | None:
         """Probe `path`, following a leaf symlink; `None` when it or its target is missing."""
         info = await self._entry(sandbox, path)
         if info is not None and info.entry_type == 'symlink':
-            try:
-                target = await Workspace(self).realpath(path)
-            except WorkspaceError:
-                return None
-            return await self._entry(sandbox, target)
+            return await self._entry(sandbox, await Workspace(self).realpath(path))
         return info
 
     async def get_sandbox(self) -> Sandbox:

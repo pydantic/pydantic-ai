@@ -69,6 +69,11 @@ def _error(status: int, code: str, message: str) -> httpx.Response:
     return _json(status, {'code': code, 'message': message})
 
 
+def _errno_text(error: OSError) -> str:
+    """The text Go's `syscall.Errno` gives, which execd puts in its error messages."""
+    return str(error.strerror).lower()
+
+
 _CREDENTIALS = TypeAdapter(list[dict[str, object]])
 """The credentials the SDK sends to the vault, each with a `name`."""
 
@@ -119,6 +124,8 @@ class FakeOpenSandbox(httpx.AsyncBaseTransport):
         self.sandboxes: dict[str, FakeSandbox] = {}
         self.renewals: list[tuple[str, str]] = []
         self.requests: list[str] = []
+        self.upload_modes: list[int] = []
+        """The mode each file upload carried, as execd reads it: octal digits as an integer."""
         self.lose_create_response = False
         """Create the sandbox, then fail the request as a timeout, as an SDK request timeout on Kubernetes does."""
         self.during_create: Callable[[], object] | None = None
@@ -302,10 +309,6 @@ class FakeOpenSandbox(httpx.AsyncBaseTransport):
                 return self._files_download(request)
             case ['files', 'upload']:
                 return await self._files_upload(request)
-            case ['files', 'mv']:
-                return self._files_mv(request)
-            case ['files', 'permissions']:
-                return self._files_permissions(request)
             case ['files']:
                 return self._files_delete(request)
             case ['directories', 'list']:
@@ -356,12 +359,9 @@ class FakeOpenSandbox(httpx.AsyncBaseTransport):
             stream=_EventStream(self, sandbox, execution_id, process, queue),
         )
 
-    def _entry_info(self, path: str) -> dict[str, Any] | None:
-        """execd `get_files_info`: symlinks are not followed, missing paths just omit the key."""
-        try:
-            st = os.lstat(path)
-        except OSError:
-            return None
+    def _entry_info(self, path: str) -> dict[str, Any]:
+        """execd's `FileInfo` for `path`, which does not follow a symlink."""
+        st = os.lstat(path)
         kind = st.st_mode & 0o170000
         # Unix file-type masks: symlink, directory, FIFO, regular file.
         if kind == 0o120000:
@@ -384,29 +384,25 @@ class FakeOpenSandbox(httpx.AsyncBaseTransport):
         }
 
     def _files_info(self, request: httpx.Request) -> httpx.Response:
-        infos = {}
+        infos: dict[str, dict[str, Any]] = {}
         for path in request.url.params.get_list('path'):
-            info = self._entry_info(path)
-            if info is not None:
-                infos[path] = info
+            # execd fails the whole request on the first path it cannot inspect.
+            try:
+                infos[path] = self._entry_info(path)
+            except FileNotFoundError as error:
+                return _error(404, 'FILE_NOT_FOUND', f'file not found. file not found: {path}: {error.strerror}')
+            except OSError as error:
+                return _error(500, 'RUNTIME_ERROR', f'error accessing file: lstat {path}: {_errno_text(error)}')
         return httpx.Response(200, json=infos)
 
     def _files_download(self, request: httpx.Request) -> httpx.Response:
         path = request.url.params['path']
-        info = self._entry_info(path)
-        if info is None:
-            return _error(404, 'NOT_FOUND', f'no such file: {path}')
-        if info['type'] == 'directory':
-            # execd answers a download of a directory with a 500.
-            return _error(500, 'INTERNAL_ERROR', f'cannot read a directory: {path}')
-        offset = int(range_start[6:].split('-')[0]) if (range_start := request.headers.get('range', 'bytes=0-')) else 0
         try:
             with open(path, 'rb') as file:
-                file.seek(offset)
                 data = file.read()
         except OSError as error:
-            # execd answers a file the shell cannot open with a 500 carrying the errno text.
-            return _error(500, 'INTERNAL_ERROR', f'open {path}: {(error.strerror or str(error)).lower()}')
+            # execd answers a file it cannot open with a 500 carrying the errno text.
+            return _error(500, 'RUNTIME_ERROR', f'open {path}: {_errno_text(error)}')
         return httpx.Response(200, content=data, headers={'accept-ranges': 'bytes'})
 
     async def _files_upload(self, request: httpx.Request) -> httpx.Response:
@@ -429,49 +425,33 @@ class FakeOpenSandbox(httpx.AsyncBaseTransport):
         for metadata_part, file_part in zip(parts[::2], parts[1::2], strict=True):
             metadata = json.loads(metadata_part[1])
             path, mode = str(metadata['path']), int(str(metadata.get('mode', 755)), 8)
+            self.upload_modes.append(int(f'{mode:o}'))
             os.makedirs(os.path.dirname(path), exist_ok=True)
             try:
                 with open(path, 'wb') as file:
                     file.write(file_part[1])
             except OSError as error:
-                # execd answers a file the shell cannot open with a 500 carrying the errno text.
-                return _error(500, 'INTERNAL_ERROR', f'open {path}: {(error.strerror or str(error)).lower()}')
-            os.chmod(path, mode)
+                # execd answers a file it cannot open with a 500 carrying the errno text.
+                return _error(500, 'RUNTIME_ERROR', f'open {path}: {_errno_text(error)}')
+            # execd leaves the mode alone when it is given `0`.
+            os.chmod(path, mode or os.stat(path).st_mode)
         return _json(200)
 
     def _files_list(self, request: httpx.Request) -> httpx.Response:
         path = request.url.params['path']
-        info = self._entry_info(path)
-        if info is None:
-            return _error(404, 'NOT_FOUND', f'no such directory: {path}')
-        if info['type'] != 'directory':
-            # execd refuses to list a directory reached through a symlink.
-            return _error(500, 'INTERNAL_ERROR', f'not a directory: {path}')
-        entries: list[dict[str, Any]] = []
-        for child in sorted(os.listdir(path)):
-            child_info = self._entry_info(os.path.join(path, child))
-            if child_info is not None:
-                entries.append(child_info)
+        # execd before 1.1.1 lists the whole tree when no depth is given.
+        assert request.url.params['depth'] == '1'
+        # execd refuses a symlink or a file here, which the backend resolves and probes first.
+        assert os.path.isdir(path) and not os.path.islink(path)
+        entries = [self._entry_info(os.path.join(path, child)) for child in sorted(os.listdir(path))]
         return httpx.Response(200, json=entries)
-
-    def _files_mv(self, request: httpx.Request) -> httpx.Response:
-        for entry in json.loads(request.content):
-            src = entry.get('src') or entry.get('source')
-            dest = entry.get('dest') or entry.get('destination')
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            os.replace(src, dest)
-        return _json(200)
-
-    def _files_permissions(self, request: httpx.Request) -> httpx.Response:
-        for path, spec in json.loads(request.content).items():
-            os.chmod(path, int(str(spec['mode']), 8))
-        return _json(200)
 
     def _files_delete(self, request: httpx.Request) -> httpx.Response:
         for path in request.url.params.get_list('path'):
-            # A missing path deletes without error; a directory must go through delete_directories.
-            if os.path.lexists(path) and not (os.path.isdir(path) and not os.path.islink(path)):
-                os.remove(path)
+            # execd follows a symlink here: a missing target deletes nothing, without error, and a directory
+            # is refused. The backend removes neither a symlink nor a missing path through this.
+            assert os.path.isfile(path) and not os.path.islink(path)
+            os.remove(path)
         return _json(200)
 
     def _directories(self, request: httpx.Request) -> httpx.Response:
