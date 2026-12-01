@@ -1288,9 +1288,12 @@ def test_strip_approval_handler_unwraps_wrapped_combined_capability() -> None:
     assert isinstance(stripped_dc.wrapped, CombinedCapability)
     assert list(stripped_dc.wrapped.capabilities) == [keep]
 
-    stripped_plain = _strip_approval_handler(_PlainWrapper(combined))
-    assert isinstance(stripped_plain, CombinedCapability)
-    assert list(stripped_plain.capabilities) == [keep]
+    original_plain = _PlainWrapper(combined)
+    stripped_plain = _strip_approval_handler(original_plain)
+    assert isinstance(stripped_plain, _PlainWrapper)
+    assert stripped_plain is not original_plain
+    assert isinstance(stripped_plain.wrapped, CombinedCapability)
+    assert list(stripped_plain.wrapped.capabilities) == [keep]
 
 
 async def test_strip_approval_handler_filters_dynamic_capability() -> None:

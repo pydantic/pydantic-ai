@@ -3,6 +3,7 @@
 stdout carries the protocol alone, so anything else Pax says goes to stderr.
 """
 
+import copy
 import sys
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -308,7 +309,9 @@ def _strip_wrapped_approval_handler(
             return replace(capability, wrapped=stripped)
         except TypeError:
             pass
-    return stripped
+    cloned = copy.copy(capability)
+    object.__setattr__(cloned, 'wrapped', stripped)
+    return cloned
 
 
 def _strip_approval_handler(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
