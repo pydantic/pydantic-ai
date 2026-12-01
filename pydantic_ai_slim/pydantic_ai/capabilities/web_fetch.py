@@ -109,7 +109,8 @@ class WebFetch(NativeOrLocalTool[AgentDepsT]):
         except ImportError:
             # Without the `web-fetch` optional group, `local` can't be the bundled tool.
             return True
-        # The built tool rather than the declared `local=True`, which `dataclasses.replace` doesn't carry over.
+        # Read off the tool `web_fetch_tool` builds, whose function is a bound method of its `WebFetchLocalTool`, rather
+        # than off the declared `local=True`, which `dataclasses.replace` doesn't carry over.
         fetch_tool = local.function.__self__ if inspect.ismethod(local.function) else None
         return not (
             isinstance(fetch_tool, WebFetchLocalTool)
