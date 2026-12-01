@@ -133,7 +133,7 @@ The model chooses when to search or read a link. URL reading only considers [lin
 
 The tools take no domain filters or use limits, so a [restricting parameter](../native-tools.md#restricting-parameters) makes the tool unsupported. Keep the complete message history: DeepSeek signs each page it reads, and sending the signature back restores the page in later turns, including turns with the web tools off. Use `DeepSeekResponsesModel` for those turns too.
 
-DeepSeek rejects any response format but text alongside these tools, so use plain text or [`ToolOutput`][pydantic_ai.output.ToolOutput] output, and leave `openai_top_logprobs` unset.
+DeepSeek rejects any response format but text alongside these tools, so use plain text or [`ToolOutput`][pydantic_ai.output.ToolOutput] output, and leave `openai_top_logprobs` unset. When the agent also has function tools or uses `ToolOutput`, `WebSearch()` needs [thinking](#structured-output-and-thinking) on, which is the default: with thinking off, DeepSeek rejects the request with a 400 error. `WebFetch()` doesn't have this limit.
 
 [`RequestUsage.details`][pydantic_ai.usage.RequestUsage.details] holds DeepSeek's non-zero `tool_search`, `tool_fetch` and `tool_image_search` counts. DeepSeek [doesn't bill](https://api-docs.deepseek.com/quick_start/pricing/) these calls, so `web_searches` stays unset.
 
