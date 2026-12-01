@@ -206,7 +206,7 @@ async def _probe(model: Model, path: FilePath, fmt: Format, settings: ModelSetti
         return 'rejected_by_provider'
     except ModelAPIError:
         # Any other API error, such as Pydantic AI refusing the request for a reason that isn't the file, needs a look.
-        raise
+        raise  # pragma: no cover
     # Adapters refuse a type they can't encode with one of these: Bedrock raises `ValueError` for an unknown media type,
     # and OpenAI Chat's audio mapping asserts the format.
     except (UserError, NotImplementedError, RuntimeError, ValueError, AssertionError):
@@ -245,7 +245,7 @@ async def test_probe(
     )
     outcomes = {fmt.file: await _probe(model, path, fmt, PROBE_SETTINGS.get(provider)) for fmt in FORMATS}
     key = _support_key(provider, path)
-    if request.config.getoption('record_mode') not in (None, 'none'):
+    if request.config.getoption('record_mode') not in (None, 'none'):  # pragma: no cover
         support = load_support()
         support[key] = outcomes
         SUPPORT_FILE.write_text(json.dumps(dict(sorted(support.items())), indent=2) + '\n')
@@ -354,10 +354,8 @@ def render_support_table(support: dict[str, dict[str, Outcome]]) -> str:
         '|' + '---|' * (len(KIND_COLUMNS) + 2),
     ]
     for provider in sorted(PROBE_MODELS, key=lambda p: CONFIG_LABELS[p]):
-        prompt = support.get(_support_key(provider, 'user_prompt'))
-        tool = support.get(_support_key(provider, 'tool_return'))
-        if prompt is None or tool is None:
-            continue
+        prompt = support[_support_key(provider, 'user_prompt')]
+        tool = support[_support_key(provider, 'tool_return')]
         cells = [
             _read_list([fmt for fmt in FORMATS if fmt.kind == kind and prompt[fmt.file] == 'read'])
             for kind, _ in KIND_COLUMNS
@@ -377,7 +375,7 @@ def test_docs_table_is_current(request: pytest.FixtureRequest):
     page = DOCS_PAGE.read_text()
     start, end = page.index(TABLE_START) + len(TABLE_START), page.index(TABLE_END)
     table = '\n' + render_support_table(load_support()) + '\n'
-    if request.config.getoption('record_mode') not in (None, 'none'):
+    if request.config.getoption('record_mode') not in (None, 'none'):  # pragma: no cover
         DOCS_PAGE.write_text(page[:start] + table + page[end:])
         return
     assert page[start:end] == table
