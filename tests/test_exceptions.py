@@ -379,6 +379,39 @@ def test_a_failed_runs_conversation_survives_pickling(make_error: Callable[[], A
     assert restored.conversation == conversation
 
 
+@pytest.mark.parametrize(
+    'error',
+    [
+        pytest.param(
+            ToolRetriesExceeded('too many', tool_name='made_up', max_retries=2, last_cause='unknown_tool'),
+            id='ToolRetriesExceeded',
+        ),
+        pytest.param(
+            OutputRetriesExceeded('too many', tool_name='final_result', max_retries=1, last_cause='no_output'),
+            id='OutputRetriesExceeded',
+        ),
+    ],
+)
+def test_retries_exceeded_keeps_its_fields_and_attached_state_when_pickled(
+    error: ToolRetriesExceeded | OutputRetriesExceeded,
+):
+    """Durable engines pickle a run's error, so the retry fields and the conversation attached to it must survive."""
+    conversation = Conversation(messages=[ModelRequest.user_text_prompt('Hello')])
+    error._pydantic_ai_conversation = conversation  # pyright: ignore[reportPrivateUsage]
+
+    restored = pickle.loads(pickle.dumps(error))
+
+    assert type(restored) is type(error)
+    assert isinstance(restored, UnexpectedModelBehavior)
+    assert (restored.message, restored.tool_name, restored.max_retries, restored.last_cause) == (
+        error.message,
+        error.tool_name,
+        error.max_retries,
+        error.last_cause,
+    )
+    assert restored.conversation == conversation
+
+
 def test_categorized_http_error_reads_as_its_category():
     """An HTTP error with a category is named after the category wherever its class is shown, but stays both."""
     error = ModelHTTPError.for_category(ModelRateLimitError, status_code=429, model_name='model')

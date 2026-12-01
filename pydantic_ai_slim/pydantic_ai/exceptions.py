@@ -682,16 +682,19 @@ class ToolRetriesExceeded(UnexpectedModelBehavior):
     max_retries: int
     """The retry limit that was exceeded."""
     last_cause: ToolRetryCause
-    """Why the last call had to be retried."""
+    """Why the last call had to be retried, as the `cause` of its [`RetryInfo`][pydantic_ai.messages.RetryInfo]:
+    `'validation_error'`, `'model_retry'`, `'unknown_tool'` or `'unavailable_tool'`."""
 
     def __init__(self, message: str, tool_name: str, max_retries: int, last_cause: ToolRetryCause):
         self.tool_name = tool_name
         self.max_retries = max_retries
-        self.last_cause: ToolRetryCause = last_cause
+        self.last_cause = last_cause
         super().__init__(message)
 
-    def __reduce__(self) -> tuple[type, tuple[Any, ...]]:
-        return self.__class__, (self.message, self.tool_name, self.max_retries, self.last_cause)
+    def __reduce__(self) -> tuple[Any, ...]:
+        # The state attached to the error comes from the base class, so only the new fields are added.
+        _, _, attached = super().__reduce__()
+        return self.__class__, (self.message, self.tool_name, self.max_retries, self.last_cause), attached
 
 
 class OutputRetriesExceeded(UnexpectedModelBehavior):
@@ -703,22 +706,29 @@ class OutputRetriesExceeded(UnexpectedModelBehavior):
     """
 
     tool_name: str | None
-    """The name of the output tool whose retries ran out, or `None` when the output wasn't an output tool call."""
+    """The name of the output tool whose retries ran out, or `None` when the output wasn't an output tool call.
+
+    When [`last_cause`][pydantic_ai.exceptions.OutputRetriesExceeded.last_cause] is `'unknown_tool'`, this is a name
+    the model made up: it is text written by the model.
+    """
     max_retries: int
-    """The retry limit that was exceeded."""
+    """The retry limit that was exceeded: the output tool's own limit, or the agent's output retries otherwise."""
     last_cause: ToolRetryCause | RetryFeedbackCause
-    """Why the last output had to be retried."""
+    """Why the last output had to be retried, as the `cause` of its [`RetryInfo`][pydantic_ai.messages.RetryInfo]:
+    for example `'no_output'` when the response had no output, `'validation_error'` or `'model_retry'`."""
 
     def __init__(
         self, message: str, tool_name: str | None, max_retries: int, last_cause: ToolRetryCause | RetryFeedbackCause
     ):
         self.tool_name = tool_name
         self.max_retries = max_retries
-        self.last_cause: ToolRetryCause | RetryFeedbackCause = last_cause
+        self.last_cause = last_cause
         super().__init__(message)
 
-    def __reduce__(self) -> tuple[type, tuple[Any, ...]]:
-        return self.__class__, (self.message, self.tool_name, self.max_retries, self.last_cause)
+    def __reduce__(self) -> tuple[Any, ...]:
+        # The state attached to the error comes from the base class, so only the new fields are added.
+        _, _, attached = super().__reduce__()
+        return self.__class__, (self.message, self.tool_name, self.max_retries, self.last_cause), attached
 
 
 class ModelAPIError(AgentRunError):

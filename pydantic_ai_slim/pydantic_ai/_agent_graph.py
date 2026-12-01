@@ -63,7 +63,7 @@ from pydantic_ai._parts_manager import (
     tool_part_kinds,
     ui_visibility_stamps,
 )
-from pydantic_ai._tool_execution import last_response_index, process_tool_calls
+from pydantic_ai._tool_execution import last_response_index, output_tool_retries_exceeded, process_tool_calls
 from pydantic_ai._utils import (
     ScopedTask,
     aclose_if_supported,
@@ -7000,8 +7000,7 @@ class _GraphOutputSubmitter(Generic[DepsT]):
             self.ctx.state.output_retries_used += 1
             raise
         except exceptions.UnexpectedModelBehavior as e:
-            wrapped = exceptions.UnexpectedModelBehavior(f'Exceeded maximum output retries ({tool.max_retries})')
-            raise wrapped from e.__cause__ or e
+            raise output_tool_retries_exceeded(e, tool_name, tool.max_retries)
 
     async def _output_tool_manager(self) -> ToolManager[DepsT]:
         """The run's tool manager, or before the run's first step, one for the output tools prepared on their own.

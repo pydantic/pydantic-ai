@@ -281,21 +281,22 @@ def tool_bound_retry_part(error: ToolRetryError) -> _messages.ToolReturnPart:
     return part
 
 
-def _output_tool_retries_exceeded(
+def output_tool_retries_exceeded(
     error: exceptions.UnexpectedModelBehavior, tool_name: str, max_retries: int
 ) -> exceptions.UnexpectedModelBehavior:
     """The error an output tool call ends the run with once the tool manager refuses to retry it.
 
     The tool manager counts an output tool's retries like any other tool's, so it reports them as
-    `ToolRetriesExceeded`; to the caller they are output retries.
+    `ToolRetriesExceeded`; to the caller they are output retries, so it becomes `OutputRetriesExceeded`
+    with the tool manager's message. Any other `UnexpectedModelBehavior` isn't a retry limit and is
+    reported as exceeding `max_retries`, as before.
     """
-    message = f'Exceeded maximum output retries ({max_retries})'
     if isinstance(error, exceptions.ToolRetriesExceeded):
         wrapped = exceptions.OutputRetriesExceeded(
-            message, tool_name=tool_name, max_retries=max_retries, last_cause=error.last_cause
+            error.message, tool_name=tool_name, max_retries=error.max_retries, last_cause=error.last_cause
         )
     else:
-        wrapped = exceptions.UnexpectedModelBehavior(message)
+        wrapped = exceptions.UnexpectedModelBehavior(f'Exceeded maximum output retries ({max_retries})')
     wrapped.__cause__ = error.__cause__ or error
     return wrapped
 
@@ -696,7 +697,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             # Defensive: an output tool is always present in the toolset, so the `None` fallback to
             # the agent-level budget isn't expected in normal operation.
             max_retries = tool.max_retries if tool is not None else max_output_retries
-            wrapped = _output_tool_retries_exceeded(e, call.tool_name, max_retries)
+            wrapped = output_tool_retries_exceeded(e, call.tool_name, max_retries)
             return _OutputCallResult(call=call, args_valid=False, raise_exc=wrapped)
 
         if not validated.args_valid:
@@ -720,7 +721,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             result_data: Any = await self.tool_manager.execute_output_tool_call(validated, schema=self.schema)
         except exceptions.UnexpectedModelBehavior as e:
             max_retries = validated.tool.max_retries if validated.tool else max_output_retries
-            wrapped = _output_tool_retries_exceeded(e, call.tool_name, max_retries)
+            wrapped = output_tool_retries_exceeded(e, call.tool_name, max_retries)
             return _OutputCallResult(call=call, args_valid=True, raise_exc=wrapped)
         except ToolRetryError as e:
             self.output_retries_increment += 1

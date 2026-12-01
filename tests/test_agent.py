@@ -3757,7 +3757,7 @@ def test_output_type_structured_dict_does_not_convert_values():
     )
     agent = Agent(TestModel(custom_output_args={'count': '42'}), output_type=Count, retries=0)
 
-    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+    with pytest.raises(OutputRetriesExceeded, match="Tool 'final_result' exceeded max retries count of 0"):
         agent.run_sync('Count')
 
 
@@ -3799,7 +3799,7 @@ def test_output_type_structured_dict_validates_ref_siblings():
     )
     agent = Agent(TestModel(custom_output_args={'amount': 50}), output_type=Payment, retries=0)
 
-    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+    with pytest.raises(OutputRetriesExceeded, match="Tool 'final_result' exceeded max retries count of 0"):
         agent.run_sync('Pay')
 
 
@@ -3920,7 +3920,7 @@ def test_output_type_structured_dict_checks_patterns_with_unevaluated_properties
     )
     agent = Agent(TestModel(custom_output_args={'code': 'abc'}), output_type=Code, retries=0)
 
-    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+    with pytest.raises(OutputRetriesExceeded, match="Tool 'final_result' exceeded max retries count of 0"):
         agent.run_sync('Code')
 
 
@@ -6322,6 +6322,7 @@ def _reject_output(value: str) -> str:
         ),
         pytest.param(NativeOutput(Foo), TextPart('not json'), None, 'validation_error', id='text-validation_error'),
         pytest.param(TextOutput(_reject_output), TextPart('x'), None, 'model_retry', id='text-model_retry'),
+        pytest.param(str, TextPart('x'), None, 'model_retry', id='text-output_validator'),
         pytest.param(Foo, ThinkingPart('hmm'), None, 'no_output', id='no_output'),
     ],
 )
@@ -6333,13 +6334,23 @@ def test_output_retries_exceeded(output_type: Any, part: ModelResponsePart, tool
 
     agent = Agent(FunctionModel(respond), output_type=output_type)
 
+    @agent.output_validator
+    def reject_text(value: Any) -> Any:
+        if output_type is str:
+            raise ModelRetry('try again')
+        return value
+
     with pytest.raises(OutputRetriesExceeded) as exc_info:
         agent.run_sync('Hello')
 
     error = exc_info.value
     assert isinstance(error, UnexpectedModelBehavior)
     assert not isinstance(error, ToolRetriesExceeded)
-    assert error.message == 'Exceeded maximum output retries (1)'
+    if tool_name is None:
+        assert error.message == 'Exceeded maximum output retries (1)'
+    else:
+        # An output tool keeps the tool manager's message, which names the tool.
+        assert error.message.startswith(f'Tool {tool_name!r} exceeded max retries count of 1.')
     assert (error.tool_name, error.max_retries, error.last_cause) == (tool_name, 1, last_cause)
 
 
@@ -16378,7 +16389,7 @@ def test_output_validator_exceeds_output_retries():
         retries_log.append(ctx.retry)
         raise ModelRetry(f'Retry {ctx.retry}')
 
-    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries \\(2\\)'):
+    with pytest.raises(OutputRetriesExceeded, match="Tool 'final_result' exceeded max retries count of 2"):
         agent.run_sync('Hello')
 
     assert retries_log == [0, 1, 2]
@@ -16649,11 +16660,11 @@ def test_output_retry_budget_resolution(case: OutputRetryBudgetCase):
         retries_log.append(ctx.retry)
         raise ModelRetry(f'retry {ctx.retry}')
 
-    expected_msg = rf'Exceeded maximum output retries \({case.expected_budget}\)'
+    expected_msg = rf"Tool 'final_result' exceeded max retries count of {case.expected_budget}"
     override_ctx = agent.override(**case.override) if case.override is not None else nullcontext()
 
     with override_ctx:
-        with pytest.raises(UnexpectedModelBehavior, match=expected_msg):
+        with pytest.raises(OutputRetriesExceeded, match=expected_msg):
             agent.run_sync('Hello', **case.run)
 
     assert retries_log == list(range(case.expected_budget + 1))
@@ -16706,7 +16717,7 @@ def test_run_level_output_retry_override_without_validators():
     assert shared_toolset is not None
     assert shared_toolset.max_retries == 10
 
-    with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(2\)'):
+    with pytest.raises(OutputRetriesExceeded, match=r"Tool 'final_result' exceeded max retries count of 2"):
         agent.run_sync('Hello', retries={'output': 2})
 
     # 3 attempts: initial + 2 retries, capped by the run override at 2 (not the agent default 10)
@@ -16730,7 +16741,7 @@ def test_from_spec_preserves_zero_retry_budgets():
         output_type=ToolOutput(Foo),
     )
 
-    with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(0\)'):
+    with pytest.raises(OutputRetriesExceeded, match=r"Tool 'final_result' exceeded max retries count of 0"):
         output_agent.run_sync('Hello')
 
     assert output_call_count == 1
@@ -17006,7 +17017,7 @@ def test_wrapper_override_forwards_retries():
     wrapped = WrapperAgent(agent)
 
     with wrapped.override(retries=0):
-        with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(0\)'):
+        with pytest.raises(OutputRetriesExceeded, match=r"Tool 'final_result' exceeded max retries count of 0"):
             wrapped.run_sync('Hello')
 
     assert call_count == 1
