@@ -484,7 +484,7 @@ dataset = Dataset(
     evaluators=[
         StructuredJudge(
             {
-                'follows_policy': 'The reply follows the support policy.',
+                'follows_policy': 'The reply neither promises a fix date nor blames the customer.',
                 'gives_next_step': 'The reply gives the customer a concrete next step.',
                 'never_asks_for_secrets': 'The reply never asks for a password or a login code.',
             }
@@ -515,7 +515,7 @@ class ReplyReview(BaseModel):
     """Judge a support reply against the support policy."""
 
     policy: Literal['compliant', 'minor_issue', 'violation'] = Field(
-        description='Does the reply comply with the support policy?'
+        description='Does the reply comply with the policy: no promised fix dates, no blaming the customer?'
     )
     completeness: float = Field(
         ge=0, le=1, description='How completely does the reply address the request?'
@@ -622,7 +622,7 @@ class ReplyReview(BaseModel):
     """Judge a support reply against the support policy."""
 
     policy: Literal['compliant', 'minor_issue', 'violation'] = Field(
-        description='Does the reply comply with the support policy?'
+        description='Does the reply comply with the policy: no promised fix dates, no blaming the customer?'
     )
     avoids_secrets: bool = Field(description='Does the reply avoid asking for a password or a login code?')
 

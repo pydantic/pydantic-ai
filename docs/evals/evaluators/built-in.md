@@ -385,7 +385,7 @@ StructuredJudge(
 # A rubric per measure, each answered with a pass/fail assertion
 StructuredJudge(
     {
-        'follows_policy': 'The reply follows the support policy.',
+        'follows_policy': 'The reply neither promises a fix date nor blames the customer.',
         'gives_next_step': 'The reply gives the customer a concrete next step.',
     }
 )
@@ -395,7 +395,9 @@ StructuredJudge(
 class ReplyReview(BaseModel):
     """Judge a support reply against the support policy."""
 
-    policy: Literal['compliant', 'violation'] = Field(description='Does the reply comply?')
+    policy: Literal['compliant', 'violation'] = Field(
+        description='Does the reply comply with the policy: no promised fix dates, no blaming the customer?'
+    )
     completeness: float = Field(ge=0, le=1, description='How completely does it answer?')
 
 
