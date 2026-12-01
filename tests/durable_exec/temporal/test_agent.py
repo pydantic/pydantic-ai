@@ -3184,6 +3184,40 @@ async def test_temporal_agent_still_takes_a_workspace_outside_a_workflow() -> No
     assert result.output == '{"probe_workspace":"connected"}'
 
 
+class DurableUnsupportedCapability(AbstractCapability[None]):
+    _durable_unsupported_reason = 'it holds live state that a replay cannot restore'
+
+
+@workflow.defn
+class TemporalAgentDurableUnsupportedCapabilityWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        result = await simple_temporal_agent.run(prompt, capabilities=[DurableUnsupportedCapability()])
+        return result.output  # pragma: no cover
+
+
+async def test_temporal_agent_rejects_a_durable_unsupported_run_capability_inside_a_workflow(client: Client) -> None:
+    """The run binds a per-run capability against the wrapped agent, which has no durability capability to refuse it."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[TemporalAgentDurableUnsupportedCapabilityWorkflow],
+        plugins=[AgentPlugin(simple_temporal_agent)],
+    ):
+        with workflow_raises(
+            UserError,
+            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be passed to a run of '
+            'the deprecated `TemporalAgent` inside a Temporal workflow: it holds live state that a replay cannot '
+            'restore. Use it on an agent that runs outside the Temporal workflow.',
+        ):
+            await client.execute_workflow(
+                TemporalAgentDurableUnsupportedCapabilityWorkflow.run,
+                args=['Hello'],
+                id=f'{TemporalAgentDurableUnsupportedCapabilityWorkflow.__name__}-{uuid.uuid4()}',
+                task_queue=TASK_QUEUE,
+            )
+
+
 def test_temporal_run_context_context_window_used_is_none_without_messages():
     reconstructed = TemporalRunContext.deserialize_run_context(
         TemporalRunContext.serialize_run_context(RunContext(deps=None, model=TestModel(), usage=RunUsage())), deps=None

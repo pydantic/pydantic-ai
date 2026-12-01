@@ -423,6 +423,24 @@ async def test_dbos_agent_rejects_a_workspace_in_its_workflow(dbos: DBOS, tmp_pa
         await dbos_agent.run('Use the workspace.', workspace=LocalWorkspaceBackend(tmp_path))
 
 
+class DurableUnsupportedCapability(AbstractCapability[None]):
+    _durable_unsupported_reason = 'it holds live state that a replay cannot restore'
+
+
+async def test_dbos_agent_rejects_a_durable_unsupported_run_capability_in_its_workflow(dbos: DBOS) -> None:
+    """The run binds a per-run capability against the wrapped agent, which has no durability capability to refuse it."""
+    dbos_agent = DBOSAgent(Agent(TestModel(), name='dbos_agent_run_capability'))  # pyright: ignore[reportDeprecated]
+
+    with pytest.raises(
+        UserError,
+        match=(
+            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be passed to a run of '
+            'the deprecated `DBOSAgent` inside a DBOS workflow: it holds live state that a replay cannot restore'
+        ),
+    ):
+        await dbos_agent.run('Hello', capabilities=[DurableUnsupportedCapability()])
+
+
 class Deps(BaseModel):
     country: str
 

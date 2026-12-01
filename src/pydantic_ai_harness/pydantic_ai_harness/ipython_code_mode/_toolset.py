@@ -217,7 +217,9 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
         """Return a fresh toolset instance for this agent run, so concurrent runs don't share an owned kernel.
 
         Refuses durable execution here, before any code runs: an engine replays a workflow's code on
-        recovery, and a kernel's state can't be rebuilt that way.
+        recovery, and a kernel's state can't be rebuilt that way. Under the deprecated wrapper agents,
+        `in_durable_context` is `False`, so they refuse `IPythonCodeMode` themselves, from its
+        `_durable_unsupported_reason`.
         """
         if ctx.in_durable_context:
             raise UserError(

@@ -557,6 +557,27 @@ async def test_prefect_agent_rejects_a_workspace_inside_a_flow(tmp_path: Path) -
         await run_agent()
 
 
+class DurableUnsupportedCapability(AbstractCapability[None]):
+    _durable_unsupported_reason = 'it holds live state that a replay cannot restore'
+
+
+async def test_prefect_agent_rejects_a_durable_unsupported_run_capability_inside_a_flow() -> None:
+    """The run binds a per-run capability against the wrapped agent, which has no durability capability to refuse it."""
+
+    @flow
+    async def run_agent() -> None:
+        await simple_prefect_agent.run('Hello', capabilities=[DurableUnsupportedCapability()])
+
+    with pytest.raises(
+        UserError,
+        match=(
+            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be passed to a run of '
+            'the deprecated `PrefectAgent` inside a Prefect flow: it holds live state that a replay cannot restore'
+        ),
+    ):
+        await run_agent()
+
+
 async def test_prefect_agent_rejects_cancellation_token() -> None:
     """A same-process `cancellation_token` can't cross the Prefect durable boundary, so the deprecated
     wrapper rejects it up front."""
