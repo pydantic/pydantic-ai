@@ -132,8 +132,10 @@ for the next [`ModelRequest`][pydantic_ai.messages.ModelRequest].
 - **Framing and return values:** Each follow-up wraps returned text, files, and
   [`ToolReturn.content`][pydantic_ai.messages.ToolReturn.content] (adjacent text joined on separate
   lines) in `<tool_result tool_name="..." tool_call_id="...">` tags, adding `outcome="failed"` for
-  handled failures. Embedded tags that could close the frame or spoof application framing are
-  neutralized. [`ToolReturn.metadata`][pydantic_ai.messages.ToolReturn.metadata] is discarded.
+  handled failures. Text that looks like the frame's own tag or an application frame such as
+  `<system>` is left in place with a note naming the tool as its author, so it can't close the
+  frame early or speak as the application. [`ToolReturn.metadata`][pydantic_ai.messages.ToolReturn.metadata]
+  is discarded.
 - **Errors and retries:** `ModelRetry`, `ToolFailed`, `ApprovalRequired`, `CallDeferred`, and
   `ValidationError` (including from `before_tool_execute` or `after_tool_execute` hooks) are
   delivered as failed follow-ups. `ModelRetry` and `ValidationError` count toward `retries` when
@@ -187,9 +189,9 @@ are dropped. Async tools must allow cancellation; ignoring it can prevent the ru
   listed after `BackgroundTools` run inside the background task and see the real result.
   `wrap_tool_execute` hooks of capabilities listed before it, and tool result events, see the
   started message.
-- Follow-ups are delivered on the user channel inside `<tool_result>` framing, which neutralizes
-  embedded framing tags, but untrusted tool output (such as a fetched web page) can still contain
-  prompt-injection text. Sanitize or constrain untrusted output inside the tool when needed.
+- Follow-ups are delivered on the user channel inside `<tool_result>` framing, where text imitating
+  a frame gets an authorship note, but untrusted tool output (such as a fetched web page) can still
+  contain prompt-injection text. Sanitize or constrain untrusted output inside the tool when needed.
 - List `RepairToolArguments`, or `Coder`, which includes it, before `BackgroundTools`. Otherwise a
   malformed call that sets `run_in_background` is retried instead of repaired. A repaired call runs
   in the foreground.
