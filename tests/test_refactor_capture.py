@@ -3151,6 +3151,24 @@ def test_capture_records_what_each_run_ends_with(run: RunCapture, tmp_path: Path
                 None,
             ),
             (
+                'test_shared_usage',
+                'iter',
+                {'type': 'str', 'value': 'hello'},
+                [('user-prompt', 'outer'), ('tool-call', None), ('tool-return', 'hello'), ('text', 'hello')],
+                4,
+                3,
+                None,
+            ),
+            (
+                'test_shared_usage',
+                'iter',
+                {'type': 'str', 'value': 'hello'},
+                [('user-prompt', 'inner'), ('text', 'hello')],
+                2,
+                None,
+                None,
+            ),
+            (
                 'test_unwritable_output',
                 'iter',
                 {
@@ -3172,21 +3190,22 @@ def test_capture_records_what_each_run_ends_with(run: RunCapture, tmp_path: Path
     out = capsys.readouterr().out
     assert [line for line in out.splitlines() if 'run result' in line or 'Agent.' in line] == snapshot(
         [
-            'run result records: head 9',
+            'run result records: head 11',
             'nodes per run result target, head:',
-            '  pydantic_ai.agent.Agent.iter: 7',
+            '  pydantic_ai.agent.Agent.iter: 8',
             '  pydantic_ai.agent.abstract.AbstractAgent.run_stream: 2',
         ]
     )
     assert [line for line in out.splitlines() if 'differing' in line] == snapshot(
         [
-            'only in base: 0, only in head: 0, differing: 6',
+            'only in base: 0, only in head: 0, differing: 7',
             '  differing: test_run_results.py::test_cancelled',
             '  differing: test_run_results.py::test_close[ClosingStream]',
             '  differing: test_run_results.py::test_close[StreamSource]',
             '  differing: test_run_results.py::test_error',
             '  differing: test_run_results.py::test_message_after_the_last_request',
             '  differing: test_run_results.py::test_overridden_iter',
+            '  differing: test_run_results.py::test_shared_usage',
         ]
     )
 
