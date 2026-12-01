@@ -164,10 +164,11 @@ Each defaults to a new UUID, minted every time the stream is constructed: a conv
 
 The event stream opens a turn for each model response when its [`ModelResponseStartEvent`](../agent.md#response-boundaries) arrives, so a response that replaces another one at the same request step, or one that follows an output retry, gets a turn of its own: a new step in Vercel AI, and a new assistant message ID in AG-UI. A stream without these events, like one you build by hand, still gets its turns from the parts and tool calls it carries.
 
-When a response's [`ModelResponseEndEvent`][pydantic_ai.messages.ModelResponseEndEvent] says it didn't complete, the event stream closes what it left open, so the frontend doesn't keep it streaming:
+When a response's [`ModelResponseEndEvent`][pydantic_ai.messages.ModelResponseEndEvent] says it didn't complete, or the agent rejects the response afterwards, the event stream closes what it left open, so the frontend doesn't keep it streaming:
 
 - the part being streamed is ended;
 - for a `'failed'` or `'interrupted'` response, each tool call it streamed gets a result saying the call was not run (`outcome='failed'` or `'interrupted'`), as the agent never executes the calls of a response that didn't complete. An AG-UI client, for instance, would otherwise run a frontend tool call that has no result once the run ends;
+- a response the agent rejects afterwards (see [rejected responses](../agent.md#rejected-responses)) has its tool calls answered with a `'failed'` result when its [`ModelResponseRejectedEvent`][pydantic_ai.messages.ModelResponseRejectedEvent] arrives, as the run doesn't execute them either;
 - a `'superseded'` response's tool calls are left alone, as the next execution streams the same response again.
 
 ## Trust model for client-submitted messages

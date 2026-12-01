@@ -8462,8 +8462,10 @@ class ModelResponseStartEvent:
 
     It comes right before the response's first event, and a
     [`ModelResponseEndEvent`][pydantic_ai.messages.ModelResponseEndEvent] with the same
-    [`origin`][pydantic_ai.messages.ModelResponseStartEvent.origin] closes it. A response that streams no events,
-    like a request that fails before its first one, gets neither.
+    [`origin`][pydantic_ai.messages.ModelResponseStartEvent.origin] normally closes it. A stream torn down where
+    nothing can be sent, like a cancelled run, leaves it without one: see
+    [response boundaries](../agent.md#response-boundaries). A response that streams no events, like a request that
+    fails before its first one, gets neither.
 
     Only an agent run's model stream emits it, including a model request's durable unit under durable execution.
     [`Model.request_stream`][pydantic_ai.models.Model.request_stream] used directly doesn't.
@@ -8508,10 +8510,12 @@ ModelResponseEndStatus: TypeAlias = Literal['complete', 'failed', 'interrupted',
 class ModelResponseEndEvent:
     """An event indicating that a model response stopped streaming in an agent run.
 
-    Each [`ModelResponseStartEvent`][pydantic_ai.messages.ModelResponseStartEvent] is closed by an end
-    event with the same [`origin`][pydantic_ai.messages.ModelResponseEndEvent.origin]. A durable
-    engine's earlier execution can still send one after its successor's `'superseded'` end closed it,
-    so apply the first end for each origin and ignore any later one.
+    It normally closes the [`ModelResponseStartEvent`][pydantic_ai.messages.ModelResponseStartEvent] with the
+    same [`origin`][pydantic_ai.messages.ModelResponseEndEvent.origin], but a stream torn down where nothing can be
+    sent, like a cancelled run, leaves a start without one, and a `'superseded'` end can arrive with no start: see
+    [response boundaries](../agent.md#response-boundaries). A durable engine's earlier execution can still send one
+    after its successor's `'superseded'` end closed it, so apply the first end for each origin and ignore any later
+    one.
     """
 
     origin: ModelResponseOrigin = field(compare=False, repr=False)

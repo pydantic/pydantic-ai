@@ -21,7 +21,6 @@ from unittest.mock import ANY, patch
 import anyio
 import httpx
 import pytest
-from dirty_equals import IsDatetime, IsStr
 from opentelemetry.trace import NoOpTracer
 from pydantic import TypeAdapter
 
@@ -1936,6 +1935,7 @@ async def test_complex_agent_run(allow_model_requests: None, complex_agent_mcp: 
                             tool_name='final_result',
                             args='{"answers":[{"label":"Capital","answer":"The capital of Mexico is Mexico City."},{"label":"Weather","answer":"The weather in Mexico City is currently sunny."},{"label":"Product Name","answer":"The product name is Pydantic AI."}]}',
                             tool_call_id='call_CCGIWaMeYWmxOQ91orkmTvzn',
+                            tool_kind='output',
                         )
                     ],
                     usage=RequestUsage(

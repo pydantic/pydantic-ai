@@ -218,8 +218,9 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
     _response_tool_calls: dict[str, str] = field(default_factory=dict[str, str], init=False)
     """The tool calls the current model response streamed, by `tool_call_id`, with their tool names.
 
-    Answered by `_end_response` when a `ModelResponseEndEvent` says the response failed or was interrupted, as
-    the run never executes them.
+    Answered by `_end_response` when a `ModelResponseEndEvent` says the response failed or was interrupted, and by
+    `_end_rejected_response` when the response is rejected, as the run never executes them. A call the run executes
+    is dropped from here when its `ToolCallEvent` arrives.
     """
     _canonical_systems: dict[str, str | None] = field(default_factory=dict[str, str | None], init=False)
     """The `canonical_system` that applies to each provider's parts, from the last part event from that provider.
@@ -462,6 +463,9 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
 
     def _record_tool_call(self, event: ToolCallEvent) -> None:
         tool_call_id = event.part.tool_call_id
+        # The run executes the call, so it gets a real result: a later rejected response mustn't answer it again, as
+        # it would in a stream without response boundaries, which never clears `_response_tool_calls`.
+        self._response_tool_calls.pop(tool_call_id, None)
         if ui_visibility_of(event.part, call_visibility=None, default=self.default_ui_visibility) == 'private':
             # The client was sent nothing for the call, so the error path has nothing to close.
             return

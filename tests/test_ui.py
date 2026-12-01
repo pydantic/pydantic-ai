@@ -47,6 +47,8 @@ from pydantic_ai.messages import (
     PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
+    RetryFeedbackPart,
+    RetryInfo,
     SystemPromptPart,
     TextPart,
     TextPartDelta,
@@ -113,9 +115,6 @@ from pydantic_ai.ui._adapter import (
     resolve_allow_uploaded_files,
 )
 from pydantic_ai.ui._utils import set_ui_message_id
-
-with try_import() as ag_ui_imports_successful:
-    pass
 
 pytestmark = [
     pytest.mark.vcr,
@@ -344,6 +343,42 @@ async def test_run_stream_rejected_response_ends_its_turn():
             '</response>',
             f'<run-result>{ANSWER}</run-result>',
             '</stream>',
+        ]
+    )
+
+
+async def test_event_stream_without_boundaries_answers_only_the_rejected_responses_tool_calls():
+    """A tool call the run executed isn't answered again when a later response is rejected.
+
+    A stream without response boundaries, like one built by hand, never starts a new response, so the call the run
+    took over has to be forgotten when it does.
+    """
+    weather = ToolCallPart('get_weather', {'city': 'Paris'}, tool_call_id='weather')
+    rejected_call = ToolCallPart('get_weather', {'city': 'Rome'}, tool_call_id='rejected')
+
+    async def event_generator():
+        yield PartStartEvent(index=0, part=weather)
+        yield PartEndEvent(index=0, part=weather)
+        yield FunctionToolCallEvent(weather)
+        yield FunctionToolResultEvent(ToolReturnPart('get_weather', 'sunny', tool_call_id='weather'))
+        yield PartStartEvent(index=0, part=rejected_call)
+        yield PartEndEvent(index=0, part=rejected_call)
+        yield ModelResponseRejectedEvent(
+            response=ModelResponse(parts=[rejected_call]),
+            reason=RetryFeedbackPart(content='Try again.', retry=RetryInfo(cause='model_retry')),
+            run_step=2,
+            attempt=1,
+        )
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Weather?')])
+    event_stream = DummyUIEventStream(run_input=request)
+    events = [event async for event in event_stream.transform_stream(event_generator())]
+
+    results = [event for event in events if event.startswith('<function-tool-result')]
+    assert results == snapshot(
+        [
+            "<function-tool-result name='get_weather'>sunny</function-tool-result>",
+            "<function-tool-result name='get_weather'>The response was rejected, so the tool call was not executed.</function-tool-result>",
         ]
     )
 

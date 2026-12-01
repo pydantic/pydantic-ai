@@ -92,7 +92,6 @@ if sys.version_info >= (3, 14):  # pragma: lax no cover
     )
 
 with workflow.unsafe.imports_passed_through():
-    from ..._inline_snapshot import snapshot
     from ...rejected_response_utils import ANSWER, announce_then_answer, reject_announcements
     from ._shared import BASE_ACTIVITY_CONFIG, TASK_QUEUE
 
