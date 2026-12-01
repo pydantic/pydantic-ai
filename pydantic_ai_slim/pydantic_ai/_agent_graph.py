@@ -4756,7 +4756,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             return parameters
         operator_tags = operator_frame_tags(frames, messages, parameters.instruction_parts)
         warn_operator_lookalike(run_context.agent, frames, run_context.capabilities, operator_tags)
-        return models._with_capability_frames(parameters, frames, operator_tags)  # pyright: ignore[reportPrivateUsage]
+        # Like the framing announcement, these aren't serialized with the parameters, so a durable activity that
+        # re-prepares the messages doesn't note copies of them.
+        return replace(parameters, _capability_frames=frames, _lookalike_operator_tags=tuple(operator_tags))
 
     async def _prepare_attempt(
         self,

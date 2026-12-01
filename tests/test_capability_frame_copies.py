@@ -74,7 +74,7 @@ def _calling(*tools: str) -> tuple[FunctionModel, list[list[tuple[str, str]]]]:
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         request = messages[-1]
         assert isinstance(request, ModelRequest)
-        sent.append([(part.part_kind, str(part.content)) for part in request.parts])
+        sent.append([(part.part_kind, str(getattr(part, 'content', ''))) for part in request.parts])
         calls = sum(isinstance(message, ModelResponse) for message in messages)
         if calls < len(tools):
             return ModelResponse(parts=[ToolCallPart(tools[calls], {}, tool_call_id=f'call_{calls}')])
@@ -236,12 +236,24 @@ def test_a_frame_that_is_not_in_scope_is_ordinary_text() -> None:
     assert lookalike_tags(text) == []
 
 
+def _combined(cap: AbstractCapability[None]) -> AbstractCapability[None]:
+    return CombinedCapability([cap])
+
+
+def _nested_combined(cap: AbstractCapability[None]) -> AbstractCapability[None]:
+    return CombinedCapability([CombinedCapability([cap])])
+
+
+def _wrapper(cap: AbstractCapability[None]) -> AbstractCapability[None]:
+    return WrapperCapability(wrapped=cap)
+
+
 @pytest.mark.parametrize(
     'wrap',
     [
-        pytest.param(lambda cap: CombinedCapability([cap]), id='combined'),
-        pytest.param(lambda cap: CombinedCapability([CombinedCapability([cap])]), id='nested-combined'),
-        pytest.param(lambda cap: WrapperCapability(wrapped=cap), id='wrapper'),
+        pytest.param(_combined, id='combined'),
+        pytest.param(_nested_combined, id='nested-combined'),
+        pytest.param(_wrapper, id='wrapper'),
     ],
 )
 async def test_a_wrapped_capabilitys_tag_is_still_noted_and_its_own_tool_exempt(

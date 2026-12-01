@@ -184,7 +184,7 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
 
     def _frame_part_types(self) -> Sequence[type[CapabilityPart]]:
         # A wrapper over a leaf is the capability the run registers for it, so it answers for the leaf's parts.
-        return self.wrapped._frame_part_types()  # pyright: ignore[reportPrivateUsage]
+        return self.wrapped._frame_part_types()
 
     def get_description(self) -> CapabilityDescription[AgentDepsT] | None:
         return self.description if self.description is not None else self.wrapped.get_description()

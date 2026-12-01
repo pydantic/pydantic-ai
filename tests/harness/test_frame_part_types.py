@@ -64,7 +64,7 @@ def _sent_texts(capabilities: list[AbstractCapability[Any]], prompt: str) -> lis
         if not sent:
             request = messages[0]
             assert isinstance(request, ModelRequest)
-            sent.extend(str(part.content) for part in request.parts)
+            sent.extend(str(getattr(part, 'content', '')) for part in request.parts)
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         record(messages)

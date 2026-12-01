@@ -22,6 +22,7 @@ from pydantic_ai.messages import (
     RunInstructionSource,
     ToolsetInstructionSource,
 )
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.tools import RunContext, ToolDefinition
 
 if TYPE_CHECKING:
@@ -199,6 +200,12 @@ _CAPABILITY_PART_EXCLUDED_FIELDS = frozenset({'timestamp', 'record_id'})
 Excluded on every kind, which is usually defined outside `pydantic_ai`; the kind's own fields stay in the key.
 """
 
+_REQUEST_PARAMETERS_EXCLUDED_FIELDS = frozenset({'_capability_frames', '_lookalike_operator_tags'})
+"""The run-scoped fields of a model request's parameters that aren't serialized with them, left out so their keys stay what they were before the fields were added.
+
+The activity that re-prepares the messages doesn't have them either (see `ModelRequestParameters._capability_frames`).
+"""
+
 _INSTRUCTION_SOURCE_EXCLUDED_FIELDS = frozenset({'kind'})
 """An instruction source's type tag, left out so the keys of instruction ids stay what they were before it was added."""
 
@@ -237,6 +244,8 @@ def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
         excluded_fields |= _CAPABILITY_PART_EXCLUDED_FIELDS
     elif isinstance(obj, _INSTRUCTION_SOURCE_TYPES):
         excluded_fields |= _INSTRUCTION_SOURCE_EXCLUDED_FIELDS
+    elif isinstance(obj, ModelRequestParameters):
+        excluded_fields |= _REQUEST_PARAMETERS_EXCLUDED_FIELDS
     elif isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
         # Left out while unset, so keys stay what they were before the field was added; a set stamp stays in the key,
         # since the model task's cached response carries it.

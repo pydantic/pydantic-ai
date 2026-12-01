@@ -3041,17 +3041,6 @@ def _capability_frames_of(params: ModelRequestParameters | None) -> CapabilityFr
     return params._capability_frames if params is not None else None  # pyright: ignore[reportPrivateUsage]
 
 
-def _with_capability_frames(
-    params: ModelRequestParameters, frames: CapabilityFrames | None, operator_tags: Sequence[str]
-) -> ModelRequestParameters:
-    """`params` carrying the active capabilities' frames for `prepare_messages`, and the ones the application's prompts contain.
-
-    The first are what lookalike notes are decided from, the second what the request's span records. Like the framing announcement, they aren't serialized with the parameters, so a durable activity that re-prepares
-    the messages doesn't note copies of them.
-    """
-    return replace(params, _capability_frames=frames, _lookalike_operator_tags=tuple(operator_tags))
-
-
 def _with_framing_announcement(
     params: ModelRequestParameters, model_settings: ModelSettings | None
 ) -> ModelRequestParameters:
