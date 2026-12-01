@@ -7993,9 +7993,9 @@ async def test_openai_responses_replays_cut_off_reasoning(
         ),
         pytest.param(
             ModelResponse(parts=_UNSIGNED_REASONING, provider_name='openai', state='interrupted'),
-            OpenAIResponsesModelSettings(openai_send_reasoning_ids=True),
-            OpenAIModelProfile(openai_supports_encrypted_reasoning_content=False),
-            id='no-encrypted-reasoning',
+            None,
+            OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False),
+            id='flag-off',
         ),
     ],
 )

@@ -702,6 +702,20 @@ class OpenAIModelProfile(ModelProfile, total=False):
     other backend-rejected settings are dropped.
     """
 
+    openai_responses_rejects_cut_off_reasoning: bool
+    """Whether the Responses API rejects a reasoning item whose stream was cut off before the item finished.
+    Default: `False`.
+
+    When enabled, `OpenAIResponsesModel` sends the part of the reasoning summary it received as text in the model's
+    thinking tags instead of as a reasoning item, unless storage is off for the request, or the response was created
+    in background mode or over a WebSocket. In testing, OpenAI answered a request that sent such an item from a
+    response that was created with storage on (the default) with a 404 (`Item with id 'rs_…' not found`), and accepted
+    it from a response created with `openai_store=False`. `OpenAIProvider` enables it, and `OpenAIResponsesModel` turns
+    it off for an Azure OpenAI client. `openai_model_profile` leaves it off, because the behavior is unverified on the
+    OpenAI-compatible endpoints that share that profile. `OpenAIProvider(base_url=...)` keeps the flag, as a proxy to
+    OpenAI should; for another server that accepts the item, pass
+    `profile=OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False)`."""
+
     openai_supports_input_token_counting: bool
     """Whether the provider exposes server-side input-token counting (`responses/input_tokens`). Default: `True`.
 

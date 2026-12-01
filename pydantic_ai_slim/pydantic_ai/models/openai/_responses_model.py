@@ -755,7 +755,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         """Turn off defaults that haven't been checked live on this provider.
 
         Azure clients and the gateway lose the Batch API and Responses WebSockets, and the gateway loses on-demand
-        compaction. Azure clients and every provider
+        compaction. Azure clients lose the text form of a cut-off reasoning item. Azure clients and every provider
         class except `OpenAIProvider` and `BedrockMantleProvider` lose the native `ComputerTool`. The check is on the
         provider class, so the gateway's OpenAI route and `OpenAIProvider(base_url=...)` keep the tool.
 
@@ -778,6 +778,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             # Responses WebSockets aren't verified on the Azure client, and the gateway's handshake fails with a 503
             # while HTTP succeeds (live, 2026-10-22).
             profile = merge_profile(profile, OpenAIModelProfile(openai_responses_supports_websocket=False))
+        if is_azure_client:
+            # Whether Azure rejects an unfinished reasoning item is unverified.
+            profile = merge_profile(profile, OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False))
         if is_azure_client or not isinstance(self._provider, OpenAIProvider | BedrockMantleProvider):
             # Checked live only on OpenAI's API and Bedrock Mantle. Other providers get `ComputerUse`'s function
             # tool, even when the model's profile lists `ComputerTool` for its own provider's API (Claude's does).
@@ -3118,7 +3121,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         unresolvable_reasoning_ids: set[str] = set()
         if (
             self._stream_cut_off(message)
-            and self.profile.get('openai_supports_encrypted_reasoning_content', False)
+            and self.profile.get('openai_responses_rejects_cut_off_reasoning', False)
             and not context.store_disabled
             # What the response recorded about how it was created, not the transport this request uses.
             and not provider_details.get('background')
