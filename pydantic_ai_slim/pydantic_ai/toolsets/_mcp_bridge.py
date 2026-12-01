@@ -171,6 +171,7 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
         assert ctx.tool_call_id is not None, 'the run sets the ID of the bridge call being executed'
         # One bridge call runs one server call, so they share an ID, as a direct call would keep its own.
         call = ToolCallPart(tool_name=tool_name, args=arguments, tool_call_id=ctx.tool_call_id)
+        reserved = _reserve_inner_call(ctx)
         try:
             result = await manager.handle_call(call)
         except (ApprovalRequired, CallDeferred) as exc:
@@ -184,6 +185,8 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
             raise ModelRetry(retry.model_response_str(wrap_if_error=False)) from exc
         except ToolFailedError as exc:
             raise ToolFailed(exc.tool_failed.model_response_str(wrap_if_error=False)) from exc
+        finally:
+            ctx.usage.tool_calls -= reserved
         if isinstance(result, ToolDenied):
             raise ToolFailed(result.message)
         return result
@@ -197,6 +200,24 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
             return parts or None
         catalog = json.dumps([_catalog_entry(tool.tool_def) for tool in tools.values()], ensure_ascii=False)
         return [*parts, InstructionPart(content=catalog, dynamic=True, name='tool_catalog')]
+
+
+def _reserve_inner_call(ctx: RunContext[Any]) -> int:
+    """Check `tool_calls_limit` for the server call before it runs, and count it as pending; returns what to release.
+
+    The server call and the bridge call each count once they succeed, as `run_code` and the calls its code makes do,
+    so the check is for both. Counting the pending call keeps bridge calls started together from all passing it.
+
+    Raises:
+        UsageLimitExceeded: the server call and the bridge call would exceed `tool_calls_limit`.
+    """
+    usage_limits = ctx.usage_limits
+    if usage_limits is None or usage_limits.tool_calls_limit is None:
+        return 0
+    usage_limits.check_before_tool_call(replace(ctx.usage, tool_calls=ctx.usage.tool_calls + 2))
+    # usage-attribution: a temporary pending-call reservation, released by the caller
+    ctx.usage.tool_calls += 1
+    return 1
 
 
 def _catalog_entry(tool_def: ToolDefinition) -> dict[str, Any]:

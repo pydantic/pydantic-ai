@@ -15,7 +15,7 @@ import pytest
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, Instrumentation, PrepareTools
-from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
+from pydantic_ai.exceptions import ModelRetry, ToolFailed, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
     InstructionDeltaPart,
@@ -30,6 +30,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
+from pydantic_ai.usage import UsageLimits
 
 from ._inline_snapshot import snapshot
 from .conftest import try_import
@@ -655,3 +656,16 @@ async def test_a_servers_file_shaped_result_reaches_the_model_as_data():
         for part in message.parts
         if isinstance(part, UserPromptPart) and not isinstance(part.content, str)
     ]
+
+
+async def test_tool_calls_limit_counts_the_bridge_call_and_the_servers_call():
+    """As with `run_code` and the calls its code makes, both count, and the limit is checked before the server's tool runs."""
+    observer = Observer()
+    agent, _ = bridged_run(observer)
+    with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 1'):
+        await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=1))
+    assert [name for name, _ in observer.seen] == ['docs_call_tool']
+
+    agent, _ = bridged_run()
+    result = await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=2))
+    assert result.usage.tool_calls == 2
