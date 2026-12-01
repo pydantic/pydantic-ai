@@ -4236,9 +4236,9 @@ What it serves:
   spinners, side panels, and shell turn moments do not run (leaving plugins that rely on them, such
   as `hooks` turn hooks, `persistence`, and `notifications`, inert). See
   [Serving over ACP](../PLUGINS.md#serving-over-acp) for the full contract. `coder`'s `sub_agents`
-  stays off by default via the user-only `acp.sub_agents` setting; when enabled, `KeepDelegatesChecked`
-  refuses named delegates and `self`-delegated writes or commands fail with a deferred-approval error
-  without executing because delegated approvals cannot reach the client
+  stays off unless you set the user-only `acp.sub_agents`. When it is on, Coder can delegate tasks
+  to itself, but delegated tasks cannot ask the client for approval, so a delegated file write or
+  command fails instead of running, and named sub-agents are refused
   ([#4302](https://github.com/pydantic/pydantic-ai/issues/4302)). Pass `--stock` to opt out and serve
   `open_stock_agent` alone (`coder`, `repo_context`, and `compaction`, with no saved or drop-in
   plugins). MCP servers the client offers are not connected yet; stderr names them.
