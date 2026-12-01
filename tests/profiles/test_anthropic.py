@@ -93,6 +93,7 @@ def test_strict_true_schema_with_constraints():
 
     original_schema = User.model_json_schema()
     transformer = AnthropicJsonSchemaTransformer(original_schema, strict=True)
+    transformer.warn_on_lossy_strict = True
     with pytest.warns(UserWarning, match='strict-schema transformation removed constraint information'):
         transformed = transformer.walk()
 
@@ -203,8 +204,7 @@ def test_strict_true_described_options():
 
     schema = Ticket.model_json_schema(schema_generator=GenerateToolJsonSchema)
     transformer = AnthropicJsonSchemaTransformer(schema, strict=True)
-    with pytest.warns(UserWarning, match='strict-schema transformation removed constraint information'):
-        transformed = transformer.walk()
+    transformed = transformer.walk()
 
     assert transformed == snapshot(
         {
@@ -272,8 +272,7 @@ def test_strict_true_typed_const():
         legs: Literal[4]
 
     transformer = AnthropicJsonSchemaTransformer(Pet.model_json_schema(), strict=True)
-    with pytest.warns(UserWarning, match='strict-schema transformation removed constraint information'):
-        transformed = transformer.walk()
+    transformed = transformer.walk()
 
     assert transformed == snapshot(
         {
@@ -393,18 +392,8 @@ def test_strict_none_simple_schema():
 def test_strict_true_warns_on_dict_fields():
     """With strict=True, dict fields (additionalProperties with schema) emit a warning."""
     schema = {'type': 'object', 'additionalProperties': {'type': 'string'}}
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
+    with pytest.warns(UserWarning, match='`dict` fields are not supported by Anthropic in strict mode'):
         AnthropicJsonSchemaTransformer(schema, strict=True).walk()
-    assert [str(w.message) for w in caught if issubclass(w.category, UserWarning)] == [
-        '`dict` fields are not supported by Anthropic in strict mode (including `NativeOutput`, which is '
-        "automatically selected when thinking is enabled). Anthropic's schema transformation sets "
-        '`additionalProperties` to `false`, which forces the model to return `{}`. Use a `list` of '
-        '`tuple[str, str]`, or a `TypedDict` or `dataclass` with explicit `key` and `value` fields, or set '
-        '`output_type=PromptedOutput(...)`.',
-        "Anthropic's strict-schema transformation removed constraint information from the JSON schema. The "
-        'model may not enforce those constraints.',
-    ]
 
 
 def test_strict_false_no_warning_on_dict_fields():
@@ -431,35 +420,15 @@ def test_strict_true_warns_on_basemodel_with_dict_field():
         metadata: dict[str, str]
 
     schema = ModelWithDict.model_json_schema()
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
+    with pytest.warns(UserWarning, match='`dict` fields are not supported by Anthropic in strict mode'):
         AnthropicJsonSchemaTransformer(schema, strict=True).walk()
-    assert [str(w.message) for w in caught if issubclass(w.category, UserWarning)] == [
-        '`dict` fields are not supported by Anthropic in strict mode (including `NativeOutput`, which is '
-        "automatically selected when thinking is enabled). Anthropic's schema transformation sets "
-        '`additionalProperties` to `false`, which forces the model to return `{}`. Use a `list` of '
-        '`tuple[str, str]`, or a `TypedDict` or `dataclass` with explicit `key` and `value` fields, or set '
-        '`output_type=PromptedOutput(...)`.',
-        "Anthropic's strict-schema transformation removed constraint information from the JSON schema. The "
-        'model may not enforce those constraints.',
-    ]
 
 
 def test_strict_true_warns_on_any_dict_field():
     """With strict=True, dict[str, Any] fields (additionalProperties: true) emit a warning."""
     schema = {'type': 'object', 'additionalProperties': True}
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
+    with pytest.warns(UserWarning, match='`dict` fields are not supported by Anthropic in strict mode'):
         AnthropicJsonSchemaTransformer(schema, strict=True).walk()
-    assert [str(w.message) for w in caught if issubclass(w.category, UserWarning)] == [
-        '`dict` fields are not supported by Anthropic in strict mode (including `NativeOutput`, which is '
-        "automatically selected when thinking is enabled). Anthropic's schema transformation sets "
-        '`additionalProperties` to `false`, which forces the model to return `{}`. Use a `list` of '
-        '`tuple[str, str]`, or a `TypedDict` or `dataclass` with explicit `key` and `value` fields, or set '
-        '`output_type=PromptedOutput(...)`.',
-        "Anthropic's strict-schema transformation removed constraint information from the JSON schema. The "
-        'model may not enforce those constraints.',
-    ]
 
 
 def test_strict_true_warns_on_basemodel_with_any_dict_field():
@@ -470,18 +439,8 @@ def test_strict_true_warns_on_basemodel_with_any_dict_field():
         metadata: dict[str, Any]
 
     schema = ModelWithAnyDict.model_json_schema()
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
+    with pytest.warns(UserWarning, match='`dict` fields are not supported by Anthropic in strict mode'):
         AnthropicJsonSchemaTransformer(schema, strict=True).walk()
-    assert [str(w.message) for w in caught if issubclass(w.category, UserWarning)] == [
-        '`dict` fields are not supported by Anthropic in strict mode (including `NativeOutput`, which is '
-        "automatically selected when thinking is enabled). Anthropic's schema transformation sets "
-        '`additionalProperties` to `false`, which forces the model to return `{}`. Use a `list` of '
-        '`tuple[str, str]`, or a `TypedDict` or `dataclass` with explicit `key` and `value` fields, or set '
-        '`output_type=PromptedOutput(...)`.',
-        "Anthropic's strict-schema transformation removed constraint information from the JSON schema. The "
-        'model may not enforce those constraints.',
-    ]
 
 
 # =============================================================================
@@ -1034,3 +993,24 @@ def test_anthropic_sealed_system_block_models(model_name: str, sealed: bool):
         assert profile.get('supports_inline_system_prompts') is False
         # Sonnet 4.6 rejects the entry; the other two take it, with the sealed block inside.
         assert profile.get('supports_request_scoped_system_prompts') is (model_name != 'claude-sonnet-4-6')
+
+
+def test_strict_removed_constraint_does_not_warn_for_native_output():
+    """Anthropic forces strict mode for native output, so it isn't a choice the user made and doesn't warn."""
+    from pydantic_ai.output import OutputObjectDefinition
+
+    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test'))
+    schema = {
+        'type': 'object',
+        'properties': {'order_id': {'type': 'string', 'pattern': '^ORD-[0-9]{6}$'}},
+        'required': ['order_id'],
+    }
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        customized = model.customize_request_parameters(
+            ModelRequestParameters(
+                output_mode='native', output_object=OutputObjectDefinition(json_schema=schema, strict=True)
+            )
+        )
+    assert customized.output_object is not None
+    assert 'pattern' not in customized.output_object.json_schema['properties']['order_id']

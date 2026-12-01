@@ -4217,6 +4217,7 @@ def _customize_tool_def(transformer: type[JsonSchemaTransformer], tool_def: Tool
     """
     try:
         schema_transformer = transformer(tool_def.parameters_json_schema, strict=tool_def.strict)
+        schema_transformer.warn_on_lossy_strict = tool_def.strict is True
         # Walking can also raise, e.g. for a malformed node only reachable through a `$ref`.
         parameters_json_schema = schema_transformer.walk()
     except InlinedSchemaTooLargeError:

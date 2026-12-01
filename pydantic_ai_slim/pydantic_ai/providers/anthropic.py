@@ -388,7 +388,11 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
             from anthropic import transform_schema
 
             transformed_schema = transform_schema(schema)
-            if not _COUNTING_STRICT_SCHEMAS.get() and self._has_removed_schema_information(schema, transformed_schema):
+            if (
+                self.warn_on_lossy_strict
+                and not _COUNTING_STRICT_SCHEMAS.get()
+                and self._has_removed_schema_information(schema, transformed_schema)
+            ):
                 warnings.warn(
                     "Anthropic's strict-schema transformation removed constraint information from the JSON schema. "
                     'The model may not enforce those constraints.',
