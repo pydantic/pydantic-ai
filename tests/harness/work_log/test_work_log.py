@@ -104,6 +104,15 @@ def _tool_entries(entries: list[WorkLogEntry]) -> list[tuple[str | None, str | N
     return [(entry['tool_name'], entry['outcome'], entry['content']) for entry in entries if entry['kind'] == 'tool']
 
 
+def _tool_calls(entries: list[WorkLogEntry]) -> list[tuple[str | None, str | None, str | None, str | None, str]]:
+    """Each tool entry with the call it records: name, call id, arguments, outcome and content."""
+    return [
+        (entry['tool_name'], entry['tool_call_id'], entry['args'], entry['outcome'], entry['content'])
+        for entry in entries
+        if entry['kind'] == 'tool'
+    ]
+
+
 def _returned(messages: Sequence[ModelMessage], tool_call_id: str) -> object:
     """What the model was sent back for one call: its return value, or its retry message."""
     (content,) = [
@@ -413,10 +422,7 @@ class TestWorkLog:
 
         await agent.run('Plan it.', conversation_id=_CONVERSATION)
 
-        assert [
-            (entry['tool_name'], entry['tool_call_id'], entry['args'], entry['outcome'], entry['content'])
-            for entry in await store.read(_CONVERSATION)
-        ] == snapshot(
+        assert _tool_calls(await store.read(_CONVERSATION)) == snapshot(
             [
                 (
                     'final_result',
@@ -448,10 +454,14 @@ class TestWorkLog:
 
         # The application gets the return value; the model only wrote the arguments, and only those are logged.
         assert result.output == 'booking reference SECRET-42'
-        assert _tool_entries(await store.read(_CONVERSATION)) == snapshot(
+        entries = await store.read(_CONVERSATION)
+        assert not any('SECRET-42' in entry['content'] for entry in entries)
+        assert _tool_calls(entries) == snapshot(
             [
                 (
                     'book',
+                    'o1',
+                    '{"city":"Paris"}',
                     'success',
                     """\
 {
@@ -476,10 +486,13 @@ class TestWorkLog:
         async with agent.run_stream('Plan it.', conversation_id=_CONVERSATION) as result:
             await result.get_output()
 
-        assert _tool_entries(await store.read(_CONVERSATION)) == snapshot(
+        # One entry for the call, as a call that isn't streamed gets, not one per partial output.
+        assert _tool_calls(await store.read(_CONVERSATION)) == snapshot(
             [
                 (
                     'final_result',
+                    'o1',
+                    '{"city":"Paris"}',
                     'success',
                     """\
 {

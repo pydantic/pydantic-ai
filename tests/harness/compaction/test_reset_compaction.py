@@ -15,7 +15,7 @@ import pydantic_ai_harness
 from pydantic_ai import Agent, RunContext, Tool
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
 from pydantic_ai.exceptions import CallDeferred, UserError
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
@@ -160,6 +160,17 @@ def _notices(messages: Sequence[ModelMessage]) -> list[tuple[int, str]]:
 
 _NOTICE_OPENINGS = ('Reset #', 'The conversation before this point was cleared')
 """How the notices these tests send open: `_numbered`'s and the default text."""
+
+
+def _coverage(messages: Sequence[ModelMessage]) -> list[tuple[int, int, str]]:
+    """Every reset notice in `messages`, as its number, its count of cleared calls the log lacks, and its text."""
+    return [
+        (part.number, part.unlogged_tool_calls, part.content)
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ResetNoticePart)
+    ]
 
 
 def _seen_notices(messages: Sequence[ModelMessage]) -> list[str]:
@@ -338,19 +349,19 @@ class _CoverageCase:
     id: str
     history: Callable[[WorkLog[None]], Awaitable[list[ModelMessage]]]
     """Prepares the store, then returns the history the reset run continues."""
-    logged: bool
-    """Whether the log holds every call the reset clears that ran or got a result from elsewhere."""
+    unlogged: int
+    """How many calls the reset clears that ran or got a result from elsewhere and are not in the log."""
 
 
 _COVERAGE_CASES = [
-    _CoverageCase('recorded', _recorded, logged=True),
-    _CoverageCase('imported', _imported, logged=False),
-    _CoverageCase('store-lacks-the-call', _store_lacks_the_call, logged=False),
-    _CoverageCase('native-recorded', _native_recorded, logged=True),
-    _CoverageCase('native-imported', _native_imported, logged=False),
-    _CoverageCase('external-result', _external, logged=False),
-    _CoverageCase('denied', _denied, logged=True),
-    _CoverageCase('output-tool', _output_tool, logged=True),
+    _CoverageCase('recorded', _recorded, unlogged=0),
+    _CoverageCase('imported', _imported, unlogged=1),
+    _CoverageCase('store-lacks-the-call', _store_lacks_the_call, unlogged=1),
+    _CoverageCase('native-recorded', _native_recorded, unlogged=0),
+    _CoverageCase('native-imported', _native_imported, unlogged=1),
+    _CoverageCase('external-result', _external, unlogged=1),
+    _CoverageCase('denied', _denied, unlogged=0),
+    _CoverageCase('output-tool', _output_tool, unlogged=0),
 ]
 
 
@@ -418,8 +429,8 @@ class TestResetCompaction:
             'Now Rome and Milan.', message_history=history, conversation_id=_CONVERSATION
         )
 
-        assert [text for _, text in _notices(result.all_messages())] == [
-            _FULL_COVERAGE if case.logged else _PARTIAL_COVERAGE
+        assert [(count, text) for _, count, text in _coverage(result.all_messages())] == [
+            (case.unlogged, _PARTIAL_COVERAGE if case.unlogged else _FULL_COVERAGE)
         ]
 
     async def test_a_reset_that_clears_no_call_keeps_the_probed_text(self) -> None:
@@ -465,6 +476,25 @@ class TestResetCompaction:
         assert [facts.unlogged_tool_calls for facts in received] == [0 if own_workspace else 1]
 
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    async def test_a_log_kept_in_the_run_workspace_is_read_through_it(self, tmp_path: Path) -> None:
+        work_log = WorkLog[None](WorkspaceWorkLogStore())
+        received: list[ResetNotice] = []
+
+        def notice(facts: ResetNotice) -> str:
+            received.append(facts)
+            return 'Cleared.'
+
+        script = Script([_call('Paris', 'c1'), _call('Rome', 'c2'), ModelResponse(parts=[TextPart('Both sunny.')])])
+        reset = ResetCompaction(work_log, max_messages=4, notice=notice)
+
+        await _agent(script, LocalWorkspace(tmp_path), reset, work_log=work_log).run(
+            'Paris and Rome?', conversation_id=_CONVERSATION
+        )
+
+        # The reset clears the Paris lookup, which the log holds in the run's workspace.
+        assert [facts.unlogged_tool_calls for facts in received] == [0]
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_a_second_reset_replaces_the_notice_and_numbers_it_after_the_first(self) -> None:
         work_log = WorkLog[None](InMemoryWorkLogStore())
         script = Script([_call('Paris', 'c1'), _call('Rome', 'c2'), ModelResponse(parts=[TextPart('Both sunny.')])])
@@ -502,14 +532,14 @@ class TestResetCompaction:
             reset, continued.all_messages(), model=Script().model(), conversation_id=_CONVERSATION
         )
 
+        warned = 'Some of the cleared tool calls are not in it'
+        assert [(number, count, warned in text) for number, count, text in _coverage(first)] == [
+            (1, 0, False) if logged else (1, 1, True)
+        ]
         # The first reset's lookup is gone from the history, but the count it recorded carries over.
-        assert [
-            (part.number, part.unlogged_tool_calls, 'Some of the cleared tool calls are not in it' in part.content)
-            for message in second
-            if isinstance(message, ModelRequest)
-            for part in message.parts
-            if isinstance(part, ResetNoticePart)
-        ] == [(2, 0, False) if logged else (2, 1, True)]
+        assert [(number, count, warned in text) for number, count, text in _coverage(second)] == [
+            (2, 0, False) if logged else (2, 1, True)
+        ]
 
     async def test_requests_under_the_trigger_keep_the_cache_prefix(self) -> None:
         work_log = WorkLog[None](InMemoryWorkLogStore())
