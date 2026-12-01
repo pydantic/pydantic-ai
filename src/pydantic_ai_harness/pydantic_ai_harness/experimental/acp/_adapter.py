@@ -552,8 +552,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
 
         Turns for a session are serialized. The turn runs in a cancellable task so a concurrent
         `session/cancel` (or a cancelled permission dialog) stops it promptly with a `cancelled`
-        stop reason; a cancelled turn's prompt and partial output are not committed to the
-        session history.
+        stop reason; the cancelled turn is committed as far as it got, with its last message marked
+        interrupted.
         """
         if self._conn is None:  # pragma: no cover - on_connect always runs first in practice
             raise RuntimeError('prompt() called before on_connect()')
@@ -723,10 +723,10 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         except (asyncio.CancelledError, _TurnCancelled):
             # The turn is ending without finishing its tool calls; close out any still shown as
             # pending/in_progress so the client stops rendering them as running. Shielded because an
-            # asyncio cancellation would otherwise abort the sends, and live-only: a cancelled turn
-            # never commits its transcript.
+            # asyncio cancellation would otherwise abort the sends.
             with anyio.CancelScope(shield=True):
-                await self._fail_outstanding_tool_calls(turn)
+                await self._fail_outstanding_tool_calls(turn, record=True)
+            await self._commit_cancelled_turn(state, turn, captured or history)
             raise
         except UsageLimitExceeded as exc:
             # ACP models a turn ending at a limit as a normal stop reason, not a request error.
@@ -746,8 +746,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             raise
 
         state.history = history
-        # Commit and persist this turn's updates alongside the history; a cancelled turn never
-        # reaches here, so only committed turns are persisted.
+        # Commit and persist this turn's updates alongside the history (a cancelled turn commits
+        # in its own handler above).
         if self._session_store is not None:
             state.transcript.extend(turn.updates)
             try:
@@ -762,6 +762,24 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 )
                 stop_reason = 'cancelled'
         return schema.PromptResponse(stop_reason=stop_reason, usage=_to_acp_usage(usage))
+
+    async def _commit_cancelled_turn(
+        self, state: SessionState[AgentDepsT], turn: _TurnState, history: list[ModelMessage]
+    ) -> None:
+        """Commit a cancelled turn's `history` and persist it, as a usage limit does.
+
+        The turn's tools may already have edited files. Core marked the last captured message
+        interrupted, so the next run closes calls that never finished without replaying them. A
+        session closed or reloaded meanwhile is discarded: committing would persist its orphaned
+        history over the live one.
+        """
+        if self._sessions.get(state.session_id) is not state:
+            return
+        state.history = history
+        if self._session_store is not None:
+            state.transcript.extend(turn.updates)
+            with anyio.CancelScope(shield=True):
+                await self._persist(state)
 
     async def _forward_events(
         self, turn: _TurnState, stream: AsyncIterable[AgentStreamEvent | AgentRunResultEvent[object]]
