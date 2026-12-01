@@ -123,7 +123,10 @@ async def ask_before_acting(ctx, *, call, tool_def, args):
 ```
 
 Gemini can flag an action for a person to approve. `ComputerUse` then asks for approval itself, after your hooks run,
-so no hook can skip it. If your own hook already asked and the call was approved, that approval counts. See
+so no hook can skip it. If your own hook already asked and the call was approved, that approval counts.
+So does an approval from an [`ApprovalReviewer`](../approval_reviewer/) whose `tools` include the `computer` tool: its
+model can then confirm the actions Gemini flagged for a person. Leave the `computer` tool out of the reviewer's `tools`
+to keep those for a person. See
 [Google](https://pydantic.dev/docs/ai/models/google/#actions-that-need-approval).
 
 ## Durable execution
