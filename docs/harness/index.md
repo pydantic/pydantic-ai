@@ -244,6 +244,7 @@ Abilities the provider executes natively, and connections to any MCP server.
 |---|---|---|
 | [MCP](../capabilities/mcp.md) | Core | Connect any MCP server's tools; local by default, provider-native connectors opt-in |
 | [Image Generation](../capabilities/image-generation.md) | Core | Generate and edit images; provider-native where supported, sub-agent fallback elsewhere |
+| [Convert Files](convert-files.md) | Harness | Convert images in a format the model rejects, such as HEIC, AVIF, or BMP, into JPEG or PNG for each request |
 
 ### Integrations
 

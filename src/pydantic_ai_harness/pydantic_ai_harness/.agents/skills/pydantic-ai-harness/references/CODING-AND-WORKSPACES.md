@@ -761,6 +761,29 @@ Before every request, each recorded file costs a sequential `realpath`, `stat` a
 `max_checked_bytes`; lower `max_tracked_files` on a slow remote workspace. A file whose real path changed since it
 was read is skipped. Not supported under durable execution: the run fails at its start.
 
+## ConvertFiles
+
+Converts each image in a user prompt or tool result whose media type the serving model's profile leaves out of
+`supported_image_media_types`: HEIC, HEIF and AVIF to JPEG, anything else to PNG, or to whichever of the two the
+profile lists (a profile listing neither leaves the image as it is). Runs in `prepare_model_request`, per attempt,
+so `ModelFallback` candidates are judged on their own profile; a `FallbackModel` is skipped, as is a profile with no
+`supported_image_media_types` or `supports_image_input=False`. The request carries the copy; history keeps the
+original. A corrupt file is sent as it was. URLs, audio, video and resizing are out of scope. Needs the
+`convert-files` extra (Pillow and `pillow-heif`): `uv add "pydantic-ai-harness[convert-files]"`.
+
+```python
+from pydantic_ai.capabilities import FileUnderstanding
+
+from pydantic_ai_harness import ConvertFiles
+
+capabilities = [ConvertFiles(max_cached=128), FileUnderstanding(fallback_subagent_model='openai:gpt-6.1-sol')]
+```
+
+Put `ConvertFiles` before `FileUnderstanding`: a converted image is readable, so it is not described. Converted
+images are cached by content hash and target type (`max_cached`, least recently used dropped first). Each
+conversion emits a `convert_file` span with `convert_files.source_media_type`, `target_media_type`, `source_bytes`,
+`target_bytes` and `cache_hit`. Conversion is CPU work on the event loop thread.
+
 ## Macroscope
 
 `run_macroscope_review(base=None)` runs `macroscope codereview --raw` in the workspace and returns a

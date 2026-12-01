@@ -1,0 +1,292 @@
+from __future__ import annotations
+
+import io
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
+
+from PIL import Image
+
+from pydantic_ai import Agent, BinaryContent, ImageUrl
+from pydantic_ai.capabilities import Instrumentation
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.profiles import ModelProfile
+from pydantic_ai_harness import ConvertFiles
+
+if TYPE_CHECKING:
+    from logfire.testing import CaptureLogfire
+
+_JPEG_AND_PNG = frozenset({'image/jpeg', 'image/png'})
+
+
+def _image(fmt: str, color: tuple[int, int, int] = (200, 30, 30), mode: str = 'RGB') -> bytes:
+    output = io.BytesIO()
+    Image.new(mode, (16, 16), color).save(output, format=fmt)
+    return output.getvalue()
+
+
+def _heic(color: tuple[int, int, int] = (200, 30, 30)) -> BinaryContent:
+    return BinaryContent(_image('HEIF', color), media_type='image/heic')
+
+
+def _format(content: BinaryContent) -> str | None:
+    return Image.open(io.BytesIO(content.data)).format
+
+
+def _images(messages: Sequence[ModelMessage]) -> list[BinaryContent]:
+    found: list[BinaryContent] = []
+    for message in messages:
+        if not isinstance(message, ModelRequest):
+            continue
+        for part in message.parts:
+            if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
+                found.extend(item for item in part.content if isinstance(item, BinaryContent))
+            elif isinstance(part, ToolReturnPart):
+                found.extend(item for item in part.content_items() if isinstance(item, BinaryContent))
+    return found
+
+
+class _Recorder:
+    """A `FunctionModel` that records the messages of each request and calls `noop` once when asked to."""
+
+    def __init__(self, profile: ModelProfile | None = None, *, call_tool: str | None = None) -> None:
+        self.requests: list[list[ModelMessage]] = []
+        self._call_tool = call_tool
+        self.model = FunctionModel(self._respond, profile=profile)
+
+    def _respond(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        self.requests.append(list(messages))
+        if self._call_tool and not any(isinstance(p, ToolReturnPart) for m in messages for p in m.parts):
+            return ModelResponse(parts=[ToolCallPart(self._call_tool, {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+
+def _profile(*media_types: str, supports_image_input: bool = True) -> ModelProfile:
+    return ModelProfile(supported_image_media_types=frozenset(media_types), supports_image_input=supports_image_input)
+
+
+def _convert_spans(capfire: CaptureLogfire) -> list[dict[str, object]]:
+    return [
+        dict(span['attributes']) for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'convert_file'
+    ]
+
+
+class TestConvertFiles:
+    async def test_heic_in_prompt_becomes_jpeg_and_history_keeps_original(self) -> None:
+        recorder = _Recorder(_profile('image/jpeg', 'image/png'))
+        heic = _heic()
+        agent = Agent(recorder.model, capabilities=[ConvertFiles()])
+
+        result = await agent.run(['What is this?', heic])
+
+        (sent,) = _images(recorder.requests[0])
+        assert sent.media_type == 'image/jpeg'
+        assert _format(sent) == 'JPEG'
+        (kept,) = _images(result.all_messages())
+        assert kept.media_type == 'image/heic'
+        assert kept.data == heic.data
+
+    async def test_bmp_from_tool_becomes_png_and_keeps_identifier(self) -> None:
+        recorder = _Recorder(_profile('image/jpeg', 'image/png'), call_tool='snapshot')
+        agent = Agent(recorder.model, capabilities=[ConvertFiles()])
+
+        @agent.tool_plain
+        def snapshot() -> BinaryContent:
+            return BinaryContent(_image('BMP'), media_type='image/bmp', identifier='shot-1')
+
+        result = await agent.run('Take a snapshot')
+
+        (sent,) = _images(recorder.requests[1])
+        assert sent.media_type == 'image/png'
+        assert _format(sent) == 'PNG'
+        assert sent.identifier == 'shot-1'
+        (kept,) = _images(result.all_messages())
+        assert kept.media_type == 'image/bmp'
+
+    async def test_bmp_in_tool_result_list_is_converted(self) -> None:
+        recorder = _Recorder(_profile('image/png'), call_tool='snapshot')
+        agent = Agent(recorder.model, capabilities=[ConvertFiles()])
+
+        @agent.tool_plain
+        def snapshot() -> list[str | BinaryContent]:
+            return ['a snapshot', BinaryContent(_image('BMP'), media_type='image/bmp')]
+
+        await agent.run('Take a snapshot')
+
+        (sent,) = _images(recorder.requests[1])
+        assert sent.media_type == 'image/png'
+
+    async def test_supported_image_is_passed_through_unchanged(self) -> None:
+        recorder = _Recorder(_profile('image/png', 'image/jpeg'), call_tool='snapshot')
+        png = BinaryContent(_image('PNG'), media_type='image/png')
+        agent = Agent(recorder.model, capabilities=[ConvertFiles()])
+
+        @agent.tool_plain
+        def snapshot() -> BinaryContent:
+            return png
+
+        await agent.run(['look', png])
+
+        assert _images(recorder.requests[0])[0] is png
+        assert _images(recorder.requests[1])[0] is png
+
+    async def test_profile_without_image_media_types_converts_nothing(self) -> None:
+        recorder = _Recorder(ModelProfile())
+        heic = _heic()
+
+        await Agent(recorder.model, capabilities=[ConvertFiles()]).run(['look', heic])
+
+        assert _images(recorder.requests[0]) == [heic]
+        assert _images(recorder.requests[0])[0] is heic
+
+    async def test_model_without_image_input_converts_nothing(self) -> None:
+        recorder = _Recorder(_profile('image/png', 'image/jpeg', supports_image_input=False))
+        heic = _heic()
+
+        await Agent(recorder.model, capabilities=[ConvertFiles()]).run(['look', heic])
+
+        assert _images(recorder.requests[0])[0] is heic
+
+    async def test_png_only_profile_converts_heic_to_png(self) -> None:
+        recorder = _Recorder(_profile('image/png'))
+
+        await Agent(recorder.model, capabilities=[ConvertFiles()]).run(['look', _heic()])
+
+        (sent,) = _images(recorder.requests[0])
+        assert sent.media_type == 'image/png'
+        assert _format(sent) == 'PNG'
+
+    async def test_jpeg_only_profile_converts_bmp_to_jpeg(self) -> None:
+        recorder = _Recorder(_profile('image/jpeg'))
+        bmp = BinaryContent(_image('BMP'), media_type='image/bmp')
+
+        await Agent(recorder.model, capabilities=[ConvertFiles()]).run(['look', bmp])
+
+        (sent,) = _images(recorder.requests[0])
+        assert sent.media_type == 'image/jpeg'
+        assert _format(sent) == 'JPEG'
+
+    async def test_profile_without_png_or_jpeg_leaves_file_as_is(self) -> None:
+        recorder = _Recorder(_profile('image/webp'))
+        heic = _heic()
+
+        await Agent(recorder.model, capabilities=[ConvertFiles()]).run(['look', heic])
+
+        assert _images(recorder.requests[0])[0] is heic
+
+    async def test_rgba_and_palette_images_keep_png_mode_and_other_modes_become_rgba(self) -> None:
+        recorder = _Recorder(_profile('image/png'))
+        gif = BinaryContent(_image('GIF', (10, 20, 30)), media_type='image/gif')
+        cmyk = BinaryContent(_image('TIFF', (1, 2, 3, 4), mode='CMYK'), media_type='image/tiff')
+
+        await Agent(recorder.model, capabilities=[ConvertFiles()]).run(['look', gif, cmyk])
+
+        sent = _images(recorder.requests[0])
+        assert [_format(item) for item in sent] == ['PNG', 'PNG']
+        assert Image.open(io.BytesIO(sent[1].data)).mode == 'RGBA'
+
+    async def test_corrupt_image_is_sent_unchanged_and_run_completes(self) -> None:
+        recorder = _Recorder(_profile('image/jpeg', 'image/png'))
+        corrupt = BinaryContent(b'not an image', media_type='image/heic')
+
+        result = await Agent(recorder.model, capabilities=[ConvertFiles()]).run(['look', corrupt])
+
+        assert result.output == 'done'
+        assert _images(recorder.requests[0])[0] is corrupt
+
+    async def test_urls_text_and_non_image_files_are_left_alone(self) -> None:
+        recorder = _Recorder(_profile('image/jpeg', 'image/png'))
+        url = ImageUrl('https://example.com/photo.heic', media_type='image/heic')
+        audio = BinaryContent(b'RIFF....WAVE', media_type='audio/wav')
+
+        await Agent(recorder.model, capabilities=[ConvertFiles()]).run(['look', url, audio, _heic()])
+
+        (message,) = recorder.requests[0]
+        assert isinstance(message, ModelRequest)
+        part = message.parts[-1]
+        assert isinstance(part, UserPromptPart) and not isinstance(part.content, str)
+        assert part.content[1] is url
+        assert part.content[2] is audio
+        assert _images(recorder.requests[0])[1].media_type == 'image/jpeg'
+
+    async def test_fallback_model_is_not_converted(self) -> None:
+        recorder = _Recorder(_profile('image/jpeg', 'image/png'))
+        heic = _heic()
+        agent = Agent(FallbackModel(recorder.model), capabilities=[ConvertFiles()])
+
+        await agent.run(['look', heic])
+
+        assert _images(recorder.requests[0])[0] is heic
+
+    async def test_span_reports_conversion(self, capfire: CaptureLogfire) -> None:
+        recorder = _Recorder(_profile('image/jpeg', 'image/png'))
+        heic = _heic()
+
+        await Agent(
+            recorder.model, capabilities=[ConvertFiles(), Instrumentation(settings=InstrumentationSettings())]
+        ).run(['look', heic])
+
+        (sent,) = _images(recorder.requests[0])
+        (attributes,) = _convert_spans(capfire)
+        assert attributes['convert_files.source_media_type'] == 'image/heic'
+        assert attributes['convert_files.target_media_type'] == 'image/jpeg'
+        assert attributes['convert_files.source_bytes'] == len(heic.data)
+        assert attributes['convert_files.target_bytes'] == len(sent.data)
+        assert attributes['convert_files.cache_hit'] is False
+
+    async def test_failed_conversion_records_exception_on_span(self, capfire: CaptureLogfire) -> None:
+        recorder = _Recorder(_profile('image/jpeg', 'image/png'))
+        corrupt = BinaryContent(b'not an image', media_type='image/heic')
+
+        await Agent(
+            recorder.model, capabilities=[ConvertFiles(), Instrumentation(settings=InstrumentationSettings())]
+        ).run(['look', corrupt])
+
+        (span,) = [s for s in capfire.exporter.exported_spans_as_dict() if s['name'] == 'convert_file']
+        assert [event['name'] for event in span['events']] == ['exception']
+        assert 'convert_files.target_bytes' not in span['attributes']
+
+    async def test_second_request_reuses_converted_image(self, capfire: CaptureLogfire) -> None:
+        recorder = _Recorder(_profile('image/jpeg', 'image/png'), call_tool='noop')
+        agent = Agent(
+            recorder.model, capabilities=[ConvertFiles(), Instrumentation(settings=InstrumentationSettings())]
+        )
+
+        @agent.tool_plain
+        def noop() -> str:
+            return 'ok'
+
+        await agent.run(['look', _heic()])
+
+        assert len(recorder.requests) == 2
+        assert [a['convert_files.cache_hit'] for a in _convert_spans(capfire)] == [False, True]
+        assert _images(recorder.requests[0])[0].data == _images(recorder.requests[1])[0].data
+
+    async def test_max_cached_evicts_least_recently_used(self, capfire: CaptureLogfire) -> None:
+        async def hits(max_cached: int) -> list[object]:
+            capfire.exporter.clear()
+            recorder = _Recorder(_profile('image/jpeg', 'image/png'), call_tool='noop')
+            agent = Agent(
+                recorder.model,
+                capabilities=[ConvertFiles(max_cached=max_cached), Instrumentation(settings=InstrumentationSettings())],
+            )
+
+            @agent.tool_plain
+            def noop() -> str:
+                return 'ok'
+
+            await agent.run(['look', _heic((200, 30, 30)), _heic((30, 200, 30))])
+            return [a['convert_files.cache_hit'] for a in _convert_spans(capfire)]
+
+        assert await hits(2) == [False, False, True, True]
+        assert await hits(1) == [False, False, False, False]
