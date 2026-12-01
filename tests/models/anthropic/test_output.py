@@ -245,9 +245,48 @@ async def test_strict_tool_draft07_definitions(
     )
 
 
+_MOVED_ADDRESS_SCHEMA: JsonSchema = {
+    '$defs': {
+        'Address': {
+            'type': 'object',
+            'properties': {'city': {'type': 'string'}},
+            'additionalProperties': False,
+            'required': ['city'],
+        }
+    },
+    'type': 'object',
+    'properties': {'home': {'$ref': '#/$defs/Address'}},
+    'additionalProperties': False,
+    'required': ['home'],
+}
+_FOLDED_ADDRESS_SCHEMA: JsonSchema = {
+    'type': 'object',
+    'properties': {'home': {'$ref': '#/definitions/Address'}},
+    'additionalProperties': False,
+    'required': ['home'],
+    'description': (
+        "{definitions: {'Address': {'type': 'object', 'properties': {'city': {'type': 'string'}}, "
+        "'required': ['city']}}}"
+    ),
+}
+
+
 @pytest.mark.vcr(ignore_hosts=['*'])
-@pytest.mark.parametrize('client_id', ['api', 'proxy', 'gateway', 'bedrock', 'mantle', 'vertex', 'foundry'])
-async def test_strict_tool_draft07_definitions_by_client(allow_model_requests: None, client_id: str):
+@pytest.mark.parametrize(
+    ('client_id', 'input_schema'),
+    [
+        pytest.param('api', _MOVED_ADDRESS_SCHEMA, id='api'),
+        pytest.param('proxy', _MOVED_ADDRESS_SCHEMA, id='proxy'),
+        pytest.param('gateway', _MOVED_ADDRESS_SCHEMA, id='gateway'),
+        pytest.param('bedrock', _FOLDED_ADDRESS_SCHEMA, id='bedrock'),
+        pytest.param('mantle', _FOLDED_ADDRESS_SCHEMA, id='mantle'),
+        pytest.param('vertex', _FOLDED_ADDRESS_SCHEMA, id='vertex'),
+        pytest.param('foundry', _FOLDED_ADDRESS_SCHEMA, id='foundry'),
+    ],
+)
+async def test_strict_tool_draft07_definitions_by_client(
+    allow_model_requests: None, client_id: str, input_schema: JsonSchema
+):
     """Only a plain `AsyncAnthropic` client, a proxy's or the gateway's included, moves `definitions` under `$defs`.
 
     The others send the schema `transform_schema()` makes of it, where `definitions` folds into the description and the
@@ -333,32 +372,6 @@ async def test_strict_tool_draft07_definitions_by_client(allow_model_requests: N
         with pytest.raises(ModelHTTPError, match='Mocked'):
             await agent.run('Save my address.')
 
-    if client_id in ('api', 'proxy', 'gateway'):
-        input_schema: JsonSchema = {
-            '$defs': {
-                'Address': {
-                    'type': 'object',
-                    'properties': {'city': {'type': 'string'}},
-                    'additionalProperties': False,
-                    'required': ['city'],
-                }
-            },
-            'type': 'object',
-            'properties': {'home': {'$ref': '#/$defs/Address'}},
-            'additionalProperties': False,
-            'required': ['home'],
-        }
-    else:
-        input_schema = {
-            'type': 'object',
-            'properties': {'home': {'$ref': '#/definitions/Address'}},
-            'additionalProperties': False,
-            'required': ['home'],
-            'description': (
-                "{definitions: {'Address': {'type': 'object', 'properties': {'city': {'type': 'string'}}, "
-                "'required': ['city']}}}"
-            ),
-        }
     [body] = bodies
     assert body['tools'] == [
         {
@@ -416,12 +429,32 @@ def test_draft07_definitions_kept_in_tool_sent_without_strict(model_name: str, p
     )
 
 
+_WRITTEN_LABELS_SCHEMA: JsonSchema = {
+    'type': 'object',
+    'properties': {'labels': {'$ref': '#/definitions/Labels'}},
+    'required': ['labels'],
+    'definitions': {'Labels': {'type': 'object', 'additionalProperties': {'type': 'string'}}},
+}
+_FOLDED_LABELS_SCHEMA: JsonSchema = {
+    'type': 'object',
+    'properties': {'labels': {'$ref': '#/definitions/Labels'}},
+    'additionalProperties': False,
+    'required': ['labels'],
+    'description': "{definitions: {'Labels': {'type': 'object', 'additionalProperties': {'type': 'string'}}}}",
+}
+
+
 @pytest.mark.parametrize(
-    ('strict', 'profile'),
+    ('strict', 'profile', 'input_schema'),
     [
-        pytest.param(None, None, id='unset'),
-        pytest.param(False, None, id='false'),
-        pytest.param(True, ModelProfile(supports_json_schema_output=False), id='structured-output-off'),
+        pytest.param(None, None, _WRITTEN_LABELS_SCHEMA, id='unset'),
+        pytest.param(False, None, _WRITTEN_LABELS_SCHEMA, id='false'),
+        pytest.param(
+            True,
+            ModelProfile(supports_json_schema_output=False),
+            _FOLDED_LABELS_SCHEMA,
+            id='structured-output-off',
+        ),
     ],
 )
 async def test_tool_draft07_definitions_without_strict(
@@ -430,6 +463,7 @@ async def test_tool_draft07_definitions_without_strict(
     request_capture: RequestCapture,
     strict: bool | None,
     profile: ModelProfile | None,
+    input_schema: JsonSchema,
 ):
     """A tool that goes out without `strict` keeps its `definitions`, and Anthropic accepts it.
 
@@ -438,12 +472,7 @@ async def test_tool_draft07_definitions_without_strict(
     tool = ToolDefinition(
         name='save_labels',
         description='Save the labels, a map of label name to value.',
-        parameters_json_schema={
-            'type': 'object',
-            'properties': {'labels': {'$ref': '#/definitions/Labels'}},
-            'required': ['labels'],
-            'definitions': {'Labels': {'type': 'object', 'additionalProperties': {'type': 'string'}}},
-        },
+        parameters_json_schema=_WRITTEN_LABELS_SCHEMA,
         strict=strict,
     )
     client = anthropic_model('claude-haiku-4-5', capture=True).client
@@ -452,38 +481,13 @@ async def test_tool_draft07_definitions_without_strict(
 
     result = await agent.run('Save the labels: color is red, size is large.')
 
-    tools = request_capture.body('/v1/messages')['tools']
-    if strict is True:
-        assert tools == snapshot(
-            [
-                {
-                    'name': 'save_labels',
-                    'description': 'Save the labels, a map of label name to value.',
-                    'input_schema': {
-                        'type': 'object',
-                        'properties': {'labels': {'$ref': '#/definitions/Labels'}},
-                        'additionalProperties': False,
-                        'required': ['labels'],
-                        'description': "{definitions: {'Labels': {'type': 'object', 'additionalProperties': {'type': 'string'}}}}",
-                    },
-                }
-            ]
-        )
-    else:
-        assert tools == snapshot(
-            [
-                {
-                    'name': 'save_labels',
-                    'description': 'Save the labels, a map of label name to value.',
-                    'input_schema': {
-                        'type': 'object',
-                        'properties': {'labels': {'$ref': '#/definitions/Labels'}},
-                        'required': ['labels'],
-                        'definitions': {'Labels': {'type': 'object', 'additionalProperties': {'type': 'string'}}},
-                    },
-                }
-            ]
-        )
+    assert request_capture.body('/v1/messages')['tools'] == [
+        {
+            'name': 'save_labels',
+            'description': 'Save the labels, a map of label name to value.',
+            'input_schema': input_schema,
+        }
+    ]
     assert isinstance(result.output, DeferredToolRequests)
 
 
