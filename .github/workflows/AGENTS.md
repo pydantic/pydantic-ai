@@ -727,9 +727,9 @@ The engine definition's `Preinstall Pydantic AI coder agent` step installs the r
 imported commit names by blob id and sha256, with `pip install --require-hashes --no-deps`, wheels only. It is the agent
 job's first package install. The lock also holds the packages of the workflow policy that `stage-gh-aw-agent.sh` stages,
 and `ripgrep`, whose `rg` binary `install-sandbox-tools.sh` exposes in the sandbox. Neither script installs anything itself.
-The step installs the lock only when its `GH_AW_ENGINE_VERSION`, which gh-aw sets from `engine.version`, equals
-`lock_version`. Otherwise it takes the override path that
-[`docs/harness/gh-aw.md`](../../docs/harness/gh-aw.md#the-workflow-file) documents, which `engine-runtime-lock` rejects.
+The step installs the lock when its `GH_AW_ENGINE_VERSION`, which gh-aw sets from `engine.version`, is unset or equals
+`lock_version`. `engine-runtime-lock` accepts only the equal value, so set `engine.version`. With any other version, the
+step takes the override path that [`docs/harness/gh-aw.md`](../../docs/harness/gh-aw.md#the-workflow-file) documents.
 To change the runtime, import a later commit of `src/pydantic_ai_harness/gh-aw/pydantic.md`, set `engine.version` to
 its `lock_version`, and recompile. The release run recompiles the definition's lock with `--upgrade` for each final
 release, so moving the import to a later commit also moves the rest of the closure. No Dependabot entry names the

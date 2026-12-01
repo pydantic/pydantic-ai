@@ -154,8 +154,8 @@ ENGINE_RUNTIME_INSTALL = [
     *('--require-hashes', '--no-deps', '--only-binary', ':all:', '-r', '$lock'),
 ]
 ENGINE_RUNTIME_FETCH = ['python3', '-P', '-', '$lock', '$lock_blob', '$lock_sha256', '<<PYTHON']
-# The step's shell assignments that name the lock. It installs the lock only when the step's
-# `GH_AW_ENGINE_VERSION` equals `lock_version`; otherwise the same step installs the runtime by name.
+# The step's shell assignments that name the lock. The check requires `GH_AW_ENGINE_VERSION` to equal
+# `lock_version`: with another version, the same step installs the runtime by name.
 ENGINE_RUNTIME_VALUES = {'lock_version': r'\d+\.\d+\.\d+', 'lock_blob': '[0-9a-f]{40}', 'lock_sha256': '[0-9a-f]{64}'}
 # The program or module of a package install: pip under any name, `-m pip`, `uv pip` or pipx. `uv tool`
 # is the other form. Flags may stand anywhere in the command.
@@ -837,8 +837,8 @@ def check_engine_runtime_lock(lock: Path) -> list[Violation]:
             'engine-runtime-lock',
             'The agent job must first install the hash-locked runtime of the engine definition '
             "`shared/engine-zai.md` imports, with `--require-hashes --no-deps`, wheels only. The definition's "
-            '`Preinstall Pydantic AI coder agent` step installs the lock its `lock_blob` and `lock_sha256` name '
-            "only when the step's `GH_AW_ENGINE_VERSION`, the `engine.version` in `shared/engine-zai.md`, equals its "
+            '`Preinstall Pydantic AI coder agent` step installs the lock its `lock_blob` and `lock_sha256` '
+            "name. The step's `GH_AW_ENGINE_VERSION`, the `engine.version` in `shared/engine-zai.md`, must equal its "
             '`lock_version`. Import a revision of `src/pydantic_ai_harness/gh-aw/pydantic.md` whose `lock_version` is '
             'that version, and recompile. '
             'A step before that install that the guard cannot tokenize also fails this check.',
