@@ -38,6 +38,13 @@ def _report_pending(project: ProjectSettings) -> None:
         print(project.pending_notice, file=sys.stderr)
 
 
+def _resume_warning(notice: str) -> str | None:
+    """The warning a resume notice carries: interrupted restore or automatic fork, or `None`."""
+    if 'Interrupted session' in notice or 'instead' in notice:
+        return notice
+    return None
+
+
 async def run_headless(
     *,
     text: str,
@@ -58,6 +65,7 @@ async def run_headless(
 
     A supplied `agent` runs without any plugins, like `chat(..., load_plugins=False)`.
     `resume`, `session_id`, `fork_session`, and `launch_plugins` work as for `chat`, except that `resume` needs an ID.
+    Restore warnings (interruption, automatic fork) print on stderr; stdout stays answer-only.
 
     `output_format='text'` prints a `str` output as is and any other output as JSON;
     `'json'` prints `{"output": ...}` for any output.
@@ -95,9 +103,11 @@ async def run_headless(
                 try:
                     # Restore first, so plugins start with the conversation the user asked for.
                     if resume is not None or session_id is not None:
-                        await shell.sessions.start(
+                        notice = await shell.sessions.start(
                             resume=resume, resume_from=resume_from, session_id=session_id, fork=fork_session
                         )
+                        if warning := _resume_warning(notice):
+                            print(warning, file=sys.stderr)
                     await _load_plugins(shell.loader)
                     if resume is not None:
                         # Now that observability has subscribed, under the restored conversation.

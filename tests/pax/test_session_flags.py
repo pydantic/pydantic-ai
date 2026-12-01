@@ -1,6 +1,7 @@
 """`--session-id` and `--fork-session` name a new conversation or continue in a copy, as Claude Code's do."""
 
 import asyncio
+import os
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
@@ -291,6 +292,77 @@ async def test_headless_fork(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     copy = await saved.conversations.get(conversation_id=NEW_ID)
     original = await saved.conversations.get(conversation_id=saved.conversation_id)
     assert len(copy.messages) > len(original.messages) == len(saved.messages)
+
+
+async def test_headless_resume_after_failed_turn_prints_interrupted_warning_on_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    saved = Session(Agent(TestModel()), deps=None, conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'))
+    await saved.prompt('earlier work')
+    store = saved.conversations
+    assert store is not None
+    # The turn never finished, as a crashed or killed run leaves it.
+    await store.save(summary=replace(saved.summary, outcome='failed'), messages=saved.messages)
+    monkeypatch.setattr(headless, 'create_agent', lambda: create_stock_agent(TestModel(call_tools=[])))
+    result = await headless.run_headless(
+        text='go',
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'config.db'),
+        project=ProjectSettings(),
+        resume=saved.conversation_id,
+    )
+    assert result == 0
+    captured = capsys.readouterr()
+    assert 'Interrupted session' in captured.err
+    assert 'No tools were replayed' in captured.err
+    assert 'success' in captured.out
+
+
+async def test_headless_ordinary_resume_keeps_stderr_free_of_warnings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    saved = Session(Agent(TestModel()), deps=None, conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'))
+    await saved.prompt('earlier work')
+    monkeypatch.setattr(headless, 'create_agent', lambda: create_stock_agent(TestModel(call_tools=[])))
+    result = await headless.run_headless(
+        text='go',
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'config.db'),
+        project=ProjectSettings(),
+        resume=saved.conversation_id,
+    )
+    assert result == 0
+    captured = capsys.readouterr()
+    assert 'success' in captured.out
+    assert 'Interrupted session' not in captured.err
+    assert 'instead' not in captured.err
+
+
+async def test_headless_resume_of_busy_session_prints_fork_warning_on_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    saved = Session(Agent(TestModel()), deps=None, conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'))
+    await saved.prompt('first')
+    store = saved.conversations
+    assert store is not None
+    # This process is alive, so the session is busy in it, as in test_sessions.py.
+    await store.save(summary=replace(saved.summary, outcome='running', owner_pid=os.getpid()), messages=saved.messages)
+    monkeypatch.setattr(headless, 'create_agent', lambda: create_stock_agent(TestModel(call_tools=[])))
+    result = await headless.run_headless(
+        text='continue',
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'config.db'),
+        project=ProjectSettings(),
+        resume=saved.conversation_id,
+    )
+    assert result == 0
+    captured = capsys.readouterr()
+    assert f'Session is busy in process {os.getpid()}.' in captured.err
+    assert 'Resumed a fork of it instead' in captured.err
+    assert 'success' in captured.out
 
 
 @pytest.mark.parametrize(
