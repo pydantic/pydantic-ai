@@ -941,7 +941,9 @@ class TestSafeDownload:
 
         ((connect, client_hello),) = tunnels
         assert connect == b'CONNECT 93.184.215.14:443 HTTP/1.1'
-        assert b'example.com' in client_hello
+        hostname = b'example.com'
+        # Server Name Indication (RFC 6066): the `host_name` type, the name's length, then the name.
+        assert b'\x00' + len(hostname).to_bytes(2, 'big') + hostname in client_hello
 
     @pytest.mark.skipif(httpx is None, reason='legacy httpx is not installed')
     async def test_request_errors_remain_compatible_with_legacy_httpx(
