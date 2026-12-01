@@ -909,7 +909,17 @@ def hold_added_messages(
         if added(message):
             _check_added_message(message, snapshot.instructions, capability_id, ceiling)
         if isinstance(message, ModelRequest):
-            message.parts = [held_part(part, capability_id, ceiling) if added(part) else part for part in message.parts]
+            _hold_added_parts(message, added, capability_id, ceiling)
+
+
+def _hold_added_parts(request: ModelRequest, added: _Added, capability_id: str, ceiling: Authority) -> None:
+    """Hold the parts a hook added to `request`, giving it new `parts` only when one was held.
+
+    The requests are usually the run's own history objects, so one the hook added nothing to keeps its list.
+    """
+    parts = [held_part(part, capability_id, ceiling) if added(part) else part for part in request.parts]
+    if any(new is not old for new, old in zip(parts, request.parts)):
+        request.parts = parts
 
 
 def _check_added_message(
