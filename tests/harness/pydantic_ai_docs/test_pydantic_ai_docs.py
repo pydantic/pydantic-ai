@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx2
 import pytest
 from pydantic import TypeAdapter
 
 import pydantic_ai
 from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -21,6 +24,22 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs, PydanticAIDocsToolset, PydanticAIDocsTopic
 from tests.docs_model_aliases import ALIAS_RE, resolve_model_aliases
+from tests.harness._recording_durability import RecordingDurability
+
+
+class _FunctionToolsetRejectingDurability(RecordingDurability):
+    """Rejects executing function toolsets added per-run, as Temporal and Prefect do."""
+
+    engine_spec = replace(RecordingDurability.engine_spec, unsupported_runtime_toolset_kinds=frozenset({'function'}))
+
+
+def _docs_returns(messages: list[ModelMessage]) -> list[str]:
+    return [
+        part.content
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'read_pyai_docs' and isinstance(part.content, str)
+    ]
 
 
 def _run_context(workspace: Workspace | None = None) -> RunContext[None]:
@@ -333,16 +352,31 @@ class TestPydanticAIDocsCapability:
         monkeypatch.delenv('PYDANTIC_AI_HARNESS_DOCS_PATH', raising=False)
         assert PydanticAIDocs[object]()._resolved_local_path() is None  # pyright: ignore[reportPrivateUsage]
 
-    def test_get_toolset_shares_cache_when_enabled(self) -> None:
-        capability = PydanticAIDocs[object]()
+    async def test_run_copy_shares_the_registered_toolset(self) -> None:
+        capability = PydanticAIDocs[None]()
+        registered = capability.get_toolset()
+
+        assert isinstance(registered, PydanticAIDocsToolset)
+        assert capability.get_toolset() is registered
+        assert (await capability.for_run(_run_context())).get_toolset() is registered
+
+    @pytest.mark.parametrize('in_construction_time_tree', [False, True])
+    async def test_toolset_outside_a_run_copy_caches_nothing(
+        self, in_construction_time_tree: bool, tmp_path: Path, workspace: Workspace
+    ) -> None:
+        """Without a run's copy, as when used directly or in a durable worker's tree, no run owns a cache."""
+        (tmp_path / 'hooks.md').write_text('# Before', encoding='utf-8')
+        capability = PydanticAIDocs[None](local_docs_path=tmp_path)
         toolset = capability.get_toolset()
         assert isinstance(toolset, PydanticAIDocsToolset)
-        assert toolset._cache is capability._cache  # pyright: ignore[reportPrivateUsage]
+        ctx = replace(_run_context(workspace), root_capability=capability if in_construction_time_tree else None)
+        tools = await toolset.get_tools(ctx)
 
-    def test_get_toolset_disables_cache(self) -> None:
-        toolset = PydanticAIDocs[object](cache=False).get_toolset()
-        assert isinstance(toolset, PydanticAIDocsToolset)
-        assert toolset._cache is None  # pyright: ignore[reportPrivateUsage]
+        first = await toolset.call_tool('read_pyai_docs', {'topic': 'hooks'}, ctx, tools['read_pyai_docs'])
+        (tmp_path / 'hooks.md').write_text('# After', encoding='utf-8')
+        second = await toolset.call_tool('read_pyai_docs', {'topic': 'hooks'}, ctx, tools['read_pyai_docs'])
+
+        assert (first, second) == ('# Before', '# After')
 
     def test_instructions_mention_the_tool(self) -> None:
         instructions = PydanticAIDocs[object]().get_instructions()
@@ -434,3 +468,68 @@ class TestThroughAgent:
             )
 
         assert returned == ['# First workspace', '# Second workspace']
+
+    async def test_runs_under_a_durable_engine_that_refuses_runtime_function_toolsets(self, tmp_path: Path) -> None:
+        """Each run's copy contributes the toolset the engine registered, and still memoizes pages for its run only."""
+        hooks = tmp_path / 'docs' / 'hooks.md'
+        hooks.parent.mkdir()
+        hooks.write_text('# First run', encoding='utf-8')
+
+        def read_twice(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('read_pyai_docs', {'topic': 'hooks'})])
+            if len(messages) == 3:
+                # The run's cache serves its second read, so this edit shows only in the next run.
+                hooks.write_text('# Second run', encoding='utf-8')
+                return ModelResponse(parts=[ToolCallPart('read_pyai_docs', {'topic': 'hooks'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(read_twice),
+            name='durable',
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                PydanticAIDocs(local_docs_path=Path('docs')),
+                _FunctionToolsetRejectingDurability(),
+            ],
+        )
+
+        first = await agent.run('go')
+        second = await agent.run('go')
+
+        assert _docs_returns(first.all_messages()) == ['# First run', '# First run']
+        assert _docs_returns(second.all_messages()) == ['# Second run', '# Second run']
+
+    async def test_concurrent_runs_keep_their_own_cache(self, tmp_path: Path) -> None:
+        roots = {'first': tmp_path / 'first', 'second': tmp_path / 'second'}
+        for name, root in roots.items():
+            (root / 'docs').mkdir(parents=True)
+            (root / 'docs' / 'hooks.md').write_text(f'# {name}', encoding='utf-8')
+        both_read = anyio.Event()
+        reads = 0
+
+        async def read_then_wait(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal reads
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('read_pyai_docs', {'topic': 'hooks'})])
+            if len(messages) == 3:
+                # Both runs have read and cached their page before either reads it again.
+                reads += 1
+                if reads == 2:
+                    both_read.set()
+                await both_read.wait()
+                return ModelResponse(parts=[ToolCallPart('read_pyai_docs', {'topic': 'hooks'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(read_then_wait), capabilities=[PydanticAIDocs(local_docs_path=Path('docs'))])
+        returned: dict[str, list[str]] = {}
+
+        async def run(name: str) -> None:
+            result = await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=roots[name]))
+            returned[name] = _docs_returns(result.all_messages())
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run, 'first')
+            tg.start_soon(run, 'second')
+
+        assert returned == {'first': ['# first', '# first'], 'second': ['# second', '# second']}

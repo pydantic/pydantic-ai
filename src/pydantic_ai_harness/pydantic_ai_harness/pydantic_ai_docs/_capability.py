@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -13,6 +13,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._combine import one_per_id
+from pydantic_ai_harness._run_capability import find_run_capability
 from pydantic_ai_harness._workspace import require_workspace
 from pydantic_ai_harness.pydantic_ai_docs._toolset import PydanticAIDocsToolset, PydanticAIDocsTopic
 
@@ -84,7 +85,10 @@ class PydanticAIDocs(AbstractCapability[AgentDepsT]):
     _cache: dict[PydanticAIDocsTopic, str] = field(
         default_factory=dict[PydanticAIDocsTopic, str], init=False, repr=False, compare=False
     )
-    """In-memory doc cache shared with toolsets created during one run."""
+    """This run's in-memory doc cache, which the shared toolset reads from the run's copy of the capability."""
+
+    _toolset: PydanticAIDocsToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
+    """The one `read_pyai_docs` toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
@@ -93,6 +97,8 @@ class PydanticAIDocs(AbstractCapability[AgentDepsT]):
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> PydanticAIDocs[AgentDepsT]:
         """Return a fresh per-run cache so workspace-local content cannot cross runs."""
+        # Build the toolset first so it belongs to this capability rather than to the copy.
+        self.get_toolset()
         run = replace_no_init(self)
         run._cache = {}
         return run
@@ -118,14 +124,52 @@ class PydanticAIDocs(AbstractCapability[AgentDepsT]):
         return _INSTRUCTIONS
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
-        """Toolset providing `read_pyai_docs` over the resolved local path and shared cache."""
-        return PydanticAIDocsToolset[AgentDepsT](
-            local_docs_path=self._resolved_local_path(),
-            cache=self._cache if self.cache else None,
-            remote_ref=self.remote_ref,
-        )
+        """Toolset providing `read_pyai_docs`, shared with every per-run copy."""
+        return self._docs_toolset
+
+    @property
+    def _docs_toolset(self) -> PydanticAIDocsToolset[AgentDepsT]:
+        if self._toolset is None:
+            self._toolset = _CapabilityDocsToolset[AgentDepsT](
+                run_cache=self._run_cache, local_docs_path=self._resolved_local_path, remote_ref=self.remote_ref
+            )
+        return self._toolset
+
+    def _run_cache(self, ctx: RunContext[AgentDepsT]) -> dict[PydanticAIDocsTopic, str] | None:
+        """The cache of the run's copy of this capability, which shares its toolset.
+
+        `None` when caching is off, or when the context holds no copy: a durable worker's tree holds the
+        construction-time capability, whose cache every run would share.
+        """
+        if not self.cache:
+            return None
+        run_capability = find_run_capability(ctx, self, self._docs_toolset)
+        if run_capability is None or run_capability is self:
+            return None
+        return run_capability._cache
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
         """Serialization name for agent-spec support."""
         return 'PydanticAIDocs'
+
+
+class _CapabilityDocsToolset(PydanticAIDocsToolset[AgentDepsT]):
+    """A `PydanticAIDocs`'s one toolset, which reads the local path and the cache when it is called."""
+
+    def __init__(
+        self,
+        *,
+        run_cache: Callable[[RunContext[AgentDepsT]], dict[PydanticAIDocsTopic, str] | None],
+        local_docs_path: Callable[[], Path | None],
+        remote_ref: str | None,
+    ) -> None:
+        super().__init__(local_docs_path=None, cache=None, remote_ref=remote_ref)
+        self._get_run_cache = run_cache
+        self._get_local_docs_path = local_docs_path
+
+    def _run_cache(self, ctx: RunContext[AgentDepsT]) -> dict[PydanticAIDocsTopic, str] | None:
+        return self._get_run_cache(ctx)
+
+    def _run_local_docs_path(self) -> Path | None:
+        return self._get_local_docs_path()
