@@ -5605,7 +5605,6 @@ async def _wait_for_output(ws: _QueuedWebSocket, call_id: str) -> None:
             await ws.sent_changed.wait()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize('tool_answers_before_response_ends', [True, False])
 async def test_a_follow_up_held_back_with_nothing_new_in_the_conversation_is_skipped(
     tool_answers_before_response_ends: bool,
