@@ -11,7 +11,6 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Coroutine, Generator
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -80,7 +79,7 @@ _SummaryError, _SummaryTimeout = _local_errors()
 
 
 def _summarizer(
-    label: str, *, fail: bool = False, error: type[Exception] | None = None, **kwargs: Any
+    label: str, *, fail: bool = False, error: type[Exception] | None = None, keep_messages: int = 1
 ) -> SummarizingCompaction[None]:
     def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         _summary_calls.append(label)
@@ -90,8 +89,12 @@ def _summarizer(
             raise ModelHTTPError(503, label, 'unavailable')
         return ModelResponse(parts=[TextPart(f'{label} summary')])
 
-    settings: dict[str, Any] = {'max_messages': 1, 'keep_messages': 1, 'preserve_first_user_message': False, **kwargs}
-    return SummarizingCompaction(model=FunctionModel(summarize), **settings)
+    return SummarizingCompaction(
+        model=FunctionModel(summarize),
+        max_messages=1,
+        keep_messages=keep_messages,
+        preserve_first_user_message=False,
+    )
 
 
 def _all_candidates_down(label: str) -> SummarizingCompaction[None]:
@@ -122,7 +125,7 @@ def _agent(name: str, *capabilities: AbstractCapability[None]) -> Agent[None, st
     )
 
 
-def _workflow(name: str, agent: Agent[None, str]) -> Callable[[], Coroutine[Any, Any, list[str]]]:
+def _workflow(name: str, agent: Agent[None, str]) -> Callable[[], Coroutine[object, object, list[str]]]:
     @DBOS.workflow(name=name)
     async def run() -> list[str]:
         result = await agent.run('continue', message_history=_history())
@@ -202,7 +205,9 @@ _anonymous = _workflow(
 )
 
 
-async def _run_twice(dbos: DBOS, workflow: Callable[[], Coroutine[Any, Any, list[str]]]) -> tuple[list[str], list[str]]:
+async def _run_twice(
+    dbos: DBOS, workflow: Callable[[], Coroutine[object, object, list[str]]]
+) -> tuple[list[str], list[str]]:
     _summary_calls.clear()
     workflow_id = str(uuid.uuid4())
     with SetWorkflowID(workflow_id):
