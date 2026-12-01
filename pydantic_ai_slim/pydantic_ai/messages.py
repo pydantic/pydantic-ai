@@ -7551,19 +7551,18 @@ def _sanitize_request_parts(
             )
             new_parts.append(replace(part, content=_without_text_metadata(filtered_content, stripped_text_metadata)))
         elif isinstance(part, ToolReturnPart):
-            new_parts.append(
-                _sanitize_tool_return_part(
-                    part,
-                    ToolReturnPart,
-                    allowed_file_url_schemes,
-                    allowed_file_url_force_download,
-                    allow_uploaded_files,
-                    disallowed_schemes,
-                    reset_force_download_values,
-                    dropped_uploaded_file_providers,
-                    stripped_text_metadata,
-                )
+            sanitized = _sanitize_tool_return_part(
+                part,
+                ToolReturnPart,
+                allowed_file_url_schemes,
+                allowed_file_url_force_download,
+                allow_uploaded_files,
+                disallowed_schemes,
+                reset_force_download_values,
+                dropped_uploaded_file_providers,
+                stripped_text_metadata,
             )
+            new_parts.append(_without_client_complete(sanitized))
         else:
             new_parts.append(part)
     return new_parts, stripped_system_prompt, dropped_capability_part
@@ -7644,6 +7643,15 @@ def _sanitize_file_url(
         reset_force_download_values.add(file_url.force_download)
         return replace(file_url, force_download=False)
     return file_url
+
+
+def _without_client_complete(part: ToolReturnPart) -> ToolReturnPart:
+    """`part` with a client-sent `complete` reset to `None`.
+
+    `complete=False` adds the framework's incomplete-result note to what the model sees, so only the server sets it,
+    or a client could put that note on any result it sends back.
+    """
+    return part if part.complete is None else replace(part, complete=None)
 
 
 def _sanitize_tool_return_part(

@@ -981,7 +981,31 @@ POLICY: dict[type, Fields | Dropped] = {
         typed_call: Fields({'tool_name': _KIND, 'args': _CONVERSATION, 'tool_kind': _KIND})
         for typed_call in (ToolSearchCallPart, LoadCapabilityCallPart, NativeToolSearchCallPart)
     },
-    ToolReturnPart: Fields({'retry': _CONVERSATION, 'complete': _CONVERSATION, 'part_kind': _KIND}),
+    ToolReturnPart: Fields(
+        {
+            'retry': _CONVERSATION,
+            'complete': Rewrite(
+                'reset',
+                "`complete=False` adds the framework's incomplete-result note to what the model sees, so only the "
+                'server sets it; a client could otherwise put that note on any result it sends back.',
+                (
+                    Sentinel(
+                        before=[
+                            _response(ToolCallPart('look', tool_call_id='call-1')),
+                            _request(
+                                ToolReturnPart('look', 'Seen.', tool_call_id='call-1', complete=False, timestamp=_T)
+                            ),
+                        ],
+                        after=[
+                            _response(ToolCallPart('look', tool_call_id='call-1')),
+                            _request(ToolReturnPart('look', 'Seen.', tool_call_id='call-1', timestamp=_T)),
+                        ],
+                    ),
+                ),
+            ),
+            'part_kind': _KIND,
+        }
+    ),
     NativeToolReturnPart: Fields(
         {'provider_name': _CONVERSATION, 'provider_details': _CONVERSATION, 'part_kind': _KIND}
     ),
@@ -1339,7 +1363,6 @@ _SURVIVAL_HISTORY: list[ModelMessage] = [
                 timestamp=_T,
                 outcome='failed',
                 retry=RetryInfo('model_retry', attempt=1, max_retries=3),
-                complete=False,
             ),
             ToolSearchReturnPart(content={'discovered_tools': []}, tool_call_id='call-2', timestamp=_T),
             LoadCapabilityReturnPart('call-3', content={'message': 'Loaded.'}, timestamp=_T),
