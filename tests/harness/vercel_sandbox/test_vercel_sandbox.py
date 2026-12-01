@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
 import anyio
 import pytest
@@ -47,17 +47,20 @@ def test_root_package_exports_the_capability_and_backend() -> None:
 
 
 @pytest.mark.parametrize(
-    ('settings', 'message'),
+    ('build', 'message'),
     [
-        ({'working_dir': 'repo'}, 'working_dir must be an absolute POSIX path'),
-        ({'vcpus': 0}, 'vcpus must be an integer of at least 1'),
-        ({'execution_time_limit': True}, 'execution_time_limit must be an integer of at least 1'),
-        ({'defer_loading': True, 'id': 'sandbox'}, 'does not support `defer_loading=True`'),
+        (lambda: VercelSandbox[None](working_dir='repo'), 'working_dir must be an absolute POSIX path'),
+        (lambda: VercelSandbox[None](vcpus=0), 'vcpus must be an integer of at least 1'),
+        (
+            lambda: VercelSandbox[None](execution_time_limit=True),
+            'execution_time_limit must be an integer of at least 1',
+        ),
+        (lambda: VercelSandbox[None](defer_loading=True, id='sandbox'), 'does not support `defer_loading=True`'),
     ],
 )
-def test_invalid_settings_fail_at_construction(settings: dict[str, Any], message: str) -> None:
+def test_invalid_settings_fail_at_construction(build: Callable[[], VercelSandbox[None]], message: str) -> None:
     with pytest.raises(UserError, match=message):
-        VercelSandbox(**settings)
+        build()
 
 
 @pytest.mark.parametrize(
@@ -77,8 +80,9 @@ async def test_capability_is_lazy_and_forwards_options(host: FakeVercel, tmp_pat
     assert isinstance(backend, VercelSandboxBackend)
     assert not host.create_names
     assert (await backend.run(['sh', '-c', 'printf %s "$A"'])).stdout == 'b'
-    kwargs = host.only.create_kwargs
-    assert (kwargs['image'], kwargs['resources'].vcpus, kwargs['persistent'], kwargs['execution_time_limit']) == (
+    options = host.only.create_options
+    assert options is not None and options['resources'] is not None
+    assert (options['image'], options['resources'].vcpus, options['persistent'], options['execution_time_limit']) == (
         'node24',
         4,
         False,

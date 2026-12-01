@@ -354,6 +354,8 @@ class VercelSandboxBackend(WorkspaceBackend, SupportsCommands):
         # Set while nothing will call `aclose()`: the owned client then closes when the last
         # operation in flight ends.
         self._close_after_operation = False
+        # Set by an `aclose()` that found an operation in flight: the last one closes the client, once.
+        self._close_pending = False
         self._operations = 0
 
     @property
@@ -479,7 +481,7 @@ class VercelSandboxBackend(WorkspaceBackend, SupportsCommands):
         if self._operations:
             # An operation in flight, such as a cancelled command still being killed, needs the
             # client: the last one to finish closes it.
-            self._close_after_operation = True
+            self._close_pending = True
             return
 
         async def close() -> None:
@@ -487,7 +489,7 @@ class VercelSandboxBackend(WorkspaceBackend, SupportsCommands):
             async with self._lock:
                 if self._operations:
                     # One started while this waited for the lock: the last to finish closes the client.
-                    self._close_after_operation = True
+                    self._close_pending = True
                     return
                 client = self._detach_client()
             if client is not None:
@@ -498,7 +500,7 @@ class VercelSandboxBackend(WorkspaceBackend, SupportsCommands):
     def _detach_client(self) -> SandboxClient | None:
         """Forget the owned client and the handles made through it; a later operation attaches by `ref` again."""
         client, self._client = self._client, None
-        self._close_after_operation = False
+        self._close_pending = False
         self._sandbox = None
         self._resolved_working_dir = None
         return client
@@ -510,7 +512,8 @@ class VercelSandboxBackend(WorkspaceBackend, SupportsCommands):
             yield
         finally:
             self._operations -= 1
-            if self._operations == 0 and self._close_after_operation and self._owns_client and self._client is not None:
+            closing = self._close_after_operation or self._close_pending
+            if self._operations == 0 and closing and self._owns_client and self._client is not None:
                 # Detached before any await, so an operation starting meanwhile opens its own client.
                 client = self._detach_client()
                 assert client is not None

@@ -21,15 +21,15 @@ import io
 import os
 import signal
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import BinaryIO, TypedDict
 
 import anyio
 import httpx2
-from vercel.sandbox import SandboxApiError, SandboxStatus, SandboxStreamError
+from vercel.sandbox import SandboxApiError, SandboxResources, SandboxStatus, SandboxStreamError
 
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -49,6 +49,15 @@ def _raise_sink_error(readers: list[asyncio.Task[None]]) -> None:
     for task in readers:
         if task.done():
             task.result()
+
+
+class CreateOptions(TypedDict):
+    """The options the backend passes `get_or_create_sandbox`, besides the name."""
+
+    image: str | None
+    resources: SandboxResources | None
+    persistent: bool
+    execution_time_limit: int
 
 
 @dataclass
@@ -75,7 +84,7 @@ class FakeSandbox:
     name: str
     persistent: bool = True
     status: SandboxStatus = SandboxStatus.RUNNING
-    create_kwargs: dict[str, Any] = field(default_factory=dict[str, Any])
+    create_options: CreateOptions | None = None
     # Lookups that report the sandbox `pending` before it runs.
     pending_polls: int = 0
     processes: list[asyncio.subprocess.Process] = field(default_factory=list[asyncio.subprocess.Process])
@@ -89,7 +98,7 @@ class FakeSandbox:
         stdout: BinaryIO | None = None,
         stderr: BinaryIO | None = None,
         capture_output: bool = False,
-        on_start: Any = None,
+        on_start: Callable[[FakeCommand], object] | None = None,
         kill_after: float | None = None,
     ) -> FakeCompleted:
         for sink in (stdout, stderr):
@@ -168,11 +177,31 @@ class FakeHandle:
     sandbox: FakeSandbox
     client: FakeClient
 
-    def __getattr__(self, name: str) -> Any:
+    def _live(self) -> FakeSandbox:
         # Only a backend that keeps a stale handle gets here.
         if self.client.closed:  # pragma: no cover
             raise RuntimeError('SDK session is closed')
-        return getattr(self.sandbox, name)
+        return self.sandbox
+
+    @property
+    def name(self) -> str:
+        return self._live().name
+
+    @property
+    def status(self) -> SandboxStatus:
+        return self._live().status
+
+    @property
+    def persistent(self) -> bool:
+        return self._live().persistent
+
+    @property
+    def run_command(self):
+        return self._live().run_command
+
+    @property
+    def destroy(self):
+        return self._live().destroy
 
 
 class FakeClient:
@@ -181,7 +210,15 @@ class FakeClient:
         self.closed = False
         self.closes = 0
 
-    async def get_or_create_sandbox(self, *, name: str, **kwargs: Any) -> tuple[FakeHandle, bool]:
+    async def get_or_create_sandbox(
+        self,
+        *,
+        name: str,
+        image: str | None,
+        resources: SandboxResources | None,
+        persistent: bool,
+        execution_time_limit: int,
+    ) -> tuple[FakeHandle, bool]:
         owner = self._owner
         owner.create_names.append(name)
         owner.create_called.set()
@@ -192,8 +229,10 @@ class FakeClient:
             raise owner.create_errors.pop(0)
         if name in owner.sandboxes:
             return FakeHandle(owner.sandboxes[name], self), False
-        sandbox = owner.add(name, persistent=kwargs['persistent'])
-        sandbox.create_kwargs = kwargs
+        sandbox = owner.add(name, persistent=persistent)
+        sandbox.create_options = CreateOptions(
+            image=image, resources=resources, persistent=persistent, execution_time_limit=execution_time_limit
+        )
         if owner.lost_replies:
             owner.lost_replies -= 1
             raise httpx2.ReadError('the connection closed before the reply arrived')

@@ -26,7 +26,6 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any
 
 import anyio
 import pytest
@@ -59,9 +58,16 @@ async def client() -> AsyncIterator[SandboxClient]:
 
 
 @asynccontextmanager
-async def _owned(client: SandboxClient, **settings: Any) -> AsyncGenerator[VercelSandboxBackend]:
+async def _owned(
+    client: SandboxClient, *, working_dir: str | None = None, persistent: bool = True
+) -> AsyncGenerator[VercelSandboxBackend]:
     """Create a sandbox and destroy it on the way out, even when the test destroyed it already."""
-    backend = VercelSandboxBackend(client=client, execution_time_limit=LIVE_EXECUTION_TIME_LIMIT, **settings)
+    backend = VercelSandboxBackend(
+        client=client,
+        execution_time_limit=LIVE_EXECUTION_TIME_LIMIT,
+        working_dir=working_dir,
+        persistent=persistent,
+    )
     try:
         await backend.get_sandbox()
         yield backend
