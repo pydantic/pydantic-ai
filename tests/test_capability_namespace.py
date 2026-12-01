@@ -280,6 +280,12 @@ def test_a_module_that_imports_a_built_in_does_not_clash_with_one_that_overrides
     assert registry['Careful'].__module__ == wrapping
 
 
+def test_a_module_that_raises_on_import_says_where_it_came_from(write_module: ModuleWriter):
+    raising = write_module('ns_modules_raising', "raise RuntimeError('needs a newer pydantic-ai')\n")
+    with pytest.raises(ValueError, match=f'Capability module `{raising}` could not be imported: needs a newer'):
+        get_capability_registry(namespace=CapabilityNamespace(modules=[raising]))
+
+
 def test_a_module_that_cannot_be_imported_says_where_it_came_from():
     with pytest.raises(
         ValueError, match='Capability module `ns_no_such_module` could not be imported: No module named'

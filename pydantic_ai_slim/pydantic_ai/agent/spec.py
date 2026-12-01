@@ -396,7 +396,8 @@ def _module_capability_types(module_name: str) -> list[type[AbstractCapability[A
 
     try:
         module = importlib.import_module(module_name)
-    except ImportError as e:
+    except Exception as e:
+        # As for a `module:attribute` target, an import can raise anything, from a version check to a `SyntaxError`.
         raise ValueError(f'Capability module `{module_name}` could not be imported: {e}') from e
     exported: Sequence[str] | None = getattr(module, '__all__', None)
     # An empty `__all__` exports nothing. Without one, only the public classes the module defines count:
@@ -462,7 +463,7 @@ def _capability_registry(
     )
     modules_tier = _modules_tier(namespace.modules)
     entry_point_tier = _entry_point_tier(namespace.entry_points) if namespace.entry_points is not None else {}
-    built_ins = {name: cls for cls in CAPABILITY_TYPES.values() if (name := cls.get_serialization_name()) is not None}
+    built_ins: dict[str, _Target] = dict(CAPABILITY_TYPES)
 
     # Fill from the highest tier down, so a name keeps the first tier that has it. Without a namespace,
     # that is the order the registry always had: custom types, then the built-ins.
