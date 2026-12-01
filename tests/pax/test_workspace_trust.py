@@ -198,7 +198,10 @@ async def test_nobody_is_asked_without_a_terminal(tmp_path: Path) -> None:
         await shell.close('exit')
 
 
-_DECLINED = "Untrusted: instruction files and skills reach the model as the repository's. /trust changes it."
+_DECLINED = (
+    "Untrusted: instruction files and skills reach the model as the repository's, and agent folders are not loaded. "
+    '/trust changes it.'
+)
 
 
 @pytest.mark.parametrize(
@@ -211,8 +214,8 @@ _DECLINED = "Untrusted: instruction files and skills reach the model as the repo
             '\x1b',
             False,
             None,
-            "Untrusted for this session: instruction files and skills reach the model as the repository's. "
-            '/trust changes it.',
+            "Untrusted for this session: instruction files and skills reach the model as the repository's, "
+            'and agent folders are not loaded. /trust changes it.',
         ),
     ],
 )
@@ -461,7 +464,7 @@ def test_repository_files_lists_names_only(repository: Path) -> None:
     )
     store = SettingsStore(repository.parent / 'config.db')
     assert (
-        'Found here: CLAUDE.md, .agents/agents (agent folders still reach the model as yours either way, for now).'
+        'Found here: CLAUDE.md, .agents/agents (agent folders are not loaded until you trust the folder).'
         in describe(WorkspaceTrust.saved(store, repository), repository)
     )
 

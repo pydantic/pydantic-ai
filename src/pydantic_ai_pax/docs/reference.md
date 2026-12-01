@@ -234,7 +234,8 @@ contents.
 - **No, keep it untrusted** (the default):
   the agent still reads, edits, and runs code there, as before. Pax gives the folder's files
   no authority (`authority='none'` on its `LocalWorkspace`), so capabilities that check it send
-  their text as the repository's data, not as yours. Use it to look at a repository someone
+  their text as the repository's data, not as yours, and `SubAgents` doesn't load the folder's
+  agent definitions at all (the run warns naming the ones it left out). Use it to look at a repository someone
   else wrote. Dismissing the prompt with <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> keeps
   the folder untrusted for this session without saving the answer, so Pax asks again next time.
 

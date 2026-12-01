@@ -12,8 +12,8 @@ submodule, a clone) gets its own. Outside a repository it is kept for the folder
 home folder, or the filesystem root, it holds for the session only, so Pax asks again next time.
 
 Harness `RepoContext` and `Skills` read `Workspace.authority`: an untrusted folder's instruction files and skills
-reach the model as the repository's, not in the instructions. TODO(#11839): disk sub-agents don't read it yet, so an
-untrusted folder's agents still load as before. TODO: a `/sandbox` conversation's workspace comes from the sandbox
+reach the model as the repository's, not in the instructions, and `SubAgents` doesn't load an untrusted folder's agent
+definitions at all (the run warns naming them). TODO: a `/sandbox` conversation's workspace comes from the sandbox
 plugin, which doesn't take this decision yet.
 """
 
@@ -215,11 +215,11 @@ class RepositoryFiles:
     """What the repository around a folder holds that trust is about, by path relative to that folder."""
 
     trusted: tuple[str, ...] = ()
-    """Instruction files, skill folders and agent folders: what reaches the model as yours once trusted."""
+    """Instruction files, skill folders and agent folders: what reaches the model as yours once trusted (agent folders are not loaded at all while untrusted)."""
     approved_separately: tuple[tuple[str, str], ...] = ()
     """Each file that waits for its own approval, trusted or not, with the command that approves it."""
     agent_folders: bool = False
-    """Whether `trusted` holds an agent folder, which still reaches the model as yours either way."""
+    """Whether `trusted` holds an agent folder, which is not loaded while the folder is untrusted."""
 
 
 def repository_files(directory: Path) -> RepositoryFiles:
@@ -261,7 +261,7 @@ def describe(trust: WorkspaceTrust, directory: Path) -> str:
         lines.append('This is your home folder or the filesystem root, so the answer holds for this session only.')
     files = repository_files(directory)
     if files.trusted:
-        note = ' (agent folders still reach the model as yours either way, for now)' if files.agent_folders else ''
+        note = ' (agent folders are not loaded until you trust the folder)' if files.agent_folders else ''
         lines.append(f'Found here: {_names(files.trusted)}{note}.')
     lines.append(
         'Untrusted, the agent can still read, edit and run code here, '
