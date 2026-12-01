@@ -91,6 +91,8 @@ class DelegatedTask(AbstractCapability[Any]):
     _safe_at_runtime: ClassVar[bool] = True
 
     def __init__(self, prompt: str | None, *, task_authority: TaskAuthority, instructions: str | None = None) -> None:
+        self.id = 'delegated_task'
+        """A fixed id, so the instruction below has a block id of its own; one run has one delegated task."""
         self.prompt = prompt
         """The prompt the run starts from, or `None` for a run resuming from its history without one, which has no
         task to deliver."""

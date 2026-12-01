@@ -17,6 +17,7 @@ from pydantic_ai_harness.sub_agents import (
     BackgroundReason,
     ChildMessageEvent,
     DeferredStateStore,
+    DelegatedTask,
     DelegationFinishedEvent,
     DelegationOutcome,
     DelegationReports,
@@ -34,6 +35,7 @@ from pydantic_ai_harness.sub_agents import (
     InMemoryTransport,
     ModelOption,
     ParentMessageEvent,
+    ParentMessagePart,
     Recipient,
     RemoteSubAgent,
     SavedTaskProblem,
@@ -46,6 +48,7 @@ from pydantic_ai_harness.sub_agents import (
     SubAgentWorker,
     TaskAnsweredEvent,
     TaskAssignedEvent,
+    TaskAuthority,
     TaskBackgroundedEvent,
     TaskCancelledEvent,
     TaskCancelRequestedEvent,
@@ -69,6 +72,7 @@ from pydantic_ai_harness.sub_agents import (
     delegated_results,
     deserialize_message,
     is_task_report,
+    parent_message,
     serialize_message,
 )
 
@@ -86,6 +90,7 @@ __all__ = [
     'AgentOverride',
     'BackgroundReason',
     'ChildMessageEvent',
+    'DelegatedTask',
     'DelegationFinishedEvent',
     'DelegationOutcome',
     'DelegationStartedEvent',
@@ -104,6 +109,7 @@ __all__ = [
     'InMemoryTransport',
     'ModelOption',
     'ParentMessageEvent',
+    'ParentMessagePart',
     'Recipient',
     'RemoteSubAgent',
     'SavedTaskProblem',
@@ -116,6 +122,7 @@ __all__ = [
     'SubAgents',
     'TaskAnsweredEvent',
     'TaskAssignedEvent',
+    'TaskAuthority',
     'TaskBackgroundedEvent',
     'TaskCancelRequestedEvent',
     'TaskCancelledEvent',
@@ -140,6 +147,7 @@ __all__ = [
     'delegated_results',
     'deserialize_message',
     'is_task_report',
+    'parent_message',
     'serialize_message',
 ]
 
