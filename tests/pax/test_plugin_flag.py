@@ -348,3 +348,31 @@ def test_a_kept_plugin_never_takes_the_project_s_own_declaration(tmp_path: Path,
     )
     shell.loader.kept = frozenset({'probe'})
     assert [entry.declaration.factory for entry in shell.loader.entries()] == ([PROBE.factory] if shipped else [])
+
+
+async def test_a_plugin_enabled_elsewhere_stays_out_of_a_session_that_keeps_only_web(tmp_path: Path) -> None:
+    """`pax --web --agent` loads no plugin but `web` in its sessions, also when a browser session enables another."""
+    store = SettingsStore(tmp_path / 'config.db')
+    first = _shell(store)
+    own = create_shell(
+        Agent(TestModel(call_tools=[])),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=None,
+        builtin_plugins=[],
+        project=ProjectSettings(),
+        headless=True,
+        load_plugins=False,
+        process=first.process,
+    )
+    own.loader.kept = frozenset({'web'})
+    await first.loader.load_all()
+    await own.loader.load_all()
+    await first.loader.enable('probe')
+    assert _loaded(first) == ['probe']
+    assert _loaded(own) == [] and own.loader.enabled is False
+    for shell in (own, first):
+        await shell.close('exit')

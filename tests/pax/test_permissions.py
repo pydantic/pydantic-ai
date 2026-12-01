@@ -44,6 +44,7 @@ from pydantic_ai_pax.runtime.permissions import (
     UNANSWERED,
     approval_handler,
     approval_question,
+    ask_call_approvals,
     call_approval_question,
     decision,
     proposed_diff,
@@ -459,3 +460,22 @@ async def test_delegates_that_carry_the_sessions_permissions_are_not_refused(
 def test_settings_copy_the_harness_permission_mode() -> None:
     """Pax spells `PermissionMode` out so reading settings imports no harness code; the copy must match."""
     assert get_args(PermissionMode) == get_args(HarnessPermissionMode)
+
+
+async def test_ask_call_approvals_leaves_the_calls_permissions_holds_to_it() -> None:
+    """`web` asks about an agent's own approvals; a call `Permissions` holds stays with the `/permissions` handler."""
+    asked: list[str] = []
+
+    async def approve(call: ToolCallPart) -> PermissionDecision:
+        asked.append(call.tool_call_id)
+        return PermissionDecision(approved=call.tool_call_id == 'plain')
+
+    held = ToolCallPart('run_shell', {'command': 'rm a.txt'}, tool_call_id='held')
+    requests = DeferredToolRequests(
+        approvals=[held, ToolCallPart('delete', {'path': 'a.txt'}, tool_call_id='plain')],
+        metadata={'held': {'permissions': {'action': 'command', 'subject': 'rm a.txt', 'reason': 'It deletes.'}}},
+    )
+    results = await ask_call_approvals(requests, approve)
+    assert results is not None and asked == ['plain']
+    assert list(results.approvals) == ['plain']
+    assert await ask_call_approvals(DeferredToolRequests(approvals=[held], metadata=requests.metadata), approve) is None

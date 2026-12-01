@@ -11,7 +11,7 @@ import sys
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import ParamSpec, cast
+from typing import ParamSpec
 
 import anyio
 import httpx
@@ -912,9 +912,12 @@ async def test_run_web_serves_an_agent_of_your_own(tmp_path: Path, monkeypatch: 
 
     agent = Agent(FunctionModel(stream_function=respond, model_name='custom'))
 
+    shouted: list[str] = []
+
     @agent.tool_plain
     def shout(text: str) -> str:
         """Shout `text`."""
+        shouted.append(text)
         return text.upper()
 
     store = SettingsStore(tmp_path / 'config.db')
@@ -975,6 +978,8 @@ async def test_run_web_serves_an_agent_of_your_own(tmp_path: Path, monkeypatch: 
             group.cancel_scope.cancel()
     # Only its own tool: the web UI adds no question tool to an agent of your own, nor any stock plugin's tools.
     assert offered == [['shout']] * 4
+    # Both sessions ran the agent's own tool, once each.
+    assert shouted == ['hello', 'hello']
     # Nor the guidance that tells the model to call it.
     assert not any('ask_user_question' in text for text in instructions)
     assert len(await SqliteSessionStore(database=store.path.with_name('sessions.db')).listing(limit=10)) == 2
@@ -986,7 +991,7 @@ async def test_run_web_asks_in_the_browser_about_your_own_agents_approvals(
     """`pax --web --agent` puts each call of the agent's `requires_approval` tools to the browser, one at a time:
     an approved call runs, and a typed answer denies it with that reason."""
     monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.open_browser', list[str]().append)
-    returned: list[str] = []
+    returned: list[tuple[str, str]] = []
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         returns = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
@@ -996,7 +1001,7 @@ async def test_run_web_asks_in_the_browser_about_your_own_agents_approvals(
                 1: DeltaToolCall(name='delete', json_args='{"path": "b.txt"}', tool_call_id='second'),
             }
         else:
-            returned.extend(part.model_response_str() for part in returns)
+            returned.extend((part.outcome, part.model_response_str()) for part in returns)
             yield 'Done.'
 
     agent = Agent(FunctionModel(stream_function=respond, model_name='custom'))
@@ -1061,25 +1066,23 @@ async def test_run_web_asks_in_the_browser_about_your_own_agents_approvals(
                 await output.logged('Done in').wait()
             group.cancel_scope.cancel()
     assert deleted == ['a.txt']
-    assert returned == ['Deleted a.txt', 'The user denied this tool call, so it did not run. Their reason: Keep b.txt']
+    assert returned == [
+        ('success', 'Deleted a.txt'),
+        ('denied', 'The user denied this tool call, so it did not run. Their reason: Keep b.txt'),
+    ]
 
 
-async def test_web_answers_other_approvals_only_for_an_agent_of_your_own() -> None:
-    """With the stock agent, `web` leaves approvals `/permissions` does not hold as they were, as before
-    `pax --web --agent`; with your own, it leaves the ones `/permissions` holds to the `/permissions` handler."""
+async def test_web_leaves_approvals_alone_for_the_stock_agent() -> None:
+    """With the stock agent, `web` leaves approvals as they were, for a later handler or the run's output, as before
+    `pax --web --agent`. The agent of your own is covered by `test_run_web_asks_in_the_browser_about_your_own_agents_approvals`.
+
+    The handler is reached through the capability, since only a run with a deferred call would otherwise call it."""
     plugin = WebPlugin.from_host(PluginHost[None](name='web', console=Console(file=io.StringIO()), settings={}))
     *_, own_approvals = plugin.get_capabilities()
     assert isinstance(own_approvals, HandleDeferredToolCalls)
-    own_approvals = cast(HandleDeferredToolCalls[None], own_approvals)
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
     plain = DeferredToolRequests(approvals=[ToolCallPart('delete', {'path': 'a.txt'}, tool_call_id='plain')])
     assert await own_approvals.handle_deferred_tool_calls(ctx, requests=plain) is None
-    plugin.own_agent = True
-    held = DeferredToolRequests(
-        approvals=[ToolCallPart('run_shell', {'command': 'rm a.txt'}, tool_call_id='held')],
-        metadata={'held': {'permissions': {'action': 'command', 'subject': 'rm a.txt', 'reason': 'It deletes.'}}},
-    )
-    assert await own_approvals.handle_deferred_tool_calls(ctx, requests=held) is None
 
 
 def test_web_flag_returns_after_the_web_ui(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
