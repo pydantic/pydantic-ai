@@ -35,6 +35,7 @@ from .._fallback import (
     stamp_continuation_pin,
 )
 from .._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
+from .._utils import acquire_shielded
 from ..exceptions import ModelAPIError, UserError
 from ..messages import (
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -170,16 +171,10 @@ class FallbackModel(Model):
         if self._entered_count == 0:
             # No matching `__aenter__` - keep this a no-op so the model can be entered cleanly.
             return None
-        # Only the acquire is shielded, so a cancelled scope can't stop the exit before it releases its entry.
-        # The close isn't: a cancellation still cuts the exit of a sub-model that doesn't shield its teardown.
-        with anyio.CancelScope(shield=True):
-            await self._enter_lock.acquire()
-        try:
+        async with acquire_shielded(self._enter_lock):
             self._entered_count -= 1
             if self._entered_count == 0:
                 await self._exit_stack.aclose()
-        finally:
-            self._enter_lock.release()
 
     def _refresh_http_client(self) -> None:
         for model in self.models:

@@ -5104,11 +5104,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         if self._entered_count == 0:
             # No matching `__aenter__` - keep this a no-op so the agent can be entered cleanly.
             return None
-        # Only the acquire is shielded, so a cancelled scope can't stop the exit before it releases its entry.
-        # The close isn't: a cancellation still cuts the exit of a toolset or model that doesn't shield its teardown.
-        with anyio.CancelScope(shield=True):
-            await self._enter_lock.acquire()
-        try:
+        async with _utils.acquire_shielded(self._enter_lock):
             self._entered_count -= 1
             if self._entered_count == 0 and self._exit_stack is not None:
                 try:
@@ -5118,8 +5114,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     self._entered_model_ids.clear()
                     self._entered_models_by_name.clear()
                     self._selected_models.clear()
-        finally:
-            self._enter_lock.release()
 
     def set_mcp_sampling_model(self, model: models.Model | models.KnownModelName | str | None = None) -> None:
         """Set the sampling model on all [`MCPToolset`s][pydantic_ai.mcp.MCPToolset] registered with the agent.
