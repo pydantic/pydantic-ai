@@ -11,7 +11,7 @@ import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
@@ -1268,6 +1268,93 @@ class TestCompaction:
         assert observed_settings == [ModelSettings(temperature=1.0, max_tokens=1_024)]
         assert summary_settings == original_summary_settings
         assert model_defaults == original_model_defaults
+
+    async def test_summary_inherits_parent_data_handling_model_settings(self, anyio_backend: str):
+        if anyio_backend != 'asyncio':  # pragma: no cover -- only asyncio runs here
+            pytest.skip('pydantic-ai Agent execution uses asyncio')
+        observed_settings: list[ModelSettings | None] = []
+
+        def handle_model(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            observed_settings.append(info.model_settings)
+            return ModelResponse(parts=[TextPart(content='Summary or reply.')])
+
+        agent = Agent(
+            FunctionModel(handle_model),
+            capabilities=[SummarizingCompaction(max_messages=2, keep_messages=1)],
+        )
+        parent_settings = cast(
+            ModelSettings,
+            {
+                'openai_store': False,
+                'xai_store_messages': False,
+                'openrouter_provider': {'zdr': True},
+                'temperature': 0.7,
+                'max_tokens': 123,
+            },
+        )
+
+        await agent.run(
+            'latest',
+            message_history=[_user('first'), _assistant('response')],
+            model_settings=parent_settings,
+        )
+
+        assert len(observed_settings) == 2
+        assert observed_settings[0] == {
+            'openai_store': False,
+            'xai_store_messages': False,
+            'openrouter_provider': {'zdr': True},
+        }
+        assert observed_settings[1] == parent_settings
+
+    async def test_summary_explicit_model_settings_override_inherited(self, anyio_backend: str):
+        if anyio_backend != 'asyncio':  # pragma: no cover -- only asyncio runs here
+            pytest.skip('pydantic-ai Agent execution uses asyncio')
+        observed_settings: list[ModelSettings | None] = []
+
+        def handle_model(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            observed_settings.append(info.model_settings)
+            return ModelResponse(parts=[TextPart(content='Summary or reply.')])
+
+        parent_settings = cast(ModelSettings, {'openai_store': False, 'xai_store_messages': False})
+        override_agent = Agent(
+            FunctionModel(handle_model),
+            capabilities=[
+                SummarizingCompaction(
+                    model_settings=cast(ModelSettings, {'openai_store': True}),
+                    max_messages=2,
+                    keep_messages=1,
+                )
+            ],
+        )
+        await override_agent.run(
+            'latest',
+            message_history=[_user('first'), _assistant('response')],
+            model_settings=parent_settings,
+        )
+
+        different_model_agent = Agent(
+            FunctionModel(handle_model),
+            capabilities=[
+                SummarizingCompaction(
+                    model=FunctionModel(handle_model),
+                    max_messages=2,
+                    keep_messages=1,
+                )
+            ],
+        )
+        await different_model_agent.run(
+            'latest',
+            message_history=[_user('first'), _assistant('response')],
+            model_settings=parent_settings,
+        )
+
+        assert observed_settings == [
+            {'openai_store': True, 'xai_store_messages': False},
+            parent_settings,
+            None,
+            parent_settings,
+        ]
 
     async def test_compaction_replaces_old_messages(self):
         comp = SummarizingCompaction(model='test:m', max_messages=3, keep_messages=1, preserve_first_user_message=False)

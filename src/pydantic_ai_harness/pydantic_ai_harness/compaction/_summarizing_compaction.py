@@ -7,7 +7,7 @@ import html
 import re
 import warnings
 from bisect import bisect_left, bisect_right
-from collections.abc import AsyncIterable, Callable, Sequence
+from collections.abc import AsyncIterable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import UTC, datetime
 from string import Formatter
@@ -1147,6 +1147,26 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         return await write_summary(self, messages, ctx, previous_summary=previous_summary)
 
 
+_INHERITED_DATA_HANDLING_SETTINGS = (
+    'openai_store',
+    'xai_store_messages',
+    'openrouter_provider',
+)
+
+
+def _summary_model_settings(
+    summarizer: SummarizingCompaction[AgentDepsT],
+    ctx: RunContext[AgentDepsT],
+) -> ModelSettings | None:
+    inherited: ModelSettings | None = None
+    if summarizer.model is None and ctx.model_settings:
+        parent = cast('Mapping[str, Any]', ctx.model_settings)
+        carried = {key: parent[key] for key in _INHERITED_DATA_HANDLING_SETTINGS if key in parent}
+        if carried:
+            inherited = cast(ModelSettings, carried)
+    return merge_model_settings(inherited, summarizer.model_settings)
+
+
 async def write_summary(
     summarizer: SummarizingCompaction[AgentDepsT],
     messages: list[ModelMessage],
@@ -1192,7 +1212,7 @@ async def write_summary(
         deps_type=type(None),
         output_type=TextOutput(_non_empty_summary),
         instructions=summarizer.instructions,
-        model_settings=summarizer.model_settings,
+        model_settings=_summary_model_settings(summarizer, ctx),
         capabilities=list(summarizer.summarization_capabilities),
         retries=summarizer.retries,
     )

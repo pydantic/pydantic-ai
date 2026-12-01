@@ -896,7 +896,9 @@ summary run exhausts its usage limits, add `UsageLimitExceeded` to `FallbackComp
 parent run's limits.
 
 `model_settings` merges over the summary model's defaults without mutating the model or the
-dictionary. `summarization_capabilities` attaches capabilities to the summary agent; the outer
+dictionary. When `model` is `None`, data-handling settings from the parent run (`openai_store`,
+`xai_store_messages`, `openrouter_provider`) carry over as defaults and can be overridden via
+`model_settings`. `summarization_capabilities` attaches capabilities to the summary agent; the outer
 agent's capabilities do not run on the summary call.
 
 The summary request is non-streaming unless `event_stream_handler` is set. Pass a handler to watch
