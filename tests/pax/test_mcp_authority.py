@@ -75,6 +75,10 @@ class Recorded(AbstractCapability[None]):
         self.authorities: dict[str, Authority] = {}
         self.tools: list[str] = []
         self.instructions: list[str] = []
+        self.working_dirs: list[str] = []
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        self.working_dirs.append(await ctx.workspace.working_dir())
 
     async def before_model_request(
         self, ctx: RunContext[None], request_context: ModelRequestContext
@@ -243,5 +247,6 @@ async def test_a_sandboxed_run_still_gives_the_project_file_the_level_of_the_ses
     project_file(folder, eager=False)
     recorded = Recorded(load='mcp_repo')
     await run_session(folder, recorded, trusted=trusted, elsewhere=sandbox)
+    assert recorded.working_dirs == [str(sandbox.resolve())]
     assert recorded.authorities == {'mcp_repo': expected}
     assert recorded.tools == ['load_capability', 'mine_check', 'repo_lookup']
