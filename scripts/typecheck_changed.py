@@ -322,10 +322,11 @@ def check_in_parts(parts: int, command: Sequence[str], run: Runner = run_command
     if project is None:
         print('Type-checking every file in one run: the Pyright file list is not one this script can reproduce.')
         return run(command)
-    # Pyright walks each `include` entry in turn, and in each directory takes its files before its
+    # `--others` adds the untracked files, git-ignored ones included, that Pyright finds on disk.
+    # It walks each `include` entry in turn, and in each directory takes its files before its
     # subdirectories, each sorted by name: `(False, name)` sorts before `(True, name)`.
     paths = sorted(
-        (path for path in _tracked_files() if _is_checked(path, project)),
+        (path for path in _tracked_files('--cached', '--others') if _is_checked(path, project)),
         key=lambda path: (
             next(index for index, entry in enumerate(project.include) if _covers(entry, path)),
             [*((True, directory) for directory in path.split('/')[:-1]), (False, path.rpartition('/')[2])],
@@ -551,8 +552,8 @@ def _load_project() -> _Project | None:
     return _Project(tuple(include), tuple(exclude), tuple(roots), tuple(sorted(set(environment_roots))))
 
 
-def _tracked_files() -> list[str]:
-    """Return every tracked Python file that is on disk.
+def _tracked_files(*options: str) -> list[str]:
+    """Return every tracked Python file that is on disk, or those `git ls-files` lists with `options`.
 
     The import graph is a property of the source tree, not of Pyright's file list: a file
     Pyright reports nothing about is still read for whoever imports it, so it belongs in the
@@ -562,7 +563,7 @@ def _tracked_files() -> list[str]:
     interpreter older than 3.11, and a Pyright configuration this cannot reproduce -- walk the
     project themselves and pick untracked files up.
     """
-    listed = _git('ls-files', '-z').split('\0')
+    listed = _git('ls-files', '-z', *options).split('\0')
     # A file removed from the working tree but not yet from the index is still listed, and
     # counts as deleted: handing Pyright a path that is not there would fail the whole run.
     return sorted(path for path in listed if path.endswith(('.py', '.pyi')) and Path(path).is_file())

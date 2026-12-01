@@ -682,6 +682,18 @@ def test_parts_cover_every_file_once(project: Path, parts: int, sizes: list[int]
     assert [path for files in slices for path in files] == sorted(_TRACKED)
 
 
+def test_parts_include_the_untracked_files_pyright_finds_on_disk(project: Path):
+    _write(project, '.gitignore', 'pkg_src/pkg/ignored.py\n')
+    _write(project, 'pkg_src/pkg/ignored.py', '')
+    _write(project, 'pkg_src/pkg/untracked.py', '')
+
+    recorder = _check_in_parts(1)
+
+    assert recorder.checked == sorted([*_MODULES, 'pkg_src/pkg/ignored.py', 'pkg_src/pkg/untracked.py']) + sorted(
+        _TESTS
+    )
+
+
 def test_a_failing_part_does_not_stop_the_next_one(project: Path):
     recorder = _check_in_parts(2, fails=True)
 
