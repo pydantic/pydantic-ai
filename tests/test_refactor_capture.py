@@ -3030,8 +3030,7 @@ def test_capture_records_what_each_run_ends_with(run: RunCapture, tmp_path: Path
     The messages a run adds after its last request, like an output tool's return, show, whether the run returns, raises
     or is cancelled. `run_stream`'s result has its own copy of them, which the run's own doesn't hold. A run that raises
     before it starts holds only the error. A run through a subclass's `iter` that calls `super()` is recorded once, with
-    the agent's name inferred as it is without the capture. A run that counts its usage into the run that calls it holds
-    none. An output `json` can't write is `unrecorded`.
+    the agent's name inferred as it is without the capture. A run handed a usage to count into holds none. An output `json` can't write is `unrecorded`.
     """
     run(tmp_path, run_results=True).assert_outcomes(passed=10)
 

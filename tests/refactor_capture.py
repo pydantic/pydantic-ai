@@ -1,7 +1,8 @@
 """Record what streamed model responses, UI adapters and realtime connections emit, the requests tests send, the tool
 hooks their runs call, the event streams their runs hand consumers, what `AgentStream` methods yield and return, what
 their runs end with, the spans tests end, the exceptions they catch and warnings they raise, and the names durable
-execution registers, the workflows it runs and the cache keys it computes, per test node, to prove a refactor keeps them.
+execution registers, the workflows it runs and the cache keys it computes, per test node, to prove a refactor keeps
+them.
 
 The capture is off unless pytest loads this module as a plugin, `-p tests.refactor_capture --refactor-capture=DIR`, so
 other runs never import it. To compare a base commit with the working tree, run this from the repository root, over
@@ -151,14 +152,13 @@ Each agent run is one line of kind `run_result`, in the order the runs started, 
 which every run goes through, exits: its output, if it has one, with its class, all its messages, how many of them are
 new, its usage, and the error it raises, described as an exception's line describes it. A run that raises has no output
 unless it ended first, and its messages are the ones it got to. A run that raises before it starts, like one handed an
-invalid argument, holds only the error, and one still open once its test ends holds none of it. A run that counts its
-usage into that of a run already open, like a sub-agent's handed `ctx.usage`, has none recorded, since what it holds
-then depends on how far the runs beside it got; the outer run's holds it all. The result `run_stream` yields has its own
-copy of the messages, so what it holds once `AbstractAgent.run_stream` exits is a line of its own, without the output,
-which reading would settle the result on. A run a durable engine executes again, like one a recovered workflow makes, is
-recorded again. Timestamps are normalized, so a part made anew with a later one doesn't show. The capture's wrapper is
-one more frame on the stack, which the inference of an agent's name skips as it skips a subclass's override that calls
-`super()`.
+invalid argument, holds only the error, and one still open once its test ends holds none of it. A run handed a usage to
+count into, like a sub-agent's `ctx.usage`, has none recorded, since other runs can count into it too, so what it holds
+depends on how far they got. The result `run_stream` yields has its own copy of the messages, so what it holds once
+`AbstractAgent.run_stream` exits is a line of its own, without the output, which reading would settle the result on. A
+run a durable engine executes again, like one a recovered workflow makes, is recorded again. Timestamps are normalized,
+so a part made anew with a later one doesn't show. The capture's wrapper is one more frame on the stack, which the
+inference of an agent's name skips as it skips a subclass's override that calls `super()`.
 
 Each span the OpenTelemetry SDK ends is one line of kind `span`, with its name, number, parent, kind, the name of its
 instrumentation scope, its attributes, its status, and its events, each with its name and attributes. The stack trace an
@@ -356,7 +356,6 @@ from pydantic_ai.result import AgentStream, StreamedRunResult
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.ui import UIAdapter, UIEventStream
-from pydantic_ai.usage import RunUsage
 
 REPO = Path(__file__).resolve().parent.parent
 CAPTURE_OPTION = '--refactor-capture'
@@ -779,8 +778,6 @@ class RefactorCapture:
         # while the view lives, and the classes of those views, whose `__anext__` is wrapped.
         self._taps: weakref.WeakKeyDictionary[object, list[object]] = weakref.WeakKeyDictionary()
         self._tap_classes: set[type] = set()
-        # The usage each open agent run counts into, by the run's `id`.
-        self._open_usages: dict[int, RunUsage] = {}
         # The sessions whose state was recorded once they closed.
         self._closed_sessions: weakref.WeakSet[RealtimeSession] = weakref.WeakSet()
         # The workspace's top-level packages, whose lines a warning's reported frame leaves out.
@@ -1878,7 +1875,6 @@ class RefactorCapture:
     def _wrap_iter(self) -> None:
         original: Callable[..., AbstractAsyncContextManager[AgentRun[object, object]]] = vars(Agent)['iter']
         run_record = self._run_record
-        open_usages = self._open_usages
 
         # The inference of an agent's name skips a frame whose first parameter is the agent as `self`.
         @asynccontextmanager
@@ -1887,22 +1883,18 @@ class RefactorCapture:
             self: Agent[object, object], *args: object, **kwargs: object
         ) -> AsyncGenerator[AgentRun[object, object]]:
             agent_run: AgentRun[object, object] | None = None
-            shares_usage = False
             with run_record(Agent, 'iter') as record:
                 try:
                     async with original(self, *args, **kwargs) as agent_run:
-                        usage = agent_run.usage
-                        shares_usage = any(usage is open_usage for open_usage in [*open_usages.values()])
-                        open_usages[id(agent_run)] = usage
                         yield agent_run
                 finally:
                     if agent_run is not None:
-                        del open_usages[id(agent_run)]
                         result = agent_run.result
                         if result is not None:
                             record['output'] = recorded_value(result.output, tagged)
                         record.update(held_by_run(agent_run if result is None else result))
-                        if shares_usage:
+                        # Other runs can count into a usage it's handed while it runs.
+                        if kwargs.get('usage') is not None:
                             del record['usage']
 
         self._monkeypatch.setattr(Agent, 'iter', recording_iter)
