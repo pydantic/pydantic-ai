@@ -13,6 +13,8 @@ from typing import Any
 
 import pytest
 import yaml
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 sys.path.insert(0, str(Path(__file__).parent))
 import issue_pr_attention_monitor as monitor
@@ -2903,29 +2905,166 @@ def _workflow_jobs() -> list[tuple[str, str, list[dict[str, Any]]]]:
     return entries
 
 
-def test_every_script_running_job_installs_the_same_pinned_boundary_dependency():
-    """pydantic is the scripts' one required package; every job that runs one pins it and its whole closure, to one set.
+_SCRIPTS = Path(__file__).parent
+# One locked requirement: its pin, its environment marker if any, and its hashes.
+_LOCK_PIN = re.compile(r'^(\S+?)==(\S+)((?: ; [^\\\n]+?)?)(?: \\\n +--hash=sha256:[0-9a-f]{64})+', re.M)
 
-    `--no-deps` keeps pip from resolving anything past the pins, so no fresh transitive release reaches a job.
+
+def _lock_pins(stem: str) -> dict[str, str]:
+    """Each package `.github/<stem>.txt` pins, with its version; every requirement line must carry its hashes."""
+    lock = (_SCRIPTS.parent / f'{stem}.txt').read_text(encoding='utf-8')
+    entries = _LOCK_PIN.findall(lock)
+    assert [line for line in lock.splitlines() if line and not line.startswith((' ', '#'))] == [
+        f'{name}=={version}{marker} \\' for name, version, marker in entries
+    ], stem
+    return {name: version for name, version, _ in entries}
+
+
+@pytest.mark.parametrize(
+    'stem', ['scripts/requirements', 'scripts/telemetry-requirements', 'workflows/shared/engine-zai-requirements']
+)
+def test_each_requirements_lock_pins_and_hashes_every_package_of_its_input(stem: str):
+    """`--require-hashes --no-deps` installs exactly a lock's lines, so each pins one version and carries its hashes."""
+    pins = _lock_pins(stem)
+    for line in (_SCRIPTS.parent / f'{stem}.in').read_text(encoding='utf-8').splitlines():
+        if line and not line.startswith(('#', '-')):
+            requirement = Requirement(line)
+            name = canonicalize_name(requirement.name)
+            assert name in pins, (stem, line)
+            assert requirement.specifier.contains(pins[name], prereleases=True), (stem, line)
+
+
+def test_the_telemetry_lock_adds_logfire_to_the_requirements_lock_at_the_same_pins():
+    telemetry = _lock_pins('scripts/telemetry-requirements')
+    assert _lock_pins('scripts/requirements').items() <= telemetry.items()
+    assert 'logfire' in telemetry
+
+
+_LOCKED_INSTALL = 'pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt'
+_BLANKS = re.compile(r'[ \t]+')
+# One package install: pip, pip3, `python -m pip`, `uv pip`, `uv tool install`, uvx, pipx, or a `--with`
+# package, also on its own line of a command split over several lines.
+_INSTALL = re.compile(
+    r'(?:\bpip3? install\b|\buv tool install\b|\buvx\b|\bpipx\b|\buv run\b[^\n;&|]*?--with[= ]|(?<!\S)--with[= ])'
+    r'[^\n;&|]*'
+)
+# One of the two script locks, from the checkout, from `setup-douwebot-tools`' own path, or from the copy
+# `publish-review` fetches; the gh-aw engine runtime lock, from the checkout or the copy
+# `shared/engine-zai.md` fetches; or the published engine definition's runtime lock, from the checkout.
+_LOCKED_INSTALL_FORM = re.compile(
+    r'pip install (?:--quiet )?--require-hashes --no-deps (?:--(?:target \S+|user) )?-r '
+    r'(?:\.github/scripts/(?:telemetry-)?requirements\.txt'
+    r'|"\$GITHUB_ACTION_PATH/\.\./\.\./scripts/requirements\.txt"|"\$RUNNER_TEMP/requirements\.txt")'
+    r'|pip install --quiet --user --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r '
+    r'(?:\.github/workflows/shared/engine-zai-requirements\.txt|"\$RUNNER_TEMP/engine-zai-requirements\.txt")'
+    r'|pip install --quiet --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r '
+    r'src/pydantic_ai_harness/gh-aw/requirements\.txt'
+)
+_LOCK_INSTALL_PATH = re.compile(r'-r (\.github/scripts/\S*requirements\.txt)')
+# Every install that takes no `.github/scripts` dependency, with why it installs by name. Each pattern matches
+# the whole install and names each package it takes, so a package added to the install fails the test.
+_UNLOCKED_INSTALLS: list[tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(
+            r'pip install --quiet --user --disable-pip-version-check (?:--no-index )?'
+            r'"pydantic-ai-harness\[coder\]==[^"]+" "pydantic-ai-pax==[^"]+"'
+            r' "pydantic-ai-slim\[[a-z,]+\]>=[^"]+" "cryptography>=[^"]+"'
+            r'(?: "logfire>=[^"]+")?'
+        ),
+        'the gh-aw engine runtime, from the engine definition',
+    ),
+    (
+        re.compile(r'pip install --quiet --user --disable-pip-version-check "logfire>=[^"]+"'),
+        'Logfire for the gh-aw engine runtime, from the same engine definition',
+    ),
+    (
+        re.compile(
+            r'pip install --python "[^"]+" (?:dist/(?:bleeding/)?\*\.(?:whl|tar\.gz)'
+            r'|--no-deps --reinstall "\$RUNNER_TEMP"/clai2-web-dist/\*\.\$kind)'
+        ),
+        'a smoke install of the packages the run built',
+    ),
+    (re.compile(r'pip install --no-config "browser-use>=[^"]+"'), 'a test dependency of one ci.yml job'),
+    (
+        re.compile(r'--with "fastmcp(?:-slim)?\$\{\{ matrix\.fastmcp\.spec \}\}"'),
+        'the FastMCP versions of the MCP test matrix',
+    ),
+    (
+        re.compile(r'uv tool install --with uv-dynamic-versioning hatchling|uvx hatchling version\)'),
+        'hatchling, to read the package versions',
+    ),
+    (re.compile(r'uvx twine check --strict dist/\*'), 'twine, to check the built distributions'),
+    (re.compile(r'uvx tinicly docs --check'), 'tinicly, to check the docs'),
+    (
+        re.compile(r'uvx --from opensandbox-server==\S+ opensandbox-server\)'),
+        'the OpenSandbox server a live sandbox test starts',
+    ),
+    (re.compile(r'uv tool install pre-commit'), 'pre-commit, for the checks of the @claude job'),
+]
+
+
+def _script_lines(script: str) -> str:
+    """`script` with line continuations joined, blanks collapsed, and comment lines dropped."""
+    lines = (_BLANKS.sub(' ', line).strip() for line in script.replace('\\\n', ' ').splitlines())
+    return '\n'.join(line for line in lines if not line.startswith(('#', '//')))
+
+
+def _run_commands(node: object) -> list[str]:
+    """Every `run:` script under `node`, through `_script_lines`."""
+    if isinstance(node, dict):
+        run = node.get('run')
+        own = [_script_lines(run)] if isinstance(run, str) else []
+        return own + [command for value in node.values() for command in _run_commands(value)]
+    if isinstance(node, list):
+        return [command for value in node for command in _run_commands(value)]
+    return []
+
+
+def test_every_install_takes_a_requirements_lock_or_has_a_listed_reason():
+    """Each install in a workflow, compiled lock, local action or `.github/scripts` shell script installs a lock.
+
+    The lock install checks the hashes of every package it installs. An install by name needs an entry in
+    `_UNLOCKED_INSTALLS` that says why it takes no script dependency.
     """
+    github = _SCRIPTS.parent
+    scripts = [
+        (path.name, command)
+        for path in sorted([*(github / 'workflows').glob('*.yml'), *(github / 'actions').glob('*/action.yml')])
+        for command in _run_commands(yaml.safe_load(path.read_text(encoding='utf-8')))
+    ]
+    scripts += [(path.name, _script_lines(path.read_text(encoding='utf-8'))) for path in sorted(_SCRIPTS.glob('*.sh'))]
+    locked_installs = 0
+    reasons_used: set[str] = set()
+    for file_name, script in scripts:
+        for install in (match.strip() for match in _INSTALL.findall(script)):
+            if _LOCKED_INSTALL_FORM.fullmatch(install):
+                locked_installs += 1
+                continue
+            reasons = {reason for pattern, reason in _UNLOCKED_INSTALLS if pattern.fullmatch(install)}
+            assert reasons, (
+                f'{file_name}: `{install}` installs by name. Add the package to `.github/scripts/requirements.in`, '
+                'recompile `requirements.txt` with the command in its header, and install it with '
+                '`pip install --require-hashes --no-deps -r .github/scripts/requirements.txt`. For a tool no '
+                'script imports, add an `_UNLOCKED_INSTALLS` entry that matches the whole install and says why.'
+            )
+            reasons_used |= reasons
+    assert reasons_used == {reason for _, reason in _UNLOCKED_INSTALLS}
+    assert locked_installs >= 19, locked_installs
+
+
+def test_every_script_running_job_installs_the_requirements_lock():
+    """pydantic is the triage scripts' one required package; every job that runs one installs the lock with it."""
     boundary = _boundary_script_names(_script_sources())
-    pins: set[str] = set()
     checked: list[tuple[str, str]] = []
     for file_name, job_name, steps in _workflow_jobs():
         runs = [str(step.get('run', '')) for step in steps]
         if not any(f'.github/scripts/{name}' in run for run in runs for name in boundary):
             continue
         checked.append((file_name, job_name))
-        commands = re.sub(r'\s+', ' ', '\n'.join(runs).replace('\\\n', ' '))
-        installs = re.findall(
-            r"pip install --quiet ('pydantic==[0-9][0-9a-z.]*'(?: '[a-z-]+==[0-9][0-9a-z.]*')+) --no-deps", commands
-        )
-        assert installs, (file_name, job_name)
-        pins.update(installs)
+        assert any(_LOCKED_INSTALL in command for command in _run_commands(steps)), (file_name, job_name)
     # The discovery itself is under test: if the glob or the import scan break,
     # this fails instead of silently checking nothing.
     assert len(checked) >= 4, checked
-    assert len(pins) == 1, pins
 
 
 def test_every_sparse_checkout_fetches_the_whole_import_closure_of_the_scripts_it_runs():
@@ -2940,6 +3079,8 @@ def test_every_sparse_checkout_fetches_the_whole_import_closure_of_the_scripts_i
         if not checkout.strip():
             continue
         runs = '\n'.join(str(step.get('run', '')) for step in steps)
+        for lock in _LOCK_INSTALL_PATH.findall(runs):
+            assert lock in checkout, (file_name, job_name, lock)
         for name in sources:
             if f'.github/scripts/{name}' in runs and f'.github/scripts/{name}' in checkout:
                 for imported in _local_import_closure(name, sources):
@@ -2983,7 +3124,7 @@ def test_weekly_digest_workflow_is_monday_or_manual_read_only_and_secret_isolate
     for job_name in ('notify', 'alert'):
         assert 'environment' not in jobs[job_name]
         action = jobs[job_name]['steps'][0]
-        assert action['uses'] == 'slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d'
+        assert action['uses'] == 'slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa'
         assert action['with']['webhook'] == '${{ secrets.PYDANTIC_AI_TRIAGE_SLACK_WEBHOOK_URL }}'
 
 
@@ -3574,7 +3715,7 @@ def test_priority_sla_workflow_plans_read_only_and_posts_only_when_enabled():
     )
     assert "needs.plan.outputs.post == 'true'" in jobs['post']['if']
     assert jobs['post']['steps'][-1]['run'] == 'python3 .github/scripts/issue_pr_attention_monitor.py priority-sla-post'
-    # Only the read-only job installs logfire, which resolves its own dependencies, or holds its token.
+    # Only the read-only job installs logfire, from the telemetry lock, or holds its token.
     post_text = json.dumps(jobs['post'])
     assert 'logfire' not in post_text and 'LOGFIRE' not in post_text
-    assert 'logfire==' in json.dumps(jobs['plan'])
+    assert '-r .github/scripts/telemetry-requirements.txt' in json.dumps(jobs['plan'])

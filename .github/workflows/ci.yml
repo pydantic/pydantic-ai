@@ -271,7 +271,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
           enable-cache: true
@@ -368,9 +368,14 @@ jobs:
       # classic case being one that bumps the gh-aw compiler while another adds a lock
       # at the old version — and without this the drift first surfaces as a red `quality checks`
       # on whichever contributor next opens a PR, about workflows they never touched.
+      #
+      # The fetch retries every 10 s for 2 minutes, so a runner that cannot resolve the host
+      # for about a minute still gets the file. A host that stays unreachable still fails the
+      # step, so the policy check never runs without the file.
       - name: Fetch gh-aw compatibility policy
         run: >-
-          curl --fail --silent --show-error --location --retry 3 --retry-all-errors
+          curl --fail --silent --show-error --location
+          --retry 12 --retry-delay 10 --retry-max-time 120 --retry-all-errors
           https://raw.githubusercontent.com/github/gh-aw/main/.github/aw/compat.json
           --output /tmp/gh-aw-compat.json
 
@@ -480,16 +485,26 @@ jobs:
 
       - name: Type-check with Pyright
         if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' && steps.pyright-rs-check.outcome != 'success' }}
+        # Fail a pyright run that stalls. `PYRIGHT_TIME_BUDGET` below judges a run only once pyright
+        # exits, and only on pull requests, so a stalled pyright held this step for over 44 minutes
+        # (#15192), with nothing to stop it before GitHub's 6-hour job limit. From 2026-11-28 to 30 the
+        # step passed in 4.1 to 8.8 minutes over 32 merge-group runs and 4.2 to 11.1 over 30 `main`
+        # pushes; 20 is about 1.8x that maximum.
+        timeout-minutes: 20
         env:
           # The `Makefile` leaves pyright single-process by default, for laptops where a worker
           # per core swaps. A runner has the memory, and this step is the longest in the job, so
           # CI opts back in. Each worker is its own Node process holding most of the project's
-          # types, and empties its whole type cache whenever its heap passes 90% of Node's default
-          # limit (about 4 GB here), then re-evaluates everything it still needs. Four workers at
-          # that limit emptied it 7 to 33 times a run by 2026-10-28; three workers with a 6 GB heap
-          # never do and still fit in the runner's 16 GB, which took 9 to 14% (18 to 32 s) off
-          # every one of six paired runs on the same runner (see #8182).
-          PYRIGHT_THREADS: "3"
+          # types, and empties its whole type cache whenever its heap passes 90% of Node's limit,
+          # then re-evaluates everything it still needs, which a 6 GB heap makes rarer. Three
+          # workers with it no longer fit the runner's 16 GB: on 2026-11-27 they filled its memory
+          # and swap, which matches the runners merge groups lost mid-pyright. Two fit with 3 GB to
+          # spare. They take up to about 370 s, the pull request budget below, so a pull request,
+          # which gets here only when pyright-rs did not pass, keeps three and the risk of running
+          # out of memory. A 4 GB heap also fits three workers, but they empty the cache about 30
+          # times a run, and one `--verbose` run then reported an `Unnecessary "# pyright: ignore"`
+          # error that other runs did not. Whether two workers ever do that is not measured.
+          PYRIGHT_THREADS: ${{ github.event_name == 'pull_request' && '3' || '2' }}
           NODE_OPTIONS: --max-old-space-size=6144
           # Fail a passing pyright run that outlasts this many seconds, so a change that makes
           # pyright itself slow fails its own PR instead of `main`. #8077 made pyright slow and
@@ -551,6 +566,8 @@ jobs:
       # from the default branch, so nothing downstream re-checks it. `--published` refuses an
       # `engine.version` PyPI does not serve.
       - run: uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_version.py --published
+      # The definition installs its runtime from `gh-aw/requirements.txt` at the blob id and sha256 it names.
+      - run: uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py check
 
       - run: uv build --all-packages --no-sources
       - run: uv run python .github/scripts/check_http_dependencies.py
@@ -569,15 +586,34 @@ jobs:
         with:
           python-version: "3.12"
 
+      # The published engine definition's install, in an environment of its own. `--no-deps` skips
+      # pip's dependency check, so `pip check` fails a lock that leaves out a dependency.
+      - name: Install the published gh-aw engine runtime from its lock
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/engine-runtime"
+          "$RUNNER_TEMP/engine-runtime/bin/python" -P -m pip install --quiet --disable-pip-version-check \
+            --require-hashes --no-deps --only-binary :all: -r src/pydantic_ai_harness/gh-aw/requirements.txt
+          "$RUNNER_TEMP/engine-runtime/bin/python" -P -m pip check
+          "$RUNNER_TEMP/engine-runtime/bin/pax" --help
+          "$RUNNER_TEMP/engine-runtime/bin/python" -P -c 'from pydantic_ai_harness import Coder'
+
       - name: Import the gh-aw shim on the pinned engine runtime
         if: ${{ !cancelled() }}
         run: |
           version=$(yq --front-matter=extract '.engine.version' .github/workflows/shared/engine-zai.md)
+          # The step of `shared/engine-zai.md` that installs the runtime before the engine, from this
+          # checkout's lock rather than the default branch's.
+          python3 -P -m pip install --quiet --user --disable-pip-version-check \
+            --require-hashes --no-deps --only-binary :all: -r .github/workflows/shared/engine-zai-requirements.txt
+          # `install-sandbox-tools.sh` exposes this binary inside the agent sandbox.
+          "$HOME/.local/bin/rg" --version
           # Copied from the "Preinstall Pydantic AI coder agent" step of the engine definition revision
           # `shared/engine-zai.md` imports, with the Logfire install that the workflows' OTLP endpoint
-          # turns on. Update it when that import changes.
-          python3 -P -m pip install --quiet --user --disable-pip-version-check \
-            "pydantic-ai-harness[coder]==$version" "pydantic-clai2==$version" \
+          # turns on. Update it when that import changes. `--no-index` fails it when the lock above
+          # leaves out a package it would install.
+          python3 -P -m pip install --quiet --user --disable-pip-version-check --no-index \
+            "pydantic-ai-harness[coder]==$version" "pydantic-ai-pax==$version" \
             "pydantic-ai-slim[anthropic,openai,mcp,spec]>=2.59.0" "cryptography>=48.0.1" "logfire>=4.39.0"
           bash .github/scripts/stage-gh-aw-agent.sh
           # The engine then imports the agent module `PAI_AGENT` names, with the environment
@@ -599,7 +635,7 @@ jobs:
           # on a push or a merge group, the commit before it on the branch.
           fetch-depth: 2
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
           cache-suffix: complexity
@@ -625,7 +661,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
           cache-suffix: mypy
@@ -646,7 +682,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
           cache-suffix: docs-assets
@@ -699,7 +735,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
           enable-cache: true
@@ -720,13 +756,13 @@ jobs:
         run: >-
           uv run --no-sync pytest
           tests/test_examples.py
-          tests/harness/test_docs_installation.py
           tests/test_docs_parity.py
           tests/test_docs_navigation.py
+          tests/harness/test_docs_installation.py
           tests/harness/test_docs_parity.py
-          tests/pax/test_docs_parity.py
           tests/harness/test_doc_snippets.py
           tests/harness/test_workspace_quickstarts.py
+          tests/pax/test_docs_parity.py
           -n logical --dist=loadgroup
 
   content-checks:
@@ -851,7 +887,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1136,7 +1172,7 @@ jobs:
             exit 1
           fi
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1290,10 +1326,12 @@ jobs:
           include-hidden-files: true
 
   # The durable-execution suites pin their tests to xdist groups sharing a real local server --
-  # one group per core Temporal test module, one shared harness Temporal group, one for DBOS, and
-  # one for Prefect -- so inside the main matrix those groups dominate its critical path. Running
-  # them in their own job takes them off that path entirely; `--dist=loadgroup` still spreads the
-  # groups across this job's workers, and only the tests within one group run in sequence.
+  # one group per core Temporal test module but `test_durability.py`, whose tests spread over every
+  # worker (see `temporal_env` in `tests/durable_exec/temporal/conftest.py`), one shared harness
+  # Temporal group, one for DBOS, and one for Prefect -- so inside the main matrix those groups
+  # dominate its critical path. Running them in their own job takes them off that path entirely;
+  # `--dist=loadgroup` still spreads the groups across this job's workers, and only the tests
+  # within one group run in sequence.
   # New durable-exec tests land anywhere under `tests/durable_exec` and are picked up
   # automatically. Harness tests that start or connect to a Temporal dev server use the
   # registered `temporal` marker. Both sets run only in this job, which sets
@@ -1380,7 +1418,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1533,7 +1571,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1651,7 +1689,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.11"
           enable-cache: true
@@ -1695,7 +1733,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -1723,7 +1761,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
           enable-cache: true
@@ -1785,7 +1823,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
           enable-cache: true
@@ -1826,7 +1864,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
           enable-cache: true
@@ -1902,7 +1940,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
           enable-cache: true
@@ -2069,7 +2107,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2116,7 +2154,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2155,7 +2193,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2174,8 +2212,8 @@ jobs:
     services:
       redis:
         # Public Docker Hub pulls from GitHub-hosted runners are exempt from its pull rate limit.
-        # Pinned by digest here and in the cluster step below: the cluster container exits on start
-        # on 8.12.0 (#14283).
+        # Pinned by digest here and in the cluster step below; `live-service-images-daily.yml` runs this
+        # job on the floating `redis:8` tag.
         image: redis:8.10.3@sha256:1f88291b4c57bdf249f02eb085a8669889b2d2954e91d4de5118a5da6b78dd53
         ports:
           - 6379:6379
@@ -2193,7 +2231,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2203,11 +2241,12 @@ jobs:
       # whose keys span slots with `CROSSSLOT`, which the standalone service above never does. A
       # step rather than a service because a service cannot pass `redis-server` its arguments or
       # assign the slots once it is up.
+      # Redis 8.12 exits on an unauthenticated cluster bus unless its protected mode is off; the bus port, 16380, is not published.
       - name: Start a single-node Redis Cluster
         timeout-minutes: 2
         run: |
           docker run -d --name redis-cluster -p 6380:6380 redis:8.10.3@sha256:1f88291b4c57bdf249f02eb085a8669889b2d2954e91d4de5118a5da6b78dd53 \
-            redis-server --port 6380 --cluster-enabled yes --cluster-announce-ip 127.0.0.1
+            redis-server --port 6380 --cluster-enabled yes --cluster-announce-ip 127.0.0.1 --cluster-bus-port-protected-mode no
           until docker exec redis-cluster redis-cli -p 6380 ping; do sleep 1; done
           docker exec redis-cluster redis-cli -p 6380 cluster addslotsrange 0 16383
           until docker exec redis-cluster redis-cli -p 6380 cluster info | grep -q cluster_state:ok; do sleep 1; done
@@ -2237,7 +2276,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2263,7 +2302,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
           cache: false
@@ -2275,7 +2314,7 @@ jobs:
           GOBIN: ${{ github.workspace }}/.bin
           GOTOOLCHAIN: auto
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2305,7 +2344,7 @@ jobs:
       - name: Install bubblewrap and socat
         uses: ./.github/actions/install-subprocess-isolation-deps
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.14"
           enable-cache: true
@@ -2363,7 +2402,7 @@ jobs:
           merge-multiple: true
           path: .coverage
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
           cache-suffix: dev
@@ -2468,7 +2507,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Generate app token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app-token
         with:
           client-id: ${{ vars.DOCS_CLIENT_ID }}
@@ -2504,7 +2543,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: false
 
@@ -2578,15 +2617,19 @@ jobs:
 
   gh-aw-engine-pin:
     name: gh-aw engine / read pin
-    needs: [release]
+    needs: [release, release-build]
     if: ${{ !cancelled() && needs.release.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # `uv run --script` resolves the guard script's dependencies from PyPI without a lockfile, so it
-    # runs in its own job, on its own runner, with no write token: a step can extend `GITHUB_PATH`
-    # for the steps after it, so a separate step would not keep a dependency away from the token.
+    # `uv run --script` resolves the guard scripts' dependencies, and `gh_aw_engine_lock.py` the
+    # engine runtime, from PyPI, so this runs in its own job, on its own runner, with no write token:
+    # a step can extend `GITHUB_PATH` for the steps after it, so a separate step would not keep a
+    # dependency away from the token.
     permissions:
       contents: read
+    outputs:
+      lock-blob: ${{ steps.lock.outputs.blob }}
+      lock-sha256: ${{ steps.lock.outputs.sha256 }}
     # The workflow-level `GIT_CONFIG_*` would otherwise carry the token here. Nothing here installs
     # from git.
     env:
@@ -2600,7 +2643,7 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: false
 
@@ -2608,12 +2651,39 @@ jobs:
         run: |
           version=$(uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_version.py)
 
+      # The pin bump below also moves the definition to a runtime lock compiled for the release.
+      - name: Compile the engine runtime lock for the release
+        id: lock
+        env:
+          RELEASED: ${{ needs.release-build.outputs.harness-version }}
+        run: |
+          if ! [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "${GITHUB_REF_NAME} is not a final release."
+            exit 0
+          fi
+          uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py compile "$RELEASED"
+          lock=src/pydantic_ai_harness/gh-aw/requirements.txt
+          {
+            echo "blob=$(git hash-object "$lock")"
+            echo "sha256=$(sha256sum "$lock" | cut -d ' ' -f 1)"
+          } >> "$GITHUB_OUTPUT"
+
+      - if: steps.lock.outputs.blob != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gh-aw-engine-lock
+          path: |
+            src/pydantic_ai_harness/gh-aw/requirements.in
+            src/pydantic_ai_harness/gh-aw/requirements.txt
+          if-no-files-found: error
+
   # `src/pydantic_ai_harness/gh-aw/pydantic.md` pins the `pydantic-ai-harness` release a generated
   # gh-aw workflow installs, and consumers compile the definition straight from the default branch.
-  # Shipping a bump is therefore an ordinary pull request against that file, and this job publishes
-  # nothing: when the harness release just cut is not the release the definition names, it opens
-  # that pull request for a maintainer to merge when the released version is newer than the pin,
-  # and closes the pin bumps it opened for earlier releases.
+  # Shipping a bump is therefore an ordinary pull request against that file and the runtime lock
+  # next to it, and this job publishes nothing: when the harness release just cut is not the release
+  # the definition names, it opens that pull request for a maintainer to merge when the released
+  # version is newer than the pin, and closes the pin bumps it opened for earlier releases. It writes
+  # only `pydantic.md`, `requirements.in` and `requirements.txt`.
   #
   # The writes use a `pydantic-docs` App installation token, not GITHUB_TOKEN: GitHub starts no
   # workflow runs for a pull request opened with GITHUB_TOKEN, so the pull request would arrive
@@ -2630,6 +2700,8 @@ jobs:
       # The harness releases as `0.<minor>.<patch>` with every tag, so the tag name is not
       # the version the engine installs.
       RELEASED: ${{ needs.release-build.outputs.harness-version }}
+      LOCK_BLOB: ${{ needs.gh-aw-engine-pin.outputs.lock-blob }}
+      LOCK_SHA256: ${{ needs.gh-aw-engine-pin.outputs.lock-sha256 }}
     steps:
       - name: Check whether the release moved past the definition
         id: guard
@@ -2644,7 +2716,7 @@ jobs:
 
       - name: Generate app token
         if: steps.guard.outputs.bump == 'true'
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app-token
         with:
           client-id: ${{ vars.DOCS_CLIENT_ID }}
@@ -2653,6 +2725,13 @@ jobs:
           repositories: pydantic-ai
           permission-contents: write
           permission-pull-requests: write
+
+      # `requirements.in` and `requirements.txt`, compiled by `gh-aw-engine-pin` for this release.
+      - if: steps.guard.outputs.bump == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gh-aw-engine-lock
+          path: ${{ runner.temp }}/gh-aw-engine-lock
 
       - name: Open the pin bump pull request
         if: steps.guard.outputs.bump == 'true'
@@ -2718,15 +2797,23 @@ jobs:
             echo "${definition} on ${DEFAULT_BRANCH} already pins ${PINNED} or a newer version."
             exit 0
           fi
-          if ! awk -v released="$RELEASED" '
+          if ! [[ "$LOCK_BLOB" =~ ^[0-9a-f]{40}$ && "$LOCK_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::gh-aw-engine-pin compiled no engine runtime lock for ${RELEASED}."
+            exit 1
+          fi
+          # `engine.version`, and the preinstall step's values that name the runtime lock.
+          if ! awk -v released="$RELEASED" -v blob="$LOCK_BLOB" -v digest="$LOCK_SHA256" '
             NR == 1 { frontmatter = ($0 == "---") }
             NR > 1 && frontmatter && $0 == "---" { frontmatter = 0 }
             frontmatter && /^[^ #]/ { engine = ($0 == "engine:") }
-            frontmatter && engine && /^  version:/ { $0 = "  version: \"" released "\""; found = 1 }
+            frontmatter && engine && /^  version:/ { $0 = "  version: \"" released "\""; found++ }
+            frontmatter && /^ +lock_version=/ { sub(/=.*/, "=" released); found++ }
+            frontmatter && /^ +lock_blob=/ { sub(/=.*/, "=" blob); found++ }
+            frontmatter && /^ +lock_sha256=/ { sub(/=.*/, "=" digest); found++ }
             { print }
-            END { exit !found }
+            END { exit found != 4 }
           ' "$current" > "$bumped"; then
-            echo "::error::${definition} on ${DEFAULT_BRANCH} has no engine.version line in its frontmatter."
+            echo "::error::${definition} on ${DEFAULT_BRANCH} needs one engine.version line and one lock_version, lock_blob and lock_sha256 line in its frontmatter."
             exit 1
           fi
           if cmp -s "$current" "$bumped"; then
@@ -2739,6 +2826,25 @@ jobs:
           if ! gh api "repos/${GH_REPO}/git/ref/heads/${branch}" --silent 2>/dev/null; then
             gh api "repos/${GH_REPO}/git/refs" -f ref="refs/heads/${branch}" -f sha="${base_sha}" --silent
           fi
+          for name in requirements.in requirements.txt; do
+            path="src/pydantic_ai_harness/gh-aw/${name}"
+            compiled="${RUNNER_TEMP}/gh-aw-engine-lock/${name}"
+            on_branch="${RUNNER_TEMP}/${name}.branch"
+            gh api "repos/${GH_REPO}/contents/${path}?ref=${branch}" \
+              -H 'Accept: application/vnd.github.raw' > "$on_branch"
+            if ! cmp -s "$on_branch" "$compiled"; then
+              file_sha=$(gh api "repos/${GH_REPO}/contents/${path}?ref=${branch}" --jq .sha)
+              # The lock's base64 is longer than a command-line argument may be, so the body goes in a file.
+              request="${RUNNER_TEMP}/${name}.put.json"
+              {
+                printf '{"branch":"%s","sha":"%s","message":"%s","content":"' "$branch" "$file_sha" \
+                  "chore: compile the gh-aw engine runtime lock for ${RELEASED}"
+                base64 -w0 "$compiled"
+                printf '"}'
+              } > "$request"
+              gh api -X PUT "repos/${GH_REPO}/contents/${path}" --input "$request" --silent
+            fi
+          done
           on_branch="${RUNNER_TEMP}/pydantic.branch.md"
           gh api "repos/${GH_REPO}/contents/${definition}?ref=${branch}" \
             -H 'Accept: application/vnd.github.raw' > "$on_branch"
@@ -2757,7 +2863,9 @@ jobs:
           cat > "${RUNNER_TEMP}/pin-bump.md" <<EOF
           \`engine.version\` in \`${definition}\` is the \`pydantic-ai-harness\` release that generated gh-aw workflows install. This bumps it from \`${PINNED}\` to \`${RELEASED}\`, which the [\`${GITHUB_REF_NAME}\` release run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) that opened this pull request just published.
 
-          Consumers compile the definition from the default branch, so merging this ships the new pin on their next recompile. CI's \`gh_aw_engine_version.py --published\` check confirms PyPI serves \`${RELEASED}\`.
+          It also moves the definition to \`requirements.txt\` compiled for \`${RELEASED}\`, the hash-locked runtime the definition installs. The compile applies the root project's exclude-newer window.
+
+          Consumers compile the definition from the default branch, so merging this ships the new pin on their next recompile. CI's \`gh_aw_engine_version.py --published\` check confirms PyPI serves \`${RELEASED}\`, and \`gh_aw_engine_lock.py check\` confirms the definition names the committed lock.
           EOF
 
           gh pr create --head "${branch}" --base "${DEFAULT_BRANCH}" --title "${title}" \
