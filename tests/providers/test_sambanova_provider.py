@@ -7,6 +7,7 @@ from ..conftest import TestEnv, try_import
 
 with try_import() as imports_successful:
     import openai
+    import openai.types.chat as openai_chat
 
     from pydantic_ai.providers import infer_provider
     from pydantic_ai.providers.sambanova import SambaNovaProvider
@@ -130,3 +131,63 @@ def test_mixed_case_model_name_profile_flags():
     qwen = provider.model_profile('Qwen3-32B')
     assert qwen is not None
     assert qwen.get('ignore_streamed_leading_whitespace') is True
+
+
+def test_json_output_profile_flags():
+    profile = SambaNovaProvider.model_profile('Meta-Llama-3.1-8B-Instruct')
+    assert profile is not None
+    assert profile.get('supports_json_schema_output') is True
+    assert profile.get('supports_json_object_output') is True
+    assert profile.get('openai_supports_strict_tool_definition') is False
+
+
+async def test_native_output_omits_strict(allow_model_requests: None):
+    from pydantic import BaseModel
+
+    from pydantic_ai import Agent
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.output import NativeOutput
+
+    from ..models.mock_openai import MockOpenAI, completion_message, get_mock_chat_completion_kwargs
+
+    class CityLocation(BaseModel):
+        city: str
+        country: str
+
+    mock_client = MockOpenAI.create_mock(
+        completion_message(
+            openai_chat.ChatCompletionMessage(content='{"city": "Paris", "country": "France"}', role='assistant')
+        )
+    )
+    model = OpenAIChatModel('Meta-Llama-3.3-70B-Instruct', provider=SambaNovaProvider(openai_client=mock_client))
+    result = await Agent(model, output_type=NativeOutput(CityLocation)).run('Capital of France?')
+
+    assert result.output == CityLocation(city='Paris', country='France')
+    response_format = get_mock_chat_completion_kwargs(mock_client)[0]['response_format']
+    assert response_format['type'] == 'json_schema'
+    assert 'strict' not in response_format['json_schema']
+
+
+async def test_prompted_output_uses_json_object(allow_model_requests: None):
+    from pydantic import BaseModel
+
+    from pydantic_ai import Agent
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.output import PromptedOutput
+
+    from ..models.mock_openai import MockOpenAI, completion_message, get_mock_chat_completion_kwargs
+
+    class CityLocation(BaseModel):
+        city: str
+        country: str
+
+    mock_client = MockOpenAI.create_mock(
+        completion_message(
+            openai_chat.ChatCompletionMessage(content='{"city": "Paris", "country": "France"}', role='assistant')
+        )
+    )
+    model = OpenAIChatModel('Meta-Llama-3.3-70B-Instruct', provider=SambaNovaProvider(openai_client=mock_client))
+    result = await Agent(model, output_type=PromptedOutput(CityLocation)).run('Capital of France?')
+
+    assert result.output == CityLocation(city='Paris', country='France')
+    assert get_mock_chat_completion_kwargs(mock_client)[0]['response_format'] == {'type': 'json_object'}
