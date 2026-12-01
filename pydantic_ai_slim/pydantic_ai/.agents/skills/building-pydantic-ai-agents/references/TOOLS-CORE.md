@@ -43,8 +43,9 @@ described `const`s. This is the enum counterpart to `model_config = ConfigDict(u
 on a Pydantic model — an `Enum` has no config to carry a flag, and any assigned class attribute becomes a
 member, so a base class is the marker.
 The docstrings are read from source (a notebook cell works). An enum built by calling an opted-in enum class
-(`Priority('Urgency', {...})`) has none, so it warns with `EnumDocstringsUnavailableWarning` and stays a plain
-list: use `Choices()` for options built at run time.
+(`Priority('Urgency', {...})`) has none, and neither does one in a module installed as bytecode only, without its
+`.py` file. Either way it warns with `EnumDocstringsUnavailableWarning` and stays a plain list: install the module's
+`.py` source, or use `Choices()` for options built at run time.
 
 ```python
 from enum import StrEnum
