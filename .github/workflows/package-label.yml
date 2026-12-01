@@ -41,12 +41,13 @@ jobs:
         run: |
           set -euo pipefail
 
-          PACKAGE_LABELS="pkg:core, pkg:harness, pkg:clai2, pkg:evals, pkg:graph, pkg:clai"
+          PACKAGE_LABELS="pkg:core, pkg:harness, pkg:pax, pkg:evals, pkg:graph, pkg:clai"
 
           # Read the labels now rather than from the event payload, so the last run reflects
-          # the PR's current labels even if events arrive out of order.
+          # the PR's current labels even if events arrive out of order. `clai2` is `pkg:pax`
+          # before its rename: this file can reach a PR before the rename does.
           FOUND=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" \
-            --jq '[.labels[].name | select(test("^pkg:(core|harness|clai2|evals|graph|clai)$"))]')
+            --jq '[.labels[].name | select(test("^pkg:(core|harness|pax|clai2|evals|graph|clai)$"))]')
           COUNT=$(jq 'length' <<<"$FOUND")
 
           if [ "$COUNT" -eq 1 ]; then
