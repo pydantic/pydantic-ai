@@ -46,6 +46,8 @@ When the run's `UsageLimits` leave room for one more model request but not for a
 
 `WrapUpAtLimits` is opt-in: a run without it raises at its limits as before.
 
+Two `WrapUpAtLimits` on one agent combine into one: the later `prompt` wins, and the larger `timeout_margin`, so neither reserve is cut short. Pass a distinct `id` to keep them apart.
+
 ## When the final request is made
 
 | Limit | The final request |

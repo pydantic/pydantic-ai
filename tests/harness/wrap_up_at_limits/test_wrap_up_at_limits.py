@@ -122,14 +122,12 @@ class _Researcher:
                 yield {index: DeltaToolCall(part.tool_name, part.args_as_json_str(), tool_call_id=part.tool_call_id)}
 
 
-def _agent(
-    model: _Researcher, looked_up: list[str], capability: WrapUpAtLimits[None] | None = None
-) -> Agent[None, str]:
+def _agent(model: _Researcher, looked_up: list[str], *capabilities: WrapUpAtLimits[None]) -> Agent[None, str]:
     clock = model.clock
     agent = Agent(
         FunctionModel(model, stream_function=model.stream),
         deps_type=type(None),
-        capabilities=[*([clock] if clock else []), capability or WrapUpAtLimits()],
+        capabilities=[*([clock] if clock else []), *(capabilities or [WrapUpAtLimits()])],
     )
 
     @agent.tool_plain
@@ -255,34 +253,40 @@ class TestWrapUpAtLimits:
         assert wrap_ups(result.new_messages()) == [('Stop and summarize.', 'request_limit')]
 
     async def test_two_on_one_agent_combine_into_one_with_the_later_prompt(self) -> None:
-        agent = Agent(
-            FunctionModel(_Researcher()),
-            capabilities=[WrapUpAtLimits(prompt='first'), WrapUpAtLimits(prompt='second')],
-        )
+        model = _Researcher()
+        looked_up: list[str] = []
+        agent = _agent(model, looked_up, WrapUpAtLimits(prompt='first'), WrapUpAtLimits(prompt='second'))
 
-        @agent.tool_plain
-        def look_up(topic: str) -> str:
-            return f'notes on {topic}'
+        result = await agent.run('Research', usage_limits=UsageLimits(tool_calls_limit=2))
 
-        result = await agent.run('Research', usage_limits=UsageLimits(request_limit=2))
-
-        assert wrap_ups(result.new_messages()) == [('second', 'request_limit')]
+        # One wrap-up prompt on the final request, which turns the function tools off once, not one per instance.
+        assert wrap_ups(result.new_messages()) == [('second', 'tool_calls_limit')]
+        assert sorted(looked_up) == ['a1', 'b1']
+        assert [choice for choice, _, _ in model.requests] == [None, 'none']
 
     @pytest.mark.parametrize(
-        ('margins', 'expected'),
+        ('margins', 'looked_up_steps', 'limit'),
         [
-            pytest.param((10.0, 30.0), 30.0, id='larger-later'),
-            pytest.param((30.0, 10.0), 30.0, id='larger-first'),
-            pytest.param((None, 30.0), 30.0, id='one-unset'),
-            pytest.param((None, None), None, id='none-set'),
+            pytest.param((10.0, 30.0), 2, 'timeout', id='larger-later'),
+            pytest.param((30.0, 10.0), 2, 'timeout', id='larger-first'),
+            pytest.param((None, 30.0), 2, 'timeout', id='one-unset'),
+            pytest.param((None, None), 4, 'request_limit', id='none-set'),
         ],
     )
-    def test_two_combine_with_the_larger_timeout_margin(
-        self, margins: tuple[float | None, float | None], expected: float | None
+    async def test_two_on_one_agent_wrap_up_with_the_larger_timeout_margin(
+        self, margins: tuple[float | None, float | None], looked_up_steps: int, limit: str
     ) -> None:
-        merged = WrapUpAtLimits.combine([WrapUpAtLimits(timeout_margin=margin) for margin in margins])
-        assert isinstance(merged, WrapUpAtLimits)
-        assert merged.timeout_margin == expected
+        looked_up: list[str] = []
+        capabilities = [WrapUpAtLimits[None](timeout_margin=margin) for margin in margins]
+
+        # As in `test_timeout_margin_keeps_time_in_reserve`: a 30s margin wraps up at the third request. Without any
+        # margin, neither wraps up for time, so the run goes on to its request limit.
+        result = await _agent(_Researcher(_Clock(model_seconds=5)), looked_up, *capabilities).run(
+            'Research', usage_limits=UsageLimits(request_limit=5), timeout=100
+        )
+
+        assert len(looked_up) == 2 * looked_up_steps
+        assert wrapped_up_by(result.new_messages()) == limit
 
     def test_prompt_that_looks_like_a_frame_is_refused(self) -> None:
         with pytest.raises(UserError, match=r'WrapUpAtLimits\.prompt'):
