@@ -159,7 +159,7 @@ def _run_jobs(workflow: str, context: dict[str, str]) -> dict[str, RunJob]:
 
 def _producer(workflow: str, consumer: RunJob, download: Step, jobs: dict[str, RunJob]) -> RunJob:
     """The job that uploads the artifact `download` names by ID."""
-    assert ' / ' not in consumer.name, f'{consumer.name} is in a called workflow, whose own jobs `needs` would name'
+    assert ' / ' not in consumer.name, f'{consumer.name} is in a called workflow; its `needs` name jobs of that file'
     by_id = BY_ID.fullmatch(download.options.get('artifact-ids', ''))
     assert by_id is not None and download.options.keys() <= {'artifact-ids', 'path'}, (
         f'{consumer.name} must download by ID only: {download.options}'
@@ -267,6 +267,14 @@ def test_a_download_that_is_not_by_id_is_reported(options: dict[str, str]):
     jobs = _run_jobs('ci.yml', {'github.ref_type': 'tag'})
     with pytest.raises(AssertionError, match='must download by ID only|does not need'):
         _producer('ci.yml', jobs['release'], Step.model_validate({'with': options}), jobs)
+
+
+def test_a_download_in_a_called_workflow_is_reported():
+    jobs = _run_jobs('ci.yml', {'github.ref_type': 'tag'})
+    release = jobs['release']
+    download = next(step for step in release.job.steps if step.action == 'actions/download-artifact')
+    with pytest.raises(AssertionError, match='is in a called workflow'):
+        _producer('ci.yml', RunJob('caller / release', release.job, release.context), download, jobs)
 
 
 @pytest.mark.parametrize(

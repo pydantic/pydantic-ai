@@ -163,8 +163,8 @@ a write token restores no cache on such an event. `setup-douwebot-tools` restore
 when `github.ref` is `refs/heads/main`, and installs its pinned tools otherwise. Give `setup-uv`
 `enable-cache: false` in such a job: its default, `auto`, caches on `pull_request`.
 
-On a run that ships something, a job on the release path restores no cache and downloads the
-artifacts it ships by `artifact-ids`, with the `|| 'none'` fallback.
+On a run that ships something, a job on the release path restores no cache, and downloads an
+artifact only by `artifact-ids`, with the `|| 'none'` fallback.
 `.github/scripts/test_release_path_caches.py` enforces this: `SHIPPING_JOBS` lists the jobs that ship
 something, and `CACHE_INPUTS` lists the actions a job on the path may use, with the inputs that turn
 their caches off.
