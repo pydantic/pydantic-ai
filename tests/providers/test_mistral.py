@@ -127,14 +127,14 @@ def sent_timeouts(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, float | Non
 async def test_mistral_provider_client_timeout(
     allow_model_requests: None, sent_timeouts: list[dict[str, float | None]]
 ):
-    """The client the provider creates keeps the timeout the Mistral SDK sends by default."""
+    """The client the provider creates sends its own read timeout in place of the Mistral SDK's, and keeps its connect timeout."""
     agent = Agent(MistralModel('mistral-small-latest', provider=MistralProvider(api_key='test')))
 
     async with agent:
         result = await agent.run('What is the capital of France?')
 
     assert result.output == 'Paris'
-    assert sent_timeouts == snapshot([{'connect': 5, 'read': 300.0, 'write': 300.0, 'pool': 300.0}])
+    assert sent_timeouts == snapshot([{'connect': 5, 'read': 600.0, 'write': 600.0, 'pool': 600.0}])
 
 
 @pytest.mark.parametrize(

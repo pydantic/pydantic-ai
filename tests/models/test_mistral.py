@@ -2,6 +2,7 @@ from __future__ import annotations as _annotations
 
 import json
 import re
+import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -54,6 +55,7 @@ from pydantic_ai.exceptions import (
     ModelHTTPError,
     ModelRateLimitError,
     ModelRetry,
+    PydanticAIDeprecationWarning,
     TransportPhase,
     UnexpectedModelBehavior,
 )
@@ -100,6 +102,7 @@ with try_import() as imports_successful:
     )
     from mistralai.client.types.basemodel import Unset as MistralUnset
 
+    from pydantic_ai.models import mistral as mistral_module
     from pydantic_ai.models.mistral import (
         MistralModel,
         MistralModelSettings,
@@ -288,6 +291,66 @@ def test_init():
     assert m.client is provider.client
     assert m.model_name == 'mistral-large-latest'
     assert m.base_url == 'https://api.mistral.ai'
+
+
+def test_json_mode_schema_prompt_is_deprecated():
+    """`json_mode_schema_prompt` has no effect, so passing it warns and leaving it out doesn't."""
+    provider = MistralProvider(api_key='foobar')
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        MistralModel('mistral-small-latest', provider=provider)
+
+    with pytest.warns(
+        PydanticAIDeprecationWarning,
+        match=r'`json_mode_schema_prompt` is deprecated and will be removed in v3, as it has no effect\. Set the '
+        r'instructions for prompted output with `PromptedOutput\(template=\.\.\.\)` or the model profile setting '
+        r'`prompted_output_template`\.',
+    ) as record:
+        MistralModel('mistral-small-latest', provider=provider, json_mode_schema_prompt='{schema}')
+    assert record[0].filename == __file__
+
+
+def test_json_mode_schema_prompt_attribute_is_deprecated():
+    """The `json_mode_schema_prompt` attribute keeps its value until v3, and warns on every read and write."""
+    provider = MistralProvider(api_key='foobar')
+    m = MistralModel('mistral-small-latest', provider=provider)
+    deprecation = r'`json_mode_schema_prompt` is deprecated and will be removed in v3, as it has no effect\.'
+
+    with pytest.warns(PydanticAIDeprecationWarning, match=deprecation):
+        assert m.json_mode_schema_prompt == 'Answer in JSON Object, respect the format:\n```\n{schema}\n```\n'  # pyright: ignore[reportDeprecated]
+    with pytest.warns(PydanticAIDeprecationWarning, match=deprecation):
+        m.json_mode_schema_prompt = 'JSON: {schema}'  # pyright: ignore[reportDeprecated]
+    with pytest.warns(PydanticAIDeprecationWarning, match=deprecation):
+        assert m.json_mode_schema_prompt == 'JSON: {schema}'  # pyright: ignore[reportDeprecated]
+
+
+def test_json_type_mappings_are_deprecated_and_keep_their_values():
+    with pytest.warns(
+        PydanticAIDeprecationWarning,
+        match=r'`VALID_JSON_TYPE_MAPPING` is deprecated and will be removed in v3, as Pydantic AI no longer uses it\. '
+        r'Define your own mapping if you need one\.',
+    ):
+        valid_json_type_mapping = mistral_module.VALID_JSON_TYPE_MAPPING
+    assert valid_json_type_mapping == {
+        'string': str,
+        'integer': int,
+        'number': float,
+        'boolean': bool,
+        'array': list,
+        'object': dict,
+        'null': type(None),
+    }
+    with pytest.warns(
+        PydanticAIDeprecationWarning,
+        match=r'`SIMPLE_JSON_TYPE_MAPPING` is deprecated and will be removed in v3, as Pydantic AI no longer uses it\. '
+        r'Define your own mapping if you need one\.',
+    ):
+        simple_json_type_mapping = mistral_module.SIMPLE_JSON_TYPE_MAPPING
+    assert simple_json_type_mapping == snapshot(
+        {'string': 'str', 'integer': 'int', 'number': 'float', 'boolean': 'bool', 'array': 'list', 'null': 'None'}
+    )
+    with pytest.raises(AttributeError, match="has no attribute 'Missing'"):
+        mistral_module.Missing
 
 
 #####################
@@ -2662,78 +2725,6 @@ async def test_stream_tool_call_with_retry(allow_model_requests: None):
 #####################
 
 
-@pytest.mark.parametrize(
-    'any_of,expected',
-    [
-        pytest.param([{'type': 'number', 'const': 0.5}, {'type': 'number', 'const': 1.5}], 'float', id='floats'),
-        pytest.param([{'const': 0.5}, {'const': 1.5}], 'float', id='floats without a declared type'),
-        pytest.param([{'type': 'integer', 'const': 0}, {'type': 'integer', 'const': 1}], 'int', id='integers'),
-        pytest.param([{'const': True}, {'const': False}], 'bool', id='booleans'),
-        pytest.param([{'const': 'low', 'description': 'Can wait.'}, {'const': 'high'}], 'str', id='strings'),
-    ],
-)
-def test_described_options_keep_the_type_their_constants_have(any_of: list[dict[str, Any]], expected: str):
-    """An `Enum` with member docstrings renders as `anyOf` of `const`s, which Mistral's JSON mode describes.
-
-    Inferring the type from the first constant treated a `float` as a `str`, because it is neither a `bool`
-    nor an `int`, so the generated prompt asked for the wrong type and the answer failed validation.
-    """
-    assert MistralModel._get_python_type({'anyOf': any_of}) == expected  # pyright: ignore[reportPrivateUsage]
-
-
-def test_generate_user_output_format_complex(mistral_api_key: str):
-    """
-    Single test that includes properties exercising every branch
-    in _get_python_type (anyOf, arrays, objects with additionalProperties, etc.).
-    """
-    schema = {
-        'properties': {
-            'prop_anyOf': {'anyOf': [{'type': 'string'}, {'type': 'integer'}]},
-            'prop_no_type': {
-                # no 'type' key
-            },
-            'prop_simple_string': {'type': 'string'},
-            'prop_array_booleans': {'type': 'array', 'items': {'type': 'boolean'}},
-            'prop_object_simple': {'type': 'object', 'additionalProperties': {'type': 'boolean'}},
-            'prop_object_array': {
-                'type': 'object',
-                'additionalProperties': {'type': 'array', 'items': {'type': 'integer'}},
-            },
-            'prop_object_object': {'type': 'object', 'additionalProperties': {'type': 'object'}},
-            'prop_object_unknown': {'type': 'object', 'additionalProperties': {'type': 'someUnknownType'}},
-            'prop_unrecognized_type': {'type': 'customSomething'},
-            # An `Enum` with member docstrings renders as `anyOf` of described `const`s: still one typed value
-            'prop_described_options': {
-                'type': 'string',
-                'anyOf': [{'const': 'low', 'description': 'Can wait.'}, {'const': 'high'}],
-            },
-            'prop_described_ints': {'anyOf': [{'const': 1}, {'const': 2}]},
-        }
-    }
-    m = MistralModel('', json_mode_schema_prompt='{schema}', provider=MistralProvider(api_key=mistral_api_key))
-    result = m._generate_user_output_format([schema])  # pyright: ignore[reportPrivateUsage]
-    assert result.content == (
-        "{'prop_anyOf': 'Optional[str]', "
-        "'prop_no_type': 'Any', "
-        "'prop_simple_string': 'str', "
-        "'prop_array_booleans': 'list[bool]', "
-        "'prop_object_simple': 'dict[str, bool]', "
-        "'prop_object_array': 'dict[str, list[int]]', "
-        "'prop_object_object': 'dict[str, dict[str, Any]]', "
-        "'prop_object_unknown': 'dict[str, Any]', "
-        "'prop_unrecognized_type': 'Any', "
-        "'prop_described_options': 'str', "
-        "'prop_described_ints': 'int'}"
-    )
-
-
-def test_generate_user_output_format_multiple(mistral_api_key: str):
-    schema = {'properties': {'prop_anyOf': {'anyOf': [{'type': 'string'}, {'type': 'integer'}]}}}
-    m = MistralModel('', json_mode_schema_prompt='{schema}', provider=MistralProvider(api_key=mistral_api_key))
-    result = m._generate_user_output_format([schema, schema])  # pyright: ignore[reportPrivateUsage]
-    assert result.content == "[{'prop_anyOf': 'Optional[str]'}, {'prop_anyOf': 'Optional[str]'}]"
-
-
 @pytest.mark.vcr()
 async def test_image_as_binary_content_tool_response(
     allow_model_requests: None, mistral_api_key: str, image_content: BinaryContent
@@ -4097,6 +4088,11 @@ async def test_large4_requested_efforts_map_to_closest_supported_level(
         pytest.param(frozenset({'none', 'high'}), False, 'none', id='false-none-accepted'),
         pytest.param(frozenset({'none', 'high'}), 'low', 'high', id='lowest-at-or-above'),
         pytest.param(frozenset({'low', 'medium'}), 'high', 'medium', id='highest-below'),
+        pytest.param(frozenset({'none', 'low', 'high', 'xhigh'}), 'xhigh', 'xhigh', id='xhigh-accepted'),
+        pytest.param(frozenset({'none', 'low', 'high', 'xhigh'}), 'max', 'xhigh', id='max-asks-for-xhigh'),
+        pytest.param(frozenset({'low', 'xhigh'}), 'high', 'xhigh', id='high-lowest-above'),
+        pytest.param(frozenset({'minimal', 'high'}), 'minimal', 'minimal', id='minimal-accepted'),
+        pytest.param(frozenset({'minimal', 'high'}), False, 'minimal', id='false-lowest-minimal'),
     ],
 )
 async def test_reasoning_efforts_profile_override(
@@ -4148,6 +4144,7 @@ async def test_empty_reasoning_efforts_omits_reasoning_effort(allow_model_reques
         pytest.param(frozenset({'none', 'high'}), False, 'none', id='false-none-accepted'),
         pytest.param(frozenset({'none', 'high'}), 'low', 'high', id='lowest-at-or-above'),
         pytest.param(frozenset({'low', 'medium'}), 'high', 'medium', id='highest-below'),
+        pytest.param(frozenset({'none', 'low', 'high', 'xhigh'}), 'max', 'xhigh', id='max-asks-for-xhigh'),
         pytest.param(frozenset[str](), True, None, id='empty-omits'),
     ],
 )

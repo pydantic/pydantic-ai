@@ -1,5 +1,6 @@
 from __future__ import annotations as _annotations
 
+import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Generator, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
@@ -9,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal, assert_never, cast, get_args
 
 import httpx2
 import pydantic_core
+from typing_extensions import deprecated
 
 from .. import _model_errors, _utils
 from .._file_input import TEXT_DOCUMENT_MEDIA_TYPES
@@ -21,6 +23,7 @@ from .._utils import (
     now_utc as _now_utc,
     number_to_datetime,
 )
+from .._warnings import PydanticAIDeprecationWarning
 from ..exceptions import (
     ModelAPIError,
     ModelContextWindowExceededError,
@@ -102,7 +105,6 @@ try:
         ReferenceChunk as MistralReferenceChunk,
         ResourceChunk as MistralResourceChunk,
         ResourceLinkChunk as MistralResourceLinkChunk,
-        ResponseFormatTypedDict as MistralResponseFormatTypedDict,
         TextChunk as MistralTextChunk,
         ThinkChunk as MistralThinkChunk,
         Tool as MistralTool,
@@ -303,8 +305,6 @@ class MistralModel(Model[Mistral]):
 
     unsupported_settings = frozenset({'extra_body', 'logit_bias', 'service_tier', 'top_k'})
 
-    json_mode_schema_prompt: str
-
     # Mistral's chat API reads PDFs and takes text files inlined into the prompt, and has no audio or video part.
     _unsupported_file_inputs = frozenset({'audio', 'video'})
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
@@ -313,6 +313,8 @@ class MistralModel(Model[Mistral]):
 
     _model_name: MistralModelName = field(repr=False)
     _provider: Provider[Mistral] = field(repr=False)
+    # TODO(v3): remove this field, the deprecated `json_mode_schema_prompt` property and its `__init__` parameter.
+    _json_mode_schema_prompt: str = field(repr=False)
 
     def __init__(
         self,
@@ -320,7 +322,7 @@ class MistralModel(Model[Mistral]):
         *,
         provider: Literal['mistral'] | Provider[Mistral] = 'mistral',
         profile: ModelProfileSpec | None = None,
-        json_mode_schema_prompt: str = """Answer in JSON Object, respect the format:\n```\n{schema}\n```\n""",
+        json_mode_schema_prompt: str | None = None,
         settings: ModelSettings | None = None,
     ):
         """Initialize a Mistral model.
@@ -331,17 +333,49 @@ class MistralModel(Model[Mistral]):
                 'mistral' or an instance of `Provider[Mistral]`. If not provided, a new provider will be
                 created using the other parameters.
             profile: The model profile to use. Defaults to a profile picked by the provider based on the model name.
-            json_mode_schema_prompt: The prompt to show when the model expects a JSON object as input.
+            json_mode_schema_prompt: Deprecated, to be removed in v3: it has no effect. The instructions for
+                prompted output come from the `template` of [`PromptedOutput`][pydantic_ai.output.PromptedOutput],
+                or else the model profile's
+                [`prompted_output_template`][pydantic_ai.profiles.ModelProfile.prompted_output_template].
             settings: Model-specific settings that will be used as defaults for this model.
         """
         self._model_name = model_name
-        self.json_mode_schema_prompt = json_mode_schema_prompt
+        if json_mode_schema_prompt is None:
+            json_mode_schema_prompt = 'Answer in JSON Object, respect the format:\n```\n{schema}\n```\n'
+        else:
+            warnings.warn(
+                '`json_mode_schema_prompt` is deprecated and will be removed in v3, as it has no effect. Set the '
+                'instructions for prompted output with `PromptedOutput(template=...)` or the model profile setting '
+                '`prompted_output_template`.',
+                PydanticAIDeprecationWarning,
+                stacklevel=2,
+            )
+        self._json_mode_schema_prompt = json_mode_schema_prompt
 
         if isinstance(provider, str):
             provider = infer_provider(provider)
         self._provider = provider
 
         super().__init__(settings=settings, profile=profile)
+
+    # The message is spelled out on each decorator rather than shared: a type checker only reports a deprecation
+    # whose message is a string literal.
+    @property
+    @deprecated(
+        '`json_mode_schema_prompt` is deprecated and will be removed in v3, as it has no effect.',
+        category=PydanticAIDeprecationWarning,
+    )
+    def json_mode_schema_prompt(self) -> str:
+        """Deprecated, to be removed in v3: it has no effect."""
+        return self._json_mode_schema_prompt
+
+    @json_mode_schema_prompt.setter
+    @deprecated(
+        '`json_mode_schema_prompt` is deprecated and will be removed in v3, as it has no effect.',
+        category=PydanticAIDeprecationWarning,
+    )
+    def json_mode_schema_prompt(self, value: str) -> None:
+        self._json_mode_schema_prompt = value
 
     @property
     def client(self) -> Mistral:
@@ -457,24 +491,12 @@ class MistralModel(Model[Mistral]):
         # See https://docs.mistral.ai/agents/connectors/websearch/ to support web search.
         tools, tool_choice = self._get_tool_choice(model_request_parameters, model_settings)
 
-        response_format: MistralResponseFormatTypedDict | None = None
-        if not tools and model_request_parameters.output_tools:  # pragma: no cover
-            # this branch is dead code (output tool is being handled above)
-            # leaving it in for the TODO (support NativeOutput properly)
-            # TODO: Port to native "manual JSON" mode
-            # Json Mode (only output tools, no function tools filtered in)
-            parameters_json_schemas = [tool.parameters_json_schema for tool in model_request_parameters.output_tools]
-            user_output_format_message = self._generate_user_output_format(parameters_json_schemas)
-            mistral_messages.append(user_output_format_message)
-            response_format = {'type': 'json_object'}
-
         response = await self.client.chat.stream_async(
             model=str(self._model_name),
             messages=mistral_messages,
             n=1 if tools else UNSET,
             tools=cast(list[MistralChatCompletionStreamRequestTool], tools) if tools else UNSET,
             tool_choice=tool_choice,
-            response_format=response_format,
             stream=True,
             temperature=model_settings.get('temperature', UNSET),
             top_p=model_settings.get('top_p', 1 if tools or model_request_parameters.output_tools else None),
@@ -654,96 +676,6 @@ class MistralModel(Model[Mistral]):
             function=MistralFunctionCall(name=t.tool_name, arguments=t.args_as_json_str()),
         )
 
-    def _generate_user_output_format(self, schemas: list[dict[str, Any]]) -> MistralUserMessage:
-        """Get a message with an example of the expected output format."""
-        examples: list[dict[str, Any]] = []
-        for schema in schemas:
-            typed_dict_definition: dict[str, Any] = {}
-            for key, value in schema.get('properties', {}).items():
-                typed_dict_definition[key] = self._get_python_type(value)
-            examples.append(typed_dict_definition)
-
-        example_schema = examples[0] if len(examples) == 1 else examples
-        return MistralUserMessage(content=self.json_mode_schema_prompt.format(schema=example_schema))
-
-    @classmethod
-    def _get_python_type(cls, value: dict[str, Any]) -> str:
-        """Return a string representation of the Python type for a single JSON schema property.
-
-        This function handles recursion for nested arrays/objects and `anyOf`.
-        """
-        # 1) Handle anyOf first, because it's a different schema structure
-        if any_of := value.get('anyOf'):
-            if not all('const' in option for option in any_of):
-                # Simplistic approach: pick the first option in anyOf
-                # (In reality, you'd possibly want to merge or union types)
-                return f'Optional[{cls._get_python_type(any_of[0])}]'
-            value = cls._described_options_schema(value, any_of)
-
-        # 2) If we have a top-level "type" field
-        value_type = value.get('type')
-        if not value_type:
-            # No explicit type; fallback
-            return 'Any'
-
-        # 3) Direct simple type mapping (string, integer, float, bool, None)
-        if value_type in SIMPLE_JSON_TYPE_MAPPING and value_type != 'array' and value_type != 'object':
-            return SIMPLE_JSON_TYPE_MAPPING[value_type]
-
-        # 4) Array: Recursively get the item type
-        if value_type == 'array':
-            items = value.get('items', {})
-            return f'list[{cls._get_python_type(items)}]'
-
-        # 5) Object: Check for additionalProperties
-        if value_type == 'object':
-            return cls._get_python_dict_type(value)
-
-        # 6) Fallback
-        return 'Any'
-
-    @staticmethod
-    def _described_options_schema(value: dict[str, Any], any_of: list[dict[str, Any]]) -> dict[str, Any]:
-        # Described options (an `Enum` with member docstrings): the same type as a plain `enum`.
-        value = {key: val for key, val in value.items() if key != 'anyOf'}
-        if 'type' not in value:
-            # An option's own `type` is what the schema says; fall back to the constant's Python type
-            # only when it says nothing. `bool` is checked first, being a subclass of `int`.
-            const = any_of[0]['const']
-            value['type'] = any_of[0].get('type') or (
-                'boolean'
-                if isinstance(const, bool)
-                else 'integer'
-                if isinstance(const, int)
-                else 'number'
-                if isinstance(const, float)
-                else 'string'
-            )
-        return value
-
-    @classmethod
-    def _get_python_dict_type(cls, value: dict[str, Any]) -> str:
-        additional_properties = value.get('additionalProperties', {})
-        if isinstance(additional_properties, bool):
-            return 'bool'  # pragma: lax no cover
-        additional_properties_type = additional_properties.get('type')
-        if (
-            additional_properties_type in SIMPLE_JSON_TYPE_MAPPING
-            and additional_properties_type != 'array'
-            and additional_properties_type != 'object'
-        ):
-            # dict[str, bool/int/float/etc...]
-            return f'dict[str, {SIMPLE_JSON_TYPE_MAPPING[additional_properties_type]}]'
-        elif additional_properties_type == 'array':
-            array_items = additional_properties.get('items', {})
-            return f'dict[str, list[{cls._get_python_type(array_items)}]]'
-        elif additional_properties_type == 'object':
-            # nested dictionary of unknown shape
-            return 'dict[str, dict[str, Any]]'
-        else:
-            # If no additionalProperties type or something else, default to a generic dict
-            return 'dict[str, Any]'
-
     @staticmethod
     def _get_timeout_ms(timeout: HTTPTimeout | int | float | None) -> int | None:
         """Convert a timeout to milliseconds."""
@@ -792,15 +724,15 @@ class MistralModel(Model[Mistral]):
         requested: MistralReasoningEffort
         if thinking is False:
             requested = 'none'
-        elif thinking in ('minimal', 'low'):
-            requested = 'low'
-        elif thinking == 'medium':
-            requested = 'medium'
         # `True` asks for `'high'`, Mistral's recommended default.
-        elif thinking is True or thinking in ('high', 'xhigh', 'max'):
+        elif thinking is True:
             requested = 'high'
+        # The API also takes `'max'`, but `mistralai` before 3.5 doesn't list it and leaves it out of the request
+        # instead of sending it, so `'max'` asks for the highest effort the SDK can send.
+        elif thinking == 'max':
+            requested = 'xhigh'
         else:
-            assert_never(thinking)
+            requested = thinking
         order = _MISTRAL_REASONING_EFFORT_ORDER
         accepted_in_order: list[MistralReasoningEffort] = [effort for effort in order if effort in accepted]
         # The lowest accepted effort at or above the requested one, else the highest.
@@ -1097,24 +1029,12 @@ class MistralStreamedResponse(StreamedResponse):
         return self._timestamp
 
 
-VALID_JSON_TYPE_MAPPING: dict[str, Any] = {
-    'string': str,
-    'integer': int,
-    'number': float,
-    'boolean': bool,
-    'array': list,
-    'object': dict,
-    'null': type(None),
-}
-
-SIMPLE_JSON_TYPE_MAPPING = {
-    'string': 'str',
-    'integer': 'int',
-    'number': 'float',
-    'boolean': 'bool',
-    'array': 'list',
-    'null': 'None',
-}
+if TYPE_CHECKING:
+    # TODO(v3): remove these deprecated constants and the `__getattr__` at the bottom of this module.
+    VALID_JSON_TYPE_MAPPING: dict[str, type]
+    """Deprecated, to be removed in v3: the Python type for each JSON schema type."""
+    SIMPLE_JSON_TYPE_MAPPING: dict[str, str]
+    """Deprecated, to be removed in v3: the Python type name for each JSON schema type but `object`."""
 
 
 def _map_usage(
@@ -1199,3 +1119,34 @@ def _map_think_chunk(chunk: MistralThinkChunk) -> list[str]:
         if thought.type == 'text':  # pragma: no branch
             thinking.append(thought.text)
     return thinking
+
+
+def __getattr__(name: str) -> object:
+    deprecated_mappings: dict[str, dict[str, type] | dict[str, str]] = {
+        'VALID_JSON_TYPE_MAPPING': {
+            'string': str,
+            'integer': int,
+            'number': float,
+            'boolean': bool,
+            'array': list,
+            'object': dict,
+            'null': type(None),
+        },
+        'SIMPLE_JSON_TYPE_MAPPING': {
+            'string': 'str',
+            'integer': 'int',
+            'number': 'float',
+            'boolean': 'bool',
+            'array': 'list',
+            'null': 'None',
+        },
+    }
+    if (mapping := deprecated_mappings.get(name)) is not None:
+        warnings.warn(
+            f'`{name}` is deprecated and will be removed in v3, as Pydantic AI no longer uses it. '
+            'Define your own mapping if you need one.',
+            PydanticAIDeprecationWarning,
+            stacklevel=2,
+        )
+        return mapping
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

@@ -4,8 +4,8 @@ from typing import Literal, TypeAlias
 
 from . import InlineDefsJsonSchemaTransformer, ModelProfile, merge_profile
 
-MistralReasoningEffort: TypeAlias = Literal['none', 'low', 'medium', 'high']
-"""Native Mistral `reasoning_effort` values."""
+MistralReasoningEffort: TypeAlias = Literal['none', 'minimal', 'low', 'medium', 'high', 'xhigh']
+"""Native Mistral `reasoning_effort` values, from least to most reasoning."""
 
 
 class MistralModelProfile(ModelProfile, total=False):

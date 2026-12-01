@@ -156,7 +156,6 @@ class MistralProvider(Provider[Mistral]):
                     'Set the `MISTRAL_API_KEY` environment variable or pass it via `MistralProvider(api_key=...)`'
                     ' to use the Mistral provider.'
                 )
-            timeout_ms: int | None = None
             if http_client is None:
                 http_client = create_async_httpx2_client()
                 self._own_http_client = http_client
@@ -164,18 +163,21 @@ class MistralProvider(Provider[Mistral]):
             else:
                 # 2 frames up from the helper: this `__init__` and the user's `MistralProvider(...)` call.
                 warn_if_legacy_httpx_client(http_client, consumer='the Mistral provider', stacklevel=2)
-                # The SDK sends a timeout with every request, its own default unless given `timeout_ms`, and it
-                # replaces the timeout of the client passed here. It sends one number, so the client's read
-                # timeout bounds every phase. As in the OpenAI SDK, a client that keeps httpx's default timeout
-                # keeps the SDK's default, so one passed only for a proxy or headers doesn't cut requests off at
-                # 5 seconds. A timeout set to exactly httpx's default looks the same; the `timeout` model setting
-                # covers that case. The SDK can't send no timeout, so a client without a read timeout keeps the
-                # SDK's default too. `as_dict()` also compares a legacy `httpx.Timeout` by value.
-                if (
-                    http_client.timeout.as_dict() != _HTTPX_DEFAULT_TIMEOUT.as_dict()
-                    and (read_timeout := http_client.timeout.read) is not None
-                ):
-                    timeout_ms = int(read_timeout * 1000)
+            # The SDK sends a timeout with every request, its own default unless given `timeout_ms`, and it
+            # replaces the client's own, so the client created above would not get its documented timeout either.
+            # It sends one number, so the client's read timeout bounds every phase, though a client from
+            # `create_async_httpx2_client()` still caps connect and pool at its own. As in the OpenAI SDK, a client
+            # passed here that keeps httpx's default timeout keeps the SDK's default, so one passed only for a
+            # proxy or headers doesn't cut requests off at 5 seconds.
+            # A timeout set to exactly httpx's default looks the same; the `timeout` model setting covers that
+            # case. The SDK can't send no timeout, so a client without a read timeout keeps the SDK's default too.
+            # `as_dict()` also compares a legacy `httpx.Timeout` by value.
+            timeout_ms: int | None = None
+            if (
+                http_client.timeout.as_dict() != _HTTPX_DEFAULT_TIMEOUT.as_dict()
+                and (read_timeout := http_client.timeout.read) is not None
+            ):
+                timeout_ms = int(read_timeout * 1000)
 
             # `AsyncHTTPClient` also admits a deprecated legacy `httpx.AsyncClient`, which Mistral's `httpx2` annotations don't name.
             self._client = Mistral(
