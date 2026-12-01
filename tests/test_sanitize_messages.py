@@ -942,7 +942,8 @@ POLICY: dict[type, Fields | Dropped] = {
             {
                 'url': Rewrite(
                     'drop',
-                    'Dropped as `FileUrl.url` says.',
+                    'Dropped when its scheme is not allowed or it is a Google Files API file URL, as `FileUrl.url` '
+                    'says.',
                     (_dropped_by_scheme(url_type('gs://bucket/key')),),
                 ),
                 'kind': _KIND,
