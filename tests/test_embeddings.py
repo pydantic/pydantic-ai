@@ -2506,7 +2506,7 @@ async def test_instrumented_embedding_invalid_usage_warns(capfire: CaptureLogfir
 async def test_openai_embed_omitted_usage_marks_unmeasured():
     """Responses that omit usage are marked unmeasured, not measured-zero; present usage stays measured."""
 
-    def _mock_response(usage):
+    def _mock_response(usage: Usage | None):
         mock_embedding_item = MagicMock()
         mock_embedding_item.embedding = [0.1, 0.2, 0.3]
         mock_response = MagicMock()
@@ -2523,9 +2523,7 @@ async def test_openai_embed_omitted_usage_marks_unmeasured():
     assert result.usage == RequestUsage(unmeasured_requests=1)
     assert result.usage.input_tokens == 0
 
-    mock_client.embeddings.create.return_value = _mock_response(
-        Usage(input_tokens=4, output_tokens=0, total_tokens=4, prompt_tokens=4)
-    )
+    mock_client.embeddings.create.return_value = _mock_response(Usage(prompt_tokens=4, total_tokens=4))
     result = await embedder.embed_query('test')
     assert result.usage.input_tokens == 4
     assert result.usage.unmeasured_requests == 0
@@ -2536,7 +2534,7 @@ async def test_openai_embed_omitted_usage_marks_unmeasured():
 async def test_openai_embed_instrumented_omitted_usage_suppresses_cost_estimate(capfire: CaptureLogfire):
     """Instrumented omitted usage suppresses the automatic $0 estimate; present usage and explicit pricing still estimate."""
 
-    def _mock_response(usage):
+    def _mock_response(usage: Usage | None):
         mock_embedding_item = MagicMock()
         mock_embedding_item.embedding = [0.1, 0.2, 0.3]
         mock_response = MagicMock()
@@ -2546,9 +2544,7 @@ async def test_openai_embed_instrumented_omitted_usage_suppresses_cost_estimate(
         return mock_response
 
     mock_client = AsyncMock()
-    mock_client.embeddings.create.return_value = _mock_response(
-        Usage(input_tokens=4, output_tokens=0, total_tokens=4, prompt_tokens=4)
-    )
+    mock_client.embeddings.create.return_value = _mock_response(Usage(prompt_tokens=4, total_tokens=4))
     embedder = Embedder(
         InstrumentedEmbeddingModel(
             OpenAIEmbeddingModel('text-embedding-3-small', provider=OpenAIProvider(openai_client=mock_client)),
