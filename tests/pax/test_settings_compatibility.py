@@ -2046,3 +2046,22 @@ def test_input_preferences_roundtrip_and_unknown_settings_survive(
     inputs = {key: value for key, value in saved.items() if key.startswith('input.')}
     assert len(inputs) == 5
     assert SettingsStore(store.path).overrides() == inputs
+
+
+def test_acp_sub_agents_setting_defaults_false_and_survives_older_builds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    assert store.load().acp_sub_agents is False
+    store.set('acp.sub_agents', True)
+    assert SettingsStore(store.path).load().acp_sub_agents is True
+
+    older = {key: field for key, field in SETTING_FIELDS.items() if key != 'acp.sub_agents'}
+    with monkeypatch.context() as build:
+        build.setattr('pydantic_ai_pax.config.SETTING_FIELDS', older)
+        build.setattr('pydantic_ai_pax.config.settings_store.SETTING_FIELDS', older)
+        older_store = SettingsStore(store.path)
+        assert older_store.overrides() == {}
+        older_store.set('display.thinking', False)
+        older_store.reset('display.thinking')
+    assert SettingsStore(store.path).overrides() == {'acp.sub_agents': True}

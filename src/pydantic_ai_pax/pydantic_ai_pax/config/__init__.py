@@ -255,6 +255,10 @@ class Settings(BaseModel):
         default={},
         description='Confirmed removal on exit: absolute Git common directory -> argv.',
     )
+    acp_sub_agents: bool = Field(
+        default=False,
+        description='Allow Coder sub-agent delegation in pax acp. Off while delegated approvals cannot reach an ACP client.',
+    )
 
     @field_validator('footer_fields')
     @classmethod
@@ -334,6 +338,7 @@ SETTING_FIELDS = {
     'input.question_submit': 'question_submit',
     'input.questions': 'question_placement',
     'input.busy_delivery': 'busy_delivery',
+    'acp.sub_agents': 'acp_sub_agents',
 }
 
 SETTING_KEYS = {name: key for key, name in SETTING_FIELDS.items()}
