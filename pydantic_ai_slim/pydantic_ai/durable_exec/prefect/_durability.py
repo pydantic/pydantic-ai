@@ -12,7 +12,10 @@ from prefect.utilities.hashing import hash_objects
 
 from pydantic_ai._utils import now_utc
 from pydantic_ai.agent import EventStreamHandler
-from pydantic_ai.capabilities.abstract import _RunIdInputsFactory  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.capabilities.abstract import (
+    WrapRunHandler,
+    _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.durable_exec._base import BaseDurabilityCapability, conversation_id_from_run_id
 from pydantic_ai.durable_exec._codec import IDENTITY_CODEC
 from pydantic_ai.durable_exec._operation import (
@@ -23,12 +26,15 @@ from pydantic_ai.durable_exec._operation import (
 )
 from pydantic_ai.durable_exec._operation_backend import DurableOperationBackend
 from pydantic_ai.durable_exec._spec import DurabilityEngineSpec
+from pydantic_ai.external_events import external_event_scope
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import Model
-from pydantic_ai.tools import AgentDepsT
+from pydantic_ai.run import AgentRunResult
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import ToolsetTool
 
 from ._cache_policies import _cacheable_value  # pyright: ignore[reportPrivateUsage]
+from ._external_events import PrefectExternalEventWaiter
 from ._model import _stamp_response_provenance  # pyright: ignore[reportPrivateUsage]
 from ._operation_backend import PrefectOperationBackend, PrefectOperationConfig
 from ._toolset import with_non_retryable_errors
@@ -185,6 +191,13 @@ class PrefectDurability(BaseDurabilityCapability[AgentDepsT]):
         return await run_start_time.with_options(name=f'{self.name}__run_start_time', **default_task_config)(
             key, sequence
         )
+
+    async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+        """Wait for external events in the flow, durably, instead of refusing them."""
+        if not self.in_durable_context:
+            return await super().wrap_run(ctx, handler=handler)
+        with external_event_scope(PrefectExternalEventWaiter(self.name)):
+            return await super().wrap_run(ctx, handler=handler)
 
     def get_durable_operation_backend(self) -> DurableOperationBackend[TaskConfig]:
         def tool_config(
