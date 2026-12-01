@@ -30,6 +30,7 @@ from .._utils import is_str_dict
 from ..messages import FinishReason
 from ._lifecycle import (
     AnswersBasis,
+    AnswersRevised,
     InputAdded,
     InputId,
     InputLost,
@@ -527,6 +528,14 @@ class OpenAILifecycle:
         """The connection gave up asking for a response for `answers`, which the provider kept refusing."""
         if refused := self._settle(answers):
             self._pending.append(ResponseRequestRefused(input_ids=refused))
+
+    def answers_claimed(self, response_id: str, answers: Sequence[InputId]) -> bool:
+        """The response under way answers `answers` too, as already in its conversation: `False` if it isn't open."""
+        if response_id not in self._open:
+            return False
+        if claimed := self._settle(answers):
+            self._pending.append(AnswersRevised(response_id=response_id, claimed=claimed))
+        return True
 
     def requests_dropped(self, answers: Sequence[InputId]) -> None:
         """The connection dropped requests it was holding, so nothing will answer `answers`."""
