@@ -394,8 +394,9 @@ async def test_a_durable_delegate_with_the_same_managed_layer_runs(
     `'full'` `max_mode`, the parent's own `ask_commands`, for the person's mode, don't make the layers differ; under
     any other, the delegate needs the same `ask_commands`.
     """
-    key = f'{callable(max_mode)}_{max_mode if isinstance(max_mode, str) else "fn"}_{ask_commands}_{child_ask_commands}'
-    key = ''.join(char if char.isalnum() else '_' for char in key)
+    key = ''.join(
+        char if char.isalnum() else '_' for char in f'{callable(max_mode)}_{ask_commands}_{child_ask_commands}'
+    )
     rules = [PermissionRule[object]('deny', command='rm')]
     grandchild = Agent(FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('grandchild done')])))
     child_agent = Agent(
