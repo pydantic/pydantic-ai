@@ -1183,13 +1183,20 @@ class TestBridgeFailureModes:
         loop.call_soon_threadsafe(block_loop)
         assert blocker_started.wait(timeout=5)
 
+        started_runs: list[str] = []
+
+        def tracked_run():
+            started_runs.append('started')
+            return build_agent(act).run('go')
+
         with pytest.raises(_bridge.AgentLoopGone, match='did not start the scheduled run'):
-            run_durable(lambda: build_agent(act).run('go'), context=FakeDurableContext())
+            run_durable(tracked_run, context=FakeDurableContext())
 
         blocking.set()
         loop_thread.join(timeout=5)
         assert loop.is_closed()
         assert not loop_thread.is_alive()
+        assert started_runs == []
 
     @pytest.mark.filterwarnings('ignore::pytest.PytestUnraisableExceptionWarning')
     def test_an_unwind_that_outlives_the_cancel_timeout_closes_the_retired_loop(

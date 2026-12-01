@@ -826,9 +826,12 @@ def _run_durable_on_agent_loop(
     run_context = contextvars.copy_context()
     tasks: list[asyncio.Task[None]] = []
     started = threading.Event()
+    abandoned = threading.Event()
 
     def schedule_run() -> None:
         try:
+            if abandoned.is_set():
+                return
             tasks.append(
                 run_context.run(lambda: loop.create_task(_finish(bridge, functools.partial(_replay_scoped, agent_run))))
             )
@@ -843,6 +846,7 @@ def _run_durable_on_agent_loop(
     try:
         loop.call_soon_threadsafe(schedule_run)
         if not started.wait(timeout=_LOOP_START_TIMEOUT_SECONDS):
+            abandoned.set()
             _agent_loop.retire(loop, None)
             raise AgentLoopGone(
                 f'The {ENGINE_NAME} agent event loop did not start the scheduled run within '
