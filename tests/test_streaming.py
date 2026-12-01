@@ -7381,10 +7381,11 @@ async def test_get_output_cancelled_while_draining_is_refused():
 
     async with agent.run_stream('q') as streamed:
         assert await anext(streamed.stream_text(delta=True, debounce_by=None)) == 'hello '
-        assert model.stream is not None
+        stream = model.stream
+        assert stream is not None
 
         async def cancel_when_blocked() -> None:
-            await model.stream.blocked.wait()
+            await stream.blocked.wait()
             await streamed.cancel()
 
         async with anyio.create_task_group() as tg:
