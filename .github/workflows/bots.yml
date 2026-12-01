@@ -42,9 +42,10 @@ jobs:
             .github/scripts/publish_pr_review_checks.py
             .github/scripts/pr_gates.py
             .github/scripts/check_api_compatibility.py
+            .github/scripts/requirements.txt
           sparse-checkout-cone-mode: false
       - name: Install pinned script dependencies
-        run: python3 -m pip install --quiet 'pydantic==2.13.4'
+        run: python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt
       - name: Check the author and the `trusted:ci-run` labeler
         id: trust
         run: python3 .github/scripts/publish_pr_review_checks.py trusted
@@ -225,7 +226,7 @@ jobs:
         if: steps.check-label.outputs.has_label == 'false'
         id: classify
         continue-on-error: true
-        uses: anthropics/claude-code-action@4fa93a88de49bbef68b10eb15aabedf28ca0e1ed # v1.0.271
+        uses: anthropics/claude-code-action@acfe7992852970efb4fee683d63d628e3e52df67 # v1.0.286
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
@@ -326,9 +327,8 @@ jobs:
           python3 .github/scripts/category_classify_opencode.py
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          # Serve the classification on both Coding Plan accounts when OpenCode Go refuses it before its first step.
+          # Serve the classification on the Coding Plan when OpenCode Go refuses it before its first step.
           ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
-          ZAI_BACKUP_API_KEY: ${{ secrets.ZAI_BACKUP_API_KEY }}
           # A write-only ingest token for OpenCode's own telemetry; OpenCode has no tool that reads its environment.
           LOGFIRE_TOKEN: ${{ secrets.LOGFIRE_TOKEN }}
           LOGFIRE_URL: ${{ vars.LOGFIRE_URL }}
@@ -653,7 +653,7 @@ jobs:
       # The next step fails the job unless the execution file is a subscription-limit rejection.
       - id: review
         continue-on-error: true
-        uses: anthropics/claude-code-action@4fa93a88de49bbef68b10eb15aabedf28ca0e1ed # v1.0.271
+        uses: anthropics/claude-code-action@acfe7992852970efb4fee683d63d628e3e52df67 # v1.0.286
         env:
           # Native tracing exports from Claude itself, retaining subprocess credential scrubbing.
           # https://code.claude.com/docs/en/monitoring-usage#traces-beta
@@ -872,9 +872,8 @@ jobs:
           python3 .github/scripts/douwebot_opencode_run.py
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          # Serve the review on both Coding Plan accounts when OpenCode Go refuses it before its first step.
+          # Serve the review on the Coding Plan when OpenCode Go refuses it before its first step.
           ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
-          ZAI_BACKUP_API_KEY: ${{ secrets.ZAI_BACKUP_API_KEY }}
           # A write-only ingest token for OpenCode's own telemetry; OpenCode has no tool that reads its environment.
           LOGFIRE_TOKEN: ${{ secrets.LOGFIRE_TOKEN }}
           LOGFIRE_URL: ${{ vars.LOGFIRE_URL }}
@@ -912,7 +911,8 @@ jobs:
         run: |
           set -euo pipefail
           gh api -H 'Accept: application/vnd.github.raw+json' "repos/${GITHUB_REPOSITORY}/contents/.github/scripts/publish_douwebot_review.py?ref=${TRUSTED_REF}" > "$RUNNER_TEMP/publish_douwebot_review.py"
-          python3 -m pip install --quiet 'pydantic==2.13.4'
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/${GITHUB_REPOSITORY}/contents/.github/scripts/requirements.txt?ref=${TRUSTED_REF}" > "$RUNNER_TEMP/requirements.txt"
+          python3 -m pip install --quiet --require-hashes --no-deps -r "$RUNNER_TEMP/requirements.txt"
           python3 "$RUNNER_TEMP/publish_douwebot_review.py"
 
       - name: Remove douwebot label
