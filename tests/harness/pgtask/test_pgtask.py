@@ -49,6 +49,7 @@ from tests.durable_exec.counting_mcp import counting_mcp_server
 from tests.harness._rate_limited_model import rate_limited_once
 
 from ...conftest import try_import
+from .._background_job import BackgroundJobModel
 from ._task import PGTaskDatabase, checkpoints, run_in_task
 
 with try_import() as code_mode_available:
@@ -438,6 +439,51 @@ class TestReplay:
         assert primary['calls'] == cheap['calls'] == 1
         assert list(await checkpoints(pgtask_db, task_id)) == [('a__model.request', 0), ('a__model.request.cheap', 0)]
 
+    async def test_diverged_replay_serves_another_calls_result(self, pgtask_db: PGTaskDatabase) -> None:
+        # The retry selects a model whose steps are not checkpointed, as after a deploy that changed it, and
+        # that model calls the tool with its arguments in the opposite order. A tool step is looked up by
+        # name and occurrence alone, so each call is served the other call's checkpoint.
+        lookups = {'calls': 0}
+        toolset = FunctionToolset[object](id='tools')
+
+        @toolset.tool_plain
+        def lookup(key: str) -> str:
+            lookups['calls'] += 1
+            return key.upper()
+
+        a = ToolCallPart('lookup', {'key': 'a'}, 'lookup_a')
+        b = ToolCallPart('lookup', {'key': 'b'}, 'lookup_b')
+        agent = Agent(
+            _tool_calling_model(a, b),
+            name='diverge',
+            toolsets=[toolset],
+            capabilities=[PGTaskDurability(models={'v2': _tool_calling_model(b, a)})],
+        )
+        returned: list[dict[str, object]] = []
+
+        async def body(attempt: int) -> None:
+            result = await agent.run('go', model='v2' if attempt == 2 else None)
+            returned.append(
+                {
+                    p.tool_call_id: p.content
+                    for m in result.all_messages()
+                    for p in m.parts
+                    if isinstance(p, ToolReturnPart)
+                }
+            )
+
+        await run_in_task(pgtask_db, body, attempts=2)
+
+        first_returns, replayed_returns = returned
+        assert first_returns == {'lookup_a': 'A', 'lookup_b': 'B'}
+        # Pins today's wrong behavior: https://github.com/pydantic/pydantic-ai/issues/14502. Once it's fixed, this
+        # run should either fail or return each call's own result; update this test to match.
+        assert replayed_returns == {'lookup_a': 'B', 'lookup_b': 'A'}, (
+            'pgtask no longer serves a diverged replay the checkpoint of another call; '
+            'see https://github.com/pydantic/pydantic-ai/issues/14502 and update this test to match the fix'
+        )
+        assert lookups['calls'] == 2
+
     async def test_string_default_model_gets_unsuffixed_step_name(self, pgtask_db: PGTaskDatabase) -> None:
         agent = Agent('test', name='strdef', capabilities=[PGTaskDurability()])
 
@@ -525,6 +571,17 @@ class TestRuntimeToolsets:
 
         await run_in_task(pgtask_db, body)
         assert calls == {'calls': 0}
+
+    async def test_realtime_session_rejected(self, pgtask_db: PGTaskDatabase) -> None:
+        # Refused before the realtime model is resolved, so the provider is never contacted.
+        agent: Agent[object, str] = Agent(_make_model(), name='a', capabilities=[PGTaskDurability()])
+
+        async def body(attempt: int) -> None:
+            with pytest.raises(UserError, match='Realtime sessions cannot run in pgtask task code'):
+                async with agent.realtime('openai:gpt-realtime').session():
+                    pass  # pragma: no cover
+
+        await run_in_task(pgtask_db, body)
 
     async def test_override_toolsets_rejected(self, pgtask_db: PGTaskDatabase) -> None:
         calls = {'calls': 0}
@@ -1001,6 +1058,34 @@ class TestCodeMode:
 
         await run_in_task(pgtask_db, body, attempts=2)
         assert calls['calls'] == 1
+
+
+class TestDurableSleep:
+    async def test_wait_suspends_the_task_and_recovery_does_not_wait_again(self, pgtask_db: PGTaskDatabase) -> None:
+        """Each wait between polls of a background job is a pgtask sleep, which suspends the task and keeps the job.
+
+        The worker runs the task again once the wake time has passed: the run replays the requests from their
+        checkpoints, passes the recorded sleeps straight away, and continues the same job, until it's ready.
+        """
+        model = BackgroundJobModel(delay=0.05, checks=2)
+        agent = Agent(model, name='a', capabilities=[PGTaskDurability()])
+        outputs: list[str] = []
+
+        async def body(attempt: int) -> None:
+            outputs.append((await agent.run('go')).output)
+
+        # The first two runs suspend at a sleep, so only the third one finishes.
+        task_id = await run_in_task(pgtask_db, body, attempts=3)
+
+        assert outputs == ['ready']
+        assert (model.requests, model.cancelled) == (3, [])
+        assert list(await checkpoints(pgtask_db, task_id)) == [
+            ('a__model.request', 0),
+            ('a__sleep', 0),
+            ('a__model.request', 1),
+            ('a__sleep', 1),
+            ('a__model.request', 2),
+        ]
 
 
 class TestRetryAfter:

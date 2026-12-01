@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any, ClassVar, Literal
 from weakref import WeakKeyDictionary
 
-from absurd_sdk import AsyncTaskContext
+from absurd_sdk import AsyncTaskContext, SuspendTask
 
 from pydantic_ai.agent import EventStreamHandler, ParallelExecutionMode
 from pydantic_ai.capabilities import WrapRunHandler
@@ -46,8 +46,9 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
     """Capability that makes an agent durable by checkpointing its I/O into Absurd steps.
 
     Run the agent inside an async Absurd task handler: every model request, MCP call, and function
-    tool call becomes a step, so a retried task resumes from the last completed step. Outside a task
-    the capability is transparent.
+    tool call becomes a step, so a retried task resumes from the last completed step. The waits
+    between polls of a background response or a `BatchModelRequests` batch are Absurd sleeps, which
+    suspend the task until they're over. Outside a task the capability is transparent.
 
     Example:
         ```python {test="skip"}
@@ -75,6 +76,7 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
         wrapped_toolset_kinds=frozenset({'function', 'mcp'}),
         toolset_lifecycles={'function': 'enter-never', 'mcp': 'enter-never'},
         unsupported_runtime_toolset_kinds=frozenset({'function', 'mcp', 'dynamic'}),
+        control_flow_error_types=(SuspendTask,),
         # A retried run re-runs the task handler, which finds each step's checkpoint by name and occurrence count.
         replays_orchestrator_code=True,
     )
@@ -109,6 +111,13 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
     @property
     def in_durable_context(self) -> bool:
         return current_async_task_context() is not None
+
+    async def durable_sleep(self, seconds: float) -> None:
+        """Wait with an Absurd sleep, which suspends the task until it's over, so no worker holds it meanwhile."""
+        task_ctx = current_async_task_context()
+        # Only called in the durable context, which guarantees a task.
+        assert task_ctx is not None
+        await task_ctx.sleep_for(f'{self.name}__sleep', max(seconds, 0))
 
     def get_default_run_id(self) -> str | None:
         task = current_async_task_context()
