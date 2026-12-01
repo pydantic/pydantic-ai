@@ -65,7 +65,8 @@ Fired timers are delivered as [ScheduleFiredPart][pydantic_ai_harness.scheduler.
 
 ## Limits, telemetry, and scope
 
-- `max_timers` (default `10`), `min_delay_seconds` (default `1.0`), and `max_delay_seconds` (default `86400.0`) bound what the model can schedule.
+- `max_timers` (default `10`), `max_recurring_fires` (default `10`, or `None` for uncapped), `min_delay_seconds` (default `1.0`), and `max_delay_seconds` (default `86400.0`) bound what the model can schedule.
+- Undelivered wake-ups for the same timer coalesce in the pending queue so an inactive conversation cannot accumulate an unbounded backlog.
 - `clock` and `sleep` can be injected on `Scheduler` or `ScheduledTimers` for deterministic testing without real waits.
 - `Scheduler` adds no extra OpenTelemetry spans: core's instrumentation already spans every tool call (`schedule_timer`, `list_timers`, `cancel_timer`) and every model request, and delivery is observable via [EnqueuedMessagesEvent][pydantic_ai.messages.EnqueuedMessagesEvent].
 - `Scheduler` does not support durable execution because in-process timers are not recorded across replay or process boundaries. Combining it with any [durable execution](../durable_execution/overview.md) capability raises [UserError][pydantic_ai.exceptions.UserError] at agent construction.

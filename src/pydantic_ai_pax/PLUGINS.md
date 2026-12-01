@@ -487,7 +487,7 @@ The default-enabled `scheduler` plugin (`pydantic_ai_pax.builtin_plugins.schedul
 timers survive between turns, the status row shows the pending timer count, `/timers [cancel <id|all>]`
 inspects or cancels them, and firing while idle calls `host.wake()` to start an automated turn with no
 synthetic user prompt. In headless `-p` runs (`host.can_wake` is `False`), the single run waits for
-pending timers instead. Settings: `max_timers` (default `10`), `min_delay_seconds` (default `1.0`),
+pending timers instead. Settings: `max_timers` (default `10`), `max_recurring_fires` (default `10`), `min_delay_seconds` (default `1.0`),
 and `max_delay_seconds` (default `86400.0`).
 
 ## Desktop notifications

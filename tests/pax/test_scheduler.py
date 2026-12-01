@@ -269,3 +269,41 @@ async def test_session_runtime_wakes_idle_session_for_scheduled_timer(tmp_path: 
     ]
     assert len(received_wakeups) == 1
     assert received_wakeups[0].content == 'Check status'
+
+
+@pytest.mark.anyio
+async def test_user_prompt_clears_stale_wake_request(tmp_path: Path) -> None:
+    calls = 0
+
+    async def respond(messages: list[Any], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        return ModelResponse(parts=[TextPart(f'reply-{calls}')])
+
+    agent = Agent(_streaming_model(respond))
+    store = SettingsStore(tmp_path / 'settings.db')
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=Settings(model=None),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        signals=False,
+    )
+    shell.shown_in(None)
+    await shell.loader.load_all()
+
+    # Queue both a wake and a user prompt: the user prompt runs first and clears the stale wake flag,
+    # so the subsequent PromptWakeup does not start an unsolicited second turn.
+    assert shell.wake() is True
+    shell.send_input('user message')
+    shell.send_input('/exit')
+    reason = await shell.loop()
+    await shell.close(reason)
+    assert reason == 'exit'
+    assert calls == 1

@@ -253,6 +253,7 @@ async def test_tool_validation_and_formatting() -> None:
         ('schedule_timer', {'prompt': 'too short', 'delay_seconds': 0.5}),
         ('schedule_timer', {'prompt': 'too long', 'delay_seconds': 100_000}),
         ('schedule_timer', {'prompt': 'bad fires', 'interval_seconds': 10, 'max_fires': 0}),
+        ('schedule_timer', {'prompt': 'too many fires', 'interval_seconds': 10, 'max_fires': 11}),
         ('schedule_timer', {'prompt': 'one-shot fires', 'delay_seconds': 10, 'max_fires': 2}),
         ('schedule_timer', {'prompt': 'one-shot hour', 'delay_seconds': 3665}),
         (
@@ -354,21 +355,51 @@ async def test_multi_turn_external_timers_wake_between_turns() -> None:
 @pytest.mark.anyio
 async def test_unacknowledged_wakeup_preserved_on_failed_run() -> None:
     clock = FakeClock()
-    timers = ScheduledTimers(clock=clock, sleep=clock.sleep)
+    woken: list[str | None] = []
+    timers = ScheduledTimers(clock=clock, sleep=clock.sleep, on_wakeup=woken.append)
 
     async with timers.opened():
         timers.schedule(prompt='Important check', delay_seconds=10, conversation_id='c1')
         await clock.advance(10)
         assert timers.waiting(conversation_id='c1')
+        assert woken == ['c1']
 
         # Simulate a receiver that enqueues, then exits without acknowledging (e.g. cancelled run).
         with timers.receiving(conversation_id='c1', enqueue=lambda _part: 'enq-1'):
             assert not timers.waiting(conversation_id='c1')
         assert timers.waiting(conversation_id='c1')
+        assert woken == ['c1', 'c1']
 
         # Simulate a closed receiver returning None: stays pending.
         with timers.receiving(conversation_id='c1', enqueue=lambda _part: None):
             assert timers.waiting(conversation_id='c1')
+
+
+@pytest.mark.anyio
+async def test_pending_wakeups_coalesce_per_timer() -> None:
+    clock = FakeClock()
+    timers = ScheduledTimers(clock=clock, sleep=clock.sleep)
+
+    async with timers.opened():
+        t1 = timers.schedule(prompt='Poll A', delay_seconds=10, interval_seconds=10, max_fires=3, conversation_id='c1')
+        t2 = timers.schedule(prompt='Poll B', delay_seconds=15, conversation_id='c1')
+        await clock.advance(10)
+        await clock.advance(5)
+        await clock.advance(5)
+        await clock.advance(10)
+
+        delivered: list[ScheduleFiredPart] = []
+
+        def enqueue(part: ScheduleFiredPart) -> str:
+            delivered.append(part)
+            return f'enq-{len(delivered)}'
+
+        with timers.receiving(conversation_id='c1', enqueue=enqueue):
+            for idx in range(1, len(delivered) + 1):
+                timers.acknowledge(f'enq-{idx}')
+
+        # t1 fired 3 times while idle, coalesced to its latest fire (fire_count=3); t2 kept alongside it.
+        assert [(p.timer_id, p.fire_count) for p in delivered] == [(t1.id, 3), (t2.id, 1)]
 
 
 @pytest.mark.anyio
@@ -462,6 +493,8 @@ async def test_scheduler_opens_unopened_external_timers_and_isolates_cancel() ->
 def test_constructor_validation_combine_and_durability() -> None:
     with pytest.raises(UserError, match='max_timers'):
         Scheduler(max_timers=0)
+    with pytest.raises(UserError, match='max_recurring_fires'):
+        Scheduler(max_recurring_fires=0)
     with pytest.raises(UserError, match='min_delay_seconds'):
         Scheduler(min_delay_seconds=-1)
     with pytest.raises(UserError, match='max_delay_seconds'):

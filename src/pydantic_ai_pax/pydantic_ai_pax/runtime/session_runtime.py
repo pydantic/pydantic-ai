@@ -1752,6 +1752,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     async def _turn(self, text: str | None, images: Sequence[BinaryContent] = ()) -> bool:
         """Run a turn on `text` and its resolved `images`, or an automated one, as a task's report, on `None`."""
+        # Any pending plugin wake-up is drained by this turn's capabilities; clear the flag so a queued
+        # user prompt cannot leave a stale wake behind to trigger a second unsolicited automated turn.
+        self._wake_requested = False
         automated = text is None
         start = TurnStart(text=text or '')
         ended: TurnEnd | None = None

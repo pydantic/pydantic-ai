@@ -36,6 +36,9 @@ class SchedulerSettings(BaseModel):
 
     model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
     max_timers: int = Field(default=10, ge=1, description='Maximum number of pending timers per conversation.')
+    max_recurring_fires: int = Field(
+        default=10, ge=1, description='Default and maximum repetition cap for recurring timers.'
+    )
     min_delay_seconds: float = Field(default=1.0, ge=0.0, description='Minimum delay or repeat interval in seconds.')
     max_delay_seconds: float = Field(
         default=86_400.0, gt=0.0, description='Maximum delay or repeat interval in seconds.'
@@ -139,6 +142,7 @@ class SchedulerPlugin(Plugin[SchedulerSettings, DepsT]):
             keep_run_alive=not self.host.can_wake,
             priority='asap' if self.timers.waiting(conversation_id=conversation_id) else 'when_idle',
             max_timers=self.settings.max_timers,
+            max_recurring_fires=self.settings.max_recurring_fires,
             min_delay_seconds=self.settings.min_delay_seconds,
             max_delay_seconds=self.settings.max_delay_seconds,
         )

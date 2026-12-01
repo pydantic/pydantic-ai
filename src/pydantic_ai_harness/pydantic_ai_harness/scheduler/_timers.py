@@ -144,7 +144,9 @@ class ScheduledTimers:
             ]
             for enqueue_id, part in remaining:
                 self._in_flight.pop(enqueue_id, None)
-                self._pending.setdefault(conversation_id, []).append(part)
+                self._append_pending(conversation_id, part)
+            if remaining and self.on_wakeup is not None:
+                self.on_wakeup(conversation_id)
 
     def acknowledge(self, enqueue_id: str) -> None:
         """Mark a delivered wake-up part as received by the run."""
@@ -281,7 +283,7 @@ class ScheduledTimers:
             self._notify_waiters(conversation_id)
             return
         if receiver is None:
-            self._pending.setdefault(conversation_id, []).append(part)
+            self._append_pending(conversation_id, part)
         self._notify_waiters(conversation_id)
         if self.on_wakeup is not None:
             self.on_wakeup(conversation_id)
@@ -291,8 +293,17 @@ class ScheduledTimers:
         if enqueue_id is not None:
             self._in_flight[enqueue_id] = (conversation_id, part)
             return True
-        self._pending.setdefault(conversation_id, []).append(part)
+        self._append_pending(conversation_id, part)
         return False
+
+    def _append_pending(self, conversation_id: str | None, part: ScheduleFiredPart) -> None:
+        """Append `part` to the pending queue, replacing any earlier undelivered wake-up for the same timer."""
+        pending = self._pending.setdefault(conversation_id, [])
+        for idx, existing in enumerate(pending):
+            if existing.timer_id == part.timer_id:
+                pending[idx] = part
+                return
+        pending.append(part)
 
     def _notify_waiters(self, conversation_id: str | None) -> None:
         for event in list(self._waiters.get(conversation_id, ())):

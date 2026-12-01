@@ -90,6 +90,8 @@ class Scheduler(AbstractCapability[AgentDepsT]):
     """Queue priority for wake-ups delivered during a run (`'asap'` for automated wake-up turns)."""
     max_timers: int = 10
     """Maximum number of concurrent pending timers per conversation."""
+    max_recurring_fires: int | None = 10
+    """Default and maximum repetition cap for recurring timers, or `None` for unlimited."""
     min_delay_seconds: float = 1.0
     """Minimum allowed delay or repeat interval, in seconds."""
     max_delay_seconds: float = 86_400.0
@@ -105,6 +107,8 @@ class Scheduler(AbstractCapability[AgentDepsT]):
     def __post_init__(self) -> None:
         if self.max_timers < 1:
             raise UserError('`Scheduler.max_timers` must be at least 1.')
+        if self.max_recurring_fires is not None and self.max_recurring_fires < 1:
+            raise UserError('`Scheduler.max_recurring_fires` must be at least 1 or `None`.')
         if not math.isfinite(self.min_delay_seconds) or self.min_delay_seconds < 0:
             raise UserError('`Scheduler.min_delay_seconds` must be finite and non-negative.')
         if not math.isfinite(self.max_delay_seconds) or self.max_delay_seconds < self.min_delay_seconds:
@@ -246,12 +250,7 @@ class _SchedulerToolset(FunctionToolset[AgentDepsT]):
         initial_delay = interval_seconds if delay_seconds is None else delay_seconds
         assert initial_delay is not None
         self._validate_duration('delay_seconds', initial_delay)
-        if max_fires is not None:
-            if max_fires < 1:
-                raise ModelRetry('`max_fires` must be at least 1.')
-            if interval_seconds is None and max_fires != 1:
-                raise ModelRetry('`max_fires` only applies to recurring timers with `interval_seconds`.')
-
+        effective_max_fires = self._resolve_max_fires(interval_seconds=interval_seconds, max_fires=max_fires)
         timers = self._get_timers()
         existing = timers.list_timers(conversation_id=cap.conversation_id)
         if len(existing) >= cap.max_timers:
@@ -262,10 +261,24 @@ class _SchedulerToolset(FunctionToolset[AgentDepsT]):
             prompt=cleaned,
             delay_seconds=initial_delay,
             interval_seconds=interval_seconds,
-            max_fires=max_fires if interval_seconds is not None else 1,
+            max_fires=effective_max_fires,
             conversation_id=cap.conversation_id,
         )
         return _format_scheduled(record)
+
+    def _resolve_max_fires(self, *, interval_seconds: float | None, max_fires: int | None) -> int | None:
+        cap = self.capability
+        if max_fires is not None and max_fires < 1:
+            raise ModelRetry('`max_fires` must be at least 1.')
+        if interval_seconds is None:
+            if max_fires is not None and max_fires != 1:
+                raise ModelRetry('`max_fires` only applies to recurring timers with `interval_seconds`.')
+            return 1
+        if max_fires is None:
+            return cap.max_recurring_fires
+        if cap.max_recurring_fires is not None and max_fires > cap.max_recurring_fires:
+            raise ModelRetry(f'`max_fires` must be at most {cap.max_recurring_fires}.')
+        return max_fires
 
     async def list_timers(self) -> str:
         """List your pending scheduled timers with their ids, remaining time, and prompts."""
