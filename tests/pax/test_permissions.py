@@ -538,3 +538,12 @@ async def test_the_terminal_says_when_the_untrusted_folder_made_the_session_read
     output = io.StringIO()
     say_read_only(shell, console=Console(file=output, force_terminal=False, width=200))
     assert ('Permissions are read-only here, as this folder is untrusted' in output.getvalue()) is not trusted
+
+
+@pytest.mark.parametrize(('trusted', 'shown'), [(False, 'read-only'), (True, 'full')])
+async def test_the_value_plugins_read_for_the_web_chip_is_the_effective_mode(
+    tmp_path: Path, trusted: bool, shown: str
+) -> None:
+    shell, _ = runtime(tmp_path, removing_agent(tmp_path, []), trusted=trusted)
+    assert shell.live_session.setting('run.permissions') == shown
+    assert shell.live_session.setting('run.code_mode') is False

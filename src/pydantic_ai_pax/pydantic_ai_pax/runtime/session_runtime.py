@@ -628,7 +628,11 @@ def create_shell(
         send_input=lambda text, images: shell.send_input(text, images=images),
         interrupt=lambda: shell.interrupts.cancel(exit_on_repeat=False),
         sessions=sessions,
-        setting=context.setting,
+        setting=lambda key: (
+            effective_permissions(context.settings, context.store, session.trust)
+            if key == PERMISSIONS
+            else context.setting(key)
+        ),
         tasks=lambda: shell.tasks if shell.session.delegations is not None else None,
         workspace=lambda: Path(session.workspace),
         running=lambda: shell.turning,
