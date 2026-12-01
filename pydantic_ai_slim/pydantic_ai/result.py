@@ -464,7 +464,11 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                     else:
                         # The model stream was replaced mid-stream (see `_abandon_model_stream`), voiding its text.
                         parts = self.response.parts
-                        yield ''.join(part.content for part in parts if isinstance(part, _messages.TextPart))
+                        yield ''.join(
+                            part.content
+                            for part in parts
+                            if isinstance(part, (_messages.TextPart, _messages.SpeechPart))
+                        )
 
     async def _stream_text_deltas_ungrouped(self) -> AsyncIterator[tuple[str, int]]:
         """A "merged" iterator of the text already retrieved and the text received while streaming.
@@ -476,21 +480,21 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         # so we retain it here for now to make possible future refactors simpler
         msg = self.response
         for i, part in enumerate(msg.parts):
-            if isinstance(part, _messages.TextPart) and part.content:
+            if isinstance(part, (_messages.TextPart, _messages.SpeechPart)) and part.content:
                 yield part.content, i
 
         last_text_index: int | None = None
         async for event in self:
             if (
                 isinstance(event, _messages.PartStartEvent)
-                and isinstance(event.part, _messages.TextPart)
+                and isinstance(event.part, (_messages.TextPart, _messages.SpeechPart))
                 and event.part.content
             ):
                 last_text_index = event.index
                 yield event.part.content, event.index
             elif (
                 isinstance(event, _messages.PartDeltaEvent)
-                and isinstance(event.delta, _messages.TextPartDelta)
+                and isinstance(event.delta, (_messages.TextPartDelta, _messages.SpeechPartDelta))
                 and event.delta.content_delta
             ):
                 last_text_index = event.index
@@ -1457,7 +1461,7 @@ def _output_text(message: _messages.ModelResponse) -> str:
     text = ''
     text_before_native_tool_call = ''
     for part in message.parts:
-        if isinstance(part, _messages.TextPart):
+        if isinstance(part, (_messages.TextPart, _messages.SpeechPart)):
             text += part.content
         elif isinstance(part, _messages.NativeToolCallPart):
             # Text parts before a built-in tool call are essentially thoughts,
