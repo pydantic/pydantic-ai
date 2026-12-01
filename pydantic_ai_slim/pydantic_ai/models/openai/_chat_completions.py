@@ -98,6 +98,22 @@ class _ChatCompletionMessage(chat.ChatCompletionMessage):
     def _join_content_parts(cls, value: object) -> object:
         return split_content_parts(value)[0]
 
+    @field_validator('tool_calls', mode='before')
+    @classmethod
+    def _default_tool_call_type(cls, value: object) -> object:
+        """OpenAI-compatible providers can leave out a tool call's required `type`, which can only be `'function'`.
+
+        The SDK doesn't validate the response, so the `model_dump` that feeds this reads the missing `type` as `None`.
+        """
+        if not isinstance(value, list):
+            return value
+        return [
+            {**tool_call, 'type': 'function'}
+            if isinstance(tool_call, dict) and tool_call.get('type') is None
+            else tool_call
+            for tool_call in cast(list[object], value)
+        ]
+
 
 class _ChatCompletionChoice(chat_completion.Choice):
     finish_reason: Annotated[str, Field(min_length=1)]  # type: ignore[reportIncompatibleVariableOverride]
