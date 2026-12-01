@@ -219,7 +219,7 @@ Tool arguments (scripted tests need them; `expected_hash` exists only with `cont
 `find_files(pattern, path='.')`, `create_directory(path)`, `file_info(path)`; `list_files` and `grep`
 as under Coder.
 
-`read_file` returns `[header, BinaryContent]` up to 5 MB for an image (PNG, JPEG, GIF, WebP), PDF or
+`read_file` returns `[header, BinaryContent]` up to `max_media_bytes` (5 MB by default) for an image (PNG, JPEG, GIF, WebP), PDF or
 video (MP4, QuickTime, WebM, FLV, MPEG, WMV, 3GP), detected from its leading bytes, not its extension. A
 model whose profile says it can't take that kind of file gets a note in its place, or a description when
 `FileUnderstanding` is on the agent. Office documents, audio and Matroska stay described, since some
@@ -241,7 +241,7 @@ of it, so `FileSystem(root_dir='data')` under `LocalWorkspace('.')` raises `User
 `denied_patterns` / `read_only_patterns` (`fnmatch`: `*` spans `/`; a directory pattern covers
 descendants; denied and read-only patterns ignore case), `read_only=False` (`True` registers only read tools), `content_hashes=True`
 (`expected_hash` concurrency check), `max_read_lines=2000` (also caps a model's `limit`), `max_read_chars=50_000`, `max_*_results=1000`,
-`max_image_side=None` (keyword-only).
+`max_image_side=None` and `max_media_bytes=5_000_000` (keyword-only).
 
 - Passing `read_only_patterns` **replaces** the defaults (`**/.git`, `**/.env`, `**/.env.*`, `*.pem`,
   `*.key`, `**/secrets*`, `**/.pydantic-ai-harness/**`).

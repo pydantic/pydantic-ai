@@ -83,7 +83,7 @@ where it can't run commands, they walk its files instead, as `find_files` and
 
 | Tool | Purpose |
 |---|---|
-| `read_file` | Read a text file with line numbers and a content hash. An image (PNG, JPEG, GIF, WebP), PDF or video (MP4, QuickTime, WebM, FLV, MPEG, WMV, 3GP) up to 5 MB is returned as the file itself, so a model that takes that kind of file sees it, and a model that doesn't gets a note in its place. With `max_image_side` set (`Coder` sets 1024), a larger image is downscaled to fit first. Other binary files are described by size, media type and their first 64 bytes in hex. Supports `offset`/`limit` paging, where `offset` is the 1-indexed line to start from, at most `max_read_lines` lines per call; with `max_read_chars`, the whole result (header and hint included) fits the cap unless the cap is smaller than the header and hint themselves, the window ends on the last complete line that fits, and the continuation hint names the first line not shown. A file over 64 MiB is described by its size, not read. |
+| `read_file` | Read a text file with line numbers and a content hash. An image (PNG, JPEG, GIF, WebP), PDF or video (MP4, QuickTime, WebM, FLV, MPEG, WMV, 3GP) up to 5 MB (`max_media_bytes`) is returned as the file itself, so a model that takes that kind of file sees it, and a model that doesn't gets a note in its place. With `max_image_side` set (`Coder` sets 1024), a larger image is downscaled to fit first. Other binary files are described by size, media type and their first 64 bytes in hex. Supports `offset`/`limit` paging, where `offset` is the 1-indexed line to start from, at most `max_read_lines` lines per call; with `max_read_chars`, the whole result (header and hint included) fits the cap unless the cap is smaller than the header and hint themselves, the window ends on the last complete line that fits, and the continuation hint names the first line not shown. A file over 64 MiB is described by its size, not read. |
 | `write_file` | Create or overwrite a file. Optional `expected_hash` rejects stale writes (optimistic concurrency). |
 | `edit_file` | Exact-string replacement: one `old_text`/`new_text` pair, or a `replacements` batch applied in order. Each `old_text` must match exactly once; a batch is checked in memory and written only if every replacement matches. Optional `expected_hash`. |
 | `list_directory` | List a directory's entries with type indicators and sizes. |
@@ -395,8 +395,10 @@ applies the same rule to absolute symlink targets.
   image over 25 megapixels (for a baseline JPEG, at the 1/2 to 1/8 scale it
   decodes at) is described instead of decoded. Downscaling needs Pillow, which
   the `coder` extra installs; setting `max_image_side` without it raises an
-  `ImportError`. A file still over 5 MB after that, the strictest mainstream
-  per-image limit, is described instead, as is any other binary file.
+  `ImportError`. A file still over `max_media_bytes` after that (5 MB by default,
+  the strictest mainstream per-image limit) is described instead, as is any
+  other binary file. Raise it for a model that takes larger files, such as long
+  videos; a file over the 64 MiB `read_file` reads at most stays described.
 - **Optimistic concurrency.** `write_file`/`edit_file` accept an
   `expected_hash` so an agent operating on a stale read is told to re-read
   rather than overwriting newer content.
@@ -515,6 +517,7 @@ FileSystem(
     max_read_lines=2000,           # most lines one read_file returns, and its default limit
     max_read_chars=50_000,         # cap on a whole read_file result, ending on a complete line
     max_image_side=None,           # downscale images read_file returns to this longest side (needs Pillow; Coder sets 1024)
+    max_media_bytes=5_000_000,     # largest image, PDF or video read_file returns as the file itself
     max_list_results=1000,         # cap for list_directory
     max_search_results=1000,       # cap for search_files and grep
     max_find_results=1000,         # cap for find_files and list_files
