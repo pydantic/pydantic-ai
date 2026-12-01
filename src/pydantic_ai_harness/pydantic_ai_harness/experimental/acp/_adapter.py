@@ -14,7 +14,7 @@ import contextlib
 import json
 import logging
 import re
-from collections.abc import AsyncIterable, Callable, Hashable, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Hashable, Sequence
 from dataclasses import dataclass, field
 from inspect import isawaitable
 from typing import Generic, Literal, cast
@@ -263,7 +263,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         model_resolver: Callable[[str], Model | str] | None = None,
         usage_limits: UsageLimits | None = None,
         commands: Sequence[ACPCommand] = (),
-        usage_update: Callable[[str, RunUsage], schema.UsageUpdate | None] | None = None,
+        usage_update: Callable[[str, RunUsage], schema.UsageUpdate | None | Awaitable[schema.UsageUpdate | None]]
+        | None = None,
     ) -> None:
         """Build the adapter.
 
@@ -320,9 +321,13 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 By default, no request limit is applied. Pass `UsageLimits` to bound requests,
                 tokens, tool calls, or cost.
             commands: Optional slash commands advertised via `availableCommandsUpdate` after session
-                setup and dispatched directly when a prompt matches `/NAME ...`.
-            usage_update: Optional callback receiving `(session_id, usage)` after each completed turn
-                and returning a `schema.UsageUpdate` to send to the client, or `None` to skip.
+                setup and dispatched directly when a prompt matches `/NAME ...`. If you serve this
+                adapter directly with `acp.run_agent(...)`, call `await adapter.close()` when the
+                connection ends so background `availableCommandsUpdate` tasks are drained
+                (`run_acp_stdio` calls it for you).
+            usage_update: Optional sync or async callback receiving `(session_id, usage)` after each
+                completed turn and returning a `schema.UsageUpdate` to send to the client, or `None`
+                to skip.
         """
         self._agent = agent
         self._deps = deps
@@ -854,7 +859,11 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         return schema.PromptResponse(stop_reason=stop_reason, usage=_to_acp_usage(usage))
 
     async def _emit_usage_update(self, conn: Client, session_id: str, usage: RunUsage) -> None:
-        if self._usage_update is not None and (update := self._usage_update(session_id, usage)) is not None:
+        if self._usage_update is None:
+            return
+        result = self._usage_update(session_id, usage)
+        update = await result if isawaitable(result) else result
+        if update is not None:
             await conn.session_update(session_id=session_id, update=update)
 
     async def _forward_events(

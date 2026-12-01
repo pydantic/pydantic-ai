@@ -194,7 +194,8 @@ def load_project_settings(workspace: Path, *, store: SettingsStore | None = None
             raise ValueError(
                 f'declare hooks with the `hooks` key, not as a plugin ({PROJECT_HOOKS} or {HOOKS_FACTORY})'
             )
-        for name in sorted(USER_ONLY_SETTINGS):
+        user_only = USER_ONLY_SETTINGS | {name for name in SETTING_KEYS if name.startswith('acp_')}
+        for name in sorted(user_only):
             if name in raw:
                 raise ValueError(f'`{name}` is user-only and cannot be set in a project file')
         overrides = {SETTING_KEYS[name]: value for name, value in raw.items() if name in SETTING_KEYS}

@@ -255,6 +255,8 @@ run_acp_stdio_sync(
 )
 ```
 
+If you construct `PydanticAIACPAgent` directly and serve it with `acp.run_agent(...)`, call `await adapter.close()` when the connection ends so background `available_commands_update` tasks for unclosed sessions are drained (`run_acp_stdio` calls it for you).
+
 ## Token usage
 
 Each completed turn reports its token counts (input/output/total, plus cached tokens) on the ACP `PromptResponse`, summed across any approval pauses. Pass `usage_update=(session_id, usage) -> schema.UsageUpdate | None` to also stream a `usage_update` session update (for example, context-window occupancy) after each completed turn. Both are UNSTABLE ACP fields, so clients that don't support them simply ignore them.

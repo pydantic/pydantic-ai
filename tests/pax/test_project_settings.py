@@ -1080,3 +1080,9 @@ def test_the_launch_banner_names_input_setup_in_its_static_hints() -> None:
         '/new starts a session; /resume restores one; /input sets up keys; /exit quits. Esc or Ctrl+C interrupts a turn.\n'
         in output.getvalue()
     )
+
+
+def test_project_file_rejects_acp_settings_as_user_only(tmp_path: Path) -> None:
+    write(tmp_path, {'acp_approval': 'full'})
+    with pytest.raises(ValueError, match=r'`acp_approval` is user-only and cannot be set in a project file'):
+        load_project_settings(tmp_path)

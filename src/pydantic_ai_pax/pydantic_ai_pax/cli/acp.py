@@ -98,21 +98,18 @@ def _validate_models(value: Sequence[str]) -> tuple[str, ...]:
 def _validate_commands(commands: Sequence[Command]) -> Commands:
     registry = Commands()
     registry.register_many(commands)
-    available = [schema.AvailableCommand(name=cmd.name, description=cmd.description) for cmd in commands]
-    schema.AvailableCommandsUpdate(session_update='available_commands_update', available_commands=available)
     return registry
 
 
 def _default_models(
-    settings: Settings, store: SettingsStore, default_model: Model | str | None
+    settings: Settings, saved_models: Sequence[str], default_model: Model | str | None
 ) -> tuple[str, ...] | Literal['all'] | None:
     if settings.acp_models == 'all':
         return 'all'
     if settings.acp_models == 'saved':
         if isinstance(default_model, Model):
             return None
-        saved = store.models()
-        ordered = (default_model, *saved) if isinstance(default_model, str) else saved
+        ordered = (default_model, *saved_models) if isinstance(default_model, str) else saved_models
         return tuple(dict.fromkeys(name for name in ordered if chain_name(name) is None)) or None
     return None
 
@@ -131,21 +128,25 @@ def _resolve_models(
     surfaces: Sequence[ACPSurface],
     *,
     settings: Settings,
-    store: SettingsStore,
+    saved_models: Sequence[str],
     default_model: Model | str | None,
     explicit_models_setting: bool,
 ) -> tuple[str, ...] | Literal['all'] | None:
     if explicit_models_setting:
-        return _default_models(settings, store, default_model)
+        return _default_models(settings, saved_models, default_model)
     raw_models = next((s.models for s in surfaces if s.models is not None), None)
-    return _validate_models(raw_models) if raw_models is not None else _default_models(settings, store, default_model)
+    return (
+        _validate_models(raw_models)
+        if raw_models is not None
+        else _default_models(settings, saved_models, default_model)
+    )
 
 
 def _compose_surface(
     surfaces: Sequence[ACPSurface],
     *,
     settings: Settings,
-    store: SettingsStore,
+    saved_models: Sequence[str],
     default_model: Model | str | None,
     explicit_models_setting: bool,
 ) -> _ComposedSurface:
@@ -162,7 +163,7 @@ def _compose_surface(
     models = _resolve_models(
         surfaces,
         settings=settings,
-        store=store,
+        saved_models=saved_models,
         default_model=default_model,
         explicit_models_setting=explicit_models_setting,
     )
@@ -182,9 +183,9 @@ def _compose_surface(
     )
 
 
-def _context_window(store: SettingsStore, model: Model | str | None) -> int | None:
+async def _context_window(store: SettingsStore, model: Model | str | None) -> int | None:
     if isinstance(model, str):
-        saved = saved_context_window(store, model)
+        saved = await to_thread.run_sync(saved_context_window, store, model)
         return saved or infer_model_profile(model).get('context_window')
     if isinstance(model, Model):
         return model.context_window
@@ -353,11 +354,12 @@ async def _open_plugin_agent(
     )
     if resolved_project.pending_notice is not None:
         print(resolved_project.pending_notice, file=sys.stderr)
-    project_overrides = {key: value for key, value in resolved_project.overrides.items() if not key.startswith('acp.')}
     effective = (
         settings
         if settings is not None
-        else await to_thread.run_sync(lambda: resolve_settings(store.overrides() | project_overrides, stored=True))
+        else await to_thread.run_sync(
+            lambda: resolve_settings(store.overrides() | resolved_project.overrides, stored=True)
+        )
     )
     console = Console(file=sys.stderr, force_terminal=False)
     builtins = STOCK_PLUGINS if effective.acp_sub_agents else DEFAULT_PLUGINS
@@ -433,11 +435,11 @@ def _build_pax_adapter(
 ) -> PaxACPAgent:
     adapter: PaxACPAgent
 
-    def _usage_update(session_id: str, usage: RunUsage) -> schema.UsageUpdate | None:
+    async def _usage_update(session_id: str, usage: RunUsage) -> schema.UsageUpdate | None:
         if composed.usage is not None:
             return composed.usage(usage)
         option = adapter.session_model_option(session_id)
-        size = _context_window(store, (option.current_value if option is not None else None) or model)
+        size = await _context_window(store, (option.current_value if option is not None else None) or model)
         if size is None or size <= 0:
             return None
         history = adapter.session_history(session_id) or ()
@@ -493,12 +495,13 @@ async def open_acp_agent(
     against the ACP schema before `initialize`. Pass `stock=True` to opt out and serve `open_stock_agent`.
     """
     explicit_models_setting = 'acp.models' in await to_thread.run_sync(store.overrides)
+    saved_models = await to_thread.run_sync(store.models)
     if stock:
         effective = settings if settings is not None else await to_thread.run_sync(store.load)
         composed = _compose_surface(
             (),
             settings=effective,
-            store=store,
+            saved_models=saved_models,
             default_model=model,
             explicit_models_setting=explicit_models_setting,
         )
@@ -534,7 +537,7 @@ async def open_acp_agent(
         composed = _compose_surface(
             plugin_surfaces,
             settings=effective,
-            store=store,
+            saved_models=saved_models,
             default_model=model,
             explicit_models_setting=explicit_models_setting,
         )
