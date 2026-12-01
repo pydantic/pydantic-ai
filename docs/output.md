@@ -251,7 +251,7 @@ Like other output functions, text output functions can optionally take [`RunCont
 
 The text is passed as a `str`. A function whose argument is a Pydantic model, dataclass or `TypedDict` instead, even one with a single `str` field, raises a [`UserError`][pydantic_ai.exceptions.UserError] when the agent is created. To turn the text into a model, take a `str` and build the model inside the function. An alias on the `str` argument must not be another argument's name: the text goes to that argument instead, and the run fails when the `str` argument has no default or is positional-only.
 
-Some models cannot write text at all, and say so through [`supports_text_output=False`][pydantic_ai.profiles.ModelProfile.supports_text_output] on their profile — [decision models](models/decision.md) such as [TypeSafe's Jev](models/typesafe.md) are. On those, any `output_type` that leaves text output available is a [`UserError`][pydantic_ai.exceptions.UserError] before a request is sent: the default `str`, a `str` among several output types, a `TextOutput` function, and [`PromptedOutput`](#prompted-output), which asks for its structured data as text. Give such a model a structured `output_type`, such as a `BaseModel` or a union of them, instead.
+Some models cannot write text at all, and say so through [`supports_text_output=False`][pydantic_ai.profiles.ModelProfile.supports_text_output] on their profile — [decision models](models/decision.md) such as [TypeSafe's Jev](models/typesafe.md) are. On those, any `output_type` that leaves text output available raises a [`ModelFeatureUnsupportedError`][pydantic_ai.exceptions.ModelFeatureUnsupportedError], which is also a [`UserError`][pydantic_ai.exceptions.UserError], before a request is sent: the default `str`, a `str` among several output types, a `TextOutput` function, and [`PromptedOutput`](#prompted-output), which asks for its structured data as text. Give such a model a structured `output_type`, such as a `BaseModel` or a union of them, instead. Or add a [`ModelFallback`](capabilities/model-fallback.md) to a model that writes text, and the run moves on to it.
 
 !!! note
     When streaming, [`stream_text()`][pydantic_ai.result.StreamedRunResult.stream_text] does **not** apply the `TextOutput` function. To stream the value it produces, use [`stream_output()`][pydantic_ai.result.StreamedRunResult.stream_output] instead. See [Streaming Text](#streaming-text) for details.
@@ -371,6 +371,33 @@ print(repr(result.output))
 1. If we were passing just `Fruit` and `Vehicle` without custom tool names, we could have used a union: `output_type=Fruit | Vehicle`. However, as `ToolOutput` is an object rather than a type, we have to use a list.
 
 _(This example is complete, it can be run "as is")_
+
+##### Output tool parts in message history {#output-tool-parts-in-message-history}
+
+An output tool's call, and the result answering it, are recorded in the [message history](message-history.md) like any other tool's. To tell them apart from function tool calls, for example to leave them out of a history you hand to another agent, don't match on the tool's name: both parts carry [`tool_kind`][pydantic_ai.messages.ToolPartKind] `'output'`, whatever the tool is called, and [`is_output_tool_part()`][pydantic_ai.output.is_output_tool_part] checks it for you.
+
+```python {title="output_tool_parts.py"}
+from pydantic import BaseModel
+
+from pydantic_ai import Agent, ToolOutput
+from pydantic_ai.output import is_output_tool_part
+
+
+class Fruit(BaseModel):
+    name: str
+    color: str
+
+
+agent = Agent('{{ openai:medium }}', output_type=ToolOutput(Fruit, name='return_fruit'))
+result = agent.run_sync('What is a banana?')
+output_parts = [part for message in result.all_messages() for part in message.parts if is_output_tool_part(part)]
+print([part.part_kind for part in output_parts])
+#> ['tool-call', 'tool-return']
+```
+
+_(This example is complete, it can be run "as is")_
+
+Message histories stored by earlier versions of Pydantic AI don't mark output tool parts, so `is_output_tool_part()` recognizes an unmarked part by the default output tool name, [`DEFAULT_OUTPUT_TOOL_NAME`][pydantic_ai.output.DEFAULT_OUTPUT_TOOL_NAME] (`'final_result'`). An unmarked part of an output tool with a custom name, or a suffixed one like `final_result_Fruit`, looks like a function tool's, and a function tool you named `final_result` yourself looks like an output tool.
 
 #### Native Output
 

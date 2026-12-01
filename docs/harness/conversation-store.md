@@ -15,7 +15,7 @@ this page mounts on `Agent(capabilities=[...])`.
 recovered, and isn't meant for storing sessions.
 
 !!! note "Import path"
-    Import the stores from their submodule -- there is no top-level `pydantic_ai_harness` re-export:
+    Import the stores from their submodule; there is no top-level `pydantic_ai_harness` re-export:
 
     ```python
     from pydantic_ai_harness.conversation_store import (
@@ -26,6 +26,25 @@ recovered, and isn't meant for storing sessions.
     ```
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
+
+```mermaid
+flowchart TB
+    accTitle: Conversation Stores: save a conversation and load it again
+    accDescr: Your application loads a Conversation by ID from a conversation store, runs the agent with it, and saves the resulting conversation back. The SQLite, PostgreSQL or MongoDB store keeps each conversation as a record and a log of entries in its database, with each message stored once. A save from a stale revision raises ConversationConflict instead of overwriting.
+    app(["your application"])
+    agent["agent.run(<br/>conversation=...)"]
+    store["SqliteConversationStore<br/>PostgresConversationStore<br/>MongoConversationStore"]:::capability
+    db[("database<br/>records and entries,<br/>each message once")]:::external
+    conflict["ConversationConflict"]:::blocked
+    app -->|"load(id)"| store
+    app <-->|"conversation,<br/>result.conversation"| agent
+    app -->|"save(conversation)"| store
+    store <--> db
+    store -.-x|"stale revision"| conflict
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
 
 ## Storing conversations
 
@@ -77,15 +96,15 @@ at or above `media_threshold_bytes` (64 KiB by default) are externalized like st
 [Persisting media](step-persistence.md#persisting-media)). The constructors take the same connection arguments as the matching
 [step store](step-persistence.md#backends), except that `PostgresConversationStore` also accepts a `connection=`:
 
-- `SqliteConversationStore(database= or connection=)` -- tables `conversation_records`, `conversation_entries`,
+- `SqliteConversationStore(database= or connection=)`: tables `conversation_records`, `conversation_entries`,
   `conversation_messages`, and `conversation_branches`. A save writes its new entries and the record in one
   transaction. Deleting a conversation also deletes the entries and messages no other conversation's history or
   branches use, including the branches it left.
-- `PostgresConversationStore(pool, table='step_persistence')`, or with `connection=` in place of `pool` -- tables `{table}_conv_records`,
+- `PostgresConversationStore(pool, table='step_persistence')`, or with `connection=` in place of `pool`: tables `{table}_conv_records`,
   `{table}_conv_entries`, `{table}_conv_messages`, and `{table}_conv_branches`, which don't clash with `PostgresStepStore`'s, so the two
   can share a prefix. Saves and deletes work as for SQLite. A save that continues from an entry a
   concurrent delete is removing raises `ConversationConflict`; a message the delete is removing is written again.
-- `MongoConversationStore(client= or db_url=, database=...)` -- collections `conversation_records`,
+- `MongoConversationStore(client= or db_url=, database=...)`: collections `conversation_records`,
   `conversation_entries`, and `conversation_messages`. The store uses no transactions, so deleting a conversation
   deletes only its record: without one, it can't tell an entry no conversation uses from one a concurrent save or
   fork is about to point at. Its entries and messages stay.
@@ -141,7 +160,7 @@ On a connection:
 
 ## Related
 
-- [Storing conversations](../persistence.md#using-a-conversation-store) -- how a conversation store works, in core.
-- [Step Persistence](step-persistence.md) -- recording and recovering runs, and
+- [Storing conversations](../persistence.md#using-a-conversation-store): how a conversation store works, in core.
+- [Step Persistence](step-persistence.md): recording and recovering runs, and
   [moving sessions](step-persistence.md#moving-sessions-to-a-conversationstore) from it to a conversation store.
-- [Media Externalization](media.md) -- where large binary and text parts go.
+- [Media Externalization](media.md): where large binary and text parts go.

@@ -358,10 +358,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
     Populated before each model request, after all model settings layers
     (model defaults, agent-level, capability, and run-level) have been merged.
-    Available throughout the model-request lifecycle. An outer `wrap_model_request` sees the
-    initially resolved value before calling its handler and the final `before_model_request`
-    value after the handler returns. Currently `None` in tool hooks, output validators,
-    and during agent construction.
+    Available throughout the model-request lifecycle. A `wrap_model_request` hook's `ctx` keeps the
+    initially resolved value, also after its handler returns; read `request_context.model_settings`
+    there for the settings the last attempt passed to the model. Currently `None` in tool hooks,
+    output validators, and during agent construction.
 
     During a realtime session this holds the merged
     [`RealtimeModelSettings`][pydantic_ai.realtime.RealtimeModelSettings] the session was opened
@@ -669,12 +669,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
     @property
     def _durability(self) -> BaseDurabilityCapability[object] | None:
-        # Looked up through `sys.modules` like `realtime`: without the module, no durability capability exists.
-        durable_exec = sys.modules.get('pydantic_ai.durable_exec._base')
-        if durable_exec is None or self.agent is None:
-            return None
-        base: type[BaseDurabilityCapability[object]] = durable_exec.BaseDurabilityCapability
-        return base.from_agent(self.agent)
+        return find_durability(self.agent.root_capability if self.agent is not None else None)
 
     @property
     def last_attempt(self) -> bool:
@@ -1526,6 +1521,25 @@ def with_tool_name_layer(ctx: RunContext[AgentDepsT], layer: str | Mapping[str, 
 def without_tool_name_path(ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
     """The context to hand user code that runs while tools are listed, without the listing's tool name path."""
     return with_tool_name_path(ctx, ()) if ctx._tool_name_path else ctx  # pyright: ignore[reportPrivateUsage]
+
+
+def find_durability(capability: AbstractCapability[Any] | None) -> BaseDurabilityCapability[object] | None:
+    """The durability capability in a capability tree, if any.
+
+    Looked up through `sys.modules` like `RunContext.realtime`: without the module, no durability capability exists.
+    """
+    durable_exec = sys.modules.get('pydantic_ai.durable_exec._base')
+    if durable_exec is None or capability is None:
+        return None
+    base: type[BaseDurabilityCapability[object]] = durable_exec.BaseDurabilityCapability
+    return base._find_in(capability)  # pyright: ignore[reportPrivateUsage]
+
+
+def check_realtime_durability(capabilities: Sequence[AbstractCapability[Any]]) -> None:
+    """Let a durability capability in these trees refuse a realtime session, or the signaling for one, in its container's code."""
+    for capability in capabilities:
+        if (durability := find_durability(capability)) is not None:
+            durability._check_realtime()  # pyright: ignore[reportPrivateUsage]
 
 
 _IN_DURABLE_UNIT: ContextVar[bool] = ContextVar('pydantic_ai.durable_exec.in_durable_unit', default=False)

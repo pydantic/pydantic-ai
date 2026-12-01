@@ -17,6 +17,7 @@ from collections.abc import (
 )
 from contextlib import aclosing
 from copy import deepcopy
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Generic, Literal, assert_never, cast
 
 from typing_extensions import TypeVar
@@ -361,15 +362,15 @@ def _prune_duplicate_tool_reveals(
     for index in sorted(parts_by_index):
         parts = parts_by_index[index]
         for i, part in enumerate(parts):
-            if isinstance(part, _messages.ToolAvailabilityDeltaPart):
-                newly_discovered = [name for name in part.tools_added if name not in discovered_tool_names]
-                if newly_discovered:
-                    discovered_tool_names.update(newly_discovered)
-                    if newly_discovered != part.tools_added:
-                        parts[i] = dataclasses.replace(part, tools_added=newly_discovered)
-                else:
-                    del parts[i]
-                break
+            if not isinstance(part, _messages.ToolAvailabilityDeltaPart):
+                continue
+            newly_discovered = [name for name in part.tools_added if name not in discovered_tool_names]
+            discovered_tool_names.update(newly_discovered)
+            if not newly_discovered:
+                del parts[i]
+            elif newly_discovered != part.tools_added:
+                parts[i] = dataclasses.replace(part, tools_added=newly_discovered)
+            break
 
 
 def _segment_by_barriers(indices: list[int], *, is_barrier: Callable[[int], bool]) -> list[list[int]]:
@@ -548,37 +549,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         # When resuming with `tool_call_results`, deferred kinds execute via the regular pipeline
         # (their results are supplied) rather than being batched at the end of the step.
         if self.tool_call_results is not None:
-            # The resume path must supply a result for every eligible call from the original response,
-            # including `'unknown'` (hallucinated) ones, using the `'skip'` sentinel for any call that
-            # was already handled in a prior step. Non-eligible `'output'` calls settled in the original
-            # step also arrive as `'skip'` entries (from their retry/status parts in the trailing
-            # request), so results may cover more than the eligible calls but never more than the
-            # response's calls. The check below relies on that convention.
             self.executable_function_kinds = ('function', 'unknown', 'external', 'unapproved')
-            eligible_calls = [
-                call
-                for call, kind in zip(self.tool_calls, call_kinds, strict=True)
-                if kind in self.executable_function_kinds
-            ]
-            # Results are matched back to calls by `tool_call_id`, so duplicate ids make the binding
-            # ambiguous: one supplied result would bind to more than one call. Fail closed here rather
-            # than silently mis-binding (the set comparison below would otherwise collapse duplicates).
-            if duplicate_ids := _duplicate_tool_call_ids(eligible_calls):
-                raise exceptions.UserError(
-                    'Tool call results cannot be matched unambiguously because the message history contains '
-                    f'duplicate tool_call_id values: {duplicate_ids}'
-                )
-            result_tool_call_ids = set(self.tool_call_results.keys())
-            eligible_call_ids = {call.tool_call_id for call in eligible_calls}
-            response_tool_call_ids = {call.tool_call_id for call in self.tool_calls}
-            if not (eligible_call_ids <= result_tool_call_ids <= response_tool_call_ids):
-                raise exceptions.UserError(
-                    'Tool call results need to be provided for all deferred tool calls. '
-                    f'Expected: {eligible_call_ids}, got: {result_tool_call_ids}'
-                )
-            self.calls_to_run_results = {
-                call_id: value for call_id, value in self.tool_call_results.items() if value != 'skip'
-            }
+            self.calls_to_run_results = self._resumed_results_to_run(self.tool_call_results)
         else:
             self.executable_function_kinds = ('function', 'unknown')
             self.calls_to_run_results = {}
@@ -586,6 +558,41 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         self.function_indices = [i for i in range(len(self.tool_calls)) if self.is_executable_function(i)]
         self.output_indices = [i for i in range(len(self.tool_calls)) if self.is_executable_output(i)]
         self.schema = self.ctx.deps.output_schema
+
+    def _resumed_results_to_run(
+        self, tool_call_results: dict[str, DeferredToolResult | Literal['skip']]
+    ) -> dict[str, DeferredToolResult]:
+        """Check the results supplied on resume against the response's calls, and return those that still run.
+
+        The resume path must supply a result for every eligible call from the original response,
+        including `'unknown'` (hallucinated) ones, using the `'skip'` sentinel for any call that
+        was already handled in a prior step. Non-eligible `'output'` calls settled in the original
+        step also arrive as `'skip'` entries (from their retry/status parts in the trailing
+        request), so results may cover more than the eligible calls but never more than the
+        response's calls. The check below relies on that convention.
+        """
+        eligible_calls = [
+            call
+            for call, kind in zip(self.tool_calls, self.call_kinds, strict=True)
+            if kind in self.executable_function_kinds
+        ]
+        # Results are matched back to calls by `tool_call_id`, so duplicate ids make the binding
+        # ambiguous: one supplied result would bind to more than one call. Fail closed here rather
+        # than silently mis-binding (the set comparison below would otherwise collapse duplicates).
+        if duplicate_ids := _duplicate_tool_call_ids(eligible_calls):
+            raise exceptions.UserError(
+                'Tool call results cannot be matched unambiguously because the message history contains '
+                f'duplicate tool_call_id values: {duplicate_ids}'
+            )
+        result_tool_call_ids = set(tool_call_results.keys())
+        eligible_call_ids = {call.tool_call_id for call in eligible_calls}
+        response_tool_call_ids = {call.tool_call_id for call in self.tool_calls}
+        if not (eligible_call_ids <= result_tool_call_ids <= response_tool_call_ids):
+            raise exceptions.UserError(
+                'Tool call results need to be provided for all deferred tool calls. '
+                f'Expected: {eligible_call_ids}, got: {result_tool_call_ids}'
+            )
+        return {call_id: value for call_id, value in tool_call_results.items() if value != 'skip'}
 
     def _is_resume_eligible(self, index: int) -> bool:
         # On resume, calls without a supplied result were executed in a previous step; skip.
@@ -644,6 +651,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             tool_name=call.tool_name,
             content=content,
             tool_call_id=call.tool_call_id,
+            tool_kind=call.tool_kind,
             ui_visibility=call.ui_visibility,
         )
 
@@ -753,7 +761,9 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 part = self._status_part(r.call, OUTPUT_NOT_FINAL_RESULT)
                 yield from self._record_output_part(r.call, part, args_valid=True)
         elif r.retry_part is not None:
-            yield from self._record_output_part(r.call, r.retry_part, args_valid=r.args_valid)
+            # An output tool's retry is built without the call's kind, so it takes it here.
+            part = dataclasses.replace(r.retry_part, tool_kind=r.call.tool_kind)
+            yield from self._record_output_part(r.call, part, args_valid=r.args_valid)
         else:
             # Absorbed failure: another output won, so this one's max-retries error is recorded
             # as a skip rather than raised. (When no output won, the caller raises `raise_exc`.)
@@ -907,46 +917,46 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
 
         tool_result: Any
         try:
-            if tool_call_result is None or isinstance(tool_call_result, ToolApproved):
-                if validated is not None:
+            match tool_call_result:
+                case None | ToolApproved():
+                    if validated is None:
+                        raise RuntimeError('Expected validated tool call')  # pragma: no cover
                     tool_result = await self._execute_tool_call(validated)
-                else:
-                    raise RuntimeError('Expected validated tool call')  # pragma: no cover
-            elif isinstance(tool_call_result, ToolDenied):
-                tool_result = tool_call_result
-            elif isinstance(tool_call_result, exceptions.ToolFailed):
-                m = _messages.ToolReturnPart(
-                    tool_name=call.tool_name,
-                    content=tool_call_result.message,
-                    tool_call_id=call.tool_call_id,
-                    tool_kind=call.tool_kind,
-                    ui_visibility=call.ui_visibility,
-                    outcome='failed',
-                )
-                raise ToolFailedError(m)
-            elif isinstance(tool_call_result, exceptions.ModelRetry):
-                raise ToolRetryError(
-                    _output.build_retried_tool_return(
-                        tool_call_result,
+                case ToolDenied():
+                    tool_result = tool_call_result
+                case exceptions.ToolFailed():
+                    m = _messages.ToolReturnPart(
                         tool_name=call.tool_name,
+                        content=tool_call_result.message,
                         tool_call_id=call.tool_call_id,
                         tool_kind=call.tool_kind,
                         ui_visibility=call.ui_visibility,
+                        outcome='failed',
                     )
-                )
-            # TODO(v3): remove `RetryPromptPart`
-            elif isinstance(tool_call_result, _messages.RetryPromptPart):  # pyright: ignore[reportDeprecated]
-                raise ToolRetryError(
-                    _output.retried_return_from_legacy(
-                        tool_call_result,
-                        tool_name=call.tool_name,
-                        tool_call_id=call.tool_call_id,
-                        tool_kind=call.tool_kind,
-                        ui_visibility=call.ui_visibility,
+                    raise ToolFailedError(m)
+                case exceptions.ModelRetry():
+                    raise ToolRetryError(
+                        _output.build_retried_tool_return(
+                            tool_call_result,
+                            tool_name=call.tool_name,
+                            tool_call_id=call.tool_call_id,
+                            tool_kind=call.tool_kind,
+                            ui_visibility=call.ui_visibility,
+                        )
                     )
-                )
-            else:
-                tool_result = await self._answer_result(validated, tool_call_result)
+                # TODO(v3): remove `RetryPromptPart`
+                case _messages.RetryPromptPart():  # pyright: ignore[reportDeprecated]
+                    raise ToolRetryError(
+                        _output.retried_return_from_legacy(
+                            tool_call_result,
+                            tool_name=call.tool_name,
+                            tool_call_id=call.tool_call_id,
+                            tool_kind=call.tool_kind,
+                            ui_visibility=call.ui_visibility,
+                        )
+                    )
+                case _:
+                    tool_result = await self._answer_result(validated, tool_call_result)
         except ToolRetryError as e:
             return [tool_bound_retry_part(e)], None
         except ToolFailedError as e:
@@ -1262,31 +1272,34 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             # If the run was already determined to end on deferred tool calls,
             # we shouldn't insert return parts as the deferred tools will still get a real result.
             if not isinstance(self.final_result.output, DeferredToolRequests):
-                for call in calls:
-                    for event in self._skip_function_call(call):
-                        yield event
-        elif calls:
-            for call in calls:
-                try:
-                    validated = await self.tool_manager.validate_tool_call(call)
-                except exceptions.UnexpectedModelBehavior:
-                    self.ctx.state.check_incomplete_tool_call()
-                    yield _messages.FunctionToolCallEvent(call, args_valid=False)
-                    raise
+                for event in chain.from_iterable(map(self._skip_function_call, calls)):
+                    yield event
+            return
+        for call in calls:
+            try:
+                validated = await self.tool_manager.validate_tool_call(call)
+            except exceptions.UnexpectedModelBehavior:
+                self.ctx.state.check_incomplete_tool_call()
+                yield _messages.FunctionToolCallEvent(call, args_valid=False)
+                raise
 
-                yield _messages.FunctionToolCallEvent(call, args_valid=validated.args_valid)
+            yield _messages.FunctionToolCallEvent(call, args_valid=validated.args_valid)
 
-                if validated.args_valid:
-                    self._route_deferred_call(validated)
-                else:
-                    # Call execute_tool_call to raise the validation error inside a trace span;
-                    # retry failures are already tracked by validate_tool_call() via failed_tools.
-                    try:
-                        await self.tool_manager.execute_tool_call(validated)
-                    except (ToolRetryError, ToolFailedError) as e:
-                        part = tool_bound_retry_part(e) if isinstance(e, ToolRetryError) else e.tool_failed
-                        self.output_parts.append(part)
-                        yield _messages.FunctionToolResultEvent(part)
+            if validated.args_valid:
+                self._route_deferred_call(validated)
+                continue
+            # Call execute_tool_call to raise the validation error inside a trace span;
+            # retry failures are already tracked by validate_tool_call() via failed_tools.
+            try:
+                await self.tool_manager.execute_tool_call(validated)
+            except (ToolRetryError, ToolFailedError) as e:
+                yield _messages.FunctionToolResultEvent(self._record_invalid_deferred_call(e))
+
+    def _record_invalid_deferred_call(self, error: ToolRetryError | ToolFailedError) -> _messages.ToolReturnPart:
+        """Record the retry or failure part of a deferred call whose arguments failed validation, and return it."""
+        part = tool_bound_retry_part(error) if isinstance(error, ToolRetryError) else error.tool_failed
+        self.output_parts.append(part)
+        return part
 
     def _route_deferred_call(self, validated: ValidatedToolCall[DepsT]) -> None:
         """Collect a validated call of a deferred kind, routed by the deferral its validation raised, if any.
@@ -1404,74 +1417,81 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         # approvals, denials, retries, and ToolReturn unwrapping all behave identically
         # to the UserPromptNode resume path.
         handler_results = await self.tool_manager.resolve_deferred_tool_calls(deferred_tool_requests)
-        if handler_results is not None:
-            yield _messages.DeferredToolResultsEvent(handler_results)
-            handler_tool_call_results = handler_results.to_tool_call_results()
-            resolved_calls = [
-                call
-                for call in [
-                    *self.deferred_calls['unapproved'],
-                    *self.deferred_calls['external'],
-                    *self.deferred_calls['question'],
-                ]
-                if call.tool_call_id in handler_tool_call_results
+        if handler_results is None:
+            self._end_on_deferred_tool_requests(deferred_tool_requests)
+            return
+        yield _messages.DeferredToolResultsEvent(handler_results)
+        handler_tool_call_results = handler_results.to_tool_call_results()
+        resolved_calls = [
+            call
+            for call in [
+                *self.deferred_calls['unapproved'],
+                *self.deferred_calls['external'],
+                *self.deferred_calls['question'],
             ]
+            if call.tool_call_id in handler_tool_call_results
+        ]
 
-            handler_validated_calls = self._answered_question_calls(handler_tool_call_results)
-            for call in resolved_calls:
-                handler_result = handler_tool_call_results[call.tool_call_id]
-                if not isinstance(handler_result, ToolApproved):
-                    continue
-                call_metadata = handler_results.metadata.get(call.tool_call_id)
-                try:
-                    handler_validated_calls[call.tool_call_id] = await self._validate_approved_call(
-                        call, approved=handler_result, metadata=call_metadata
-                    )
-                except exceptions.UnexpectedModelBehavior:  # pragma: no cover
-                    # Defensive: only reached if the handler's override_args fail validation after
-                    # retries were already exhausted in this run step. Mirrors the non-deferred
-                    # validation path above; naturally triggered there, not here.
-                    yield _messages.FunctionToolCallEvent(call, args_valid=False)
-                    raise
-
-            new_deferred_calls: dict[_DeferredBucket, list[_messages.ToolCallPart]] = defaultdict(list)
-            new_deferred_metadata: dict[str, dict[str, Any]] = {}
-            new_deferred_validated_args: dict[str, dict[str, Any]] = {}
-            async with aclosing(
-                self._call_tools(
-                    resolved_calls,
-                    tool_call_results=handler_tool_call_results,
-                    validated_calls=handler_validated_calls,
-                    deferred_calls=new_deferred_calls,
-                    deferred_metadata=new_deferred_metadata,
-                    deferred_validated_args=new_deferred_validated_args,
+        handler_validated_calls = self._answered_question_calls(handler_tool_call_results)
+        for call in resolved_calls:
+            handler_result = handler_tool_call_results[call.tool_call_id]
+            if not isinstance(handler_result, ToolApproved):
+                continue
+            call_metadata = handler_results.metadata.get(call.tool_call_id)
+            try:
+                handler_validated_calls[call.tool_call_id] = await self._validate_approved_call(
+                    call, approved=handler_result, metadata=call_metadata
                 )
-            ) as events:
-                async for event in events:
-                    yield event
+            except exceptions.UnexpectedModelBehavior:  # pragma: no cover
+                # Defensive: only reached if the handler's override_args fail validation after
+                # retries were already exhausted in this run step. Mirrors the non-deferred
+                # validation path above; naturally triggered there, not here.
+                yield _messages.FunctionToolCallEvent(call, args_valid=False)
+                raise
 
-            deferred_tool_requests = deferred_tool_requests.remaining(handler_results)
-            if any(new_deferred_calls[bucket] for bucket in _DEFERRED_BUCKETS):
-                # A resolved call can defer again when it re-executes (e.g. an approved tool raises
-                # `CallDeferred`). No second `DeferredToolRequestsEvent` is emitted for these: the
-                # batch was already announced above, and re-announcing the same tool call IDs
-                # (possibly under a different kind) would be ambiguous for consumers. The final
-                # pending batch still surfaces as the run's `DeferredToolRequests` output below.
-                deferred_tool_requests = _with_deferred_tool_requests(
-                    deferred_tool_requests,
-                    _deferred_tool_requests(
-                        new_deferred_calls, new_deferred_metadata, new_deferred_validated_args, order=self.tool_calls
-                    ),
-                )
+        new_deferred_calls: dict[_DeferredBucket, list[_messages.ToolCallPart]] = defaultdict(list)
+        new_deferred_metadata: dict[str, dict[str, Any]] = {}
+        new_deferred_validated_args: dict[str, dict[str, Any]] = {}
+        async with aclosing(
+            self._call_tools(
+                resolved_calls,
+                tool_call_results=handler_tool_call_results,
+                validated_calls=handler_validated_calls,
+                deferred_calls=new_deferred_calls,
+                deferred_metadata=new_deferred_metadata,
+                deferred_validated_args=new_deferred_validated_args,
+            )
+        ) as events:
+            async for event in events:
+                yield event
 
-        if deferred_tool_requests is not None:
-            if not self.ctx.deps.output_schema.allows_deferred_tools:
-                raise exceptions.UserError(
-                    'A deferred tool call was present, but `DeferredToolRequests` is not among output types. '
-                    'To resolve this, add `DeferredToolRequests` to the list of output types for this agent, '
-                    'or use a `HandleDeferredToolCalls` capability to handle deferred tool calls inline.'
-                )
-            self.final_result = result.FinalResult(cast(NodeRunEndT, deferred_tool_requests), None, None)
+        deferred_tool_requests = deferred_tool_requests.remaining(handler_results)
+        if any(new_deferred_calls[bucket] for bucket in _DEFERRED_BUCKETS):
+            # A resolved call can defer again when it re-executes (e.g. an approved tool raises
+            # `CallDeferred`). No second `DeferredToolRequestsEvent` is emitted for these: the
+            # batch was already announced above, and re-announcing the same tool call IDs
+            # (possibly under a different kind) would be ambiguous for consumers. The final
+            # pending batch still surfaces as the run's `DeferredToolRequests` output below.
+            deferred_tool_requests = _with_deferred_tool_requests(
+                deferred_tool_requests,
+                _deferred_tool_requests(
+                    new_deferred_calls, new_deferred_metadata, new_deferred_validated_args, order=self.tool_calls
+                ),
+            )
+
+        self._end_on_deferred_tool_requests(deferred_tool_requests)
+
+    def _end_on_deferred_tool_requests(self, deferred_tool_requests: DeferredToolRequests | None) -> None:
+        """Make the deferred calls still pending, if any, the final result."""
+        if deferred_tool_requests is None:
+            return
+        if not self.ctx.deps.output_schema.allows_deferred_tools:
+            raise exceptions.UserError(
+                'A deferred tool call was present, but `DeferredToolRequests` is not among output types. '
+                'To resolve this, add `DeferredToolRequests` to the list of output types for this agent, '
+                'or use a `HandleDeferredToolCalls` capability to handle deferred tool calls inline.'
+            )
+        self.final_result = result.FinalResult(cast(NodeRunEndT, deferred_tool_requests), None, None)
 
 
 @dataclasses.dataclass
