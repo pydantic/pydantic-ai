@@ -42,6 +42,7 @@ from pydantic_ai import (
     ToolsetTool,
     UserPromptPart,
 )
+from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
     MCP,
@@ -2805,3 +2806,55 @@ async def test_function_toolset_defaults_on_tool_instances_replay(
     )
     for history in (unpatched_history, patched_history):
         assert (await replayer.replay_workflow(history)).replay_failure is None
+
+
+def _ambient_context_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(parts=[ToolCallPart('ambient_run_id', {}, tool_call_id='ambient-1')])
+
+
+async def ambient_run_id() -> str:
+    """Read the run context the way code without a `RunContext` argument (a workspace backend) does."""
+    ctx = get_current_run_context()
+    return ctx.run_id if ctx is not None and ctx.run_id is not None else '<no current run context>'
+
+
+ambient_context_agent = Agent(
+    FunctionModel(_ambient_context_model),
+    name='ambient_run_context',
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+ambient_context_agent.tool_plain(ambient_run_id)
+
+
+@workflow.defn
+class AmbientRunContextWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> list[str]:
+        result = await ambient_context_agent.run(prompt)
+        return [
+            str(part.content)
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+
+
+async def test_a_tool_running_in_an_activity_sees_the_current_run_context(client: Client):
+    """The activity installs the rebuilt run context as the ambient one, so code without a `RunContext` finds its run."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[AmbientRunContextWorkflow],
+        plugins=[AgentPlugin(ambient_context_agent)],
+    ):
+        returned = await client.execute_workflow(
+            AmbientRunContextWorkflow.run,
+            args=['hi'],
+            id=f'ambient-run-context-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+
+    assert len(returned) == 1
+    assert returned[0] != '<no current run context>'

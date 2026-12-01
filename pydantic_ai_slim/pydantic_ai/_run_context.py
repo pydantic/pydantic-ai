@@ -1581,10 +1581,16 @@ _CURRENT_RUN_CONTEXT: ContextVar[RunContext[Any] | None] = ContextVar(
 
 
 def get_current_run_context() -> RunContext[Any] | None:
-    """Get the current run context, if one is set.
+    """Get the current run context, so code without a `RunContext` argument can find the run it belongs to.
+
+    It is set for the whole agent run: the run's hooks, tools, output validators, history processors and event
+    stream handlers see it, and so does any task they start, which inherits it. Where a step has a context of its
+    own (a model request, a tool call), that step's context is current for its duration. A run started inside
+    another, such as a sub-agent run from a tool, sees its own context and restores the outer run's when it ends.
+    Inside a durable execution unit (a Temporal activity, a DBOS step, ...) it's the context the unit was given.
 
     Returns:
-        The current [`RunContext`][pydantic_ai.tools.RunContext], or `None` if not in an agent run.
+        The current [`RunContext`][pydantic_ai.tools.RunContext], or `None` outside an agent run.
     """
     return _CURRENT_RUN_CONTEXT.get()
 

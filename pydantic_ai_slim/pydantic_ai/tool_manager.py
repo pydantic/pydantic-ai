@@ -23,7 +23,7 @@ from ._output import (
     run_output_validate_hooks,
 )
 from ._parts_manager import tool_def_ui_visibility
-from ._run_context import AgentDepsT, RunContext
+from ._run_context import AgentDepsT, RunContext, set_current_run_context
 from .exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -1435,9 +1435,12 @@ class ToolManager(Generic[AgentDepsT]):
             raise RuntimeError('External tools cannot be called')
 
         try:
-            tool_result = await self._run_execute_hooks(
-                validated, usage=usage, wrap_validation_errors=wrap_validation_errors
-            )
+            # The tool call's own context, so the execute hooks, the tool and code they call without a
+            # `RunContext` find the call they belong to.
+            with set_current_run_context(validated.ctx):
+                tool_result = await self._run_execute_hooks(
+                    validated, usage=usage, wrap_validation_errors=wrap_validation_errors
+                )
         except SkipToolExecution as e:
             _usage_attribution.record_tool_call(usage)
             tool_result = e.result

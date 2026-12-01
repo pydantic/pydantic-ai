@@ -23,6 +23,7 @@ import pytest
 from pydantic_ai import Agent
 from pydantic_ai._deferred_capabilities import LoadCapabilityCallPart, LoadCapabilityReturnPart
 from pydantic_ai._instrumentation import get_instructions
+from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.capabilities import (
     BatchModelRequests,
     Capability,
@@ -634,6 +635,43 @@ async def test_local_fallback_tool_is_dispatched_through_tool_manager() -> None:
     result_part = result_event.part
     assert isinstance(result_part, ToolReturnPart)
     assert (result_part.tool_name, result_part.content) == ('local_search', 'result for hello')
+
+
+async def test_current_run_context_is_set_for_a_session_tool_and_hooks() -> None:
+    """Hooks and tools in a realtime session find the session's run through `get_current_run_context()`."""
+    seen: dict[str, str | None] = {}
+
+    def current_run_id() -> str | None:
+        ctx = get_current_run_context()
+        return ctx.run_id if ctx is not None else None
+
+    def lookup(query: str) -> str:
+        seen['tool'] = current_run_id()
+        return query
+
+    class Probe(AbstractCapability[None]):
+        async def wrap_run(self, ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[str]:
+            seen['wrap_run'] = current_run_id()
+            return await handler()
+
+        async def before_tool_execute(
+            self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            seen['before_tool_execute'] = current_run_id()
+            return args
+
+    agent = Agent(tools=[lookup], capabilities=[Probe()])
+    model = _RecordingModel(
+        connection_events=[ToolCall(tool_call_id='tc_1', tool_name='lookup', args='{"query": "hi"}'), ResponseDone()]
+    )
+    async with agent.realtime(model).session() as session:
+        async for _ in session:
+            pass
+
+    assert session.result is not None
+    assert all(run_id is not None for run_id in seen.values())
+    assert set(seen) == {'wrap_run', 'before_tool_execute', 'tool'}
+    assert get_current_run_context() is None
 
 
 async def test_run_lifecycle_hooks_fire_for_a_session() -> None:
