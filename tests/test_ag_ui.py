@@ -13476,10 +13476,19 @@ def test_dump_load_roundtrip_keeps_the_output_tool_kind() -> None:
 
 
 async def _client_run_id_turn(
-    agent: Agent[None, str], store: InMemoryConversationStore, run_input: RunAgentInput
+    agent: Agent, store: InMemoryConversationStore, run_input: RunAgentInput
 ) -> list[BaseEvent]:
-    """One stored turn that runs the agent with the request's `runId` as its `run_id`."""
-    adapter = AGUIAdapter(agent, run_input, conversation_store=store)
+    """One stored turn that runs the agent with the request's `runId` as its `run_id`, as documented."""
+    body = run_input.model_dump_json(by_alias=True).encode()
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': body}
+
+    request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+    adapter = await AGUIAdapter.from_request(request, agent=agent, conversation_store=store)
     return [event async for event in adapter.run_stream(run_id=adapter.run_input.run_id)]
 
 
