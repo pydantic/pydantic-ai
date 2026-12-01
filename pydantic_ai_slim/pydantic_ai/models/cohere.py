@@ -189,7 +189,6 @@ class CohereModelSettings(ModelSettings, total=False):
     # This class is a placeholder for any future cohere-specific settings
 
 
-@dataclass(init=False)
 class _CohereJsonSchemaTransformer(JsonSchemaTransformer):
     """Adapt an output JSON schema to the subset Cohere's `response_format` accepts.
 
@@ -219,14 +218,19 @@ class _CohereJsonSchemaTransformer(JsonSchemaTransformer):
         if 'oneOf' in schema:
             schema['anyOf'] = schema.pop('oneOf')
         all_of: list[Any] | None = schema.get('allOf')
-        if isinstance(all_of, list) and len(all_of) == 1:
-            inlined: JsonSchema = schema.pop('allOf')[0]
-            if isinstance(inlined, dict):
-                desc = inlined.pop('description', None)
-                schema.update(inlined)
-                if desc:
-                    existing = schema.get('description')
-                    schema['description'] = f'{existing} {desc}'.strip() if existing else desc
+        if (
+            isinstance(all_of, list)
+            and len(all_of) == 1
+            and isinstance(all_of[0], dict)
+            and schema.keys().isdisjoint(all_of[0].keys() - {'description'})
+        ):
+            inlined: JsonSchema = dict(all_of[0])
+            schema.pop('allOf')
+            desc = inlined.pop('description', None)
+            schema.update(inlined)
+            if desc:
+                existing = schema.get('description')
+                schema['description'] = f'{existing} {desc}'.strip() if existing else desc
         constraints = [(k, schema.pop(k)) for k in self._UNSUPPORTED_KEYWORDS if k in schema]
         if constraints:
             note = ', '.join(f'`{k}`: {v!r}' for k, v in constraints)
@@ -252,6 +256,7 @@ def _cohere_response_format(model_request_parameters: ModelRequestParameters) ->
         return None
 
 
+@dataclass(init=False)
 class CohereModel(Model[AsyncClientV2]):
     """A model that uses the Cohere API.
 
@@ -400,49 +405,28 @@ class CohereModel(Model[AsyncClientV2]):
         with _map_api_errors(self.model_name):
             chat = self.client.chat_stream if stream else self.client.chat
             response_format = _cohere_response_format(model_request_parameters)
-            if response_format is not None:
-                response = chat(
-                    model=self._model_name,
-                    messages=cohere_messages,
-                    tools=tools or OMIT,
-                    tool_choice=tool_choice,
-                    thinking=self._translate_thinking(model_request_parameters) or OMIT,
-                    max_tokens=model_settings.get('max_tokens', OMIT),
-                    stop_sequences=model_settings.get('stop_sequences', OMIT),
-                    temperature=model_settings.get('temperature', OMIT),
-                    p=model_settings.get('top_p', OMIT),
-                    k=model_settings.get('top_k', OMIT),
-                    seed=model_settings.get('seed', OMIT),
-                    presence_penalty=model_settings.get('presence_penalty', OMIT),
-                    frequency_penalty=model_settings.get('frequency_penalty', OMIT),
-                    request_options=(
-                        None
-                        if (max_retries := model_settings.get('max_retries')) is None
-                        else RequestOptions(max_retries=max_retries)
-                    ),
-                    response_format=cast('ResponseFormatV2', response_format),
-                )
-            else:
-                response = chat(
-                    model=self._model_name,
-                    messages=cohere_messages,
-                    tools=tools or OMIT,
-                    tool_choice=tool_choice,
-                    thinking=self._translate_thinking(model_request_parameters) or OMIT,
-                    max_tokens=model_settings.get('max_tokens', OMIT),
-                    stop_sequences=model_settings.get('stop_sequences', OMIT),
-                    temperature=model_settings.get('temperature', OMIT),
-                    p=model_settings.get('top_p', OMIT),
-                    k=model_settings.get('top_k', OMIT),
-                    seed=model_settings.get('seed', OMIT),
-                    presence_penalty=model_settings.get('presence_penalty', OMIT),
-                    frequency_penalty=model_settings.get('frequency_penalty', OMIT),
-                    request_options=(
-                        None
-                        if (max_retries := model_settings.get('max_retries')) is None
-                        else RequestOptions(max_retries=max_retries)
-                    ),
-                )
+            response = chat(
+                model=self._model_name,
+                messages=cohere_messages,
+                tools=tools or OMIT,
+                tool_choice=tool_choice,
+                thinking=self._translate_thinking(model_request_parameters) or OMIT,
+                max_tokens=model_settings.get('max_tokens', OMIT),
+                stop_sequences=model_settings.get('stop_sequences', OMIT),
+                temperature=model_settings.get('temperature', OMIT),
+                p=model_settings.get('top_p', OMIT),
+                k=model_settings.get('top_k', OMIT),
+                seed=model_settings.get('seed', OMIT),
+                presence_penalty=model_settings.get('presence_penalty', OMIT),
+                frequency_penalty=model_settings.get('frequency_penalty', OMIT),
+                request_options=(
+                    None
+                    if (max_retries := model_settings.get('max_retries')) is None
+                    else RequestOptions(max_retries=max_retries)
+                ),
+                # Only pass `response_format` when set: the SDK's experimental-kwarg check can't handle an explicit `OMIT`.
+                **({'response_format': cast('ResponseFormatV2', response_format)} if response_format else {}),
+            )
             if isinstance(response, AsyncIterator):
                 return response
             return await response

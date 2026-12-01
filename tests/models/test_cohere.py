@@ -29,6 +29,7 @@ from pydantic_ai import (
     ModelRetry,
     ModelTimeoutError,
     NativeOutput,
+    PromptedOutput,
     RetryFeedbackPart,
     RetryInfo,
     SystemPromptPart,
@@ -1878,6 +1879,76 @@ def test_native_output_transformer_rewrites_rejected_keywords():
             'required': ['value', 'nested'],
         }
     )
+
+
+async def test_prompted_output_sends_json_object_response_format(allow_model_requests: None):
+    c = completion_message(
+        AssistantMessageResponse(
+            content=[TextAssistantMessageResponseContentItem(text='{"name": "Sam"}')],
+            role='assistant',
+        )
+    )
+    mock_client = MockAsyncClientV2.create_mock(c)
+    m = CohereModel('command-a-03-2025', provider=CohereProvider(cohere_client=mock_client))
+    agent = Agent(m, output_type=PromptedOutput(SimpleOutput))
+    result = await agent.run('Hello')
+    assert result.output == SimpleOutput(name='Sam')
+    assert mock_client.chat_kwargs[0]['response_format'] == {'type': 'json_object'}
+
+
+async def test_tool_output_omits_response_format(allow_model_requests: None):
+    c = completion_message(
+        AssistantMessageResponse(
+            content=[TextAssistantMessageResponseContentItem(text='hi')],
+            role='assistant',
+        )
+    )
+    mock_client = MockAsyncClientV2.create_mock(c)
+    m = CohereModel('command-a-03-2025', provider=CohereProvider(cohere_client=mock_client))
+    await Agent(m).run('Hello')
+    assert 'response_format' not in mock_client.chat_kwargs[0]
+
+
+def test_native_output_transformer_merges_descriptions():
+    schema = {
+        'type': 'object',
+        'properties': {
+            'a': {'type': 'string', 'description': 'Outer.', 'allOf': [{'description': 'Inner.', 'minLength': 2}]},
+            'b': {'type': 'string', 'allOf': [{'description': 'Only inner.'}]},
+            'c': {'type': 'integer', 'description': 'Count.', 'minimum': 1},
+        },
+    }
+    result = _CohereJsonSchemaTransformer(schema, prefer_inlined_defs=True).walk()
+    assert result == snapshot(
+        {
+            'type': 'object',
+            'properties': {
+                'a': {
+                    'description': 'Outer. Inner. (enforced client-side, not by the API: `minLength`: 2)',
+                    'type': 'string',
+                },
+                'b': {'description': 'Only inner.', 'type': 'string'},
+                'c': {
+                    'type': 'integer',
+                    'description': 'Count. (enforced client-side, not by the API: `minimum`: 1)',
+                },
+            },
+        }
+    )
+
+
+def test_native_output_transformer_keeps_unsafe_all_of():
+    """`allOf` is kept when inlining would drop or overwrite constraints."""
+    schema = {
+        'type': 'object',
+        'properties': {
+            'never': {'allOf': [False]},
+            'conflict': {'type': 'object', 'properties': {'a': {'type': 'string'}}, 'allOf': [{'type': 'object'}]},
+        },
+    }
+    result = _CohereJsonSchemaTransformer(schema, prefer_inlined_defs=True).walk()
+    assert result['properties']['never'] == {'allOf': [False]}
+    assert result['properties']['conflict']['allOf'] == [{'type': 'object'}]
 
 
 async def test_native_output_unsupported_model_id_raises_user_error(allow_model_requests: None):
