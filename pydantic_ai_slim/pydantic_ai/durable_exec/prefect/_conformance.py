@@ -36,7 +36,8 @@ _CACHE_KEY_DIFFERS = Support(
 )
 
 RECOVERY = Recovery()
-"""Prefect recovers a flow run by retrying it: a task whose cache key the earlier attempt recorded returns its result."""
+"""Prefect recovers a flow run by retrying it: a task whose cache key the earlier attempt recorded returns its
+result."""
 
 SUPPORT: Mapping[str, Support] = {
     'BackgroundTools': _CACHE_KEY_DIFFERS,
@@ -105,7 +106,8 @@ SUPPORT: Mapping[str, Support] = {
     'TrajectoryJudge': _CACHE_KEY_DIFFERS,
     'WorkLog': Support(
         'broken',
-        "a retry runs `append` again, as each record's timestamp, read from the clock in flow code, changes its cache key",
+        "a retry runs `append` again, as each record's timestamp, read from the clock in flow code, changes its "
+        'cache key',
         match=r'work_log\.append \(ran again\)',
         issue=15573,
     ),

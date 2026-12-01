@@ -36,12 +36,16 @@ _LISTENER_LOST = Support(
     'broken',
     "a replay doesn't emit the file events its tools emitted in their steps, so the capability that reacts to them "
     "doesn't make its workspace calls again, and AWS Lambda detects the divergence",
-    match=r'NonDeterministicExecutionError: replay divergence',
+    match=(
+        r'NonDeterministicExecutionError: replay divergence at operation \d+: '
+        r"recorded '[^']*capability__workspace\.call'"
+    ),
     issue=7971,
 )
 
 RECOVERY = Recovery()
-"""AWS Lambda recovers an execution by invoking its handler again, which serves each recorded step from its checkpoint."""
+"""AWS Lambda recovers an execution by invoking its handler again, which serves each recorded step from its
+checkpoint."""
 
 SUPPORT: Mapping[str, Support] = {
     'BackgroundTools': Support(

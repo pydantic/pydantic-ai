@@ -1,4 +1,4 @@
-"""`DurableEngineSuite` under AWS Lambda, `TestAWSLambda`: every capability case's calls and every scenario, in a durable handler.
+"""`DurableEngineSuite` under AWS Lambda, `TestAWSLambda`: every capability case's calls and every scenario.
 
 AWS Lambda's durable execution runs the handler's orchestrator code again on every re-invocation, and serves each
 step whose checkpoint it recorded from the checkpoint instead of running its body, like DBOS. `AWSLambdaEngine` runs
@@ -35,7 +35,7 @@ _RAN_AGAIN = ' (ran again)'
 
 @dataclass
 class AWSLambdaEngine:
-    """AWS Lambda durable execution, on the in-process fake: a run is an invocation, and recovery is its re-invocation."""
+    """AWS Lambda durable execution on the in-process fake: a run is an invocation, and recovery re-invokes it."""
 
     name: str = 'aws_lambda'
     journals: dict[str, list[Operation]] = field(default_factory=dict[str, list[Operation]])
@@ -71,7 +71,6 @@ class AWSLambdaEngine:
         agent, prompt = self.agents[run.id]
         recovered = str(uuid.uuid4())
         self.agent_names[recovered] = self.agent_names[run.id]
-        self.agents[recovered] = self.agents[run.id]
         return await self._invoke(
             recovered, agent, prompt, FakeDurableContext(journal=list(journal)), ran_again=after is None
         )
