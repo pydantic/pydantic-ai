@@ -137,7 +137,7 @@ DeepSeek rejects any response format but text alongside these tools, so use plai
 
 DeepSeek [designed these tools for conversations](https://api-docs.deepseek.com/guides/web_tools/) rather than agents. Beside function tools, it can answer without searching or reading the link, with no error. For an agent with function tools, use local ones instead, such as `WebSearch(native=False, local='duckduckgo')` and `WebFetch(native=False, local=True)`.
 
-On Chat Completions, DeepSeek also rejects [strict tool definitions](../tools-advanced.md#strict-mode) and `openai_logprobs` alongside these tools. `DeepSeekChatModel` sends your tools without `strict`; leave `openai_logprobs` unset.
+On Chat Completions, DeepSeek also rejects [strict tool definitions](../tools-advanced.md#strict-mode) and `openai_logprobs` alongside these tools. `DeepSeekChatModel` sends your tools without `strict`; leave `openai_logprobs` unset. A [`tool_choice`](../tools-advanced.md#tool-choice) that names one function tool is sent as `required` with only that tool declared, as DeepSeek rejects a named choice there too.
 
 [`RequestUsage.details`][pydantic_ai.usage.RequestUsage.details] holds DeepSeek's non-zero `tool_search`, `tool_fetch` and `tool_image_search` counts. DeepSeek [doesn't bill](https://api-docs.deepseek.com/quick_start/pricing/) these calls, so `web_searches` stays unset.
 
