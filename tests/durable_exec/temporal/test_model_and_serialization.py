@@ -4449,7 +4449,7 @@ async def _fail_stream_slowly(messages: list[ModelMessage], info: AgentInfo) -> 
     yield  # pragma: no cover
 
 
-async def _drain_failing_fallback_events(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+async def _drain_failing_fallback_events(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
     async for _ in stream:
         pass
 
