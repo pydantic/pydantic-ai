@@ -233,14 +233,13 @@ pre-agent-steps:
       git fetch --no-tags origin "$HEAD_SHA"
       git checkout --detach "$HEAD_SHA"
   # Stands in for gh-aw's "Restore agent config folders from base branch" step, which
-  # compiles only with its own PR checkout: the same paths, on the same events. It never
-  # ran under `workflow_run`, so nothing restores `AGENTS.md` there, and no event
+  # compiles only with its own PR checkout: the same paths, on every event. No event
   # restores `agent_docs/`.
   #
   # Only tracked files are removed, so inline sub-agents and skills that gh-aw restored
   # from the activation artifact stay.
   - name: Restore agent config folders from base branch
-    if: github.event_name != 'workflow_run' && steps.stale-pr.outputs.skipped != 'true'
+    if: steps.stale-pr.outputs.skipped != 'true'
     env:
       BASE: ${{ github.event.pull_request.base.sha || format('origin/{0}', github.event.repository.default_branch) }}
     run: |

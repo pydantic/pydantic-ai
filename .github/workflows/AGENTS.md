@@ -104,8 +104,8 @@ All three matter because `workflow_run` puts the workflow in base-repository con
 with full access to repository secrets, and the agent job checks out contributor-authored
 code and runs default-branch scripts over it. Weaken any one of them and that checkout starts
 accepting code the remaining gates do not cover. gh-aw will not backstop you: the
-"Restore agent config folders from base branch" step is `CI Review`'s own, and it does not
-run under `workflow_run`. Under an approval or
+"Restore agent config folders from base branch" step is `CI Review`'s own. It runs after the
+PR-head checkout on every trigger, including `workflow_run`. Under an approval or
 label, GitHub runs the PR's own workflow file and withholds secrets from a fork PR.
 
 ## A custom job named in `if:` must also appear in the prompt

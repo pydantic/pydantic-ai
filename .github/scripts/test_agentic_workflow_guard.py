@@ -171,7 +171,7 @@ def test_ci_review_checks_out_the_pr_after_every_setup_step():
         'Restore agent config folders from base branch',
         'Gather PR review context',
     ]
-    assert steps[head + 1]['if'] == "github.event_name != 'workflow_run' && steps.stale-pr.outputs.skipped != 'true'"
+    assert steps[head + 1]['if'] == "steps.stale-pr.outputs.skipped != 'true'"
     assert steps[head + 1]['env'] == {
         'BASE': "${{ github.event.pull_request.base.sha || format('origin/{0}', github.event.repository.default_branch) }}"
     }
