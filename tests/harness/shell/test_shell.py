@@ -641,10 +641,11 @@ class _HandleRecordedLate(LocalWorkspaceBackend):
         self.handle_reads = 0
 
     async def read_bytes(self, path: str) -> bytes:
-        if Path(path).name == 'handle':
-            self.handle_reads += 1
-            if self.handle_reads == 2 and self.handle is not None:
-                await super().write_bytes(path, self.handle.encode())
+        # A retry that attaches reads the job's `handle` and nothing else.
+        assert Path(path).name == 'handle', path
+        self.handle_reads += 1
+        if self.handle_reads == 2 and self.handle is not None:
+            await super().write_bytes(path, self.handle.encode())
         return await super().read_bytes(path)
 
 
