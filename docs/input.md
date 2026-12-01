@@ -251,6 +251,14 @@ ImageUrl(url='https://example.com/receipt-123', media_type='image/png', force_do
 
     The [UI adapters](ui/overview.md) apply this sanitization automatically to client-submitted messages via [`UIAdapter.allowed_file_url_schemes`][pydantic_ai.ui.UIAdapter.allowed_file_url_schemes] and [`UIAdapter.allowed_file_url_force_download`][pydantic_ai.ui.UIAdapter.allowed_file_url_force_download]. If you accept serialized `message_history` through a custom client API, use [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] before passing that history to the agent.
 
+### Blocked addresses
+
+When Pydantic AI downloads a file, it refuses a URL whose host is, or resolves to, a private address. `force_download='allow-local'` allows private addresses, but cloud metadata addresses stay blocked.
+
+The private-address block covers the special-purpose ranges that IANA's [IPv4](https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry.xhtml) and [IPv6](https://www.iana.org/assignments/iana-ipv6-special-registry/iana-ipv6-special-registry.xhtml) registries list as not globally reachable, such as the loopback, private-use and link-local ranges, plus the multicast ranges. An IPv6 address that embeds an IPv4 address is blocked when that IPv4 address is, in the IPv4-mapped, IPv4-compatible, 6to4 and ISATAP forms and in NAT64 under the well-known prefix `64:ff9b::/96` or the local-use prefix `64:ff9b:1::/48`.
+
+A network-specific NAT64 prefix that a network operator chooses from its own global address space is outside these ranges. If your network translates such a prefix, restrict the private destinations it can reach with an egress control at the network level, such as a firewall rule on the translator.
+
 ## Uploaded Files
 
 Some model providers have their own file storage APIs where you can upload files and reference them by ID or URL.
