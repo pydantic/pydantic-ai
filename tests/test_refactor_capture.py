@@ -1589,20 +1589,6 @@ def test_capture_records_what_ui_adapters_produce(run: RunCapture, tmp_path: Pat
                 None,
             ),
             (
-                'test_ui.py::test_ag_ui_events',
-                'pydantic_ai.ui.ag_ui._event_stream.AGUIEventStream.transform_stream',
-                [
-                    'RUN_STARTED',
-                    'TEXT_MESSAGE_START',
-                    'TEXT_MESSAGE_CONTENT',
-                    'TEXT_MESSAGE_CONTENT',
-                    'TEXT_MESSAGE_END',
-                    'RUN_FINISHED',
-                ],
-                None,
-                None,
-            ),
-            (
                 'test_ui.py::test_subclass_defined_after_the_capture_started',
                 'test_ui.ClosingEventStream.transform_stream',
                 ['start'],

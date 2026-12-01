@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import re
 import warnings
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable
+from contextlib import aclosing
 from dataclasses import KW_ONLY, dataclass, field
 from decimal import Decimal
 from typing import Literal
@@ -43,7 +44,7 @@ from ...messages import (
 )
 from ...output import OutputDataT
 from ...tools import AgentDepsT, DeferredToolRequests
-from .. import SSE_CONTENT_TYPE, NativeEvent, OnCancelFunc, OnCompleteFunc, UIEventStream
+from .. import SSE_CONTENT_TYPE, NativeEvent, OnCancelFunc, UIEventStream
 from .._adapter import (
     capability_load_delta_payload,
     compaction_payload,
@@ -196,23 +197,6 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
     _error: bool = False
     _cancelled_run: bool = False
 
-    async def transform_stream(
-        self,
-        stream: AsyncIterator[NativeEvent],
-        on_complete: OnCompleteFunc[BaseEvent] | None = None,
-        on_cancel: OnCancelFunc[BaseEvent] | None = None,
-    ) -> AsyncIterator[BaseEvent]:
-        """Transform the stream, treating an emitted `RUN_ERROR` as terminal, whoever emitted it.
-
-        `after_stream` suppresses `RUN_FINISHED` when `on_error` set `_error`, so an override that
-        yields its own `RunErrorEvent` without calling `super().on_error()` would otherwise leave the
-        client a protocol-invalid `RUN_ERROR` then `RUN_FINISHED` sequence.
-        """
-        async for event in super().transform_stream(stream, on_complete, on_cancel):
-            if isinstance(event, RunErrorEvent):
-                self._error = True
-            yield event
-
     def __post_init__(self) -> None:
         self._use_reasoning = parse_ag_ui_version(self.ag_ui_version) >= REASONING_VERSION
         # `protocolVersion` and `usage` are fields a pre-1.0 client passes through, so they ride on the
@@ -341,6 +325,16 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
                 # Every call the run left for the client to execute has no `TOOL_CALL_RESULT` yet.
                 return RunFinishedSuccessOutcome(pending_tool_call_ids=[call.tool_call_id for call in output.calls])
         return RunFinishedSuccessOutcome()
+
+    async def _closing_events(
+        self, exc: Exception, cancelled: RunCancelled | None, on_cancel: OnCancelFunc[BaseEvent] | None
+    ) -> AsyncGenerator[BaseEvent, None]:
+        async with aclosing(super()._closing_events(exc, cancelled, on_cancel)) as events:
+            async for event in events:
+                # `RUN_ERROR` is terminal whoever emits it, such as an `on_error` override that doesn't call `super()`.
+                if event.type == EventType.RUN_ERROR:
+                    self._error = True
+                yield event
 
     async def on_error(self, error: Exception) -> AsyncIterator[BaseEvent]:
         self._error = True
