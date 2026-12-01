@@ -14,6 +14,8 @@ from pydantic_ai._mcp_apps import MCP_APP_METADATA_KEY, MCPAppToolResult
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.messages import (
     BaseToolReturnPart,
+    BinaryContent,
+    FileUrl,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
@@ -28,6 +30,7 @@ from pydantic_ai.messages import (
     ToolReturnContent,
     ToolReturnPart,
     ToolUIVisibility,
+    _multi_modal_content_identifier,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
 )
 
@@ -141,6 +144,18 @@ def client_error_text(part: BaseToolReturnPart[Any]) -> str:
     `TextContent`, which the text otherwise includes as JSON.
     """
     return replace(part, content=without_internal_text_metadata(part.content)).model_response_str(wrap_if_error=False)
+
+
+def custom_file_identifier(item: BinaryContent | FileUrl) -> str | None:
+    """The identifier `load_messages` could not compute again from the file's content, if any.
+
+    `_identifier` alone doesn't say: `BinaryContent.narrow_type` and a reload from JSON store the computed hash there.
+    """
+    identifier = item._identifier  # pyright: ignore[reportPrivateUsage]
+    if not identifier:
+        return None
+    content = item.data if isinstance(item, BinaryContent) else item.url
+    return None if identifier == _multi_modal_content_identifier(content) else identifier
 
 
 def mcp_app_ui_payload(app: MCPAppToolResult) -> dict[str, Any]:

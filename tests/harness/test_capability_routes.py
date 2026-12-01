@@ -155,7 +155,7 @@ PROBES: dict[str, Calls] = {
 }
 """Capabilities built only here, whose calls put more than their return value in the history, so every route has a
 part to compare while few cases' calls do: one returns `ToolReturn.content`, one calls `ctx.enqueue` with text, and one
-enqueues a request-scoped system prompt. What they put there is fixed, so their routes are also compared on content."""
+enqueues a request-scoped instruction. What they put there is fixed, so their routes are also compared on content."""
 
 _ISSUE = 'https://github.com/pydantic/pydantic-ai/issues/'
 _PLAN_IN_CARRIER = (
