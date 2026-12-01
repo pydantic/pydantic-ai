@@ -165,8 +165,6 @@ _TEXT_ONLY_MODELS = [
     'zai-glm-5',
     'zai-glm-latest',
     'glm-5-latest',
-    'zai-glm-5-2',
-    'glm-5-2',
 ]
 
 

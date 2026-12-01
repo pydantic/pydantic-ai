@@ -55,6 +55,7 @@ from pydantic_ai.exceptions import (
     ModelHTTPError,
     ModelRateLimitError,
     ModelRetry,
+    ModelTimeoutError,
     PydanticAIDeprecationWarning,
     TransportPhase,
     UnexpectedModelBehavior,
@@ -3175,6 +3176,10 @@ def _connect_error(request: httpx2.Request) -> httpx2.Response:
     raise httpx2.ConnectError('connection refused', request=request)
 
 
+def _read_timeout(request: httpx2.Request) -> httpx2.Response:
+    raise httpx2.ReadTimeout('timed out', request=request)
+
+
 def _stream_breaking_off(request: httpx2.Request) -> httpx2.Response:
     return httpx2.Response(
         200,
@@ -3193,8 +3198,12 @@ def _legacy_connect_error(request: httpx.Request) -> httpx.Response:
     raise httpx.ConnectError('connection refused', request=request)
 
 
-def _legacy_client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.MockTransport(_legacy_connect_error))
+def _legacy_read_timeout(request: httpx.Request) -> httpx.Response:
+    raise httpx.ReadTimeout('timed out', request=request)
+
+
+def _legacy_client(handler: Callable[[httpx.Request], httpx.Response]) -> Callable[[], httpx.AsyncClient]:
+    return lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
 
 # The provider warns that it's deprecated when handed a legacy client.
@@ -3204,33 +3213,85 @@ _LEGACY_CLIENT_DEPRECATED = pytest.mark.filterwarnings(
 
 
 @pytest.mark.parametrize(
-    ('http_client', 'stream', 'message', 'cause', 'phase'),
+    ('http_client', 'stream', 'message', 'cause', 'error', 'phase'),
     [
         pytest.param(
-            _client(_connect_error), False, 'connection refused', httpx2.ConnectError, 'connect', id='connect'
+            _client(_connect_error),
+            False,
+            'connection refused',
+            httpx2.ConnectError,
+            ModelConnectionError,
+            'connect',
+            id='connect',
         ),
         pytest.param(
-            _client(_connect_error), True, 'connection refused', httpx2.ConnectError, 'connect', id='stream-connect'
+            _client(_connect_error),
+            True,
+            'connection refused',
+            httpx2.ConnectError,
+            ModelConnectionError,
+            'connect',
+            id='stream-connect',
         ),
         pytest.param(
-            _client(_stream_breaking_off), True, 'connection reset', httpx2.ReadError, 'read', id='mid-stream'
+            _client(_stream_breaking_off),
+            True,
+            'connection reset',
+            httpx2.ReadError,
+            ModelConnectionError,
+            'read',
+            id='mid-stream',
         ),
         pytest.param(
-            _legacy_client,
+            _client(_read_timeout), False, 'timed out', httpx2.ReadTimeout, ModelTimeoutError, 'read', id='timeout'
+        ),
+        pytest.param(
+            _client(_read_timeout),
+            True,
+            'timed out',
+            httpx2.ReadTimeout,
+            ModelTimeoutError,
+            'read',
+            id='stream-timeout',
+        ),
+        pytest.param(
+            _legacy_client(_legacy_connect_error),
             False,
             'connection refused',
             httpx.ConnectError,
+            ModelConnectionError,
             'connect',
             id='legacy-connect',
             marks=_LEGACY_CLIENT_DEPRECATED,
         ),
         pytest.param(
-            _legacy_client,
+            _legacy_client(_legacy_connect_error),
             True,
             'connection refused',
             httpx.ConnectError,
+            ModelConnectionError,
             'connect',
             id='legacy-stream-connect',
+            marks=_LEGACY_CLIENT_DEPRECATED,
+        ),
+        pytest.param(
+            _legacy_client(_legacy_read_timeout),
+            False,
+            'timed out',
+            httpx.ReadTimeout,
+            ModelTimeoutError,
+            'read',
+            id='legacy-timeout',
+            marks=_LEGACY_CLIENT_DEPRECATED,
+        ),
+        pytest.param(
+            _legacy_client(_legacy_read_timeout),
+            True,
+            'timed out',
+            httpx.ReadTimeout,
+            ModelTimeoutError,
+            'read',
+            id='legacy-stream-timeout',
             marks=_LEGACY_CLIENT_DEPRECATED,
         ),
     ],
@@ -3241,11 +3302,13 @@ async def test_model_transport_error(
     stream: bool,
     message: str,
     cause: type[Exception],
+    error: type[ModelConnectionError],
     phase: TransportPhase,
 ) -> None:
     """`mistralai` doesn't wrap transport failures; a cassette can't replay one, so a mock transport raises it.
 
-    A deprecated legacy `httpx.AsyncClient` raises its own exceptions, which must be mapped the same way.
+    A timeout is a `ModelTimeoutError`. A deprecated legacy `httpx.AsyncClient` raises its own exceptions, which must
+    be mapped the same way.
     """
     async with http_client() as client:
         provider = MistralProvider(api_key='test-key', http_client=client, base_url='http://localhost')
@@ -3257,7 +3320,7 @@ async def test_model_transport_error(
             else:
                 await agent.run('hello')
 
-    assert type(exc_info.value) is ModelConnectionError
+    assert type(exc_info.value) is error
     assert exc_info.value.phase == phase
     assert exc_info.value.message == message
     assert isinstance(exc_info.value.__cause__, cause)
@@ -4839,6 +4902,8 @@ async def test_user_agent_and_extra_headers_on_the_wire(
         pytest.param('mistral-small-latest', False, None, id='not-strict'),
         # The profile's `InlineDefsJsonSchemaTransformer` fills in `strict=True` for the tool, which didn't ask.
         pytest.param('zai-glm-5-3', None, None, id='inferred-by-schema-transformer'),
+        # On that profile an explicit `strict=True` can't be told apart from the filled-in one, so it isn't sent either.
+        pytest.param('zai-glm-5-3', True, None, id='transformer-suppresses-explicit-strict'),
     ],
 )
 async def test_tool_strict_on_the_wire(
