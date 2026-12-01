@@ -9,8 +9,9 @@ here: `tests/test_history_append_only.py` and `tests/test_capability_combine.py`
 whose `calls` run its tools is also run by the `CONTRACTS` at the end of this module, which
 `tests/harness/test_capability_contracts.py` checks, and under each durable engine, by
 `tests/harness/test_durable_tool_io.py` (DBOS), `tests/harness/test_durable_temporal_replay.py` (Temporal),
-`tests/harness/test_durable_prefect.py` (Prefect), `tests/harness/test_durable_aws_lambda.py` (AWS Lambda) and
-`tests/harness/test_durable_absurd.py` (Absurd), which check the units its calls record against its `durable_steps`. A case whose capability contributes a toolset
+`tests/harness/test_durable_prefect.py` (Prefect), `tests/harness/test_durable_aws_lambda.py` (AWS Lambda),
+`tests/harness/test_durable_absurd.py` (Absurd) and `tests/harness/test_durable_pgtask.py` (pgtask), which check the
+units its calls record against its `durable_steps`. A case whose capability contributes a toolset
 or a tool hook declares `calls`, or an exemption from `DECLARES_CALLS` with its reason. A public capability's calls
 are defined once, in `pydantic_ai.capabilities.conformance.CALLS` (`pydantic_ai_harness.conformance.CALLS` for
 Pydantic AI Harness), which a third-party durable engine's suite runs, and its case refers to them; only a case
@@ -185,7 +186,8 @@ class DurableSteps:
     """The durable units a case's calls record under each engine, in the order they record them.
 
     The names are persisted: a workflow recorded by one release replays by them in the next, so `DURABLE_DBOS`,
-    `DURABLE_TEMPORAL`, `DURABLE_PREFECT`, `DURABLE_AWS_LAMBDA` and `DURABLE_ABSURD` fail when a case records anything else. The run's own model requests are left out, as
+    `DURABLE_TEMPORAL`, `DURABLE_PREFECT`, `DURABLE_AWS_LAMBDA`, `DURABLE_ABSURD` and `DURABLE_PGTASK` fail when a case
+    records anything else. The run's own model requests are left out, as
     every case makes one per call, one per follow-up its calls' `follow_ups` counts, and one to answer. A case
     whose tools do no I/O through a durable unit records nothing, which is checked too.
     """
@@ -207,6 +209,10 @@ class DurableSteps:
     `mcp_server__<toolset id>.<operation>` for an MCP server."""
     absurd: tuple[str, ...] = ()
     """Absurd step names, without the `<agent name>__` prefix or the `#<n>` that tells a step's repeats apart:
+    `function_toolset__<toolset id>.call_tool:<tool name>` for a function tool, `capability__<id>.<operation>` for a
+    `durable_operation` or a workspace call, and `mcp_server__<toolset id>.<operation>` for an MCP server."""
+    pgtask: tuple[str, ...] = ()
+    """pgtask step names, without the `<agent name>__` prefix or the occurrence that tells a step's repeats apart:
     `function_toolset__<toolset id>.call_tool:<tool name>` for a function tool, `capability__<id>.<operation>` for a
     `durable_operation` or a workspace call, and `mcp_server__<toolset id>.<operation>` for an MCP server."""
     streams: bool = False
@@ -953,7 +959,7 @@ generator (`scripts/durable_exec_support.py`) read them. An engine that doesn't 
 measured elsewhere. Importing a table imports its engine's SDK, through its package.
 """
 
-PENDING_ENGINES: tuple[Engine, ...] = ('pgtask', 'azure_durable_task', 'render')
+PENDING_ENGINES: tuple[Engine, ...] = ('azure_durable_task', 'render')
 """The engines that don't run `DurableEngineSuite` yet, whose tables list only what is measured elsewhere.
 
 It may only shrink, which `test_every_durability_capability_has_a_suite` pins: a new engine joins with a suite.
@@ -1099,6 +1105,18 @@ task, which Absurd runs again from its stored checkpoints, serves their results 
 `refused` or `broken`.
 
 Absurd runs a function tool in a step named after its toolset's `id`, so the tool's own I/O is recorded, and what a
+retry runs again is the task handler's code around the steps: hooks, instructions and event handlers.
+"""
+
+DURABLE_PGTASK = Contract(
+    'durable_pgtask', applies=lambda _, case: case.calls is not None, exempt=_EngineExemptions('pgtask')
+)
+"""D1: in a pgtask task, a case's calls record the checkpoints its `durable_steps.pgtask` lists, and a retry of the
+task, which pgtask runs again from its stored checkpoints, serves their results without a request. `TestPGTask`
+(`tests/harness/test_durable_pgtask.py`) checks it. Its exemptions are the cases pgtask's support table marks
+`refused` or `broken`.
+
+pgtask runs a function tool in a step named after its toolset's `id`, so the tool's own I/O is recorded, and what a
 retry runs again is the task handler's code around the steps: hooks, instructions and event handlers.
 """
 

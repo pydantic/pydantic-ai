@@ -68,6 +68,7 @@ SUITES: Mapping[Engine, tuple[str, str]] = {
     'prefect': ('tests/harness/test_durable_prefect.py', 'TestPrefect'),
     'aws_lambda': ('tests/harness/test_durable_aws_lambda.py', 'TestAWSLambda'),
     'absurd': ('tests/harness/test_durable_absurd.py', 'TestAbsurd'),
+    'pgtask': ('tests/harness/test_durable_pgtask.py', 'TestPGTask'),
 }
 """The `DurableEngineSuite` subclass of each engine that runs the suite: its module and class."""
 
@@ -115,7 +116,7 @@ def test_every_durability_capability_has_a_suite() -> None:
     """
     assert set(SUITES).isdisjoint(PENDING_ENGINES)
     assert {*SUITES, *PENDING_ENGINES} == set(ENGINES) == set(ENGINE_CAPABILITIES)
-    assert PENDING_ENGINES == snapshot(('pgtask', 'azure_durable_task', 'render'))
+    assert PENDING_ENGINES == snapshot(('azure_durable_task', 'render'))
     assert set(ENGINE_SUPPORT_MODULES) == set(ENGINES)
     for path, class_name in SUITES.values():
         tree = ast.parse((REPO_ROOT / path).read_text())
@@ -138,7 +139,7 @@ def test_measured_cells_only_go_up() -> None:
             'prefect': 57,
             'aws_lambda': 57,
             'absurd': 57,
-            'pgtask': 0,
+            'pgtask': 57,
             'azure_durable_task': 0,
             'render': 0,
         }
