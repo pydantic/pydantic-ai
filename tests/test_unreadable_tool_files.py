@@ -47,6 +47,7 @@ with try_import() as openai_available:
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
     from pydantic_ai.models.openrouter import OpenRouterModel
     from pydantic_ai.profiles.openai import OpenAIModelProfile
+    from pydantic_ai.providers.ollama import OllamaProvider
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.openrouter import OpenRouterProvider
 
@@ -462,6 +463,14 @@ def _openai_chat_without_documents() -> Model:
         provider=OpenAIProvider(api_key='test'),
         profile=OpenAIModelProfile(openai_chat_supports_document_input=False),
     )
+
+
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+def test_openai_chat_on_another_server_keeps_office_documents():
+    """Only OpenAI's own Chat Completions refuses Office files; another server behind `OpenAIChatModel` keeps them."""
+    model = OpenAIChatModel('llama3.2', provider=OllamaProvider(base_url='http://localhost:11434/v1'))
+
+    assert sorted(model.profile.get('supported_document_media_types', ())) == ALL_DOCUMENTS
 
 
 def _openai_responses() -> Model:
