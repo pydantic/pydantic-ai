@@ -427,9 +427,7 @@ async def test_rejected_output_tool_submissions_run_out_of_output_retries():
         await ctx.submit_output('submit_invoice', {'order_id': 'ord_1'})
         return 'assembled'  # pragma: no cover
 
-    with pytest.raises(
-        OutputRetriesExceeded, match=r"Tool 'submit_invoice' exceeded max retries count of 1"
-    ) as exc_info:
+    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(1\)') as exc_info:
         await agent.run('go')
 
     error = exc_info.value
@@ -655,9 +653,7 @@ async def test_inline_approved_tool_runs_out_of_output_retries():
         await ctx.submit_output('submit_invoice', {'order_id': 'ord_1', 'total': 'lots'})
         return 'assembled'  # pragma: no cover
 
-    with pytest.raises(
-        OutputRetriesExceeded, match=r"Tool 'submit_invoice' exceeded max retries count of 0"
-    ) as exc_info:
+    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(0\)') as exc_info:
         await agent.run('go')
 
     assert (exc_info.value.tool_name, exc_info.value.max_retries) == ('submit_invoice', 0)

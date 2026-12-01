@@ -287,16 +287,17 @@ def output_tool_retries_exceeded(
     """The error an output tool call ends the run with once the tool manager refuses to retry it.
 
     The tool manager counts an output tool's retries like any other tool's, so it reports them as
-    `ToolRetriesExceeded`; to the caller they are output retries, so it becomes `OutputRetriesExceeded`
-    with the tool manager's message. Any other `UnexpectedModelBehavior` isn't a retry limit and is
-    reported as exceeding `max_retries`, as before.
+    `ToolRetriesExceeded`; to the caller they are output retries, so it becomes `OutputRetriesExceeded`.
+    Any other `UnexpectedModelBehavior` isn't a retry limit and stays a plain one. Both keep the message
+    output-tool exhaustion has always had.
     """
+    message = f'Exceeded maximum output retries ({max_retries})'
     if isinstance(error, exceptions.ToolRetriesExceeded):
         wrapped = exceptions.OutputRetriesExceeded(
-            error.message, tool_name=tool_name, max_retries=error.max_retries, last_cause=error.last_cause
+            message, tool_name=tool_name, max_retries=error.max_retries, last_cause=error.last_cause
         )
     else:
-        wrapped = exceptions.UnexpectedModelBehavior(f'Exceeded maximum output retries ({max_retries})')
+        wrapped = exceptions.UnexpectedModelBehavior(message)
     wrapped.__cause__ = error.__cause__ or error
     return wrapped
 
