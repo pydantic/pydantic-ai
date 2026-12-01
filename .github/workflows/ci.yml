@@ -1465,9 +1465,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/temporal-dev-server
-          key: temporal-cli-proof-15745-${{ runner.os }}-${{ runner.arch }}-${{ matrix.resolution }}-${{ hashFiles('**/uv.lock') }}
+          key: temporal-cli-${{ runner.os }}-${{ runner.arch }}-${{ matrix.resolution }}-${{ hashFiles('**/uv.lock') }}
           restore-keys: |
-            temporal-cli-proof-15745-${{ runner.os }}-${{ runner.arch }}-${{ matrix.resolution }}-
+            temporal-cli-${{ runner.os }}-${{ runner.arch }}-${{ matrix.resolution }}-
 
       - name: install lowest resolution
         if: matrix.resolution == 'lowest'
@@ -1498,21 +1498,13 @@ jobs:
 
           asyncio.run(main())
           '
-          python3 -c 'import socket
-          s = socket.create_server(("127.0.0.1", 18999)); c = []
-          while True: c.append(s.accept())' &
           for i in 1 2 3; do
             (( i == 1 )) || sleep 15
             rm -f ~/.cache/temporal-dev-server/*.downloading
-            ls -la ~/.cache/temporal-dev-server || true
-            proxy=(); if [[ "$i" == 1 && "${{ matrix.suite }}" == harness-temporal ]]; then proxy=(env HTTPS_PROXY=http://127.0.0.1:18999); fi
-            date -u
             if uv run ${{ matrix.resolution == 'lowest' && '--no-sync' || '--all-packages --all-extras --no-extra sentence-transformers' }} \
-              "${proxy[@]}" timeout 60 python -c "$script"; then
-              date -u; ls -la ~/.cache/temporal-dev-server
+              timeout 60 python -c "$script"; then
               exit 0
             fi
-            date -u
             echo "::warning::Temporal binary download attempt $i failed."
           done
           exit 1
@@ -2030,9 +2022,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/temporal-dev-server
-          key: temporal-cli-proof-15745-${{ runner.os }}-${{ runner.arch }}-locked-${{ hashFiles('**/uv.lock') }}
+          key: temporal-cli-${{ runner.os }}-${{ runner.arch }}-locked-${{ hashFiles('**/uv.lock') }}
           restore-keys: |
-            temporal-cli-proof-15745-${{ runner.os }}-${{ runner.arch }}-locked-
+            temporal-cli-${{ runner.os }}-${{ runner.arch }}-locked-
 
       - run: mkdir .coverage
 
