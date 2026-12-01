@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 import logging
 import operator
@@ -15,12 +16,9 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, Hooks, ProcessHistory
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
-    AgentInstructionSource,
     BinaryContent,
-    CapabilityInstructionSource,
     CompactionPart,
-    InstructionDeltaPart,
-    InstructionId,
+    InstructionPart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
@@ -38,6 +36,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.compaction import SlidingWindowCompaction, SummarizingCompaction
@@ -2061,81 +2060,145 @@ class TestEndToEnd:
         assert _request_scoped_texts(history) == ['stay focused', 'stay focused']
 
 
+@pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
 class TestRestateChangedInstructions:
-    def test_repeats_a_changed_instruction_until_it_changes_back(self):
-        """Each request after a change ends with the instruction's current text, as written; none before or after."""
-        rule = {'text': 'Reply only in English.'}
+    @staticmethod
+    def _agent(
+        rules: dict[str, str], *, capability: RestateChangedInstructions | None = None, on_change: Any = 'append'
+    ) -> tuple[Agent[None, str], list[list[ModelMessage]]]:
+        """An agent with one instruction function per rule, plus the requests its model was sent."""
         seen: list[list[ModelMessage]] = []
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            seen.append(messages)
+            seen.append(list(messages))
             return ModelResponse(parts=[TextPart('ok')])
 
-        agent = Agent(
-            FunctionModel(respond),
-            capabilities=[SystemReminders[None](dynamic_reminders=[RestateChangedInstructions()])],
-        )
+        model = FunctionModel(respond, profile=ModelProfile(supports_inline_system_prompts=True))
+        agent = Agent(model, capabilities=[capability or RestateChangedInstructions[None]()])
+        for name in rules:
+            agent.instructions(functools.partial(rules.__getitem__, name), name=name, on_change=on_change)
+        return agent, seen
 
-        @agent.instructions(name='rule', on_change='append')
-        def current_rule() -> str:
-            return rule['text']
+    def test_restates_a_changed_instruction_until_it_changes_back(self):
+        rules = {'rule': 'Reply only in English.'}
+        agent, seen = self._agent(rules)
 
         history = agent.run_sync('one').all_messages()
         assert _request_scoped_texts(seen[-1]) == []
 
-        rule['text'] = 'From now on, reply only in German.'
+        rules['rule'] = 'From now on, reply only in German.'
         history = agent.run_sync('two', message_history=history).all_messages()
         assert _request_scoped_texts(seen[-1][-1:]) == ['From now on, reply only in German.']
         history = agent.run_sync('three', message_history=history).all_messages()
         assert _request_scoped_texts(seen[-1][-1:]) == ['From now on, reply only in German.']
 
-        rule['text'] = 'Reply only in English.'
+        rules['rule'] = 'Reply only in English.'
         agent.run_sync('four', message_history=history)
         assert _request_scoped_texts(seen[-1][-1:]) == []
 
-    @pytest.mark.parametrize(
-        ('delta', 'restated'),
-        [
-            pytest.param(
-                InstructionDeltaPart(id=InstructionId(AgentInstructionSource(), name='rule'), content='new'),
-                'new',
-                id='added-mid-conversation',
-            ),
-            pytest.param(
-                InstructionDeltaPart(
-                    id=InstructionId(AgentInstructionSource(), name='rule'), content='new', authority='user'
-                ),
-                None,
-                id='below-operator',
-            ),
-            pytest.param(
-                InstructionDeltaPart(id=InstructionId(CapabilityInstructionSource('plan'), name='rule'), content='new'),
-                None,
-                id='capability',
-            ),
-            pytest.param(
-                InstructionDeltaPart(id=InstructionId(AgentInstructionSource(), name='rule'), content=None),
-                None,
-                id='withdrawn',
-            ),
-            pytest.param(
-                InstructionDeltaPart(id=InstructionId(AgentInstructionSource(), name='other'), content='new'),
-                None,
-                id='not-named',
-            ),
-        ],
-    )
-    def test_which_changes_are_repeated(self, delta: InstructionDeltaPart, restated: str | None):
-        messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('hi'), delta])]
-        assert RestateChangedInstructions(names=['rule'])(_ctx(messages=messages)) == restated
+    def test_restates_the_latest_value_of_an_instruction_changed_twice(self):
+        rules = {'rule': 'A'}
+        agent, seen = self._agent(rules)
+        history = agent.run_sync('one').all_messages()
+        rules['rule'] = 'B'
+        history = agent.run_sync('two', message_history=history).all_messages()
+        rules['rule'] = 'C'
+        agent.run_sync('three', message_history=history)
+        assert _request_scoped_texts(seen[-1][-1:]) == ['C']
 
-    def test_repeats_every_changed_instruction_in_order_of_first_change(self):
-        def change(name: str, content: str) -> InstructionDeltaPart:
-            return InstructionDeltaPart(id=InstructionId(AgentInstructionSource(), name=name), content=content)
+    def test_restates_on_every_step_of_a_run(self):
+        rules = {'rule': 'A'}
+        agent, seen = self._agent(rules)
+        calls = 0
 
-        messages: list[ModelMessage] = [
-            ModelRequest(parts=[change('b', 'B1')]),
-            ModelRequest(parts=[change('a', 'A1')]),
-            ModelRequest(parts=[change('b', 'B2')]),
-        ]
-        assert RestateChangedInstructions()(_ctx(messages=messages)) == 'B2\n\nA1'
+        @agent.tool_plain
+        def change() -> str:
+            rules['rule'] = 'B'
+            return 'done'
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            seen.append(list(messages))
+            if calls == 1:
+                return ModelResponse(parts=[ToolCallPart('change', {})])
+            return ModelResponse(parts=[TextPart('ok')])
+
+        with agent.override(model=FunctionModel(respond, profile=ModelProfile(supports_inline_system_prompts=True))):
+            agent.run_sync('go')
+        assert len(seen) == 2
+        assert _request_scoped_texts(seen[0][-1:]) == []
+        assert _request_scoped_texts(seen[1][-1:]) == ['B']
+
+    def test_names_limits_which_instructions_are_restated(self):
+        rules = {'a': 'A1', 'b': 'B1'}
+        agent, seen = self._agent(rules, capability=RestateChangedInstructions(names=['b']))
+        history = agent.run_sync('one').all_messages()
+        rules.update(a='A2', b='B2')
+        agent.run_sync('two', message_history=history)
+        assert _request_scoped_texts(seen[-1][-1:]) == ['B2']
+
+    def test_restates_every_changed_instruction_as_one_part(self):
+        rules = {'a': 'A1', 'b': 'B1', 'c': 'C1'}
+        agent, seen = self._agent(rules)
+        history = agent.run_sync('one').all_messages()
+        rules.update(a='A2', b='B2')
+        agent.run_sync('two', message_history=history)
+        last = seen[-1][-1]
+        assert isinstance(last, ModelRequest)
+        reminders = [part for part in last.parts if isinstance(part, SystemPromptPart) and part.scope == 'request']
+        assert [part.content for part in reminders] == ['A2\n\nB2']
+
+    def test_rewrite_instructions_are_not_restated(self):
+        rules = {'rule': 'A'}
+        agent, seen = self._agent(rules, on_change='rewrite')
+        history = agent.run_sync('one').all_messages()
+        rules['rule'] = 'B'
+        agent.run_sync('two', message_history=history)
+        assert _request_scoped_texts(seen[-1]) == []
+
+    def test_capability_instructions_are_not_restated(self):
+        text = {'value': 'A'}
+
+        class Source(AbstractCapability[None]):
+            id = 'source'
+
+            def get_instructions(self) -> Any:
+                return lambda: InstructionPart(content=text['value'], name='cap', on_change='append')
+
+        seen: list[list[ModelMessage]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(list(messages))
+            return ModelResponse(parts=[TextPart('ok')])
+
+        agent = Agent(
+            FunctionModel(respond, profile=ModelProfile(supports_inline_system_prompts=True)),
+            capabilities=[Source(), RestateChangedInstructions[None]()],
+        )
+        history = agent.run_sync('one').all_messages()
+        text['value'] = 'B'
+        agent.run_sync('two', message_history=history)
+        assert _request_scoped_texts(seen[-1]) == []
+
+    def test_nothing_accumulates_in_history(self):
+        rules = {'rule': 'A'}
+        agent, _ = self._agent(rules)
+        history = agent.run_sync('one').all_messages()
+        rules['rule'] = 'B'
+        history = agent.run_sync('two', message_history=history).all_messages()
+        history = agent.run_sync('three', message_history=history).all_messages()
+        reminders = [part for message in history for part in message.parts if isinstance(part, ReminderPart)]
+        # One per request after the change, each its own request's and not carried into the next.
+        assert [(part.content, part.scope) for part in reminders] == [('B', 'request'), ('B', 'request')]
+
+    async def test_a_provider_resume_turn_is_left_alone(self):
+        ctx = _ctx(messages=[])
+        request_context = ModelRequestContext(
+            model=TestModel(),
+            messages=[ModelRequest(parts=[UserPromptPart('hi')]), ModelResponse(parts=[TextPart('ok')])],
+            model_settings=None,
+            model_request_parameters=ModelRequestParameters(),
+        )
+        assert await RestateChangedInstructions().before_model_request(ctx, request_context) is request_context
+        assert ctx.enqueued == []
