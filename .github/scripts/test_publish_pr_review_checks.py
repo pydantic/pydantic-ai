@@ -109,8 +109,9 @@ class FakeGitHub:
         return 'https://github.com/o/r/pull/1#pullrequestreview-1'
 
     def posted_finding_keys(self) -> set[str]:
-        bodies = [str(comment['body']) for review in self.reviews for comment in review.comments]
-        return {key[1] for body in bodies if (key := FINDING_KEY.search(body))}
+        bodies = [review.body for review in self.reviews]
+        bodies += [str(comment['body']) for review in self.reviews for comment in review.comments]
+        return {key for body in bodies for key in FINDING_KEY.findall(body)}
 
 
 def _states(github: FakeGitHub) -> list[tuple[str, CommitStatus]]:
@@ -444,6 +445,15 @@ def test_a_finding_on_a_file_whose_patch_github_omitted_goes_in_the_review_body(
     [review] = github.reviews
     assert review.comments == []
     assert '### `a.py:3` (`RIGHT`)' in review.body
+
+
+def test_a_finding_in_the_review_body_is_not_posted_again(tmp_path: Path) -> None:
+    """A rerun finds the key in the earlier review's body, and the repeated finding still fails the status."""
+    github = FakeGitHub(files=[PullFile(filename='a.py')])
+    _publish_on(github, tmp_path, HEAD, _finding('Fix.'))
+    _publish_on(github, tmp_path, HEAD, _finding('Fix.'))
+    assert len(github.reviews) == 1
+    assert [status[1:3] for status in github.statuses] == [('failure', 'Blocking findings: general')] * 2
 
 
 @pytest.mark.parametrize(
