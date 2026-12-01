@@ -13,7 +13,9 @@ from datetime import datetime
 from importlib.util import find_spec
 from types import ModuleType, NoneType
 from typing import Any, cast
+from unittest.mock import AsyncMock, patch
 
+import httpx2
 import pytest
 from pydantic import BaseModel
 
@@ -695,6 +697,53 @@ class TestWebFetchDomainFiltersBesideLocal:
         with pytest.raises(UserError, match='requires `local=True`'):
             capability()
 
+    @pytest.mark.parametrize(
+        ('capability', 'allowed_domains', 'blocked_domains'),
+        [
+            pytest.param(
+                WebFetch(native=WebFetchTool(allowed_domains=['a.com']), local=True), ['a.com'], None, id='allowed'
+            ),
+            pytest.param(
+                WebFetch(native=WebFetchTool(blocked_domains=['a.com']), local=True), None, ['a.com'], id='blocked'
+            ),
+            pytest.param(
+                WebFetch(
+                    native=WebFetchTool(allowed_domains=['a.com'], blocked_domains=['b.a.com']),
+                    allowed_domains=['a.com'],
+                    local=True,
+                ),
+                ['a.com'],
+                ['b.a.com'],
+                id='one-on-both-sides',
+            ),
+            pytest.param(
+                WebFetch(native=False, local=True, allowed_domains=['a.com']), ['a.com'], None, id='native-disabled'
+            ),
+        ],
+    )
+    async def test_bundled_tool_applies_filters_of_the_native_tool(
+        self,
+        allow_model_requests: None,
+        capability: WebFetch[object],
+        allowed_domains: list[str] | None,
+        blocked_domains: list[str] | None,
+    ):
+        """The bundled tool runs in place of the native tool, so it applies the same filters."""
+
+        def respond(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('web_fetch', {'url': 'https://a.com'})])
+
+        response = httpx2.Response(200, text='Hello', headers={'content-type': 'text/plain'})
+        model = FunctionModel(respond, profile=ModelProfile(supported_native_tools=frozenset()))
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download', new_callable=AsyncMock, return_value=response
+        ) as safe_download:
+            await Agent(model, capabilities=[capability]).run('fetch')
+        sent = safe_download.call_args.kwargs
+        assert (sent['allowed_domains'], sent['blocked_domains']) == (allowed_domains, blocked_domains)
+
     def test_raises_without_web_fetch_group(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setitem(sys.modules, 'pydantic_ai.common_tools.web_fetch', None)
         with pytest.raises(UserError, match='requires `local=True`'):
@@ -712,6 +761,13 @@ class TestWebFetchDomainFiltersBesideLocal:
             pytest.param(
                 lambda: WebFetch(local=web_fetch_tool(allowed_domains=['a.com']), allowed_domains=['a.com']),
                 id='bundled-tool-same-domains',
+            ),
+            pytest.param(
+                lambda: WebFetch(
+                    local=web_fetch_tool(allowed_domains=['a.com'], blocked_domains=['b.a.com']),
+                    allowed_domains=['a.com'],
+                ),
+                id='bundled-tool-more-domains',
             ),
             pytest.param(
                 lambda: replace(WebFetch(local=True, allowed_domains=['a.com']), max_content_tokens=10), id='replaced'
@@ -882,6 +938,72 @@ class TestNativeRestrictions:
     ):
         with pytest.raises(UserError, match=rf'sets `{field}`, but the `\w+` instance in `native` does not set'):
             await _sent_native_tools(*capabilities)
+
+    @pytest.mark.parametrize(
+        ('capabilities', 'field'),
+        [
+            pytest.param(
+                [WebFetch(native=WebFetchTool(allowed_domains=['a.com'])), WebFetch()],
+                'allowed_domains',
+                id='web-fetch',
+            ),
+            pytest.param(
+                [WebFetch(native=WebFetchTool(blocked_domains=['a.com'])), WebFetch(blocked_domains=['b.com'])],
+                'blocked_domains',
+                id='web-fetch-other-value',
+            ),
+            pytest.param([WebSearch(native=WebSearchTool(max_uses=3)), WebSearch()], 'max_uses', id='web-search'),
+            pytest.param(
+                [WebSearch(native=WebSearchTool(external_web_access=False)), WebSearch()],
+                'external_web_access',
+                id='web-search-external-web-access',
+            ),
+            pytest.param(
+                [XSearch(native=XSearchTool(allowed_x_handles=['a'])), XSearch()], 'allowed_x_handles', id='x-search'
+            ),
+        ],
+    )
+    async def test_restricted_instance_replaced_by_merge_raises(
+        self, capabilities: list[AbstractCapability[object]], field: str
+    ):
+        with pytest.raises(UserError, match=rf'instance in `native` sets `{field}`, but merging'):
+            await _sent_native_tools(*capabilities)
+
+    @pytest.mark.parametrize(
+        ('capabilities', 'expected'),
+        [
+            pytest.param(
+                [WebFetch(native=WebFetchTool(allowed_domains=['a.com'])), WebFetch(allowed_domains=['a.com'])],
+                WebFetchTool(allowed_domains=['a.com']),
+                id='same-value',
+            ),
+            pytest.param(
+                [WebFetch(native=WebFetchTool()), WebFetch(max_uses=3)], WebFetchTool(max_uses=3), id='unrestricted'
+            ),
+            # `external_web_access=True` doesn't restrict the search.
+            pytest.param(
+                [WebSearch(native=WebSearchTool(external_web_access=True)), WebSearch()],
+                WebSearchTool(),
+                id='unrestricting',
+            ),
+            # The earlier capability sets the domain itself, so it merges like any other collection.
+            pytest.param(
+                [replace(WebFetch(allowed_domains=['a.com'])), WebFetch(allowed_domains=['b.com'])],
+                WebFetchTool(allowed_domains=['a.com', 'b.com']),
+                id='replaced',
+            ),
+            # Both are passed, and the later one wins.
+            pytest.param(
+                [WebFetch(native=WebFetchTool(allowed_domains=['a.com'])), WebFetch(native=WebFetchTool(max_uses=3))],
+                WebFetchTool(max_uses=3),
+                id='two-instances',
+            ),
+        ],
+    )
+    async def test_merged_tool_is_sent(
+        self, capabilities: list[AbstractCapability[object]], expected: AbstractNativeTool
+    ):
+        assert await _sent_native_tools(*capabilities) == [expected]
 
     @pytest.mark.parametrize(
         ('capability', 'expected'),

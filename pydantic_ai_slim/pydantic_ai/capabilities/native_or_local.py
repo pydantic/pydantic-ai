@@ -25,6 +25,13 @@ NativeRestriction: TypeAlias = list[str] | int | None
 """The value of a field that narrows what a native tool may do, or `None` when it's unset."""
 
 
+def _same_restriction(first: NativeRestriction, second: NativeRestriction) -> bool:
+    # The order of domains, handles or tool names doesn't change what they restrict.
+    if isinstance(first, list) and isinstance(second, list):
+        return set(first) == set(second)
+    return first == second
+
+
 @dataclass(init=False)
 class NativeOrLocalTool(AbstractCapability[AgentDepsT]):
     """Capability that pairs a provider-native tool with a local fallback.
@@ -231,20 +238,38 @@ class NativeOrLocalTool(AbstractCapability[AgentDepsT]):
         """Raise if this capability sets a restricting field that `native`, a tool it didn't build, doesn't match."""
         if not isinstance(native, AbstractNativeTool):
             return
-        unmatched: list[str] = []
-        for name, (declared, carried) in self._native_restrictions(native).items():
-            if isinstance(declared, list) and isinstance(carried, list):
-                # The order of domains, handles or tool names doesn't change what they restrict.
-                matches = set(declared) == set(carried)
-            else:
-                matches = declared is None or declared == carried
-            if not matches:
-                unmatched.append(f'`{name}`')
+        unmatched = [
+            f'`{name}`'
+            for name, (declared, carried) in self._native_restrictions(native).items()
+            if declared is not None and not _same_restriction(declared, carried)
+        ]
         if unmatched:
             raise UserError(
                 f'`{type(self).__name__}` sets {", ".join(unmatched)}, but the `{type(native).__name__}` {source} does not '
                 "set the same value. Set it on that tool too, or use `native=True` to build the tool from the capability's "
                 'fields.'
+            )
+
+    def _check_merged_native_restrictions(self, merged: NativeOrLocalTool[AgentDepsT]) -> None:
+        """Raise if `merged` builds its native tool without a restriction that only this capability's passed tool sets.
+
+        `native=True` is the default, so a later capability that merely leaves it replaces an earlier instance.
+        """
+        native = self._declared_native
+        if merged._declared_native is not True or not isinstance(native, AbstractNativeTool):
+            return
+        merged_restrictions = merged._native_restrictions(None)
+        dropped = [
+            f'`{name}`'
+            for name, (declared, carried) in self._native_restrictions(native).items()
+            # One the capability sets too took part in the merge, whatever the merge made of it.
+            if declared is None and carried is not None and not _same_restriction(merged_restrictions[name][0], carried)
+        ]
+        if dropped:
+            raise UserError(
+                f'A `{type(native).__name__}` instance in `native` sets {", ".join(dropped)}, but merging its '
+                f'`{type(self).__name__}` with a later one that has `native=True` would build a native tool without the '
+                'same value. Set it on the later capability too, or pass that instance as its `native`.'
             )
 
     def get_native_tools(self) -> Sequence[AgentNativeTool[AgentDepsT]]:
@@ -307,7 +332,9 @@ class NativeOrLocalTool(AbstractCapability[AgentDepsT]):
         A native tool the user passed in is left alone: it states its own configuration, and
         rebuilding would discard it. Two of those take the later, like any other value the merge
         cannot reconcile. One that doesn't match a restricting field of the merged configuration
-        raises `UserError`, as it does beside that field on a single capability.
+        raises `UserError`, as it does beside that field on a single capability. So does one that a
+        later `native=True` replaces, when it alone sets a restriction and the merged configuration
+        doesn't set the same value.
 
         The merged instance is validated the way a constructed one is. `replace_no_init` skips
         `__post_init__`, and a merge can reach a combination no constructor would accept -- a
@@ -332,6 +359,8 @@ class NativeOrLocalTool(AbstractCapability[AgentDepsT]):
             ),
         )
         merged.__post_init__()
+        for capability in nol_capabilities:
+            capability._check_merged_native_restrictions(merged)
         return merged
 
     def _apply_native_overrides(self, tool: _NativeToolT, overrides: dict[str, Any]) -> _NativeToolT:

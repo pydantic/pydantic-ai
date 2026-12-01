@@ -138,6 +138,6 @@ class WebSearch(NativeOrLocalTool[AgentDepsT]):
             # Only `False` restricts the search.
             'external_web_access': (
                 False if self.external_web_access is False else None,
-                tool.external_web_access,
+                False if tool.external_web_access is False else None,
             ),
         }

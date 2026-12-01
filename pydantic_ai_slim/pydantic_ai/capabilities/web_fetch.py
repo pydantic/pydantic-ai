@@ -114,8 +114,8 @@ class WebFetch(NativeOrLocalTool[AgentDepsT]):
         fetch_tool = local.function.__self__ if inspect.ismethod(local.function) else None
         return not (
             isinstance(fetch_tool, WebFetchLocalTool)
-            and fetch_tool.allowed_domains == self.allowed_domains
-            and fetch_tool.blocked_domains == self.blocked_domains
+            and self.allowed_domains in (None, fetch_tool.allowed_domains)
+            and self.blocked_domains in (None, fetch_tool.blocked_domains)
         )
 
     def _default_native(self) -> WebFetchTool:
@@ -147,10 +147,12 @@ class WebFetch(NativeOrLocalTool[AgentDepsT]):
                     'WebFetch(local=True) requires the `web-fetch` optional group — '
                     '`pip install "pydantic-ai-slim[web-fetch]"`.'
                 ) from e
-            return web_fetch_tool(
-                allowed_domains=self.allowed_domains,
-                blocked_domains=self.blocked_domains,
-            )
+            allowed_domains, blocked_domains = self.allowed_domains, self.blocked_domains
+            if isinstance(self.native, WebFetchTool):
+                # A filter set only on the native tool applies to the bundled tool that stands in for it too.
+                allowed_domains = self.native.allowed_domains if allowed_domains is None else allowed_domains
+                blocked_domains = self.native.blocked_domains if blocked_domains is None else blocked_domains
+            return web_fetch_tool(allowed_domains=allowed_domains, blocked_domains=blocked_domains)
         raise UserError(
             f'WebFetch(local={name!r}) is not a known strategy. '
             'Pass `local=True` for the default markdownify-based tool, or a Tool/callable directly.'
