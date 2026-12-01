@@ -17,7 +17,13 @@ import anyio
 import pytest
 
 from pydantic_ai import Agent, AgentRunResultEvent, AgentStreamEvent, RunContext
-from pydantic_ai._enqueue import EnqueueGuard, recording_unit_side_effects
+from pydantic_ai._enqueue import (
+    EnqueueGuard,
+    PendingMessage,
+    PendingMessageQueue,
+    UnitSideEffects,
+    recording_unit_side_effects,
+)
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.durable_exec import DurabilityEngineSpec, DurableRunContext
 from pydantic_ai.durable_exec._base import BaseDurabilityCapability
@@ -29,6 +35,7 @@ from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     ToolConfig,
     _ToolReturn,  # pyright: ignore[reportPrivateUsage]
+    apply_unit_side_effects,
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -289,8 +296,8 @@ async def test_recovery_after_a_crash_keeps_the_enqueued_message_exactly_once():
     assert _event_shape(events).count((2, 2, 'call-1')) == 1
 
 
-class _NoteOnFirstRequest(AbstractCapability[Any]):
-    id = 'note_on_first_request'
+class _HouseStyleNote(AbstractCapability[Any]):
+    id = 'house_style_note'
 
     def __init__(self, calls: list[int]) -> None:
         self.calls = calls
@@ -300,8 +307,7 @@ class _NoteOnFirstRequest(AbstractCapability[Any]):
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         self.calls.append(len(request_context.messages))
-        if len(request_context.messages) == 1:
-            ctx.enqueue('Remember the house style.')
+        ctx.enqueue('Remember the house style.')
         return request_context
 
 
@@ -313,7 +319,7 @@ async def test_durable_model_request_hook_enqueue_is_recorded_and_replayed():
         return Agent(
             FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')])),
             name='hook',
-            capabilities=[_NoteOnFirstRequest(calls), *durability],
+            capabilities=[_HouseStyleNote(calls), *durability],
         )
 
     plain = await build().run('Write it')
@@ -532,3 +538,27 @@ async def test_parallel_tool_calls_queue_carried_messages_in_call_order_on_first
 
     assert queued(first_run.all_messages()) == ['from first', 'from second']
     assert queued(replayed.all_messages()) == queued(first_run.all_messages())
+
+
+def test_closed_queue_refuses_carried_content():
+    """A message a unit carried can't be queued once the run's queue has closed at its end."""
+    queue = PendingMessageQueue()
+    queue.drain_at_end()  # Nothing was pending, so the queue closes with the run.
+    pending = PendingMessage(messages=[ModelRequest(parts=[UserPromptPart('late')])])
+
+    with pytest.raises(UserError, match='the agent run has ended'):
+        queue.append_in_call_order(pending, (1, 0))
+
+
+async def test_carried_message_for_a_call_not_in_history_is_queued_in_arrival_order():
+    """A tool call the history doesn't hold, such as a nested call `CodeMode` makes, has no position to order by."""
+    queue = PendingMessageQueue()
+    ctx = RunContext[None](
+        deps=None, model=TestModel(), usage=RunUsage(), tool_call_id='nested-call', pending_messages=queue
+    )
+    first = PendingMessage(messages=[ModelRequest(parts=[UserPromptPart('first')])])
+    second = PendingMessage(messages=[ModelRequest(parts=[UserPromptPart('second')])])
+
+    await apply_unit_side_effects(ctx, UnitSideEffects(enqueued=[first, second]), run_here=set())
+
+    assert list(queue) == [first, second]
