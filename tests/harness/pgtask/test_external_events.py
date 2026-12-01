@@ -164,7 +164,7 @@ async def test_a_timeout_denies_the_call(pgtask_db: PGTaskDatabase) -> None:
 async def test_a_replay_after_a_timeout_denies_again_without_waiting(
     pgtask_db: PGTaskDatabase, late_resolution: bool
 ) -> None:
-    """pgtask checkpoints the wait's `None` when the timeout elapses, so a later attempt replays the timeout:
+    """pgtask checkpoints the timeout (as `{'outcome': 'timeout'}`, returned to the waiter as `None`), so a later attempt replays the timeout:
     it doesn't wait again, and a resolution that arrived after the timeout doesn't change the outcome."""
     records = _Records()
     agent = _agent(records, timeout=timedelta(seconds=0.3))
@@ -183,7 +183,7 @@ async def test_a_replay_after_a_timeout_denies_again_without_waiting(
     assert records.asked_about == [['call-1']]
     assert records.deleted == []
     stored = await checkpoints(pgtask_db, task_id)
-    assert stored[('approvals__external_event.deferred_tool_calls.signal', 0)] is None
+    assert stored[('approvals__external_event.deferred_tool_calls.signal', 0)] == {'outcome': 'timeout'}
 
 
 async def test_an_answer_from_ask_does_not_suspend(pgtask_db: PGTaskDatabase) -> None:
