@@ -69,37 +69,37 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 1226
+          total_tokens: 1200
           total_input_tokens: 1144
           input_tokens_by_modality:
-          - modality: text
-            tokens: 56
           - modality: image
             tokens: 1088
-          total_output_tokens: 21
+          - modality: text
+            tokens: 56
+          total_output_tokens: 18
           output_tokens_by_modality:
           - modality: text
-            tokens: 21
+            tokens: 18
           total_tool_use_tokens: 0
-          total_thought_tokens: 61
+          total_thought_tokens: 38
           initial_input_tokens: 1144
         role: model
-        created: 2026-11-30T20:03:41Z
-        updated: 2026-11-30T20:03:41Z
+        created: 2026-12-02T22:24:28Z
+        updated: 2026-12-02T22:24:28Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a1+bBadrBElmEvOkdbmgn64OFYd4P2/K5qRsTJXsRSmDus0FbEy20/LVa2HkKnmALZeKA2sj0wtCXXhpXrFwFg8t1HjYbk2z9zE30FmWwZRhK3yitEHGDSNQhNDnUNFGlzYd+jqMA1qMEKPfAEz7iZLwwTom7rU4rVOjKTWBbrjd8Jj44eiND01sGtO5mw0acIy0LSz5e6XMj/UgXI/IcwCJ8vHDb6pkYTkEx6cMeAC2HvJYcM6HFKBXWs29GqWMxNjYsb7ttDhLb0z8OdtgIBirElDnheaY29L2glpzX0lesHGnmLKi0eRnympcb7uE8ZuPf200DlVMA84Y6M6eisTP55SUlbjeJkS+Z9RNCGm3PZE7KfCcScd3TmtnFtO6mdL2MPIz0L6Qibvrj9IZNLaoVsiwTuuC0BOfz9PfEzdiL6gPVBCWvM9k3fvCz4PKlsRlcYFsJeDovPfEyYTuWwNifpViUUQWjJPtRg2jwDrwVXPdpO1AmT3FknBSgaHLvHYYXmz3ytP1mwEvp5t0KKYTAqo=
+            AY89a19ouVO4XU+4nQLW4BbVbSPuScxGaiKeiN8CVxZjBh8z6ImY7mk3fYMnFj0NaWepI4eceKKFKpBeC0VpapoysX3s/VyirY0Bl7GUP/k3f1Wx/o2AyMid/DnD2qXbyMVEPmzgMrKd/jiFtDEWF2wpE7O8S2G/kboN+DB8VnYdj0aoDwmcTirBRuiJV4cNJwiBBiUSHz0j+PRRFzbkiJ9wTo0r+y94kV0P0nyy0QVVlaoy09DHQKpt56R36HxPuZxXXS3xs20W6PJpz699a8UsEbe0SH/kptiM0DZxgq9OVwWyfL1LWrqAIl5RRVh8i6vBpbE3LQLTuh+j8qcJLZbiKupkvrhWiCzg+st3v3rzNvLfMUZnHKK1bysYUvu6azPF3WqieDF/RPSWCg==
           type: thought
         - content:
           - text: >-
-              The file is an image showing a cross-section slice of a ripe green kiwi fruit
-              against a white background.
+              The image shows a cross-section of a fresh green kiwi fruit against a white
+              background.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:03:41.481776+00:00
+  recorded_at: 2026-12-02T22:24:28.302215+00:00
 - request:
     method: POST
     uri: >-
@@ -169,37 +169,37 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 1199
+          total_tokens: 1202
           total_input_tokens: 1144
           input_tokens_by_modality:
-          - modality: text
-            tokens: 56
           - modality: image
             tokens: 1088
-          total_output_tokens: 19
+          - modality: text
+            tokens: 56
+          total_output_tokens: 21
           output_tokens_by_modality:
           - modality: text
-            tokens: 19
+            tokens: 21
           total_tool_use_tokens: 0
-          total_thought_tokens: 36
+          total_thought_tokens: 37
           initial_input_tokens: 1144
         role: model
-        created: 2026-11-30T20:03:43Z
-        updated: 2026-11-30T20:03:43Z
+        created: 2026-12-02T22:24:30Z
+        updated: 2026-12-02T22:24:30Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a1+dgbPMOkfOkFETyJ1KcoJ8WJpmLCZVpTnxNJbMuS2s2UGY644P6zCKBW7FdYTW9JMPH/2SlDbpQU2G4O5FMtk4c+zKyTPG8L4OFUuZl1VxgCbie97adhyLcvOVKImR36oB+goBrFpJe/s2ev0bVcOhCT3Wq+xDXkd9dgPhJI7omAsC1O56I+Ko9ueQtF8byTiqejgcx/M15Lt0rE7dQSJoHE8xHkgkw/z+CthfcvGvw1zMOuW+uLVxr4qsW1hPmKcaXSqnoPgLJWlGwK+Ji6iCVWcDNP+SyDt8YVWa8NZXmi6TWUjLfYdjVhWoQ7lWay0eP6b1lTO7oU+W7tVTfh1ph9GtzUfKCF5DFUOyQyhZ4jOxaCvLVrfUt3U7L8+7DTdJ1A==
+            AY89a186Lbbh1CsC3D9kgaEVS2661auersJSOrJHidElYLzdqSjYnE6aYXZJzArgFoFFCKnm51DGwW6L74a0oJCW7XAj8s9+76h5WfSOa/HlsfJFL1Whj+hKvmzAFk02DcGK6YIA+AcZVFhDOzhXJIQwi15K0prCVeBsImV4M7ICH2+Z2gTkB+YjRWQO/9bx/cDU3K4WY7MWQaktZR6VnC3ur/Dlut/V0/3E9+WUAWMrgMnvPZJfhuRF9NtymK4JBMP/QDPOtydaNYqhtRdZ1FDijjyTNRwkJmO1lOemNVjGUhgn9pvjADE2Y2+LCcUaH3IgLTdgJibpzVChiohR8ivOm/If8AMUZwpsxZkZe6hFq+mWsFJqvVV7O7k04iNZ/AiIughZpybftQGBRA==
           type: thought
         - content:
           - text: >-
-              The image shows a cross-section of a ripe, sliced kiwi fruit against a white
-              background.
+              The file is an image showing the cross-section of a sliced green kiwi against a
+              plain white background.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:03:43.508314+00:00
+  recorded_at: 2026-12-02T22:24:30.187995+00:00
 - request:
     method: POST
     uri: >-
@@ -279,35 +279,35 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 1253
+          total_tokens: 1241
           total_input_tokens: 1192
           input_tokens_by_modality:
-          - modality: text
-            tokens: 104
           - modality: image
             tokens: 1088
-          total_output_tokens: 14
+          - modality: text
+            tokens: 104
+          total_output_tokens: 10
           output_tokens_by_modality:
           - modality: text
-            tokens: 14
+            tokens: 10
           total_tool_use_tokens: 0
-          total_thought_tokens: 47
+          total_thought_tokens: 39
           initial_input_tokens: 1192
         role: model
-        created: 2026-11-30T20:03:45Z
-        updated: 2026-11-30T20:03:45Z
+        created: 2026-12-02T22:24:32Z
+        updated: 2026-12-02T22:24:32Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a18Uu0+reM33lNyTmeeg7zlyRAKpjALeb7r7s3mCAG/vMRtFlaQKl2oaVokZsaLfLIGAcPXY0reJVwz3TRzgofFUOT7XcoqGNxtzeczVYIy5wg7SqVeIfGBNx6zhbsx7Cpvp7ZsIL6XRlf8czSPqPURW3G/1g+CGzDvrtI5Yqof2AzMeLQi5aXP+G6wWFxj1NYeqH0jOzFxqwEgQXxJfwlgV4WpqSSUEqowdsf2tUC6SEf1x2OfzfNx2mZjEAFAjlpfrC4cvQUP43zsVpoeLFhJG8nwtzctTkGQig4pvxyEnxcOzyv7BoWQ6oL6w+uexz5BgP70bWfw07M87YFfsUadsWdVkWOLGTTdLkIRGhLb+T/nxu8BGlWjBy0i/whvbkoXLHic6KSSRr6kLvrWXrUEZwP0ABAcT+xRzelljups9pi7N3EjjM+niA8CC
+            AY89a19ExNIFCSXOUttgDDIz1BXGUOi0ekNwiJxB9FAG95ypEbx84uXv1tqKEdn0cKpXxQbFdZkKhkbjdwq5Z+O1jsTlm7SDrQqzC0qm64YIU2bNtXCqOF2GcyvcJIWjOy7EMyS8Bg7QmJSP0l+uf/Y70lJciyQqGhDWiozP/gNrdsMVR9zfTuHPFTlWnZiEyrVaBjIYRbgBVk5OrlB/OLenz6dYjG+bQW+T3TixX1AkjP3h+ai6Mmtsqhg9962GsTRpXlKMUzfQ7R1KwCFwEHmP24gJJWCB4HVwJ/xhS40HTBoC5iA3yp1Ewz1TXbzAro9yc4T00xJtUT22Et4yEUOGwVQMZUCfNEPu/hmDxvhHtXEX/Dt+++CLJyyto6JW5dX855XC8wA/usHDpz0W2m3yCAv3Bw==
           type: thought
         - content:
-          - text: The image shows a cross-section of a fresh green kiwi fruit.
+          - text: The image shows a freshly sliced green kiwi fruit.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:03:45.736850+00:00
+  recorded_at: 2026-12-02T22:24:32.576173+00:00
 - request:
     method: POST
     uri: >-
@@ -377,37 +377,37 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 1201
+          total_tokens: 1206
           total_input_tokens: 1144
           input_tokens_by_modality:
           - modality: image
             tokens: 1088
           - modality: text
             tokens: 56
-          total_output_tokens: 21
+          total_output_tokens: 19
           output_tokens_by_modality:
           - modality: text
-            tokens: 21
+            tokens: 19
           total_tool_use_tokens: 0
-          total_thought_tokens: 36
+          total_thought_tokens: 43
           initial_input_tokens: 1144
         role: model
-        created: 2026-11-30T20:03:47Z
-        updated: 2026-11-30T20:03:47Z
+        created: 2026-12-02T22:24:34Z
+        updated: 2026-12-02T22:24:34Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a1/ox03hHMmvmItB8hg02Ob8RxhNQ2wLK9e8d4cJL/1jbFzz5rNvgHPEFVRr8kzbAqR40gT+FNWbrvpBLMk9XHA/c6iLEnvcGF1emrxZNNIqSLNIcA5ST4cpOxC1lpSPDjre+GPQEmOquMaqCoA55Zw2pCELMksOwf4Seg7Jl1JVGmZkvhgkM7FZ418N8f2SDV8e116EAdGXaJLyPVRd52zslOBkgrlzVr2eA4cGtyMnH1Zvl7xtWJWskCeOoV900xwPQJv/Hh/1SylrfF6bwkatOMOjtm35BGWRypfvAKSnBP0WeUWpn70oGogW7NgHc5w/xpKIhIr5xewFJ293xRiSWjWqPZ5Kgc0vCP9xwUuUTF5vYPjURVqCwt8lvmYIEylAog==
+            AY89a1/DFR3gQrmdIX9o1+fPliyOPJpAEEmcLs4cc1ZSSIuo1LbcWdoqDtbeD4FMAlBTA58EklsEJo0+jAbSM45ynp7Jaa4K2ArWBqvjvHNeezNEvLs7IVaUEZ0IbyJr3seQc6/54j4YGXzl5/VLLuC6UHzPClvlf6mqyZ7g8ANkmV+Q6x8FCiENabLR/Ra8HhSONm0tUb2GIGH1iG0Kso2UTgOXHa6KBrsRZEJ9UY7JtFkxCPpaEdgaX/QwEn6DyWtUthQwtO8GrQMO8J12R1lhqeuVtP86lLwdB2OtASVEGdmwAIz5gCkkqDWV/V6IRBUY1uyIQrAQINoUvjHxN3byUedBtLcFTw8zUc25EZmL7CvXv4P4XX/cW+y3V16dYhNeXJ/kHZ/Gxda4/l3nzLJQCmapRqBFPmO45N8CF5rW3wvdmS0sl0GW
           type: thought
         - content:
           - text: >-
-              The image shows a freshly sliced kiwi fruit with its vibrant green flesh and
-              black seeds against a white background.
+              The image shows a cross-section of a freshly sliced green kiwi fruit against a
+              white background.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:03:47.317540+00:00
+  recorded_at: 2026-12-02T22:24:34.955986+00:00
 - request:
     method: POST
     uri: >-
@@ -487,37 +487,37 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 1275
+          total_tokens: 1253
           total_input_tokens: 1194
           input_tokens_by_modality:
           - modality: image
             tokens: 1088
           - modality: text
             tokens: 106
-          total_output_tokens: 18
+          total_output_tokens: 19
           output_tokens_by_modality:
           - modality: text
-            tokens: 18
+            tokens: 19
           total_tool_use_tokens: 0
-          total_thought_tokens: 63
+          total_thought_tokens: 40
           initial_input_tokens: 1194
         role: model
-        created: 2026-11-30T20:03:49Z
-        updated: 2026-11-30T20:03:49Z
+        created: 2026-12-02T22:24:36Z
+        updated: 2026-12-02T22:24:36Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a19iW6mEOePFnttXG6J1TL9bExXofQuPU08lsYrgiI6BnQ8RcEZrVan9Jelr9bSKlmiHHHfjfWxQdXTem/8fkj7tTohEl+/1SOvMecR6k2dyGxedOrW+Cj8DVYcTwVq1TZjR/U1x+onz1x8KTG9Jmesm5k/QCAVVVqvJdtsbQBySq2kenilh80SS0l4uWfPVb8OgjLrEI3dD8VmPXlcc+ZzHj97y+rSBdWAYB2nObAO+Yh9OYWgLn7Kt3TdNe3KwVxTeC0FD/Wu+lBNQmqQFDIbfFYd2F3V0EP5dXRRZvx5QBEl9goWCiOgZz1VGek9slgbMge/yQ90iQzty5TGamhRhiwHuN9oW0h0I2HLDYMgAzXINNd9m21LhVbgzH1kuun7r0oqC396kKvDVxi0eaxLeVuSO+K/a9PSL2O63+PM1IVCbLVlzMzSpE53/v6vDvDufUFumqCEBaOnriJwPVW1FT2vcPEzcYpAeMOkuxWkw8VzEYH8tL86GCCj6oPUK+6gDXiPx8JxcDV4hOGAsfD2ZQ2E+/+J4v0duvxKdbabW5XHU7FQ=
+            AY89a1/ka2z6Ok07OuLvva1lL+W6Q2+npnTIoWiFmzWx679boUSN+qZUgrkmPUgAu6Ys04zrPA5prJhD1JtDlCkZHVzR8CZ8k7Q9azF/HvYLlzNtmi75fLa84x/GEJuziK2MJUw7uiJlpClL6xkIkPnHi5G/tOm21cC0aAQuYuWPh9tFEm0wq3DMaZCiVt4uKW5KmJnjkHU4Wbi4/HXIRdL9tVZ2lO1SwsxIUs8zN2BmstBxDJ3GsPBgiyWPodjAEXAuMRtIJAdQdg8KyvZW6AWX9F6W/40wkuOdVOhmDvTPIFbDFntgSueyanwn4nzJhP6n5mEhp/8RKG6wLzP+RgOVG3EpfdylKR6aFbPufe4Jl8s7GusCRJLBNDxx2u2nbwRdcFKDfFzr+oPleEdLxWc=
           type: thought
         - content:
           - text: >-
-              The image shows a cross-section of a ripe green kiwi fruit against a white
-              background.
+              The image shows a freshly sliced cross-section of a green kiwi fruit against a
+              white background.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:03:49.256994+00:00
+  recorded_at: 2026-12-02T22:24:36.613510+00:00
 - request:
     method: POST
     uri: >-
@@ -597,37 +597,37 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 1280
+          total_tokens: 1248
           total_input_tokens: 1194
           input_tokens_by_modality:
-          - modality: text
-            tokens: 106
           - modality: image
             tokens: 1088
-          total_output_tokens: 19
+          - modality: text
+            tokens: 106
+          total_output_tokens: 18
           output_tokens_by_modality:
           - modality: text
-            tokens: 19
+            tokens: 18
           total_tool_use_tokens: 0
-          total_thought_tokens: 67
+          total_thought_tokens: 36
           initial_input_tokens: 1194
         role: model
-        created: 2026-11-30T20:03:51Z
-        updated: 2026-11-30T20:03:51Z
+        created: 2026-12-02T22:24:39Z
+        updated: 2026-12-02T22:24:39Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a1/V16DwxLqyc3+qJQjdwUnOLUuycpLF/KuWPJllv7dDaVSmCytpzDTPi3P+/9X4Pcg/FT6Ho5uov+xFtWuY8Cwt+o8yJBvquOiMVD4RNGwL5MUXnaBSbRPwzqLTqzGnOpDAO6HylKQ84+C0Fugyxc79De814YEvR/fDPRMAcat/rfABWtQE6brvWSSn5kZn+i51D2bxqcP5ke6yIqf5IUEGyxl+Ue7ADx9J/RWCYnFU+0Ki1ku3s0aiebXhBHrbzSm5KjrAEnw8BTrJ3L3W8YBL4fkR2EnbhrRIrc8UafB+2B6VHvjBe5Ooe0ATulrm3emctxB9O10phcmofAmkwCXgjKYQjn5VTYpDPG+M9EYshzLQFx9A0jaqUsdC1y0uqs1ocqh6oiR72FR07Qj3rk3Cd1yQmUmUg5/YdgrWq6SINMl4djztIoVPFl02WPOXQTI7v3ZWboBFu/9+v3MRDvKDYq9bzsXS+ipP0eQGBlkhL5YBaNXZGQVUh0ZF+QJ2fb9DCSbNiXCjiZKIPu6dHQYB61VXAUtInWosf8fVSRPWWGXQL2U4xw==
+            AY89a1+pW3LtBL+SJOl4jZIeC3AqQTlZdSvr9dSKrI0s9PkqLTMb4R6VNGr/Wge3HtIFQbSfp71tCC/Kto0kgia0aO7elvYhc8ZMaGe7qj07PxLjdmUBp9JfgpAUSjBMN86kCL8fZPphZVWXyaIi5vWu7xVr4QxIMmPTALtcnpeZFZGmUguD7rysbyeeQ7uYynnigJ6oaZJGk3WpAD1DRYOEk+M63Rb15CFGgQpyeeox6/NCRP2Y7zaFLLITxJ/TNsu+W1kk9qep4XbgqoinnXflpX8g8+wSPCzOGVD+RhaiqP4W6D3m2SHZ+HzgYyE2JyjK5nsh2lBoIiIjMv1EgkaEIJV7swMF0jVg4YbXOGzjoHmeEtHaoiklCNWMfmcpxhAY7Eb3
           type: thought
         - content:
           - text: >-
-              The image shows a cross-section of a fresh green kiwi fruit against a plain
-              white background.
+              The image shows a cross-section of a sliced green kiwi fruit against a white
+              background.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:03:51.986401+00:00
+  recorded_at: 2026-12-02T22:24:39.305703+00:00
 - request:
     method: POST
     uri: >-
@@ -707,35 +707,37 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 1253
+          total_tokens: 1254
           total_input_tokens: 1192
           input_tokens_by_modality:
           - modality: text
             tokens: 104
           - modality: image
             tokens: 1088
-          total_output_tokens: 16
+          total_output_tokens: 17
           output_tokens_by_modality:
           - modality: text
-            tokens: 16
+            tokens: 17
           total_tool_use_tokens: 0
           total_thought_tokens: 45
           initial_input_tokens: 1192
         role: model
-        created: 2026-11-30T20:03:53Z
-        updated: 2026-11-30T20:03:53Z
+        created: 2026-12-02T22:24:40Z
+        updated: 2026-12-02T22:24:40Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a18MAckdDY2R2C52S1ED1Raz3a263AkAkqXv+BRjd2k3SQjFBwZDK/8U8zx9S7aE+nJYo5JP6omDuLiSn6n/OKqoDsa+CeyLIj/vKQqTJicjQz2WQqO07c7ImQzWbPwcfadAQEtZ6KV898M/whOaelHl+cEDJ7OBZ3DSf9AAhX/y79xU77elbN8GV3WvrPgS0eMEtjMVaA/EgWCScwJzfhYGs4N9YfSXYiyjPXDIiS8vRBv6gSg+5SXTa5GRPD3JUhkJCZo1UkhpJdjx0mwExU6XvwsfSrMo9PKByC743UaMlurCkdxAHk28t8dC0v3ziwRpKUMneGJURGTwWzDS290VPGv1yQrMHeERNL7L0zXhfNLi1TRlaro+c43zSir4HtdWfsDveiw/bxvF8Kendf2uNw/+BI56a2U8CSU6oXTAKo/NEA==
+            AY89a1/ckrr+sXnc1h91gWYgFMlP4zpeZh+clf7TFchRZrToBbjPJqYXMnEW4IELOPA4yAhXjAT/CW5UfxzfhLEflawdx+UV4AaWcZtR+dVcJRBKHeXlUAxhzEi1HYvlZcKDcZxHKscmvMEmUwsO0+V8pzS8fcC3bdSd+8nLlAJDKiQwDTNFdfm7OxdniWHElXip6H5+WU0d88m7yqYKmGg+vCGllrUSDsqQ+fNDGWl+YvS/cXwXPJABeFGOfu9+KGWN35L9xXYZDEjtlCvl40Ek07V2oFsBwHlcsLpmf4Mw/1KmiJIyj6VPbvBmsVsv10uAetcRlAkkUzRd4fZAar5dZWD6YCztzj9s60NZ/OxC+nQ0XaiRR9a1EThG9bSdlgn9liKY1Ut+hsHtICpjOUFu1gbmcuuMPohVfI8GSSqagOmIAiiq
           type: thought
         - content:
-          - text: The image shows a close-up cross-section of a sliced kiwi fruit.
+          - text: >-
+              The image shows a cross-section of a sliced green kiwi against a white
+              background.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:03:53.626879+00:00
+  recorded_at: 2026-12-02T22:24:40.647045+00:00
 - request:
     method: POST
     uri: >-
@@ -815,37 +817,37 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 1251
+          total_tokens: 1248
           total_input_tokens: 1192
           input_tokens_by_modality:
-          - modality: image
-            tokens: 1088
           - modality: text
             tokens: 104
-          total_output_tokens: 19
+          - modality: image
+            tokens: 1088
+          total_output_tokens: 18
           output_tokens_by_modality:
           - modality: text
-            tokens: 19
+            tokens: 18
           total_tool_use_tokens: 0
-          total_thought_tokens: 40
+          total_thought_tokens: 38
           initial_input_tokens: 1192
         role: model
-        created: 2026-11-30T20:03:56Z
-        updated: 2026-11-30T20:03:56Z
+        created: 2026-12-02T22:24:42Z
+        updated: 2026-12-02T22:24:42Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a1/4MjHp/hm5Ocjy8NRFjGv+jiOWgUr2U25vCYPYZD56h1BLsO4XOk5rUAjlDNGoIBkDYsmkuvRltuvuA5c0/D0qqvC9Pnh5MBHiAtPyMjXKHUS7t2NRkSM6ZrZdTb+8HXTHueYyKLqOdJUr4XEwZZuf7vHYm/8BLkNTLg7X+yk7UbcnOKfPph5qV0LEQATLg8h6Z2tWxavyPZQ22OqdivsteX/cSkiMRY3T9EAxPE7Nt2xEiKRwYWWDOuTQyNf1rhgW45WDCgg0mleDRtlLUOTQXo+6xvVOyWDfng2U2lfLYDWWzOiKg2l9bGHF9Hh7iYnWBlbt8dTS0oP82/8r+hoT9+eqVBNvCMI1HfC9bGj01v+JvL8DqguL+TPFMSIHg5hnzKlBNfrWeH/o7KE=
+            AY89a1/d7Hexb2Hi9wzGj+9xiudyRmckPgbHYwFZQ1/BpbaAf9bCFE1nUAxXNnDKQPT4cphx6FnB9YCEAxocEFbEhEmJXfxjL5+auGBlGocSCEaFuwHP8GTr0mZnpd953/LM2vw/9fQFkvruZGe7aWd+g2RpnAV3Va7bxc32qiY7wYuHOqWWqPWiGQtrGmIqrv3qqcaG0taJtewo6I5xjJ9tQDKdSYgWgdWE2n4b5WJJbYvcZiv00/yhn+tFo/l90UZpCgjM0CKmMkgorAr5eboQbENdyxb7xp0V1EV9aAXwUvqluStA3IwIxOPh6Y8SVKBrpKYY30Z/5kCwWZxlsaE3sNGZtJEzc/ay636O6qxLsF68qfVZeX6PjXlJqwmqd5quna/xhZKOOwnbZPQp6jzk63WeUomN
           type: thought
         - content:
           - text: >-
-              The image shows a freshly sliced cross-section of a green kiwi fruit against a
-              white background.
+              The image shows a cross-section of a fresh green kiwi fruit against a white
+              background.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:03:56.030837+00:00
+  recorded_at: 2026-12-02T22:24:42.608265+00:00
 - request:
     method: POST
     uri: >-
@@ -925,35 +927,35 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 303
+          total_tokens: 307
           total_input_tokens: 217
           input_tokens_by_modality:
-          - modality: text
-            tokens: 104
           - modality: audio
             tokens: 113
-          total_output_tokens: 14
+          - modality: text
+            tokens: 104
+          total_output_tokens: 15
           output_tokens_by_modality:
           - modality: text
-            tokens: 14
+            tokens: 15
           total_tool_use_tokens: 0
-          total_thought_tokens: 72
+          total_thought_tokens: 75
           initial_input_tokens: 217
         role: model
-        created: 2026-11-30T20:03:58Z
-        updated: 2026-11-30T20:03:58Z
+        created: 2026-12-02T22:24:44Z
+        updated: 2026-12-02T22:24:44Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a18gaX4JivqjrtIvxpug+0hQyanvmjcB4Rwi03TCXbSoZnNPsoiKvzPdaKqR8x3Sb8Nxjplfg+jejdACA9QSQ53OdO9/qmVzDhqOUAQ6jn6+PM7h8zP44KKGGt0HiNq3/twdLCM2rXbj30ODzkH856jcbHSQno8Q+XgI+KCqjgRYPVBiVvtdThuIFc3sZLQqASMpIUzaZjwIHDehzeoXmsjsVQQxj/dlw+kVJ3Lsqbw0gQ9i44gxA1eAQbA8mTDt3ttVqJtj/HQoyFE3bfpkKOJqpBNRqGEBIEHfczYINiRlfalAN0bMgSGpFGOvKBclm2ObHn1HOhP4GP27ozoPB1EwanLA0AoiZ6+Q3yC/MEb63oMxeRbg0yB969ZIn3CH37W955wU+CnCl4qOjJjT/3X59aolElyOca+OhpmjWTTFl/mRyECNK1svkGPnWHoi4CX6rV2NStK5ix8Oj9eRqY6AMr2PLcN9xIeVAMoHdDwPRGyWJm1q9V0mkTEz1+6CHIHY/+lHiYMRI1c43lQjCzgiqQmP4R5J8kO7vBSarVG6zN5+ZFbdHrmE21wrwoAX5MdS196JVnBX/ggHaw==
+            AY89a1+7tLT8lqYaQQFLnLkW3fbBNwqqlo4uGR9KncWCB9JqNL0e8uwt9eQkWsUqEwDa5VKhvvZItFPVabDC/7WzT1dMYb3RPAeNMf0n+GNckfFyLHUjIgvdK814lbfhn44QsaErrrQIZyHX5Wpc2lAbmCZLHOINwJcoO9tx72ry20Wnd2eLtY8WXU+0kpP0BLof7jjBKGxXY6nxzukZ4J2QFMFmERugvf12YUPzal/dzhVAjVJ3q5votNnP3idh6/ZxAuAJhN69Lg5VKwn2JOw/AszKN7N4EvuU+yyNcm5pTSFODfDIE7LfmxFdSuJnk6DK65wP+6yjxDXH4r9B1GIp554f+vZMZkxTZPuFq9sc4PGTxa0N+gayjVua5ix+R+FgIDsTzKn8FobxFmtwLuU2D4O+Yo/MGd+6p2SK23Jrg3rdCPc277z4Ho/LV+ww7ODToRDqELZksZSqBgAg1fuXT7sZueyHUP0Dd4t0NlehKY+Cx+SmcWChP/j0+m902UtwdtsGRtpCiaHy3st4a/prm81iYENA6wMRzZrHS9ckx9oe8s0C7426xxguCQJ/+sr+QXScGpXUeQ==
           type: thought
         - content:
-          - text: The file is an audio recording of a man introducing himself as Marcelo.
+          - text: The file is a short audio recording of a man introducing himself as Marcelo.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:03:58.434720+00:00
+  recorded_at: 2026-12-02T22:24:44.502653+00:00
 - request:
     method: POST
     uri: >-
@@ -1023,35 +1025,35 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 294
+          total_tokens: 252
           total_input_tokens: 169
           input_tokens_by_modality:
-          - modality: audio
-            tokens: 113
           - modality: text
             tokens: 56
-          total_output_tokens: 15
+          - modality: audio
+            tokens: 113
+          total_output_tokens: 14
           output_tokens_by_modality:
           - modality: text
-            tokens: 15
+            tokens: 14
           total_tool_use_tokens: 0
-          total_thought_tokens: 110
+          total_thought_tokens: 69
           initial_input_tokens: 169
         role: model
-        created: 2026-11-30T20:04:00Z
-        updated: 2026-11-30T20:04:00Z
+        created: 2026-12-02T22:24:46Z
+        updated: 2026-12-02T22:24:46Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a1+vrUGZIBAduOyVZ1gbxIKFPiI0o7XZBtbaAioaa9EDGzQZj17u48p71tyGY1Lia3otaeNVXqP2DtOSNBr5KvQoEaae+zhKXYEih+zOPHMhEcxlxAVRwdDh4rxU4RI9DqqwKJiIUZJR6xuIod9TiQZL3xVUtikxN7avrIax/OX6Igs2/ROs2nA0iTyYgCjjVqumoVnD/9//0E0yzo0HMH1Uq4gqrAqKM6MCNk4A6YtrYKiEdpK6OzAfy+9QwlJKtCj8C8CNcrixubPuI9HmLRr/L9LhIebigDrEe0fGEc8eS800MkutINoOz+iBaEK2uA7CmqLj2/tl/A4M/yJN4jtKKxhkJovlMSHNSmhQT8M4qD/UimxO+ywIKD098fweSBhU+Q5diNXMHvM2j4nKApeCesTiVQ3V7Z18zXWRmeQ/D8/rSl87MUaT374n9qyi148SDB6xiIRcL2Rw+aM43vEOgGPoAOIQPr7k2Z6/bnDqe63JLPZkzvGqxMermpc8fIDNzk3E+1qveSXHu1hkTL7u5ECi8aaDFkKfBJ6VbtUhMdSnHrDjWH9ZatEghRCv1LuQPLzEKZqaM1uwPUDRQtM9jJP8oUs2aYV/ku/ldxqwz5VmNbQwSi8n5cPQGFjdXR6Mp8Xs3lxvtvPBcQ8cVDBeg25t06ZAwfmLj+l+jt8Aim2T3W7cTCotqecFyXFQGL1c0pagr26iQpGQaQsH6ryJgC19wvgo1iViJtlMUFXzHHteGI6MAdYiIIKvYY8O6qEIhF9Qofqk0GGFCR8nvYX5dA==
+            AY89a19VHyrW5baxfaMQBvcjsEesNPA3/bgEkY+HD9PVXVjNzktxbWkyy7PzQ0fRNhHXH6OuTBSJ8nC0iV83u2vzGLFw1qpQS/XvABFTfXS3fOg31u+q5CmAGKxARKYjWzazko3vxHPjw4aro3H2HrKKe0iMKHLkMAOMzAEhY0L3ccp9o5FgeONX6kdoVeR57WrctsOnF3j9amtWpnaxXbs6GMgi7P8Pig564jyIS+9HXfLp2wznAPsbHSQuwDucSyeUj0XXQkMQFf252MYloWCVw3ADolbjON07oo8bujux92HrOYknH9pBsaJPsNPJCaBwBEZ1VNvKQqrUsndXFw7UpvWj8+j7tCHw7VwmEMc3ALEGDTkH1Z9FSZ0OeRmq1GEgqw/BYZdl88VmzUpIpOSCdNYz3wyFj9b9ISahSdNkJuGVuVaeKZbGBE53GQFGFtpVuPY/w35dTAValx7Ptb0IKK0ylSEjT1T8rt+dBHI0WSS9c95kierb0kKrcZ7NwD+H2tMnTcAFjaKAp7nWRJ8lHaniy71xsXKCldoi/Ppz6HJv8g==
           type: thought
         - content:
-          - text: The file is a short audio recording of a person introducing himself as Marcelo.
+          - text: The file is an audio recording of a man named Marcelo introducing himself.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:04:00.444234+00:00
+  recorded_at: 2026-12-02T22:24:46.413859+00:00
 - request:
     method: POST
     uri: >-
@@ -1131,35 +1133,37 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 292
+          total_tokens: 301
           total_input_tokens: 219
           input_tokens_by_modality:
-          - modality: text
-            tokens: 106
           - modality: audio
             tokens: 113
-          total_output_tokens: 19
+          - modality: text
+            tokens: 106
+          total_output_tokens: 22
           output_tokens_by_modality:
           - modality: text
-            tokens: 19
+            tokens: 22
           total_tool_use_tokens: 0
-          total_thought_tokens: 54
+          total_thought_tokens: 60
           initial_input_tokens: 219
         role: model
-        created: 2026-11-30T20:04:02Z
-        updated: 2026-11-30T20:04:02Z
+        created: 2026-12-02T22:24:48Z
+        updated: 2026-12-02T22:24:48Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a18GxDb+s2NIIyaiL+bPwJNc6TQhUqyym5ehKDZYPtJXznjfXcNKA9Hli0ER7sCnAuPc8Zi6U2kd5zRYrJDUHxldmFD4PjxAXvE4QVyXyQcP2oi8dF2mLi5PxSEwfdpL4QZqTBvBDwOvi/KZRHAz07gVtnNOiVXAyajv1VEkmzQwTSlo7qf+huOwalZgK15Bwy1p7aJMf2rWPD3CRhgMVb8RnIqyyPLAT8VxmGkDJ+FkNud2tZDrHRwgw2mkXLux7plGrJb+IVwQo9OWaAM0bW3qBdO438BK5VF5JJo501w4erasDgLHD4DRnuggjaI64ofgcKTNFGh2qUpz93rGAdk3xsnVwj1GQqMDIKI78VUnxmBV8IW5b+VZ/o6Yz4vypPYITSubiyy8oltAzsqqt7My4pleN05yopUgnPP6+2sV86/mejJNeiNDXBUtLIExA8LKR1kHFmmBdh8eLdZPYheLwW9z4mQaxq4xK5ZAtj8=
+            AY89a1/Ch7Gv0W9DQ4D9W95dFpzPioca+h3j0mXIsqs1BHWMCvWF2sxq+TEIVDX5d9SmM/vU6EwgaSbXaqgS3erWVC0uDG7TyyPTI0fdlko7c9vDFyNClUncrqq8ZmT+E5J+8KlwbAPnWXZh7vJC5YNwTv3RMBwet2zRLQjGdvxKAG7QtjU8BfyZWC3rM3nJjeoqBhyFGGDwkPaZa/yM5LbA+WTB1CUsGgpedWWUCgWtc4Rzir+WdzGRmmQ5a6PsPPqbVJRwg4BIzcchwTmnQpmfKr2wsE+1743KscdSx+l6YXATDaN745OjwmUhkeeg6gmMDvHxzPjU7YRpUGWcHFi3Uk8ThzxKUU1qXxpcnHn3zqgeQ/EnLrN+aY5/Hg7jY6SRUPvIE/zPR6Lr8g8Vmu2jr1ftqoIa+3r4lGqGYzHH123cPm/w98f7phR6TOmgT06opMFDkb5y1VjE4x/4L4xSL50aiHSkr6bF1bkKP8VchN9aSIuS/OCzQnGcws/GcWuXmBJeKmSgcA==
           type: thought
         - content:
-          - text: The file is an audio recording of a man saying, "Hello, my name is Marcelo."
+          - text: >-
+              The file is an audio recording of a person introducing himself by saying,
+              "Hello, my name is Marcelo."
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:04:02.322181+00:00
+  recorded_at: 2026-12-02T22:24:48.077768+00:00
 - request:
     method: POST
     uri: >-
@@ -1239,7 +1243,7 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 299
+          total_tokens: 312
           total_input_tokens: 217
           input_tokens_by_modality:
           - modality: audio
@@ -1251,23 +1255,23 @@ interactions:
           - modality: text
             tokens: 14
           total_tool_use_tokens: 0
-          total_thought_tokens: 68
+          total_thought_tokens: 81
           initial_input_tokens: 217
         role: model
-        created: 2026-11-30T20:04:04Z
-        updated: 2026-11-30T20:04:04Z
+        created: 2026-12-02T22:24:49Z
+        updated: 2026-12-02T22:24:49Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a1/8O5nQhNnsijco5zooQBifUtyormCNj9aQAITOxjwpIg00Iof+NauW5mafJAgAvwhqix4SJmFeiZu8cIi5PO+ZPpPbUztBFEX2jZfKoiKfB9lDAjt82vvlJnM0K6bNjZuPQJWqTjiJ0yXLMTodWPfZqfD6utVwMsHNGywu4k/DJ+nBIuvEhu6QO9DK8GGRnf5KR72rDRMMrCqYqeovG8UYf1HNOgxk3N7/REmijw5bJ6qLy4IPzekdHrI46ASCbpMAwj1W/nJmJRdxJkGo+oJx5VInjFH92vVO8i4wXuxAzJ4yf0JVeI23cOrSEJNGv7+fYk0FDZrtcg7pbjiwT+dU7pi2mPw74RQjqDH8WdqzegmL1BH+8VC6T65t1QZKZf2Q549ejUKlMEbZwMpG1Gg8yg1L4l01cWPD9Nio3hbmSNaO6kcgVDEW+jIaOHMZra9Q+gg801pkPAGicg9iyUGMufAKBTaOS4FTwaxbC6jLT9+hsSf/C+kd7Ip4y2tqXLoXn33tYSzy1gjVStsntCp0D2RYFMQuKYHk0ojs3NBVD0UJoQ==
+            AY89a1/1emcgUfj1KtOZbgzIT8xaE5oefWfJOTimWl3En/5z9r/KB1nodwELqQTDR6f2lwUCEkzNaGFlxDRBN2sjVBv0OtjGmc1ToLzJqvJdFoq1v/9q8AtWcAtZcwaVBSd4FD0OSsl3Xj7/SeIsbw98agKL/Yc10nKFgEqOBKAcwBILN/erVb/mReDfSoen6r4SuAxrDo6thsLYanq9Xb4u70c5iXvhqZoqWm6D8sCGOdrLECyZUINttbgVo6JIh/E0OBWjtRst0Vi+p20QaMeku+0/NlhGh1I73PiXLNgdFBxnbRHCJ09xDtgFYkngkjPHv0Syk1lXfmXYOoJzD2w06egt8nv7DnKX8LoxxKTlqbWkLB/6j25jAJWM+/xLAD5W2hUp+xgHcCa66tQGNG0tFK/0DV9WzM92M8O+4SOVrK+DyHW6Nz4j8tDytWJoWWR2aJ1Zv4vY6PgeB6hokKK5av+ODkBgbGuekQ4mTxbErKJlTGXFA9QqDPQB0LxY6+rRIlQ0/t7TlnPZHIBfwBNBVxS1T1JPlBigxPm6w9FTcVysJ80ztdwG59+I5uxDni5HT3P09m7rukzDnky1wfHxWuCxukFb3JwiBIxY
           type: thought
         - content:
-          - text: The file is an audio recording of a man introducing himself as Marcelo.
+          - text: The file is an audio recording of a person introducing himself as Marcelo.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:04:04.464323+00:00
+  recorded_at: 2026-12-02T22:24:50.002445+00:00
 - request:
     method: POST
     uri: >-
@@ -1354,28 +1358,30 @@ interactions:
             tokens: 113
           - modality: text
             tokens: 104
-          total_output_tokens: 14
+          total_output_tokens: 17
           output_tokens_by_modality:
           - modality: text
-            tokens: 14
+            tokens: 17
           total_tool_use_tokens: 0
-          total_thought_tokens: 58
+          total_thought_tokens: 55
           initial_input_tokens: 217
         role: model
-        created: 2026-11-30T20:04:07Z
-        updated: 2026-11-30T20:04:07Z
+        created: 2026-12-02T22:24:52Z
+        updated: 2026-12-02T22:24:52Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a1+D5uI7amyNHoF7dMpBE7PcUrPDPw/8ihs2jXjT8GNdgg6MFa5q98ln5ig1HlCZl3giBas0fdyN96RINLP/CCro1NL+uvJYo8obHndxp24zgryJ8FO8ZANZJpC+xGACD5U2m8oYWz/0wNvEMKQ1ITZvQxHSd7JRabvuVk6qf1H7BeLvPK27eeYLMmEBCEOTvJsb0VFvv6OnldM7pbjjeNyLL9Pid5FsmK8ouDpCsAidJZTRMac5tO0voY7BxzHy0/rTcn4PG9Hc4yiyd7Ub1npi08Is+o7XtYdVzp49cp6XiNBqIZWH7880sDbKIJ0w9WO8IQnBoYCEXR/ZqsDV17d1ExqfX9eLOQMb70oGoCKucDjLfzkQ+m559r7JJiFhyieG29E5uP84kBjK77UebQAxsYR/8D0dABDkxQPEEE+YkIDNh2cFlEXnoqnjTgC1adaUOZzstIGkP8nt8y4zUbXpjyFO0BZoizchtawqwYyqmhmg/MOhZOY=
+            AY89a1+0so1WafoMUngMTBkRy9AR9K90NlqYQ5BNEgMPsFFL2s4sxob5ZJBN1yVmtEAwFt7YgTVseF31hTW6uSw1sHmkdphfySc7uDrwhiZkdYXHIFM0N6ZWcRpePmlp9sl/WFxH7UJB930JYyRfvPro2pBrcXTu2fvfcgE+OrZD+FQ/MM7c3i/1lumpggIXFCprh1wQgSPnW0gQZurV28VCVwuLyiK/jL0KCZ4ZU5/TIGGyjIpdNTwNW3q0jRNdeU6JRr/27IT0s3UMZPJAjR+bnXqWes2J+yIwtI0p2HiX8TLB72fbmZpyUNOrVL9FOUz2kUBtUZ+1J/2owLtazWvx8/EGK25yUmL780Bj5qye7oGzYg3Q1bNgUSFLg3tmigZ3zUM2rlSosAnY/Ib2CmHYXWE5kG80XgmO7YVlbb2aUXijBoadDrs4m4mC+A5CM9+rSl/00MEN/v9aV031RTr6T8ZIfLzHLeBDHshP6hTldHc=
           type: thought
         - content:
-          - text: The file is an audio recording of a man introducing himself as Marcelo.
+          - text: >-
+              The file is an audio recording of a man saying hello and introducing himself as
+              Marcelo.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:04:07.118292+00:00
+  recorded_at: 2026-12-02T22:24:52.507702+00:00
 - request:
     method: POST
     uri: >-
@@ -1455,35 +1461,37 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 309
+          total_tokens: 322
           total_input_tokens: 223
           input_tokens_by_modality:
           - modality: text
             tokens: 104
           - modality: audio
             tokens: 119
-          total_output_tokens: 14
+          total_output_tokens: 16
           output_tokens_by_modality:
           - modality: text
-            tokens: 14
+            tokens: 16
           total_tool_use_tokens: 0
-          total_thought_tokens: 72
+          total_thought_tokens: 83
           initial_input_tokens: 223
         role: model
-        created: 2026-11-30T20:04:09Z
-        updated: 2026-11-30T20:04:09Z
+        created: 2026-12-02T22:24:54Z
+        updated: 2026-12-02T22:24:54Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a19tIEmd7RwEMFy7+j+pGhXjqwD4tJhePCf6iUaZdUcNwze1CpF47PPvbnGAaKz/G9G/seNj+zFWN3aWu/b+vi0trVDT1qko+XrhViQxKCwpiIzSFa5E0yUhA2Dy8MXg9ZumHvNAshxXaLvlL7+3VTfJDjlpLTuvTWMiHEXpmTXw5e3OmRCu5xhGuXbfdZciPncufQHLJ+enVO6z4qDSlbIz/1xXIqPEXqvUs4AXWPAkYbOUx3kmGBTw7lIUi9ePtbgjzWtOvtesntaMyWyAKGEjGMvHR5xMes4hLWscLLATrA4V6nbDD/3heuFCP3R3Kc2LIcCNeQlVB2K+hYl/1ZxWrjltsq6xUlIIVcN9R99Ff99OTGP1Om5KVZTPXr6ZJ9tJx6aqW/ArYPlY/ouxNRm/aUVBpXm4uf3rQu6FgskBKJn6QDVtxzEzBRnYp+RI3M7sg/Y62KuHnQI/dnZjZ/dPAXBxCCbvJTf7cTfUiWw6WTgkSrS+MuGEKz92dmjm5JpHBhJJjXVIcF/nGcrdNYInA2mjfPhlAL8en+F8h0MK5qO4noYomZJp9x9cQAdC
+            AY89a19gm2L9f6Hz6NnMD8/iLmaKtZlVfehTYJfvGBWCXREY46Z3Zh+wA5Qc0I684f/f2/2LRmBO/936W9UdvHAxibxa1ThOkPVBJcjCWz95DGaLk+XJv/PhBEHiaevPe97bhv6tZR0zCzOIctIQekHtxvNgPEunNcvSE6OCwsBMHzSl/siXCwXr/6pIyDjoEFDAGlVileMKVctiavitmir+i3gSmfZDdLSiLeELG47XzZRB7ymSdJNYkdhiffTDhS3PUbPA/9UXuAv88pTfGvWAk+rEHk8d6fL0j+aNsDIJfpNIqPoFXssHnCiaUUd9UGEyi+EXRpDJQ6RwdxuP54XCMjtd9q2FCdVY0arB7OM/Q+o4kwNxEImwCTSO+4yLzKdLrVevqpLvwozihDMUc9nuY8Cmf/QuSEmh0spmabHcd6e3cVSKgDQ6a+a1QDEqZVypgx8iuFS5n31hOJm2D4T8Cc83AjRB+Mh86Sg4p5qDG1dEBKgAPM+E+POZX+Y5vGq+A+fRa5WsBj9pQVbpiE/b/9mWUNHCOJnHpUhHMf34stXOU3ZyRvt6DTb5TOAEM8rGqVgHO5yWtyUBBO337grMbHzVQVRfZgymqZokQ80J+dqDd6kWSp6qMWNRBw==
           type: thought
         - content:
-          - text: The file is an audio recording of a man introducing himself as Marcelo.
+          - text: >-
+              The audio file contains a spoken voice recording of a person introducing
+              himself as Marcelo.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:04:09.525008+00:00
+  recorded_at: 2026-12-02T22:24:54.595154+00:00
 - request:
     method: POST
     uri: >-
@@ -1563,35 +1571,35 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 330
+          total_tokens: 320
           total_input_tokens: 224
           input_tokens_by_modality:
-          - modality: text
-            tokens: 108
           - modality: audio
             tokens: 116
+          - modality: text
+            tokens: 108
           total_output_tokens: 15
           output_tokens_by_modality:
           - modality: text
             tokens: 15
           total_tool_use_tokens: 0
-          total_thought_tokens: 91
+          total_thought_tokens: 81
           initial_input_tokens: 224
         role: model
-        created: 2026-11-30T20:04:11Z
-        updated: 2026-11-30T20:04:11Z
+        created: 2026-12-02T22:24:56Z
+        updated: 2026-12-02T22:24:56Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a19f0XmJ+xnsynWkuRxi2RzUYd+5qhhJLlaVytlv80YwJFWB12axEoJNxh+N2v5UEY+Mp8bAljtzVHdJml5ewyifhhUCglqggbygPr5eXxj21MsztJXKptVDQmBmYUJ48rZ6+uFslkxdVebhFH7nKl3bmcB29KMV5FHWHFvqwnkGlaM3I/a48cZNRVSnl7EqHIiREyOIW0plydtru1AwY9d9HAld1+dS+xW24w4eeCwCj9AFwA2SnHLCuIuHz8HPPZU99ONf6JeRzACUzNa4ce0VMrMmUGNmcPB9Bi8WKKkSSIy383Ik8HTcjggFtFHRTIsGQf6ty7TpMcclpGkSZqY8kYP9wLxJvfrgl2dHNVe72rzEKlf+rg1Zje4eO754KmPHdVZeqGo883HAJIDv/zF9cgbo8/xkhJ6IBI9W0LMEII729885jmZXbkTCwmvSITtUirB+JivdazvowSzE93z/7HOukbtV0mAqJnFlMgIXm8NPBfm64Z2KutS5JbtAjCJXskmva9PH853fZ0a9FTw9XrVjUBkSf6Epz5GS27EndGUdphlskrR+EQZvjXtnzKmKsnRBiYSQSq+eaY/6NM85oPHIHyycGmKprq9Wcy49T4HhYNlNJW9YHSt8mA6cLCcbVqtNzXYcdqLAGzSGMPk=
+            AY89a19EDphKYXpUV4oPCbKIQe8HzjvxLjW/euTfLBgkmVzIOufI8gcqaAwavTw56zvHJxQaBqJPRcthdFjs1CzlLQRnI7yW9GbgK5deHGq7k+dOG5lgsn0KCWTDFaY//mMbthtejOaVPjmac7YXUl5Vg6VNfcw2YMmdftmvu6AoSGpKjEXvV7DIsksliYKxLumWZkjzHpxTckJu4Vw4+2Kt/eJVbH4Dh9Z7w1JtDct4VqbOaBOxcuURa2YHBORHoSn9sqZ36fRXLKI4oI92vGl5BMC93BPvAk7hRuRrKVB373nSipgkAzdZrZJKXyIQuPAQwHgICfgWgtGzOOCnN6ZbnNXEXYIbuEZuIVkUCbJ5K5PB0/1TI1lecypzEuDbNo+Jdk1HPY/vJU/KiRzQGUO2BbAJRt+NDyu29RbWWiMtRu8L5YDkAdSmha6T3mpp+NkBOb273f2pI4/i/sM1arZPfex6Y71EGMp/XhcfYj6DA4W2k+WtawoFFEVAIlKXTtMplt34UPRCfYgBYZsAVTmCDd+0VaVRnfKnSZ3sHuy9acbfVeBALuW1unyWPQ1NSBU6CDSIzFlw2Z5M2CuayT/oL2Buh02pFmKZZ3H/2Nc=
           type: thought
         - content:
-          - text: The file is a brief audio recording of a person introducing himself as Marcelo.
+          - text: The file is a short audio recording of a man introducing himself as Marcelo.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:04:11.801954+00:00
+  recorded_at: 2026-12-02T22:24:56.232833+00:00
 - request:
     method: POST
     uri: >-
@@ -1671,7 +1679,7 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 301
+          total_tokens: 315
           total_input_tokens: 219
           input_tokens_by_modality:
           - modality: audio
@@ -1683,23 +1691,23 @@ interactions:
           - modality: text
             tokens: 14
           total_tool_use_tokens: 0
-          total_thought_tokens: 68
+          total_thought_tokens: 82
           initial_input_tokens: 219
         role: model
-        created: 2026-11-30T20:04:14Z
-        updated: 2026-11-30T20:04:14Z
+        created: 2026-12-02T22:24:58Z
+        updated: 2026-12-02T22:24:58Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a1/RKPp9JV+p85kDWG545Ul5bW0FhNcW4+Y86cv4EQp5D5quZDVb7E1b8EFDBIrsx4dOBAD4m7SdFlCy6Mo4rQfejrokH04SBn6fUPyea1cXzmqDRRpLT+hYlnKZEAXo9DnCP0Le7lk6bRLaryR7W8J9taHDB0+xYHKZ/vZxdWJJGq/xle5csah111yaaIlU4YJBsgGgE5uQfZfdWSfVjMXW3cEVfVPDC9BbIdgMrAFBUjS8EbgWeXrh7yoIZSIN2Bl36OAVvphPmJQr7ZpXvaMZ7C75vSnDP/6GkgUChmZztI2+kAsyWeOSVP43SDrnBgq6G5FGjMgW0Uhp8jANQVLdkMOgX1l6xQSujSxMH5KfXbhfTV3USweNJWsJ+wHrOJD9vSslFxNKZbLbHt7UuPYFQbE2AR18faYqaKBIlYhwccQCvVIAMRitRb/YmAvFz+FkSB/rItpSpzOYGdjDZstygwT5LG89lX0GRw0wnlGQAYgBaMPWo7RYwwkv4bCk+LNfk7f5MFD0dDYxDmbvxQC5Tg4=
+            AY89a1/HxEN0je9GYLvCzFjqCs5gpBnRU7n8OcLyR7ESadB312I/DZG3/Mqn2WfTNkwYdTlLjRgeP3IlPoT5nFJLIG7r1ERMi/QYxEM3r7HcxfLJplsLueZMTYCCk4gXVhcWYQN1G+sXk+oMeAiz1bOzWqcJP9PmlLY4FaaoVV7kkvLX8OKsJryYWspM7OYHASXXJ1D4nV9VW5RavAl1oMamsiuVRIV032NgbQnRz1Atzg91eAxSGN1Bapl2u03CsuBkui7KE/Ik5aPIyUui3jFPXEhhhHsY+DiFn0mx6tWwX/n4LwPAIZv6GdStY5P99s9ruZX51gAca9Kd9TewjNVTKKJ0a5REFw7IQXEsFML+F9tWABdJQDA0aZ+MXSz5ker5GK81P7HKDrS3YT1zjzYrxFrCiprPYoiVGU5gzMqmZvSfl45jMa0DSkXcC+Yu5Tpu2WIc5U6bAISD2K2xXXz15skX5pIX2qAb/QhNRFR8iO4KLamLt7ppMKfQBxPOyXXfr63I4h/4KbFk5NOt6TwurJ7GwXYH/6ycGe5VWd9U/Ho+AV0GlG04yZC0UdYqGRkLiwuqODTi35v7geUJkXU+fKvgNKn2qAvYiukM/apCuwBHz1/nGash+svM92XMJJOz
           type: thought
         - content:
-          - text: The file is an audio recording of a person introducing himself as Marcelo.
+          - text: The file is an audio recording of a man introducing himself as Marcelo.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:04:14.023621+00:00
+  recorded_at: 2026-12-02T22:24:58.148380+00:00
 - request:
     method: POST
     uri: >-
@@ -1769,37 +1777,37 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 263
+          total_tokens: 237
           total_input_tokens: 122
           input_tokens_by_modality:
-          - modality: text
-            tokens: 56
           - modality: video
             tokens: 66
-          total_output_tokens: 18
+          - modality: text
+            tokens: 56
+          total_output_tokens: 19
           output_tokens_by_modality:
           - modality: text
-            tokens: 18
+            tokens: 19
           total_tool_use_tokens: 0
-          total_thought_tokens: 123
+          total_thought_tokens: 96
           initial_input_tokens: 122
         role: model
-        created: 2026-11-30T20:04:15Z
-        updated: 2026-11-30T20:04:15Z
+        created: 2026-12-02T22:25:00Z
+        updated: 2026-12-02T22:25:00Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a19/lnJQYnSQKn1r7i6I5I9L3s/dOzMmog8sDvy4Oz0t/VYJnA7rcuSYmbyBKj+zVewaeTev/xYso/7ZGeXM7HNbZVx+dNu7las/F69ukekAIkCiXgy61WX1y5FRBbr3pRBaSOPiOLpvpYpZgO8mjKlc0aZA+z5FG6tIvT2tfk+/jJex6n9qivyuH5mm32gd9uEalIRtFjM7EqmIoV6a438UgIjB/rnJ22DaIBBbGoUfz6p70iV8sy3x+pw/XKccC5YuieLOYISQ7X9PrMiV6bTLbaG3LpGVPYnJm096edZa73o2ID2Qh6HSOe1skdd/5cSthRPXAVOpdxI83niUB8A6otfo4nXBSNtJj54ufhB4+1uw4+KBQHn3LjrU7k0KDMoDEG6Lm6+xe3mQXklrIe3SEvW8j/Il8En4DckqP6gEIatt+gYyxoYtGvDZiD8TPEvT9ZgApyFN1FykHjt5elyDgP64JeNc/Lc5KZ5jYx1gmwMwZCZsGG0L4ysJMl8fbR4IELc9Dx7q8VyDxZpyMa6/t4Zf2Vf00fF1K2PU6B4txUpKul0X4/v94DSlk3UvBnWqfNiP/knrHhIG9+E37tE5rdufkGdYVSoXPO74trludSmCmE26BW2gaTUqMQXmkWGSccJ1u/rTHK5L4P9gxxl1/ygF/9EE9Gavi9MgW4v0BDFHqBXPn5CUcAhIAZ7Avviv5ybHJo23V3NNWOx4EjkoFRI0u9z2ziEfCTNfA5MplqNgD5ILlCTTQB65Y7ChvPO5BKOaAnp3gurK7J5rptYv5KMxFPRc9IrjUtTbCBciSrBaOX3+rVxYRAGkh1ijGA5+BLF8g4btA99tqz4nImgmnighVBGofIcZK/I7Wt2TUNhE1gb0t0f7lXo4HsiMS/a5vJobrekiyUuufPc=
+            AY89a1/BQfVJhhwU58JTxlBhhghp+6QCWTtooMPH9747a/qSLns9L9HrMLQfciouJmk6q4Q8crV6ytZVzG0jOYYVlSst2sxBnQqNus5EM8qrbZXKGt1hnUVOvTmjwYBajiPgIj5EcxKcgSVmCeAFgpTMCsUZlh3bGYsQ/sBN4AN6w6kJUIJ840QdgdujZQqwJf9ZTZjC7zELRdNK77N9e8d4v7sOWzNyQs9AIbp0xCLkVnZUtunslODiUZA6firM+3NOM7aWUS0rzgblyfvFCApbe/p2qw/rHtqCDDliCsrXTqPNGYO0e0HIjxn+tznvYyyux05UqU3Yfmb+S22zTkU8K8LSXaWE/ZIR5dDk3elay2w3WI6hWGXjhhwMyYr17HoDr2MRGi03dPgyMZWgEnP3t8FKkntkIJsbyrKeSkYP5NjQpgosfePRtFSYp5iW8X+sRIKEYWtjSHc3ZpoBZRC+guy7df5xg8QZHc60nK1BETV9Iwy8AqiiGHR1ElRNvh6iZGPjB2cuGNTOIPipWKp/WXZPp5F09wYc3yw/p6NhL4/7xdfwQaWzf7SOuG9Wx/2wAE1uk6+FhPmaMmZazfJCEasWaHWH03YiPkzX0ccvW7uU2pkck8eDI8bvy+j/Pfydbwi8rP+7sm4rTJSxSFLYmAjAG6Y821arz793jtCwyE9l+w6luSGpryIOkomBMrImT8JacrqSQgjIQ0dsOWcKbtBXq7ekg1CyJK3VScVmSC1oEnNzKw==
           type: thought
         - content:
           - text: >-
-              The file shows a camera mounted on a tripod capturing a scenic road through a
-              desert canyon.
+              The file is an image showing a camera on a tripod displaying a desert landscape
+              on its screen.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:04:15.828944+00:00
+  recorded_at: 2026-12-02T22:25:00.269315+00:00
 - request:
     method: POST
     uri: >-
@@ -1879,37 +1887,37 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 281
+          total_tokens: 306
           total_input_tokens: 170
           input_tokens_by_modality:
           - modality: text
             tokens: 104
           - modality: video
             tokens: 66
-          total_output_tokens: 17
+          total_output_tokens: 21
           output_tokens_by_modality:
           - modality: text
-            tokens: 17
+            tokens: 21
           total_tool_use_tokens: 0
-          total_thought_tokens: 94
+          total_thought_tokens: 115
           initial_input_tokens: 170
         role: model
-        created: 2026-11-30T20:04:18Z
-        updated: 2026-11-30T20:04:18Z
+        created: 2026-12-02T22:25:02Z
+        updated: 2026-12-02T22:25:02Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a1/o2rC9/Ywm+1FSwCUQcjK4jR5v1xct/CXpiu6EVcIM1MzTe/UfKxv9p7WDM429KUTRx1OHeRvNuCbZq0SyJ4yiJpi+pNLM1tl8eO9CGPtdZEw957MsvzadA5pvolUjh1twUowItCJIDD5bE43IYU1tS41ngXv1GkGCl6Rb+MTEauUJJ1CWbEc/3WV9QbyRnFC/HR2w0YUNDecLqiGt5YDw5OPXZEiNUZnsT2jM1B+JNuHcUayr4cQKI7unHpilnm86HIiL3ICwFjPjAxZ6jbwmIl0qSfn1YP+oO8Mh6VR9mkzmhrw8HOQ/Xw/PbcuFx9gW5Fo5i3X+Gwj5t9F7sNrc0rwrifNS6Y7+2v9sdCKXZsRnw1Pl0j7skZD1egWkc+3EHEBmncHmvlzVYNMr+dHBc7A7U0f/ntugN68jz/lubuT4GdSMkmc9l9DeSdLldzeH+uSGudRHr4THhtlD1weV7ELP5XKxpWBp5LOak7pHclLEYbQb628mAmWOUUx3jkLiTiuIuB2ziSGUgGxkx3tmVeYM4CCO2WtVl9jPTnyznfOzJLtzMFeyF2tdqkii98pmOfQ1o8LitVxztJuzlJWeEvu8LUD/WcVDlnz2cfWtSnwh5W1p+EYX0nq7c6xtPxyOm4AfPn6FIuKzlu4IGHlAK7ZIrddzlGsOgvG5gdKTYXI9QztVOdgBMYaZJYDf0k0ryHzwQAawJLsdJofDqRgjnxF2GCpXu7lzgYLR3PiAXWju
+            AY89a19Q1NKiefIs47V/kMcHoZux5ci1eD/QhmtanLftWV/eZrlbwsWe7+srebsLCsGBlbUp+5zX5pYq3rNmnvpJqkZYqVpTMl+QQugeJ2tRik4RtOKhou716dvK++2qSdNHoq50HUGAmllb953BT3ATtgaO5C52KyPaxqEE19PiKYWAvBl8WPVHzidCo331SgwNbThCgxqDUVFlluieMO8OJiYK4E+J/W7X5oIVXaEjA3U3lLTPE5y1NqcKr/XV7j5I+vL3qqwGn+ofNE1vAx0oEt7VMsu1pok/Cu4XAZd1LYxjwwMagNbpMAhBvk3hsugC1zyL6eG02gFmlhWNL89v8uAngQyuLpEQL1sRT7K0h4aPlvmpHcPAt2dKKrIZDShESXyUSbW8/R7P0bfA5cEeEdXFv6g90sOLVtAKDsr4cneu6aqOl9PnxYKxHfa306iJFMu9RTfmk1/3kGCW419jz7iPyfO8CiSq8X3vfj/knyyYmEVReMNAWPRwJN4CgCp8DvL0/ZYTePUeC5jHu/OUzoz0THOTuj600bq7dgm8QDi7GtxJ+pYfqZljtmM7ETblPotSTe3wVHh8lImlVpyIIP9xkxZWJ36uVU7QWcCZmQ4k+2hnUx+XgiH01KkU6L8AmhfwOmBl+Y/2HUXLMmoLQo+Ltn0ezF7grHTTvR06tNGKu0e+QeXOCsp+JQTc3ONoJpJcbhmAtjwTBQb1BAeVRc2yDwGqdkrlS1o9yhsv1Wp+waU31vmJI2BIds1yt/Q2YodnuBREdPm8Ef3gyDa5a0CrI3P01SndF66Nbrkr1gCSP6AZGaXVUeMgKB3MD/dMYd5qVnHOv8Bv6vTkyWWw4ZMtaXZLew+uXXLY
           type: thought
         - content:
           - text: >-
-              The video shows a camera monitor on a tripod recording a desert canyon
-              landscape during sunset.
+              The video shows a camera monitor on a tripod capturing a scenic dirt road
+              through a desert canyon at sunset.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:04:18.052321+00:00
+  recorded_at: 2026-12-02T22:25:02.672592+00:00
 - request:
     method: POST
     uri: >-
@@ -1989,37 +1997,35 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 296
+          total_tokens: 303
           total_input_tokens: 170
           input_tokens_by_modality:
-          - modality: video
-            tokens: 66
           - modality: text
             tokens: 104
-          total_output_tokens: 19
+          - modality: video
+            tokens: 66
+          total_output_tokens: 15
           output_tokens_by_modality:
           - modality: text
-            tokens: 19
+            tokens: 15
           total_tool_use_tokens: 0
-          total_thought_tokens: 107
+          total_thought_tokens: 118
           initial_input_tokens: 170
         role: model
-        created: 2026-11-30T20:04:20Z
-        updated: 2026-11-30T20:04:20Z
+        created: 2026-12-02T22:25:05Z
+        updated: 2026-12-02T22:25:05Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a19tgGHFULuqZ0VgtDuMc6T6gQ3Y73+nA9w/QioAc/ZU4iZ3dgvZinpaqPa/xmVIV0Unw/EzvfsNC/3qCTZzpWwQx+OmQsBUwrl989SrDq5Eu9sCd8V+3UhedAxEN1Nrhsg52yvp/cqUOJGa1NZUr8QA8qfkzBXDWrOc3pN48DnOCHXqqlwP72nz+u4y/mlPUw4bM3QIJYv3I7KFPsN58uYUZjwX1BdO3dXFqSjfWv3jw2rmN6iRgNn02IHH0F43SMyPNDPvLQoxeKuRJk4PYDjKAF5H9C2p54Q++3c97jbhdgQxGDXyu+ZHUYFoHduijMFPb9/MY7y7Avxe5HUx4g2fzv2S4diTLIwazMvh3EOUCpJYjI3+E9NkIhaBqtaOJjx6psSLV43LCWXCSE0DeoUka/L/gjMbTrOX24kFT1yMT243ghHlGah3YwSW+xxxnl0joiL273c1iywWBxM8LqY2XfHIajrrCcrMVNTZPPxs6udGiQDBkuyRqQG7+oGXiBj2Dx12OjyShwhGtA8kgcpzmZ9wTe9ZlG4Y8bTI54V6276zW4w4B0Bl6SMZ9eosg9LWEjaRXQf8LKPIjNzZ1Fk115Pnq6/iiJmq9L7Ca0+mdNKZd3fOzYNv6n11ekQCBA7qQh84Y/ne4dDC+WWw7KDek7rd53BokNTFO650QSK6g4ZDlCElWuAoFf3wqxHALwScMYRlxYqByBbHxo6Cuqj38yPX82rN3Lf7H1B/kDe6dZIxTESXwnAOdqpTUI0xijnY6O4NI914he/7mlDIh99Rcjp763HT4zqfw4Cdy38bFFdD04XxbWdQlJhKk6Xnf6aqSitCP3sfDZ+gYQ8m3m31gq14pMo=
+            AY89a18cwpQjhEXo3sqRPArhgPuZIiBLgM5uM17qXkWuAOLZ5MBINcZ1OqgcLxXzAXIkw34X3nATdo+nMNjiIaUbAw3y1xeXTQgjl8ddfRu+aBRbbK+3ROvhi9hvDs4wtMVcIuiYw4HxjIBoQQuMmDBnpIgVD2kO4t1V67RlX0wdKG31txjk4p+igvB5eWenHEuxxmsWCh+wBSL/CwU4Uml2YABkmu1XsHaA62m7cH0/8SjfkQR3TAuP0I5NWzT6z/TJ3WOLiqNe1j1bvioLcChUp295C5WSwaAlbPfD7FQtBwvFDeiMw6JqpEiTsd+KOx4D4/zTYte86P/4qL/96W1ufenmo7tG9lQ72ZOrIXzHznqXv3lrZCWDcWmz6qgGjVhoNQ0eK4prjkAE4FHOPyNMZ++sF1koLHwu0CJWncWIbTPsya4YESg7e9U6HSMW0VyyCZ2TKHPBQx/LDww4B+4CtDhIpIc+ZdkJrKhmgkGMr2oIgO2Qk6VWBZkSbyZmIIwMe5fY4NcdzLVLuf1VlpDIcgW3ak+E1/nqeobfFxa272JVoiGu4wTrb00wAR48XMn9Xuen86CGKAcm4ffL+E92EQBWLx0gYL695QAt114eGzSe7qypohvSs0BbJAgWxKymMR0YlQOmjvG/EYH3daJc4VYearhG89IVAwSKVh0GkTqKbf7lBgCKywH5ijrOaicY7K8BXk/45tYJQFKp7iuL9IyncII902w6SHiHBORbOsgPa3AGZ/xjh3BS7z6ueT/yCzIPPpqQ3Yqulcs3AmWBvjAloGb+LtlFMq51o4zCGUJIRyOcjTYVw8S/BrNHx0lKWKKMcGk1uBCoY0MfWbS6h8GrBoMkcwAlDs9Z6xDC2XueygGpq1A+S/Q8XdA/OF4VopOqlKkcA7pnIs2l
           type: thought
         - content:
-          - text: >-
-              The file shows a camera mounted on a tripod displaying a desert canyon
-              landscape on its monitor screen.
+          - text: The video shows a camera on a tripod filming a scenic desert canyon road.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:04:20.574613+00:00
+  recorded_at: 2026-12-02T22:25:05.245243+00:00
 - request:
     method: POST
     uri: >-
@@ -2099,37 +2105,37 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 302
+          total_tokens: 307
           total_input_tokens: 172
           input_tokens_by_modality:
-          - modality: text
-            tokens: 106
           - modality: video
             tokens: 66
-          total_output_tokens: 22
+          - modality: text
+            tokens: 106
+          total_output_tokens: 17
           output_tokens_by_modality:
           - modality: text
-            tokens: 22
+            tokens: 17
           total_tool_use_tokens: 0
-          total_thought_tokens: 108
+          total_thought_tokens: 118
           initial_input_tokens: 172
         role: model
-        created: 2026-11-30T20:04:22Z
-        updated: 2026-11-30T20:04:22Z
+        created: 2026-12-02T22:25:07Z
+        updated: 2026-12-02T22:25:07Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a1+aB/DWzyjeAiCAZ/koQMKIKheR5mloLDQaspbvNo8CPX/k1l9NV+CPO8XUMwCvri6ZW5LuLEkd/r9D2zHyow31xg5JNT35ZxvLwf0CvY8946lSY2WngJqLWL3tRDMnMsFAbB/xkMxygwuKOyRt0YLxJZbn9lGrm66SnsIQaEQYjjtsvYoYs2q3113e4BudIg5wCPl9jWWP0+mLf8SeY/ic48yuf3oJuiniNPyDqd2MI25KXRm87qKZxDTW6B0bnkzEo+0Gsvv01BBK83lU0iSmXgR9oeZ/fvocuAQJqxG3Q0o/Q4EcCFt2onP1GiA5DwpWxpJyV1ra5lnsYFCvm331r02MqAcgasJi5p287lL/2wIrNqp7pbvH124LB0M07vv0xpnzsyjbS0KCOvahuVZogtILNMHAUZVX4t0HuuOSx7mYUeJ7dpclR0IjH+stVZ+d80Qz5JyCuXJK23T+oz56G15uXJCcSTQRhwheOni5Cfn/0Bq91UhvI54vs6NdNScSwRpoW/Zp+wQiSLaC9aSo5576JYyHdBgC7o5+lIdVbdGA1Juk4/Ega+00veqD5pcE1X43/2YdsgP7dzSVGiSyrWHcWM5hLsFtaVD//Htnd9vSK/Xwiz3qVjrGsJfA4QylnTkS1ddj4a8wXflg5yK1Alr2u6qtiDsQ7IkRE3KG3XZQh4SGqgGKvD3VEUNfnOFtVQCkra4E3DLZ0NpE/CLyMXg4DQ==
+            AY89a18NdFNZAcZgW26N2srrWww6jaqKemofVfcHZLeFjHR8wXKjGnqILBJfRZ3TMHe6MKR/4nuF8bvHh28keExAlnJiAfUFW7Cn1+DX7MwUVjTtvr3z2oxPfAYgCQ1jNgn8cCJWPve7M2YpA5TToZovsKAPRVJ/o0ymcmpJRLuHJMmmHqyLkaTWkIOEoiEqExpNkpQ37q4GQ9//VPCUOi5b+xU3iDGGU1ZeBEGOMU33OI+YtHsGYzvHMn+lMKm4KsNh4QxvNLIZFNmi8vmLppVyRsWH3O6N4ZO4+dYSh5zlnyC77WYAU4NFUrtrkMboRbC1DCOOMllI0zHWzl1BtV1CN0+o3FS9I9cu03gFlnVI4a4HNM5nc6eYtqSjX0SbWTro1LMsKEGoAHE2WV7kS2Mev2U8VW5+xLiDvKeXPnamU+GGvs8CS8+eXbbQ7nzXxxfIRgKqLeJbxAPPmTBLUjdbXAkvE4qKBePIbaIITb7sREG25mbL1hJ/qUBNG1Aq1F527s3sBqT5iLHDd8d7tfA+xCResDGGQ7bWaVy6p3pSnXh8N2VqUyf5DH7IVUiClm+7WolgvZNjGEgny/FPOw5XQoG38b0mxKSfO2rk2LzNhJ6B8HTuGcVId6KTixFAot15C3BO20SCdJc+L7aDSXmoUKq/7tyKI1eRpyrdjtdPhHuEiJobxBAqgwYBvW8K8IZ1eHwEkyMaKUMZEq7gaBtSP8PD+5cQ38UGzy9chXj0MULSdJUmiVxQtcW1Ih8wV1Z1VIj+p4iW1SSQpYgfbi/0yU8Owo0EgzQ14wwMrrPdSC4KcbTPCJesSyqZjbqI4KkMoC7MVWmTKbsqZGaBigDEfL3zXQ==
           type: thought
         - content:
           - text: >-
-              The video shows a camera mounted on a tripod displaying a rocky canyon
-              landscape on its screen against a desert backdrop.
+              The video shows a camera monitor mounted on a tripod displaying a desert
+              landscape at sunset.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:04:22.815240+00:00
+  recorded_at: 2026-12-02T22:25:07.329657+00:00
 - request:
     method: POST
     uri: >-
@@ -2209,37 +2215,37 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 312
+          total_tokens: 278
           total_input_tokens: 172
           input_tokens_by_modality:
           - modality: text
             tokens: 106
           - modality: video
             tokens: 66
-          total_output_tokens: 18
+          total_output_tokens: 16
           output_tokens_by_modality:
           - modality: text
-            tokens: 18
+            tokens: 16
           total_tool_use_tokens: 0
-          total_thought_tokens: 122
+          total_thought_tokens: 90
           initial_input_tokens: 172
         role: model
-        created: 2026-11-30T20:04:25Z
-        updated: 2026-11-30T20:04:25Z
+        created: 2026-12-02T22:25:09Z
+        updated: 2026-12-02T22:25:09Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a190L3rjbfbMVHDmCfbjsiEMAj7NTXomsGhpq1dIBsLcN6w6zQyM57KvjPYYhsr9WKiTM6OiF83tyjFThnUQZfi5W68rpzOaiSmnwHY786gxpwWclrAXIfrMbdZDAAkOcEjoYCOVruy0w4ksh/28UTGfpUZca3BmeiC1dquwQh5793TjOjRZVOw2eHlJvvmx4rAcqF2W1INyj2Gy1LQXm9vrIBr0GKkZceVyodEmu6Z3K4rxPIasvhnMjQJCIa9kr7Pdo6KI3RZQIuzM9ei2SPs/6d65xE3jPZSul7+H2ZPEar1+XvP6C0GneNAcE8ZS5nUAo8ORtLKFoAWVSlqMmq2iMixxZDque5aozjAYa6lc6aQ8f742ieAytRO79CzcmWb66j8Q4esfhB3qyvvOT36AsxSz+xttePEV/aPFQ2+t7e4aiBzqhhcYEHBIIkOgL3dJJLLA9soFOeBtchJ/ns3ZtBLNshOPo4OcIT5CTcSpLXhBz1MbjFuPV1Y4FQAVlwlds8qpUv2dHjkVlUmQI29EksuhKEMg+NjnnyrWWczjHVUUerJqBPMJdRYeTNozsVZIIMQQNR60H0lVK7ZCbKgZskkgmcEu9b5XweHS8kOJ44uVeiio7YsvsYXv9tzsxo+Ju48bJ2n7AMSqFtEon3mFNNMm9kO+fdDv5Rk8cj8TcNGfU/oFxXeoTJxdko36f2bZF9SKB5aKrHHR376H+E2el+pvy/UNCNsHQgToPvkrpj3b4KaduysFG/DSzteGzT22xdOiF8aPjCjEixvnLdF+iYr18atRigEYVnV4mTsEuKII2AYSuRUGvKdF4RCBIU6iZJjNXI7yxw0ilCutuRl0Xa8ZQeKeNR64yJbAZzcPZHc=
+            AY89a18dOyIUjxxWecgrLnPJWunaf8YQr/+G5E6evyNRRVhS5zHtGBpoMdMuXZ/cNFS4HKouZwik9uq3Apu3cMhgCKvHuKhnQurbfd7pEVw68986veywurbLh/h7Dg16twX0vgYmXIQ0s7YTyrRTFDfqinoa98F6zuKGGF1ZQmC8WxUUZir6HAIkvZ9hcUolrUE8tM4DvAH6WeLj8RykZxX+FLpkeHrWlQacUvMWKe0Qxp9QhnXFeQZ8XH0Meh4GRUoF4LMfbRDZGrHr4BdnaWL1/OSiiCpkM7nZQymF4hjttUN0+xn+NXUoQwGNHpJvG/NmJtPTlfQiAFZR5163GAnimlZqaDzm9WqRGuJJ5kavL/AFfY1dZBfu5mIjlBIgb3wa74m1Mz4k7gvNoQhAzFgX6iV6xtHBEgx/LeI98WcQwiYtQ/B4jEwDG5hn5tOaeyYdNEY6d9bt8NpreZxXVz1wJzc4HAU5aifo/dQwwi8lTntD4veav5NebC19NtVfhWfwEjP3DCYTkzvCliw4HX93px/N7p4MtpFMf6p7tDHWxWpi5RaFKjIz9BBHc4TBzILDEIgHVJFkxy7jmSKnwg+hfHXgEl8ASzIZ3AHr3qIwTxCaAUuGY8z1yJf5eIUybLX8oesu+CKQNLhiY/u1CySQO+ohs48Y3tz6x4G+uvpTXE6cP7BAZki8+LLfVniR
           type: thought
         - content:
           - text: >-
-              The video features a camera mounted on a tripod displaying a desert canyon
-              landscape on its monitor.
+              The video shows a camera monitor mounted on a tripod displaying a desert canyon
+              road.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:04:25.225514+00:00
+  recorded_at: 2026-12-02T22:25:09.653407+00:00
 - request:
     method: POST
     uri: >-
@@ -2319,37 +2325,37 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 253
+          total_tokens: 331
           total_input_tokens: 170
           input_tokens_by_modality:
-          - modality: text
-            tokens: 104
           - modality: video
             tokens: 66
-          total_output_tokens: 16
+          - modality: text
+            tokens: 104
+          total_output_tokens: 17
           output_tokens_by_modality:
           - modality: text
-            tokens: 16
+            tokens: 17
           total_tool_use_tokens: 0
-          total_thought_tokens: 67
+          total_thought_tokens: 144
           initial_input_tokens: 170
         role: model
-        created: 2026-11-30T20:04:26Z
-        updated: 2026-11-30T20:04:26Z
+        created: 2026-12-02T22:25:12Z
+        updated: 2026-12-02T22:25:12Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a1+IfbnWLvH/RoKXxSJH5cbZ3ZIacxcliLclO0u2Ce4XU5YN+O+VhPcKZ47VHfYnTCIT/VUBq+9+0fdLtRxdbkCTgQXihnqT/aTsn3w6z/DlxxdsDF7CfBJ1HvPlvXElDiTtt1guiCli7MYucOHyvONnPVWokB/MAFLkUoqO0Vv0F7IqQ6v+geYh+QFUh9TlMitgfCs3P2t1+8wtpGVEhUnmWpZhvNQcDS3HK8jGhZW4bopN2jCOEOgJ1B7ZslsrNZ3zYXPghE1f9kkOPp0NKoqXnnJAGnKqsRo1p68Aq/EEUUTxDxs+8uh5ZMH5ZiBSlAAZlQ1d/kKqwmRbob3Guz302lLAFyq8WLTauxAgIa1XsZ3mPyd9/X6XNIITcS08oyHj/H5uYj7diUV84dWlryHVw2Wn7KwdilgvhGqjgZMjVWAuxMZg6ABv2T1BRXE7VVn0CFedkLSJUehuYcPSZkWGsRmIvkv8oD9QoM8rigxJ8f8kLbTIsmsC/3OETMY8DugEnDJ2sYjMEQpVD3Scrv4HQR94IHzYvTVB+5MY3Xabu8b3xmHhPlFWHysSZwVrvSqRau0t7VvynOY1K2VS/HsGxeX9N+lNaix+NrPKhl4=
+            AY89a1/ZKDyYNmd182h2LIfrbpu2L+vLFrTXVLEZN/LuoTxqhnOq5D4Tg5HvVbCsh6f06nX/P0K8IRhhLES5rhOCj2FIokB9gkclN2laBUBRIwinVv2mh7qw3kYp4tb58WGPI0gZIroBmlcKfO6SloZPTMbjN/tbVgtytSJ5ly4GBzBO0rvQFELXA8YV/qTC2+9/FLSt2HstGoeQM2HCHkV18Bbmj83TJ1pUZrZZpoHc78pBFRiGWpekYQiThEDrBSO7jjIt+uGo4k/fqgxgmpHUwSGPdoJI1+s8uiw4CB7qrm5o2iE229XZBq0P/NusNuWC8ft1v+XYiVvzdosvoaL9o1zFOxKQTq1rwqiy/eBWv+hz5vCFNcxKyRl1nBbGq0ZZad/aEEWfv5Pe43nNJO20lTx/jnzutZdvDkGPiFLIOnLZEpup48qXFvVghFtpEqq0stDjJs5eal9kDRUOgsr0hFb0lJHnCxt9PLPq3O7U+fZ3JYkFJT0FarUyA0iXvqPoqF9744sJVIuUSp82E28KBaZUi42FwCbmi0RxHAlIwihPP0kWMLlnAv1qTjfrXNUDZ958t2aQVB3+DR69Op0fuc7UqI064TyrNqf6Ib2VQa2DiBuGXBVmEUNgwJfSwbB47HREv7g+AC45APo0ZKSXWtrgowJJXiJI9P9Yaz9jEJ+C+BKQV/rR/DAimIMsQyiBlOwjizOQgnSz2ztH8OOPul+uT1MJypynbxeUw1wDb+3s++M11zudez8bikL6BKQSm3YBstTZzIYfNdKU0Uuw09tKgSZDtFz4SLmXa1kI56RXEvRiCQxme5bc58z7Q58xb88M7By0/O7cF8HMR2fC0rmd/3Gi6G2Ug9XU3DkTY0Avv+LAaxXAab5oSRPdDyWHZ0gtJlvZGszih1/33sN5CXDGThDQ4th24cjLjMPC+0N0QIimp2Jks4i9zADjR/9ff7jeQYt3v3b6XVNm3S2Pl+BHzR/gaWHgAi0FDs5fgIM0G+YQmmYTA7ClN2eBmcS57Q2J+jee
           type: thought
         - content:
           - text: >-
-              The file shows a camera monitor mounted on a tripod displaying a desert canyon
-              landscape.
+              The video features a camera monitor mounted on a tripod displaying a scenic red
+              rock canyon.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:04:26.896930+00:00
+  recorded_at: 2026-12-02T22:25:12.268400+00:00
 - request:
     method: POST
     uri: >-
@@ -2429,37 +2435,37 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 274
+          total_tokens: 291
           total_input_tokens: 172
           input_tokens_by_modality:
-          - modality: video
-            tokens: 66
           - modality: text
             tokens: 106
-          total_output_tokens: 17
+          - modality: video
+            tokens: 66
+          total_output_tokens: 16
           output_tokens_by_modality:
           - modality: text
-            tokens: 17
+            tokens: 16
           total_tool_use_tokens: 0
-          total_thought_tokens: 85
+          total_thought_tokens: 103
           initial_input_tokens: 172
         role: model
-        created: 2026-11-30T20:04:28Z
-        updated: 2026-11-30T20:04:28Z
+        created: 2026-12-02T22:25:14Z
+        updated: 2026-12-02T22:25:14Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a1+SmgSXjh6lMMxG4GfSB/gTxjMO1/VqJ1149u/DE48bt/4HfIRtMKWSAvh41DHsu5u/f8r/Idz8rjaeKmPNoP4HD6CGPZ8uQ9my8xUUz3tpSk/rkrfG00W2bgv5ym8jRJn3/4oPLMeJVrqvRs7kT8Og9cgo91B3CL5uErevuiss8MO6+DmK4fe7fuvCTuSY3IRHJ9Ty+SP8rJKLdfrBP7NUS0Pmrq4B7V+t6Fay09SBDekQ2q6SfgpkK18/HGUJpmxtDYBXf226/4UtCdX12pm7ImeFpHK6HZ+6jmZ0CI5ijJMO+N8bte+ZRsWt2b0DRfokl0Os7of40GlT4kZ7xG70y6vaMlZGucm/rgLh1AGmSy4G7+M9f8YH7hYb7374+ShqV/f+EOebFWLIlrMxUdYEQ/Gjq0tGtVBVSM+9a4RSJ2MtTPSADmOJvkDjXUGnDHQTnxwrnSZRa2HF0ktqGgRoBQFZSHlzZy/8rPFlLvEE98FWge0dcnPejEemeTK/4Z8Iw4LJ98I4OIfpHyorqJsIw0LMoO6sSHeFI2Na6mnH/fzumsyrksIheN4AL5ppfVN6/YVerD+gIx+pmi6Z1bQE9biindea8OcFTYrHLGZ/MzknWUA0wYVLgzeShEsx6Tgc/1N2cy69gW5YySlr3VdA3hOcBO/WJzj0pguCtuwK0IyZ43GugnpiTvgaG7E=
+            AY89a1/vJBU8Zbf0GbWAmE4Vm/vwPa0hpcSQ01KCLG6KuzLBQTTWtklVXN/Eqrp8/sl/iy1kSKbqj2RhChNX3CrXT80fFPrUb9KpWTrZTEs0hcFkKW8FgDNnXuytnmAgOx0u+9LO3YT8VdlCuCtAQoH0zdW4KkBDuYFqlHN1Wn3QW3t6ckEhlIB3NGJ70PA3q52hbw0NtbFrLLOIcdzTMN5bXGyvdz0V2zj1tXHFWGH9pPLSefPKRPefsL2JFSHoC76JuQsbzFJ0lVnJMig2nvPH7a+EQs2VUGyJtR5EQwOLhqzx3OF1oQ8mHo5pigV61yyTGnprNlWsi2Ef/AhHtVjwhydZohnwWm2ostjADBqJB97XOhcDSj6JlLl4ExnQKMU1NSi0nafDAgp1IuUTc0HwlY3xraM2tnqUVlm7/NFGB1CRa03SnWscHic40RQ/zstYfPyjIcd48XCh0s36eR/YEtrSUVpvgIWAsSI/SeV8Ycytfm98BU3NF3jKvYMMAX8SOOco3Am+VpfGc1VmtaQoAHEybij5YnanrK9TLbU2YlsR8D08HP1DKxXgfDUKMzGj3dviL3mcwitwP5mnlX8aydevpA8B2xFuhnooaDdJz6hOtg92cCw1noGihE7lyt/uNoTw5yy9JLe//U+4uLYtt7o2tWbltspSHnXLm+rk2mOyDrRkt9jWXqcQxvURHB86PY/5ywhTgCzKFn2Cc//E0u1JHg+CSuXC9HjQornu7P5i83kAKkWvafWjQ5K53j7lPfkB2xE=
           type: thought
         - content:
           - text: >-
-              The video shows an external monitor on a camera tripod filming a desert canyon
-              road landscape.
+              The video shows a camera mounted on a tripod capturing a scenic desert canyon
+              landscape.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:04:28.880611+00:00
+  recorded_at: 2026-12-02T22:25:14.527656+00:00
 - request:
     method: POST
     uri: >-
@@ -2539,35 +2545,37 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 261
+          total_tokens: 306
           total_input_tokens: 169
           input_tokens_by_modality:
-          - modality: video
-            tokens: 63
           - modality: text
             tokens: 106
-          total_output_tokens: 14
+          - modality: video
+            tokens: 63
+          total_output_tokens: 17
           output_tokens_by_modality:
           - modality: text
-            tokens: 14
+            tokens: 17
           total_tool_use_tokens: 0
-          total_thought_tokens: 78
+          total_thought_tokens: 120
           initial_input_tokens: 169
         role: model
-        created: 2026-11-30T20:04:30Z
-        updated: 2026-11-30T20:04:30Z
+        created: 2026-12-02T22:25:17Z
+        updated: 2026-12-02T22:25:17Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a18WG0x9DE2t3XIswL/ZntbybwK7pltbwaAw2DHwFJZmKWQU4lMr3SmT5f6HgjofKojA1uU28Y25S6b51u81kFvbNm5ejldqFPusx89jbBCARxtAPTmquGzAi8eRuQqhONYnCQlWubgKF6rAKPMYDwKHLLUJOCwUc00Le6io2f0Q4gwUhHmFdsFNO9lS3DmqYgX3rXa7jqmFTDRtev28S8QlX4HKcwmWKVwIIJZ9Nwjme0RTV7wKsW995kMHoPmtPJ1hmo0HxIdrNH3k4+pO26hDkgV9frw5chb+7I1Bh9P1lMcetMGl/GosU5Qj3oGqRo+BAR0BMCvqbtHDxSLyEEvkyNh5OBBA/DybVbvunpBrrC5+U3sn5a2ODDDoWWY/IpUk+RsXcJWyyea5+8ZnJjEYGRtHps9A+hVpLR6lJPVGd9PVZQdnwFKuH7Y40BrtgWSBofJHLYlH94mxazMmG/oIn71af+OmEArCHjnPCsaiG2X3JEkyEmTnbMSQI46679+MrOm/ERcJWy5MJ6YeKFmiD470lFzz0jlXC7OsfkYg8kD6VdiuFDcYbSrZ0WUoOnQERWPr/poE44GV/2BLMue8vk8nP7NoXkLOUpPcMTUFeVjcrg==
+            AY89a19pb3HAefGBHqtFCKEU2qTRZgjUEmuw011iS/46bjHfa/uc5Mw04um8YlMen6uWHccsL+B22lCSc5nq0q/lLrY2qTBc8fVzT30bbodfeiQglVpGx4M3Fcdch8vJqUoNwECK5P6IyffLzA3Bzcywi39ECzoi9Sb85zBvXX0Bk4u1DnhzLroMyN6c8hgNx8ic49Rsw0A7wEULfU7CzMTIat19Etr1D7OWNLTILsxsoryaejdxFeR2ut8p0y41ExfhUGvbcxBB9fEr/xxoqGXLcY3AZccqQwLdrO+y0Z4sqyWChgpPfBAUXEHBz/N9atWuIVR69BK0gawCEPeDlA7EYzjvkJewWrQfR5F0xmwYydDu3EfQzI/oYsClLwIIKhB+DZy3Okz0DdOL234bN9VKtWRNFZMNpCBmh/kFo8ByhG+hBuQBWe6HF0QnXZJXSSuQFbz7aksftcx7gLm+6vxoWdrIng0EI335ujJEi3dp/+92y+y+oo0G6WBb/oIJrwXfFkoFTSrGj1187oB+E+Wupok2Agw0tWnTJpiIImbRmwhEpLa81BstKWW11GCp4B5SAdULQNuUH4t54l+i5OC7oU0u1KtpoYmCPcKOoljzSix+x+2hrzmwAjmYUlm39+xHn3IzPOJYp3IKIoE93UruRKVyN+v10aUu2rCAakS4pUvavsWooQrk4SsXzWl+uIpb4KZPce2HuQ0SDJwgBY5y9H46jiFxFaAgbIPy1GiIxnjZtejV55aHONx/RttBm2m0inCcFp/5Tv5lHIEuajX7ldDsDViA8i+ZVfoQlvKY9fTH6lztqS4LinkSA4y8jFAMMnuKABpuOfRywoFAVOfBAg+208JQGu1mh4wRSC4dYgS5cVU=
           type: thought
         - content:
-          - text: The video shows a camera on a tripod capturing a scenic desert canyon.
+          - text: >-
+              The video shows a camera on a tripod displaying a desert canyon landscape on
+              its screen.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:04:30.800088+00:00
+  recorded_at: 2026-12-02T22:25:17.060369+00:00
 - request:
     method: POST
     uri: >-
@@ -2637,37 +2645,37 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 648
+          total_tokens: 611
           total_input_tokens: 588
           input_tokens_by_modality:
           - modality: image
             tokens: 532
           - modality: text
             tokens: 56
-          total_output_tokens: 24
+          total_output_tokens: 23
           output_tokens_by_modality:
           - modality: text
-            tokens: 24
+            tokens: 23
           total_tool_use_tokens: 0
-          total_thought_tokens: 36
+          total_thought_tokens: 0
           initial_input_tokens: 588
         role: model
-        created: 2026-11-30T20:04:32Z
-        updated: 2026-11-30T20:04:32Z
+        created: 2026-12-02T22:25:19Z
+        updated: 2026-12-02T22:25:19Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a1/MexmiN0/6YndLH7tbICAOBd8vyCQLKdodVHUgtvseJRc8bK2CcS/29b3rv4nvkbFxvcAnd0rsmkU3vzCc1OekWFIVoBsPVeGDzeJ6yk2dDyPaP3rBddlaFwFrFtTsDz8SSskj9kCxaRIQzbXfq2vv2dNE6wulzbI2bP5/0hXm6fbQOyjv7rD6SoMurKlAnl/AC7uFSWUlU7VBhiquUWWRyD1Sno+Wses5IsLnuUdCxo/lQt+y1vuCjQmAs//hZNXirpolB+ji0TiIK0PZVjyf4LjDwJWya0s5RyrHj1KmJiHE30CiH/pWIWkoQsVE5HlP9kE2MyTR2DDdbLqXxyRe3SWcTdjr1peJyqt0PapDEh9uWo0NZO87
+            AY89a1+1eOhOHZ6c6f2cm6HHlWLH+QzpmEM5+OhW5iYWZyd5N16xbBTbLwLMHjl7kR0geO/utPZH8yPCT8s/4XsqBGSezjWxFyIo4m5ZG41zdBrVuwd2g05OlgFsdOqZwmoto5v6zzO0MkXne2qvGEScOuv6IB/jJh3ftaYPTw==
           type: thought
         - content:
           - text: >-
-              The returned file is a dummy PDF document containing only the text "Dummy PDF
-              file" in the upper-left corner.
+              The returned file is a blank document containing only the text "Dummy PDF file"
+              in the upper-left corner.
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:04:32.477491+00:00
+  recorded_at: 2026-12-02T22:25:19.543563+00:00
 - request:
     method: POST
     uri: >-
@@ -2739,7 +2747,7 @@ interactions:
             Unsupported mime_type 'text/plain' in document content. Only application/pdf,
             text/csv, and supported Office/OpenDocument MIME types are supported.
           code: invalid_request
-  recorded_at: 2026-11-30T20:04:32.543483+00:00
+  recorded_at: 2026-12-02T22:25:19.612375+00:00
 - request:
     method: POST
     uri: >-
@@ -2821,7 +2829,7 @@ interactions:
             Unsupported mime_type 'text/markdown' in document content. Only
             application/pdf, text/csv, and supported Office/OpenDocument MIME types are supported.
           code: invalid_request
-  recorded_at: 2026-11-30T20:04:32.598768+00:00
+  recorded_at: 2026-12-02T22:25:19.683078+00:00
 - request:
     method: POST
     uri: >-
@@ -2900,7 +2908,7 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 211
+          total_tokens: 225
           total_input_tokens: 113
           input_tokens_by_modality:
           - modality: text
@@ -2910,25 +2918,25 @@ interactions:
           - modality: text
             tokens: 20
           total_tool_use_tokens: 0
-          total_thought_tokens: 78
+          total_thought_tokens: 92
           initial_input_tokens: 113
         role: model
-        created: 2026-11-30T20:04:34Z
-        updated: 2026-11-30T20:04:34Z
+        created: 2026-12-02T22:25:21Z
+        updated: 2026-12-02T22:25:21Z
         service_tier: standard
         steps:
         - signature: >-
-            AY89a19mxevBBnPk+FuMNgmJW5nrF2SgQkCqBjKQpIDGMcpRaES1ZyRtkG+PiVUE8F6RcjBM2b+q88dOmj80515yrble7afayaaCg0Nx9xSMfK44ZFaoxsAMC18u+eRcSAtKHgiq0M71KFVM6E/cjT3F+A+0tovHIyhz1MQE4H2kWhzhKh53JzEUbYaT/TuB+AG8CfNLbCy12ole34BKp1qogKJl9e7fD3c3Ab3UNiHwP91SYfHTHTlBrCiq7Bgk5kf4mhGZ6gn7NOC3YWsmQL+Gb0Zg2t3mmWTwfflymnpxi0V4aiR3jxyLLVLPPA2/XL3+NeCoieZENuKYmajNAvjcTqqP/2KMjQDUHIBjFBC/4/A1Z8Bp3i+Y05dUin4sWU/CKxdEMFGd7s1Chmh0XN03udtV3QqCx2FGWiZh2umQ8WHUoR8jKFCNuphYFx22FNdgNVh3GEzb7ZVfWnZcK883w4VDK5zRcZOpIJBkd+qwZdLcG0Kx9tSVfxnowXjkPlaP9f+bCGRUG9/JabuYIOkJBIsiGRwN1//lJC+Cz0oSYh0AY5yww49F3l7Vj2DXqnAYhjQWtBz8XslgnurLJ+pY3pGEiIjiCpurdR/2ne1s5nTnLcdu
+            AY89a1/ruozsRJkCOh9oW0cF83zAqDAh+RSGmamAQH7/IjN9fo7mZ0Gmh9UjFbWVqggfluinq3jGyn5efz07Qt5BbgVB8r/3n+9T7zW71zZGc8XWkCXSisu0PHfQYQWEsal5ZYsb+TrI2IcvB+R90OZKBbl8ufVxDpJ7XBWTUM8/EW/qPBIQZQXZaJvQ3n9gW7d4WHhKYCUnNlfJI99bAosXI8pQM7sspFahJhYeHKx+10hpKsQctrwEmQ0GwiRxjXQFc8uG9OFNu11fLr5jzpwKed+ef+9ySqVynA6FA9OzLucc+x3vvIQFpxnuYoSUQwTsAjIAN4yWisKmP3F+wnVdYpJtzMf1WOTubz4G4PnVKjtMcPfPfeIJVadISz9nFtMqJqJMrZfRfm3yue2qyl6qbOe+SxchNQd4IrzmzlHpH3aNN3tTjqjd5Yi0SJcODzg1joQymhuXbDG2zISOjwubu3SeQ+h5uAsAqJPFW1DeLbR4G91zrEEQfH4RrWD1/JwTy0OIs4p15nyEbV/BtPnPgWKd/RY2jwNSU5m3b2KKzXZVHEYAnxNme7kfSRDx6myYGrDKxpP1Fza4NPMo1ceTuyFaeExuL3d/HWRSfwje6FhsP1EtBy6n/Wgn498YF7bPZkg6Vj/CVtyo+JBsoRp20e+HNLF3Q/ZCEYbyYTxpFLs=
           type: thought
         - content:
           - text: >-
-              The file is a CSV document containing a key-value pair that reveals the secret
+              The file is a CSV document containing a key-value pair that stores the secret
               word "pineapple".
             type: text
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-30T20:04:34.384131+00:00
+  recorded_at: 2026-12-02T22:25:21.839447+00:00
 - request:
     method: POST
     uri: >-
@@ -3011,7 +3019,7 @@ interactions:
             Unsupported mime_type 'text/html' in document content. Only application/pdf,
             text/csv, and supported Office/OpenDocument MIME types are supported.
           code: invalid_request
-  recorded_at: 2026-11-30T20:04:34.443442+00:00
+  recorded_at: 2026-12-02T22:25:21.905354+00:00
 - request:
     method: POST
     uri: >-
@@ -3092,7 +3100,7 @@ interactions:
         error:
           message: "Unable to submit request because it has a mimeType parameter with value application/vnd.openxmlformats-officedocument.wordprocessingml.document, which is not supported. Update the mimeType and try again. Learn more: https://cloud.google.com/vertex-ai/generative-ai/docs/model-reference/gemini"
           code: invalid_request
-  recorded_at: 2026-11-30T20:04:34.704253+00:00
+  recorded_at: 2026-12-02T22:25:22.303851+00:00
 - request:
     method: POST
     uri: >-
@@ -3173,7 +3181,7 @@ interactions:
         error:
           message: Internal error encountered.
           code: api_error
-  recorded_at: 2026-11-30T20:04:34.827158+00:00
+  recorded_at: 2026-12-02T22:25:22.452561+00:00
 - request:
     method: POST
     uri: >-
@@ -3254,7 +3262,7 @@ interactions:
         error:
           message: Internal error encountered.
           code: api_error
-  recorded_at: 2026-11-30T20:04:35.398426+00:00
+  recorded_at: 2026-12-02T22:25:23.090801+00:00
 - request:
     method: POST
     uri: >-
@@ -3335,7 +3343,7 @@ interactions:
         error:
           message: Internal error encountered.
           code: api_error
-  recorded_at: 2026-11-30T20:04:36.474081+00:00
+  recorded_at: 2026-12-02T22:25:24.192788+00:00
 - request:
     method: POST
     uri: >-
@@ -3416,7 +3424,7 @@ interactions:
         error:
           message: Internal error encountered.
           code: api_error
-  recorded_at: 2026-11-30T20:04:38.153364+00:00
+  recorded_at: 2026-12-02T22:25:26.230637+00:00
 - request:
     method: POST
     uri: >-
@@ -3497,4 +3505,4 @@ interactions:
         error:
           message: "Unable to submit request because it has a mimeType parameter with value application/vnd.openxmlformats-officedocument.presentationml.presentation, which is not supported. Update the mimeType and try again. Learn more: https://cloud.google.com/vertex-ai/generative-ai/docs/model-reference/gemini"
           code: invalid_request
-  recorded_at: 2026-11-30T20:04:38.428801+00:00
+  recorded_at: 2026-12-02T22:25:26.460236+00:00
