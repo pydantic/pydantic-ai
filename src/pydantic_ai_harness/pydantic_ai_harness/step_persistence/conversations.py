@@ -30,6 +30,7 @@ from pydantic_ai_harness._history import STORED_HISTORY_CONTEXT
 from pydantic_ai_harness._message_text import user_prompt_texts
 from pydantic_ai_harness._warn import warn_class_renamed
 from pydantic_ai_harness.media import SqliteMediaStore, externalize_media, restore_media
+from pydantic_ai_harness.step_persistence._store import _BUSY_TIMEOUT_SECONDS  # pyright: ignore[reportPrivateUsage]
 
 
 class SessionConflict(ValueError):
@@ -102,8 +103,6 @@ class ConversationSummary:
 
 
 _CLOCK_SLACK = timedelta(seconds=2)
-_BUSY_TIMEOUT_SECONDS = 30.0
-"""How long a save waits for another connection's write, as `SqliteStepStore` waits."""
 """How much later than a save its own process may seem to start: Linux times processes in whole seconds and ticks."""
 
 

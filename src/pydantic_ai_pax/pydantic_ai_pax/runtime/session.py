@@ -802,15 +802,22 @@ class Session(Generic[DepsT, OutputT]):
         It is saved under `conversation_id` once its first prompt is, or under a random ID by default.
         Raises `ValueError` when a saved conversation already uses `conversation_id`.
         """
-        if conversation_id is not None:
-            await self._ensure_unused(conversation_id)
-            if self.repl_states is not None:
-                # A REPL left by a session deleted outside Pax must not reach the new conversation.
-                await to_thread.run_sync(self.repl_states.delete, conversation_id)
-        cleared = len(self._messages)
-        self.replace_messages(())
-        telemetry.record('conversation cleared', messages=cleared)
-        self.summary = ConversationSummary(id=conversation_id or str(uuid4()), workspace=self.workspace)
+        if self._running:
+            raise RuntimeError('Cannot replace the history of a running conversation')
+        self._running = True
+        try:
+            await self._flush_unsaved_turn()
+            if conversation_id is not None:
+                await self._ensure_unused(conversation_id)
+                if self.repl_states is not None:
+                    # A REPL left by a session deleted outside Pax must not reach the new conversation.
+                    await to_thread.run_sync(self.repl_states.delete, conversation_id)
+            cleared = len(self._messages)
+            self._messages = []
+            telemetry.record('conversation cleared', messages=cleared)
+            self.summary = ConversationSummary(id=conversation_id or str(uuid4()), workspace=self.workspace)
+        finally:
+            self._running = False
         await self._publish()
 
     async def _fork(self, conversation_id: str | None = None) -> str:
@@ -824,21 +831,28 @@ class Session(Generic[DepsT, OutputT]):
             raise RuntimeError('Cannot fork a running conversation')
         if self.conversations is None:
             raise ValueError('Session persistence is not configured')
-        if conversation_id is not None:
-            await self._ensure_unused(conversation_id)
-        source = self.summary
-        copy = ConversationSummary(
-            id=conversation_id or str(uuid4()),
-            workspace=self.workspace,
-            title=source.title,
-            subtitle=source.subtitle,
-            tags=source.tags,
-            title_source=source.title_source,
-            model=self.model,
-        )
-        self.summary = await self.conversations.save(summary=await self._with_checkout(copy), messages=self._messages)
-        await self._copy_repl(source.id, self.summary.id)
-        telemetry.record('conversation forked', messages=len(self._messages))
+        self._running = True
+        try:
+            if conversation_id is not None:
+                await self._ensure_unused(conversation_id)
+            await self._flush_unsaved_turn()
+            source = self.summary
+            copy = ConversationSummary(
+                id=conversation_id or str(uuid4()),
+                workspace=self.workspace,
+                title=source.title,
+                subtitle=source.subtitle,
+                tags=source.tags,
+                title_source=source.title_source,
+                model=self.model,
+            )
+            self.summary = await self.conversations.save(
+                summary=await self._with_checkout(copy), messages=self._messages
+            )
+            await self._copy_repl(source.id, self.summary.id)
+            telemetry.record('conversation forked', messages=len(self._messages))
+        finally:
+            self._running = False
         await self._publish()
         return f'Forked {source.title} ({source.id}) into {self.summary.id}.'
 
@@ -879,6 +893,7 @@ class Session(Generic[DepsT, OutputT]):
                 self.summary = await self.conversations.save(
                     summary=await self._with_checkout(summary), messages=messages
                 )
+                self._unsaved_turn = False
             self._messages = list(messages)
         finally:
             self._running = False
@@ -924,7 +939,7 @@ class Session(Generic[DepsT, OutputT]):
 
         A caller that claims the conversation before resuming it claims this one, since `resume` does.
         """
-        if self.conversations is None:
+        if self.conversations is None or (conversation_id == self.summary.id and self._unsaved_turn):
             return Continuation(conversation_id=conversation_id)
         try:
             saved = await self.conversations.get(conversation_id=conversation_id)
@@ -956,6 +971,7 @@ class Session(Generic[DepsT, OutputT]):
         try:
             if self.conversations is None:
                 raise ValueError('Session persistence is not configured')
+            await self._flush_unsaved_turn()
             saved = await self.conversations.get(conversation_id=conversation_id)
             if not allow_other_workspace:
                 self.check_workspace(saved.summary.workspace)
@@ -1041,8 +1057,9 @@ class Session(Generic[DepsT, OutputT]):
     async def _save_completed_turn(self) -> None:
         """Save a finished turn; while another Pax holds the database too long, keep it to save later instead.
 
-        The run finished, so a locked database doesn't fail the turn: the next save, such as the next prompt's or
-        `save_unsaved_turn` when the session closes, writes the whole history, this turn included.
+        The run finished, so a locked database doesn't fail the turn: the next save, such as the next prompt's,
+        before switching conversations, or `save_unsaved_turn` when the session closes, writes the whole history,
+        this turn included.
         """
         try:
             await self._save_turn(outcome='completed')
@@ -1052,6 +1069,11 @@ class Session(Generic[DepsT, OutputT]):
             self._unsaved_turn = True
             # Below `WARNING`, so `logging` does not print it over the live display.
             logging.getLogger(__name__).info('Could not save the finished turn yet; will retry: %s', exc)
+
+    async def _flush_unsaved_turn(self) -> None:
+        """Save a deferred finished turn before replacing this conversation, failing if the database is still locked."""
+        if self._unsaved_turn:
+            await self._save_turn(outcome='completed')
 
     async def save_unsaved_turn(self) -> None:
         """Save the last finished turn if the database was locked when it ended; it stays unsaved if it still is."""
