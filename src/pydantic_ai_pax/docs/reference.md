@@ -73,7 +73,7 @@ Plugins add their own commands, such as `/notion login` or `/google_workspace`. 
 | `-m`, `--model MODEL` | Use this model for this run, without saving it |
 | `pax PROMPT`, `-p`, `--prompt [TEXT]` | Run one prompt without interaction and print only the answer; see [Headless mode](#headless-mode) |
 | `--output-format text\|json` | With a prompt, how the answer is printed; see [Headless mode](#headless-mode) |
-| `-a`, `--agent MODULE:ATTR` | Chat with your own Pydantic AI agent; see [Your own agent](#your-own-agent) |
+| `-a`, `--agent MODULE:ATTR\|FILE` | Chat with your own Pydantic AI agent or an agent spec file such as `agent.yml`; see [Your own agent](#your-own-agent) |
 | `--minimal` | Load only the `coder`, `ask_user`, and `persistence` plugins for this launch; see [Startup](#startup) |
 | `-x`, `--plugin NAME` | Load this plugin for this launch only, even if disabled, without saving it; repeatable; see [Plugins for one launch](#plugins-for-one-launch) |
 | `--resume [SESSION-ID]` | Restore a saved session; no ID opens the browser |
@@ -4195,6 +4195,7 @@ See [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for attribution.
 pax --agent pydantic_ai.main:my_cool_agent
 pax -a my_agents:reviewer -p "Review the staged diff"
 pax -a my_agents:reviewer --web
+pax --agent agent.yml
 ```
 
 `--agent MODULE:ATTR` (short form `-a`) chats with an existing Pydantic AI `Agent`
@@ -4204,7 +4205,25 @@ resolves without installing it. It does so only when nothing installed has the
 module's top-level name. A module there whose top-level name is also installed
 resolves against the installed package instead, so it usually fails with "module
 not found". `ATTR` must
-name an instance, not a class; the agent runs with `deps=None`. For that session
+name an instance, not a class; the agent runs with `deps=None`. An agent whose
+`deps_type` is `None`, `object`, `Any`, or a union that includes `None` (such as
+`Deps | None`) runs as is; any other `deps_type` is refused at launch, before any
+model request, naming the type.
+
+A path ending in `.yaml`, `.yml`, or `.json` is an
+[agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/) instead, loaded with
+`AgentSpec.from_file` and `Agent.from_spec`, as `clai --agent` loads one. A spec whose
+`deps_schema` declares `required` properties is refused at launch, like an agent whose
+`deps_type` needs deps. For example, `agent.yml`:
+
+```yaml
+model: anthropic:claude-sonnet-4-6
+instructions: Review code changes for bugs and unclear names.
+```
+
+Pax names the file in the error when it is missing or not a valid spec.
+
+For that session
 only, no plugins load: no built-ins (including the stock coder tools), no saved or
 drop-in user plugins, and no project plugins, and `/plugins` reports that they are
 off. Nothing saved changes, so plain `pax` loads plugins as before. The agent
