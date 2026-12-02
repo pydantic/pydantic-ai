@@ -133,7 +133,7 @@ class LoadedManaged:
         ceiling = self.max_permission_mode
         if ceiling is None:
             return mode
-        return max(mode, ceiling, key=PERMISSION_MODES.index)
+        return mode if PERMISSION_MODES.index(mode) >= PERMISSION_MODES.index(ceiling) else ceiling
 
     def refuse_mode(self, mode: PermissionMode) -> None:
         """Raise when `mode` is wider than the ceiling."""

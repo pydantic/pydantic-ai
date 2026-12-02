@@ -4,7 +4,7 @@ import json
 import os
 import sys
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import anyio
@@ -15,8 +15,9 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from pydantic import JsonValue
 
 from pydantic_ai import Agent, Tool
-from pydantic_ai.capabilities import Instrumentation, LocalWorkspace
-from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.capabilities import AbstractCapability, Instrumentation, LocalWorkspace
+from pydantic_ai.messages import ModelMessage, ModelResponse
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest
@@ -55,6 +56,13 @@ from tests.pax.test_permissions import COMMAND, RAN, Person, calling, run, run_c
 
 LOCKED_BY = "Locked by your organization's managed settings"
 
+PointAt = Callable[[Mapping[str, object] | str], Path]
+
+
+def answers(value: object) -> Callable[..., object]:
+    """A stand-in for a function like `os.access` that returns `value` whatever it is passed."""
+    return lambda *_args: value
+
 
 class Approving(Person):
     """Approves every call it is asked about, keeping what it was asked."""
@@ -89,7 +97,7 @@ def store(tmp_path: Path) -> SettingsStore:
 
 
 @pytest.fixture
-def point_at(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def point_at(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PointAt:
     """Make Pax find the managed file at `tmp_path`, as it does at `managed_settings_path()`."""
 
     def point(body: Mapping[str, object] | str) -> Path:
@@ -178,7 +186,7 @@ def test_a_valid_file_loads_with_a_fingerprint(tmp_path: Path) -> None:
     ]
 
 
-def test_the_file_is_read_once_at_startup(tmp_path: Path, point_at) -> None:
+def test_the_file_is_read_once_at_startup(tmp_path: Path, point_at: PointAt) -> None:
     path = point_at({'requirements': {'max_permission_mode': 'auto'}})
     first = load_managed_settings()
     assert first is not None and first.max_permission_mode == 'auto'
@@ -199,7 +207,7 @@ def test_the_file_is_locked_down_unless_a_user_can_write_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, euid: int, writable: bool
 ) -> None:
     monkeypatch.setattr(os, 'geteuid', lambda: euid)
-    monkeypatch.setattr(os, 'access', lambda path, mode: writable)
+    monkeypatch.setattr(os, 'access', answers(writable))
     assert loaded(tmp_path, {}).locked_down is (euid == 0 or not writable)
 
 
@@ -328,7 +336,7 @@ def test_a_launch_option_cannot_move_a_locked_key_but_a_flag_naming_one_refuses(
     assert layer_settings(store={}, project={}, flags={'model': 'x:y'}, managed=managed).settings.model == 'x:y'
 
 
-def test_the_cli_settings_use_the_same_merge(tmp_path: Path, store: SettingsStore, point_at) -> None:
+def test_the_cli_settings_use_the_same_merge(tmp_path: Path, store: SettingsStore, point_at: PointAt) -> None:
     point_at({'requirements': {'locked': ['run.request_limit']}, 'defaults': {'run.request_limit': 9, 'model': 'a:b'}})
     assert cli._settings_for(store, model=None, request_limit=None)(ProjectSettings()).request_limit == 9  # pyright: ignore[reportPrivateUsage]
     assert cli._settings_for(store, model='x:y', request_limit=None)(ProjectSettings()).model == 'x:y'  # pyright: ignore[reportPrivateUsage]
@@ -342,7 +350,7 @@ def test_launch_settings_keep_the_agent_model_unset(store: SettingsStore) -> Non
     assert launch.set_by(ProjectSettings()) == {'model': 'flag'}
 
 
-def test_a_project_file_cannot_set_a_locked_key(tmp_path: Path, point_at) -> None:
+def test_a_project_file_cannot_set_a_locked_key(tmp_path: Path, point_at: PointAt) -> None:
     point_at({'requirements': {'locked': ['run.request_limit']}, 'defaults': {'run.request_limit': 9}})
     project = tmp_path / 'repo'
     (project / '.pax').mkdir(parents=True)
@@ -424,13 +432,13 @@ def test_config_show_lists_managed_keys_first_and_warns_when_not_locked_down(
     tmp_path: Path, store: SettingsStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(os, 'geteuid', lambda: 1000)
-    monkeypatch.setattr(os, 'access', lambda path, mode: True)
+    monkeypatch.setattr(os, 'access', answers(True))
     managed = loaded(tmp_path, {'requirements': {'max_permission_mode': 'auto'}})
     shown = config_command(store, ['show'], managed=managed)
     assert shown.startswith(f'Managed by your organization ({managed.path})\n  max_permission_mode: auto\n')
     assert f'{managed.path} can be changed by this user, so it is not locked down.' in shown
     assert '"model"' in shown
-    monkeypatch.setattr(os, 'access', lambda path, mode: False)
+    monkeypatch.setattr(os, 'access', answers(False))
     assert 'not locked down' not in config_command(store, [], managed=loaded(tmp_path, {}))
     assert config_command(store, ['show']) == store.load().model_dump_json(indent=2)
 
@@ -596,7 +604,8 @@ async def test_a_plain_ask_without_a_reason_uses_the_managed_wording(tmp_path: P
     assert plain.reason == MANAGED_ASK
     other = DeferredToolRequests(approvals=[call], metadata={'c1': {'reason': 'x'}})
     assert plain_requests(other) == []
-    assert plain_requests(DeferredToolRequests(approvals=[call], metadata={'c1': 'text'})) == []
+    malformed = DeferredToolRequests(approvals=[call], metadata={'c1': 'text'})  # pyright: ignore[reportArgumentType]
+    assert plain_requests(malformed) == []
 
 
 async def _run(
@@ -609,7 +618,7 @@ async def _run(
     RAN.clear()
     person = Person()
     shell = Tool(run_command, metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'})
-    capabilities = [
+    capabilities: list[AbstractCapability[None]] = [
         LocalWorkspace(workspace),
         *session_permissions(lambda: mode, managed=managed),  # pyright: ignore[reportArgumentType]
         approval_handler(person),
@@ -623,8 +632,8 @@ async def _run(
     return person
 
 
-def _delegate_then_run(messages, info):  # type: ignore[no-untyped-def]
-    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
+def _delegate_then_run(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    from pydantic_ai.messages import TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
 
     first = next(part for part in messages[0].parts if isinstance(part, UserPromptPart))
     returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
@@ -657,7 +666,7 @@ async def test_every_span_of_a_run_carries_the_managed_attributes(tmp_path: Path
             tracer_provider=instance.config.get_tracer_provider(), meter_provider=instance.config.get_meter_provider()
         )
     )
-    agent = Agent(TestModel(), tools=[Tool(run_command)], capabilities=[tracing, instrumentation])
+    agent = Agent(TestModel(), deps_type=type(None), tools=[Tool(run_command)], capabilities=[tracing, instrumentation])
     await agent.run('go')
     spans = [span for span in exporter.exported_spans if span.name in {'invoke_agent agent', 'running tool'}]
     assert spans
