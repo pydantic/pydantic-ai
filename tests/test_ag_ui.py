@@ -2258,7 +2258,7 @@ def _send_events_model() -> FunctionModel:
 
 @pytest.mark.parametrize('durable_round_trip', [False, True], ids=['in-memory', 'durable'])
 async def test_tool_metadata_events_survive_json_round_trip(durable_round_trip: bool) -> None:
-    """State and custom metadata events are sent both directly and after the `JSON_CODEC` round trip a durable engine journals them through."""
+    """State and custom metadata events, extra keys included, are sent both directly and after the `JSON_CODEC` round trip a durable engine journals them through."""
     agent = Agent(model=_send_events_model())
 
     @agent.tool_plain
@@ -2266,7 +2266,9 @@ async def test_tool_metadata_events_survive_json_round_trip(durable_round_trip: 
         result = ToolReturn(
             return_value='Events sent',
             metadata=[
-                StateSnapshotEvent(type=EventType.STATE_SNAPSHOT, snapshot={'rows': 3}),
+                StateSnapshotEvent.model_validate(
+                    {'type': 'STATE_SNAPSHOT', 'snapshot': {'rows': 3}, 'source': 'tool'}
+                ),
                 StateDeltaEvent.model_validate(
                     {'type': 'STATE_DELTA', 'delta': [{'op': 'replace', 'path': '/rows', 'value': 4}]}
                 ),
@@ -2311,7 +2313,7 @@ async def test_tool_metadata_events_survive_json_round_trip(durable_round_trip: 
                 'content': 'Events sent',
                 'role': 'tool',
             },
-            {'type': 'STATE_SNAPSHOT', 'timestamp': IsInt(), 'snapshot': {'rows': 3}},
+            {'type': 'STATE_SNAPSHOT', 'timestamp': IsInt(), 'snapshot': {'rows': 3}, 'source': 'tool'},
             {'type': 'STATE_DELTA', 'timestamp': IsInt(), 'delta': [{'op': 'replace', 'path': '/rows', 'value': 4}]},
             {'type': 'CUSTOM', 'timestamp': IsInt(), 'name': 'progress', 'value': {'done': 1}},
             {
