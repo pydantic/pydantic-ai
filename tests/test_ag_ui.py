@@ -11708,10 +11708,21 @@ async def test_resume_conflicting_answers_for_one_interrupt_fail_the_whole_run(
 
     events = await _collect_adapter_events(agent, _repeated_resume_input(*payloads))
 
-    assert [e['type'] for e in events] == snapshot(['RUN_STARTED', 'RUN_ERROR'])
-    assert events[-1]['message'] == snapshot(
-        "ResumeEntry.interrupt_id 'int-tc-001' appears more than once in `resume` with different answers; "
-        'each interrupt takes one answer.'
+    assert events == snapshot(
+        [
+            {
+                'type': 'RUN_STARTED',
+                'timestamp': IsInt(),
+                'threadId': IsStr(),
+                'runId': IsStr(),
+            },
+            {
+                'type': 'RUN_ERROR',
+                'timestamp': IsInt(),
+                'message': "ResumeEntry.interrupt_id 'int-tc-001' appears more than once in `resume` with "
+                'different answers; each interrupt takes one answer.',
+            },
+        ]
     )
     assert executed == [], 'a conflicting answer must not execute the tool'
 
@@ -11735,14 +11746,46 @@ async def test_resume_repeated_identical_answer_resumes_the_run() -> None:
 
     events = await _collect_adapter_events(agent, _repeated_resume_input({'approved': True}, {'approved': True}))
 
-    assert [e['type'] for e in events] == snapshot(
+    assert events == snapshot(
         [
-            'RUN_STARTED',
-            'TOOL_CALL_RESULT',
-            'TEXT_MESSAGE_START',
-            'TEXT_MESSAGE_CONTENT',
-            'TEXT_MESSAGE_END',
-            'RUN_FINISHED',
+            {
+                'type': 'RUN_STARTED',
+                'timestamp': IsInt(),
+                'threadId': (thread_id := IsSameStr()),
+                'runId': (run_id := IsSameStr()),
+            },
+            {
+                'type': 'TOOL_CALL_RESULT',
+                'timestamp': IsInt(),
+                'messageId': IsStr(),
+                'toolCallId': 'tc-001',
+                'content': 'deleted .env',
+                'role': 'tool',
+            },
+            {
+                'type': 'TEXT_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': (message_id := IsSameStr()),
+                'role': 'assistant',
+            },
+            {
+                'type': 'TEXT_MESSAGE_CONTENT',
+                'timestamp': IsInt(),
+                'messageId': message_id,
+                'delta': 'acknowledged',
+            },
+            {
+                'type': 'TEXT_MESSAGE_END',
+                'timestamp': IsInt(),
+                'messageId': message_id,
+            },
+            {
+                'type': 'RUN_FINISHED',
+                'timestamp': IsInt(),
+                'threadId': thread_id,
+                'runId': run_id,
+                'outcome': {'type': 'success'},
+            },
         ]
     )
     assert executed == ['.env']
