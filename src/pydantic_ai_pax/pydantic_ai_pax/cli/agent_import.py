@@ -10,7 +10,7 @@ from typing import Any, Union, get_args, get_origin
 import yaml
 from pydantic import ValidationError
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, AgentSpec
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.exceptions import UserError
 
@@ -26,12 +26,13 @@ def is_spec_file(path: str) -> bool:
 def import_agent(path: str) -> tuple[AbstractAgent[None, object], str | None]:
     """Import `MODULE:ATTR`, or load an agent spec file, and return `(agent, spec_model)`.
 
-    A path ending in `.yaml`, `.yml`, or `.json` is an agent spec, built with `Agent.from_file`; any model
-    name it declares is moved off `agent` into `spec_model` so Pax's model resolver handles `-m`, `/keys`,
-    and `/login` instead of `Agent.__aenter__` resolving it eagerly. For `MODULE:ATTR`, `spec_model` is `None`.
+    A path ending in `.yaml`, `.yml`, or `.json` is an agent spec, built with `AgentSpec.from_file` and
+    `Agent.from_spec`; any model name it declares is moved off `agent` into `spec_model` so Pax's model
+    resolver handles `-m`, `/keys`, and `/login` instead of `Agent.__aenter__` resolving it eagerly. For
+    `MODULE:ATTR`, `spec_model` is `None`.
 
-    The agent runs with `deps=None`, so one whose `deps_type` needs deps is refused here,
-    before any model request.
+    The agent runs with `deps=None`, so one whose `deps_type` needs deps, or a spec whose `deps_schema`
+    declares `required` properties, is refused here before any model request.
 
     The launch directory is appended to `sys.path`, after installed packages, only when nothing installed has the
     module's top-level name, so a module there resolves without installing it and an installed agent's later
@@ -77,8 +78,19 @@ def _from_spec_file(path: str) -> tuple[AbstractAgent[None, object], str | None]
     if not Path(path).is_file():
         raise FileNotFoundError(f'--agent {path}: no such agent spec file')
     try:
-        agent = Agent.from_file(path, defer_model_check=True)
+        spec = AgentSpec.from_file(path)
     except (UserError, ValidationError, ValueError, yaml.YAMLError) as exc:
+        raise ValueError(f'--agent {path}: not a valid agent spec: {exc}') from exc
+    required: object = spec.deps_schema.get('required') if spec.deps_schema else None
+    if isinstance(required, list) and required:
+        fields: list[object] = required  # pyright: ignore[reportUnknownVariableType]
+        raise TypeError(
+            f'--agent {path}: the agent needs deps ({", ".join(str(field) for field in fields)}); '
+            'pass deps from Python with chat(agent, deps=...) instead'
+        )
+    try:
+        agent = Agent.from_spec(spec, defer_model_check=True)
+    except (UserError, ValidationError, ValueError) as exc:
         raise ValueError(f'--agent {path}: not a valid agent spec: {exc}') from exc
     model = agent.model if isinstance(agent.model, str) else None
     agent.model = None

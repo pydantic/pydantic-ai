@@ -722,9 +722,9 @@ resolves without installing it. It does so only when nothing installed has the
 module's top-level name. A module there whose top-level name is also installed
 resolves against the installed package instead, so it usually fails with "module
 not found". ATTR must name an Agent instance, not a class or factory. A path
-ending in .yaml, .yml, or .json loads an agent spec with Agent.from_file
+ending in .yaml, .yml, or .json loads an agent spec
 (https://pydantic.dev/docs/ai/core-concepts/agent-spec/). Either runs with
-deps=None, so an agent whose deps_type needs deps is refused at launch.
+deps=None, so an agent with required deps_type or deps_schema is refused at launch.
 For that session only, Pax loads no plugins at all: no built-ins (so no stock
 Coder or ask_user), no saved or drop-in user plugins, and no project plugins, and
 /plugins reports that plugins are off. Nothing saved changes, so the next plain

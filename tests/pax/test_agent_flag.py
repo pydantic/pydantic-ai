@@ -54,6 +54,11 @@ def fixture_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     )
     (tmp_path / 'clai_agent_flag_broken.py').write_text('import clai_agent_flag_missing_dependency\n')
     (tmp_path / 'empty.yml').write_text('', encoding='utf-8')
+    (tmp_path / 'needs_deps.yml').write_text(
+        'model: test\ndeps_schema:\n  type: object\n  properties:\n    user_name:\n      type: string\n'
+        '  required: [user_name]\ninstructions: "Hello {{user_name}}"\n',
+        encoding='utf-8',
+    )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, 'path', [path for path in sys.path if path != str(tmp_path)])
     for name in (_MODULE, 'clai_agent_flag_broken'):
@@ -168,6 +173,7 @@ def test_import_agent_accepts_an_agent_whose_deps_may_be_none(attr: str) -> None
         ['-a', f'{_MODULE}:number'],
         ['-a', 'missing.yml'],
         ['-a', 'empty.yml'],
+        ['-a', 'needs_deps.yml'],
         ['--agent', f'{_MODULE}:agent', 'config'],
     ],
 )
@@ -332,6 +338,11 @@ def test_cli_refuses_deps_agent_without_deps_before_any_request(
         ('agent.json', '{"model": "test"}', ()),
         ('provider.yml', 'model: anthropic:claude-sonnet-4-6\n', ('-m', 'test')),
         ('nomodel.yml', 'instructions: Answer briefly.\n', ('-m', 'test')),
+        (
+            'optional_deps.yml',
+            'model: test\ndeps_schema:\n  type: object\n  properties:\n    user_name:\n      type: string\n',
+            (),
+        ),
     ],
 )
 def test_cli_prompt_runs_an_agent_spec_file(
@@ -400,6 +411,14 @@ def test_import_agent_defers_model_check_for_spec_file(tmp_path: Path, monkeypat
             'model: test\ncapabilities:\n  - NoSuchCapability\n',
             ValueError,
             r"^--agent unknown\.yaml: not a valid agent spec: Capability 'NoSuchCapability'",
+        ),
+        (
+            'needs_deps.yml',
+            'model: test\ndeps_schema:\n  type: object\n  properties:\n    user_name:\n      type: string\n'
+            '  required: [user_name]\ninstructions: "Hello {{user_name}}"\n',
+            TypeError,
+            r'^--agent needs_deps\.yml: the agent needs deps \(user_name\); '
+            r'pass deps from Python with chat\(agent, deps=\.\.\.\) instead$',
         ),
     ],
 )
