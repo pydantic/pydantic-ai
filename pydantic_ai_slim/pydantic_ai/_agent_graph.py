@@ -4799,6 +4799,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         what the `compact_history` hooks did for this attempt, which the caller commits or discards with it, and the
         request as the `prepare_model_request` hooks left it, which a retry after a context overflow starts from. When
         compacting failed, the rest of the preparation is skipped: the attempt fails with that error.
+
+        When a `prepare_model_request` hook replaces the resumed request in history in place, the replacement becomes
+        the tracked resumed request that `_first_new_message_index` locates on later steps.
         """
         root_capability = ctx.deps.root_capability
         history = ctx.state.message_history
@@ -4808,9 +4811,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         try:
             processed_context = await root_capability.prepare_model_request(run_context, request_context)
         finally:
-            # A hook can put a copy of the resumed request in its place through `ctx.messages`, as `FileUnderstanding`
-            # does to record a description, even on an attempt a later hook retries. Track the copy, so identity keeps
-            # finding it on later steps. Only in place: with a count change, the request may no longer be there.
+            # A hook can put another request in the resumed request's place through `ctx.messages`, like the copy
+            # `FileUnderstanding` makes to record a description, even on an attempt a later hook retries. Track it, so
+            # identity keeps finding the request in that place on later steps, which is where the pinned position
+            # points. Only in place: with a count change, the request may no longer be there.
             if (
                 position is not None
                 and len(history) == length

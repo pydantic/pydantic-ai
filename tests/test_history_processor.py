@@ -2541,7 +2541,6 @@ async def test_resumed_tool_loop_excludes_resumed_request_that_file_understandin
     assert result.new_messages() == result.all_messages()[1:]
 
 
-@pytest.mark.moves_cache_prefix(reason='a `prepare_model_request` hook inserts a request ahead of the resumed request')
 async def test_resumed_tool_loop_keeps_out_a_request_a_prepare_hook_inserts_ahead_of_one_file_understanding_rewrote():
     """
     On the step `FileUnderstanding` replaces the resumed request with a copy recording a file's description, a later
@@ -2598,6 +2597,60 @@ async def test_resumed_tool_loop_keeps_out_a_request_a_prepare_hook_inserts_ahea
     assert inserted_ahead.parts == [UserPromptPart(content='Context', timestamp=IsDatetime())]
     assert '__pydantic_ai__' in (resumed.metadata or {})
     assert result.new_messages() == result.all_messages()[2:]
+
+
+@pytest.mark.parametrize('replacement', ['request', 'response'])
+async def test_resumed_tool_loop_boundary_after_a_prepare_hook_replaces_the_resumed_request(
+    replacement: Literal['request', 'response'],
+):
+    """
+    On the first step, a `prepare_model_request` hook replaces the resumed request in history through `ctx.messages`.
+    A request in its place stands for the resumed request, as the pinned position does, so it stays out of
+    `new_messages()` when the next step inserts a message after it. A response in its place is not taken for the
+    resumed request, and the pinned position keeps the boundary right after it.
+
+    Not a VCR test: `new_messages()` depends only on how the run changes the history between model requests, which
+    no provider response affects.
+    """
+
+    call_count = 0
+
+    def model_function(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='tool_call_1')])
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    async def replace_resumed(ctx: RunContext, request_context: ModelRequestContext) -> ModelRequestContext:
+        # Only on the first step, while the resumed request is the whole history.
+        if len(ctx.messages) == 1:
+            ctx.messages[0] = (
+                ModelRequest(parts=[UserPromptPart(content='Other')])
+                if replacement == 'request'
+                else ModelResponse(parts=[TextPart(content='Other')])
+            )
+        return request_context
+
+    def insert_after(messages: list[ModelMessage]) -> list[ModelMessage]:
+        # Once the tool result is back, the history is the replacement, the tool-call response and the tool result.
+        if replacement == 'response' or len(messages) != 3:
+            return messages
+        return [messages[0], ModelRequest(parts=[UserPromptPart(content='Note')]), *messages[1:]]
+
+    agent = Agent(
+        FunctionModel(model_function, model_name='test'),
+        capabilities=[ProcessHistory(insert_after), Hooks(prepare_model_request=replace_resumed)],
+    )
+
+    @agent.tool
+    async def my_tool(_ctx: RunContext) -> str:
+        return 'tool result'
+
+    result = await agent.run(message_history=[ModelRequest(parts=[UserPromptPart(content='Original prompt')])])
+
+    assert isinstance(result.all_messages()[0], ModelRequest if replacement == 'request' else ModelResponse)
+    assert result.new_messages() == result.all_messages()[1:]
 
 
 async def test_resumed_tool_loop_counts_an_inserted_copy_of_the_resumed_request_with_empty_metadata_as_new():
