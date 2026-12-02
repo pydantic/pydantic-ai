@@ -1534,6 +1534,18 @@ jobs:
           done
           exit 1
 
+      # Without a database URL, the embedded Hatchet engine that `tests/durable_exec/test_hatchet.py`
+      # starts downloads a bundled PostgreSQL from Maven Central, and any answer but 200 fails every
+      # test in the module at setup (#15947). The `run tests` step points it at the image's PostgreSQL
+      # instead, through `HATCHET_CLIENT_EMBEDDED_DATABASE_URL`.
+      - name: start PostgreSQL for the embedded Hatchet engine
+        id: postgres
+        if: matrix.suite == 'durable-exec' && needs.classify.outputs.harness_only != 'true'
+        run: |
+          sudo systemctl start postgresql.service
+          pg_isready
+          sudo -u postgres psql -X -v ON_ERROR_STOP=1 -c "ALTER ROLE postgres PASSWORD 'postgres'" -c 'CREATE DATABASE hatchet'
+
       # `--all-extras` matches the all-extras matrix cell these tests used to run in, so
       # the module-level `try_import` skip-gating (logfire, mcp, openai, anthropic, ...)
       # behaves identically and coverage combination stays complete. The lowest leg was
@@ -1573,6 +1585,12 @@ jobs:
           SUITE: ${{ matrix.suite }}
           HARNESS_ONLY: ${{ needs.classify.outputs.harness_only }}
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-${{ matrix.suite }}-${{ matrix.resolution }}
+          HATCHET_CLIENT_EMBEDDED_DATABASE_URL: postgres://postgres:postgres@localhost:5432/hatchet?sslmode=disable
+
+      # The engine creates `~/.embedded-postgres-go` only when it downloads its bundled PostgreSQL.
+      - name: check that the embedded Hatchet engine downloaded no PostgreSQL
+        if: steps.postgres.outcome == 'success'
+        run: test ! -e ~/.embedded-postgres-go
 
       # The Render Workflows integration runs nested agents in separate worker processes on the
       # keyless local runtime from the Render CLI. It adds about a minute, so one leg runs it; the
@@ -2083,6 +2101,15 @@ jobs:
         env:
           COVERAGE_PROCESS_START: ""
 
+      # `tests/durable_exec/test_hatchet.py` runs here too. See the matching step in `test-durable-exec`.
+      - name: start PostgreSQL for the embedded Hatchet engine
+        id: postgres
+        if: needs.classify.outputs.harness_only != 'true'
+        run: |
+          sudo systemctl start postgresql.service
+          pg_isready
+          sudo -u postgres psql -X -v ON_ERROR_STOP=1 -c "ALTER ROLE postgres PASSWORD 'postgres'" -c 'CREATE DATABASE hatchet'
+
       # `--with` layers FastMCP 3 and the MCP SDK v1 it pins over the locked environment without
       # mutating it. `--no-extra mcp-tasks`: that extra is FastMCP 4's tasks extension, which FastMCP 3
       # doesn't use (it serves task-augmented tools itself).
@@ -2132,6 +2159,11 @@ jobs:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.fastmcp-3-${{ matrix.fastmcp.name }}
           HARNESS_ONLY: ${{ needs.classify.outputs.harness_only }}
           SKIP: ${{ matrix.fastmcp.skip }}
+          HATCHET_CLIENT_EMBEDDED_DATABASE_URL: postgres://postgres:postgres@localhost:5432/hatchet?sslmode=disable
+
+      - name: check that the embedded Hatchet engine downloaded no PostgreSQL
+        if: steps.postgres.outcome == 'success'
+        run: test ! -e ~/.embedded-postgres-go
 
       # See the matching step in the `test` job. No `--with`: combining is
       # environment-independent, so the FastMCP 3 overlay isn't needed.
