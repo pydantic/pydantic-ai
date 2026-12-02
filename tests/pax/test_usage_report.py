@@ -379,10 +379,22 @@ async def test_auxiliary_usage_store_persistence_filtering_and_errors(
     assert len(await store.get('other')) == 1
 
 
-async def test_session_and_transcript_record_refresh_clear_and_resume_auxiliary_usage(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """`Transcript` and `Session` record, merge, persist, clear, fork, and restore auxiliary usage cleanly."""
+def _aux_response(
+    *,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    cost: Decimal | None = None,
+    model_name: str | None = 'gpt-4o-mini',
+) -> ModelResponse:
+    return ModelResponse(
+        parts=[TextPart('ok')],
+        model_name=model_name,
+        usage=RequestUsage(input_tokens=input_tokens, output_tokens=output_tokens, cost=cost),
+    )
+
+
+async def test_transcript_and_in_memory_session_record_auxiliary_usage() -> None:
+    """`usage_from_messages`, `Transcript`, and an in-memory `Session` aggregate auxiliary usage and unpriced models."""
     derived_usage, derived_unpriced = usage_from_messages(
         [
             ModelRequest.user_text_prompt('hi'),
@@ -397,31 +409,19 @@ async def test_session_and_transcript_record_refresh_clear_and_resume_auxiliary_
     assert derived_usage.requests == 4 and derived_usage.input_tokens == 20 and derived_usage.cost == Decimal('0.01')
     assert derived_unpriced == ('m1', 'unknown')
 
-    def response(
-        *,
-        input_tokens: int = 0,
-        output_tokens: int = 0,
-        cost: Decimal | None = None,
-        model_name: str | None = 'gpt-4o-mini',
-    ) -> ModelResponse:
-        return ModelResponse(
-            parts=[TextPart('ok')],
-            model_name=model_name,
-            usage=RequestUsage(input_tokens=input_tokens, output_tokens=output_tokens, cost=cost),
-        )
-
     transcript = Transcript(conversation_id='t1')
     await transcript.record_usage('compaction', ())
-    await transcript.record_usage('compaction', (response(input_tokens=10),), conversation_id='other')
+    await transcript.record_usage('compaction', (_aux_response(input_tokens=10),), conversation_id='other')
     assert transcript.auxiliary_usage == ()
-    await transcript.record_usage('compaction', (response(input_tokens=10, output_tokens=2, model_name='u'),))
-    await transcript.record_usage('compaction', (response(input_tokens=20, output_tokens=3, cost=Decimal('0.002')),))
+    await transcript.record_usage('compaction', (_aux_response(input_tokens=10, output_tokens=2, model_name='u'),))
+    await transcript.record_usage(
+        'compaction', (_aux_response(input_tokens=20, output_tokens=3, cost=Decimal('0.002')),)
+    )
     assert len(transcript.auxiliary_usage) == 1
     assert transcript.auxiliary_usage[0].usage.requests == 2
     assert transcript.auxiliary_usage[0].usage.cost == Decimal('0.002')
     assert transcript.auxiliary_usage[0].unpriced == ('u',)
 
-    # In-memory Session without persistence.
     memory = Session(Agent(TestModel()), deps=None)
     updates = 0
 
@@ -431,15 +431,17 @@ async def test_session_and_transcript_record_refresh_clear_and_resume_auxiliary_
 
     memory.on_usage_changed = on_change
     await memory.record_usage('compaction', ())
-    await memory.record_usage('compaction', (response(input_tokens=5),), conversation_id='elsewhere')
+    await memory.record_usage('compaction', (_aux_response(input_tokens=5),), conversation_id='elsewhere')
     assert memory.auxiliary_usage == () and updates == 0
-    await memory.record_usage('compaction', (response(input_tokens=15, cost=Decimal('0.001')),))
+    await memory.record_usage('compaction', (_aux_response(input_tokens=15, cost=Decimal('0.001')),))
     assert await memory.refresh_auxiliary_usage() == memory.auxiliary_usage
     assert len(memory.auxiliary_usage) == 1 and updates == 1
     await memory.clear('mem-next')
     assert memory.auxiliary_usage == ()
 
-    # Persisted Session: record, lock fallback, switch race, clear with ID reuse, fork, and resume.
+
+async def test_persisted_session_auxiliary_usage_isolation_fork_resume_and_clear(tmp_path: Path) -> None:
+    """Persisted `Session` isolates other conversation IDs, skips unsaved IDs, resets on fork, restores on resume, and clears reused IDs."""
     conv_store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     session = Session(Agent(TestModel()), deps=None, conversations=conv_store, workspace=tmp_path)
     await session.prompt('first')
@@ -447,16 +449,16 @@ async def test_session_and_transcript_record_refresh_clear_and_resume_auxiliary_
     other = await conv_store.save(summary=ConversationSummary(workspace=str(tmp_path)), messages=[])
     await session.record_usage(
         'compaction',
-        (response(input_tokens=100, output_tokens=10, cost=Decimal('0.005')),),
+        (_aux_response(input_tokens=100, output_tokens=10, cost=Decimal('0.005')),),
         conversation_id=other.id,
     )
-    await session.record_usage('compaction', (response(input_tokens=100),), conversation_id='unsaved-task-id')
+    await session.record_usage('compaction', (_aux_response(input_tokens=100),), conversation_id='unsaved-task-id')
     assert session.auxiliary_usage == ()
     assert session.auxiliary_store is not None
     assert len(await session.auxiliary_store.get(other.id)) == 1
     assert await session.auxiliary_store.get('unsaved-task-id') == ()
 
-    await session.record_usage('compaction', (response(input_tokens=50, output_tokens=5, cost=Decimal('0.002')),))
+    await session.record_usage('compaction', (_aux_response(input_tokens=50, output_tokens=5, cost=Decimal('0.002')),))
     assert len(session.auxiliary_usage) == 1 and session.auxiliary_usage[0].usage.cost == Decimal('0.002')
 
     # Fork starts with empty auxiliary usage while the original keeps its persisted rows.
@@ -465,10 +467,22 @@ async def test_session_and_transcript_record_refresh_clear_and_resume_auxiliary_
     await session.resume(saved_id)
     assert len(session.auxiliary_usage) == 1 and session.auxiliary_usage[0].usage.cost == Decimal('0.002')
 
-    # Conversation switch while `record_usage` or `refresh_auxiliary_usage` awaits the store does not leak.
+    # Deleting via clear(conversation_id) removes any stale rows for a reused ID.
+    await session.auxiliary_store.record('reused-id', 'naming', RunUsage(requests=1, input_tokens=9))
+    await session.clear('reused-id')
+    assert await session.auxiliary_store.get('reused-id') == ()
+
+
+async def test_record_usage_ignores_stale_write_after_conversation_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Switching conversations while `record_usage` awaits SQLite does not leak the old entry into the new conversation."""
+    conv_store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    session = Session(Agent(TestModel()), deps=None, conversations=conv_store, workspace=tmp_path)
+    await session.prompt('first')
+    assert session.auxiliary_store is not None
     orig_record = session.auxiliary_store.record
-    orig_get = session.auxiliary_store.get
-    entered_record, release_record = anyio.Event(), anyio.Event()
+    entered, release = anyio.Event(), anyio.Event()
 
     async def slow_record(
         conversation_id: str,
@@ -478,37 +492,40 @@ async def test_session_and_transcript_record_refresh_clear_and_resume_auxiliary_
         unpriced: Sequence[str] = (),
         only_if_saved: bool = False,
     ) -> AuxiliaryUsage | None:
-        entered_record.set()
-        await release_record.wait()
+        entered.set()
+        await release.wait()
         return await orig_record(conversation_id, source, usage, unpriced=unpriced, only_if_saved=only_if_saved)
 
     monkeypatch.setattr(session.auxiliary_store, 'record', slow_record)
     async with anyio.create_task_group() as group:
-        group.start_soon(session.record_usage, 'compaction', (response(input_tokens=10, cost=Decimal('0.001')),))
-        await entered_record.wait()
+        group.start_soon(session.record_usage, 'compaction', (_aux_response(input_tokens=10, cost=Decimal('0.001')),))
+        await entered.wait()
         await session.clear()
-        release_record.set()
+        release.set()
     assert session.auxiliary_usage == ()
-    monkeypatch.setattr(session.auxiliary_store, 'record', orig_record)
 
-    entered_get, release_get = anyio.Event(), anyio.Event()
+
+async def test_refresh_auxiliary_usage_ignores_stale_read_after_conversation_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Switching conversations while `refresh_auxiliary_usage` awaits SQLite does not leak the old rows into the new conversation."""
+    conv_store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    session = Session(Agent(TestModel()), deps=None, conversations=conv_store, workspace=tmp_path)
+    await session.prompt('first')
+    await session.record_usage('compaction', (_aux_response(input_tokens=50, output_tokens=5, cost=Decimal('0.002')),))
+    assert session.auxiliary_store is not None
+    orig_get = session.auxiliary_store.get
+    entered, release = anyio.Event(), anyio.Event()
 
     async def slow_get(conversation_id: str) -> tuple[AuxiliaryUsage, ...]:
-        entered_get.set()
-        await release_get.wait()
+        entered.set()
+        await release.wait()
         return await orig_get(conversation_id)
 
-    await session.resume(saved_id)
     monkeypatch.setattr(session.auxiliary_store, 'get', slow_get)
     async with anyio.create_task_group() as group:
         group.start_soon(session.refresh_auxiliary_usage)
-        await entered_get.wait()
+        await entered.wait()
         await session.clear()
-        release_get.set()
+        release.set()
     assert session.auxiliary_usage == ()
-    monkeypatch.setattr(session.auxiliary_store, 'get', orig_get)
-
-    # Deleting via clear(conversation_id) removes any stale rows for a reused ID.
-    await session.auxiliary_store.record('reused-id', 'naming', RunUsage(requests=1, input_tokens=9))
-    await session.clear('reused-id')
-    assert await session.auxiliary_store.get('reused-id') == ()

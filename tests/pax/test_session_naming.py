@@ -18,7 +18,7 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ThinkingLevel
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
-from pydantic_ai_pax.runtime.auxiliary_usage import AuxiliaryUsageStore, usage_from_messages
+from pydantic_ai_pax.runtime.auxiliary_usage import AuxiliaryUsageStore
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_naming import NamingClient, NamingResult, SessionName, SessionNamer, generate_name
 
@@ -502,7 +502,7 @@ async def test_titles_stay_distinct_behind_many_newer_sessions_elsewhere(tmp_pat
 
 
 async def test_naming_records_auxiliary_usage_even_on_stale_rename_and_notifies_listeners(tmp_path: Path) -> None:
-    """Naming persists full `RunUsage` + cost under `'naming'`, notifies listeners, and skips deleted sessions."""
+    """Naming records each response as it arrives, including unpriced models and stale renames, and skips deleted sessions."""
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     aux_store = AuxiliaryUsageStore(database=store.database)
     saved = await store.save(
@@ -517,13 +517,6 @@ async def test_naming_records_auxiliary_usage_even_on_stale_rename_and_notifies_
             usage=RequestUsage(input_tokens=120, output_tokens=25, cost=Decimal('0.0004')),
         )
 
-    result = await generate_name(model=FunctionModel(priced_namer), prompt='user: fix renderer')
-    usage, unpriced = usage_from_messages(result.responses)
-    assert usage.requests == 1 and usage.cost == Decimal('0.0004') and unpriced == ()
-
-    unpriced_result = await generate_name(model=TestModel(model_name='no-price-namer'), prompt='user: fix renderer')
-    assert usage_from_messages(unpriced_result.responses)[1] == ('no-price-namer',)
-
     notified: list[str] = []
     done = anyio.Event()
 
@@ -537,12 +530,11 @@ async def test_naming_records_auxiliary_usage_even_on_stale_rename_and_notifies_
     namer = SessionNamer(store=store)
     namer.usage_listeners.extend([on_usage, broken_usage])
 
-    # Background worker records usage and notifies listeners (containing failures).
-    async def generate(prompt: str) -> NamingResult:
-        return result
+    # Background worker records usage per response and notifies listeners (containing failures).
+    async def generate_priced(prompt: str) -> NamingResult:
+        return await generate_name(model=FunctionModel(priced_namer), prompt=prompt)
 
-    client = NamingClient(generate=generate)
-    assert namer.submit(saved.id, client=client)
+    assert namer.submit(saved.id, client=NamingClient(generate=generate_priced))
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with anyio.create_task_group() as group:
             group.start_soon(namer.run)
@@ -555,7 +547,23 @@ async def test_naming_records_auxiliary_usage_even_on_stale_rename_and_notifies_
         recorded[0].source == 'naming'
         and recorded[0].usage.requests == 1
         and recorded[0].usage.cost == Decimal('0.0004')
+        and recorded[0].unpriced == ()
     )
+
+    # Unpriced naming model records its model name for `/cost`'s unpriced notice.
+    unpriced_target = await store.save(
+        summary=ConversationSummary(workspace='/a'),
+        messages=[ModelRequest(parts=[UserPromptPart('unpriced session')])],
+    )
+
+    async def generate_unpriced(prompt: str) -> NamingResult:
+        return await generate_name(model=TestModel(model_name='no-price-namer'), prompt=prompt)
+
+    notified.clear()
+    namer.usage_listeners = [on_usage]
+    assert await namer.name(conversation_id=unpriced_target.id, client=NamingClient(generate=generate_unpriced))
+    assert notified == [unpriced_target.id]
+    assert (await aux_store.get(unpriced_target.id))[0].unpriced == ('no-price-namer',)
 
     # A stale rename (user renamed manually while generate ran) still records the billed naming request.
     stale_target = await store.save(
@@ -563,22 +571,18 @@ async def test_naming_records_auxiliary_usage_even_on_stale_rename_and_notifies_
         messages=[ModelRequest(parts=[UserPromptPart('another session')])],
     )
 
-    async def stale_generate(prompt: str) -> NamingResult:
-        await store.name(source=stale_target, title='User title', manual=True)
-        return NamingResult(
-            name=SessionName(title='Late title'),
-            tokens=50,
-            responses=(
-                ModelResponse(
-                    parts=[ToolCallPart('final_result', {'title': 'Late title'})],
-                    model_name='gpt-4o-mini',
-                    usage=RequestUsage(input_tokens=40, output_tokens=10, cost=Decimal('0.0003')),
-                ),
-            ),
+    def late_namer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[ToolCallPart(info.output_tools[0].name, {'title': 'Late title'})],
+            model_name='gpt-4o-mini',
+            usage=RequestUsage(input_tokens=40, output_tokens=10, cost=Decimal('0.0003')),
         )
 
+    async def stale_generate(prompt: str) -> NamingResult:
+        await store.name(source=stale_target, title='User title', manual=True)
+        return await generate_name(model=FunctionModel(late_namer), prompt=prompt)
+
     notified.clear()
-    namer.usage_listeners = [on_usage]
     assert not await namer.name(conversation_id=stale_target.id, client=NamingClient(generate=stale_generate))
     assert notified == [stale_target.id]
     stale_recorded = await aux_store.get(stale_target.id)
@@ -592,9 +596,52 @@ async def test_naming_records_auxiliary_usage_even_on_stale_rename_and_notifies_
 
     async def delete_mid_name(prompt: str) -> NamingResult:
         await store.delete(source=doomed)
-        return result
+        return await generate_name(model=FunctionModel(priced_namer), prompt=prompt)
 
     notified.clear()
     assert not await namer.name(conversation_id=doomed.id, client=NamingClient(generate=delete_mid_name))
     assert notified == []
     assert await aux_store.get(doomed.id) == ()
+
+
+async def test_naming_records_billed_responses_when_run_fails(tmp_path: Path) -> None:
+    """Exhausted naming validation retries still record every billed response and notify usage listeners."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    aux_store = AuxiliaryUsageStore(database=store.database)
+    target = await store.save(
+        summary=ConversationSummary(workspace='/a'),
+        messages=[ModelRequest(parts=[UserPromptPart('invalid naming output')])],
+    )
+
+    def always_invalid(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[ToolCallPart(info.output_tools[0].name, {'title': ''})],
+            model_name='gpt-4o-mini',
+            usage=RequestUsage(input_tokens=60, output_tokens=15, cost=Decimal('0.0002')),
+        )
+
+    async def generate_invalid(prompt: str) -> NamingResult:
+        return await generate_name(model=FunctionModel(always_invalid), prompt=prompt)
+
+    notified: list[str] = []
+    done = anyio.Event()
+
+    async def on_usage(conversation_id: str) -> None:
+        notified.append(conversation_id)
+        done.set()
+
+    namer = SessionNamer(store=store)
+    namer.usage_listeners.append(on_usage)
+    assert namer.submit(target.id, client=NamingClient(generate=generate_invalid))
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as group:
+            group.start_soon(namer.run)
+            await done.wait()
+            group.cancel_scope.cancel()
+    assert notified == [target.id]
+    recorded = await aux_store.get(target.id)
+    assert len(recorded) == 1
+    assert recorded[0].source == 'naming'
+    assert recorded[0].usage.requests == 2
+    assert recorded[0].usage.cost == Decimal('0.0004')
+    assert (await store.get(conversation_id=target.id)).summary.title_source == 'fallback'

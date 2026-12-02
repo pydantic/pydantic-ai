@@ -18,7 +18,7 @@ from rich.console import Console
 from termflow.tui.keys import Key
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RequestUsage, RunUsage
@@ -29,7 +29,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.session import Session
-from pydantic_ai_pax.runtime.session_naming import NamingClient, NamingResult, SessionName, SessionNamer
+from pydantic_ai_pax.runtime.session_naming import NamingClient, NamingResult, SessionNamer, generate_name
 from pydantic_ai_pax.runtime.sessions import Sessions
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
 from tests.pax.cli_runner import CliRunner
@@ -125,18 +125,15 @@ async def test_resume_command_uses_browser_and_naming_model(tmp_path: Path, monk
         messages=[ModelRequest(parts=[UserPromptPart('other session')])],
     )
 
-    async def generate_priced(prompt: str) -> NamingResult:
-        return NamingResult(
-            name=SessionName(title='Other named'),
-            tokens=60,
-            responses=(
-                ModelResponse(
-                    parts=[TextPart('Other named')],
-                    model_name='gpt-4o-mini',
-                    usage=RequestUsage(input_tokens=50, output_tokens=10, cost=Decimal('0.0005')),
-                ),
-            ),
+    def priced_other_namer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[ToolCallPart(info.output_tools[0].name, {'title': 'Other named'})],
+            model_name='gpt-4o-mini',
+            usage=RequestUsage(input_tokens=50, output_tokens=10, cost=Decimal('0.0005')),
         )
+
+    async def generate_priced(prompt: str) -> NamingResult:
+        return await generate_name(model=FunctionModel(priced_other_namer), prompt=prompt)
 
     assert await service.namer.name(conversation_id=other.id, client=NamingClient(generate=generate_priced))
     assert session.auxiliary_usage == ()
