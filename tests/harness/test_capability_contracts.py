@@ -206,7 +206,7 @@ async def _sink_breaks(case: CapabilityCase, directory: Path) -> list[str]:
         # can't put its text there: the refusal is what the contract asks for.
         if "has 'none' authority" in str(error):
             return []
-        raise
+        raise  # pragma: no cover -- any other `UserError` is a bug the contract should surface
     # The model answers each call with the next call, `call_{i}`, and the last with 'done': anything else in a
     # response is one the model never returned.
     made = [(name, args, f'call_{index}') for index, (name, args) in enumerate(case.calls.made)]
@@ -264,7 +264,7 @@ class _RewritesTheModelsCall(AbstractCapability[None]):
 
 async def test_a_capability_that_rewrites_the_models_call_is_refused_at_none_not_sunk(tmp_path: Path) -> None:
     async def echo(text: str = '') -> str:
-        return text
+        return text  # pragma: no cover -- the call is refused before the tool runs
 
     case = CapabilityCase(
         Anonymous('built only here'),
