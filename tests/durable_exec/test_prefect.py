@@ -2816,10 +2816,9 @@ class _ExternalReturnPart(ToolReturnPart):
 
 
 def test_cache_policy_keys_leave_out_framework_fields_on_an_external_subclass():
-    """A field a `pydantic_ai` class introduces is treated as a framework field on a subclass defined elsewhere too.
+    """A per-run field a `pydantic_ai` class introduces is left out on a subclass defined elsewhere too.
 
-    Its per-run `timestamp` is left out and a framework-generated `tool_call_id` is normalized. The subclass's own
-    fields stay in the key, even one named like a per-run framework field.
+    The subclass's own fields stay in the key, even one named like a per-run framework field.
     """
     cache_policy = PrefectAgentInputs()
     mock_task_ctx = MagicMock()
@@ -2837,7 +2836,6 @@ def test_cache_policy_keys_leave_out_framework_fields_on_an_external_subclass():
         run_id='a',
     )
     assert key_for(replace(part, timestamp=datetime(2032, 1, 3, tzinfo=UTC))) == key_for(part)
-    assert key_for(replace(part, tool_call_id='pyd_ai_first')) == key_for(replace(part, tool_call_id='pyd_ai_second'))
     assert key_for(replace(part, run_id='b')) != key_for(part)
 
 

@@ -300,11 +300,11 @@ def _strip_cache_excluded_fields(
 def _strip_dataclass_fields(obj: 'DataclassInstance') -> dict[str, Any]:
     """A dataclass instance's fields, each stripped, without those a framework class varies per run."""
     result: dict[str, Any] = {}
-    framework_fields = _framework_field_names(type(obj))
-    excluded_fields = _excluded_fields(obj, framework_fields=framework_fields)
+    is_framework = _is_framework_class(type(obj))
+    excluded_fields = _excluded_fields(obj, framework_fields=_framework_field_names(type(obj)))
     for f in fields(obj):
         if f.name not in excluded_fields:
-            value = _normalized_field_value(obj, f.name, getattr(obj, f.name), is_framework=f.name in framework_fields)
+            value = _normalized_field_value(obj, f.name, getattr(obj, f.name), is_framework=is_framework)
             result[f.name] = _strip_cache_excluded_fields(value)
     return _project_dict(result, lambda item: item)
 
