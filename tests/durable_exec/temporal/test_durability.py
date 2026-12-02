@@ -3258,17 +3258,18 @@ class _ActivationOperations(AbstractCapability[Any]):
 
     def __init__(self, capability_id: str, *, defer_loading: bool = False) -> None:
         self.id = capability_id
+        self.label = capability_id
         self.defer_loading = defer_loading
         if defer_loading:
             self.description = 'Loaded by the model.'
 
     @durable_operation('set_up')
     async def set_up(self, ctx: RunContext[Any]) -> str:
-        return self.id
+        return self.label
 
     @durable_operation('tear_down')
     async def tear_down(self, ctx: RunContext[Any]) -> str:
-        return self.id
+        return self.label
 
     async def on_activate(self, ctx: RunContext[Any]) -> None:
         await self.set_up(ctx)
