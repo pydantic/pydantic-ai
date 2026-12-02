@@ -106,7 +106,6 @@ from pydantic_ai_harness.code_mode._toolset import (
     _tool_search_addendum,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai_harness.tool_output_limits import LocalFileOverflowStore
-from tests.conftest import try_import
 
 _entered_toolsets: list[CodeModeToolset[Never]] = []
 
@@ -328,13 +327,6 @@ try:
     logfire_installed = True
 except ImportError:  # pragma: no cover
     logfire_installed = False
-
-with try_import() as fastmcp_installed:
-    from fastmcp import FastMCP
-    from fastmcp.tools import ToolResult as FastMCPToolResult
-    from mcp.types import ImageContent
-
-    from pydantic_ai.mcp import MCPToolset
 
 
 class TestCodeMode:
@@ -3434,9 +3426,13 @@ class TestCodeMode:
     async def test_run_code_span_records_nested_tool_return_binary_content(
         self, include_binary_content: bool, capfire: CaptureLogfire
     ) -> None:
-        """Without binary content, the image a nested call returned is redacted in the return part `CodeMode` keeps.
+        """Without binary content, the return part `CodeMode` keeps for a nested call drops its binary data.
 
-        With it, that part keeps its own serialization.
+        That covers an image and the base64 an MCP Apps record in the part's metadata keeps in wire form.
+        With binary content, the part keeps its own serialization.
+
+        The record is the one `MCPToolset` attaches to an MCP App tool's return, built by hand so this
+        module stays out of the CI lane that runs every module importing FastMCP under FastMCP 3.
         """
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -3455,8 +3451,14 @@ class TestCodeMode:
         @agent.tool_plain
         def gen_image() -> ToolReturnMsg:
             """Generate an image."""
+            app: dict[str, Any] = {
+                'resource_uri': 'ui://charts/view',
+                'tool_input': {},
+                'result': {'content': [{'type': 'image', 'data': 'aGk=', 'mimeType': 'image/png'}], 'isError': False},
+                'toolset_id': 'charts',
+            }
             return ToolReturnMsg(
-                return_value=BinaryContent(data=b'\x89PNG nested', media_type='image/png'), metadata={'src': 'test'}
+                return_value=BinaryContent(data=b'\x89PNG nested', media_type='image/png'), metadata={'mcp_app': app}
             )
 
         await agent.run('test')
@@ -3475,7 +3477,17 @@ class TestCodeMode:
                         'kind': 'binary',
                         'identifier': 'b9e1dd',
                     },
-                    {'src': 'test'},
+                    {
+                        'mcp_app': {
+                            'resource_uri': 'ui://charts/view',
+                            'tool_input': {},
+                            'result': {
+                                'content': [{'type': 'image', 'data': 'aGk=', 'mimeType': 'image/png'}],
+                                'isError': False,
+                            },
+                            'toolset_id': 'charts',
+                        }
+                    },
                 )
             )
             if include_binary_content
@@ -3483,48 +3495,19 @@ class TestCodeMode:
                 (
                     {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image'},
                     {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image'},
-                    {'src': 'test'},
+                    {
+                        'mcp_app': {
+                            'resource_uri': 'ui://charts/view',
+                            'tool_input': {},
+                            'result': {
+                                'content': [{'type': 'image', 'mimeType': 'image/png'}],
+                                'isError': False,
+                            },
+                            'toolset_id': 'charts',
+                        }
+                    },
                 )
             )
-        )
-
-    @pytest.mark.skipif(not (logfire_installed and fastmcp_installed()), reason='logfire or fastmcp not installed')
-    @pytest.mark.parametrize('include_binary_content', [False, True])
-    async def test_run_code_span_omits_nested_mcp_app_binary_without_binary_content(
-        self, include_binary_content: bool, capfire: CaptureLogfire
-    ) -> None:
-        """A nested call's MCP Apps record drops the base64 it keeps in wire form, and only without binary content."""
-        server: FastMCP[None] = FastMCP('charts')
-
-        @server.tool(meta={'ui': {'resourceUri': 'ui://charts/view'}})
-        def chart() -> FastMCPToolResult:
-            return FastMCPToolResult(
-                content=[ImageContent.model_validate({'type': 'image', 'data': 'aGk=', 'mimeType': 'image/png'})]
-            )
-
-        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            if len(messages) == 1:
-                return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': 'await chart()\n"ok"'})])
-            return ModelResponse(parts=[TextPart('done')])
-
-        settings = InstrumentationSettings(include_binary_content=include_binary_content)
-        agent: Agent[object, str] = Agent(
-            FunctionModel(model_fn),
-            toolsets=[MCPToolset(server, id='charts')],
-            capabilities=[CodeMode[object](), Instrumentation(settings=settings)],
-        )
-        # The MCP tool declares no output schema, which is all this test needs of it.
-        with _warnings.catch_warnings():
-            _warnings.filterwarnings('ignore', category=CodeModeReturnSchemaWarning)
-            await agent.run('Chart?')
-
-        spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
-        result = next(s for s in spans if s['name'] == 'execute_tool run_code')['attributes']['gen_ai.tool.call.result']
-        [nested] = result['metadata']['tool_returns'].values()
-        assert nested['metadata']['mcp_app']['result']['content'] == (
-            snapshot([{'type': 'image', 'data': 'aGk=', 'mimeType': 'image/png'}])
-            if include_binary_content
-            else snapshot([{'type': 'image', 'mimeType': 'image/png'}])
         )
 
     # ---------------------------------------------------------------------------
