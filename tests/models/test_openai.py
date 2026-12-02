@@ -8,7 +8,8 @@ import subprocess
 import sys
 import textwrap
 import warnings
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -5242,7 +5243,8 @@ async def test_compatible_api_with_tool_calls_without_id(allow_model_requests: N
     assert response.output == snapshot('The current time is Noon.')
 
 
-def _model_returning_tool_call(tool_call: object) -> OpenAIChatModel:
+@asynccontextmanager
+async def _model_returning_tool_call(tool_call: object) -> AsyncIterator[OpenAIChatModel]:
     """An `OpenAIChatModel` whose API answers with a completion holding `tool_call`.
 
     No provider leaves out a tool call's `type` on demand, so a mock transport stands in for a cassette. It sends the
@@ -5256,10 +5258,10 @@ def _model_returning_tool_call(tool_call: object) -> OpenAIChatModel:
         'model': 'local-model',
         'choices': [{'index': 0, 'finish_reason': 'tool_calls', 'message': message}],
     }
-    client = httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: httpx2.Response(200, json=body)))
-    return OpenAIChatModel(
-        'local-model', provider=OpenAIProvider(base_url='http://localhost/v1', api_key='test', http_client=client)
-    )
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: httpx2.Response(200, json=body))) as client:
+        yield OpenAIChatModel(
+            'local-model', provider=OpenAIProvider(base_url='http://localhost/v1', api_key='test', http_client=client)
+        )
 
 
 async def test_compatible_api_with_tool_calls_without_type(allow_model_requests: None):
@@ -5268,10 +5270,9 @@ async def test_compatible_api_with_tool_calls_without_type(allow_model_requests:
     From https://github.com/pydantic/pydantic-ai/issues/15028. See `_model_returning_tool_call` for why it's not
     recorded.
     """
-    model = _model_returning_tool_call(
-        {'id': 't1', 'function': {'name': 'final_result', 'arguments': '{"response": 42}'}}
-    )
-    result = await Agent(model, output_type=int).run('Hello')
+    tool_call = {'id': 't1', 'function': {'name': 'final_result', 'arguments': '{"response": 42}'}}
+    async with _model_returning_tool_call(tool_call) as model:
+        result = await Agent(model, output_type=int).run('Hello')
     assert result.output == 42
 
 
@@ -5282,16 +5283,17 @@ async def test_compatible_api_custom_tool_call_without_type_is_not_read_as_a_fun
     still reports the missing `type`, which a call given `type: 'function'` wouldn't. See `_model_returning_tool_call`
     for why it's not recorded.
     """
-    model = _model_returning_tool_call({'id': 't1', 'custom': {'name': 'grammar_tool', 'input': 'x'}})
-    with pytest.raises(ModelInvalidResponseError, match=r'ChatCompletionMessageFunctionToolCall\.type'):
-        await Agent(model, output_type=int).run('Hello')
+    tool_call = {'id': 't1', 'custom': {'name': 'grammar_tool', 'input': 'x'}}
+    async with _model_returning_tool_call(tool_call) as model:
+        with pytest.raises(ModelInvalidResponseError, match=r'ChatCompletionMessageFunctionToolCall\.type'):
+            await Agent(model, output_type=int).run('Hello')
 
 
 async def test_compatible_api_tool_call_that_is_not_an_object_still_fails_validation(allow_model_requests: None):
     """A tool call that isn't a JSON object is left as it is, for validation to reject. See `_model_returning_tool_call`."""
-    model = _model_returning_tool_call('not a tool call')
-    with pytest.raises(ModelInvalidResponseError, match=r'tool_calls\.0'):
-        await Agent(model, output_type=int).run('Hello')
+    async with _model_returning_tool_call('not a tool call') as model:
+        with pytest.raises(ModelInvalidResponseError, match=r'tool_calls\.0'):
+            await Agent(model, output_type=int).run('Hello')
 
 
 @pytest.mark.parametrize('stream', [False, True])
