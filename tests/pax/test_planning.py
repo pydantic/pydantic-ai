@@ -5,7 +5,6 @@ import stat
 from collections.abc import AsyncIterable, AsyncIterator
 from pathlib import Path
 
-import pytest
 from inline_snapshot import snapshot
 from rich.console import Console
 from rich.text import Text
@@ -34,6 +33,8 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.session import Session
+from pydantic_ai_pax.runtime.speculation import SpeculationCounters
+from pydantic_ai_pax.runtime.speculative_mode import speculative_capabilities
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
 
 PLAN = [
@@ -239,10 +240,6 @@ def test_the_panel_marks_every_status() -> None:
 
 async def test_code_mode_draws_the_plan_under_the_sandbox_call(tmp_path: Path) -> None:
     """Pax folds the plan tools into `run_code` by default; the plan is drawn under the call made from inside it."""
-    pytest.importorskip('pydantic_monty')
-    from pydantic_ai_pax.runtime.speculation import SpeculationCounters
-    from pydantic_ai_pax.runtime.speculative_mode import speculative_capabilities
-
     code = f'await write_plan(items={PLAN!r})'
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -305,10 +302,17 @@ async def test_other_conversations_plan_in_memory(tmp_path: Path) -> None:
     assert script.results[-1].startswith("Added step 'Ship it'")
     assert await SqlitePlanStore(str(tmp_path / PLAN_DATABASE), session='delegated').get_items() == []
     main_items = await SqlitePlanStore(str(tmp_path / PLAN_DATABASE), session=shell.session.conversation_id).get_items()
-    assert len(main_items) == len(PLAN)
+    assert [(item.id, item.status) for item in main_items] == [
+        ('migrate', TaskStatus.completed),
+        ('endpoint', TaskStatus.in_progress),
+        ('tests', TaskStatus.pending),
+    ]
     assert shell.drawn() == main_drawn
 
     await shell.session.prompt('read')
+    assert 'Add the migration' in script.results[-1]
+    assert 'Ship it' not in script.results[-1]
+    assert script.results[-1].endswith('Summary: 1 completed, 1 in progress, 1 pending')
     assert shell.drawn() == main_drawn
 
 
