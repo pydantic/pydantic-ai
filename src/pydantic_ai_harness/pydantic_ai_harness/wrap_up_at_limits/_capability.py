@@ -90,7 +90,7 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
     """
 
     id: str | None = field(default='wrap_up_at_limits', kw_only=True)
-    """Fixed, so two `WrapUpAtLimits` on one agent combine into one rather than each adding a wrap-up prompt.
+    """Fixed, so two `WrapUpAtLimits` on one agent combine into one and a run-level instance replaces the agent's.
 
     Pass a distinct `id` to keep them apart.
     """
