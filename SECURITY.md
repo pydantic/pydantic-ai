@@ -29,7 +29,7 @@ When there is no clear exploitation path, we harden the code as a bug instead, e
 
 ## Advisories and CVEs
 
-The same bar applies to every report, including problems we find ourselves. We publish a GitHub security advisory once patched releases are available, and Pydantic's CVE Numbering Authority assigns its CVE. Where several problems in one feature are fixed in the same release, we publish one advisory that covers them and credit every reporter.
+The same bar applies to every report, including problems we find ourselves. We publish a GitHub security advisory once patched releases are available, and Pydantic's CVE Numbering Authority assigns its CVE. Where several reports share an attack vector and are fixed in the same release, we publish one advisory that covers them and credit every reporter.
 
 Fixes, for vulnerabilities and bugs alike, ship in new V2 releases: upgrade to the latest release to receive them. V1 receives security fixes for at least 6 months after V2's stable release, as the [version policy](docs/version-policy.md) describes.
 
