@@ -1,5 +1,0 @@
-{
-  "against": "v2.77.0",
-  "reason": "Harness 0.x: `AbsurdDurability.engine_spec` sets the new `DurabilityEngineSpec.replays_orchestrator_code` field to `True`. The value declares the engine's existing replay semantics: a retried run re-runs the task handler, which finds each step's checkpoint by name and occurrence count. Nothing in this pull request reads the field, and every other field keeps its value.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/14975"
-}

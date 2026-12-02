@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "Harness 0.x, additive: `PGTaskDurability.engine_spec` gains `control_flow_error_types` (the error its `durable_sleep` suspends the container with, #13274) and sets the new `DurabilityEngineSpec.replays_orchestrator_code` field to `True` (#14975), which declares the engine's existing replay semantics: a retried run re-runs the task, and `TaskSteps` maps its steps to checkpoints in order. Every other field keeps its value. This one waiver replaces #13274's and #14975's for the same attribute, whose fingerprints the combined change no longer matches.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/14855"
+}
