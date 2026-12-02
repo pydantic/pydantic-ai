@@ -116,13 +116,6 @@ def _comparable(content: object, directory: Path) -> object:
     return _GENERATED_ID.sub('<id>', content.replace(str(directory), '<dir>'))
 
 
-def _capabilities(built: Sequence[AbstractCapability[None] | AbstractToolset[None]]) -> list[AbstractCapability[None]]:
-    """What a case's calls run against: only a scenario's calls run against a toolset of the agent's own."""
-    capabilities = [part for part in built if isinstance(part, AbstractCapability)]
-    assert len(capabilities) == len(built), 'the calls run against a toolset, which only a scenario may'
-    return capabilities
-
-
 async def _run_calls(
     case: CapabilityCase,
     directory: Path,
@@ -138,7 +131,7 @@ async def _run_calls(
     if case.requires is not None:
         pytest.importorskip(case.requires)
     assert case.calls is not None
-    capabilities = _capabilities(await build_calls(case.calls.build, directory))
+    capabilities = await build_calls(case.calls.build, directory)
     if prefixed:
         capabilities = [capability.prefix_tools(_PREFIX) for capability in capabilities]
     if authority is not None:
