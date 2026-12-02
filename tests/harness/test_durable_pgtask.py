@@ -37,6 +37,9 @@ from pydantic_ai_harness.pgtask import PGTaskDurability
 
 from .pgtask.conftest import pgtask_dsn  # noqa: F401  # pyright: ignore[reportUnusedImport]
 
+# A sequential engine runs `BackgroundTools`' calls in the foreground, which it warns about; its cell says so.
+pytestmark = pytest.mark.filterwarnings('ignore:`BackgroundTools` runs .* in the foreground:UserWarning')
+
 _TASK = 'suite'
 _RAN_AGAIN = ' (ran again)'
 """What a recovered run's unit is suffixed with when its step's body ran instead of returning its checkpoint."""

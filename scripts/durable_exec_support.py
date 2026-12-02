@@ -41,10 +41,11 @@ TABLES: dict[str, tuple[str, str]] = {
     'pgtask': ('pgtask', 'pydantic_ai_harness.pgtask._conformance'),
     'azure_durable_task': ('Azure Durable Task', 'pydantic_ai_harness.azure_durable_task._conformance'),
     'render': ('Render', 'pydantic_ai_harness.render._conformance'),
+    'hatchet': ('Hatchet', 'pydantic_ai.durable_exec.hatchet._conformance'),
 }
 """Each engine's display name, and the module with its support table."""
 
-PENDING = frozenset({'azure_durable_task', 'render'})
+PENDING = frozenset({'azure_durable_task', 'render', 'hatchet'})
 """The engines that don't run the suite yet: a cell their table doesn't list is untested, not supported."""
 
 UNTESTED_ISSUE = 12291

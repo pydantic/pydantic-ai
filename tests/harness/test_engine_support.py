@@ -120,7 +120,7 @@ def test_every_durability_capability_has_a_suite() -> None:
     """
     assert set(SUITES).isdisjoint(PENDING_ENGINES)
     assert {*SUITES, *PENDING_ENGINES} == set(ENGINES) == set(ENGINE_CAPABILITIES)
-    assert PENDING_ENGINES == snapshot(('azure_durable_task', 'render'))
+    assert PENDING_ENGINES == snapshot(('azure_durable_task', 'render', 'hatchet'))
     assert set(ENGINE_SUPPORT_MODULES) == set(ENGINES)
     for path, class_name in SUITES.values():
         tree = ast.parse((REPO_ROOT / path).read_text())
@@ -146,6 +146,7 @@ def test_measured_cells_only_go_up() -> None:
             'pgtask': 57,
             'azure_durable_task': 0,
             'render': 0,
+            'hatchet': 0,
         }
     )
 
@@ -214,7 +215,7 @@ def test_the_d1_exemptions_are_the_cases_a_table_refuses_or_breaks() -> None:
         exempt = {name for name, cell in cells.items() if name in CASES and cell.level in ('refused', 'broken')}
         assert (set(contract.exempt), len(contract.exempt)) == (exempt, len(exempt))
     assert DURABLE_TEMPORAL.exempt['Planning'].reason.endswith('https://github.com/pydantic/pydantic-ai/issues/7971')
-    assert DURABLE_PREFECT.exempt['Toolset'].reason.endswith('https://github.com/pydantic/pydantic-ai/issues/13345')
+    assert DURABLE_PREFECT.exempt['FileSystem'].reason.endswith('https://github.com/pydantic/pydantic-ai/issues/15909')
     assert DURABLE_AWS_LAMBDA.exempt['Coder'].reason.endswith('https://github.com/pydantic/pydantic-ai/issues/7971')
 
 
@@ -280,7 +281,9 @@ def test_the_cases_refer_to_the_public_calls() -> None:
             case = cases[name].calls
             assert name in PUBLIC and case is not None, f'{name} has public calls but no case that refers to them'
             assert (case.made, case.build, case.follow_ups) == (calls.made, calls.build, calls.follow_ups), name
-            assert case.build is calls.build, f'{name} defines its calls again instead of `Calls.of(CALLS[{name!r}])`'
+            assert case.build is calls.build, (
+                f'{name} defines its calls again instead of referring to `CALLS[{name!r}]`'
+            )
 
 
 def test_test_only_cases_only_shrink() -> None:

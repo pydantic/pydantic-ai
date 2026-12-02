@@ -50,19 +50,13 @@ checkpoint."""
 SUPPORT: Mapping[str, Support] = {
     'BackgroundTools': Support(
         'broken',
-        'the engine runs tool calls sequentially, so the call runs in the foreground and no later request delivers its '
-        'result',
+        'the engine runs tool calls sequentially, so `BackgroundTools` runs the call in the foreground, and warns: no '
+        "follow-up delivers its result, which the suite can't count yet",
         match=r'the run recorded 2 `model\.request` units',
-        issue=13206,
+        issue=15912,
     ),
     'BrowserUse': _ID_LESS,
     'Coder': _LISTENER_LOST,
-    'CompactOnRequest': Support(
-        'broken',
-        'its `for_run` copy builds a new toolset, which AWS Lambda refuses as one added at run time',
-        match='cannot be added at runtime with AWS Lambda',
-        issue=14403,
-    ),
     'IPythonCodeMode': Support(
         'refused',
         "it refuses durable execution, as an engine can't replay a kernel's state",
@@ -71,9 +65,9 @@ SUPPORT: Mapping[str, Support] = {
     ),
     'ModelFallback': Support(
         'broken',
-        "a fallback model named by a string that `ResolveModelId` builds isn't carried across the boundary by name",
-        match=r"The model instance '[^']+' was not registered with `AWSLambdaDurability`",
-        issue=13249,
+        "the fallback model makes the call under its own `model.request` unit, which the suite can't count yet",
+        match=r'the run recorded 1 `model\.request` units',
+        issue=15912,
     ),
     'PydanticAIDocs': _ID_LESS,
     'RepoContext': _LISTENER_LOST,
