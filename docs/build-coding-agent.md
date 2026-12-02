@@ -147,7 +147,7 @@ agent = Agent('{{ anthropic:large }}', name='coder', capabilities=[container, Co
 
 The mount is writable, so the agent's edits land in your project while the rest of your files stay out of reach. With no network, the image needs your test dependencies already installed: build one from your project instead of using `python:3.13-slim` as is.
 
-Or a cloud sandbox, such as [Modal](harness/modal-sandbox.md), [E2B](harness/e2b-sandbox.md), [Daytona](harness/daytona-sandbox.md), [Sprites](harness/sprites-sandbox.md), or [boxd](harness/boxd-sandbox.md):
+Or a cloud sandbox, such as [Modal](harness/modal-sandbox.md), [E2B](harness/e2b-sandbox.md), [Daytona](harness/daytona-sandbox.md), [Sprites](harness/sprites-sandbox.md), [boxd](harness/boxd-sandbox.md), [Render](harness/render-sandbox.md), [Kubernetes](harness/kubernetes-sandbox.md), or [OpenSandbox](harness/opensandbox-sandbox.md). For isolation without leaving your machine, local micro-VMs such as [smol](harness/smol-sandbox.md) and [BoxLite](harness/boxlite-sandbox.md) work the same way:
 
 ```python {test="skip" lint="skip"}
 from pydantic_ai import Agent
@@ -157,7 +157,7 @@ from pydantic_ai_harness.modal_sandbox import ModalSandbox
 agent = Agent('{{ anthropic:large }}', name='coder', capabilities=[ModalSandbox(), Coder()])
 ```
 
-Install the `modal` extra and set up Modal's credentials first; each sandbox page lists its own extra. [Workspaces](workspace.md) explains how a sandbox is created, reused across runs, shared with another agent, and cleaned up.
+A cloud sandbox starts empty: have the agent clone your repository, bake your code into the sandbox image, or use Pax's `/sandbox` command, which copies your branch and uncommitted changes into the sandbox for you. Install the `modal` extra and set up Modal's credentials first; each sandbox page lists its own extra. [Workspaces](workspace.md) explains how a sandbox is created, reused across runs, shared with another agent, and cleaned up.
 
 ### Use a different model
 
@@ -231,6 +231,8 @@ The agent is one `Agent` object. The same module serves the terminal, an editor,
 
 [`agent.to_cli_sync()`][pydantic_ai.agent.AbstractAgent.to_cli_sync] above opens Pydantic AI's [CLI](cli.md): an interactive chat in your terminal, with commands such as `/multiline` and `/usage`. The [`clai`](cli.md#custom-agents) command runs the same agent with `clai --agent coding_agent:agent`.
 
+For a full coding-agent terminal, with sessions, worktrees, sandboxes and plugins, run it in [Pax](harness/pax.md): `pax --agent coding_agent:agent`, or `pax -a coding_agent:agent -p "..."` for a single headless task.
+
 ### In your editor
 
 Editors like [Zed](https://zed.dev/docs/ai/external-agents) run external coding agents over the [Agent Client Protocol](harness/acp.md) (ACP). Serve the agent over stdio, working in the directory the editor opened:
@@ -239,13 +241,13 @@ Editors like [Zed](https://zed.dev/docs/ai/external-agents) run external coding 
 from pydantic_ai import Agent
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.coder import Coder
-from pydantic_ai_harness.experimental.acp import AcpSession, AcpSessionConfig, run_acp_stdio_sync
+from pydantic_ai_harness.experimental.acp import ACPSession, ACPSessionConfig, run_acp_stdio_sync
 
 agent = Agent('{{ anthropic:large }}', name='coder', capabilities=[Coder()])
 
 
-def session_config(session: AcpSession) -> AcpSessionConfig[None]:
-    return AcpSessionConfig(deps=None, workspace=LocalWorkspaceBackend(session.cwd))
+def session_config(session: ACPSession) -> ACPSessionConfig[None]:
+    return ACPSessionConfig(deps=None, workspace=LocalWorkspaceBackend(session.cwd))
 
 
 if __name__ == '__main__':
