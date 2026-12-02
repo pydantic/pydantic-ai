@@ -337,8 +337,7 @@ class _RequestAbandoned(Exception):
 
 _CALL_HANDLERS_REGISTRATION_LOCK = Lock()
 _EXTRA_HEADERS_CONTEXT_KEY = 'pydantic_ai_extra_headers'
-_EXTRA_HEADERS_OPERATIONS = ('Converse', 'ConverseStream', 'CountTokens')
-_ABANDONABLE_OPERATIONS = ('Converse', 'ConverseStream')
+_BEDROCK_CALL_OPERATIONS = ('Converse', 'ConverseStream', 'CountTokens')
 _bedrock_call_var: ContextVar[_BedrockCallState | None] = ContextVar('_bedrock_call_var', default=None)
 _BedrockCallResult = TypeVar('_BedrockCallResult', bound=Mapping[str, object])
 
@@ -372,13 +371,12 @@ def _register_call_handlers(client: BedrockRuntimeClient) -> None:
     # botocore's first registration mutates an unsynchronized handler trie and lookup cache; serialize it so a
     # concurrent pydantic-ai request can't emit against a half-updated cache.
     with _CALL_HANDLERS_REGISTRATION_LOCK:
-        for operation in _ABANDONABLE_OPERATIONS:
+        for operation in _BEDROCK_CALL_OPERATIONS:
             client.meta.events.register_first(
                 f'request-created.bedrock-runtime.{operation}',
                 _stop_abandoned_request,
                 unique_id=f'pydantic-ai-stop-abandoned-request-{operation}',
             )
-        for operation in _EXTRA_HEADERS_OPERATIONS:
             client.meta.events.register_first(
                 f'provide-client-params.bedrock-runtime.{operation}',
                 functools.partial(_claim_extra_headers, id(client)),

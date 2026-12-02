@@ -293,7 +293,7 @@ def no_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(botocore.endpoint, 'time', SimpleNamespace(sleep=sleep))
 
 
-@pytest.mark.parametrize('blocks', ['converse', 'converse_stream'])
+@pytest.mark.parametrize('blocks', ['converse', 'converse_stream', 'count_tokens'])
 async def test_abandoned_request_sends_no_further_attempt(allow_model_requests: None, no_backoff: None, blocks: Blocks):
     """A request given up on while an attempt is in flight sends no retry once that attempt fails."""
     endpoint = _StubEndpoint(failures=3)
