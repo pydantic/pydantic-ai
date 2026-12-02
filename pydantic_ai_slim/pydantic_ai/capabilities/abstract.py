@@ -800,8 +800,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         [`with_authority`][pydantic_ai.capabilities.AbstractCapability.with_authority]): as a mid-conversation system
         message at `'operator'`, and below it as framed data on the user channel, with a note saying where it came from.
         State from the user's client, such as a UI's, belongs in a capability at `'user'`; state a tool or server reports
-        in one at `'none'`. Use [`ContextState`][pydantic_ai.capabilities.ContextState] to state state from a function of the
-        run context without writing a capability.
+        in one at `'none'`. Use [`@agent.state`][pydantic_ai.agent.Agent.state] or
+        [`ContextState`][pydantic_ai.capabilities.ContextState] to state state from a function of the run context without
+        writing a capability.
 
         Keep it quick and free of side effects: it runs on the agent's event loop before every request and reads the
         run's `deps`, which is safe under durable execution. A capability that
@@ -810,10 +811,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return None
 
-    def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
+    async def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
         """The state each capability in this tree states, with the authority it states it at, in composition order.
 
         A capability that defers loading isn't asked until it's loaded: its `get_state` may need what loading sets up.
+        Async so that a `ContextState`'s `value` may be an async function.
         """
         if type(self).get_state is AbstractCapability.get_state or not self._states_now(ctx):
             return []

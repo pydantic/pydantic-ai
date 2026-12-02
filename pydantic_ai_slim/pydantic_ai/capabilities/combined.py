@@ -371,7 +371,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 merged.update(capability.get_state(ctx._attributed_to(capability)) or {})  # pyright: ignore[reportPrivateUsage]
         return merged or None
 
-    def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
+    async def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
         if not self._states_now(ctx):
             return []
         if type(self).get_state is not CombinedCapability.get_state:
@@ -386,7 +386,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         return [
             source
             for capability in self._ordered_instruction_sources()
-            for source in capability._collect_state(ctx)  # pyright: ignore[reportPrivateUsage]
+            for source in await capability._collect_state(ctx)  # pyright: ignore[reportPrivateUsage]
         ]
 
     def _ordered_instruction_sources(self) -> list[AbstractCapability[AgentDepsT]]:

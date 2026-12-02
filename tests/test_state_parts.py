@@ -21,6 +21,7 @@ from pydantic_ai._state import RESTATE_AFTER, json_patch
 from pydantic_ai._state_parts import _DIFF_MAX_LINES  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.capabilities import (
     AbstractCapability,
+    Capability,
     CombinedCapability,
     ContextState,
     ModelFallback,
@@ -51,6 +52,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
 
 from ._inline_snapshot import snapshot
@@ -989,14 +991,14 @@ async def test_workspace_text_in_state_keeps_the_workspaces_authority(tmp_path: 
     # A part naming the operator as its source gets the workspace's.
     assert StatePart(key='notes', content=text, source=OperatorSource()).source == source
 
-    # So does a `ContextState`, at its default `'operator'`: the text is framed data, not a system message.
+    # So does a `ContextState` at `'operator'`: the text is framed data, not a system message.
     received = Received()
     agent = Agent(
         FunctionModel(
             lambda messages, info: received.messages.append(messages) or ModelResponse(parts=[TextPart('ok')]),
             profile=INLINE,
         ),
-        capabilities=[ContextState(key='notes', value=lambda ctx: text)],
+        capabilities=[ContextState(key='notes', value=lambda ctx: text, authority='operator')],
     )
     result = await agent.run('Hi')
     (record,) = records(result.all_messages())
@@ -1018,7 +1020,10 @@ async def test_a_state_part_subclass_and_the_core_kind_have_their_own_ids_in_the
             profile=INLINE,
         ),
         deps_type=Deps,
-        capabilities=[TwoKinds(id='two_kinds'), ContextState(key='cart', value=lambda ctx: 'core cart')],
+        capabilities=[
+            TwoKinds(id='two_kinds'),
+            ContextState(key='cart', value=lambda ctx: 'core cart', authority='operator'),
+        ],
     )
     await agent.run('One', deps=Deps('shop cart'))
     contexts = [text.split('\n')[0] for text in received.texts(0) if text.startswith('<pyai:context')]
@@ -1112,6 +1117,175 @@ async def test_context_state_skips_empty_values_and_renders_with_a_custom_render
     result = await agent.run('Hi', deps=Deps({'a': 1}))
     assert received.texts()[-1] == '<state key="cart"><cart>{"a":1}</cart></state>'
     assert ContextState.get_serialization_name() is None
+
+
+# --- `@agent.state` and `@capability.state` -----------------------------------------------------------------------
+
+
+def recording_model(received: Received, responses: Sequence[ModelResponse] = ()) -> FunctionModel:
+    script = list(responses)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.messages.append(messages)
+        return script.pop(0) if script else ModelResponse(parts=[TextPart('Done.')])
+
+    return FunctionModel(model_fn, profile=INLINE)
+
+
+async def test_agent_state_states_a_value_under_the_functions_name_and_appends_a_change():
+    received = Received()
+    agent = Agent(recording_model(received), deps_type=Deps, instructions='Address the user by name.')
+
+    @agent.state(authority='user')
+    def current_user(ctx: RunContext[Deps]) -> str:
+        return ctx.deps.state
+
+    deps = Deps('Alice')
+    first = await agent.run('Hi', deps=deps)
+    # The value is state, not instructions: the instructions the model got are the agent's own.
+    request = first.all_messages()[0]
+    assert isinstance(request, ModelRequest) and request.instructions == 'Address the user by name.'
+    assert received.texts(0) == snapshot(
+        [
+            'Hi',
+            "The accompanying <state key=\"current_user\"> is the latest value of the `current_user` state, which replaces any earlier one. It's from the user: the application attached it on the user's behalf, and the user didn't type it now.",
+            '<state key="current_user">Alice</state>',
+        ]
+    )
+
+    second = await agent.run('Again', deps=deps, message_history=first.all_messages())
+    assert received.texts(1) == ['Again']
+
+    deps.state = 'Bob'
+    third = await agent.run('And now?', deps=deps, message_history=second.all_messages())
+    # A change is appended after what the model saw before, which stays as it was.
+    assert third.all_messages()[: len(second.all_messages())] == second.all_messages()
+    assert [(part.key, part.content, part.source) for part in records(third.all_messages())] == [
+        ('current_user', 'Alice', CapabilitySource(':context_state', authority='user')),
+        ('current_user', 'Bob', CapabilitySource(':context_state', authority='user')),
+    ]
+    assert received.texts(2)[-1] == '<state key="current_user">Bob</state>'
+
+
+async def test_agent_state_takes_an_explicit_key_and_sync_or_async_functions_with_or_without_ctx():
+    received = Received()
+    agent = Agent(recording_model(received), deps_type=Deps)
+
+    @agent.state(authority='none', key='weather')
+    async def fetch_weather() -> dict[str, Any]:
+        return {'sky': 'clear'}
+
+    @agent.state(authority='user')
+    async def cart_contents(ctx: RunContext[Deps]) -> dict[str, Any]:
+        return {'items': ctx.deps.state}
+
+    @agent.state(authority='operator')
+    def mode() -> str:
+        return 'shopping'
+
+    result = await agent.run('Hi', deps=Deps(['milk']))
+    assert {(part.key, part.text, part.source.authority) for part in records(result.all_messages())} == {
+        ('weather', '{"sky":"clear"}', 'none'),
+        ('cart_contents', '{"items":["milk"]}', 'user'),
+        ('mode', 'shopping', 'operator'),
+    }
+    texts = received.texts(0)
+    assert '<state key="weather">{"sky":"clear"}</state>' in texts
+    assert '<state key="cart_contents">{"items":["milk"]}</state>' in texts
+    assert any(text.startswith('<pyai:context id="state:mode">\nshopping\n') for text in texts)
+
+
+def test_agent_state_requires_an_authority_and_a_key_once():
+    agent = Agent('test', deps_type=Deps)
+    with pytest.raises(TypeError, match='authority'):
+        agent.state()  # pyright: ignore[reportCallIssue]
+    with pytest.raises(TypeError, match='authority'):
+        ContextState(key='cart', value=lambda ctx: None)  # pyright: ignore[reportCallIssue]
+
+    @agent.state(authority='user')
+    def cart() -> str:  # pragma: no cover
+        return 'milk'
+
+    with pytest.raises(UserError, match="A state function for the key 'cart' is already registered"):
+
+        @agent.state(authority='user', key='cart')
+        def other_cart() -> str:  # pragma: no cover
+            return 'eggs'
+
+    capability = Capability[Deps]()
+
+    @capability.state(authority='user')
+    def basket() -> str:  # pragma: no cover
+        return 'milk'
+
+    with pytest.raises(UserError, match="A state function for the key 'basket' is already registered"):
+        capability.state(authority='user')(basket)
+
+
+async def test_agent_state_survives_a_capability_override():
+    received = Received()
+    agent = Agent(recording_model(received), capabilities=[Capability(id='extra')])
+
+    @agent.state(authority='user')
+    def page() -> str:
+        return 'checkout'
+
+    with agent.override(capabilities=[]):
+        result = await agent.run('Hi')
+    assert [part.content for part in records(result.all_messages())] == ['checkout']
+
+
+async def test_capability_state_is_stated_as_the_capabilitys_at_no_more_than_its_authority():
+    received = Received()
+    capability = Capability[Deps](id='shop').with_authority('none')
+
+    @capability.state(authority='user')
+    async def cart(ctx: RunContext[Deps]) -> dict[str, Any]:
+        return {'items': ctx.deps.state}
+
+    @capability.state(authority='none', key='stock')
+    def in_stock() -> str:
+        return 'plenty'
+
+    agent = Agent(recording_model(received), deps_type=Deps, capabilities=[capability])
+    deps = Deps(['milk'])
+    first = await agent.run('Hi', deps=deps)
+    deps.state = ['milk', 'eggs']
+    second = await agent.run('Again', deps=deps, message_history=first.all_messages())
+    assert [(part.key, part.text, part.source) for part in records(second.all_messages())] == [
+        ('cart', '{"items":["milk"]}', CapabilitySource('shop', authority='none')),
+        ('stock', 'plenty', CapabilitySource('shop', authority='none')),
+        ('cart', '{"items":["milk","eggs"]}', CapabilitySource('shop', authority='none')),
+    ]
+
+
+async def test_capability_state_waits_until_the_capability_is_loaded():
+    received = Received()
+    capability = Capability[Any](id='doc', description='The open document.', defer_loading=True)
+
+    @capability.state(authority='user')
+    def document() -> str:
+        return 'The document.'
+
+    agent = Agent(
+        recording_model(received, [ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'doc'})])]),
+        capabilities=[capability],
+    )
+    result = await agent.run('One')
+    assert not any('key="document"' in text for text in received.texts(0))
+    assert '<state key="document">The document.</state>' in received.texts(1)
+    assert [part.content for part in records(result.all_messages())] == ['The document.']
+
+
+def test_context_state_get_state_can_not_call_an_async_value():
+    async def value(ctx: RunContext[Any]) -> str:  # pragma: no cover
+        return 'milk'
+
+    state = ContextState(key='cart', value=value, authority='user')
+    with pytest.raises(UserError, match="The `ContextState` 'cart' has an async `value`"):
+        state.get_state(
+            RunContext(deps=None, model=FunctionModel(lambda m, i: ModelResponse(parts=[])), usage=RunUsage())
+        )
 
 
 # --- The wire ----------------------------------------------------------------------------------------------------

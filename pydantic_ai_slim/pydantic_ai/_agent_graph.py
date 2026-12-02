@@ -2252,7 +2252,7 @@ async def _get_lowered_instructions(
     return parts, authorities
 
 
-def _get_state(
+async def _get_state(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]], run_context: RunContext[DepsT]
 ) -> tuple[list[StateStatement], set[str]]:
     """The state the capabilities state this request, and the ids of the capabilities that state any.
@@ -2264,7 +2264,7 @@ def _get_state(
     """
     statements: dict[StateKey, StateStatement] = {}
     producers: set[str] = set()
-    for source in ctx.deps.root_capability._collect_state(run_context):  # pyright: ignore[reportPrivateUsage]
+    for source in await ctx.deps.root_capability._collect_state(run_context):  # pyright: ignore[reportPrivateUsage]
         capability = source.capability
         # Stable across runs, unlike the key a run registers a capability with: the records name their producer.
         capability_id = lowered_block_id(capability)
@@ -4320,7 +4320,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # A lowered block's key is never a loaded capability's (`lowered_block_id`), so neither replaces the other.
         assert not lowered_parts.keys() & self._resolved_loaded_parts.keys()
         self._resolved_loaded_parts |= lowered_parts
-        self._step_state = _get_state(ctx, run_context)
+        self._step_state = await _get_state(ctx, run_context)
         self._native_tool_factories = []
         self._step_loaded_parts = [part for parts in self._resolved_loaded_parts.values() for part in parts]
         model_request_parameters = await _prepare_request_parameters(

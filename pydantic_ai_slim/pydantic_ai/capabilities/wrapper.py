@@ -311,17 +311,17 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None:
         return self.wrapped.get_state(ctx._attributed_to(self.wrapped))  # pyright: ignore[reportPrivateUsage]
 
-    def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
+    async def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
         # A subclass that overrides `get_state` decides what the wrapper says. Otherwise the wrapped tree's state passes
         # through, at no more authority than the wrapper has. A wrapper that defers loading keeps the wrapped tree's state
         # back until it's loaded.
         if not self._states_now(ctx):
             return []
         if type(self).get_state is not WrapperCapability.get_state:
-            return super()._collect_state(ctx)
+            return await super()._collect_state(ctx)
         return [
             replace(source, authority=_lower_authority(source.authority, self._effective_authority))
-            for source in self.wrapped._collect_state(ctx)  # pyright: ignore[reportPrivateUsage]
+            for source in await self.wrapped._collect_state(ctx)  # pyright: ignore[reportPrivateUsage]
         ]
 
     def _collect_instructions(self) -> list[SourcedInstruction[AgentDepsT]]:

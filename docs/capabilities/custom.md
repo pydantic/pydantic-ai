@@ -524,7 +524,30 @@ Calling `ctx.enqueue` from a capability's hook or tool with a bare [`SystemPromp
 
 Some state lives outside the agent and changes during a conversation: the state of the UI the user is looking at, a document your application has open, a tool's structured result. Re-sending it in full every turn costs its whole size each time, replacing it rewrites earlier history and busts the prompt cache, and writing it into the [instructions](#providing-instructions) from `deps` gives client-supplied data the application's voice.
 
-A capability states its state with [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state], the way it states instructions with `get_instructions()`: it returns the current value of each key, before every model request, and Pydantic AI records, compares and renders it. For state computed from the run context, such as `deps`, [`ContextState`][pydantic_ai.capabilities.ContextState] does it without a capability class:
+Values go in state, not in instructions. Instructions say how the agent should behave, and stay the same while what they're about changes; the current value of something goes in state, which Pydantic AI records, compares and renders for you. Register a function that returns it with [`@agent.state`][pydantic_ai.agent.Agent.state], next to your [`@agent.instructions`][pydantic_ai.agent.Agent.instructions]:
+
+```python {title="agent_state.py"}
+from pydantic_ai import Agent, RunContext
+
+agent = Agent('test', deps_type=str, instructions='Address the user by name.')
+
+
+@agent.state(authority='user')  # (1)!
+def current_user(ctx: RunContext[str]) -> str:  # (2)!
+    return ctx.deps
+
+
+result = agent.run_sync('Hello!', deps='Alice')
+print(result.output)
+#> success (no tool calls)
+```
+
+1. `authority` is required: it says whose words the value is, which the framework can't tell. A value from the user's client, or about the user, is `'user'`, and one a server or tool reported is `'none'`; `'operator'`, which sends the value as a mid-conversation system message, is for state your own code produces.
+2. The key is the function's name, `current_user`, the way a tool's name is; pass `key=` to choose another. Like an instructions function, it can be sync or async and can leave out the [`RunContext`][pydantic_ai.tools.RunContext]. Registering two functions for the same key raises a `UserError`.
+
+_(This example is complete, it can be run "as is")_
+
+`@agent.state` builds a [`ContextState`][pydantic_ai.capabilities.ContextState] capability, which you can also pass in `capabilities=` yourself, and [`@capability.state`][pydantic_ai.capabilities.Capability.state] registers one on a [`Capability`][pydantic_ai.capabilities.Capability]. A capability class states its state with [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state], the way it states instructions with `get_instructions()`: it returns the current value of each key, before every model request. Here's `ContextState` stating a cart from `deps` over a conversation:
 
 ```python {title="context_state.py"}
 from dataclasses import dataclass, field
@@ -561,7 +584,7 @@ print(current.text)
 #> {"milk":1,"eggs":12}
 ```
 
-1. State from the user's client belongs at `authority='user'`: the model reads it as data the application attached on the user's behalf, never as the application's own words. `ContextState` defaults to `'operator'`, like every capability, which sends the value as a mid-conversation system message, so keep that for state your own code produces.
+1. State from the user's client belongs at `authority='user'`: the model reads it as data the application attached on the user's behalf, never as the application's own words. `ContextState` has no default authority: `'operator'` sends the value as a mid-conversation system message, so keep that for state your own code produces.
 2. Nothing changed, so nothing is added to the history.
 3. Every statement stores the full value, so reading it back is looking up the last one.
 

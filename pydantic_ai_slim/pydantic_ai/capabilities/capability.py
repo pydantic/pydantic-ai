@@ -15,8 +15,14 @@ from pydantic_ai._instructions import (
     validate_instruction_name,
 )
 from pydantic_ai._run_context import AgentDepsT, RunContext
-from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityDescription
+from pydantic_ai.capabilities.abstract import (
+    AbstractCapability,
+    CapabilityDescription,
+    _StateSource,  # pyright: ignore[reportPrivateUsage]
+)
+from pydantic_ai.capabilities.context_state import ContextState, StateFunc, add_state_function
 from pydantic_ai.messages import (
+    Authority,
     CapabilityInstructionSource,
     InstructionChangePolicy,
     InstructionId,
@@ -25,6 +31,7 @@ from pydantic_ai.messages import (
     ToolKindLike,
     ToolPartKind,
     ToolUIVisibility,
+    _lower_authority,  # pyright: ignore[reportPrivateUsage]
     _tool_kind_id,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.tools import (
@@ -55,7 +62,8 @@ class Capability(AbstractCapability[AgentDepsT]):
     a capability identity. Instructions passed via `instructions=` are available through
     `get_instructions()`;
     [`instructions`][pydantic_ai.capabilities.Capability.instructions] is the decorator
-    for registering instruction functions. The constructor accepts static or callable
+    for registering instruction functions, and [`state`][pydantic_ai.capabilities.Capability.state]
+    the one for registering state functions. The constructor accepts static or callable
     `description=` values. For model settings, lifecycle hooks, native tools, wrapper
     toolsets, or custom per-run logic, subclass
     [`AbstractCapability`][pydantic_ai.capabilities.AbstractCapability].
@@ -79,6 +87,7 @@ class Capability(AbstractCapability[AgentDepsT]):
     _function_toolset: FunctionToolset[AgentDepsT] = field(init=False, repr=False)
     _instructions: list[SourcedInstruction[AgentDepsT]] = field(init=False, repr=False, default_factory=lambda: [])
     _description: CapabilityDescription[AgentDepsT] | None = field(init=False, repr=False, default=None)
+    _state: dict[str, ContextState[AgentDepsT]] = field(init=False, repr=False, default_factory=lambda: {})
 
     def __init__(
         self,
@@ -127,6 +136,7 @@ class Capability(AbstractCapability[AgentDepsT]):
         self._instructions = [
             self._attribute_instruction(instruction) for instruction in normalize_instructions(instructions)
         ]
+        self._state = {}
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
@@ -496,3 +506,57 @@ class Capability(AbstractCapability[AgentDepsT]):
             return func_
 
         return decorator if func is None else decorator(func)
+
+    def state(
+        self, *, authority: Authority, key: str | None = None
+    ) -> Callable[[StateFunc[AgentDepsT]], StateFunc[AgentDepsT]]:
+        """Decorator to register a function that returns the current value of a piece of state the model sees.
+
+        Mirrors [`Agent.state`][pydantic_ai.agent.Agent.state]: the function may take
+        [`RunContext`][pydantic_ai.tools.RunContext] (or no arguments) and may be sync or async, and the key defaults to
+        its name. The state is stated as this capability's, at no more than its
+        [`authority`][pydantic_ai.capabilities.AbstractCapability.authority], once it's loaded if it
+        [defers loading][pydantic_ai.capabilities.AbstractCapability.defer_loading].
+
+        Example:
+        ```python
+        from pydantic_ai import RunContext
+        from pydantic_ai.capabilities import Capability
+
+        cap = Capability[dict[str, int]](id='cart')
+
+        @cap.state(authority='user')
+        def cart(ctx: RunContext[dict[str, int]]) -> dict[str, int]:
+            return ctx.deps
+        ```
+
+        Args:
+            authority: The [authority][pydantic_ai.messages.Authority] the state is stated with. Required, as on
+                [`ContextState`][pydantic_ai.capabilities.ContextState.authority].
+            key: The key the state is stated under, shown to the model. Defaults to the function's name.
+
+        Raises:
+            UserError: If a state function for the same key is already registered on this capability.
+        """
+
+        def decorator(func: StateFunc[AgentDepsT]) -> StateFunc[AgentDepsT]:
+            add_state_function(self._state, func, key=key, authority=authority)
+            return func
+
+        return decorator
+
+    async def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
+        sources = await super()._collect_state(ctx)
+        if not self._states_now(ctx):
+            return sources
+        # Stated as this capability's, so the history names it as their producer, at no more than its authority.
+        attributed = ctx._attributed_to(self)  # pyright: ignore[reportPrivateUsage]
+        for state in self._state.values():
+            sources.append(
+                _StateSource(
+                    self,
+                    await state._resolve(attributed) or {},  # pyright: ignore[reportPrivateUsage]
+                    _lower_authority(state.authority, self._effective_authority),
+                )
+            )
+        return sources

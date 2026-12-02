@@ -1,21 +1,21 @@
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import KW_ONLY, dataclass
-from typing import Any, Literal
+from dataclasses import KW_ONLY, dataclass, field
+from typing import Any, Literal, TypeAlias, cast
 
+from pydantic_ai import _utils
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority, StructuredContent
 from pydantic_ai.tools import AgentDepsT, RunContext
 
-from .abstract import AbstractCapability
+from .abstract import AbstractCapability, _StateSource  # pyright: ignore[reportPrivateUsage]
 
-_CONTEXT_STATE_DEFAULT_AUTHORITY: Authority = 'operator'
-"""The default `ContextState.authority`.
-
-Provisional (461 A): `'operator'` like every capability's default. The code that carries client state passes `'user'`
-itself, as the AG-UI adapter will, and so does the documentation's client-state example. This is the one place to change
-the default, and the `authority` field's docstring says what it is.
-"""
+StateFunc: TypeAlias = Callable[[RunContext[AgentDepsT]], Any] | Callable[[], Any]
+"""A function `@agent.state` registers: it may or may not take [`RunContext`][pydantic_ai.tools.RunContext], may or may
+not be async, and returns the current value, as [`ContextState.value`][pydantic_ai.capabilities.ContextState.value]
+does."""
 
 
 @dataclass
@@ -51,6 +51,8 @@ class ContextState(AbstractCapability[AgentDepsT]):
     ```
 
     One instance states one key: add one per key. Two with the same key state the same stream, and the later one wins.
+    The [`@agent.state`][pydantic_ai.agent.Agent.state] decorator builds one from a function, with the function's name
+    as the key.
     """
 
     key: str
@@ -60,10 +62,21 @@ class ContextState(AbstractCapability[AgentDepsT]):
 
     value: Callable[[RunContext[AgentDepsT]], Any]
     """Returns the current value from the run context: text, a [`StructuredContent`][pydantic_ai.messages.StructuredContent],
-    or any value Pydantic can serialize to JSON, which is sent as compact JSON.
+    or any value Pydantic can serialize to JSON, which is sent as compact JSON. It may be async.
 
     `None` and an empty string, mapping or sequence mean there's no state: nothing is sent, and a key that was stated is
     withdrawn.
+    """
+
+    # `field()` so it's required: the dataclass would otherwise take `AbstractCapability.authority` as its default.
+    authority: Authority = field()
+    """The [authority][pydantic_ai.messages.Authority] the state is stated with. Required: who the state comes from is
+    the one thing the framework can't tell.
+
+    State that comes from the user's client, such as a UI's, should be `'user'`: the model then reads it as data the
+    application attached on the user's behalf, never as the application's own words. Use `'none'` for state a server or
+    tool reported. At `'operator'` it goes out as a mid-conversation system message, so only use it for state your own
+    code produces.
     """
 
     render: Callable[[Any], StructuredContent] | None = None
@@ -73,20 +86,30 @@ class ContextState(AbstractCapability[AgentDepsT]):
     A change to a value rendered this way is sent as a unified diff of its text rather than as a JSON Patch.
     """
 
-    authority: Authority = _CONTEXT_STATE_DEFAULT_AUTHORITY
-    """The [authority][pydantic_ai.messages.Authority] the state is stated with, `'operator'` unless you say otherwise.
-
-    State that comes from the user's client, such as a UI's, should be `'user'`: the model then reads it as data the
-    application attached on the user's behalf, never as the application's own words. Use `'none'` for state a server or
-    tool reported. At `'operator'` it goes out as a mid-conversation system message, so only use it for state your own
-    code produces.
-    """
-
     on_change: Literal['append', 'rewrite'] = 'append'
     """How the history keeps a changed value: see [`StatePart.on_change`][pydantic_ai.messages.StatePart.on_change]."""
 
     def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None:
         value = self.value(ctx)
+        if inspect.iscoroutine(value):
+            value.close()
+            raise UserError(
+                f'The `ContextState` {self.key!r} has an async `value`, which only a run can await: '
+                '`get_state()` can only call a sync one.'
+            )
+        return self._stated(value)
+
+    async def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
+        if not self._states_now(ctx):
+            return []
+        state = await self._resolve(ctx._attributed_to(self))  # pyright: ignore[reportPrivateUsage]
+        return [_StateSource(self, state or {}, self._effective_authority)]
+
+    async def _resolve(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None:
+        """What `get_state` returns, with an async `value` awaited."""
+        return self._stated(await _utils.await_maybe(self.value(ctx)))
+
+    def _stated(self, value: Any) -> Mapping[str, Any] | None:
         if value is None or (isinstance(value, str | Mapping | Sequence) and not value):
             return None
         return {self.key: value if self.render is None else self.render(value)}
@@ -98,3 +121,30 @@ class ContextState(AbstractCapability[AgentDepsT]):
     @classmethod
     def get_serialization_name(cls) -> str | None:
         return None  # Not spec-serializable (takes a callable)
+
+
+def add_state_function(
+    states: dict[str, ContextState[AgentDepsT]], func: StateFunc[AgentDepsT], *, key: str | None, authority: Authority
+) -> None:
+    """Add the `ContextState` that `@agent.state` or `@capability.state` builds from `func` to `states`.
+
+    It's added under `key`, or the function's name, and a `UserError` is raised if a function already states that key.
+    """
+    key = key if key is not None else func.__name__
+    if key in states:
+        raise UserError(
+            f'A state function for the key {key!r} is already registered: give one of them another `key=`, '
+            'or return both values from one function.'
+        )
+    # Told apart by signature, as instructions functions are: the types alone can't narrow the union.
+    value: Callable[[RunContext[AgentDepsT]], Any]
+    if inspect.signature(func).parameters:
+        value = cast(Callable[[RunContext[AgentDepsT]], Any], func)
+    else:
+        without_ctx = cast(Callable[[], Any], func)
+
+        def call_without_ctx(_: RunContext[AgentDepsT]) -> Any:
+            return without_ctx()
+
+        value = call_without_ctx
+    states[key] = ContextState(key, value=value, authority=authority)
