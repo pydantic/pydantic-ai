@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib
 import sys
 import textwrap
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -357,9 +358,10 @@ def test_an_entry_point_cannot_replace_a_built_in(write_module: ModuleWriter, tm
         registry = get_capability_registry(namespace=CapabilityNamespace(entry_points='pydantic_ai_tests.impostor'))
 
     assert registry['Thinking'] is Thinking
-    # The caller can still choose it on purpose.
+    # The caller can still choose it on purpose, and then there is nothing to warn about.
     chosen = CapabilityNamespace(entry_points='pydantic_ai_tests.impostor', names={'Thinking': f'{impostor}:Thinking'})
-    with pytest.warns(UserWarning, match='Ignoring the'):
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
         assert get_capability_registry(namespace=chosen)['Thinking'].__module__ == impostor
 
 

@@ -469,8 +469,11 @@ def _capability_registry(
     built_ins: dict[str, _Target] = {
         name: cls for cls in CAPABILITY_TYPES.values() if (name := cls.get_serialization_name()) is not None
     }
+    # A built-in name the caller already settled in `types` or `names` is theirs, so an entry point under it
+    # changes nothing and needs no warning.
+    contested = built_ins.keys() - types.keys() - namespace.names.keys()
     entry_point_tier = (
-        _entry_point_tier(namespace.entry_points, built_ins.keys()) if namespace.entry_points is not None else {}
+        _entry_point_tier(namespace.entry_points, contested) if namespace.entry_points is not None else {}
     )
 
     # Fill from the highest tier down, so a name keeps the first tier that has it. Without a namespace,
@@ -496,7 +499,7 @@ def _modules_tier(modules: Sequence[str]) -> dict[str, _Target]:
     )
 
 
-def _entry_point_tier(group: str, built_in_names: Collection[str]) -> dict[str, _Target]:
+def _entry_point_tier(group: str, protected_names: Collection[str]) -> dict[str, _Target]:
     """The group's entry points by name, without any that would replace a built-in capability.
 
     Installed packages fill this tier, not the caller, so they can add capability names but never change
@@ -505,7 +508,7 @@ def _entry_point_tier(group: str, built_in_names: Collection[str]) -> dict[str, 
     """
     entries: list[tuple[str, _Target]] = []
     for ep in importlib.metadata.entry_points(group=group):
-        if ep.name in built_in_names:
+        if ep.name in protected_names:
             package = ep.dist.name if ep.dist is not None else 'an unknown package'
             warnings.warn(
                 f'Ignoring the {ep.name!r} capability entry point in the {group!r} group from {package!r}: '
