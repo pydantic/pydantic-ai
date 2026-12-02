@@ -14,6 +14,7 @@ from __future__ import annotations as _annotations
 import json
 import re
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any
 
@@ -369,7 +370,8 @@ async def test_strict_tool_draft07_definitions_by_client(
             toolsets=[ExternalToolset([tool])],
             output_type=[str, DeferredToolRequests],
         )
-        with pytest.raises(ModelHTTPError, match='Mocked'):
+        folded = input_schema is _FOLDED_ADDRESS_SCHEMA
+        with pytest.raises(ModelHTTPError, match='Mocked'), _lossy_strict_warning() if folded else nullcontext():
             await agent.run('Save my address.')
 
     [body] = bodies
@@ -398,6 +400,11 @@ _FOLDED_LABELS_SCHEMA: JsonSchema = {
 }
 
 
+def _lossy_strict_warning() -> AbstractContextManager[object]:
+    """`transform_schema()` folds draft-07 `definitions` into the description, which the strict-loss warning reports."""
+    return pytest.warns(UserWarning, match="Anthropic's strict-schema transformation removed constraint information")
+
+
 def _without_structured_output(default: ModelProfile) -> ModelProfile:
     return merge_profile(default, ModelProfile(supports_json_schema_output=False))
 
@@ -419,7 +426,8 @@ def test_draft07_definitions_kept_in_tool_sent_without_strict(model_name: str, p
     model = AnthropicModel(model_name, provider=AnthropicProvider(api_key='x'), profile=profile)
     tool = ToolDefinition(name='save_labels', parameters_json_schema=_WRITTEN_LABELS_SCHEMA, strict=True)
 
-    _, prepared = model.prepare_request(None, ModelRequestParameters(function_tools=[tool]))
+    with _lossy_strict_warning():
+        _, prepared = model.prepare_request(None, ModelRequestParameters(function_tools=[tool]))
 
     [prepared_tool] = prepared.function_tools
     assert prepared_tool.parameters_json_schema == _FOLDED_LABELS_SCHEMA
@@ -460,7 +468,8 @@ async def test_tool_draft07_definitions_without_strict(
     model = AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(anthropic_client=client), profile=profile)
     agent = Agent(model, toolsets=[ExternalToolset([tool])], output_type=[str, DeferredToolRequests])
 
-    result = await agent.run('Save the labels: color is red, size is large.')
+    with _lossy_strict_warning() if strict else nullcontext():
+        result = await agent.run('Save the labels: color is red, size is large.')
 
     assert request_capture.body('/v1/messages')['tools'] == [
         {
@@ -575,7 +584,8 @@ def test_draft07_definitions_another_transformer_decides_schema(client: Callable
     model = AnthropicModel('claude-haiku-4-5', provider=MarkingProvider(anthropic_client=client()))
     tool = ToolDefinition(name='save_labels', parameters_json_schema=_WRITTEN_LABELS_SCHEMA, strict=True)
 
-    _, prepared = model.prepare_request(None, ModelRequestParameters(function_tools=[tool]))
+    with _lossy_strict_warning():
+        _, prepared = model.prepare_request(None, ModelRequestParameters(function_tools=[tool]))
 
     [prepared_tool] = prepared.function_tools
     assert prepared_tool.parameters_json_schema == MarkingTransformer(_WRITTEN_LABELS_SCHEMA, strict=True).walk()

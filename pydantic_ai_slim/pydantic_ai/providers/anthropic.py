@@ -367,12 +367,15 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
         if isinstance(before, list):
             if not isinstance(after, list) or len(before) > len(after):
                 return True
+            # `transform_schema()` keeps list order, so each item is compared with the one at its own position first,
+            # keeping the check linear; only an item that changed there is searched for in the rest of the list.
             return any(
-                not any(
-                    not AnthropicJsonSchemaTransformer._has_removed_schema_information(before_item, after_item)
+                AnthropicJsonSchemaTransformer._has_removed_schema_information(before_item, after[index])
+                and all(
+                    AnthropicJsonSchemaTransformer._has_removed_schema_information(before_item, after_item)
                     for after_item in after
                 )
-                for before_item in before
+                for index, before_item in enumerate(before)
             )
         if isinstance(before, str) and isinstance(after, str):
             return before not in after

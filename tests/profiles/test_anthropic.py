@@ -1316,7 +1316,13 @@ def test_strict_removed_constraint_warns_on_agent_function_tool(
 ):
     captured_parameters: list[ModelRequestParameters] = []
 
-    async def fake_messages_create(messages, stream, model_settings, model_request_parameters, **_: object):
+    async def fake_messages_create(
+        messages: object,
+        stream: object,
+        model_settings: object,
+        model_request_parameters: ModelRequestParameters,
+        **_: object,
+    ) -> BetaMessage:
         captured_parameters.append(model_request_parameters)
         return BetaMessage(
             id='msg_test',
@@ -1332,7 +1338,7 @@ def test_strict_removed_constraint_warns_on_agent_function_tool(
     model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test'))
     # Stub only the network seam: `request()` runs the real `prepare_request()` pipeline,
     # which is where the strict-schema customization (and this warning) happens.
-    monkeypatch.setattr(model, '_messages_create', fake_messages_create)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(model, '_messages_create', fake_messages_create)
 
     def lookup_order(order_id: Annotated[str, Field(pattern='^ORD-[0-9]{6}$')]) -> str:
         return order_id
