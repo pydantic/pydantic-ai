@@ -1119,7 +1119,6 @@ class TestBridgeFailureModes:
         with pytest.raises(Suspend):
             run_durable(lambda: agent.run('go'), context=ctx)
 
-    @pytest.mark.filterwarnings('ignore::pytest.PytestUnraisableExceptionWarning')
     def test_a_dead_agent_loop_fails_the_step_instead_of_blocking_forever(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1131,12 +1130,18 @@ class TestBridgeFailureModes:
         monkeypatch.setattr(_bridge, '_agent_loop', loops)
         monkeypatch.setattr(_bridge, '_LOOP_LIVENESS_POLL_SECONDS', 0.05)
 
+        step_tasks: list[asyncio.Task[Any]] = []
+
         async def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            # Stop the loop from inside the step body, then suspend: the task never completes, so
-            # the done-callback that would resolve the handler thread's future can never run.
+            # Stop the loop from inside the step body, then let the step finish: the done-callback that
+            # would resolve the handler thread's future is queued for an iteration that never runs. A
+            # step left pending would be destroyed by a garbage collection, possibly on another thread,
+            # and unwinding it there raises in whichever test is running by then.
+            task = asyncio.current_task()
+            assert task is not None
+            step_tasks.append(task)
             asyncio.get_running_loop().stop()
-            await asyncio.Event().wait()
-            return ModelResponse(parts=[TextPart('unreachable')])  # pragma: no cover - never resumed
+            return ModelResponse(parts=[TextPart('never delivered')])
 
         agent = Agent(FunctionModel(model_fn), name='a', capabilities=[AWSLambdaDurability()])
         ctx = FakeDurableContext()
@@ -1146,7 +1151,8 @@ class TestBridgeFailureModes:
             run_durable(lambda: agent.run('go'), context=ctx, cancel_timeout=0.05)
 
         assert dead.is_closed()
-        gc.collect()
+        (step_task,) = step_tasks
+        assert step_task.done()
 
     @pytest.mark.filterwarnings('ignore::pytest.PytestUnraisableExceptionWarning')
     def test_an_agent_loop_closed_before_step_scheduling_fails_instead_of_blocking(
