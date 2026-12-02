@@ -184,7 +184,8 @@ GPT-5.6 Terra, GPT-5.6 Luna and GPT-6 Luna accept a forced `toolChoice` too, but
 in live runs, forcing made GPT-5.6 Terra (at `thinking='low'` and `'high'`) and GPT-6 Luna (at `thinking='low'`)
 answer wrong more often, and GPT-5.6 Luna take extra requests to finish runs with both function tools and an output
 tool. Their output tool is offered without a forced `toolChoice`, and `tool_choice='required'` or a single forced tool
-raises a [`UserError`][pydantic_ai.exceptions.UserError]. To force tool use with them anyway, set the profile flag:
+raises a [`UserError`][pydantic_ai.exceptions.UserError] unless you set the profile opt-in, which forces tool use with
+them as with the other five:
 `BedrockConverseModel('global.openai.gpt-6-luna', profile={'bedrock_supports_tool_choice': True})`.
 
 ### Claude thinking from other platforms
