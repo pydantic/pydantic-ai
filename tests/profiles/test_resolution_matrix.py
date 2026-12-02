@@ -1876,7 +1876,7 @@ def test_bedrock_openai():
 
 @pytest.mark.skipif(not bedrock_imports(), reason='bedrock not installed')
 def test_bedrock_openai_gpt_converse():
-    """Converse GPT-5.6, GPT-6 and GPT-6.1 force tool use, except GPT-5.6 Terra, GPT-5.6 Luna and GPT-6 Luna.
+    """Converse GPT-5.6, GPT-6, GPT-6.1 and GPT-6.2 force tool use, except GPT-5.6 Terra, GPT-5.6 Luna and GPT-6 Luna.
 
     Converse accepts a forced `toolChoice` from those three as well, but forcing regressed them in live runs.
     """
@@ -1904,6 +1904,8 @@ def test_bedrock_openai_gpt_converse():
             'gpt-6-astra',
             'gpt-6.1-sol',
             'gpt-6.1-terra',
+            'gpt-6.2-sol',
+            'gpt-6.2-astra',
         )
     } == snapshot(
         {
@@ -1915,6 +1917,8 @@ def test_bedrock_openai_gpt_converse():
             'gpt-6-astra': True,
             'gpt-6.1-sol': True,
             'gpt-6.1-terra': True,
+            'gpt-6.2-sol': True,
+            'gpt-6.2-astra': True,
         }
     )
 
