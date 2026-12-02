@@ -18,9 +18,11 @@ from pydantic import (
     Secret,
     SecretBytes,
     SecretStr,
+    SerializerFunctionWrapHandler,
     TypeAdapter,
     ValidationError,
     computed_field,
+    model_serializer,
 )
 from pydantic_core import to_jsonable_python
 from typing_extensions import TypedDict
@@ -522,9 +524,10 @@ async def test_dump_json_function_args_sends_secret_values(round_trip: bool):
     Pydantic dumps `SecretStr`, `SecretBytes` and `Secret[T]` as the mask in JSON mode, and the worker would validate
     the mask as the secret. So each argument whose parameter takes a secret is dumped with each secret replaced by its
     value: at the top level, nested in a model with an aliased field, in a list, in dicts with string and integer
-    keys, in a dataclass and a `TypedDict`, next to `Json` fields and a computed field, and taken by `**kwargs`. A secret inside a `Json` value is part of a
-    JSON string by then, so it stays masked, as before. Engines dump with `by_alias=True`, and Azure Durable Task with
-    `round_trip=True`, which leaves the computed field out. Not a VCR test: no model request is involved.
+    keys, in a dataclass and a `TypedDict`, next to `Json` fields and a computed field, and taken by `**kwargs`. A
+    secret inside a `Json` value is part of a JSON string by then, so it stays masked, as before. Engines dump with
+    `by_alias=True`, and Azure Durable Task with `round_trip=True`, which leaves the computed field out. Not a VCR
+    test: no model request is involved.
     """
     toolset = FunctionToolset[None]([login])
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
@@ -578,6 +581,35 @@ async def test_dump_json_function_args_sends_secret_values(round_trip: bool):
     masked = {'token': '**********'}
     expected = _revealed(validated)
     assert _revealed(revalidated) == expected | {'grant': expected['grant'] | {'sealed': masked}, 'sealed': masked}
+
+
+class Renamed(BaseModel):
+    token: SecretStr
+    note: str
+
+    @model_serializer(mode='wrap', when_used='json')
+    def rename(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        dumped = handler(self)
+        return {'note': dumped['note'], 'access_token': dumped['token']}
+
+
+async def test_dump_json_function_args_keeps_a_json_dump_it_cant_pair_with_the_secrets():
+    """Where a serializer gives the JSON-mode dump other keys than the Python-mode one, no value is revealed in it.
+
+    Paired by position, `note` would get the secret. Not a VCR test: no model request is involved.
+    """
+
+    def save(renamed: Renamed, label: str) -> str:
+        return 'ok'  # pragma: no cover
+
+    toolset = FunctionToolset[None]([save])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['save']
+    validated = tool.args_validator.validate_python({'renamed': {'token': 'hunter2', 'note': 'memo'}, 'label': 'x'})
+
+    assert dump_json_function_args(toolset, tool, validated, by_alias=True) == snapshot(
+        {'renamed': {'note': 'memo', 'access_token': '**********'}, 'label': 'x'}
+    )
 
 
 async def test_dump_json_function_args_leaves_arguments_without_secrets_as_they_are():

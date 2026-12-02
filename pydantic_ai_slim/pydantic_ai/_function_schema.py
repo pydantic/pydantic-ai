@@ -95,7 +95,10 @@ class FunctionSchema:
     json_kwargs_serializer: SchemaSerializer | None = None
     """A serializer for the arguments `**kwargs` takes, when its schema takes a `Json` value."""
     secret_parameter_serializers: dict[str, SchemaSerializer] = field(default_factory=dict[str, SchemaSerializer])
-    """A serializer for each parameter whose schema takes a `SecretStr`, `SecretBytes` or `Secret[T]`, for `dump_json_parameters`."""
+    """A serializer for each parameter whose schema takes a secret, for `dump_json_parameters`.
+
+    A secret is a `SecretStr`, `SecretBytes` or `Secret[T]`.
+    """
     secret_kwargs_serializer: SchemaSerializer | None = None
     """A serializer for the arguments `**kwargs` takes, when its schema takes a secret."""
 
@@ -151,13 +154,13 @@ class FunctionSchema:
         Arguments that cross a boundary as JSON go through this first.
 
         A validated `Json` value is the parsed value, which `validator` rejects, as it reads a JSON string. Only
-        `round_trip=True` dumps a `Json` value as a JSON string again, but it also leaves computed fields out, which carry
-        fields like `ImageUrl.media_type`. So unless `round_trip` is set, as the boundary's own dump does, the computed
-        fields are added back from the plain dump.
+        `round_trip=True` dumps a `Json` value as a JSON string again, but it also leaves computed fields out, which
+        carry fields like `ImageUrl.media_type`. So unless `round_trip` is set, as the boundary's own dump does, the
+        computed fields are added back from the plain dump.
 
-        A `SecretStr`, `SecretBytes` or `Secret[T]` dumps as `'**********'` in JSON mode, which `validator` would take as
-        the secret. So the argument is also dumped in Python mode, which keeps the secrets, and each one is replaced
-        by its value. Every other argument is returned as it is.
+        A `SecretStr`, `SecretBytes` or `Secret[T]` dumps as `'**********'` in JSON mode, which `validator` would take
+        as the secret. So the argument is also dumped in Python mode, which keeps the secrets, and each one is
+        replaced by its value. Every other argument is returned as it is.
         """
         if not (
             self.json_parameter_serializers
@@ -450,7 +453,7 @@ def _with_left_out_fields(round_tripped: Any, plain: Any) -> Any:
 
 
 def _with_revealed_secrets(dumped: Any, kept: Any) -> Any:
-    """`dumped`, a JSON-mode dump, with each secret the Python-mode dump `kept` of the same value holds replaced by its value.
+    """`dumped`, a JSON-mode dump, with each secret that `kept`, the Python-mode dump of the same value, holds revealed.
 
     A model's fields and a dict's items are paired by key, as `round_trip` may leave a model's computed fields out of
     `dumped`. A dict whose keys aren't strings has them as strings in `dumped` only, so its items are paired by
@@ -474,11 +477,13 @@ def _with_revealed_secrets(dumped: Any, kept: Any) -> Any:
     return dumped
 
 
-def _paired_values(dumped: dict[str, Any], kept: dict[str, Any]) -> Sequence[Any] | None:
-    """`kept`'s values in the order of `dumped`'s items, for `_with_revealed_secrets`, or `None` when they don't pair."""
+def _paired_values(dumped: dict[str, Any], kept: dict[Any, Any]) -> list[Any] | None:
+    """`kept`'s values in the order of `dumped`'s items, or `None` when they don't pair."""
     if dumped.keys() <= kept.keys():
         return [kept[key] for key in dumped]
-    return list(kept.values()) if len(dumped) == len(kept) else None
+    if len(dumped) == len(kept) and not any(isinstance(key, str) for key in kept):
+        return list(kept.values())
+    return None
 
 
 _NON_SCHEMA_KEYS = frozenset({'metadata', 'serialization', 'default'})
@@ -487,16 +492,12 @@ _NON_SCHEMA_KEYS = frozenset({'metadata', 'serialization', 'default'})
 
 def _takes_json(schema: core_schema.CoreSchema, definitions: dict[str, Any]) -> bool:
     """Whether `schema` validates a `Json` value anywhere, including in the `definitions` it refers to."""
-    return _contains_schema(schema, _is_json_schema, definitions, set())
+    return _contains_schema(schema, lambda node: node.get('type') == 'json', definitions, set())
 
 
 def _takes_secret(schema: core_schema.CoreSchema, definitions: dict[str, Any]) -> bool:
-    """Whether `schema` validates a `SecretStr`, `SecretBytes` or `Secret[T]` anywhere, including in the `definitions` it refers to."""
+    """Whether `schema` validates a secret anywhere, including in the `definitions` it refers to."""
     return _contains_schema(schema, _is_secret_schema, definitions, set())
-
-
-def _is_json_schema(schema: dict[str, Any]) -> bool:
-    return schema.get('type') == 'json'
 
 
 def _is_secret_schema(schema: dict[str, Any]) -> bool:
@@ -552,7 +553,7 @@ def _serializer(
 def _contains_schema(
     schema: Any, matches: Callable[[dict[str, Any]], bool], definitions: dict[str, Any], seen: set[str]
 ) -> bool:
-    """Whether `schema` validates a value with a schema that `matches` anywhere, including in the definitions it refers to."""
+    """Whether `schema` validates a value with a schema that `matches` anywhere, including in the `definitions`."""
     if is_list(schema):
         return any(_contains_schema(item, matches, definitions, seen) for item in schema)
     if not is_str_dict(schema):
