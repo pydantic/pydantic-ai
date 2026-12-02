@@ -673,8 +673,9 @@ the `PR Review Checks` cases included:
     one. Never run it with `--auto-approve`, `--trust` or `--add-dir`.
   - `CONFIG` in `.github/scripts/mistral_vibe.py` turns off telemetry, update checks, the remote model catalog,
     connectors, MCP servers, subagents and background processes, and keeps git and `AGENTS.md` out of the prompt.
-    Without `--trust`, Vibe loads no config, hooks or skills from the checkout. Vibe still fetches the key's
-    org-managed config from Mistral, and that config outranks the local one.
+    Without `--trust`, Vibe loads no config, hooks or skills from the checkout. Vibe still fetches the managed
+    config of the key's Mistral organization, which outranks both the local config and `--enabled-tools`. Never set
+    tools, tool approvals, MCP servers or connectors in that managed config: every Mistral review would get them.
   - One Vibe turn is one model call, so `--max-turns` is the step budget. A run at that limit exits 3 without an
     answer, and the review ends `INCOMPLETE`. At the time budget the runner stops Vibe with SIGTERM, after which Vibe
     still exports its usage. A correction turn continues the session with `--resume`.

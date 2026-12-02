@@ -23,7 +23,9 @@ SESSION_ID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 LIMIT_EXIT = 3
 # Telemetry, update checks, the remote model catalog, connectors, MCP servers, subagents and background processes are
 # off, and every read outside the working directory is denied. Without `--trust`, Vibe loads no project config, hooks,
-# skills or `AGENTS.md` from the working directory, and `include_project_context` keeps git out of the prompt.
+# skills or `AGENTS.md` from the working directory, and `include_project_context` keeps git out of the prompt. The
+# managed config of the key's Mistral organization outranks this one and `--enabled-tools`; see
+# `.github/workflows/AGENTS.md`.
 CONFIG = """\
 active_model = "{alias}"
 enable_telemetry = false
