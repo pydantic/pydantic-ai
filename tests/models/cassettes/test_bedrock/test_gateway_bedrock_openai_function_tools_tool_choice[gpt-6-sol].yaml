@@ -1,0 +1,178 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://gateway.pydantic.info/proxy/bedrock/model/global.openai.gpt-6-sol/converse
+    headers:
+      amz-sdk-invocation-id:
+      - f5eb64f3-8305-4fea-8650-4d70b3cb6858
+      amz-sdk-request:
+      - attempt=1
+      content-length:
+      - "378"
+      content-type:
+      - application/json
+    body:
+      type: json
+      content:
+        messages:
+        - role: user
+          content:
+          - text: What is the weather in Paris? Use get_weather.
+        system: []
+        inferenceConfig: {}
+        toolConfig:
+          tools:
+          - toolSpec:
+              name: get_weather
+              inputSchema:
+                json:
+                  additionalProperties: false
+                  properties:
+                    city:
+                      type: string
+                  required:
+                  - city
+                  type: object
+          toolChoice:
+            auto: {}
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000
+      content-type:
+      - application/json
+      logfire-ai-gateway-cost:
+      - 0.000272USD
+      pydantic-ai-gateway-active-provider:
+      - bedrock
+      pydantic-ai-gateway-price-estimate:
+      - 0.0003USD
+      strict-transport-security:
+      - max-age=63072000
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        metrics:
+          latencyMs: 1957
+        output:
+          message:
+            content:
+            - toolUse:
+                input:
+                  city: Paris
+                name: get_weather
+                toolUseId: call_02c9a7d41dd053729f19668597e23c87
+            role: assistant
+        stopReason: tool_use
+        usage:
+          cacheReadInputTokenCount: 0
+          cacheReadInputTokens: 0
+          cacheWriteInputTokenCount: 0
+          cacheWriteInputTokens: 0
+          inputTokens: 46
+          outputTokens: 18
+          serverToolUsage: {}
+          totalTokens: 64
+          logfire_ai_gateway:
+            cost: "0.000272"
+          pydantic_ai_gateway:
+            cost_estimate: "0.000272"
+  recorded_at: 2026-12-02T01:06:07.960709+00:00
+- request:
+    method: POST
+    uri: >-
+      https://gateway.pydantic.info/proxy/bedrock/model/global.openai.gpt-6-sol/converse
+    headers:
+      amz-sdk-invocation-id:
+      - 0ab53032-0dd4-44e1-ba4b-10461a6668d5
+      amz-sdk-request:
+      - attempt=1
+      content-length:
+      - "695"
+      content-type:
+      - application/json
+    body:
+      type: json
+      content:
+        messages:
+        - role: user
+          content:
+          - text: What is the weather in Paris? Use get_weather.
+        - role: assistant
+          content:
+          - toolUse:
+              toolUseId: call_02c9a7d41dd053729f19668597e23c87
+              name: get_weather
+              input:
+                city: Paris
+        - role: user
+          content:
+          - toolResult:
+              toolUseId: call_02c9a7d41dd053729f19668597e23c87
+              content:
+              - text: "Paris: 21C"
+              status: success
+        system: []
+        inferenceConfig: {}
+        toolConfig:
+          tools:
+          - toolSpec:
+              name: get_weather
+              inputSchema:
+                json:
+                  additionalProperties: false
+                  properties:
+                    city:
+                      type: string
+                  required:
+                  - city
+                  type: object
+          toolChoice:
+            auto: {}
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000
+      content-type:
+      - application/json
+      logfire-ai-gateway-cost:
+      - 0.00028USD
+      pydantic-ai-gateway-active-provider:
+      - bedrock
+      pydantic-ai-gateway-price-estimate:
+      - 0.0003USD
+      strict-transport-security:
+      - max-age=63072000
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        metrics:
+          latencyMs: 960
+        output:
+          message:
+            content:
+            - text: It's 21°C in Paris.
+            role: assistant
+        stopReason: end_turn
+        usage:
+          cacheReadInputTokenCount: 0
+          cacheReadInputTokens: 0
+          cacheWriteInputTokenCount: 0
+          cacheWriteInputTokens: 0
+          inputTokens: 80
+          outputTokens: 12
+          serverToolUsage: {}
+          totalTokens: 92
+          logfire_ai_gateway:
+            cost: "0.00028"
+          pydantic_ai_gateway:
+            cost_estimate: "0.00028"
+  recorded_at: 2026-12-02T01:06:09.320583+00:00

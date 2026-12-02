@@ -4721,6 +4721,42 @@ async def test_gateway_bedrock_openai_tool_choice_required(
     )
 
 
+@pytest.mark.parametrize(
+    ('model_name', 'tool_choice'),
+    [
+        pytest.param('global.openai.gpt-6-sol', {'auto': {}}, id='gpt-6-sol'),
+        pytest.param('global.openai.gpt-6-luna', None, id='gpt-6-luna'),
+    ],
+)
+async def test_gateway_bedrock_openai_function_tools_tool_choice(
+    allow_model_requests: None,
+    gateway_api_key: str | None,
+    model_name: str,
+    tool_choice: dict[str, dict[str, str]] | None,
+) -> None:
+    """Function tools in a run that can end with text go out under `toolChoice: auto` where the profile enables forcing.
+
+    GPT-6 Luna's profile leaves forcing off, so its requests carry no `toolChoice`.
+    """
+    provider = gateway_provider(
+        'bedrock',
+        api_key=gateway_api_key or 'test-api-key',
+        base_url=os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.info/proxy'),
+    )
+    model = BedrockConverseModel(model_name, provider=provider)
+    agent = Agent(model)
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        return f'{city}: 21C'
+
+    with _capture_bedrock_request_bodies(model) as sent_requests:
+        result = await agent.run('What is the weather in Paris? Use get_weather.')
+
+    assert '21' in result.output
+    assert [sent['toolConfig'].get('toolChoice') for sent in sent_requests] == [tool_choice, tool_choice]
+
+
 async def test_gateway_bedrock_openai_single_forced_tool(
     allow_model_requests: None, gateway_api_key: str | None
 ) -> None:
