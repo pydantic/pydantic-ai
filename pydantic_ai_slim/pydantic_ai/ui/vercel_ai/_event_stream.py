@@ -214,7 +214,9 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
         # `tool-input-available` would have the client run it through `onToolCall`. Its error text is
         # the synthetic closeout result, under the same visibility as the base class's closeout: nothing
         # is sent when that result is hidden, e.g. a `'private'` call took over the call's id.
-        for part in self._streamed_call_parts.values():
+        # A cancelled run whose `on_cancel` raised stopped these calls rather than failing them, so they're left as
+        # `on_cancelled` leaves them.
+        for part in () if self._on_cancel_failed else self._streamed_call_parts.values():
             if self.sdk_version < 6:
                 yield self._tool_input_available_chunk(part)
                 continue
