@@ -336,6 +336,22 @@ async def test_claude_codes_stderr_is_logged_at_debug(caplog: pytest.LogCaptureF
     ]
 
 
+async def test_anthropic_betas_reach_claude_code_as_anthropic_betas():
+    model, fake = claude_agent(FakeResponse([text('Ok.')]), FakeResponse([text('Ok.')]))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', UnsupportedSettingWarning)
+        await Agent(model).run('Hi')
+        betas = AnthropicModelSettings(anthropic_betas=['context-1m-2025-08-07', 'x'])
+        await Agent(model).run('Hi', model_settings=betas)
+
+    # The betas are fixed when Claude Code starts, so the second run gets a session of its own.
+    assert [session.options.env.get('ANTHROPIC_BETAS') for session in fake.sessions] == [
+        None,
+        'context-1m-2025-08-07,x',
+    ]
+
+
 async def test_a_cancelled_close_still_removes_the_system_prompt_file():
     """Like a Prefect task timeout, which cancels the anyio scope the session closes in."""
     fake = FakeClaudeCode([FakeResponse([text('Ok.')])])
