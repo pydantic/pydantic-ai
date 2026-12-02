@@ -918,6 +918,33 @@ async def test_on_cancel_run_error_ends_stream() -> None:
     )
 
 
+async def test_on_complete_run_error_ends_stream() -> None:
+    """No `RUN_FINISHED` follows a `RUN_ERROR` that an `on_complete` callback yields on a run that succeeded. See #15801.
+
+    What the callback yields after it is still forwarded, as #15399 forwards an `on_error` override's events.
+
+    `TestModel`, not a recording: the callback's event, not the provider's response, decides how the stream ends.
+    """
+
+    async def on_complete(result: AgentRunResult[Any]) -> AsyncIterator[BaseEvent]:
+        yield RunErrorEvent(message='Could not save the conversation')
+        yield CustomEvent(name='saved', value=False)
+
+    agent = Agent(TestModel(custom_output_text='hello'))
+    adapter = AGUIAdapter(agent=agent, run_input=create_input(UserMessage(id='msg_1', content='Hello')))
+    assert [event.type async for event in adapter.run_stream(on_complete=on_complete)] == snapshot(
+        [
+            EventType.RUN_STARTED,
+            EventType.TEXT_MESSAGE_START,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_CONTENT,
+            EventType.TEXT_MESSAGE_END,
+            EventType.RUN_ERROR,
+            EventType.CUSTOM,
+        ]
+    )
+
+
 async def test_on_cancel_exception_ends_stream_with_run_error() -> None:
     """An exception `on_cancel` raises ends the stream with `RUN_ERROR` in place of `RUN_FINISHED`, after the events it yielded."""
 
@@ -11669,6 +11696,126 @@ async def test_resume_unmatched_prefixed_id_fails_the_whole_run() -> None:
     assert [e['type'] for e in events] == snapshot(['RUN_STARTED', 'RUN_ERROR'])
     assert 'Tool call results need to be provided for all deferred tool calls' in events[-1]['message']
     assert executed == [], 'the run must fail before the sibling approval executes its tool'
+
+
+def _repeated_resume_input(*payloads: dict[str, Any]) -> RunAgentInput:
+    """A resume turn that answers the one pending `delete_file` call once per payload."""
+    first, *repeats = [ResumeEntry(interrupt_id='int-tc-001', status='resolved', payload=p) for p in payloads]
+    run_input = _resume_input(first)
+    # `_resume_input` adds a history tool call per entry, so the repeats go in afterwards.
+    run_input.resume = [first, *repeats]
+    return run_input
+
+
+@pytestmark_interrupts
+@pytest.mark.parametrize(
+    'payloads',
+    [
+        pytest.param([{'approved': False}, {'approved': True}], id='denied-then-approved'),
+        pytest.param([{'approved': True}, {'approved': False}], id='approved-then-denied'),
+    ],
+)
+async def test_resume_conflicting_answers_for_one_interrupt_fail_the_whole_run(
+    payloads: list[dict[str, Any]],
+) -> None:
+    """An `interruptId` answered twice with different answers ends the run, in either order.
+
+    Neither entry can stand for the user's answer: keeping the last would run the tool after a
+    denial, keeping the first would drop an approval.
+    """
+    executed: list[str] = []
+
+    agent = Agent(model=TestModel(), output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file(path: str) -> str:  # pragma: no cover
+        # Body never runs: the run errors before the agent resumes.
+        executed.append(path)
+        return f'deleted {path}'
+
+    events = await _collect_adapter_events(agent, _repeated_resume_input(*payloads))
+
+    assert events == snapshot(
+        [
+            {
+                'type': 'RUN_STARTED',
+                'timestamp': IsInt(),
+                'threadId': IsStr(),
+                'runId': IsStr(),
+            },
+            {
+                'type': 'RUN_ERROR',
+                'timestamp': IsInt(),
+                'message': "ResumeEntry.interrupt_id 'int-tc-001' appears more than once in `resume` with "
+                'different answers; each interrupt takes one answer.',
+            },
+        ]
+    )
+    assert executed == [], 'a conflicting answer must not execute the tool'
+
+
+@pytestmark_interrupts
+async def test_resume_repeated_identical_answer_resumes_the_run() -> None:
+    """An `interruptId` repeated with the same answer resumes the run, and the tool runs once."""
+    executed: list[str] = []
+
+    async def stream_function(
+        messages: list[ModelMessage], agent_info: AgentInfo
+    ) -> AsyncIterator[DeltaToolCalls | str]:
+        yield 'acknowledged'
+
+    agent = Agent(model=FunctionModel(stream_function=stream_function), output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file(path: str) -> str:
+        executed.append(path)
+        return f'deleted {path}'
+
+    events = await _collect_adapter_events(agent, _repeated_resume_input({'approved': True}, {'approved': True}))
+
+    assert events == snapshot(
+        [
+            {
+                'type': 'RUN_STARTED',
+                'timestamp': IsInt(),
+                'threadId': (thread_id := IsSameStr()),
+                'runId': (run_id := IsSameStr()),
+            },
+            {
+                'type': 'TOOL_CALL_RESULT',
+                'timestamp': IsInt(),
+                'messageId': IsStr(),
+                'toolCallId': 'tc-001',
+                'content': 'deleted .env',
+                'role': 'tool',
+            },
+            {
+                'type': 'TEXT_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': (message_id := IsSameStr()),
+                'role': 'assistant',
+            },
+            {
+                'type': 'TEXT_MESSAGE_CONTENT',
+                'timestamp': IsInt(),
+                'messageId': message_id,
+                'delta': 'acknowledged',
+            },
+            {
+                'type': 'TEXT_MESSAGE_END',
+                'timestamp': IsInt(),
+                'messageId': message_id,
+            },
+            {
+                'type': 'RUN_FINISHED',
+                'timestamp': IsInt(),
+                'threadId': thread_id,
+                'runId': run_id,
+                'outcome': {'type': 'success'},
+            },
+        ]
+    )
+    assert executed == ['.env']
 
 
 @pytestmark_interrupts
