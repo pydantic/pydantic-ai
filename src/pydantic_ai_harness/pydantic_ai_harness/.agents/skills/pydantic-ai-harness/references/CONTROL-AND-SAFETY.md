@@ -632,11 +632,10 @@ print(agent.run_sync('Set up storage').output)
   answers its own in `handle_deferred_tool_calls`, after the step's other tool calls finish, one question
   at a time, through core `wait_for_external_event` like a token-taking `HandleDeferredToolCalls` handler: in process by default, journaled
   and suspended on AWS Lambda durable functions and on Temporal (`TemporalDurability`: the answerer runs in
-  a local activity whose result the history records, the workflow waits on a condition, and the token is
+  the capability's own activity on the worker's agent, with the worker-side context a tool gets, whose result the history records (keep the `id` stable), the workflow waits on a condition, and the token is
   resolved with `await pydantic_ai_harness.temporal.resolve_external_event(client, token, payload)`,
   which signals the workflow; the tool runs in an activity, which can't emit events yet (#7971), so
-  `AskUserRequestedEvent` isn't emitted there; import the agent's module under
-  `workflow.unsafe.imports_passed_through()`, or the answerer is the sandbox's copy); journaled on Prefect
+  `AskUserRequestedEvent` isn't emitted there); journaled on Prefect
   (`PrefectDurability`: the answerer runs in a cached task, the token is resolved with
   `pydantic_ai.durable_exec.prefect.resolve_external_event(token, payload)`, and the flow polls for it in
   its own process); on DBOS the engine refuses it with `UserError`
