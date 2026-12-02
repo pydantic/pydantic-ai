@@ -383,12 +383,16 @@ Get the list from [`list_tools()`][pydantic_ai.mcp.MCPToolset.list_tools], once 
 from pydantic_ai import Agent
 from pydantic_ai.mcp import MCPToolset
 
-# Once, ahead of time:
-tools = await MCPToolset('http://localhost:8000/mcp').list_tools()
 
-# On every run, which now connects only when the model calls one of the server's tools:
-toolset = MCPToolset('http://localhost:8000/mcp', tools=tools)
-agent = Agent('{{ openai:medium }}', toolsets=[toolset])
+async def main():
+    # Once, ahead of time:
+    tools = await MCPToolset('http://localhost:8000/mcp').list_tools()
+
+    # On every run, which now connects only when the model calls one of the server's tools:
+    toolset = MCPToolset('http://localhost:8000/mcp', tools=tools)
+    agent = Agent('{{ openai:medium }}', toolsets=[toolset])
+    result = await agent.run('What is the weather in Mexico City?')
+    print(result.output)
 ```
 
 The tools are built from the list exactly as from a live listing, and work with [prefixes](#tool-prefixes-to-avoid-naming-conflicts), filtering and deferred loading, with [per-user `auth`](#per-user-authentication) (each run opens its own session at its first call). Keep these in mind:

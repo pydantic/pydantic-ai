@@ -3703,7 +3703,8 @@ class TestMCPToolsetKeptTools:
 
     @staticmethod
     def _tool_calling_agent(toolset: AbstractToolset[None], tool: str = 'echo') -> Agent[None, str]:
-        return Agent(TestModel(call_tools=[tool]), toolsets=[toolset])
+        agent = Agent(TestModel(call_tools=[tool]), toolsets=[toolset])
+        return agent
 
     async def test_get_tools_does_not_connect_and_matches_a_live_listing(
         self, fastmcp_server: FastMCP[None], run_context: RunContext, connections: list[RunContext[object] | None]
