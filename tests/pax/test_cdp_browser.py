@@ -356,7 +356,9 @@ async def test_decision_model_enables_browser_driver() -> None:
     loaded = await load_prepared(CDPBrowserPlugin, host)
     browsers: list[CDPBrowser[None]] = [cap for cap in loaded.capabilities if isinstance(cap, CDPBrowser)]
     [browser] = browsers
+    assert browser.defer_loading is True
     assert browser.driver is stub
+    assert browser.description is not None and '`drive`' in browser.description
     assert 'drive' in browser.get_toolset().tools
 
 

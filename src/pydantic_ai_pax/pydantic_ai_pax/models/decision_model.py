@@ -1,4 +1,4 @@
-"""The `run.decision_model` setting: the System One decision model the `system_one` and `compaction` plugins use."""
+"""The `run.decision_model` setting: the System One decision model used by `system_one`, `compaction`, and `cdp_browser`."""
 
 from anyio import to_thread
 

@@ -33,6 +33,10 @@ from pydantic_ai_pax.ui.rendering import theme
 
 CAPABILITY_ID = 'cdp_browser'
 _DESCRIPTION = 'Drive a Chrome tab with raw Chrome DevTools Protocol commands (`browser_cdp`).'
+_DESCRIPTION_WITH_DRIVER = (
+    'Drive a Chrome tab using a fast decision-model driver (`drive`) or raw Chrome DevTools Protocol commands '
+    '(`browser_cdp`).'
+)
 
 
 class CDPBrowserSettings(BaseModel):
@@ -160,7 +164,7 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
         return (
             CDPBrowser[DepsT](
                 id=CAPABILITY_ID,
-                description=_DESCRIPTION,
+                description=_DESCRIPTION_WITH_DRIVER if self.driver_model is not None else _DESCRIPTION,
                 defer_loading=True,
                 headless=settings.headless,
                 chrome_path=settings.chrome_path,
