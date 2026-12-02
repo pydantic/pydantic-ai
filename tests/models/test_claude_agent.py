@@ -337,6 +337,24 @@ async def test_a_cancelled_close_still_removes_the_system_prompt_file():
         assert not await anyio.Path(session.system_prompt_file).exists()
 
 
+async def test_a_failing_session_close_still_exits_the_provider():
+    fake = FakeClaudeCode([FakeResponse([text('Ok.')])])
+    provider = ClaudeAgentProvider()
+    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
+    model = ClaudeAgentModel('claude-sonnet-5-5', provider=provider)
+
+    async def failing_disconnect() -> None:
+        raise RuntimeError('disconnect failed')
+
+    with pytest.raises(RuntimeError, match='disconnect failed'):
+        async with model:
+            await Agent(model).run('Hi')
+            [session] = provider._sessions.sessions.values()  # pyright: ignore[reportPrivateUsage]
+            session.client.disconnect = failing_disconnect
+
+    assert provider._entered_count == 0  # pyright: ignore[reportPrivateUsage]
+
+
 async def test_a_client_that_fails_to_start_removes_the_system_prompt_file():
     paths: list[str] = []
 
