@@ -15,6 +15,7 @@ from pydantic import ValidationError
 
 from . import _usage_attribution, messages as _messages
 from ._deferred import filter_deferred_results, jsonable_validated_args
+from ._instrumentation import InstrumentationNames
 from ._output import (
     OutputSchema,
     OutputToolset,
@@ -301,7 +302,7 @@ def _json_types(property_schema: dict[str, Any]) -> set[str]:
     return types
 
 
-def record_denied_tool_call(tracer: Tracer, call: ToolCallPart) -> None:
+def record_denied_tool_call(tracer: Tracer, call: ToolCallPart, instrumentation_version: int) -> None:
     """Open an `execute_tool` span for a denied deferred tool call, recording the denial.
 
     A denied call never executes, so no tool span would otherwise exist for the attempt.
@@ -311,11 +312,14 @@ def record_denied_tool_call(tracer: Tracer, call: ToolCallPart) -> None:
     that a decision was obtained for the call and what it was. Only the decision is
     recorded, never who made it: `DeferredToolResults.answered_by` is not read.
 
-    The tracer is the run context's: a `NoOpTracer` unless instrumentation is configured
-    for the run, so this records nothing for runs without telemetry.
+    The span's name comes from the run's instrumentation version, as the tool spans the
+    `Instrumentation` capability opens do. The tracer is the run context's: a `NoOpTracer`
+    unless instrumentation is configured for the run, so this records nothing for runs
+    without telemetry.
     """
+    span_name = InstrumentationNames.for_version(instrumentation_version).get_tool_span_name(call.tool_name)
     with tracer.start_as_current_span(
-        f'execute_tool {call.tool_name}',
+        span_name,
         attributes={
             'gen_ai.operation.name': 'execute_tool',
             'gen_ai.tool.name': call.tool_name,
@@ -1725,7 +1729,7 @@ class ToolManager(Generic[AgentDepsT]):
             await on_inline_deferred(requests, deferred_results)
 
         if isinstance(tool_call_result, ToolDenied):
-            record_denied_tool_call(executed.ctx.tracer, call)
+            record_denied_tool_call(executed.ctx.tracer, call, executed.ctx.instrumentation_version)
             # Surface the denial as a return value, not an exception. Callers must
             # `isinstance`-check the result of `handle_call` to distinguish a denial
             # from a successful tool return.

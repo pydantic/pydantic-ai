@@ -2359,6 +2359,54 @@ def test_deferred_tool_denial_recorded_on_single_call_path():
     )
 
 
+@pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
+def test_deferred_tool_denial_span_name_follows_instrumentation_version():
+    """With instrumentation version 2, a denied call's span uses that version's tool span name."""
+    exporter = InMemorySpanExporter()
+    executed: list[bool] = []
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', {'x': 1}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('Done!')])
+
+    with pytest.warns(
+        PydanticAIDeprecationWarning, match=r'Instrumentation format versions 2, 3, and 4 are deprecated'
+    ):
+        settings = InstrumentationSettings(tracer_provider=tracer_provider, version=2)
+    agent = Agent(
+        FunctionModel(llm),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[Instrumentation(settings=settings)],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def my_tool(x: int) -> int:
+        executed.append(True)
+        return x * 42
+
+    result = agent.run_sync('Hello')
+    assert isinstance(result.output, DeferredToolRequests)
+    exporter.clear()
+
+    result = agent.run_sync(
+        message_history=result.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolDenied()}),
+    )
+    assert result.output == 'Done!'
+    assert executed == []
+    assert _approval_decision_events(exporter) == snapshot(
+        [
+            (
+                'running tool',
+                {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'approved': False},
+            )
+        ]
+    )
+
+
 @pytest.mark.parametrize('approval', [None, 'yes'])
 def test_invalid_deferred_tool_approval_does_not_execute(approval: object):
     """Not a VCR test: invalid approval values are application inputs, not provider responses."""

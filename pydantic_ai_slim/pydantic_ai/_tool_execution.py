@@ -1123,7 +1123,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         if run_ctx := self.tool_manager.ctx:
             for call in tool_calls:
                 if isinstance(tool_call_results.get(call.tool_call_id), ToolDenied):
-                    record_denied_tool_call(run_ctx.tracer, call)
+                    record_denied_tool_call(run_ctx.tracer, call, run_ctx.instrumentation_version)
         results = _CallResults()
         mode = self.tool_manager.get_parallel_execution_mode()
         ordered_events = mode == 'parallel_ordered_events'
