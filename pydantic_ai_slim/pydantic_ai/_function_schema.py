@@ -101,6 +101,13 @@ class FunctionSchema:
     """
     secret_kwargs_serializer: SchemaSerializer | None = None
     """A serializer for the arguments `**kwargs` takes, when its schema takes a secret."""
+    secret_moving_parameters: frozenset[str] = frozenset()
+    """The parameters whose schema has a serializer function of its own over a secret, for `dump_json_parameters`.
+
+    Such a function may move a secret in JSON mode only, like by reversing a list.
+    """
+    secret_moving_kwargs: bool = False
+    """Whether the schema of the arguments `**kwargs` takes has a serializer function of its own over a secret."""
 
     @cached_property
     def parameter_names(self) -> dict[str, str]:
@@ -194,8 +201,10 @@ class FunctionSchema:
         if name in self.parameter_fields or name == self.single_arg_name:
             json_serializer = self.json_parameter_serializers.get(name)
             secret_serializer = self.secret_parameter_serializers.get(name)
+            moves_secrets = name in self.secret_moving_parameters
         else:
             json_serializer, secret_serializer = self.json_kwargs_serializer, self.secret_kwargs_serializer
+            moves_secrets = self.secret_moving_kwargs
         serializer = json_serializer or secret_serializer
         if serializer is None:
             return value
@@ -205,7 +214,7 @@ class FunctionSchema:
             # Not `round_trip`: Pydantic can't dump a secret inside a `Json` value that way. A `Json` value is a
             # JSON string in `dumped`, so the secrets inside one stay masked.
             kept = serializer.to_python(value, by_alias=by_alias, warnings=False)
-            dumped = _with_revealed_secrets(dumped, kept, name, masked)
+            dumped = _with_revealed_secrets(dumped, kept, name, masked, by_position=not moves_secrets)
         if not round_trip and json_serializer is not None:
             plain = serializer.to_python(value, mode='json', by_alias=by_alias, warnings=False)
             dumped = _with_left_out_fields(dumped, plain)
@@ -324,6 +333,7 @@ def function_schema(
     secret_parameter_serializers, secret_kwargs_serializer = _argument_serializers(
         schema, single_arg_name, core_config, _is_secret_schema
     )
+    secret_moving_parameters, secret_moving_kwargs = _secret_moving_arguments(schema, single_arg_name)
 
     if single_arg_keys is not None:
         # For a single model-like arg the tool's JSON schema *is* the model's, so its property names
@@ -381,6 +391,8 @@ def function_schema(
         json_kwargs_serializer=json_kwargs_serializer,
         secret_parameter_serializers=secret_parameter_serializers,
         secret_kwargs_serializer=secret_kwargs_serializer,
+        secret_moving_parameters=secret_moving_parameters,
+        secret_moving_kwargs=secret_moving_kwargs,
     )
 
 
@@ -467,11 +479,12 @@ def _with_left_out_fields(round_tripped: Any, plain: Any) -> Any:
     return round_tripped
 
 
-def _with_revealed_secrets(dumped: Any, kept: Any, path: str, masked: list[str]) -> Any:
+def _with_revealed_secrets(dumped: Any, kept: Any, path: str, masked: list[str], *, by_position: bool) -> Any:
     """`dumped`, a JSON-mode dump, with each secret that `kept`, the Python-mode dump of the same value, holds revealed.
 
     A model's fields and a dict's items are paired by their keys' JSON form, as `round_trip` may leave a model's
-    computed fields out of `dumped`, and a serializer may reorder a dict. A sequence's items are paired by position.
+    computed fields out of `dumped`, and a serializer may reorder a dict. A sequence's items are paired by position,
+    only `by_position`: not when a serializer function of the argument's own may have reordered them in JSON mode.
     Where the two dumps differ in shape, as a `Json` value or a serializer that
     reads the mode makes them, `dumped` is kept, and the `path` to it is added to `masked` if `kept` holds a secret.
     """
@@ -480,17 +493,18 @@ def _with_revealed_secrets(dumped: Any, kept: Any, path: str, masked: list[str])
         return _revealed_secret(dumped, cast(Secret[Any] | SecretStr | SecretBytes, kept), path, masked)
     if is_str_dict(dumped) and is_str_dict(kept) and (kept_values := _paired_values(dumped, kept)) is not None:
         return {
-            key: _with_revealed_secrets(value, kept_value, f'{path}.{key}', masked)
+            key: _with_revealed_secrets(value, kept_value, f'{path}.{key}', masked, by_position=by_position)
             for (key, value), kept_value in zip(dumped.items(), kept_values)
         }
     if (
-        is_list(dumped)
+        by_position
+        and is_list(dumped)
         and isinstance(kept, list | tuple)
         # `isinstance` leaves the item type unknown.
         and len(dumped) == len(kept_items := cast(Sequence[Any], kept))
     ):
         return [
-            _with_revealed_secrets(item, kept_item, f'{path}[{index}]', masked)
+            _with_revealed_secrets(item, kept_item, f'{path}[{index}]', masked, by_position=by_position)
             for index, (item, kept_item) in enumerate(zip(dumped, kept_items))
         ]
     if _holds_secret(kept):
@@ -571,6 +585,37 @@ def _argument_serializers(
         else None
     )
     return parameter_serializers, kwargs_serializer
+
+
+def _secret_moving_arguments(
+    schema: core_schema.CoreSchema, single_arg_name: str | None
+) -> tuple[frozenset[str], bool]:
+    """The parameters, and whether `**kwargs`, whose schema has a serializer function of its own over a secret.
+
+    That is a field, model or annotated serializer over a node that takes a secret or any value, which may hold one.
+    """
+    definitions = schema['definitions'] if schema['type'] == 'definitions' else []
+    arguments_schema = schema['schema'] if schema['type'] == 'definitions' else schema
+    parameter_schemas, kwargs_schema = _argument_schemas(arguments_schema, single_arg_name)
+    definitions_by_ref = {definition['ref']: definition for definition in definitions if 'ref' in definition}
+
+    def takes_secret(node: dict[str, Any]) -> bool:
+        return _is_secret_schema(node) or node.get('type') == 'any'
+
+    def moves_secrets(node: dict[str, Any]) -> bool:
+        serialization = node.get('serialization')
+        if not is_str_dict(serialization) or _is_secret_schema(node):
+            return False
+        return serialization.get('type') in ('function-plain', 'function-wrap') and _contains_schema(
+            node, takes_secret, definitions_by_ref, set()
+        )
+
+    parameters = frozenset(
+        name
+        for name, parameter_schema in parameter_schemas.items()
+        if _contains_schema(parameter_schema, moves_secrets, definitions_by_ref, set())
+    )
+    return parameters, _contains_schema(kwargs_schema, moves_secrets, definitions_by_ref, set())
 
 
 def _argument_schemas(

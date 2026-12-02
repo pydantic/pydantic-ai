@@ -606,6 +606,29 @@ def unlock(key: Json[SecretStr], pinned: Pinned) -> str:
     return 'ok'  # pragma: no cover
 
 
+def rotate(keys: frozenset[SecretStr], label: str) -> str:
+    return 'ok'  # pragma: no cover
+
+
+class Record(BaseModel):
+    account: int
+    token: SecretStr
+
+
+class Batch(BaseModel):
+    token: SecretStr
+    records: list[Record]
+    pair: tuple[Record, Record]
+
+    @field_serializer('records', 'pair', mode='wrap', when_used='json')
+    def newest_first(self, records: Any, handler: SerializerFunctionWrapHandler) -> list[Any]:
+        return list(reversed(handler(records)))
+
+
+def settle(batch: Batch) -> str:
+    return 'ok'  # pragma: no cover
+
+
 def save(renamed: Renamed, label: str) -> str:
     return 'ok'  # pragma: no cover
 
@@ -647,6 +670,46 @@ MASKED_CASES = [
     ),
     pytest.param(
         MaskedCase(
+            rotate,
+            {'keys': ['hunter2', 's3cret'], 'label': 'x'},
+            snapshot({'keys': ['**********', '**********'], 'label': 'x'}),
+            snapshot(
+                "Tool 'rotate' will receive `'**********'` in place of the secret at `keys` in its arguments, "
+                "as its value can't be sent to the durable unit. "
+                'See https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#secrets-in-tool-arguments'
+            ),
+        ),
+        id='set',
+    ),
+    pytest.param(
+        MaskedCase(
+            settle,
+            {
+                'batch': {
+                    'token': 'hunter2',
+                    'records': [{'account': 1, 'token': 'one'}, {'account': 2, 'token': 'two'}],
+                    'pair': [{'account': 3, 'token': 'three'}, {'account': 4, 'token': 'four'}],
+                }
+            },
+            snapshot(
+                {
+                    'batch': {
+                        'token': 'hunter2',
+                        'records': [{'account': 2, 'token': '**********'}, {'account': 1, 'token': '**********'}],
+                        'pair': [{'account': 4, 'token': '**********'}, {'account': 3, 'token': '**********'}],
+                    }
+                }
+            ),
+            snapshot(
+                "Tool 'settle' will receive `'**********'` in place of the secret at `batch.records`, `batch.pair` "
+                "in its arguments, as its value can't be sent to the durable unit. "
+                'See https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#secrets-in-tool-arguments'
+            ),
+        ),
+        id='reordered-sequences',
+    ),
+    pytest.param(
+        MaskedCase(
             save,
             {'renamed': {'token': 'hunter2', 'note': 'memo'}, 'label': 'x'},
             snapshot({'renamed': {'note': 'memo', 'access_token': '**********'}, 'label': 'x'}),
@@ -668,8 +731,10 @@ async def test_dump_json_function_args_warns_once_about_a_secret_it_cant_send(
     """A secret whose place in the JSON-mode dump can't be found is sent masked, and a warning says so, once per tool.
 
     A secret inside a `Json` value, or that is one, is part of a JSON string by then; the secret next to it is still
-    sent. A serializer that gives the JSON-mode dump other keys than the Python-mode one leaves nothing to pair: by
-    position, `note` would get the secret. Not a VCR test: no model request is involved.
+    sent. A set has no order to pair by. A serializer of the argument's own may reorder a sequence in JSON mode only:
+    by position, account 2 would get account 1's secret, while the secret beside the sequence is still sent. A
+    serializer that gives the JSON-mode dump other keys than the Python-mode one leaves nothing to pair: by position,
+    `note` would get the secret. Not a VCR test: no model request is involved.
     """
     monkeypatch.setattr(_function_schema, '_tools_warned_of_masked_secrets', set[str]())
     toolset = FunctionToolset[None]([case.function])
@@ -716,9 +781,10 @@ async def test_dump_json_function_args_keeps_a_secret_a_serializer_writes_its_ow
 
 class Accounts(BaseModel):
     keys: dict[int, SecretStr]
+    names: dict[str, SecretStr]
 
-    @field_serializer('keys', when_used='json')
-    def newest_first(self, keys: dict[int, SecretStr]) -> dict[int, SecretStr]:
+    @field_serializer('keys', 'names', when_used='json')
+    def newest_first(self, keys: dict[Any, SecretStr]) -> dict[Any, SecretStr]:
         return dict(reversed(keys.items()))
 
 
@@ -734,11 +800,13 @@ async def test_dump_json_function_args_pairs_a_reordered_dict_by_key():
     toolset = FunctionToolset[None]([charge])
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
     tool = (await toolset.get_tools(ctx))['charge']
-    validated = tool.args_validator.validate_python({'accounts': {'keys': {1: 'key1', 2: 'key2'}}})
+    validated = tool.args_validator.validate_python(
+        {'accounts': {'keys': {1: 'key1', 2: 'key2'}, 'names': {'a': 'key-a', 'b': 'key-b'}}}
+    )
 
     dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
 
-    assert dumped == snapshot({'accounts': {'keys': {'2': 'key2', '1': 'key1'}}})
+    assert dumped == snapshot({'accounts': {'keys': {'2': 'key2', '1': 'key1'}, 'names': {'b': 'key-b', 'a': 'key-a'}}})
 
 
 async def test_dump_json_function_args_leaves_arguments_without_secrets_as_they_are():

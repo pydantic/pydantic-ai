@@ -453,8 +453,9 @@ owns, such as API keys, from the worker's environment rather than as tool argume
 as well, so the model never sees or chooses them. To keep a secret the model must pass out of task state, pass a value
 that your tool decrypts. A call that an earlier Pydantic AI version scheduled recorded the mask as its input, so its
 retries still get `'**********'`. Where a secret's place in the argument's JSON form can't be matched to its place in
-the Python form, as for one inside a `Json` value or a set, the tool gets the mask, and a warning says so: see [Secrets
-in tool arguments](../durable_execution/overview.md#secrets-in-tool-arguments).
+the Python form, as for one inside a `Json` value, a set, or a list that a serializer of your own may reorder, the tool
+gets the mask, and a warning says so: see [Secrets in tool
+arguments](../durable_execution/overview.md#secrets-in-tool-arguments).
 
 ## Execution limits
 
