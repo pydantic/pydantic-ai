@@ -133,7 +133,8 @@ async def test_rejected_user_forced_tool_choice_falls_back(allow_model_requests:
     result = await agent.run('Weather?')
 
     assert result.output == Fruit(name='a')
-    # The primary model is asked again for each step of the run, and rejects the forcing each time.
+    assert result.response.model_name == 'test'
+    # `ModelFallback` starts each step of the run from the primary model, which rejects the forcing each time.
     assert api.tool_choices == ['required', 'required']
 
 
